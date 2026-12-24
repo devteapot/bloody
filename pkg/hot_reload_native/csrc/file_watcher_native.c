@@ -180,7 +180,7 @@ static char *bhr_join_path(const char *dir, size_t dir_len, const char *name, si
 static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, int recursive);
 
 #if defined(__linux__)
-static void bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int depth) {
+static void bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int emit_initial, int depth) {
     if (depth >= BHR_MAX_RECURSIVE_DEPTH) return;
     DIR *dir = opendir(dir_path);
     if (!dir) return;
@@ -196,9 +196,11 @@ static void bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t 
         char *full = bhr_join_path(dir_path, dir_len, name, name_len, &full_len);
         if (!full) continue;
         struct stat st;
-        if (lstat(full, &st) == 0 && S_ISDIR(st.st_mode)) {
-            if (bhr_watch_internal(w, full, full_len, 1)) {
-                bhr_linux_watch_subdirs(w, full, full_len, depth + 1);
+        if (lstat(full, &st) == 0) {
+            // Files can arrive before the first inotify watch on a new directory.
+            if (emit_initial) bhr_push_pending(w, full, full_len);
+            if (S_ISDIR(st.st_mode) && bhr_watch_internal(w, full, full_len, 1)) {
+                bhr_linux_watch_subdirs(w, full, full_len, emit_initial, depth + 1);
             }
         }
         free(full);
@@ -795,7 +797,7 @@ uint32_t bhr_watcher_watch_recursive(uint64_t handle, const uint8_t *path, size_
         cpath[len] = '\0';
         struct stat st;
         if (stat(cpath, &st) == 0 && S_ISDIR(st.st_mode)) {
-            bhr_linux_watch_subdirs(w, cpath, len, 0);
+            bhr_linux_watch_subdirs(w, cpath, len, 0, 0);
         }
         free(cpath);
     }
@@ -887,9 +889,9 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
                         char *full = bhr_join_path(w->watches[i].path, w->watches[i].path_len, ev->name, name_len, &full_len);
                         if (full) {
                             bhr_push_pending(w, full, full_len);
-                            if (w->watches[i].recursive && (ev->mask & IN_CREATE) != 0 && (ev->mask & IN_ISDIR) != 0) {
+                            if (w->watches[i].recursive && (ev->mask & (IN_CREATE | IN_MOVED_TO)) && (ev->mask & IN_ISDIR)) {
                                 if (bhr_watch_internal(w, full, full_len, 1)) {
-                                    bhr_linux_watch_subdirs(w, full, full_len, 0);
+                                    bhr_linux_watch_subdirs(w, full, full_len, 1, 0);
                                 }
                             }
                             free(full);
