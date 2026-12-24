@@ -52,6 +52,22 @@ priv fn hdr_to_rgba8(hdr: assets.HdrImageData) -> assets.TextureData {
 	assets.TextureData { width: hdr.width, height: hdr.height, rgba: rgba }
 }
 
+priv fn gltf_clip_duration(ga: assets.GltfAnimation, node_count: u64) -> f32 {
+	// A key at zero is valid. Use the one-second placeholder only if no channel supplies a time.
+	let max_t = -1.0f32
+	for i in 0u64..ga.channels.len() {
+		let ch = ga.channels[i]
+		let .Some(node) = ch.target_node else { continue }
+		let si = ch.sampler.to_u64()
+		if node.to_u64() >= node_count || si >= ga.samplers.len() { continue }
+		let times = ga.samplers[si].input_times.view_of()
+		if times.is_empty() { continue }
+		let last_t = times[times.len() - 1u64]
+		if std.f32.is_finite(last_t) && last_t >= 0.0f32 && last_t > max_t { max_t = last_t }
+	}
+	if max_t < 0.0f32 { 1.0f32 } else { max_t }
+}
+
 priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32) needs { std.sys.Fs, platform_native.WindowShim } {
 	if dir.is_empty() || depth > 2u32 { return () }
 	let entries = try {
@@ -106,16 +122,9 @@ priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32) needs { std
 					for ai in 0u64..sc.animations.len() {
 						let ga = sc.animations[ai]
 						let cname = if ga.name.is_empty() { "${ent.name}#anim${ai}" } else { ga.name.clone() }
-						let max_t = 1.0f32
-						for si in 0u64..ga.samplers.len() {
-							let sm = ga.samplers[si]
-							if !sm.input_times.is_empty() {
-								let last_t = sm.input_times[sm.input_times.len() - 1u64]
-								if last_t > max_t { max_t = last_t }
-							}
-						}
+						let duration = gltf_clip_duration(ga, sc.nodes.len())
 						let clip_idx = st.anim_ws.clips.len()
-						st.anim_ws.clips.push(anim.AnimClip { name: cname.clone(), duration: max_t, looping: true, tracks: [], events: [] })
+						st.anim_ws.clips.push(anim.AnimClip { name: cname.clone(), duration: duration, looping: true, tracks: [], events: [] })
 						st.assets_ws.items.push(studio.AssetItem {
 							name: cname,
 							path: full.clone(),
@@ -1114,4 +1123,65 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 			}
 		}
 	}
+}
+
+test "glTF clip duration sets the scrub range for a short clip" {
+	let ga = assets.GltfAnimation {
+		samplers: [assets.GltfAnimSampler { input_times: [0.0f32, 0.25f32] }],
+		channels: [assets.GltfAnimChannel { sampler: 0u32, target_node: .Some(0u32) }],
+	}
+	let duration = gltf_clip_duration(ga, 1u64)
+	assert(duration == 0.25f32)
+	let st = studio.State.new("127.0.0.1:7777", "Scrub")
+	st.anim_ws.clips = [anim.AnimClip { name: "Short", duration: duration, looping: true, tracks: [], events: [] }]
+	assert(studio.handle_workspace_msg(mut st, studio.Msg.AnimSelectClip { idx: 0u64 }))
+	assert(studio.handle_workspace_msg(mut st, studio.Msg.AnimScrubStart { frac: 0.5f32 }))
+	assert(st.anim_ws.playhead_sec == 0.125f32)
+}
+
+test "glTF clip duration uses the latest referenced end time without rebasing" {
+	let ga = assets.GltfAnimation {
+		samplers: [
+			assets.GltfAnimSampler { input_times: [0.0f32, 2.0f32] },
+			assets.GltfAnimSampler { input_times: [0.0f32, 0.25f32] },
+		],
+		channels: [assets.GltfAnimChannel { sampler: 1u32, target_node: .Some(0u32) }],
+	}
+	assert(gltf_clip_duration(ga, 2u64) == 0.25f32)
+	ga.samplers[1].input_times = [0.25f32, 0.75f32]
+	assert(gltf_clip_duration(ga, 2u64) == 0.75f32)
+	ga.samplers.push(assets.GltfAnimSampler { input_times: [0.5f32, 1.5f32] })
+	ga.channels.push(assets.GltfAnimChannel { sampler: 2u32, target_node: .Some(1u32) })
+	ga.channels.push(assets.GltfAnimChannel { sampler: 1u32, target_node: .Some(1u32), target_path: .Scale })
+	assert(gltf_clip_duration(ga, 2u64) == 1.5f32)
+}
+
+test "glTF clip duration preserves a single timestamp including zero" {
+	let ga = assets.GltfAnimation {
+		samplers: [assets.GltfAnimSampler { input_times: [0.0f32] }],
+		channels: [assets.GltfAnimChannel { sampler: 0u32, target_node: .Some(0u32) }],
+	}
+	assert(gltf_clip_duration(ga, 1u64) == 0.0f32)
+	ga.samplers[0].input_times = [0.375f32]
+	assert(gltf_clip_duration(ga, 1u64) == 0.375f32)
+}
+
+test "glTF clip duration falls back only when no channel has a usable end time" {
+	let ga = assets.GltfAnimation {}
+	assert(gltf_clip_duration(ga, 2u64) == 1.0f32)
+	ga.samplers = [assets.GltfAnimSampler { input_times: [2.0f32] }, assets.GltfAnimSampler {}]
+	ga.channels = [
+		assets.GltfAnimChannel { sampler: 0u32 },
+		assets.GltfAnimChannel { sampler: 0u32, target_node: .Some(2u32) },
+		assets.GltfAnimChannel { sampler: 2u32, target_node: .Some(0u32) },
+		assets.GltfAnimChannel { sampler: 1u32, target_node: .Some(1u32) },
+	]
+	assert(gltf_clip_duration(ga, 2u64) == 1.0f32)
+	let invalid: Vec<f32> = [-1.0f32, std.f32.from_bits(0x7f800000u32), std.f32.from_bits(0x7fc00000u32)]
+	for i in 0u64..invalid.len() {
+		ga.samplers[1].input_times = [invalid[i]]
+		assert(gltf_clip_duration(ga, 2u64) == 1.0f32)
+	}
+	ga.samplers[1].input_times = [0.5f32]
+	assert(gltf_clip_duration(ga, 2u64) == 0.5f32)
 }
