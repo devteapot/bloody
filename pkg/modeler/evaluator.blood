@@ -1,7 +1,18 @@
 namespace modeler;
 
+// ---------------------------------------------------------------------------
+// Scene Graph Evaluator, Prototype Caching, glTF 2.0 Scene Builder, and
+// PBR / Diagnostic Studio Viewport Scene Builder
+// ---------------------------------------------------------------------------
+
+/// Camera and shading configuration for `EvaluatedScene.build_pbr_scene`.
 @derive(ecs.CanonicalEq, std.Show, std.Json)
 pub struct modeler.ViewConfig {
+	pub pose: str = ""
+	pub clip: str = ""
+	pub time: f32 = 0.0f32
+	pub debug_bone: str = ""
+	pub overlay: str = ""
 	pub preset: str = "front_3q"
 	pub azimuth_deg: f32 = 32.0f32
 	pub elevation_deg: f32 = 12.0f32
@@ -38,6 +49,7 @@ pub fn modeler.camera_preset_angles(preset: str, fallback_az: f32, fallback_el: 
 	}
 }
 
+/// Resolved scene node after unit scaling, span orientation, and parent-child transform propagation.
 @derive(std.Show)
 pub struct modeler.EvaluatedNode {
 	pub id: str
@@ -60,6 +72,7 @@ pub struct modeler.EvaluatedNode {
 	pub sockets: Vec<modeler.SocketSpec> = []
 }
 
+/// Evaluated mesh containing one or more material-bucketed primitives.
 @derive(std.Show)
 pub struct modeler.EvaluatedMesh {
 	pub parts: Vec<modeler.MeshPart> = []
@@ -90,6 +103,7 @@ pub fn modeler.EvaluatedMesh.total_triangles(emesh: modeler.EvaluatedMesh) -> u6
 	total
 }
 
+/// Complete evaluated 3D model ready for glTF export, PBR rendering, and geometric auditing.
 @derive(std.Show)
 pub struct modeler.EvaluatedScene {
 	pub name: str
@@ -104,15 +118,16 @@ pub struct modeler.EvaluatedScene {
 	pub has_bounds: bool = false
 	pub total_vertices: u64 = 0u64
 	pub total_triangles: u64 = 0u64
+	pub issues: Vec<modeler.AuditCheck> = []
 	pub audit_expectation: modeler.AuditExpectation
 }
 
-priv fn deg_to_rad(deg: f32) -> f32 {
+pub fn modeler.deg_to_rad(deg: f32) -> f32 {
 	deg * (std.f32.PI / 180.0f32)
 }
 
-priv fn quat_from_deg_xyz(rot_deg: spatial.Vec3) -> spatial.Quat {
-	spatial.Quat.from_euler(deg_to_rad(rot_deg.y), deg_to_rad(rot_deg.x), deg_to_rad(rot_deg.z))
+pub fn modeler.quat_from_deg_xyz(rot_deg: spatial.Vec3) -> spatial.Quat {
+	spatial.Quat.from_euler(modeler.deg_to_rad(rot_deg.y), modeler.deg_to_rad(rot_deg.x), modeler.deg_to_rad(rot_deg.z))
 }
 
 priv fn span_orientation(from: spatial.Vec3, to: spatial.Vec3, up_hint: spatial.Vec3) -> (spatial.Vec3, spatial.Quat, f32) {
@@ -131,6 +146,7 @@ priv fn span_orientation(from: spatial.Vec3, to: spatial.Vec3, up_hint: spatial.
 			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
 		}
 	}
+	// Right-handed basis [X = right, Y = up_y, Z = fwd] with X x Y = Z => det = +1
 	let right = up_y.cross(ref_v).normalize()
 	let fwd = right.cross(up_y).normalize()
 	let basis = spatial.Mat4 {
@@ -212,9 +228,54 @@ priv fn apply_smooth_flag(mut em: modeler.EditableMesh, smooth: bool) {
 	}
 }
 
+priv fn propagate_world(mut eval_nodes: Vec<modeler.EvaluatedNode>, mut issues: Vec<modeler.AuditCheck>) {
+	let node_count = eval_nodes.len()
+	let resolved: Vec<bool> = Vec.with_capacity<bool>(node_count)
+	for _ in 0u64..node_count {
+		resolved.push(false)
+	}
+	for i in 0u64..node_count {
+		if resolved[i] {
+			continue
+		}
+		let chain: Vec<u64> = []
+		let visiting = Set.new<u64>()
+		let cur = i
+		while !resolved[cur] && visiting.insert(cur) {
+			chain.push(cur)
+			let p = eval_nodes[cur].parent_idx
+			if p < 0i32 || p.to_u64() >= node_count {
+				break
+			}
+			cur = p.to_u64()
+		}
+		if !resolved[cur] && eval_nodes[cur].parent_idx >= 0i32 {
+			issues.push(modeler.rig_error("parent_cycle", "Cycle at ${eval_nodes[cur].id}"))
+			eval_nodes[cur].parent_idx = -1i32
+		}
+		while !chain.is_empty() {
+			let idx = chain.pop() catch { std.NotFound { .. } => 0u64 }
+			let p = eval_nodes[idx].parent_idx
+			if p >= 0i32 && p.to_u64() < node_count && resolved[p.to_u64()] {
+				eval_nodes[idx].world_mat = eval_nodes[p.to_u64()].world_mat.mul(eval_nodes[idx].local_mat)
+				// Inherit hidden visibility from parent
+				if !eval_nodes[p.to_u64()].visible {
+					eval_nodes[idx].visible = false
+				}
+			} else {
+				eval_nodes[idx].world_mat = eval_nodes[idx].local_mat
+			}
+			resolved[idx] = true
+		}
+	}
+}
+
+/// Evaluates a declarative `ModelDocument` into an `EvaluatedScene` with cached prototypes,
+/// unit scaling, span orientation, topological parent-child transforms, and world bounds.
 pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.EvaluatedScene {
 	let unit_scale = doc.unit_scale()
 
+	// 1. Resolve materials
 	let materials: Vec<modeler.ModelMaterial> = []
 	let mat_by_name = Map.new<str, u32>()
 	for i in 0u64..doc.materials.len() {
@@ -230,6 +291,7 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 		let _ = mat_by_name.insert("default", 0u32)
 	}
 
+	// 2. Evaluate and cache prototypes once (deduplicating identical prototype meshes)
 	let meshes: Vec<modeler.EvaluatedMesh> = []
 	let mesh_names: Vec<str> = []
 	let proto_mesh_idx = Map.new<str, u32>()
@@ -257,6 +319,7 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 		}
 	}
 
+	// 3. Index nodes by id
 	let node_count = doc.nodes.len()
 	let node_by_id = Map.new<str, u32>()
 	for i in 0u64..node_count {
@@ -264,12 +327,14 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 		let _ = node_by_id.insert(nid, i.to_u32())
 	}
 
+	// 4. Build per-node geometry, material, and local TRS
 	let eval_nodes: Vec<modeler.EvaluatedNode> = Vec.with_capacity<modeler.EvaluatedNode>(node_count)
 	for i in 0u64..node_count {
 		let spec = doc.nodes[i]
 		let nid = if !spec.id.is_empty() { spec.id.clone() } else { "node_${i}" }
 		let nname = if !spec.name.is_empty() { spec.name.clone() } else { nid.clone() }
 
+		// Resolve mirror_of fallback inheritance
 		let eff_proto = spec.prototype.clone()
 		let eff_geom = spec.geometry.clone()
 		let eff_mods = spec.modifiers.clone()
@@ -313,8 +378,9 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 			}
 		}
 
+		// Compute local transform (with span support)
 		let local_pos = eff_pos.scale(unit_scale)
-		let local_rot = quat_from_deg_xyz(eff_rot_deg)
+		let local_rot = modeler.quat_from_deg_xyz(eff_rot_deg)
 		let local_scale = spec.scale
 		let span_len_m = 0.0f32
 		let inline_span_sized = false
@@ -324,12 +390,14 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 			local_pos = mid
 			local_rot = srot
 			span_len_m = slen
+			// For inline cylinders along Y, set length directly in unit space so bevels remain undistorted
 			if eff_proto.is_empty() && eff_geom.kind == "cylinder" && (eff_geom.axis == "y" || eff_geom.axis == "Y" || eff_geom.axis.is_empty()) && slen > 0.00001f32 {
 				eff_geom.length = slen / unit_scale
 				inline_span_sized = true
 			}
 		}
 
+		// Resolve mesh (prototype reuse vs inline build)
 		let mesh_idx: Option<u32> = .None
 		let mat_idx: u32 = 0u32
 		if !eff_proto.is_empty() {
@@ -337,6 +405,7 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 				if eff_mods.is_empty() {
 					mesh_idx = .Some(pm)
 				} else {
+					// If node adds modifiers on top of prototype, rebuild from prototype spec
 					for pi in 0u64..doc.prototypes.len() {
 						if doc.prototypes[pi].id == eff_proto {
 							let pr = doc.prototypes[pi]
@@ -383,6 +452,7 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 			}
 		}
 
+		// If span is used on a prototype or non-cylinder geometry, fit Y scale to exact span length
 		if eff_has_span && !inline_span_sized && span_len_m > 0.00001f32 {
 			if mesh_idx is .Some(mid) {
 				let hy = mesh_local_y_extent(meshes[mid.to_u64()])
@@ -420,17 +490,14 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 			})
 		}
 
-		let scaled_joint: Option<modeler.JointSpec> = match spec.joint {
-			.Some(j) => .Some(modeler.JointSpec {
-				kind: j.kind.clone(),
-				axis: j.axis,
-				min_deg: j.min_deg,
-				max_deg: j.max_deg,
-				pivot: j.pivot.scale(unit_scale),
-			}),
-			.None => .None,
+		let scaled_joint = spec.joint.clone()
+		if scaled_joint is .Some(j) {
+			let joint = j.clone()
+			joint.min *= unit_scale
+			joint.max *= unit_scale
+			joint.length *= unit_scale
+			scaled_joint = .Some(move joint)
 		}
-
 		let lmat = spatial.Mat4.from_trs(local_pos, local_rot, local_scale)
 		eval_nodes.push(modeler.EvaluatedNode {
 			id: nid,
@@ -454,50 +521,67 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 		})
 	}
 
+	// Resolve authored transforms first. All bindings use this same rest snapshot.
+	let issues: Vec<modeler.AuditCheck> = []
+	let has_binding = false
+	for i in 0..node_count {
+		if !eval_nodes[i].bind_bone.is_empty() { has_binding = true }
+		if doc.nodes[i].parent == eval_nodes[i].id {
+			issues.push(modeler.rig_error("parent_cycle", "Node ${eval_nodes[i].id} is its own parent"))
+		}
+	}
+	propagate_world(mut eval_nodes, mut issues)
+	for i in 0..node_count {
+		let target = eval_nodes[i].bind_bone.clone()
+		if target.is_empty() { continue }
+		let id = eval_nodes[i].id.clone()
+		let parent = node_by_id.lookup(target) ?? node_count.to_u32()
+		if parent.to_u64() >= node_count || eval_nodes[parent.to_u64()].joint.is_none() {
+			issues.push(modeler.rig_error("bind_bone", "${id} refers to missing joint ${target}"))
+			continue
+		}
+		let ancestor = parent.to_i32()
+		while ancestor >= 0i32 && ancestor != i.to_i32() {
+			ancestor = eval_nodes[ancestor.to_u64()].parent_idx
+		}
+		if ancestor == i.to_i32() {
+			issues.push(modeler.rig_error("bind_bone_cycle", "Binding ${id} to ${target} creates a cycle"))
+			continue
+		}
+		let .Some(inv) = eval_nodes[parent.to_u64()].world_mat.inverse() else {
+			issues.push(modeler.rig_error("bind_bone_shear", "Joint ${target} has singular scale"))
+			continue
+		}
+		let local = inv.mul(eval_nodes[i].world_mat)
+		let trs = anim.matrix_trs(local)
+		let rebuilt = trs.to_mat4()
+		let shear = false
+		for k in 0..12 {
+			if std.f32.abs(rebuilt.m[k] - local.m[k]) > 0.00001f32 { shear = true }
+		}
+		if shear {
+			issues.push(modeler.rig_error("bind_bone_shear", "Binding ${id} to ${target} requires shear"))
+			continue
+		}
+		eval_nodes[i].parent_idx = parent.to_i32()
+		eval_nodes[i].local_mat = rebuilt
+		eval_nodes[i].local_pos = trs.pos
+		eval_nodes[i].local_rot = trs.rot
+		eval_nodes[i].local_scale = trs.scale
+	}
 	let root_nodes: Vec<u32> = []
-	for i in 0u64..node_count {
-		let p = eval_nodes[i].parent_idx
-		if p >= 0i32 && p.to_u64() < node_count {
-			eval_nodes[p.to_u64()].children.push(i.to_u32())
+	for i in 0..node_count {
+		if has_binding { eval_nodes[i].visible = doc.nodes[i].visible }
+		let parent = eval_nodes[i].parent_idx
+		if parent >= 0i32 {
+			eval_nodes[parent.to_u64()].children.push(i.to_u32())
 		} else {
 			root_nodes.push(i.to_u32())
 		}
 	}
+	if has_binding { propagate_world(mut eval_nodes, mut issues) }
 
-	let resolved: Vec<bool> = Vec.with_capacity<bool>(node_count)
-	for _ in 0u64..node_count {
-		resolved.push(false)
-	}
-	for i in 0u64..node_count {
-		if resolved[i] {
-			continue
-		}
-		let chain: Vec<u64> = []
-		let visiting = Set.new<u64>()
-		let cur = i
-		while !resolved[cur] && visiting.insert(cur) {
-			chain.push(cur)
-			let p = eval_nodes[cur].parent_idx
-			if p < 0i32 || p.to_u64() >= node_count {
-				break
-			}
-			cur = p.to_u64()
-		}
-		while !chain.is_empty() {
-			let idx = chain.pop() catch { std.NotFound { .. } => 0u64 }
-			let p = eval_nodes[idx].parent_idx
-			if p >= 0i32 && p.to_u64() < node_count && resolved[p.to_u64()] {
-				eval_nodes[idx].world_mat = eval_nodes[p.to_u64()].world_mat.mul(eval_nodes[idx].local_mat)
-				if !eval_nodes[p.to_u64()].visible {
-					eval_nodes[idx].visible = false
-				}
-			} else {
-				eval_nodes[idx].world_mat = eval_nodes[idx].local_mat
-			}
-			resolved[idx] = true
-		}
-	}
-
+	// 7. Compute exact world-space AABBs and total counts
 	let has_bounds = false
 	let scene_bounds = spatial.Aabb3D {
 		min_x: 0.0, min_y: 0.0, min_z: 0.0,
@@ -537,9 +621,14 @@ pub fn modeler.evaluate_document(doc: modeler.ModelDocument) -> modeler.Evaluate
 		has_bounds: has_bounds,
 		total_vertices: total_verts,
 		total_triangles: total_tris,
+		issues: move issues,
 		audit_expectation: doc.audit.clone(),
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Hierarchical glTF 2.0 Scene Data Builder
+// ---------------------------------------------------------------------------
 
 @derive(Copy, std.Eq, std.Hash, std.Show)
 priv struct GltfMeshMatKey {
@@ -547,10 +636,43 @@ priv struct GltfMeshMatKey {
 	pub mat_idx: u32
 }
 
+priv fn consolidate_part(sc: modeler.EvaluatedScene, i: u64, joint: u16, mut merged: assets.GltfMesh) {
+	let .Some(mid) = sc.nodes[i].mesh_idx else { return () }
+	for source in sc.meshes[mid.to_u64()].parts {
+		let part = modeler.world_part(sc, i, source)
+		let slot = merged.primitives.len()
+		for k in 0..merged.primitives.len() {
+			if merged.primitives[k].material == .Some(part.material_idx) { slot = k; break }
+		}
+		if slot == merged.primitives.len() {
+			merged.primitives.push(assets.GltfPrimitive { material: .Some(part.material_idx), mesh: assets.MeshData { vertices: [], indices: [] } })
+		}
+		let base = merged.primitives[slot].mesh.vertices.len().to_u32()
+		for v in part.mesh.vertices {
+			merged.primitives[slot].mesh.vertices.push(v)
+			merged.primitives[slot].joints.push(assets.JointIndices4 { j0: joint })
+			merged.primitives[slot].weights.push(spatial.Vec4 { x: 1.0f32 })
+		}
+		for index in part.mesh.indices { merged.primitives[slot].mesh.indices.push(base + index) }
+	}
+}
+
+priv fn emit_skin_mesh(move mesh: assets.GltfMesh, source: str, mut roots: Vec<u32>, mut nodes: Vec<assets.GltfNode>, mut meshes: Vec<assets.GltfMesh>) {
+	roots.push(nodes.len().to_u32())
+	let id = std.json.encode(source)
+	nodes.push(assets.GltfNode {
+		name: mesh.name.clone(), skin: .Some(0u32), mesh: .Some(meshes.len().to_u32()),
+		extras_json: "{\"source_node\":${id},\"id\":${id}}",
+	})
+	meshes.push(move mesh)
+}
+
 /// Converts an `EvaluatedScene` into a complete hierarchical `assets.GltfSceneData`
 /// with local TRS transforms, parent/child links, shared meshes, linear PBR materials,
 /// and socket empty child nodes.
-pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> assets.GltfSceneData {
+pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig) -> assets.GltfSceneData {
+	// 1. Convert materials (glTF 2.0 expects linear RGB baseColorFactor and [0,1] emissiveFactor
+	//    with KHR_materials_emissive_strength and KHR_materials_clearcoat extensions)
 	let gltf_mats: Vec<assets.GltfMaterial> = Vec.with_capacity<assets.GltfMaterial>(sc.materials.len())
 	for i in 0u64..sc.materials.len() {
 		let m = sc.materials[i]
@@ -576,6 +698,7 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 		})
 	}
 
+	// 2. Deduplicate glTF meshes by (mesh_idx, material_idx) so prototype instances share meshes
 	let mat_by_name = Map.new<str, u32>()
 	for i in 0u64..sc.materials.len() {
 		if !sc.materials[i].name.is_empty() {
@@ -585,10 +708,42 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 	let gltf_meshes: Vec<assets.GltfMesh> = []
 	let mesh_map = Map.new<GltfMeshMatKey, u32>()
 
+	// Resolve extraction before assigning any glTF node index.
+	let merged = assets.GltfMesh { name: "Rigid", primitives: [] }
+	let extracted: Vec<bool> = []
+	let scene_to_gltf_node: Vec<i32> = []
+	let parents: Vec<i32> = []
+	let next = 0i32
+	for i in 0..sc.nodes.len() {
+		let n = sc.nodes[i]
+		parents.push(n.parent_idx)
+		let take = rig.skin_index(i) >= 0i32
+		if !take && rig.consolidate_rigid && n.visible && n.mesh_idx.is_some() {
+			let b = rig.node_to_bone[i]
+			if b >= 0i32 && rig.bone_to_skin_joint[b.to_u64()] >= 0i32 {
+				consolidate_part(sc, i, rig.bone_to_skin_joint[b.to_u64()].to_u16(), mut merged)
+				take = true
+			}
+		}
+		extracted.push(take)
+		if take && n.joint.is_none() && n.children.is_empty() && n.sockets.is_empty() {
+			scene_to_gltf_node.push(-1i32)
+		} else {
+			scene_to_gltf_node.push(next)
+			next += 1i32
+		}
+	}
+	let roots: Vec<u32> = []
+	for i in sc.root_nodes {
+		let id = scene_to_gltf_node[i.to_u64()]
+		if id >= 0i32 { roots.push(id.to_u32()) }
+	}
+	// 3. Emit nodes with local TRS and children
 	let gltf_nodes: Vec<assets.GltfNode> = Vec.with_capacity<assets.GltfNode>(sc.nodes.len())
 	for i in 0u64..sc.nodes.len() {
 		let n = sc.nodes[i]
-		let gm_opt: Option<u32> = if n.visible {
+		if scene_to_gltf_node[i] < 0i32 { continue }
+		let gm_opt: Option<u32> = if n.visible && !extracted[i] {
 			match n.mesh_idx {
 				.Some(mid) => {
 					let key = GltfMeshMatKey { mesh_idx: mid, mat_idx: n.material_idx }
@@ -623,14 +778,20 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 		} else {
 			.None
 		}
+		let id = std.json.encode(n.id)
 		let node_extras = match n.joint {
-			.Some(j) => "{\"joint\":${std.json.encode(j)}}",
-			.None => "",
+			.Some(j) => "{\"id\":${id},\"joint\":${std.json.encode(j)}}",
+			.None => "{\"id\":${id}}",
+		}
+		let children: Vec<u32> = []
+		for child in n.children {
+			let mapped = scene_to_gltf_node[child.to_u64()]
+			if mapped >= 0i32 { children.push(mapped.to_u32()) }
 		}
 		gltf_nodes.push(assets.GltfNode {
 			name: n.name.clone(),
-			parent: n.parent_idx,
-			children: n.children.clone(),
+			parent: if n.parent_idx < 0i32 { -1i32 } else { scene_to_gltf_node[n.parent_idx.to_u64()] },
+			children: move children,
 			mesh: gm_opt,
 			translation: n.local_pos,
 			rotation: n.local_rot,
@@ -639,6 +800,7 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 		})
 	}
 
+	// 4. Emit empty child nodes for all sockets
 	for i in 0u64..sc.nodes.len() {
 		let socks = sc.nodes[i].sockets
 		for si in 0u64..socks.len() {
@@ -647,21 +809,53 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 			let sname = if !sk.name.is_empty() { sk.name.clone() } else { "${sc.nodes[i].id}_socket_${si}" }
 			gltf_nodes.push(assets.GltfNode {
 				name: sname,
-				parent: i.to_i32(),
+				parent: scene_to_gltf_node[i],
 				children: [],
 				mesh: .None,
 				translation: sk.pos,
-				rotation: quat_from_deg_xyz(sk.rot_deg),
+				rotation: modeler.quat_from_deg_xyz(sk.rot_deg),
 				scale: sk.scale,
 				extras_json: "{\"socket\":true}",
 			})
-			gltf_nodes[i].children.push(sock_node_idx)
+			gltf_nodes[scene_to_gltf_node[i].to_u64()].children.push(sock_node_idx)
 		}
 	}
 
+	let skins: Vec<assets.GltfSkin> = []
+	let before_extraction = gltf_meshes.len()
+	for skin in rig.skins {
+		let n = sc.nodes[skin.node_idx.to_u64()]
+		if !n.visible { continue }
+		let mesh = assets.GltfMesh { name: n.name.clone(), primitives: [] }
+		for part in skin.parts { mesh.primitives.push(part.primitive()) }
+		emit_skin_mesh(move mesh, n.id, mut roots, mut gltf_nodes, mut gltf_meshes)
+	}
+	if !merged.primitives.is_empty() {
+		emit_skin_mesh(move merged, "Rigid", mut roots, mut gltf_nodes, mut gltf_meshes)
+	}
+	if gltf_meshes.len() > before_extraction {
+		let skin = assets.GltfSkin {
+			name: sc.name.clone(),
+			skeleton: if rig.root_node >= 0i32 { .Some(scene_to_gltf_node[rig.root_node.to_u64()].to_u32()) } else { .None },
+			inverse_bind_matrices: rig.skin_inv_bind.clone(),
+		}
+		for b in rig.skin_joint_to_bone {
+			skin.joints.push(scene_to_gltf_node[rig.bone_to_node[b.to_u64()].to_u64()].to_u32())
+		}
+		skins.push(move skin)
+	}
+	let animations: Vec<assets.GltfAnimation> = []
+	for clip in rig.clips {
+		// The static group basis cancels the animated ancestor at each key.
+		let animation = anim.clip_to_gltf(clip, rig.bone_to_node.view_of(), rig.rest_world.view_of(), parents.view_of())
+		for ch in mut animation.channels {
+			if ch.target_node is .Some(target) { ch.target_node = .Some(scene_to_gltf_node[target.to_u64()].to_u32()) }
+		}
+		animations.push(move animation)
+	}
 	let scene_entry = assets.GltfScene {
 		name: sc.name.clone(),
-		nodes: sc.root_nodes.clone(),
+		nodes: move roots,
 	}
 
 	assets.GltfSceneData {
@@ -672,11 +866,16 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene) -> 
 		materials: gltf_mats,
 		textures: [],
 		images: [],
-		skins: [],
-		animations: [],
+		skins: move skins,
+		animations: move animations,
 	}
 }
 
+// ---------------------------------------------------------------------------
+// PBR & Diagnostic Studio Scene Builder
+// ---------------------------------------------------------------------------
+
+/// Generates a smooth curved photography studio cyclorama sweep floor-to-backdrop mesh.
 priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f32, front_len: f32, back_dir: spatial.Vec3) -> assets.MeshData {
 	let em = modeler.EditableMesh.new()
 	let width = span * 14.0f32
@@ -685,11 +884,13 @@ priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f
 	let wall_h = span * 5.0f32
 	let curve_segs: u32 = 16u32
 
+	// Horizontal direction pointing from center toward backdrop wall (opposite camera view)
 	let horiz = spatial.Vec3.new(back_dir.x, 0.0f32, back_dir.z)
 	let bdir = if horiz.len_sq() > 0.0001f32 { horiz.normalize() } else { spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32) }
 	let right = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32).cross(bdir).normalize()
 	let origin = spatial.Vec3.new(center_x, floor_y, center_z)
 
+	// Build 2D profile stations (forward_along_bdir, height_above_floor)
 	let prof_d: Vec<f32> = [-front_len, flat_len * 0.65f32]
 	let prof_y: Vec<f32> = [0.0f32, 0.0f32]
 	let curve_start = flat_len * 0.65f32
@@ -712,6 +913,7 @@ priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f
 	for i in 0u64..(rows.len() - 1u64) {
 		let (l0, r0) = rows[i]
 		let (l1, r1) = rows[i + 1u64]
+		// Winding facing +Y / -bdir (toward camera and model)
 		em.add_quad(l0, r0, r1, l1, true, 0u32)
 	}
 	let parts = modeler.evaluate_to_mesh_parts(em, 65.0f32)
@@ -722,6 +924,7 @@ priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f
 	}
 }
 
+/// Deterministic high-contrast golden-ratio HSV color palette (linear RGB) for `"part_id"` diagnostic mode.
 priv fn part_id_color(idx: u64) -> render.Color {
 	let h = std.f32.rem_euclid(idx.to_f32() * 0.61803398875f32 + 0.12f32, 1.0f32)
 	let s = 0.72f32
@@ -752,6 +955,7 @@ priv fn part_id_color(idx: u64) -> render.Color {
 	)
 }
 
+/// Checks if `node_idx` equals `target_idx` or is a descendant of `target_idx`.
 priv fn is_in_focus_subtree(nodes: Vec<modeler.EvaluatedNode>, node_idx: u64, target_idx: u64) -> bool {
 	let cur = node_idx
 	let steps: u64 = 0u64
@@ -769,6 +973,7 @@ priv fn is_in_focus_subtree(nodes: Vec<modeler.EvaluatedNode>, node_idx: u64, ta
 	false
 }
 
+/// Computes the union world bounds of `target_idx` and all its visible descendants.
 priv fn subtree_bounds(nodes: Vec<modeler.EvaluatedNode>, target_idx: u64) -> Option<spatial.Aabb3D> {
 	let out: Option<spatial.Aabb3D> = .None
 	for i in 0u64..nodes.len() {
@@ -787,9 +992,10 @@ priv fn subtree_bounds(nodes: Vec<modeler.EvaluatedNode>, target_idx: u64) -> Op
 /// Builds a studio-lit `render.PbrScene` framed tightly to either `view.focus_node` or the full model,
 /// supporting `"pbr"`, `"clay"`, `"normals"`, and `"part_id"` shading modes, focus visibility,
 /// optional curved cyclorama backdrop, 4-point studio lighting, and AgX tonemapping.
-pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: modeler.ViewConfig) -> render.PbrScene {
+pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, view: modeler.ViewConfig, frame: modeler.PoseFrame) -> render.PbrScene {
 	let pbr = render.PbrScene.new()
 
+	// 1. Resolve focus node and framing bounds
 	let focus_idx: Option<u64> = .None
 	if !view.focus_node.is_empty() {
 		for i in 0u64..sc.nodes.len() {
@@ -815,14 +1021,14 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 	let radius = std.f32.max(std.f32.sqrt(ex * ex + ey * ey + ez * ez), 0.05f32)
 
 	let (az_deg, el_deg) = modeler.camera_preset_angles(view.preset, view.azimuth_deg, view.elevation_deg)
-	let az = deg_to_rad(az_deg)
-	let el = deg_to_rad(std.f32.clamp(el_deg, -89.0f32, 89.0f32))
+	let az = modeler.deg_to_rad(az_deg)
+	let el = modeler.deg_to_rad(std.f32.clamp(el_deg, -89.0f32, 89.0f32))
 	let el_c = if view.ortho && view.cyclorama {
-		std.f32.max(el, deg_to_rad(1.0f32))
+		std.f32.max(el, modeler.deg_to_rad(1.0f32))
 	} else {
 		el
 	}
-	let fov_rad = deg_to_rad(std.f32.clamp(view.fov_deg, 15.0f32, 95.0f32))
+	let fov_rad = modeler.deg_to_rad(std.f32.clamp(view.fov_deg, 15.0f32, 95.0f32))
 	let dscale = std.f32.clamp(view.distance_scale, 0.25f32, 6.0f32)
 
 	let target = spatial.Vec3.new(cx, cy, cz)
@@ -832,12 +1038,13 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		std.f32.sin(el_c),
 		std.f32.cos(az) * ce,
 	).normalize()
-	let cam_up = if std.f32.abs(el_c) > deg_to_rad(84.0f32) {
+	let cam_up = if std.f32.abs(el_c) > modeler.deg_to_rad(84.0f32) {
 		spatial.Vec3.new(-std.f32.sin(az), 0.0f32, -std.f32.cos(az)).normalize()
 	} else {
 		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
 	}
 
+	// Project framed AABB half-extents onto the camera orthonormal basis for tight framing
 	let cam_right = cam_up.cross(cam_dir).normalize()
 	let cam_true_up = cam_dir.cross(cam_right).normalize()
 	let proj_half_w = std.f32.abs(cam_right.x) * ex + std.f32.abs(cam_right.y) * ey + std.f32.abs(cam_right.z) * ez
@@ -881,7 +1088,9 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		ortho_height: ortho_height,
 	}
 
+	// 2. 4-point studio lighting + fitted 2048px PCSS shadows + depth AO + softbox IBL + AgX look
 	let is_pbr = view.shading != "clay" && view.shading != "normals" && view.shading != "part_id"
+	// ~60 deg elevation upper-left 3/4 key keeps grounded PCSS shadows compact inside frame
 	let key_dir = spatial.Vec3.new(-0.42f32, 0.86f32, 0.29f32).normalize()
 	pbr.sun_dir = key_dir
 	pbr.sun_color = render.Color.rgb(1.0f32, 0.96f32, 0.91f32)
@@ -921,18 +1130,21 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 	let light_r = std.f32.max(radius * 3.2f32, 2.0f32)
 	let light_reach = light_r * 3.5f32
 	let intensity_scale = light_r * light_r * (if is_pbr { 0.36f32 } else { 0.52f32 })
+	// Fill light (cool soft fill opposite key)
 	pbr.add_light(render.PointLight {
 		pos: target.add(spatial.Vec3.new(light_r * 0.95f32, light_r * 0.45f32, light_r * 0.65f32)),
 		color: render.Color.rgb(0.82f32, 0.90f32, 1.0f32),
 		intensity: intensity_scale * 0.65f32,
 		radius: light_reach,
 	})
+	// Rim/back light (crisp silhouette separation)
 	pbr.add_light(render.PointLight {
 		pos: target.add(spatial.Vec3.new(light_r * 0.35f32, light_r * 0.85f32, -light_r * 1.15f32)),
 		color: render.Color.rgb(0.95f32, 0.97f32, 1.0f32),
 		intensity: intensity_scale * 1.15f32,
 		radius: light_reach,
 	})
+	// Soft studio bounce / under-fill light
 	pbr.add_light(render.PointLight {
 		pos: target.add(spatial.Vec3.new(-light_r * 0.5f32, -light_r * 0.35f32, light_r * 0.85f32)),
 		color: render.Color.rgb(0.92f32, 0.90f32, 0.88f32),
@@ -940,14 +1152,22 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		radius: light_reach,
 	})
 
+	// 3. Register model mesh parts once in PbrScene
 	let mat_by_name = Map.new<str, u32>()
 	for i in 0u64..sc.materials.len() {
 		if !sc.materials[i].name.is_empty() {
 			let _ = mat_by_name.insert(sc.materials[i].name.clone(), i.to_u32())
 		}
 	}
+	let palette_id = if rig.skins.is_empty() { 0u32 } else { pbr.register_skin_palette(frame.palette.clone(), rig.skin_joint_to_bone.clone()) }
+	let rigid_meshes = Set.new<u32>()
+	for i in 0..sc.nodes.len() {
+		if rig.skin_index(i) >= 0i32 { continue }
+		if sc.nodes[i].mesh_idx is .Some(mid) { let _ = rigid_meshes.insert(mid) }
+	}
 	let reg_mesh_part_ids: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(sc.meshes.len())
 	for i in 0u64..sc.meshes.len() {
+		if !rigid_meshes.contains(i.to_u32()) { reg_mesh_part_ids.push([]); continue }
 		let parts = sc.meshes[i].parts
 		let pids: Vec<u32> = Vec.with_capacity<u32>(parts.len())
 		for pi in 0u64..parts.len() {
@@ -956,6 +1176,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		reg_mesh_part_ids.push(move pids)
 	}
 
+	// 4. Optional curved studio cyclorama backdrop (linear neutral mid-grey)
 	if view.cyclorama {
 		let full_cx = if has_any_bounds { ((sc.scene_bounds.min_x + sc.scene_bounds.max_x) * 0.5).to_f32() } else { 0.0f32 }
 		let full_cz = if has_any_bounds { ((sc.scene_bounds.min_z + sc.scene_bounds.max_z) * 0.5).to_f32() } else { 0.0f32 }
@@ -983,6 +1204,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 		})
 	}
 
+	// 5. Emit draw calls for every visible mesh node according to shading & focus visibility
 	for i in 0u64..sc.nodes.len() {
 		let n = sc.nodes[i]
 		if !n.visible {
@@ -1011,6 +1233,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 
 		let emesh = sc.meshes[mid.to_u64()]
 		let part_ids = reg_mesh_part_ids[mid.to_u64()]
+		let skin_idx = rig.skin_index(i)
 		for pi in 0u64..emesh.parts.len() {
 			let pt = emesh.parts[pi]
 			let resolved_mat_idx = if pt.material.is_empty() {
@@ -1040,7 +1263,8 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 					double_sided: src_mat.double_sided,
 				}
 			} else if view.shading == "normals" {
-				let wy = spatial.Vec3.new(n.world_mat.m[4], n.world_mat.m[5], n.world_mat.m[6]).normalize()
+				// Diagnostic normal-oriented tint derived from node's world +Y orientation
+				let wy = spatial.Vec3.new(frame.node_world[i].m[4], frame.node_world[i].m[5], frame.node_world[i].m[6]).normalize()
 				let nr = modeler.srgb_to_linear_channel(wy.x * 0.5f32 + 0.5f32)
 				let ng = modeler.srgb_to_linear_channel(wy.y * 0.5f32 + 0.5f32)
 				let nb = modeler.srgb_to_linear_channel(wy.z * 0.5f32 + 0.5f32)
@@ -1061,6 +1285,7 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 					double_sided: src_mat.double_sided,
 				}
 			} else {
+				// Default "pbr" (unconditionally linear albedo + clearcoat + HDR emissive)
 				let cc = std.f32.clamp(src_mat.clearcoat, 0.0f32, 1.0f32)
 				render.PbrMaterial {
 					albedo: modeler.hex_to_linear_color(src_mat.base_hex, 1.0f32),
@@ -1073,12 +1298,21 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, view: 
 				}
 			}
 
-			pbr.add_draw(render.PbrMeshDraw {
-				mesh_id: part_ids[pi],
-				material: pbr_mat,
-				model: n.world_mat,
-				bounding_radius: brad,
-			})
+			if skin_idx >= 0i32 {
+				let part = rig.skins[skin_idx.to_u64()].parts[pi]
+				let mesh_id = pbr.register_skinned_mesh(render.skinned_mesh_from_gltf_primitive(part.primitive()))
+				let bone = rig.bone(view.debug_bone)
+				pbr.add_skinned_draw(render.SkinnedDraw3D {
+					mesh_id: mesh_id, palette_id: palette_id, material: pbr_mat, model: spatial.Mat4.identity(),
+					posed_center: target, bounding_radius: radius,
+					debug_mode: if view.shading == "bone_weights" { 1u32 } else if view.shading == "bone_id" { 2u32 } else { 0u32 },
+					debug_bone: if bone >= 0i32 { rig.bone_to_skin_joint[bone.to_u64()].to_u32() } else { 0u32 },
+				})
+			} else {
+				pbr.add_draw(render.PbrMeshDraw {
+					mesh_id: part_ids[pi], material: pbr_mat, model: frame.node_world[i], bounding_radius: brad,
+				})
+			}
 		}
 	}
 

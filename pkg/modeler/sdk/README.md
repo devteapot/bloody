@@ -1,6 +1,6 @@
 # Bloody Modeler Python SDK
 
-`bloody_modeler.py` is a zero-dependency Python 3 library that authors declarative `bloody.model/1` 3D assets, drives the native `modeler_native` CLI, and pushes live scenes to Bloody Studio.
+`bloody_modeler.py` is a zero-dependency Python 3 library that authors declarative `bloody.model/2` 3D assets, drives the native `modeler_native` CLI, and pushes live scenes to Bloody Studio.
 
 ## Coordinate system and units
 
@@ -63,6 +63,32 @@ print(res["timings"], res["audit_passed"], res["round_trip_ok"])
 - `m.joint(id, at=(0,0,0), parent=None, kind="hinge", axis=(1,0,0), limits_deg=(-90,90), rot_deg=(0,0,0))`: articulation joint exported to glTF `extras`.
 - `m.between(id, a, b, parent=None, up=None)`: returns `(NodeHandle, length)` with origin at `a` and local `+Y` pointing toward `b`.
 - `m.prototype(name, geometry, material=None, modifiers=None)` and `node.instance(id, prototype, at=..., rot_deg=..., scale=..., material=...)`: shared mesh instancing.
+
+### Rigging and playback
+
+Schema 2 uses the joint node origin as the pivot. Use `promote_to_joint` to keep an existing group's transform and children. A rigid attachment keeps its rest position when you call `bind`.
+
+```python
+m = Model("lever", units="mm")
+paint = m.material("paint", color="#3388EE")
+m.group("Base")
+m.promote_to_joint("Base", kind="fixed")
+m.joint("Axle", at=(0, 40, 0), parent="Base", axis=(0, 0, 1))
+m.box("Arm", (0, 140, 0), (30, 200, 30), paint).bind("Axle")
+m.rig(root="Base")
+m.pose("raised", {"Axle": 30})
+clip = m.clip("lift", duration=1, loop=False)
+clip.key(0, pose="rest", baked=True).key(1, pose="raised", baked=True)
+m.save("lever.json")
+m.render("raised.png", pose="raised")
+m.render("half.png", clip="lift", time=0.5)
+```
+
+Run `modeler_native rig-info lever.json` to inspect joint IDs, parents, limits in radians or meters, deform flags, and validation issues.
+
+For smooth meshes, call `node.skin_explicit(bones, joints, weights)`. Supply one row per evaluated vertex in material part order. Each row has four joint indices into `bones` and four weights. Pad unused slots with zeros. Joints with `deform=False` can move attachments but cannot receive weights.
+
+The SDK also serializes automatic binding modes and sparse clip keys. The evaluator currently accepts explicit weights and baked frames. It reports an error for a mesh that needs automatic binding or a clip without baked frames.
 
 ### Geometry builders
 

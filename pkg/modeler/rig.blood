@@ -1,0 +1,596 @@
+namespace modeler;
+
+pub fn modeler.rig_error(name: str, detail: str) -> modeler.AuditCheck {
+	modeler.AuditCheck { name: name.clone(), passed: false, detail: detail.clone() }
+}
+
+pub struct modeler.ResolvedContact {
+	pub node_idx: u32
+	pub socket_name: str
+	pub heel_socket: str
+	pub toe_socket: str
+	pub windows: Vec<modeler.TimeWindow> = []
+	pub floor_y_m: f32
+	pub flat_foot: bool
+	pub lock: bool
+	pub ik_tip_bone: i32
+}
+
+pub struct modeler.EvaluatedClipMeta {
+	pub name: str
+	pub source_fps: u32
+	pub contacts: Vec<modeler.ResolvedContact> = []
+	pub ik: Vec<modeler.IkSpec> = []
+}
+
+pub struct modeler.EvaluatedRig {
+	pub root_node: i32 = -1i32
+	pub consolidate_rigid: bool = false
+	pub skin_voxel: f32 = 0.0f32
+	pub piston_drivers: Vec<modeler.ResolvedPistonDriver> = []
+	pub bone_to_node: Vec<u32> = []
+	pub node_to_bone: Vec<i32> = []
+	pub skin_joint_to_bone: Vec<u32> = []
+	pub bone_to_skin_joint: Vec<i32> = []
+	pub skeleton: anim.SkeletonAsset
+	pub skin_inv_bind: Vec<spatial.Mat4> = []
+	pub limits: Vec<anim.JointLimit> = []
+	pub rest_world: Vec<spatial.Mat4> = []
+	pub hose_drivers: Vec<modeler.ResolvedHoseDriver> = []
+	pub skins: Vec<modeler.EvaluatedSkin> = []
+	pub clips: Vec<anim.AnimClip> = []
+	pub clip_meta: Vec<modeler.EvaluatedClipMeta> = []
+	pub poses: Vec<modeler.NamedPose> = []
+	pub issues: Vec<modeler.AuditCheck> = []
+}
+
+pub struct modeler.EvaluatedSkin {
+	pub node_idx: u32
+	pub mode: str = "explicit"
+	pub influence_bones: Vec<u32> = []
+	pub parts: Vec<modeler.SkinnedPart> = []
+}
+
+pub struct modeler.SkinnedPart {
+	pub mesh: assets.MeshData
+	pub material_idx: u32
+	pub joints: Vec<assets.JointIndices4> = []
+	pub weights: Vec<spatial.Vec4> = []
+}
+
+pub struct modeler.PoseFrame {
+	pub node_world: Vec<spatial.Mat4> = []
+	pub palette: Vec<spatial.Mat4> = []
+	pub bone_world: Vec<spatial.Mat4> = []
+}
+
+pub struct modeler.NamedPose {
+	pub name: str
+	pub local: Vec<anim.BoneTransform>
+}
+
+@derive(Copy)
+pub struct modeler.Fitting {
+	pub node_idx: u32
+	pub local: spatial.Mat4
+}
+
+pub struct modeler.ResolvedHoseDriver {
+	pub start: modeler.Fitting
+	pub end: modeler.Fitting
+	pub start_tangent: spatial.Vec3
+	pub end_tangent: spatial.Vec3
+	pub helpers: Vec<u32> = []
+	pub helper_anchors: Vec<f32>
+	pub rest_frames: Vec<anim.BoneTransform> = []
+}
+
+pub struct modeler.ResolvedPistonDriver {
+	pub sleeve_bone: u32
+	pub rod_bone: u32
+	pub sleeve_anchor: modeler.Fitting
+	pub rod_anchor: modeler.Fitting
+	pub axis: spatial.Vec3
+}
+
+pub fn modeler.EvaluatedRig.empty() -> modeler.EvaluatedRig {
+	modeler.EvaluatedRig { skeleton: anim.SkeletonAsset.new() }
+}
+
+pub fn modeler.EvaluatedRig.bone(rig: modeler.EvaluatedRig, id: str) -> i32 {
+	for i in 0..rig.skeleton.names.len() {
+		if rig.skeleton.names[i] == id { return i.to_i32() }
+	}
+	-1i32
+}
+
+pub fn modeler.EvaluatedRig.skin_index(rig: modeler.EvaluatedRig, node: u64) -> i32 {
+	for i in 0..rig.skins.len() {
+		if rig.skins[i].node_idx.to_u64() == node { return i.to_i32() }
+	}
+	-1i32
+}
+
+pub fn modeler.resolve_fitting(sc: modeler.EvaluatedScene, id: str) -> Option<modeler.Fitting> {
+	for i in 0..sc.nodes.len() {
+		let node = sc.nodes[i]
+		if node.id == id { return .Some(modeler.Fitting { node_idx: i.to_u32(), local: spatial.Mat4.identity() }) }
+		for sk in node.sockets {
+			if "${node.id}/${sk.name}" == id {
+				return .Some(modeler.Fitting { node_idx: i.to_u32(), local: spatial.Mat4.from_trs(sk.pos, modeler.quat_from_deg_xyz(sk.rot_deg), sk.scale) })
+			}
+		}
+	}
+	.None
+}
+
+priv fn resolve_limit(j: modeler.JointSpec) -> anim.JointLimit {
+	anim.JointLimit {
+		kind: match j.kind {
+			"fixed" => 0u32, "hinge" => 1u32, "ball" => 2u32, "slide" => 3u32, "free" => 4u32, _ => 5u32,
+		},
+		axis: j.axis.normalize(),
+		min: if j.kind == "slide" { j.min } else { modeler.deg_to_rad(j.min_deg) },
+		max: if j.kind == "slide" { j.max } else { modeler.deg_to_rad(j.max_deg) },
+		swing: modeler.deg_to_rad(j.swing_deg),
+		twist_min: modeler.deg_to_rad(j.twist_min_deg),
+		twist_max: modeler.deg_to_rad(j.twist_max_deg),
+		twist_axis: j.twist_axis.normalize(),
+	}
+}
+
+priv fn collect_bones(sc: modeler.EvaluatedScene, root: str, mut rig: modeler.EvaluatedRig) {
+	let seen = Set.new<str>()
+	let order = sc.root_nodes.clone()
+	for i in 0..sc.nodes.len() {
+		let node = sc.nodes[i]
+		rig.rest_world.push(node.world_mat)
+		rig.node_to_bone.push(-1i32)
+		if !seen.insert(node.id.clone()) {
+			rig.issues.push(modeler.rig_error("duplicate_id", "Duplicate node id ${node.id}"))
+		}
+		if node.id == root { rig.root_node = i.to_i32() }
+		let sockets = Set.new<str>()
+		for socket in node.sockets {
+			if !socket.name.is_empty() && !sockets.insert(socket.name.clone()) {
+				rig.issues.push(modeler.rig_error("duplicate_socket", "Duplicate socket ${node.id}/${socket.name}"))
+			}
+		}
+	}
+	if !root.is_empty() && rig.root_node < 0i32 {
+		rig.issues.push(modeler.rig_error("rig_root", "Unknown rig root ${root}"))
+	}
+	for k in 0..sc.nodes.len() {
+		let i = order[k].to_u64()
+		let n = sc.nodes[i]
+		for child in n.children { order.push(child) }
+		let parent = if n.parent_idx < 0i32 { -1i32 } else { rig.node_to_bone[n.parent_idx.to_u64()] }
+		rig.node_to_bone[i] = parent
+		let .Some(j) = n.joint else { continue }
+		let p = i.to_i32()
+		let in_root = false
+		let folded = true
+		while p >= 0i32 {
+			let group = sc.nodes[p.to_u64()]
+			if p == rig.root_node { in_root = true }
+			if p != i.to_i32() && group.joint.is_some() { folded = false }
+			let s = group.local_scale
+			if folded && (s.x <= 0.0f32 || std.f32.abs(s.x - s.y) > 0.00001f32 || std.f32.abs(s.x - s.z) > 0.00001f32) {
+				rig.issues.push(modeler.rig_error("rig_nonuniform_scale_chain", "Use positive uniform scale on ${group.id} above ${n.id}"))
+			}
+			if group.parent_idx < 0i32 && rig.root_node < 0i32 && root.is_empty() {
+				rig.root_node = p
+				in_root = true
+			}
+			p = group.parent_idx
+		}
+		if !in_root { rig.issues.push(modeler.rig_error("rig_root", "Joint ${n.id} lies outside the common root")) }
+		let limit = resolve_limit(j)
+		if limit.kind > 4u32 || j.min_deg > j.max_deg || limit.min > limit.max ||
+			((limit.kind == 1u32 || limit.kind == 3u32) && (limit.min > 0.0f32 || limit.max < 0.0f32 || j.axis.len_sq() < 0.000001f32)) ||
+			(limit.kind == 2u32 && (limit.swing < 0.0f32 || limit.twist_min > 0.0f32 || limit.twist_max < 0.0f32 || j.twist_axis.len_sq() < 0.000001f32)) {
+			rig.issues.push(modeler.rig_error("joint_limits", "Invalid ${j.kind} axis or limits on ${n.id}. Include zero in the range."))
+		}
+		let local = if parent < 0i32 { n.world_mat } else { rig.skeleton.inv_bind[parent.to_u64()].mul(n.world_mat) }
+		let inv = n.world_mat.inverse() ?? spatial.Mat4.identity()
+		let b = rig.skeleton.add_bone(n.id, parent, anim.matrix_trs(local), inv)
+		rig.limits.push(limit)
+		rig.bone_to_node.push(i.to_u32())
+		rig.node_to_bone[i] = b.to_i32()
+		if j.deform {
+			rig.bone_to_skin_joint.push(rig.skin_joint_to_bone.len().to_i32())
+			rig.skin_joint_to_bone.push(b)
+			rig.skin_inv_bind.push(inv)
+		} else { rig.bone_to_skin_joint.push(-1i32) }
+	}
+}
+
+priv fn resolve_hose(sc: modeler.EvaluatedScene, h: modeler.HoseDriverSpec, mut rig: modeler.EvaluatedRig) {
+	let .Some(a) = modeler.resolve_fitting(sc, h.start_node) else {
+		rig.issues.push(modeler.rig_error("hose_driver", "Missing fitting ${h.start_node}"))
+		return ()
+	}
+	let .Some(b) = modeler.resolve_fitting(sc, h.end_node) else {
+		rig.issues.push(modeler.rig_error("hose_driver", "Missing fitting ${h.end_node}"))
+		return ()
+	}
+	if h.helpers.len() != h.helper_anchors.len() || h.helpers.is_empty() || h.start_tangent.len_sq() == 0.0f32 || h.end_tangent.len_sq() == 0.0f32 {
+		rig.issues.push(modeler.rig_error("hose_driver", "Supply two tangents and one anchor per helper on ${h.start_node}"))
+		return ()
+	}
+	let driver = modeler.ResolvedHoseDriver { start: a, end: b, start_tangent: h.start_tangent, end_tangent: h.end_tangent, helper_anchors: h.helper_anchors.clone() }
+	for i in 0..h.helpers.len() {
+		let bone = rig.bone(h.helpers[i])
+		let t = h.helper_anchors[i]
+		if bone < 0i32 || t < 0.0f32 || t > 1.0f32 || (i > 0u64 && t <= h.helper_anchors[i - 1u64]) {
+			rig.issues.push(modeler.rig_error("hose_driver", "Invalid helper ${h.helpers[i]} or anchor ${t}"))
+			return ()
+		}
+		driver.helpers.push(bone.to_u32())
+	}
+	driver.rest_frames = modeler.hose_frames(driver, rig.rest_world[a.node_idx.to_u64()].mul(a.local), rig.rest_world[b.node_idx.to_u64()].mul(b.local))
+	rig.hose_drivers.push(move driver)
+}
+
+priv fn resolve_piston(sc: modeler.EvaluatedScene, p: modeler.PistonDriverSpec, mut rig: modeler.EvaluatedRig) {
+	let sleeve = rig.bone(p.sleeve_bone)
+	let rod = rig.bone(p.rod_bone)
+	if sleeve >= 0i32 && rod >= 0i32 && sleeve != rod && p.axis.len_sq() > 0.0f32 {
+		if modeler.resolve_fitting(sc, p.sleeve_anchor) is .Some(a) {
+			if modeler.resolve_fitting(sc, p.rod_anchor) is .Some(b) {
+				rig.piston_drivers.push(modeler.ResolvedPistonDriver {
+					sleeve_bone: sleeve.to_u32(), rod_bone: rod.to_u32(),
+					sleeve_anchor: a, rod_anchor: b, axis: p.axis.normalize(),
+				})
+				return ()
+			}
+		}
+	}
+	rig.issues.push(modeler.rig_error("piston", "Check ${p.sleeve_bone}, ${p.rod_bone}, ${p.sleeve_anchor}, ${p.rod_anchor} and aim axis"))
+}
+
+priv fn posed_node(rig: modeler.EvaluatedRig, world: [spatial.Mat4], i: u64) -> spatial.Mat4 {
+	let b = rig.node_to_bone[i]
+	if b < 0i32 { return rig.rest_world[i] }
+	if rig.bone_to_node[b.to_u64()].to_u64() == i { return world[b.to_u64()] }
+	world[b.to_u64()].mul(rig.skeleton.inv_bind[b.to_u64()]).mul(rig.rest_world[i])
+}
+
+priv fn fitting_world(rig: modeler.EvaluatedRig, world: [spatial.Mat4], f: modeler.Fitting) -> spatial.Mat4 {
+	posed_node(rig, world, f.node_idx.to_u64()).mul(f.local)
+}
+
+priv fn origin(m: spatial.Mat4) -> spatial.Vec3 {
+	spatial.Vec3.new(m.m[12], m.m[13], m.m[14])
+}
+
+@derive(Copy)
+priv struct Centerline {
+	pub a: spatial.Vec3
+	pub delta: spatial.Vec3
+	pub m0: spatial.Vec3
+	pub m1: spatial.Vec3
+}
+
+priv fn hermite(c: Centerline, t: f32) -> (spatial.Vec3, spatial.Vec3) {
+	let u = 1.0f32 - t
+	let point = c.a.add(c.delta.scale(t*t*(3.0f32 - 2.0f32*t))).add(c.m0.scale(t*u*u)).sub(c.m1.scale(t*t*u))
+	let tangent = c.delta.scale(6.0f32*t*u).add(c.m0.scale(u*(1.0f32 - 3.0f32*t))).add(c.m1.scale(t*(3.0f32*t - 2.0f32)))
+	(point, tangent.normalize())
+}
+
+/// Invert normalized arc length on a sampled polyline, then evaluate the cubic
+/// and its derivative at each anchor. Transport the fitting frame without roll.
+pub fn modeler.hose_frames(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Vec<anim.BoneTransform> {
+	let delta = origin(end).sub(origin(start))
+	let d = delta.len()
+	let c = Centerline {
+		a: origin(start), delta: delta,
+		m0: modeler.xform_dir(start, h.start_tangent).normalize().scale(d),
+		m1: modeler.xform_dir(end, h.end_tangent).normalize().scale(d),
+	}
+	let lengths: Vec<f32> = [0.0f32]
+	let prev = c.a
+	for k in 1..65u64 {
+		let (point, _) = hermite(c, k.to_f32() / 64.0f32)
+		lengths.push(lengths[k - 1u64] + point.sub(prev).len())
+		prev = point
+	}
+	let result: Vec<anim.BoneTransform> = []
+	let rot = spatial.Quat.from_mat4(start)
+	let tangent = c.m0.normalize()
+	let k = 1u64
+	for anchor in h.helper_anchors {
+		let distance = anchor * lengths[64]
+		while k < 64u64 && lengths[k] < distance {
+			let (_, next) = hermite(c, k.to_f32() / 64.0f32)
+			rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
+			tangent = next
+			k += 1u64
+		}
+		let lo = lengths[k - 1u64]
+		let fraction = (distance - lo) / std.f32.max(lengths[k] - lo, 0.000000001f32)
+		let (point, next) = hermite(c, (k.to_f32() - 1.0f32 + fraction) / 64.0f32)
+		let frame = anim.BoneTransform.identity()
+		frame.pos = point
+		frame.rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
+		result.push(frame)
+	}
+	result
+}
+
+priv fn aim_at(m: spatial.Mat4, axis: spatial.Vec3, target: spatial.Vec3) -> spatial.Mat4 {
+	let t = anim.matrix_trs(m)
+	let dir = target.sub(t.pos)
+	if dir.len_sq() < 0.0000000001f32 { return m }
+	t.rot = spatial.Quat.from_rotation_arc(t.rot.rotate_vec3(axis), dir.normalize()).mul(t.rot).normalize()
+	t.to_mat4()
+}
+
+priv fn drive_bones(rig: modeler.EvaluatedRig, local: [anim.BoneTransform], mut world: Vec<spatial.Mat4>) {
+	let driven = Set.new<u64>()
+	for p in rig.piston_drivers {
+		let a = origin(fitting_world(rig, world.view_of(), p.sleeve_anchor))
+		let b = origin(fitting_world(rig, world.view_of(), p.rod_anchor))
+		let s = p.sleeve_bone.to_u64()
+		let r = p.rod_bone.to_u64()
+		world[s] = aim_at(world[s], p.axis, b)
+		world[r] = aim_at(world[r], p.axis, a)
+		let _ = driven.insert(s)
+		let _ = driven.insert(r)
+	}
+	for h in rig.hose_drivers {
+		let rest = h.rest_frames
+		let posed = modeler.hose_frames(h, fitting_world(rig, world.view_of(), h.start), fitting_world(rig, world.view_of(), h.end))
+		for k in 0..h.helpers.len() {
+			let b = h.helpers[k].to_u64()
+			let t = anim.matrix_trs(rig.rest_world[rig.bone_to_node[b].to_u64()])
+			t.pos = posed[k].pos
+			t.rot = posed[k].rot.mul(rest[k].rot.inverse()).mul(t.rot).normalize()
+			world[b] = t.to_mat4()
+			let _ = driven.insert(b)
+		}
+	}
+	// Descendants inherit driven transforms, including non-driven child bones.
+	for b in 0..world.len() {
+		let p = rig.skeleton.parents[b]
+		if p >= 0i32 && !driven.contains(b) { world[b] = world[p.to_u64()].mul(local[b].to_mat4()) }
+	}
+}
+
+pub fn modeler.pose_frame(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, local: [anim.BoneTransform]) -> modeler.PoseFrame {
+	let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local)
+	if !rig.hose_drivers.is_empty() || !rig.piston_drivers.is_empty() { drive_bones(rig, local, mut world) }
+	frame_from_world(sc, rig, move world)
+}
+
+priv fn frame_from_world(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, move world: Vec<spatial.Mat4>) -> modeler.PoseFrame {
+	let frame = modeler.PoseFrame {}
+	for i in 0..sc.nodes.len() {
+		frame.node_world.push(posed_node(rig, world.view_of(), i))
+	}
+	for j in 0..rig.skin_joint_to_bone.len() {
+		frame.palette.push(world[rig.skin_joint_to_bone[j].to_u64()].mul(rig.skin_inv_bind[j]))
+	}
+	frame.bone_world = move world
+	frame
+}
+
+pub fn modeler.PoseFrame.rest(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig) -> modeler.PoseFrame {
+	let frame = modeler.PoseFrame {}
+	for n in sc.nodes { frame.node_world.push(n.world_mat) }
+	for i in rig.bone_to_node { frame.bone_world.push(sc.nodes[i.to_u64()].world_mat) }
+	for _ in rig.skin_joint_to_bone { frame.palette.push(spatial.Mat4.identity()) }
+	frame
+}
+
+pub fn modeler.clip_frame(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, clip: str, t: f32) -> modeler.PoseFrame {
+	for c in rig.clips {
+		if c.name == clip {
+			let local = anim.sample_clip(c, rig.skeleton, t)
+			// Drivers are already baked. Sample their curves exactly as glTF players do.
+			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+			return frame_from_world(sc, rig, move world)
+		}
+	}
+	modeler.PoseFrame.rest(sc, rig)
+}
+
+pub fn modeler.view_frame(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, view: modeler.ViewConfig) -> modeler.PoseFrame {
+	if !view.clip.is_empty() { return modeler.clip_frame(sc, rig, view.clip, view.time) }
+	for pose in rig.poses {
+		if pose.name == view.pose { return modeler.pose_frame(sc, rig, pose.local.view_of()) }
+	}
+	modeler.PoseFrame.rest(sc, rig)
+}
+
+pub fn modeler.skin_positions_cpu(part: modeler.SkinnedPart, palette: [spatial.Mat4]) -> Vec<spatial.Vec3> {
+	let positions: Vec<spatial.Vec3> = []
+	for i in 0..part.mesh.vertices.len() {
+		let v = part.mesh.vertices[i]
+		let p = spatial.Vec3.new(v.px, v.py, v.pz)
+		let j = part.joints[i]
+		let w = part.weights[i]
+		let ids: [u16; 4] = [j.j0, j.j1, j.j2, j.j3]
+		let weights: [f32; 4] = [w.x, w.y, w.z, w.w]
+		let pt = spatial.Vec3 {}
+		for k in 0..4u64 {
+			if weights[k] > 0.0f32 { pt = pt.add(modeler.xform_point(palette[ids[k].to_u64()], p).scale(weights[k])) }
+		}
+		positions.push(pt)
+	}
+	positions
+}
+
+pub fn modeler.world_part(sc: modeler.EvaluatedScene, i: u64, source: modeler.MeshPart) -> modeler.SkinnedPart {
+	let n = sc.nodes[i]
+	let mesh = source.mesh.clone()
+	let normal = (n.world_mat.inverse() ?? spatial.Mat4.identity()).transpose()
+	for v in mut mesh.vertices {
+		let p = modeler.xform_point(n.world_mat, spatial.Vec3.new(v.px, v.py, v.pz))
+		let dir = modeler.xform_dir(normal, spatial.Vec3.new(v.nx, v.ny, v.nz)).normalize()
+		v.px = p.x; v.py = p.y; v.pz = p.z
+		v.nx = dir.x; v.ny = dir.y; v.nz = dir.z
+	}
+	let mat = n.material_idx
+	if !source.material.is_empty() {
+		for k in 0..sc.materials.len() {
+			if sc.materials[k].name == source.material { mat = k.to_u32() }
+		}
+	}
+	modeler.SkinnedPart { mesh: move mesh, material_idx: mat }
+}
+
+pub fn modeler.SkinnedPart.primitive(part: modeler.SkinnedPart) -> assets.GltfPrimitive {
+	assets.GltfPrimitive { mesh: part.mesh.clone(), material: .Some(part.material_idx), joints: part.joints.clone(), weights: part.weights.clone() }
+}
+
+priv fn explicit_vertex(row: [u32], w: spatial.Vec4, candidates: [u32], max_count: u32) -> Option<(assets.JointIndices4, spatial.Vec4)> {
+	if row.len() != 4u64 { return .None }
+	let ids: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+	let values: [f32; 4] = [w.x, w.y, w.z, w.w]
+	for k in 0..4u64 {
+		if values[k] == 0.0f32 { continue }
+		if values[k] < 0.0f32 || !std.f32.is_finite(values[k]) || row[k].to_u64() >= candidates.len() { return .None }
+		ids[k] = candidates[row[k].to_u64()].to_u16()
+		for j in 0..k {
+			if ids[k] == ids[j] {
+				values[j] += values[k]
+				values[k] = 0.0f32
+				break
+			}
+		}
+	}
+	let total = 0.0f32
+	for k in 0..4u64 {
+		for j in (k + 1u64)..4u64 {
+			if values[j] > values[k] {
+				let id = ids[k]; ids[k] = ids[j]; ids[j] = id
+				let value = values[k]; values[k] = values[j]; values[j] = value
+			}
+		}
+		if k >= max_count.to_u64() { values[k] = 0.0f32 }
+		if values[k] == 0.0f32 { ids[k] = 0u16 }
+		total += values[k]
+	}
+	if total <= 0.0f32 || !std.f32.is_finite(total) { return .None }
+	let joints = assets.JointIndices4 { j0: ids[0], j1: ids[1], j2: ids[2], j3: ids[3] }
+	.Some((joints, spatial.Vec4 { x: values[0]/total, y: values[1]/total, z: values[2]/total, w: values[3]/total }))
+}
+
+pub fn modeler.bind_explicit(sc: modeler.EvaluatedScene, i: u64, spec: modeler.SkinSpec, candidates: [u32], mut rig: modeler.EvaluatedRig) {
+	let .Some(mid) = sc.nodes[i].mesh_idx else { return () }
+	let mesh = sc.meshes[mid.to_u64()]
+	if mesh.total_vertices() != spec.explicit_joints.len() || spec.explicit_weights.len() != spec.explicit_joints.len() {
+		rig.issues.push(modeler.rig_error("skin_count", "${sc.nodes[i].id} needs ${mesh.total_vertices()} joint and weight rows"))
+		return ()
+	}
+	let skin = modeler.EvaluatedSkin { node_idx: i.to_u32() }
+	let used = Set.new<u32>()
+	let index = 0u64
+	for source in mesh.parts {
+		let part = modeler.world_part(sc, i, source)
+		for _ in part.mesh.vertices {
+			let .Some(pair) = explicit_vertex(spec.explicit_joints[index].view_of(), spec.explicit_weights[index], candidates, spec.max_influences) else {
+				rig.issues.push(modeler.rig_error("skin_weights", "Invalid influences on ${sc.nodes[i].id} vertex ${index}"))
+				return ()
+			}
+			let (j, w) = pair
+			part.joints.push(j)
+			part.weights.push(w)
+			let ids: [u16; 4] = [j.j0, j.j1, j.j2, j.j3]
+			let weights: [f32; 4] = [w.x, w.y, w.z, w.w]
+			for k in 0..4u64 {
+				if weights[k] <= 0.0f32 { continue }
+				let b = rig.skin_joint_to_bone[ids[k].to_u64()]
+				if used.insert(b) { skin.influence_bones.push(b) }
+			}
+			index += 1u64
+		}
+		skin.parts.push(move part)
+	}
+	rig.skins.push(move skin)
+}
+
+pub struct modeler.SkinBinding {
+	pub node_idx: u32
+	pub spec: modeler.SkinSpec
+	pub candidate_joints: Vec<u32>
+}
+
+priv fn skin_bindings(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig) -> Vec<modeler.SkinBinding> {
+	let result: Vec<modeler.SkinBinding> = []
+	let s = sc.unit_scale
+	for i in 0..doc.nodes.len() {
+		if doc.nodes[i].skin is .Some(spec) {
+			if spec.hose_driver is .Some(h) { resolve_hose(sc, h, mut rig) }
+			for id in spec.bones {
+				let b = rig.bone(id)
+				if b < 0i32 || rig.bone_to_skin_joint[b.to_u64()] < 0i32 {
+					rig.issues.push(modeler.rig_error("skin_bone", "${sc.nodes[i].id} requires deform joint ${id}"))
+				}
+			}
+		}
+		if sc.nodes[i].mesh_idx.is_none() { continue }
+		let owner = i.to_i32()
+		while owner >= 0i32 && doc.nodes[owner.to_u64()].skin.is_none() && sc.nodes[owner.to_u64()].bind_bone.is_empty() {
+			owner = sc.nodes[owner.to_u64()].parent_idx
+		}
+		if owner < 0i32 { continue }
+		let .Some(raw) = doc.nodes[owner.to_u64()].skin else { continue }
+		let spec = raw.clone()
+		if spec.max_influences > 4u32 { spec.max_influences = 4u32 }
+		let candidates: Vec<u32> = []
+		if spec.bones.is_empty() {
+			for j in 0..rig.skin_joint_to_bone.len() { candidates.push(j.to_u32()) }
+		} else {
+			for id in spec.bones {
+				let b = rig.bone(id)
+				if b >= 0i32 && rig.bone_to_skin_joint[b.to_u64()] >= 0i32 { candidates.push(rig.bone_to_skin_joint[b.to_u64()].to_u32()) }
+			}
+			if candidates.len() != spec.bones.len() { continue }
+		}
+		if candidates.is_empty() {
+			rig.issues.push(modeler.rig_error("skin_bone", "No deform joints for ${sc.nodes[i].id}"))
+			continue
+		}
+		spec.max_transfer_dist *= s
+		spec.rigid_start_len *= s
+		spec.rigid_end_len *= s
+		for area in mut spec.regions {
+			let b = rig.bone(area.bone)
+			if b < 0i32 || rig.bone_to_skin_joint[b.to_u64()] < 0i32 {
+				rig.issues.push(modeler.rig_error("skin_region", "Unknown deform joint ${area.bone} in skin region"))
+			}
+			area.pos = area.pos.scale(s)
+			area.radii = area.radii.scale(s)
+			area.b = area.b.scale(s)
+			area.falloff *= s
+		}
+		if spec.path_points.is_empty() {
+			for pt in doc.nodes[i].geometry.path { spec.path_points.push(modeler.xform_point(sc.nodes[i].world_mat, pt.scale(s))) }
+		} else {
+			for pt in mut spec.path_points { pt = pt.scale(s) }
+		}
+		result.push(modeler.SkinBinding { node_idx: i.to_u32(), spec: move spec, candidate_joints: move candidates })
+	}
+	result
+}
+
+pub fn modeler.evaluate_rig(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene) -> modeler.EvaluatedRig {
+	let rig = modeler.EvaluatedRig.empty()
+	rig.issues = sc.issues.clone()
+	rig.consolidate_rigid = doc.rig.consolidate_rigid
+	rig.skin_voxel = doc.rig.skin_voxel * sc.unit_scale
+	collect_bones(sc, doc.rig.root, mut rig)
+	for pair in doc.rig.mirror_pairs {
+		if pair.len() != 2u64 || rig.bone(pair[0]) < 0i32 || rig.bone(pair[1]) < 0i32 {
+			rig.issues.push(modeler.rig_error("mirror_pairs", "Each mirror pair must name two joints"))
+		}
+	}
+	for p in doc.rig.pistons { resolve_piston(sc, p, mut rig) }
+	let bindings = skin_bindings(doc, sc, mut rig)
+	modeler.compute_skin_weights(sc, bindings.view_of(), mut rig)
+	modeler.bake_clips(doc, sc, mut rig)
+	rig
+}

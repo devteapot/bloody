@@ -1,6 +1,6 @@
-"""Zero-dependency Python 3 authoring SDK for Bloody's 3D Modeler (`bloody.model/1`).
+"""Zero-dependency Python 3 authoring SDK for Bloody's 3D Modeler (`bloody.model/2`).
 
-Builds canonical `bloody.model/1` JSON documents matching `pkg/modeler/document.blood`
+Builds canonical `bloody.model/2` JSON documents matching `pkg/modeler/document.blood`
 field-for-field, invokes the native `modeler_native` CLI for validation, auditing,
 headless PBR/diagnostic rendering, contact sheets, and GLB export, and pushes live
 documents over loopback TCP to `modeler_native serve` / Bloody Studio.
@@ -46,6 +46,9 @@ __all__ = [
     "send_studio_command",
     "NodeHandle",
     "Model",
+    "Clip",
+    "hose_driver",
+    "skin_sphere",
 ]
 
 X: str = "x"
@@ -55,6 +58,10 @@ Z: str = "z"
 Vec2Like = Sequence[float]
 Vec3Like = Sequence[float]
 
+
+# ---------------------------------------------------------------------------
+# Coordinate & Vector Helpers
+# ---------------------------------------------------------------------------
 
 
 def _vec2(v: Vec2Like) -> dict[str, float]:
@@ -142,11 +149,16 @@ def _between_transform(
     if abs(_v_dot(ref, up_y)) > 0.96:
         ref = (0.0, 0.0, 1.0) if abs(up_y[2]) < 0.9 else (1.0, 0.0, 0.0)
 
+    # Right-handed frame: right x up_y = fwd (det = +1)
     right = _v_norm(_v_cross(up_y, ref))
     fwd = _v_norm(_v_cross(right, up_y))
     rot_deg = _basis_to_euler_deg_yxz(right, up_y, fwd)
     return (pa, rot_deg, length)
 
+
+# ---------------------------------------------------------------------------
+# 2D Profile Builders (`modeler.Profile2D`)
+# ---------------------------------------------------------------------------
 
 
 def rrect(w: float, h: float, r: float, segs: int = 10) -> dict[str, Any]:
@@ -209,6 +221,10 @@ def polygon(pts: Sequence[Vec2Like], closed: bool = True) -> dict[str, Any]:
         "closed": bool(closed),
     }
 
+
+# ---------------------------------------------------------------------------
+# SDF Primitive Constructors (`modeler.SdfPrim`)
+# ---------------------------------------------------------------------------
 
 
 def sdf_sphere(
@@ -446,6 +462,10 @@ def _normalize_loft_section(sec: Any) -> dict[str, Any]:
     )
 
 
+# ---------------------------------------------------------------------------
+# Binary Discovery & Live TCP JSON-RPC Helpers
+# ---------------------------------------------------------------------------
+
 
 def _resolve_bin(bin_path: str | os.PathLike[str] | None = None) -> str:
     if bin_path is not None:
@@ -453,6 +473,7 @@ def _resolve_bin(bin_path: str | os.PathLike[str] | None = None) -> str:
     env_bin = os.environ.get("BLOODY_MODELER_BIN")
     if env_bin and os.path.isfile(env_bin):
         return env_bin
+    # Walk up from SDK file and CWD looking for target/modeler_native
     sdk_dir = pathlib.Path(__file__).resolve().parent
     candidates = [
         pathlib.Path.cwd() / "target" / "modeler_native",
@@ -478,6 +499,7 @@ def _run_cli_json(cmd: list[str]) -> dict[str, Any]:
         raise RuntimeError(f"modeler_native failed ({proc.returncode}): {msg}")
     if not stdout:
         return {"ok": True}
+    # Parse last JSON line in case of extra logs
     last_line = stdout.splitlines()[-1]
     return json.loads(last_line)
 
@@ -524,6 +546,71 @@ def send_studio_command(
     return json.loads(line)
 
 
+# ---------------------------------------------------------------------------
+# Shared Builder Mixin (Model & NodeHandle)
+# ---------------------------------------------------------------------------
+
+
+def _joint_spec(
+    kind: str = "hinge", axis: Vec3Like = (1, 0, 0),
+    limits_deg: tuple[float, float] = (-90, 90), *, swing_deg: float = 45,
+    twist_deg: tuple[float, float] = (-30, 30), twist_axis: Vec3Like = (0, -1, 0),
+    limits: tuple[float, float] = (0, 0), length: float = 0, deform: bool = True,
+) -> dict[str, Any]:
+    if kind not in {"fixed", "hinge", "ball", "slide", "free"}:
+        raise ValueError(f"Unknown joint kind {kind!r}")
+    return {
+        "kind": kind, "axis": _vec3(axis),
+        "min_deg": float(limits_deg[0]), "max_deg": float(limits_deg[1]),
+        "swing_deg": float(swing_deg), "twist_axis": _vec3(twist_axis),
+        "twist_min_deg": float(twist_deg[0]), "twist_max_deg": float(twist_deg[1]),
+        "min": float(limits[0]), "max": float(limits[1]),
+        "length": float(length), "deform": bool(deform),
+    }
+
+
+def hose_driver(start_node: str, end_node: str, start_tangent: Vec3Like, end_tangent: Vec3Like,
+                helpers: Sequence[str], helper_anchors: Sequence[float]) -> dict[str, Any]:
+    if len(helpers) != len(helper_anchors):
+        raise ValueError("Supply one anchor per hose helper")
+    return {"start_node": start_node, "end_node": end_node, "start_tangent": _vec3(start_tangent),
+            "end_tangent": _vec3(end_tangent), "helpers": list(helpers), "helper_anchors": list(helper_anchors)}
+
+
+def skin_sphere(bone: str, pos: Vec3Like, radii: Vec3Like, falloff: float = 0) -> dict[str, Any]:
+    return {"shape": "sphere", "bone": bone, "pos": _vec3(pos), "radii": _vec3(radii), "falloff": falloff}
+
+
+class Clip:
+    def __init__(self, model: "Model", data: dict[str, Any]) -> None:
+        self._model = model
+        self._data = data
+
+    def key(self, t: float, joints: dict[str, Any] | None = None, *, pose: str = "",
+            ease: str = "", baked: bool = False) -> "Clip":
+        self._data["baked_frames" if baked else "keys"].append(
+            {"t": float(t), "joints": self._model._joint_values(joints or {}), "pose": pose, "ease": ease})
+        return self
+
+    def root_motion(self, travel: Vec3Like, yaw_deg: float = 0, bake: bool = False) -> "Clip":
+        self._data.update(root_motion=_vec3(travel), root_yaw_deg=yaw_deg, bake_root_motion=bake)
+        return self
+
+    def mirror_cycle(self) -> "Clip":
+        self._data["mirror_cycle"] = True
+        return self
+
+    def plant(self, node: str, socket: str, window: tuple[float, float], **options: Any) -> "Clip":
+        self._data.setdefault("contacts", []).append({
+            "node": node, "socket": socket, "windows": [{"from": window[0], "to": window[1]}], **options})
+        return self
+
+    def ik(self, tip: str, targets: Sequence[tuple[float, Vec3Like]],
+           pole: Vec3Like = (0, 0, 1), **options: Any) -> "Clip":
+        self._data.setdefault("ik", []).append({
+            "tip": tip, "pole": _vec3(pole), "targets": [{"t": t, "pos": _vec3(p)} for t, p in targets], **options})
+        return self
+
 
 class _BuilderMixin:
     _model: "Model"
@@ -566,8 +653,7 @@ class _BuilderMixin:
         axis: Vec3Like = (1.0, 0.0, 0.0),
         limits_deg: tuple[float, float] = (-90.0, 90.0),
         rot_deg: Vec3Like = (0.0, 0.0, 0.0),
-        pivot: Vec3Like = (0.0, 0.0, 0.0),
-        name: str | None = None,
+        *, name: str | None = None, **options: Any,
     ) -> "NodeHandle":
         node: dict[str, Any] = {
             "id": str(id),
@@ -575,13 +661,7 @@ class _BuilderMixin:
             "role": "joint",
             "pos": _vec3(at),
             "rot_deg": _vec3(rot_deg),
-            "joint": {
-                "kind": str(kind),
-                "axis": _vec3(axis),
-                "min_deg": float(limits_deg[0]),
-                "max_deg": float(limits_deg[1]),
-                "pivot": _vec3(pivot),
-            },
+            "joint": _joint_spec(kind, axis, limits_deg, **options),
         }
         return self._add_node(node, parent)
 
@@ -1136,6 +1216,10 @@ class _BuilderMixin:
         )
 
 
+# ---------------------------------------------------------------------------
+# NodeHandle (Fluent Modifiers, Sockets, Bone Binding & Child Authoring)
+# ---------------------------------------------------------------------------
+
 
 class NodeHandle(_BuilderMixin):
     """Reference to an authored node supporting child builders and fluent modifiers."""
@@ -1241,14 +1325,42 @@ class NodeHandle(_BuilderMixin):
         })
         return self
 
+    def skin(self, bones: Sequence[str] = (), *, mode: str = "auto", **options: Any) -> "NodeHandle":
+        if mode not in {"auto", "nearest", "path", "transfer", "explicit"}:
+            raise ValueError(f"Unknown skin mode {mode!r}")
+        self._data["skin"] = {"mode": mode, "bones": list(bones), **options}
+        return self
+
+    def skin_explicit(self, bones: Sequence[str], joints: Sequence[Sequence[int]],
+                      weights: Sequence[Sequence[float]], **options: Any) -> "NodeHandle":
+        if len(joints) != len(weights) or any(len(j) != 4 or len(w) != 4 for j, w in zip(joints, weights)):
+            raise ValueError("Supply four joint indices and four weights per vertex")
+        return self.skin(bones, mode="explicit", explicit_joints=[list(row) for row in joints],
+                         explicit_weights=[dict(zip("xyzw", map(float, row))) for row in weights], **options)
+
+    def skin_path(self, bones: Sequence[str], *, path_points: Sequence[Vec3Like] = (),
+                  **options: Any) -> "NodeHandle":
+        return self.skin(bones, mode="path", path_points=[_vec3(p) for p in path_points], **options)
+
+    def skin_transfer(self, hosts: Sequence[str], **options: Any) -> "NodeHandle":
+        return self.skin(mode="transfer", **{"from": list(hosts)}, **options)
+
+    def hose_driver(self, *args: Any, **kwargs: Any) -> "NodeHandle":
+        self._data["skin"]["hose_driver"] = hose_driver(*args, **kwargs)
+        return self
+
     def bind(self, bone_name: str) -> "NodeHandle":
         self._data["bind_bone"] = str(bone_name)
         return self
 
 
+# ---------------------------------------------------------------------------
+# Top-Level Model Document Builder
+# ---------------------------------------------------------------------------
+
 
 class Model(_BuilderMixin):
-    """Declarative `bloody.model/1` 3D model builder and CLI/Studio driver."""
+    """Declarative `bloody.model/2` 3D model builder and CLI/Studio driver."""
 
     def __init__(
         self,
@@ -1265,6 +1377,9 @@ class Model(_BuilderMixin):
         self._materials: list[dict[str, Any]] = []
         self._prototypes: list[dict[str, Any]] = []
         self._nodes: list[dict[str, Any]] = []
+        self._rig: dict[str, Any] = {}
+        self._poses: list[dict[str, Any]] = []
+        self._clips: list[dict[str, Any]] = []
         self._target_height_m: float = float(target_height_m)
         self._sdk_warnings: list[str] = []
         unit_mult = 1000.0 if self.units == "mm" else 1.0
@@ -1381,6 +1496,8 @@ class Model(_BuilderMixin):
         self._prototypes.append(spec)
         return str(name)
 
+    # Audit expectations
+
     def _pair(self, a: Any, b: Any, kind: str, distance: float) -> "Model":
         self._audit["pair_expectations"].append({
             "a": str(getattr(a, "id", a)),
@@ -1404,9 +1521,66 @@ class Model(_BuilderMixin):
         self._audit["floating_allowed"].append(str(getattr(a, "id", a)))
         return self
 
+    def promote_to_joint(self, id: str, **options: Any) -> NodeHandle:
+        for node in self._nodes:
+            if node["id"] == id:
+                node.update(role="joint", joint=_joint_spec(**options))
+                return NodeHandle(self, node)
+        raise KeyError(id)
+
+    def rig(self, root: str = "", **options: Any) -> "Model":
+        self._rig.update(root=root, **options)
+        return self
+
+    def piston(self, sleeve_bone: str, rod_bone: str, sleeve_anchor: str, rod_anchor: str,
+               axis: Vec3Like = (0, 1, 0)) -> "Model":
+        self._rig.setdefault("pistons", []).append({
+            "sleeve_bone": sleeve_bone, "rod_bone": rod_bone, "sleeve_anchor": sleeve_anchor,
+            "rod_anchor": rod_anchor, "axis": _vec3(axis)})
+        return self
+
+    def _joint_values(self, values: dict[str, Any]) -> list[dict[str, Any]]:
+        slides = {n["id"] for n in self._nodes if n.get("joint", {}).get("kind") == "slide"}
+        result = []
+        for name, value in values.items():
+            if isinstance(value, dict):
+                fields = dict(value)
+            elif isinstance(value, (int, float)):
+                fields = {"offset": (value, 0, 0)} if name in slides else {"deg": value}
+            else:
+                fields = {"rot_deg": value}
+            for key in ("rot_deg", "offset"):
+                if key in fields and not isinstance(fields[key], dict):
+                    fields[key] = _vec3(fields[key])
+            result.append({"joint": name, **fields})
+        return result
+
+    def pose(self, name: str, joints: dict[str, Any], *, base: str = "", mirror: bool = False) -> "Model":
+        self._poses.append({"name": name, "joints": self._joint_values(joints), "base": base, "mirror": mirror})
+        return self
+
+    def clip(self, name: str, duration: float = 1, fps: int = 60, loop: bool = True, *,
+             baked_frames: Sequence[dict[str, Any]] = (), **options: Any) -> Clip:
+        if "root_motion" in options:
+            options["root_motion"] = _vec3(options["root_motion"])
+        data = {"name": name, "duration": duration, "fps": fps, "looping": loop,
+                "keys": [], "baked_frames": [], **options}
+        for frame in baked_frames:
+            row = dict(frame)
+            if isinstance(row.get("joints"), dict):
+                row["joints"] = self._joint_values(row["joints"])
+            data["baked_frames"].append(row)
+        self._clips.append(data)
+        return Clip(self, data)
+
+    # Serialization
+
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema_version": 1,
+            "schema_version": 2,
+            "rig": self._rig,
+            "poses": self._poses,
+            "clips": self._clips,
             "name": self.name,
             "units": self.units,
             "materials": self._materials,
@@ -1425,6 +1599,8 @@ class Model(_BuilderMixin):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(self.to_json(indent=indent), encoding="utf-8")
         return out
+
+    # CLI & Studio Execution Helpers
 
     def validate(self, bin_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
         binary = _resolve_bin(bin_path)
@@ -1467,6 +1643,9 @@ class Model(_BuilderMixin):
         out_png: str | os.PathLike[str],
         *,
         view: str = "front_3q",
+        pose: str = "",
+        clip: str = "",
+        time: float = 0,
         azimuth: float | None = None,
         elevation: float | None = None,
         focus: str | None = None,
@@ -1504,6 +1683,10 @@ class Model(_BuilderMixin):
                 cmd.extend(["--size", str(size)])
             else:
                 cmd.extend(["--width", str(int(width)), "--height", str(int(height))])
+            if pose:
+                cmd.extend(["--pose", pose])
+            if clip:
+                cmd.extend(["--clip", clip, "--time", str(time)])
             if azimuth is not None:
                 cmd.extend(["--azimuth", str(float(azimuth))])
             if elevation is not None:

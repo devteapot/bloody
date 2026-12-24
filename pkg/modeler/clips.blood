@@ -1,0 +1,146 @@
+namespace modeler;
+
+priv fn apply_values(values: [modeler.JointValueSpec], scale: f32, mut rig: modeler.EvaluatedRig, mut local: Vec<anim.BoneTransform>) {
+	for v in values {
+		let bone = rig.bone(v.joint)
+		if bone < 0i32 {
+			rig.issues.push(modeler.rig_error("pose_joint", "Unknown joint ${v.joint}"))
+			continue
+		}
+		let b = bone.to_u64()
+		let t = rig.skeleton.rest_poses[b]
+		let limit = rig.limits[b]
+		if limit.kind == 1u32 {
+			t.rot = t.rot.mul(spatial.Quat.from_axis_angle(limit.axis, modeler.deg_to_rad(v.deg)))
+		} else if limit.kind == 3u32 {
+			t.pos = t.pos.add(t.rot.rotate_vec3(limit.axis).scale(v.offset.x * scale))
+		} else if limit.kind == 2u32 || limit.kind == 4u32 {
+			t.rot = t.rot.mul(modeler.quat_from_deg_xyz(v.rot_deg))
+			if limit.kind == 4u32 { t.pos = t.pos.add(v.offset.scale(scale)) }
+		}
+		local[b] = t
+	}
+	anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
+}
+
+priv fn named_local(rig: modeler.EvaluatedRig, name: str) -> Option<Vec<anim.BoneTransform>> {
+	for pose in rig.poses {
+		if pose.name == name { return .Some(pose.local.clone()) }
+	}
+	if name.is_empty() || name == "rest" { return .Some(rig.skeleton.rest_poses.clone()) }
+	.None
+}
+
+priv fn resolve_contacts(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, mut rig: modeler.EvaluatedRig) -> modeler.EvaluatedClipMeta {
+	let meta = modeler.EvaluatedClipMeta { name: spec.name.clone(), source_fps: spec.fps }
+	for task in spec.ik {
+		if modeler.resolve_fitting(sc, task.tip).is_none() {
+			rig.issues.push(modeler.rig_error("ik_tip", "Missing IK tip ${task.tip}"))
+			continue
+		}
+		let ik = task.clone()
+		for target in mut ik.targets { target.pos = target.pos.scale(sc.unit_scale) }
+		meta.ik.push(move ik)
+	}
+	for c in spec.contacts {
+		let .Some(node) = modeler.resolve_fitting(sc, c.node) else {
+			rig.issues.push(modeler.rig_error("contact_node", "Unknown contact node ${c.node}"))
+			continue
+		}
+		if c.socket.is_empty() { rig.issues.push(modeler.rig_error("contact_socket", "Missing contact socket on ${c.node}")) }
+		let sockets: Vec<str> = [c.socket.clone(), c.heel_socket.clone(), c.toe_socket.clone()]
+		for socket in sockets {
+			if !socket.is_empty() && modeler.resolve_fitting(sc, "${c.node}/${socket}").is_none() {
+				rig.issues.push(modeler.rig_error("contact_socket", "Unknown contact socket ${c.node}/${socket}"))
+			}
+		}
+		let tip = rig.bone(c.ik_tip)
+		if !c.ik_tip.is_empty() && tip < 0i32 { rig.issues.push(modeler.rig_error("contact_tip", "Missing IK tip ${c.ik_tip}")) }
+		meta.contacts.push(modeler.ResolvedContact {
+			node_idx: node.node_idx, socket_name: c.socket.clone(), heel_socket: c.heel_socket.clone(), toe_socket: c.toe_socket.clone(),
+			windows: c.windows.clone(), floor_y_m: c.floor_y * sc.unit_scale, flat_foot: c.flat_foot, lock: c.lock, ik_tip_bone: tip,
+		})
+	}
+	meta
+}
+
+/// Direct frame input bypasses interpolation and IK authoring. Store the driven
+/// results in collapsed bone space so players need only the animation tracks.
+priv fn bake_frames(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, mut rig: modeler.EvaluatedRig) {
+	let meta = resolve_contacts(sc, spec, mut rig)
+	if spec.baked_frames.is_empty() || spec.duration <= 0.0f32 || spec.fps == 0u32 || rig.bone_to_node.is_empty() {
+		rig.issues.push(modeler.rig_error("clip_frames", "Clip ${spec.name} requires baked_frames, joints, positive duration and fps"))
+		return ()
+	}
+	let clip = anim.AnimClip {
+		name: spec.name.clone(), duration: spec.duration, looping: spec.looping, tracks: [],
+		root_motion: spec.root_motion.scale(sc.unit_scale), root_yaw_rad: modeler.deg_to_rad(spec.root_yaw_deg),
+		root_motion_baked: spec.bake_root_motion,
+	}
+	for i in 0..rig.bone_to_node.len() { clip.tracks.push(anim.BoneTrack { bone_index: i.to_u32() }) }
+	let previous = -1.0f32
+	for key in spec.baked_frames {
+		if key.t <= previous || key.t < 0.0f32 || key.t > spec.duration {
+			rig.issues.push(modeler.rig_error("clip_time", "Invalid frame time ${key.t} on ${spec.name}"))
+			return ()
+		}
+		previous = key.t
+		let .Some(local) = named_local(rig, key.pose) else {
+			rig.issues.push(modeler.rig_error("clip_pose", "Missing pose ${key.pose} in ${spec.name}"))
+			return ()
+		}
+		apply_values(key.joints.view_of(), sc.unit_scale, mut rig, mut local)
+		if spec.bake_root_motion {
+			let f = key.t / spec.duration
+			let yaw = spatial.Quat.from_axis_angle(spatial.Vec3 { y: 1.0f32 }, f * clip.root_yaw_rad)
+			for i in 0..local.len() {
+				if rig.skeleton.parents[i] >= 0i32 { continue }
+				local[i].pos = yaw.rotate_vec3(local[i].pos).add(clip.root_motion.scale(f))
+				local[i].rot = yaw.mul(local[i].rot)
+			}
+		}
+		let frame = modeler.pose_frame(sc, rig, local.view_of())
+		for i in 0..local.len() {
+			let p = rig.skeleton.parents[i]
+			let w = frame.bone_world[i]
+			let t = anim.matrix_trs(if p < 0i32 { w } else { (frame.bone_world[p.to_u64()].inverse() ?? spatial.Mat4.identity()).mul(w) })
+			clip.tracks[i].translation.times.push(key.t)
+			clip.tracks[i].translation.values.push(t.pos)
+			clip.tracks[i].rotation.times.push(key.t)
+			clip.tracks[i].rotation.values.push(t.rot)
+			clip.tracks[i].scale.times.push(key.t)
+			clip.tracks[i].scale.values.push(t.scale)
+		}
+	}
+	if std.f32.abs(previous - spec.duration) > 0.00001f32 {
+		rig.issues.push(modeler.rig_error("clip_time", "Last frame of ${spec.name} must be at ${spec.duration} s"))
+		return ()
+	}
+	rig.clips.push(move clip)
+	rig.clip_meta.push(move meta)
+}
+
+pub fn modeler.bake_clips(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig) {
+	let resolved = Set.new<str>()
+	for _ in 0..doc.poses.len() {
+		let progress = false
+		for pose in doc.poses {
+			if resolved.contains(pose.name) { continue }
+			let .Some(local) = named_local(rig, pose.base) else { continue }
+			apply_values(pose.joints.view_of(), sc.unit_scale, mut rig, mut local)
+			rig.poses.push(modeler.NamedPose { name: pose.name.clone(), local: move local })
+			let _ = resolved.insert(pose.name.clone())
+			progress = true
+		}
+		if !progress { break }
+	}
+	if rig.poses.len() != doc.poses.len() { rig.issues.push(modeler.rig_error("pose_base", "Duplicate pose, unknown base or inheritance cycle")) }
+	let names = Set.new<str>()
+	for clip in doc.clips {
+		if clip.name.is_empty() || !names.insert(clip.name.clone()) {
+			rig.issues.push(modeler.rig_error("clip_name", "Duplicate or empty clip name '${clip.name}'"))
+			continue
+		}
+		bake_frames(sc, clip, mut rig)
+	}
+}

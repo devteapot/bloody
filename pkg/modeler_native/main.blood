@@ -213,7 +213,7 @@ priv fn load_document_file(path: str) -> Option<modeler.ModelDocument> needs { s
 	}
 	let doc_opt = modeler.ModelDocument.from_json(raw)
 	if doc_opt.is_none() {
-		std.sys.Stdio.eprintln("error: invalid ModelDocument JSON in ${path}")
+		std.sys.Stdio.eprintln("error: invalid ModelDocument JSON in ${path}. Expected schema_version 2 without joint.pivot. Use the joint node origin.")
 	}
 	doc_opt
 }
@@ -252,6 +252,11 @@ priv fn make_bounds_boxes(sc: modeler.EvaluatedScene) -> (modeler_native.BoundsB
 pub fn modeler_native.validate_doc(doc: modeler.ModelDocument) -> modeler_native.ValidateResult {
 	let (errors, warnings) = modeler.validate_document(doc)
 	let sc = modeler.evaluate_document(doc)
+	let rig = modeler.evaluate_rig(doc, sc)
+	for issue in rig.issues {
+		if issue.passed { continue }
+		if issue.severity == "error" { errors.push("${issue.name}: ${issue.detail}") } else { warnings.push(issue.detail.clone()) }
+	}
 	let (bm, bmm) = make_bounds_boxes(sc)
 	modeler_native.ValidateResult {
 		ok: errors.is_empty(),
@@ -285,19 +290,93 @@ priv fn count_gltf_triangles(scene: assets.GltfSceneData) -> u64 {
 	total
 }
 
+priv fn duration(animation: assets.GltfAnimation) -> f32 {
+	let d = 0.0f32
+	for sampler in animation.samplers {
+		for t in sampler.input_times { d = std.f32.max(d, t) }
+	}
+	d
+}
+
+priv fn rig_matches(a: assets.GltfSceneData, b: assets.GltfSceneData) -> bool {
+	if a.skins.len() != b.skins.len() || a.animations.len() != b.animations.len() { return false }
+	if a.nodes.len() != b.nodes.len() { return false }
+	for i in 0..a.nodes.len() {
+		if a.nodes[i].extras_json.contains("\"joint\":") != b.nodes[i].extras_json.contains("\"joint\":") { return false }
+	}
+	for i in 0..a.skins.len() {
+		if a.skins[i].joints.len() != b.skins[i].joints.len() { return false }
+		for k in 0..a.skins[i].joints.len() {
+			if a.skins[i].joints[k] != b.skins[i].joints[k] { return false }
+		}
+	}
+	for i in 0..a.animations.len() {
+		let src = a.animations[i]
+		let dst = b.animations[i]
+		if src.name != dst.name || src.channels.len() != dst.channels.len() || std.f32.abs(duration(src) - duration(dst)) > 0.00001f32 { return false }
+	}
+	true
+}
+
+priv fn rig_failed(rig: modeler.EvaluatedRig) -> bool needs { std.sys.Stdio } {
+	let failed = false
+	for issue in rig.issues {
+		if !issue.passed && issue.severity == "error" {
+			std.sys.Stdio.eprintln("${issue.name}: ${issue.detail}")
+			failed = true
+		}
+	}
+	failed
+}
+
+@derive(std.Json)
+priv struct RigInfo {
+	pub joint_count: u64
+	pub joints: Vec<str>
+	pub parents: Vec<i32>
+	pub limits: Vec<anim.JointLimit>
+	pub deform: Vec<bool> = []
+	pub skin_nodes: Vec<str> = []
+	pub skin_modes: Vec<str> = []
+	pub skin_joint_to_bone: Vec<u32>
+	pub clips: u64
+	pub issues: Vec<modeler.AuditCheck>
+}
+
+priv fn cmd_rig_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+	if args.len() < 2u64 { std.sys.Stdio.eprintln("usage: modeler_native rig-info <model.json>"); return 2u8 }
+	let .Some(doc) = load_document_file(args[1]) else { return 1u8 }
+	let sc = modeler.evaluate_document(doc)
+	let rig = modeler.evaluate_rig(doc, sc)
+	let summary = RigInfo {
+		joint_count: rig.bone_to_node.len(), joints: rig.skeleton.names.clone(),
+		parents: rig.skeleton.parents.clone(), limits: rig.limits.clone(),
+		skin_joint_to_bone: rig.skin_joint_to_bone.clone(), clips: rig.clips.len(), issues: rig.issues.clone(),
+	}
+	for j in rig.bone_to_skin_joint { summary.deform.push(j >= 0i32) }
+	for node in doc.nodes {
+		if node.skin is .Some(spec) {
+			summary.skin_nodes.push(node.id.clone())
+			summary.skin_modes.push(spec.mode.clone())
+		}
+	}
+	std.sys.Stdio.write_out("${std.json.encode(summary)}\n")?
+	if rig_failed(rig) { 1u8 } else { 0u8 }
+}
 pub fn modeler_native.export_glb_verified(
 	sc: modeler.EvaluatedScene,
+	rig: modeler.EvaluatedRig,
 	verify: bool,
 	out_path: str,
 ) -> (Vec<u8>, modeler_native.ExportResult) {
-	let gltf = sc.to_gltf_scene_data()
+	let gltf = sc.to_gltf_scene_data(rig)
 	let orig_nodes = gltf.nodes.len()
 	let orig_meshes = gltf.meshes.len()
 	let orig_mats = gltf.materials.len()
 	let orig_tris = count_gltf_triangles(gltf)
 
 	let glb = assets.encode_glb_scene(gltf)
-	let rt_ok = true
+	let rt_ok = !glb.is_empty()
 	if verify {
 		rt_ok = match assets.decode_gltf_scene(glb.view_of()) {
 			.Some(rt) => {
@@ -306,13 +385,14 @@ pub fn modeler_native.export_glb_verified(
 					&& rt.meshes.len() == orig_meshes
 					&& rt.materials.len() == orig_mats
 					&& rt_tris == orig_tris
+					&& rig_matches(gltf, rt)
 			}
 			.None => false,
 		}
 	}
 
 	let res = modeler_native.ExportResult {
-		ok: !verify || rt_ok,
+		ok: rt_ok,
 		out: out_path.clone(),
 		bytes: glb.len(),
 		nodes: orig_nodes,
@@ -396,6 +476,7 @@ priv fn make_audit_summary(rep: modeler.AuditReport, out_path: str) -> modeler_n
 priv fn render_scene_view_png(
 	mut cache: render.GpuCache,
 	sc: modeler.EvaluatedScene,
+	rig: modeler.EvaluatedRig,
 	view: modeler.ViewConfig,
 	width: u32,
 	height: u32,
@@ -405,7 +486,7 @@ priv fn render_scene_view_png(
 	if width > 0u32 && height > 0u32 {
 		v.aspect = width.to_f32() / height.to_f32()
 	}
-	let pbr = sc.build_pbr_scene(v)
+	let pbr = sc.build_pbr_scene(rig, v, modeler.view_frame(sc, rig, v))
 	let rgba = render.render_pbr_offscreen_ssaa(mut cache, pbr, width, height, ssaa)?
 	render.encode_png_rgba8(width, height, rgba.view_of())
 }
@@ -439,7 +520,8 @@ priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
 	}
 	let .Some(doc) = load_document_file(model_path) else { return 1u8 }
 	let sc = modeler.evaluate_document(doc)
-	let rep = modeler.audit_scene(sc)
+	let rig = modeler.evaluate_rig(doc, sc)
+	let rep = modeler.audit_scene_with_rig(sc, rig)
 	if !out_path.is_empty() {
 		ensure_parent_dir(out_path)?
 		std.sys.Fs.write(out_path, std.bytes.of_str(rep.to_json()))?
@@ -475,16 +557,20 @@ priv fn cmd_export(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
 	}
 	let .Some(doc) = load_document_file(model_path) else { return 1u8 }
 	let sc = modeler.evaluate_document(doc)
-	let (glb, res) = modeler_native.export_glb_verified(sc, verify, out_path)
-	ensure_parent_dir(out_path)?
-	std.sys.Fs.write(out_path, glb)?
+	let rig = modeler.evaluate_rig(doc, sc)
+	if rig_failed(rig) { return 1u8 }
+	let (glb, res) = modeler_native.export_glb_verified(sc, rig, verify, out_path)
+	if res.ok {
+		ensure_parent_dir(out_path)?
+		std.sys.Fs.write(out_path, glb)?
+	}
 	std.sys.Stdio.write_out("${std.json.encode(res)}\n")?
 	if res.ok { 0u8 } else { 1u8 }
 }
 
 priv fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, gpu_native.NativeShim } fails { std.sys.IoError, gpu_api.Error } {
 	if args.len() < 2u64 {
-		std.sys.Stdio.eprintln("usage: modeler_native render <model.json> --out <out.png> [--view ...] [--azimuth <deg>] [--elevation <deg>] [--focus <id>] [--others show|ghost|hide] [--mode pbr|clay|normals|part_id] [--ortho|--persp] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--no-cyclorama]")
+		std.sys.Stdio.eprintln("usage: modeler_native render <model.json> --out <out.png> [--pose <name> | --clip <name> --time <s>] [--view ...] [--azimuth <deg>] [--elevation <deg>] [--focus <id>] [--others show|ghost|hide] [--mode pbr|clay|normals|part_id] [--ortho|--persp] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--no-cyclorama]")
 		return 2u8
 	}
 	let model_path = args[1u64].clone()
@@ -518,6 +604,16 @@ priv fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
 				custom_el = v
 				has_custom_el = true
 			}
+			i += 2u64
+		} else if a == "--pose" && i + 1u64 < args.len() {
+			view.pose = args[i + 1u64].clone()
+			i += 2u64
+		} else if a == "--clip" && i + 1u64 < args.len() {
+			view.clip = args[i + 1u64].clone()
+			i += 2u64
+		} else if a == "--time" && i + 1u64 < args.len() {
+			let .Some(time) = parse_f32_opt(args[i + 1u64]) else { std.sys.Stdio.eprintln("Invalid --time"); return 2u8 }
+			view.time = time
 			i += 2u64
 		} else if a == "--focus" && i + 1u64 < args.len() {
 			view.focus_node = args[i + 1u64].clone()
@@ -577,7 +673,17 @@ priv fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
 
 	let .Some(doc) = load_document_file(model_path) else { return 1u8 }
 	let sc = modeler.evaluate_document(doc)
+	let rig = modeler.evaluate_rig(doc, sc)
 
+	if rig_failed(rig) { return 1u8 }
+	let valid_pose = view.pose.is_empty() || view.pose == "rest"
+	let valid_clip = view.clip.is_empty()
+	for pose in rig.poses { if pose.name == view.pose { valid_pose = true } }
+	for clip in rig.clips { if clip.name == view.clip { valid_clip = true } }
+	if !valid_pose || !valid_clip || (!view.pose.is_empty() && !view.clip.is_empty()) {
+		std.sys.Stdio.eprintln("Specify one existing --pose or --clip")
+		return 2u8
+	}
 	let t_render = std.time.Timer.start()
 	let dev = gpu_native.device_init(false)?
 	defer gpu_native.device_shutdown(dev)
@@ -585,7 +691,7 @@ priv fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
 	let png = provide { gpu_native.Gpu.Native(dev) } {
 		let cache = render.GpuCache.init()?
 		defer render.GpuCache.destroy(move cache)
-		render_scene_view_png(mut cache, sc, view, width, height, ssaa)?
+		render_scene_view_png(mut cache, sc, rig, view, width, height, ssaa)?
 	}
 	let render_ms = t_render.elapsed_ms()
 	let wgpu_errs = gpu_native.device_error_count(dev)
@@ -701,6 +807,8 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	let t_eval = std.time.Timer.start()
 	let .Some(doc) = load_document_file(model_path) else { return 1u8 }
 	let sc = modeler.evaluate_document(doc)
+	let rig = modeler.evaluate_rig(doc, sc)
+	if rig_failed(rig) { return 1u8 }
 	let eval_ms = t_eval.elapsed_ms()
 
 	let audit_ms: u64 = 0u64
@@ -708,7 +816,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	let audit_path = ""
 	if do_audit {
 		let t_aud = std.time.Timer.start()
-		let rep = modeler.audit_scene(sc)
+		let rep = modeler.audit_scene_with_rig(sc, rig)
 		audit_passed = .Some(rep.passed)
 		audit_path = std.path.join(out_dir, "audit.json")
 		std.sys.Fs.write(audit_path, std.bytes.of_str(rep.to_json()))?
@@ -723,15 +831,15 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	if !export_name.is_empty() {
 		let t_exp = std.time.Timer.start()
 		glb_path = if export_name.contains("/") { export_name.clone() } else { std.path.join(out_dir, export_name) }
-		let (glb, exp_res) = modeler_native.export_glb_verified(sc, verify, glb_path)
-		ensure_parent_dir(glb_path)?
-		std.sys.Fs.write(glb_path, glb)?
+		let (glb, exp_res) = modeler_native.export_glb_verified(sc, rig, verify, glb_path)
+		export_ok = exp_res.ok
+		if export_ok {
+			ensure_parent_dir(glb_path)?
+			std.sys.Fs.write(glb_path, glb)?
+		}
 		glb_bytes = exp_res.bytes
 		if verify {
 			round_trip_ok = .Some(exp_res.round_trip_ok)
-			if !exp_res.round_trip_ok {
-				export_ok = false
-			}
 		}
 		export_ms = t_exp.elapsed_ms()
 	}
@@ -766,7 +874,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 				let vname = view_list[vi]
 				let vc = base_view.clone()
 				vc.preset = vname.clone()
-				let png = render_scene_view_png(mut cache, sc, vc, width, height, ssaa)?
+				let png = render_scene_view_png(mut cache, sc, rig, vc, width, height, ssaa)?
 				let out_file = std.path.join(out_dir, "${vname}.png")
 				std.sys.Fs.write(out_file, png)?
 				renders.push(out_file)
@@ -785,7 +893,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 					sv.shading = modes[ti].clone()
 					sv.ortho = true
 					sv.aspect = cell_aspect
-					let pbr = sc.build_pbr_scene(sv)
+					let pbr = sc.build_pbr_scene(rig, sv, modeler.view_frame(sc, rig, sv))
 					let rgba = render.render_pbr_offscreen_ssaa(mut cache, pbr, cell_w, cell_h, ssaa)?
 					tiles.push(move rgba)
 				}
@@ -940,7 +1048,7 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-	std.sys.Stdio.write_out("usage: modeler_native <subcommand> [options]\n  validate <model.json>\n  audit    <model.json> [--out <report.json>]\n  export   <model.json> --out <out.glb> [--verify]\n  render   <model.json> --out <out.png> [--view front_3q|back_3q|front|side|back|top] [--azimuth <deg>] [--elevation <deg>] [--focus <node_id>] [--others show|ghost|hide] [--mode pbr|clay|normals|part_id] [--ortho|--persp] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--no-cyclorama]\n  build    <model.json> --out-dir <dir> [--views front_3q,back_3q,side,front] [--sheet] [--export <name.glb>] [--verify] [--audit] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--ortho|--persp] [--mode pbr|clay|normals|part_id] [--focus <node_id>] [--others show|ghost|hide] [--no-cyclorama]\n  serve    [<model.json>] [--port 7744] [--width 800] [--height 600] [--ssaa 1]\n")?
+	std.sys.Stdio.write_out("usage: modeler_native <subcommand> [options]\n  validate <model.json>\n  rig-info <model.json>\n  audit    <model.json> [--out <report.json>]\n  export   <model.json> --out <out.glb> [--verify]\n  render   <model.json> --out <out.png> [--pose <name> | --clip <name> --time <s>] [--view front_3q|back_3q|front|side|back|top] [--azimuth <deg>] [--elevation <deg>] [--focus <node_id>] [--others show|ghost|hide] [--mode pbr|clay|normals|part_id] [--ortho|--persp] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--no-cyclorama]\n  build    <model.json> --out-dir <dir> [--views front_3q,back_3q,side,front] [--sheet] [--export <name.glb>] [--verify] [--audit] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--ortho|--persp] [--mode pbr|clay|normals|part_id] [--focus <node_id>] [--others show|ghost|hide] [--no-cyclorama]\n  serve    [<model.json>] [--port 7744] [--width 800] [--height 600] [--ssaa 1]\n")?
 }
 
 pub fn modeler_native.main() -> u8 {
@@ -958,7 +1066,9 @@ pub fn modeler_native.main() -> u8 {
 			}
 			let cmd = args[0u64]
 			try {
-				if cmd == "validate" {
+				if cmd == "rig-info" {
+					cmd_rig_info(args)?
+				} else if cmd == "validate" {
 					cmd_validate(args)?
 				} else if cmd == "audit" {
 					cmd_audit(args)?
