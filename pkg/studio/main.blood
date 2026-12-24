@@ -107,20 +107,21 @@ priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32) needs { std
 							ref_idx: m_idx,
 						})
 					}
-					if sc.animations.is_empty() { continue }
-					let rig = anim.rig_from_gltf(sc)
-					let first_clip = st.anim_ws.clips.len()
-					studio.register_gltf_clips(mut st.anim_ws, rig, ent.name)
-					for ai in 0u64..rig.clips.len() {
-						let clip_idx = first_clip + ai
+					if sc.animations.is_empty() && sc.skins.is_empty() { continue }
+					let first = st.anim_ws.assets.len()
+					if !studio.register_gltf_rig(mut st.anim_ws, move sc, ent.name) { continue }
+					for index in first..st.anim_ws.assets.len() {
+						let (si, ci) = st.anim_ws.assets[index]
+						let source = st.anim_ws.sources[si]
+						let rest = source.rig.clips.is_empty()
 						st.assets_ws.items.push(studio.AssetItem {
-							name: st.anim_ws.clips[clip_idx].name.clone(),
+							name: if rest { ent.name.clone() } else { source.rig.clips[ci].name.clone() },
 							path: full.clone(),
 							category: studio.ASSET_CAT_ANIMATIONS,
-							format: "GLTF",
-							metrics: "${sc.animations[ai].channels.len()} ch",
+							format: if low.ends_with(".glb") { "GLB" } else { "GLTF" },
+							metrics: if rest { "Rest pose" } else { "${source.rig.clips[ci].tracks.len()} tracks" },
 							status: "disk",
-							ref_idx: clip_idx,
+							ref_idx: index,
 						})
 					}
 				}
@@ -243,7 +244,11 @@ priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32) needs { std
 
 priv fn scan_assets_dir(mut st: studio.State) needs { std.sys.Fs, platform_native.WindowShim } {
 	if !st.assets_dir.is_empty() {
+		let first = st.anim_ws.sources.len()
 		scan_dir_entries(mut st, st.assets_dir.clone(), 0u32)
+		if !st.assets_ws.rescan_requested && first < st.anim_ws.sources.len() {
+			studio.select_anim_source(mut st.anim_ws, first, 0u64)
+		}
 	}
 	st.assets_ws.rescan_requested = false
 }
@@ -253,7 +258,7 @@ priv fn sync_workspace_gpu_previews(
 	mut win: ui.Window,
 	mut cache: render.GpuCache,
 ) needs { ui.WindowHost, gpu_api.Gpu } fails { gpu_api.Error } {
-	if st.active_workspace == studio.WS_ANIMATION && st.anim_ws.dirty {
+	if st.active_workspace == studio.WS_ANIMATION && st.anim_ws.dirty && !st.anim_ws.live && st.anim_ws.shading != "skeleton" && st.anim_ws.active_set < st.anim_ws.sources.len() {
 		let scene = studio.build_anim_preview_scene(st.anim_ws)
 		let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 736u32, 414u32)?
 		st.anim_ws.preview_image = win.replace_image(st.anim_ws.preview_image, rgba.view_of(), 736u64, 414u64)
@@ -332,6 +337,7 @@ priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalo
 	st.assets_ws.items = local_items
 	st.assets_ws.audio_clips = local_clips
 	for entry in cat.entries {
+		if entry.id == "modeler.animation" { continue }
 		if st.assets_ws.items.any({ item => item.name == entry.name || (!entry.path.is_empty() && item.path == entry.path) }) { continue }
 		let category = media_kind_to_asset_cat(entry.kind)
 		let metrics = if entry.width > 0u32 && entry.height > 0u32 {
@@ -378,6 +384,137 @@ priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalo
 		if st.assets_ws.items[i].name == selected.0 && st.assets_ws.items[i].path == selected.1 { st.assets_ws.selected_item = i }
 	}
 	st.assets_ws.preview_dirty = true
+}
+
+@derive(std.Json)
+priv struct AnimationMetadata {
+	pub names: Vec<str>
+	pub parents: Vec<i32>
+	pub rest: Vec<anim.BoneTransform>
+	pub clips: Vec<anim.AnimClip>
+	pub poses: Vec<str>
+	pub transforms: Vec<Vec<anim.BoneTransform>>
+}
+
+@derive(std.Json)
+priv struct AnimationTransport {
+	pub version: u64
+	pub playing: bool
+	pub speed: f32
+	pub pose: str
+	pub clip: str
+	pub time: f32
+	pub shading: str
+	pub debug_bone: str
+	pub overlay: str
+}
+
+priv fn sync_animation_media(mut aw: studio.AnimWorkspaceState, entry: assets.MediaAssetEntry) {
+	if entry.tags.len() != 2u64 { return () }
+	let state = try { std.json.decode<AnimationTransport>(entry.tags[0])? } catch { std.json.Bad { .. } => return () }
+	if state.version != aw.live_version {
+		let data = try { std.json.decode<AnimationMetadata>(entry.tags[1])? } catch { std.json.Bad { .. } => return () }
+		let n = data.names.len()
+		if n == 0u64 || data.parents.len() != n || data.rest.len() != n || data.poses.len() != data.transforms.len() { return () }
+		for local in data.transforms { if local.len() != n { return () } }
+		let sk = anim.SkeletonAsset.new()
+		for i in 0..n {
+			if data.parents[i] >= i.to_i32() { return () }
+			let _ = sk.add_bone(data.names[i], data.parents[i], data.rest[i], spatial.Mat4.identity())
+		}
+		let source = studio.AnimSource {
+			name: entry.name.clone(), scene: assets.GltfSceneData {}, live: true,
+			rig: anim.GltfRig { skeleton: move sk, clips: move data.clips }, camera: render.Camera3D.default(),
+			poses: move data.poses, transforms: move data.transforms,
+		}
+		let index = aw.sources.len()
+		for i in 0..aw.sources.len() { if aw.sources[i].live { index = i; break } }
+		if index == aw.sources.len() { aw.sources.push(move source) } else { aw.sources[index] = move source }
+		aw.live_version = state.version
+		studio.select_anim_source(mut aw, index, 0u64)
+	}
+	if !aw.live || aw.scrubbing { return () }
+	aw.selected_clip = aw.clips.len()
+	for i in 0..aw.clips.len() {
+		if aw.clips[i].name == state.clip { aw.selected_clip = i; aw.looping = aw.clips[i].looping; break }
+	}
+	for i in 0..aw.skeleton.names.len() {
+		if aw.skeleton.names[i] == state.debug_bone { aw.selected_bone = i; break }
+	}
+	aw.playing = state.playing && aw.selected_clip < aw.clips.len()
+	aw.speed = state.speed
+	aw.playhead_sec = state.time
+	aw.pose = if state.pose.is_empty() && state.clip.is_empty() { "rest" } else { state.pose.clone() }
+	aw.shading = state.shading.clone()
+	aw.overlay = state.overlay.clone()
+	studio.eval_animation_pose(mut aw)
+}
+
+priv fn sync_animation_contribution(mut aw: studio.AnimWorkspaceState, c: agent.StudioContribution) {
+	for widget in c.widgets {
+		if widget is .PreviewImage { image_key, width, height, .. } {
+			if image_key == "modeler.viewport" && width > 0u32 && height > 0u32 {
+				aw.live_aspect = width.to_f32() / height.to_f32()
+			}
+		}
+	}
+	for entry in c.media_entries {
+		if entry.id == "modeler.animation" { sync_animation_media(mut aw, entry); return () }
+	}
+	if aw.live_version != 0u64 {
+		aw.live_version = 0u64
+		for i in 0..aw.sources.len() {
+			if !aw.sources[i].live { continue }
+			let last = aw.sources.len() - 1u64
+			let _ = aw.sources.swap_remove(i) catch { std.NotFound { .. } => return () }
+			for k in 0..aw.assets.len() {
+				let (si, ci) = aw.assets[k]
+				if si == last { aw.assets[k] = (i, ci) }
+			}
+			if aw.live {
+				studio.unload_anim_source(mut aw)
+			} else if aw.active_set == last { aw.active_set = i }
+			break
+		}
+	}
+}
+
+priv fn animation_rpc(aw: studio.AnimWorkspaceState, msg: studio.Msg) -> Option<agent.StudioEvent> {
+	if !aw.live { return .None }
+	let id = match msg {
+		.AnimSelectClip { .. } => "set_clip",
+		.AnimTogglePlay => "set_clip",
+		.AnimSetSpeed { .. } => "set_clip",
+		.AnimSelectBone { .. } => "set_shading",
+		.AnimJumpKey { .. } => "scrub",
+		.AnimStepFrame { .. } => "scrub",
+		.AnimScrubStart { .. } => "scrub",
+		.AnimScrub { .. } => "scrub",
+		.AnimResetTime => "scrub",
+		.PluginWidgetChanged { plugin_id, widget_id, .. } => {
+			if plugin_id != "studio.animation" { return .None }
+			if widget_id == "source" { if aw.pose.is_empty() { "set_clip" } else { "set_pose" } }
+			else { widget_id.clone() }
+		}
+		_ => return .None,
+	}
+	let params = if id == "set_pose" {
+		"{\"pose\":${std.json.encode(aw.pose)}}"
+	} else if id == "set_shading" {
+		let bone = if aw.selected_bone < aw.skeleton.names.len() { aw.skeleton.names[aw.selected_bone].clone() } else { "" }
+		"{\"mode\":${std.json.encode(aw.shading)},\"bone\":${std.json.encode(bone)}}"
+	} else if id == "set_overlay" {
+		let skeleton = aw.overlay == "skeleton"
+		let axes = aw.overlay == "axes"
+		"{\"skeleton\":${skeleton},\"axes\":${axes}}"
+	} else if aw.selected_clip >= aw.clips.len() { return .None }
+	else if id == "set_clip" {
+		let name = std.json.encode(aw.clips[aw.selected_clip].name)
+		"{\"clip\":${name},\"time\":${aw.playhead_sec},\"playing\":${aw.playing},\"speed\":${aw.speed}}"
+	} else if id == "scrub" {
+		"{\"time\":${aw.playhead_sec}}"
+	} else { return .None }
+	.Some(agent.StudioEvent.Command { command_id: id, params_json: params })
 }
 
 priv fn decode_picture(format: str, width: u32, height: u32, data_b64: str) -> Option<assets.TextureData> needs { platform_native.WindowShim } {
@@ -774,7 +911,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									st.anim_ws.clips.view_of(),
 									st.anim_ws.selected_clip,
 									st.anim_ws.playhead_sec,
-									anim.PlaybackState.Playing,
+									if st.anim_ws.playing { anim.PlaybackState.Playing } else { anim.PlaybackState.Paused },
 									st.anim_ws.speed,
 									false,
 								),
@@ -922,4 +1059,50 @@ test "parse_cli handles help, valid demo/attach args, and rejects unknown flags"
 		plugin_ws_id: "",
 		assets_dir: "",
 	})
+}
+
+test "attached animation uses the served rig and sends playback, pose, shading and overlay commands" {
+	let st = studio.State.new("local", "Attached")
+	let rig = anim.rig_from_gltf(assets.reordered_skin_fixture())
+	let data = AnimationMetadata {
+		names: rig.skeleton.names.clone(), parents: rig.skeleton.parents.clone(),
+		rest: rig.skeleton.rest_poses.clone(), clips: rig.clips.clone(),
+		poses: ["neutral"], transforms: [rig.skeleton.rest_poses.clone()],
+	}
+	let state = AnimationTransport {
+		version: 1u64, playing: true, speed: 0.5f32, pose: "", clip: "Slide", time: 0.25f32,
+		shading: "bone_weights", debug_bone: "Tip", overlay: "axes",
+	}
+	let c = agent.StudioContribution {
+		id: "bloody.modeler", name: "3D Modeler",
+		media_entries: [assets.MediaAssetEntry {
+			id: "modeler.animation", name: "Live rig", tags: [std.json.encode(state), std.json.encode(data)],
+		}],
+	}
+	sync_animation_contribution(mut st.anim_ws, c)
+	assert(st.anim_ws.live && st.anim_ws.playing && st.anim_ws.speed == 0.5f32)
+	assert(st.anim_ws.selected_bone == 3u64 && st.anim_ws.world_mats[3].m[12] == 0.25f32)
+	assert(st.anim_ws.overlay == "axes" && st.anim_ws.shading == "bone_weights")
+	let messages: Vec<studio.Msg> = [
+		.AnimTogglePlay, .AnimScrubStart { frac: 0.25f32 }, .AnimSelectBone { idx: 1u64 },
+		.PluginWidgetChanged { plugin_id: "studio.animation", widget_id: "set_overlay", value_json: "\"skeleton\"" },
+		.PluginWidgetChanged { plugin_id: "studio.animation", widget_id: "set_pose", value_json: "\"neutral\"" },
+	]
+	let commands: Vec<str> = ["set_clip", "scrub", "set_shading", "set_overlay", "set_pose"]
+	let expected: Vec<str> = [
+		"{\"clip\":\"Slide\",\"time\":0.25,\"playing\":false,\"speed\":0.5}",
+		"{\"time\":0.125}", "{\"mode\":\"bone_weights\",\"bone\":\"Base\"}",
+		"{\"skeleton\":true,\"axes\":false}", "{\"pose\":\"neutral\"}",
+	]
+	for i in 0..messages.len() {
+		assert(studio.handle_workspace_msg(mut st, messages[i].clone()))
+		let .Some(ev) = animation_rpc(st.anim_ws, messages[i]) else { assert(false); return () }
+		let .Command { command_id, params_json } = ev else { assert(false); return () }
+		assert(command_id == commands[i] && params_json == expected[i])
+	}
+	assert(st.anim_ws.pose == "neutral" && st.anim_ws.world_mats[3].m[12] == 0.0f32)
+	c.media_entries = []
+	sync_animation_contribution(mut st.anim_ws, c)
+	assert(!st.anim_ws.live && st.anim_ws.skeleton.names.is_empty())
+	assert(animation_rpc(st.anim_ws, .AnimTogglePlay).is_none())
 }
