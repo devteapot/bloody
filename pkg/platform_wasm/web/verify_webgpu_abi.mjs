@@ -1,6 +1,5 @@
-// Strict Node.js verification of the unified Gpu.Wasm WebGPU pull-ABI executor.
-// Loads a compiled wasm_smoke.wasm, asserts 0 Wasm imports, executes `run_unified_3d_compute_frame()`,
-// and validates every WebGPU API call against a strict mock GPUDevice.
+// Check that wasm_smoke has no host imports and that the ECS pool matches serial execution.
+// Validate the WebGPU commands against a strict mock GPUDevice.
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -337,8 +336,8 @@ const instance = new WebAssembly.Instance(wasmMod, {});
 const exp = instance.exports;
 if (typeof exp.__wasm_call_ctors === "function") exp.__wasm_call_ctors();
 
-// 2. Verify existing smoke export `tick_add` still works
-assert.equal(exp.tick_add(19, 23) | 0, 42, "tick_add(19, 23) must return 42");
+// 2. Blood runs PoolTasks inline on wasm32, without pthread imports.
+assert.equal(exp.verify_ecs_pool(), 1, "the single-threaded ECS pool must match serial integration");
 
 // 3. Execute unified 3D + shadow + bind-group + compute frame from Wasm
 const ok = exp.run_unified_3d_compute_frame() >>> 0;
@@ -416,6 +415,7 @@ console.log(JSON.stringify({
   wasmPath,
   wasmBytes: wasmBytes.length,
   imports: imports.length,
+  ecsPoolVerified: true,
   cmdBytes: len,
   shaders: log.shaders.length,
   buffers: log.buffers.length,

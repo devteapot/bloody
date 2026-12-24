@@ -17,7 +17,7 @@ Bloody is a zero-unsafe, agent-first game engine written in [Blood](https://bloo
 
 ## Package layout
 
-All 37 packages live under `pkg/` and split across the lean core, optional `caps: []` domain modules, and thin platform backends. Regenerate the package list with `ls -1 pkg`.
+The engine packages under `pkg/` include the core, optional `caps: []` domain modules, and platform backends. Run `ls -1 pkg` for the full list.
 
 ### Lean core (`caps: []`)
 
@@ -68,13 +68,16 @@ Seven game packages under `games/` exercise every engine layer without placing g
 
 ## Quick start
 
-For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The native demos use AppKit, Metal, and Audio Queue Services.
+Install [Blood](https://github.com/anomalyco/blood#get-started) on `PATH`. The workspace pins [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22). On Linux and macOS, Blood downloads the pinned version on first use. Your default compiler stays unchanged.
 
-Prerequisites: Blood `v0.0.19` on `PATH`, Clang 16+, `lld` (`ld.lld` and `wasm-ld`), and `wgpu-native` v29 (installed in `/usr/local` on Linux, or under `pkg/gpu_native/.wgpu` via `scripts/setup-macos.sh` on macOS).
+On Linux, install Clang 19 or newer, `ld.lld`, and a Vulkan driver. Install `wgpu-native` v29 under `/usr/local`. The native builds also need development headers for X11, Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig, libpng, and ALSA. Studio uses a [patch to the Linux UI header](https://github.com/devteapot/blood/commit/f19c0aaec904654adb33478e635fef96d256ce4f) for [Blood issue 229](https://github.com/anomalyco/blood/issues/229). The package lock includes the patch.
+
+For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The WebAssembly checks need `wasm-ld` and Node.js.
 
 1. Check all packages and run the full test suite:
 
 ```sh
+blood pkg fetch
 blood check
 blood test --all-reaching
 blood lint pkg/ games/
@@ -89,7 +92,7 @@ blood build pong_native.main -o /tmp/pong_native
 /tmp/pong_native tui
 ```
 
-3. Build and verify the zero-import WebAssembly Pong module and unified 3D/PBR/compute WebGPU ABI in Node.js:
+3. Build and verify both WebAssembly modules in Node.js. The smoke test compares serial and pooled ECS integration across 513 rows before it checks the WebGPU commands. Blood runs the pool on one thread in WebAssembly. Both modules require zero host imports.
 
 ```sh
 blood build pong_wasm --release --target wasm32-unknown-unknown --emit cdylib -o /tmp/pong.wasm

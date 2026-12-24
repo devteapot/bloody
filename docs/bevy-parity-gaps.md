@@ -24,5 +24,5 @@ This document compares the 37 Bloody packages under `pkg/` (`ls -1 pkg`) against
 
 ## 2. Structural tradeoffs compared to Bevy
 
-1. **Static plugin composition vs. dynamic runtime schedules.** Blood `v0.0.19` forbids `dyn Trait`, `Any`, and `TypeId`. Games compose plugins statically with `@derive(plugin.App)` and `AppLoop` rather than mutating a runtime `Schedule` graph of type-erased systems, while `pkg/scripting` and `pkg/plugin_native` handle runtime scripting and dynamic native libraries.
+1. **Static plugin composition.** Blood rejects `dyn Trait` and has no `Any` or `TypeId`. Games compose plugins at compile time with `@derive(plugin.App)` and `AppLoop`. The `scripting` and `plugin_native` packages load scripts and native libraries at runtime.
 2. **External ecosystem size.** Stock Bevy has thousands of community crates on crates.io for third-party SDKs such as Steamworks or Discord. Bloody provides built-in core packages, `pkg/scripting`, and `pkg/plugin_native` while external native SDKs link behind local `ffi` packages.

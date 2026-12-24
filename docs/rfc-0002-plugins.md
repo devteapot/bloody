@@ -1,13 +1,13 @@
 # RFC 0002: Bloody plugin architecture and Studio contribution protocol
 
 Status: accepted
-Target toolchain: Blood `v0.0.19`
+Target toolchain: Blood `v0.0.22`
 
 Bloody splits into a lean core (`pkg/ecs`, `pkg/spatial`, `pkg/input`, `pkg/assets`, `pkg/gpu_api`, `pkg/audio_api`, `pkg/render`, `pkg/agent`) and pluggable domain modules. Before this RFC, domain modules were standalone packages with no shared lifecycle, dependency declaration, scheduling contract, or rich Studio UI integration. This RFC defines a compile-time plugin contract (`pkg/plugin`), a declarative two-way Studio contribution and event protocol (`pkg/agent`), and an optional dynamic native C-ABI loader (`pkg/plugin_native`).
 
 ## Design constraints
 
-Blood `v0.0.19` forbids `dyn Trait`, `Any`, `TypeId`, and storing capturing closures in structs. Coherence keys on `(Trait, Self)` alone. All core and domain modules declare `caps: []`, contain zero `unsafe`, and compile identically for Linux, macOS, Windows, headless servers, and WebAssembly.
+Blood rejects `dyn Trait` and stored capturing closures. It has no `Any` or `TypeId`. Coherence keys on `(Trait, Self)` alone. Core and domain modules declare `caps: []` and contain no `unsafe` code.
 
 The plugin architecture therefore uses static compile-time code generation (`@derive(plugin.App)`) over one non-generic `plugin.Plugin` trait, pairing zero-overhead static dispatch with a JSON-serializable Studio and agent protocol.
 

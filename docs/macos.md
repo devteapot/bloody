@@ -1,12 +1,12 @@
 # Run Bloody on Apple Silicon
 
-Run these commands at the repository root. Install the Xcode command line tools first. The build looks for Homebrew in `/opt/homebrew`.
+Run these commands at the repository root. Studio needs Xcode Command Line Tools 16.3 or newer. The build looks for Homebrew in `/opt/homebrew`.
 
 ```sh
 brew install libpng freetype webp
 mkdir -p target/blood
-curl -fLsS https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-macos-arm64.tar.gz -o target/blood.tar.gz
-echo '7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128  target/blood.tar.gz' | shasum -a 256 -c - && tar xzf target/blood.tar.gz -C target/blood
+curl -fLsS https://github.com/anomalyco/blood/releases/download/v0.0.22/blood-0.0.22-macos-arm64.tar.gz -o target/blood.tar.gz
+echo 'c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4  target/blood.tar.gz' | shasum -a 256 -c - && tar xzf target/blood.tar.gz -C target/blood
 export PATH="$PWD/target/blood:$PATH"
 bash scripts/setup-macos.sh
 blood pkg fetch
@@ -37,4 +37,4 @@ bash scripts/test-macos.sh
 
 Use an unlocked desktop with an audio output. The script floats its test window above normal windows so Metal can present frames. The native test posts local AppKit events and checks the mouse, keyboard, Retina size, Metal presentation before and after a resize, visibility changes, close, and the Audio Queue callback using a silent voice. It then builds and runs `pong_native` and `studio`, and runs `blood test --all-reaching`.
 
-Tested on an M1 Pro running macOS with Blood `v0.0.19`. Blood targets macOS 15 by default. A newer Homebrew libpng can raise a deployment target warning; check the linked libraries before distributing binaries to older Macs.
+The original M1 Pro test used Blood `v0.0.19`. The workspace now pins `v0.0.22`. Blood targets macOS 15 by default. A newer Homebrew libpng can raise a deployment target warning. Check the linked libraries before distributing binaries to older Macs.

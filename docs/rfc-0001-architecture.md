@@ -1,22 +1,20 @@
 # RFC 0001: Bloody engine architecture
 
 Status: draft, revision 4, consensus
-Target toolchain: Blood `v0.0.19`
+Target toolchain: Blood `v0.0.22`
 
 Bloody is a malleable, agent-first game engine written in Blood. You start with a lean core for a 2D Pong game and add modules up to an online 3D AAA world without rewriting the simulation model.
 
 ## Why Bloody is structured around Blood
 
-Existing engines rely on binary editor assets, slow C++ and Rust rebuild cycles, or runtime type erasure that hides data schemas from coding agents. Blood `v0.0.19` enforces strict compiler rules that block a direct port of Bevy or Unreal and favor compile-time specialization.
-
-The verified Blood `v0.0.19` constraints below govern every architectural choice in this document.
+Bloody generates component storage and plugin dispatch at compile time. The following Blood constraints affect those choices.
 
 - **No runtime type erasure.** Blood rejects `dyn Trait`, has no `Any` or `TypeId`, has no associated types or supertraits, and forbids storing capturing closures in locals or struct fields. Generic trait methods and generic `service` operations are not yet implemented, and `fn` pointers cannot carry `needs` or `fails` rows.
 - **Scoped compile-time code generation.** User packages can declare `@deriver` traits backed by pure functions over `std.meta.Schema`. `DerivePlan.Items` has a fixed `outputs` list using `{T}` and `{op}` placeholders, field options must live under one trait-named attribute such as `@ecs.World(...)` backed by an `attrs` struct, and a deriver sees only definitions reachable from the target or declared in its own `uses` list. Generated `ExprNode.Call` member calls resolve only through traits, never inherent methods.
 - **Disjoint struct borrowing with zero `unsafe`.** Application code has no `unsafe` keyword and no lifetime annotations. Disjoint `pub` struct fields borrow mutably at the same time when passed as separate arguments, such as `step(mut w.balls.x, w.balls.vx)`. Capturing `w.balls.vx` inside a closure while passing `mut w.balls.x` fails `live_view` or `view_escapes`, and `std.SoA.view_of_mut()` cannot split two slices from one view into parallel kernels. Functions cannot return `mut view T`, so in-place element writes use indexing, `for x in mut v`, `slice_mut`, or callback updaters.
 - **Trait coherence and orphan rules.** Coherence keys on `(Trait, Self)` alone and ignores trait type arguments. Implementing a foreign trait for a foreign type in a game package fails `orphan_impl`.
 - **Static capability injection.** Blood `service`, `layer`, and `provide` resolve at compile time with zero dynamic dispatch. Layers cannot capture `mut` borrows, layer `let` steps reject inline struct constructors inside `Mutex.new` and must call a helper function, and a Blood layer cannot mock an `extern service` directly.
-- **Scoped parallelism and WebAssembly separation.** Parallel `all` and `fork` blocks reject `mut` captures and moving non-Copy locals, and a `layer` cannot run a closure parameter on worker threads. `std.sync.Mutex` is a `linear struct` and cannot `.clone()`. Calling `std.tasks` operations reachable from a `wasm32-unknown-unknown` entry point pulls in `pthread_self` and fails linking, so WebAssembly builds must wire `Serial` layers that never call `std.tasks`.
+- **Scoped parallelism.** Parallel `all` and `fork` blocks reject `mut` captures and moves of non-Copy locals. A `layer` cannot run a closure parameter on worker threads. Blood 0.0.22 can link `std.tasks.PoolTasks` and `std.sync.Mutex` on `wasm32-unknown-unknown` without importing `pthread_self`. The pool runs inline on one thread.
 - **Local-only foreign function interface.** Only local packages declaring `ffi` in `package.blood` can `provide { std.Unsafe }`. Pure C libraries link directly on native targets, while C++ libraries require an external prebuilt archive behind an `extern "C"` boundary because `c_flags` blocks C++ flags. `wasm32-unknown-unknown` has no `libc`, no OS clock or file stubs, and runs single-threaded only.
 - **Built-in hot reload and verification.** `blood build --dev --emit dylib --state-type` pairs with `std.hot` for layout-checked live reload over `std.Storable` and `Discard` state. `pkg/verify` provides finite model checking through `verify.spec` and property testing through `verify.property` inside `blood test`.
 
@@ -50,7 +48,7 @@ The engine splits into three tiers.
 | Tools | `pkg/inspect_cli` | `[.Stdio, .Fs, .Env]` | Standalone `bloody inspect` JSON-RPC client binary connecting to game or test processes |
 | Tools | `pkg/editor` | `[]` | Per-game visual editor library built on Blood's `pkg/ui`, `pkg/render`, and `pkg/agent` |
 
-Every Core package declares `caps: []`, contains zero FFI, and calls `std.tasks` only inside opt-in `Pool` layer bodies. Because dead `Pool` layers are unreachable when a binary wires `Serial` layers, every Core package builds cleanly on Linux, macOS, WebAssembly, and headless servers. Any package whose tests provide `Pool` layers or `pkg/test_runner` declares `test_caps: [.Scheduler]` in its own `package.blood` because `test_caps` do not propagate across packages.
+Core packages declare `caps: []` and keep calls to `std.tasks` inside the `Pool` layers. A program that selects only `Serial` omits the task runtime. Each package that tests the pool declares `test_caps: [.Scheduler]` because test capabilities do not propagate across packages.
 
 A 2D Pong game depends on `pkg/ecs`, `pkg/spatial`, `pkg/input`, `pkg/gpu_api`, 2D passes from `pkg/render`, `pkg/agent`, opt-in development `pkg/agent_native`, and either `pkg/gpu_native` plus `pkg/platform_native` or `pkg/platform_wasm`. An online 3D AAA game adds `pkg/assets`, 3D render passes, `pkg/net`, and `pkg/server_native` for multi-zone servers. Both games run on the same `pkg/ecs`, `pkg/gpu_api`, and `pkg/agent` contracts.
 
@@ -156,7 +154,7 @@ pub layer IntegrateKern.Pool: IntegrateKern needs { std.tasks.Tasks } {
 
 Both `Serial` and `Pool` layers live in the same `caps: []` package.
 
-- **WebAssembly builds** wire `Serial` layers, so `std.tasks` is unreachable and `wasm32-unknown-unknown` links cleanly.
+- **WebAssembly builds** can use either layer. Pong selects `Serial` to omit the task runtime. The `wasm_smoke` module checks that `Tasks.width()` returns one and that `Pool` matches `Serial` across two full chunks and a final row. The Node.js verifier rejects any host imports.
 - **Native desktops and servers** declare `caps: [.Scheduler]` and wire `std.tasks.PoolTasks` plus the `Pool` layers.
 - **Deterministic concurrency tests** declare `test_caps: [.Scheduler]` on the test package and wire `std.tasks.Tasks.Deterministic` plus the same `Pool` layers.
 
@@ -189,7 +187,7 @@ Blood's `pkg/ui` exposes fixed 2D instanced pipelines and hides native GPU devic
 - **Complete linear handle consumption.** Every linear handle has an explicit consuming path, including `destroy_*` for resources, `discard_bind_group`, `discard_encoder`, and `discard_commands` for cancelled recordings, `release_fence` for completed fences, and `poll_readback` returning `linear enum ReadbackPoll { Pending(ReadbackTicket), Ready(u64) }` plus `discard_readback` for async buffer readbacks. Pending `Fence` and `ReadbackTicket` handles live in the render driver's `Vec.new_linear`, never in `World` or `RenderWorld`, which remain cloneable.
 - **Swapchain configuration and polling.** `configure_swapchain` handles window and canvas resizes, `Error.SwapchainOutdated` signals reconfiguration, and `Gpu.capabilities()` reports the swapchain pixel format for pipeline creation. `poll_fence` returns `FenceState` and `poll_readback` advances or finishes a `ReadbackTicket` without blocking, so single-threaded WebAssembly ticks never block on browser `mapAsync`.
 - **Honest handle security.** Because `linear struct` construction is sealed to `pkg/gpu_api`, the raw-handle bridge used by sibling backend packages must be public. Linearity enforces zero resource leaks at compile time rather than preventing forgery, and backends validate the issuer tag and `device_gen` on every call.
-- **Helper-wrapped layer state.** Native stateful layers such as `Gpu.Sim` initialize their `std.sync.Mutex<SimState>` via a helper function rather than an inline struct literal inside a layer `let` step. Any stateful layer built for `wasm32-unknown-unknown`, including `Gpu.Wasm`, uses `std.hot` boxes instead of `std.sync.Mutex` because `Mutex` pulls in `pthread_self` on wasm32 while `std.hot` allocates a zero-import freestanding slot table.
+- **GPU state across calls.** `Gpu.Sim` and `Gpu.Wasm` store their state in `std.hot` boxes. Each layer takes a box ID so callers can reuse the same state across frames.
 
 ```blood
 namespace gpu_api;
@@ -293,7 +291,7 @@ pub service Gpu {
 Three swappable layers implement `service Gpu`:
 
 1. **`Gpu.Sim` in `pkg/gpu_api`.** Pure-Blood in-memory validator for `blood test` that tracks handle lifetimes, pass state, and buffer writes with zero GPU dependencies.
-2. **`Gpu.Native` in `pkg/gpu_native`.** Local `ffi` package wrapping `wgpu-native` v29 on Linux and macOS through a thin C11 shim in `c_sources`. The shim is mandatory because Blood `v0.0.19` does not match x86-64 System V by-value struct lowering for `WGPU*CallbackInfo` and `WGPUStringView`, and because `wgpu-native` v29 leaves `wgpuInstanceWaitAny` unimplemented and leaves upper bits uninitialized on `wgpuDevicePoll`, which requires masking with `wgpuDevicePoll(...) & 1u`. Keeping pointer marshaling in the C shim over `[u8]` and `mut [u8]` slices lets game packages consume `pkg/gpu_native` with `allow_ffi: true` without declaring `ffi` or `std.Unsafe`. Supports swapchain presentation and headless offscreen rendering via Vulkan RADV or Lavapipe software fallback on CI machines without GPUs. Windows support is deferred while Blood's Windows target stays experimental.
+2. **`Gpu.Native` in `pkg/gpu_native`.** The C11 shim wraps `wgpu-native` v29. It constructs `WGPUStringView` and callback descriptors, handles callbacks, and calls `wgpuDevicePoll` to check progress. Games pass byte slices and grant `allow_ffi: true` without declaring `ffi` or `std.Unsafe`. The backend supports swapchain presentation and offscreen rendering. On Linux, Vulkan can use RADV or Lavapipe. Blood ships an experimental Windows x86-64 compiler.
 3. **`Gpu.Wasm` in `pkg/platform_wasm`.** Zero-import pull ABI matching Blood's `pkg/ui/web`, backed by `std.hot` state boxes and a tiny `c_sources` pointer bridge. During each tick, Blood encodes GPU, audio, asset, and network commands into linear memory. The JavaScript host drains the command buffer into asynchronous WebGPU, WebAudio, `fetch`, and WebSocket calls, then writes input frames, readback bytes, and asset completions back before the next tick.
 
 ### Data-planned `RenderGraph` and static pass execution
@@ -346,15 +344,15 @@ Milestone 4 therefore targets a non-production development stack over `service T
 
 ## Alternatives considered
 
-- **Runtime type-erased Entity Component System.** Blocked in Blood `v0.0.19` by the absence of `dyn Trait` and `Any`. Compile-time world structs with `ecs.Reflect` also keep disjoint borrowing safe without `unsafe` and let each game omit unused storage.
-- **Generic `service ecs.Exec` with closure parameters.** Generic `service` operations are not yet implemented in Blood `v0.0.19`, and layers cannot forward closure parameters to worker threads. Non-generic per-system kernel services with co-located `Serial` and `Pool` layers build cleanly on both native and WebAssembly.
+- **Runtime type erasure.** Blood rejects `dyn Trait` and has no `Any`. Compile-time world structs with `ecs.Reflect` keep disjoint borrowing safe without `unsafe` and let each game omit unused storage.
+- **Generic `service ecs.Exec` with closure parameters.** Blood rejects generic service operations. Bloody defines each kernel as a separate service with `Serial` and `Pool` layers.
 - **Using `std.SoA` directly as world columns.** `std.SoA.view_of_mut()` fails `aliased_call_arguments` when split across parallel kernels, and external derivers cannot see `T.SoA` in `Schema.defs`. An `ecs`-owned `@derive(ecs.Columns)` emitting `pub Vec<F>` fields and `impl ecs.Table` solves both blockers.
 - **Using `pkg/ui` as the game renderer.** `pkg/ui` hardcodes 2D instanced pipelines and hides native GPU devices. Reserving `pkg/ui` for `pkg/editor` panels keeps game rendering unrestricted.
 - **Direct per-call JavaScript imports on WebAssembly.** Synchronous per-call WebGPU imports clash with asynchronous browser Promises. The command-buffer pull ABI batches each frame into one crossing and matches Blood's `pkg/ui/web`.
 
 ## Stage 0 spikes and milestone roadmap
 
-The Stage 0 baseline started with `workspace.blood`, `pkg/ecs`, and `pkg/wasm_smoke`. The workspace now holds 37 packages under `pkg/` and 7 games under `games/` (`ls -1 pkg games`).
+The Stage 0 baseline started with `workspace.blood`, `pkg/ecs`, and `pkg/wasm_smoke`. Run `ls -1 pkg games` to see the current workspace members.
 
 ### Stage 0: Pre-milestone de-risking spikes
 
