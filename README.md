@@ -27,6 +27,7 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 | `pkg/spatial` | 64-bit `WorldPos`, `Vec2`, `Vec3`, `Mat4`, `Quat`, `Transform3D`, `LocalTransform3D`, `GlobalTransform3D`, `SpatialGrid2D`, binned-SAH `Bvh3D`, `FixedClock`, and hierarchy propagation. |
 | `pkg/input` | `InputFrame`, `ActionMap`, `InputLog`, 256-key `HidKeys`, `GamepadState`, `TouchState`, `ImeState`, and `ActionScheme` with JSON rebinding. |
 | `pkg/assets` | Blake3 `AssetId`, `Handle<T>`, `AssetStore<T>`, `AssetServerState`, `AssetGraph` DAG (`verify.spec` proved), pure-Blood glTF 2.0, GLB, WAV, FLAC, OGG, DDS, KTX2, and JPEG codecs, `DataAssetStore<T>`, `MediaCatalog`, and procedural meshes and textures. |
+| `pkg/scene` | Scene files with one entity per file, strict loading of several scenes into one world, `SceneSet`, unloading, and the `check` command for games. |
 | `pkg/gpu_api` | Linear-handle `service Gpu` across 15 handle types and 18 texture formats (including BC, ETC2, ASTC, sRGB, `Rgba16Float`, and `Depth32Float`), MSAA, MRT, indirect draw, timestamps, `Gpu.Sim`, and `Gpu.Wasm` (49 opcodes). |
 | `pkg/audio_api` | `service Audio` (`play`, `set_bus_gain`, `set_track`, `upload_clip`, `unload_clip`, `play_clip`, `set_bus_effect`), `Audio.Sim`, `Audio.Wasm`, 3D spatial attenuation, and `AudioPlugin`. |
 | `pkg/render` | `RenderGraph.plan`, persistent `linear struct GpuCache`, `Batch2DCache`, `TransientPool`, 2D SDF, sprite, 9-slice, and BiDi TrueType text (`text.blood`, `shaping.blood`), 3-pass GGX PBR with 3x3 PCF shadows, up to 32 dynamic point and spot lights, 256-light Clustered Forward+, SSAO, SSR, ACES and AgX HDR bloom (`pbr_cache.blood`, `pbr_advanced.blood`), DEFLATE PNG encoder, and 2D and 3D TUI renderer. |
@@ -107,6 +108,21 @@ node pkg/platform_wasm/web/verify_webgpu_abi.mjs /tmp/wasm_smoke.wasm
 ```sh
 blood build studio.main -o /tmp/bloody_studio
 /tmp/bloody_studio demo /tmp/studio_pbr.png
+```
+
+## Scene files
+
+Each entity is one file at `scenes/<scene>/<id>.json`. The file is one line of JSON that holds the entity's ID and its table rows. A reference to another entity is `{"$ref":"<id>"}`, and it must stay inside the scene. This is a satellite from `games/arena3d/scenes/station`:
+
+```json
+{"id":"satellite-75121b53","rows":{"bodies":{"cb":0.16,"cg":0.48,"cr":0.98,"pitch":0.25,"px":100000004.0,"py":0.8,"pz":-50000000.0,"scale":0.95,"yaw":0.0},"child_of":[{"$ref":"core-a1f3086c"}],"orbits":{"height":0.8,"phase":0.0,"radius":4.0,"speed":0.9}}}
+```
+
+`scene.load_dir` loads every scene directory, or changes nothing and reports every problem. Run `check` from the repository root to load a game's scenes without starting it. It prints one problem per line with the file path first, and exits with status 1 if there are any:
+
+```sh
+blood build arena3d.main -o /tmp/arena3d
+/tmp/arena3d check
 ```
 
 ## Documentation
