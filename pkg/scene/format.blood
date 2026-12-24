@@ -260,11 +260,11 @@ pub fn scene.write<W: ecs.Reflect + std.Clone + std.Storable>(w: W, loaded: scen
 	let problems: Vec<scene.Problem> = []
 	for item in loaded.entities {
 		let causes: Vec<str> = []
-		let line = write_entity(w, ids, item, mut causes)
+		let text = write_entity(w, ids, item, mut causes)
 		for cause in causes {
 			problems.push(scene.Problem { scene: loaded.name.clone(), file: file_name(item.id), cause: cause.clone() })
 		}
-		files.push(scene.File { name: file_name(item.id), bytes: std.bytes.of_str("${line}\n") })
+		files.push(scene.File { name: file_name(item.id), bytes: std.bytes.of_str(text) })
 	}
 	if !problems.is_empty() {
 		fail scene.Refused { problems: move problems }
@@ -286,36 +286,60 @@ priv fn write_entity<W: ecs.Reflect>(
 		causes.push("entity is no longer alive")
 		return ""
 	}
-	let rows: Vec<str> = []
+	let rows: Vec<(str, str)> = []
 	for t in 0..ecs.Reflect.table_count(w) {
 		let .Some(info) = ecs.Reflect.table_info(w, t) else { continue }
 		if info.storage == "resource" {
 			continue
 		}
-		let .Some(live) = ecs.Reflect.get_json(w, t, item.entity) else { continue }
-		let row = try {
-			ecs.rewrite_json_objects(live) { obj, mut out =>
-				if ecs.entity_at_cursor(obj) is .Some(e) {
-					let target = ids.lookup(e)
-					if target.is_none() && e.is_valid() {
-						causes.push("`${info.name}` refers to an entity outside the scene")
-					}
-					out.push_str("{\"$$ref\":${std.json.encode(target)}}")
-					true
-				} else {
-					false
-				}
-			}?
-		} catch {
-			std.json.Bad { .. } => "null",
-			std.Malformed { .. } => "null",
+		if write_row(w, ids, t, info.name, item.entity, mut causes) is .Some(row) {
+			rows.push((info.name.clone(), row))
 		}
-		rows.push("${std.json.encode(info.name)}:${row}")
 	}
-	let line = "{\"id\":${std.json.encode(item.id)},\"rows\":{${std.text.join(rows, ",")}}}"
+	entity_text(item.id, rows)
+}
+
+/// Writes the live row of `entity` in the file form, or returns `.None` if the table has no row for it.
+priv fn write_row<W: ecs.Reflect>(
+	w: W,
+	ids: Map<ecs.Entity, str>,
+	idx: u64,
+	table: str,
+	entity: ecs.Entity,
+	mut causes: Vec<str>,
+) -> Option<str> {
+	let .Some(live) = ecs.Reflect.get_json(w, idx, entity) else { return .None }
+	let row = try {
+		ecs.rewrite_json_objects(live) { obj, mut out =>
+			if ecs.entity_at_cursor(obj) is .Some(e) {
+				let target = ids.lookup(e)
+				if target.is_none() && e.is_valid() {
+					causes.push("`${table}` refers to an entity outside the scene")
+				}
+				out.push_str("{\"$$ref\":${std.json.encode(target)}}")
+				true
+			} else {
+				false
+			}
+		}?
+	} catch {
+		std.json.Bad { .. } => "null",
+		std.Malformed { .. } => "null",
+	}
+	.Some(row)
+}
+
+/// Writes the file text for rows that already use the file form.
+priv fn entity_text(id: str, rows: [(str, str)]) -> str {
+	let members: Vec<str> = []
+	for i in 0..rows.len() {
+		members.push("${std.json.encode(rows[i].0)}:${rows[i].1}")
+	}
+	let line = "{\"id\":${std.json.encode(id)},\"rows\":{${std.text.join(members, ",")}}}"
 	let sorted = std.bytes.Bytes.with_capacity(line.len())
 	try {
 		sort_keys(std.json.Cursor.new(line), mut sorted)?
+		sorted.push_byte('\n')
 		sorted.to_str()?
 	} catch {
 		std.json.Bad { .. } => line,
@@ -355,5 +379,127 @@ priv fn sort_keys(cur: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.js
 		out.push_byte(']')
 	} else {
 		out.push_bytes(cur.raw()?)
+	}
+}
+
+/// Returns the row of `table` in an entity file, or `.None` if the file has no such row.
+priv fn file_row(bytes: Vec<u8>, id: str, table: str) -> Option<str> {
+	let ignored: Vec<str> = []
+	let rows = read_entity(bytes, id, mut ignored)
+	for i in 0..rows.len() {
+		if rows[i].0 == table {
+			return .Some(rows[i].1.clone())
+		}
+	}
+	.None
+}
+
+/// Returns the entity file with the row of `table` set to `json`, or removed if `json` is `.None`.
+priv fn with_row(bytes: Vec<u8>, id: str, table: str, json: Option<str>) -> Vec<u8> {
+	let ignored: Vec<str> = []
+	let rows = read_entity(bytes, id, mut ignored)
+	rows.retain { row => row.0 != table }
+	if json is .Some(text) {
+		rows.push((table.clone(), text.clone()))
+	}
+	std.bytes.of_str(entity_text(id, rows))
+}
+
+/// Returns the entity IDs that the rows in `json` refer to.
+priv fn refs_in(json: str) -> Vec<str> {
+	let ids: Vec<str> = []
+	try {
+		let _ = ecs.rewrite_json_objects(json) { obj, mut out =>
+			let kind = read_ref(obj)?
+			if kind is scene.RefKind.Id(id) {
+				ids.push(id.clone())
+				out.push_str("null")
+			}
+			kind is scene.RefKind.Id(_)
+		}?
+	} catch {
+		std.json.Bad { .. } => ids.clear(),
+		std.Malformed { .. } => ids.clear(),
+	}
+	ids
+}
+
+/// The loader has already checked that `bytes` is UTF-8.
+priv fn text_of(bytes: Vec<u8>) -> str {
+	std.text.from_utf8_slice(bytes.view_of()) ?? ""
+}
+
+priv fn is_json(text: str) -> bool {
+	try {
+		let _ = std.json.decode<std.json.Value>(text)?
+		true
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+}
+
+/// Compares two JSON texts by value. Key order, spacing, string escapes and the way a number is written do not matter.
+priv fn same_json(a: Option<str>, b: Option<str>) -> bool {
+	let .Some(x) = a else { return b.is_none() }
+	let .Some(y) = b else { return false }
+	try {
+		is_json(x) && is_json(y) && same_value(std.json.Cursor.new(x), std.json.Cursor.new(y))?
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+}
+
+priv fn same_value(a: std.json.Cursor, b: std.json.Cursor) -> bool fails { std.json.Bad } {
+	let kind = a.kind()?
+	if b.kind()? != kind {
+		return false
+	}
+	match kind {
+		std.json.Kind.Object => {
+			let left = a
+			let extra: i64 = 0
+			while left.next_field()? is .Some(f) {
+				let .Some(other) = b.get_field(f.key_str()?)? else { return false }
+				if !same_value(f.value, other)? {
+					return false
+				}
+				extra += 1
+			}
+			let right = b
+			while right.next_field()? is .Some(_) {
+				extra -= 1
+			}
+			extra == 0
+		}
+		std.json.Kind.Array => {
+			let left = a
+			let right = b
+			while left.next_elem()? is .Some(x) {
+				let .Some(y) = right.next_elem()? else { return false }
+				if !same_value(x, y)? {
+					return false
+				}
+			}
+			right.next_elem()?.is_none()
+		}
+		std.json.Kind.Str => a.as_str()? == b.as_str()?,
+		std.json.Kind.Number => same_number(std.text.from_utf8_slice(a.raw()?) ?? "", std.text.from_utf8_slice(b.raw()?) ?? ""),
+		std.json.Kind.Bool | std.json.Kind.Null => a.raw()?.eq(b.raw()?),
+	}
+}
+
+/// Two integers are compared exactly, because `f64` cannot hold every `u64`.
+priv fn same_number(a: str, b: str) -> bool {
+	if a == b {
+		return true
+	}
+	let is_float = a.contains(".") || a.contains("e") || a.contains("E") || b.contains(".") || b.contains("e") || b.contains("E")
+	if !is_float {
+		return (a == "0" || a == "-0") && (b == "0" || b == "-0")
+	}
+	try {
+		std.num.parse_f64(a)? == std.num.parse_f64(b)?
+	} catch {
+		std.Malformed { .. } => false,
 	}
 }

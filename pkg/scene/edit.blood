@@ -1,0 +1,597 @@
+namespace scene;
+
+/// One row of a new entity, in the form that entity files use.
+@derive(std.Eq, std.Show)
+pub struct scene.Row {
+	pub table: str
+	pub json: str
+}
+
+/// One change to a loaded scene. Rows use the file form, with `{"$ref":"<id>"}` for an entity.
+/// `before` is the row that the file must hold now, compared as a JSON value.
+@derive(std.Eq, std.Show)
+pub enum scene.Change {
+	/// `before` is `.None` if the entity must not have a row in `table` yet.
+	SetRow { scene: str, id: str, table: str, before: Option<str>, row: str }
+	RemoveRow { scene: str, id: str, table: str, before: str }
+	/// Creates an entity whose ID is `prefix`, a hyphen and eight random hex digits.
+	Spawn { scene: str, prefix: str, rows: Vec<scene.Row> }
+	/// Also deletes every descendant in the scene's `ecs.ChildOf` tables.
+	Delete { scene: str, id: str }
+}
+
+/// What one edit did to one row, or to a whole entity if `table` is `.None`.
+/// `before` and `after` hold the row JSON, or the exact file text of the entity. `.None` means absent.
+@derive(std.Eq, std.Show)
+pub struct scene.Delta {
+	pub scene: str
+	pub id: str
+	pub table: Option<str>
+	pub before: Option<str>
+	pub after: Option<str>
+}
+
+/// The edits that one client can undo and redo. The last entry of each list is the next one to use.
+/// An entry holds the deltas that were applied last, so an entry in `redo` describes the undo.
+@derive(std.Eq, std.Show)
+pub struct scene.History {
+	pub undo: Vec<Vec<scene.Delta>> = []
+	pub redo: Vec<Vec<scene.Delta>> = []
+}
+
+pub fn scene.History.new() -> scene.History {
+	scene.History {}
+}
+
+/// Files on disk that no longer match `SceneSet`. The caller must load the scenes again.
+@derive(std.Eq, std.Show)
+pub struct scene.DiskChanged {
+	pub paths: Vec<str>
+}
+
+/// The file at `path` could not be read, written or removed.
+/// `not_restored` lists earlier files of the same edit that could not be put back.
+@derive(std.Eq, std.Show)
+pub struct scene.DiskFailed {
+	pub path: str
+	pub kind: std.sys.IoKind
+	pub not_restored: Vec<str>
+}
+
+/// Applies `changes` together: to the entity files under `root`, then to `set` and `w`.
+/// It adds one entry to `history`, clears redo, and returns what changed, including the IDs of new entities.
+/// `before` rows are compared with the files as they were before the edit, so an edit can change a row only once.
+/// On any failure `history`, `set`, `w` and the files stay as they were.
+pub fn scene.edit<W: ecs.Reflect + std.Clone>(
+	mut history: scene.History,
+	mut set: scene.SceneSet,
+	mut w: W,
+	root: str,
+	changes: [scene.Change],
+	tick: u64,
+) -> Vec<scene.Delta> needs { std.sys.Fs, std.sys.Random } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
+	let plan = scene.Plan {}
+	let deletes: Vec<(str, str)> = []
+	for change in changes {
+		match change {
+			scene.Change.SetRow { scene: name, id, table, before, row } => {
+				if is_json(row) {
+					plan_delta(set, mut plan, scene.Delta { scene: name.clone(), id: id.clone(), table: .Some(table.clone()), before: before.clone(), after: .Some(row.clone()) })
+				} else {
+					refuse(mut plan.problems, name, id, "`${table}` is not valid JSON")
+				}
+			}
+			scene.Change.RemoveRow { scene: name, id, table, before } => {
+				plan_delta(set, mut plan, scene.Delta { scene: name.clone(), id: id.clone(), table: .Some(table.clone()), before: .Some(before.clone()), after: .None })
+			}
+			scene.Change.Spawn { scene: name, prefix, rows } => {
+				plan_spawn(set, mut plan, name, prefix, rows)
+			}
+			scene.Change.Delete { scene: name, id } => {
+				deletes.push((name.clone(), id.clone()))
+			}
+		}
+	}
+	let next = w.clone()
+	plan_deletes(set, mut plan, mut next, deletes)
+	let deltas = apply(mut set, mut w, move next, root, move plan, tick, true)?
+	if !deltas.is_empty() {
+		history.undo.push(deltas.clone())
+		history.redo.clear()
+	}
+	deltas
+}
+
+/// Reverts the newest entry of `history` and returns what changed, or `.None` if there is nothing to undo.
+/// `scene.Refused` means that later edits conflict with the entry. The entry is then dropped.
+/// After any other failure the entry stays. No failure changes `set`, `w` or the files.
+pub fn scene.undo<W: ecs.Reflect + std.Clone>(
+	mut history: scene.History,
+	mut set: scene.SceneSet,
+	mut w: W,
+	root: str,
+	tick: u64,
+) -> Option<Vec<scene.Delta>> needs { std.sys.Fs } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
+	revert_last(mut history.undo, mut history.redo, mut set, mut w, root, tick)?
+}
+
+/// Applies the newest undone entry again, with the rules of `scene.undo`.
+/// After a refusal it also drops the entries that build on the refused one.
+pub fn scene.redo<W: ecs.Reflect + std.Clone>(
+	mut history: scene.History,
+	mut set: scene.SceneSet,
+	mut w: W,
+	root: str,
+	tick: u64,
+) -> Option<Vec<scene.Delta>> needs { std.sys.Fs } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
+	if history.redo.is_empty() {
+		return .None
+	}
+	let entry = history.redo[history.redo.len() - 1u64].clone()
+	try {
+		revert_last(mut history.redo, mut history.undo, mut set, mut w, root, tick)?
+	} catch {
+		scene.Refused { problems } => {
+			drop_dependents(mut history.redo, entry)
+			fail scene.Refused { problems: problems.clone() }
+		}
+		_ => ?
+	}
+}
+
+/// Reverts the last entry of `from` and moves it to `to`.
+priv fn revert_last<W: ecs.Reflect + std.Clone>(
+	mut from: Vec<Vec<scene.Delta>>,
+	mut to: Vec<Vec<scene.Delta>>,
+	mut set: scene.SceneSet,
+	mut w: W,
+	root: str,
+	tick: u64,
+) -> Option<Vec<scene.Delta>> needs { std.sys.Fs } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
+	if from.is_empty() {
+		return .None
+	}
+	let last = from.len() - 1u64
+	let plan = scene.Plan {}
+	for d in from[last] {
+		plan_delta(set, mut plan, scene.Delta { scene: d.scene.clone(), id: d.id.clone(), table: d.table.clone(), before: d.after.clone(), after: d.before.clone() })
+	}
+	let next = w.clone()
+	let deltas = try {
+		apply(mut set, mut w, move next, root, move plan, tick, false)?
+	} catch {
+		scene.Refused { problems } => {
+			from.truncate(last)
+			fail scene.Refused { problems: problems.clone() }
+		}
+		_ => ?
+	}
+	from.truncate(last)
+	to.push(deltas.clone())
+	.Some(deltas)
+}
+
+/// Removes the entries of a redo list that touch what `refused` touches, or refer to an entity it spawns.
+priv fn drop_dependents(mut redo: Vec<Vec<scene.Delta>>, refused: Vec<scene.Delta>) {
+	let lost = refused.clone()
+	let kept: Vec<Vec<scene.Delta>> = []
+	for back in 0..redo.len() {
+		let entry = redo[redo.len() - 1u64 - back].clone()
+		if depends_on(entry, lost) {
+			for d in entry {
+				lost.push(d.clone())
+			}
+		} else {
+			kept.push(entry)
+		}
+	}
+	kept.reverse()
+	redo = move kept
+}
+
+priv fn depends_on(entry: [scene.Delta], lost: [scene.Delta]) -> bool {
+	for d in entry {
+		for l in lost {
+			if d.scene != l.scene {
+				continue
+			}
+			if d.id == l.id && (d.table.is_none() || l.table.is_none() || d.table == l.table) {
+				return true
+			}
+			// Both entries describe an undo, so `before` holds what the redo would write.
+			if l.table.is_none() && l.after.is_none() && refs_in(d.before ?? "").contains(l.id) {
+				return true
+			}
+		}
+	}
+	false
+}
+
+/// The content of one file before and after an edit. `.None` means that the file does not exist.
+priv struct scene.FileEdit {
+	/// Index of the scene in `SceneSet.scenes`.
+	scene: u64
+	id: str
+	before: Option<Vec<u8>>
+	after: Option<Vec<u8>>
+	/// Tables whose row the edit sets or removes. It is empty if the edit creates or deletes the entity.
+	tables: Vec<str> = []
+}
+
+priv struct scene.Plan {
+	deltas: Vec<scene.Delta> = []
+	files: Vec<scene.FileEdit> = []
+	/// Index in `files` by `file_key`.
+	by_key: Map<str, u64> = Map.new<str, u64>()
+	problems: Vec<scene.Problem> = []
+}
+
+/// Neither a scene index nor an ID can hold a slash.
+priv fn file_key(at: u64, id: str) -> str {
+	"${at}/${id}"
+}
+
+priv fn refuse(mut problems: Vec<scene.Problem>, scene_name: str, id: str, cause: str) {
+	problems.push(scene.Problem { scene: scene_name.clone(), file: if id.is_empty() { "" } else { file_name(id) }, cause: cause.clone() })
+}
+
+priv fn find_scene(set: scene.SceneSet, name: str) -> Option<u64> {
+	for i in 0..set.scenes.len() {
+		if set.scenes[i].name == name {
+			return .Some(i)
+		}
+	}
+	.None
+}
+
+/// Adds `delta` to `plan`, and a problem if the file in `set` does not hold `delta.before`.
+priv fn plan_delta(set: scene.SceneSet, mut plan: scene.Plan, move delta: scene.Delta) {
+	let .Some(at) = find_scene(set, delta.scene) else {
+		refuse(mut plan.problems, delta.scene, "", "scene is not loaded")
+		return
+	}
+	// The ID becomes part of a path, so this check comes before any access to the disk.
+	if !is_id(delta.id) {
+		refuse(mut plan.problems, delta.scene, delta.id, "entity is not in this scene")
+		return
+	}
+	let key = file_key(at, delta.id)
+	let is_first = !plan.by_key.contains(key)
+	if is_first {
+		let current: Option<Vec<u8>> = .None
+		for item in set.scenes[at].entities {
+			if item.id == delta.id {
+				current = .Some(item.bytes.clone())
+			}
+		}
+		plan.by_key.insert(key.clone(), plan.files.len())
+		plan.files.push(scene.FileEdit { scene: at, id: delta.id.clone(), before: current.clone(), after: current.clone() })
+	}
+	let i = plan.by_key.lookup(key) ?? 0u64
+	let before = plan.files[i].before.clone()
+	if delta.table is .Some(table) {
+		if before.is_none() {
+			refuse(mut plan.problems, delta.scene, delta.id, "entity is not in this scene")
+			return
+		}
+		let row = file_row(before ?? [], delta.id, table)
+		if !same_json(row, delta.before) {
+			refuse(mut plan.problems, delta.scene, delta.id, "`${table}` was expected to hold ${delta.before ?? "no row"}, but it holds ${row ?? "no row"}")
+		}
+		if plan.files[i].tables.contains(table) {
+			refuse(mut plan.problems, delta.scene, delta.id, "`${table}` is changed twice by this edit")
+		} else {
+			plan.files[i].tables.push(table.clone())
+			plan.files[i].after = .Some(with_row(plan.files[i].after ?? [], delta.id, table, delta.after))
+		}
+		delta.before = row
+	} else {
+		if !is_first {
+			refuse(mut plan.problems, delta.scene, delta.id, "entity is both changed and deleted by this edit")
+			plan.files[i].after = .None
+			return
+		}
+		let text: Option<str> = if before is .Some(bytes) { .Some(text_of(bytes)) } else { .None }
+		if !same_json(text, delta.before) {
+			let cause = if text.is_none() {
+				"entity is not in this scene"
+			} else if delta.before.is_none() {
+				"entity already exists"
+			} else {
+				"entity was expected to hold ${(delta.before ?? "").trim()}, but it holds ${(text ?? "").trim()}"
+			}
+			refuse(mut plan.problems, delta.scene, delta.id, cause)
+		}
+		plan.files[i].after = if delta.after is .Some(new_text) { .Some(std.bytes.of_str(new_text)) } else { .None }
+	}
+	plan.deltas.push(move delta)
+}
+
+priv fn plan_spawn(set: scene.SceneSet, mut plan: scene.Plan, name: str, prefix: str, rows: [scene.Row]) needs { std.sys.Random } {
+	let .Some(at) = find_scene(set, name) else {
+		refuse(mut plan.problems, name, "", "scene is not loaded")
+		return
+	}
+	if !is_name(prefix) {
+		refuse(mut plan.problems, name, "", "ID prefix `${prefix}` may hold only lowercase letters, digits and hyphens")
+		return
+	}
+	let seed: u64 = 0u64
+	let drawn = std.sys.Random.bytes(8u64) catch {
+		std.os.Errno { .. } => {
+			refuse(mut plan.problems, name, "", "no random bytes are available for a new ID")
+			return
+		}
+	}
+	for b in drawn {
+		seed = (seed << 8u64) | b.to_u64()
+	}
+	let taken = Set.new<str>()
+	for item in set.scenes[at].entities {
+		let _ = taken.insert(item.id.clone())
+	}
+	let rng = std.rand.seeded(seed)
+	let id = random_id(prefix, mut rng)
+	while taken.contains(id) || plan.by_key.contains(file_key(at, id)) {
+		id = random_id(prefix, mut rng)
+	}
+
+	let pairs: Vec<(str, str)> = []
+	for row in rows {
+		if is_json(row.json) {
+			pairs.push((row.table.clone(), row.json.clone()))
+		} else {
+			refuse(mut plan.problems, name, id, "`${row.table}` is not valid JSON")
+		}
+	}
+	plan_delta(set, mut plan, scene.Delta { scene: name.clone(), id: id.clone(), table: .None, before: .None, after: .Some(entity_text(id, pairs)) })
+}
+
+priv fn random_id(prefix: str, mut rng: std.rand.Rng) -> str {
+	let bits = rng.next()
+	let id = "${prefix}-"
+	for i in 0..8u64 {
+		let digit = ((bits >> (i * 4u64)) & 15u64).to_u8()
+		let c: u8 = if digit < 10u8 { '0' + digit } else { 'a' + digit - 10u8 }
+		id.push(std.text.from_utf8([c]) ?? "")
+	}
+	id
+}
+
+/// Plans the deletion of each entity in `deletes` and of its descendants after the other changes in `plan`.
+/// It needs `w` only to find the `ecs.ChildOf` tables.
+priv fn plan_deletes<W: ecs.Reflect>(set: scene.SceneSet, mut plan: scene.Plan, mut w: W, deletes: [(str, str)]) {
+	for at in 0..set.scenes.len() {
+		let name = set.scenes[at].name.clone()
+		let pending: Vec<str> = []
+		for d in deletes {
+			if d.0 == name {
+				pending.push(d.1.clone())
+			}
+		}
+		if pending.is_empty() {
+			continue
+		}
+		pending.reverse()
+		let entities = edited_entities(set.scenes[at], at, plan)
+		let ignored: Vec<scene.Problem> = []
+		let parent_tables = load_rows(mut w, name, entities, Map.new<str, ecs.Entity>(), 0u64, mut ignored) { _, _ => false }
+		let children = Map.new<str, Vec<str>>()
+		for pt in parent_tables {
+			pt.parents.for_each { child, ups =>
+				for up in ups {
+					children.push_entry(up.clone(), child.clone())
+				}
+			}
+		}
+		let texts = Map.new<str, str>()
+		for item in entities {
+			texts.insert(item.id.clone(), text_of(item.bytes))
+		}
+		let seen = Set.new<str>()
+		while (try pending.pop()).ok() is .Some(id) {
+			if !seen.insert(id.clone()) {
+				continue
+			}
+			// An unknown ID gets a `before` that no entity can match, so the plan refuses it.
+			plan_delta(set, mut plan, scene.Delta { scene: name.clone(), id: id.clone(), table: .None, before: .Some(texts.lookup(id) ?? ""), after: .None })
+			for child in children.lookup(id) ?? [] {
+				pending.push(child.clone())
+			}
+		}
+	}
+	for d in deletes {
+		if find_scene(set, d.0).is_none() {
+			refuse(mut plan.problems, d.0, "", "scene is not loaded")
+		}
+	}
+}
+
+/// Returns the entities of a scene with the file content that `plan` gives them.
+/// Entities that the plan creates come last and have no live handle yet.
+priv fn edited_entities(loaded: scene.LoadedScene, at: u64, plan: scene.Plan) -> Vec<scene.SceneEntity> {
+	let entities: Vec<scene.SceneEntity> = []
+	for item in loaded.entities {
+		if plan.by_key.lookup(file_key(at, item.id)) is .Some(i) {
+			if plan.files[i].after is .Some(bytes) {
+				entities.push(scene.SceneEntity { id: item.id.clone(), entity: item.entity, bytes: bytes.clone() })
+			}
+		} else {
+			entities.push(item.clone())
+		}
+	}
+	for file in plan.files {
+		if file.scene == at && file.before.is_none() && file.after is .Some(bytes) {
+			entities.push(scene.SceneEntity { id: file.id.clone(), entity: ecs.ENTITY_INVALID, bytes: bytes.clone() })
+		}
+	}
+	entities
+}
+
+/// One scene after an edit, with the parents that its files give.
+priv struct scene.StagedScene {
+	at: u64
+	loaded: scene.LoadedScene
+	parent_tables: Vec<ParentTable>
+}
+
+/// Checks `plan`, writes its files, and then replaces the edited scenes in `set` and `w`.
+/// `next` is a clone of `w`. With `tidy` the new rows are written the way `scene.write` writes them.
+/// Without it they are written as `plan` holds them.
+priv fn apply<W: ecs.Reflect + std.Clone>(
+	mut set: scene.SceneSet,
+	mut w: W,
+	move next: W,
+	root: str,
+	move plan: scene.Plan,
+	tick: u64,
+	tidy: bool,
+) -> Vec<scene.Delta> needs { std.sys.Fs } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
+	// This comes first, because the other checks mean nothing if `set` is out of date.
+	check_disk(set, root, plan.files)?
+	let staged: Vec<scene.StagedScene> = []
+	for at in 0..set.scenes.len() {
+		let is_edited = false
+		for file in plan.files {
+			is_edited = is_edited || file.scene == at
+		}
+		if is_edited {
+			staged.push(stage_scene(mut next, set.scenes[at], at, mut plan, tick, tidy))
+		}
+	}
+	if !plan.problems.is_empty() {
+		fail scene.Refused { problems: plan.problems.clone() }
+	}
+	write_files(order_writes(set, root, plan, staged))?
+	for s in staged {
+		set.scenes[s.at] = s.loaded.clone()
+	}
+	w = move next
+	plan.deltas.clone()
+}
+
+/// Applies the part of `plan` that belongs to `loaded` to `w`, and adds every reason to refuse it to the plan.
+priv fn stage_scene<W: ecs.Reflect>(
+	mut w: W,
+	loaded: scene.LoadedScene,
+	at: u64,
+	mut plan: scene.Plan,
+	tick: u64,
+	tidy: bool,
+) -> scene.StagedScene {
+	let entities = edited_entities(loaded, at, plan)
+	let ids = Map.new<str, ecs.Entity>()
+	// All rows of these entities are loaded, because their live handle is new.
+	let fresh = Set.new<str>()
+	for i in 0..entities.len() {
+		// A plugin may have despawned the live entity of a file. An edit of that file brings it back.
+		if plan.by_key.contains(file_key(at, entities[i].id)) && !ecs.Reflect.is_entity_alive(w, entities[i].entity) {
+			entities[i].entity = ecs.Reflect.spawn_entity(mut w)
+			let _ = fresh.insert(entities[i].id.clone())
+		}
+		ids.insert(entities[i].id.clone(), entities[i].entity)
+	}
+
+	// Only a deletion or a new parent can make a file invalid that the edit does not touch.
+	let check_all = false
+	for file in plan.files {
+		if file.scene == at {
+			check_all = check_all || file.after.is_none()
+			for table in file.tables {
+				check_all = check_all || is_parent_table(w, table)
+			}
+		}
+	}
+	let touched: Vec<scene.SceneEntity> = []
+	for item in entities {
+		if plan.by_key.contains(file_key(at, item.id)) {
+			touched.push(item.clone())
+		}
+	}
+	let problems: Vec<scene.Problem> = []
+	let parent_tables = load_rows(mut w, loaded.name, if check_all { entities.clone() } else { touched }, ids, tick, mut problems) { id, table =>
+		fresh.contains(id) || changes_row(plan, at, id, table)
+	}
+	for p in problems {
+		plan.problems.push(p.clone())
+	}
+
+	for file in plan.files {
+		if file.scene == at && file.after is .Some(bytes) {
+			for table in file.tables {
+				if file_row(bytes, file.id, table).is_none() {
+					clear_row(mut w, table, ids.lookup(file.id) ?? ecs.ENTITY_INVALID, tick)
+				}
+			}
+		}
+	}
+	for item in loaded.entities {
+		if !ids.contains(item.id) {
+			let _ = ecs.Reflect.despawn_entity(mut w, item.entity, tick)
+		}
+	}
+	if tidy && plan.problems.is_empty() {
+		tidy_rows(w, loaded.name, at, entities, mut plan)
+		for i in 0..entities.len() {
+			if plan.by_key.lookup(file_key(at, entities[i].id)) is .Some(f) {
+				entities[i].bytes = plan.files[f].after.clone() ?? []
+			}
+		}
+	}
+	entities.sort_by { a, b => file_name(a.id).cmp(file_name(b.id)) }
+	scene.StagedScene { at: at, loaded: scene.LoadedScene { name: loaded.name.clone(), entities: move entities }, parent_tables: move parent_tables }
+}
+
+/// Rewrites the changed rows in `plan` from the rows that `w` kept for them.
+priv fn tidy_rows<W: ecs.Reflect>(w: W, scene_name: str, at: u64, entities: [scene.SceneEntity], mut plan: scene.Plan) {
+	let ids = Map.new<ecs.Entity, str>()
+	let live = Map.new<str, ecs.Entity>()
+	for item in entities {
+		ids.insert(item.entity, item.id.clone())
+		live.insert(item.id.clone(), item.entity)
+	}
+	for d in 0..plan.deltas.len() {
+		if plan.deltas[d].scene != scene_name || plan.deltas[d].after.is_none() {
+			continue
+		}
+		let id = plan.deltas[d].id.clone()
+		let entity = live.lookup(id) ?? ecs.ENTITY_INVALID
+		let i = plan.by_key.lookup(file_key(at, id)) ?? 0u64
+		let causes: Vec<str> = []
+		if plan.deltas[d].table is .Some(table) {
+			let idx = ecs.find_table_by_name(w, table) ?? 0u64
+			let bytes = with_row(plan.files[i].after ?? [], id, table, write_row(w, ids, idx, table, entity, mut causes))
+			plan.deltas[d].after = file_row(bytes, id, table)
+			plan.files[i].after = .Some(bytes)
+		} else {
+			let text = write_entity(w, ids, scene.SceneEntity { id: id.clone(), entity: entity, bytes: [] }, mut causes)
+			plan.files[i].after = .Some(std.bytes.of_str(text))
+			plan.deltas[d].after = .Some(text)
+		}
+		for cause in causes {
+			refuse(mut plan.problems, scene_name, id, cause)
+		}
+	}
+}
+
+priv fn is_parent_table<W: ecs.Reflect>(w: W, table: str) -> bool {
+	let .Some(idx) = ecs.find_table_by_name(w, table) else { return false }
+	let .Some(info) = ecs.Reflect.table_info(w, idx) else { return false }
+	info.relation == "ecs.ChildOf"
+}
+
+priv fn changes_row(plan: scene.Plan, at: u64, id: str, table: str) -> bool {
+	let .Some(i) = plan.by_key.lookup(file_key(at, id)) else { return false }
+	plan.files[i].tables.contains(table)
+}
+
+priv fn clear_row<W: ecs.Reflect>(mut w: W, table: str, entity: ecs.Entity, tick: u64) {
+	let .Some(idx) = ecs.find_table_by_name(w, table) else { return }
+	let .Some(info) = ecs.Reflect.table_info(w, idx) else { return }
+	if info.storage == "relation" {
+		// `remove_row` would also remove the pairs that point at `entity`, such as its children.
+		let _ = ecs.Reflect.set_json(mut w, idx, entity, "[]", tick)
+	} else {
+		let _ = ecs.Reflect.remove_row(mut w, idx, entity, tick)
+	}
+}

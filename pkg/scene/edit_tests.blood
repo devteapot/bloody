@@ -1,0 +1,700 @@
+namespace scene;
+
+const ROOT: str = "/game/scenes"
+
+/// A world, its scenes and the edit history of one client.
+priv struct scene.Bench {
+	set: scene.SceneSet
+	w: TestWorld
+	a: scene.History = scene.History {}
+	tick: u64 = 1u64
+}
+
+/// Writes `sources` to disk and loads them.
+priv fn open_bench(sources: [scene.Source]) -> scene.Bench needs { std.sys.Fs } fails { std.sys.IoError, scene.Refused } {
+	for source in sources {
+		write_source(ROOT, source)?
+	}
+	let bench = scene.Bench { set: scene.SceneSet.new(), w: test_world() }
+	scene.load_dir(mut bench.set, mut bench.w, ROOT, 0u64)?
+	bench
+}
+
+/// Lets a test write JSON with single quotes.
+priv fn js(text: str) -> str {
+	text.replace("'", "\"")
+}
+
+/// Sets a row of the scene `yard`. An empty `before` means that there is no row yet.
+priv fn set_row(id: str, table: str, before: str, row: str) -> scene.Change {
+	scene.Change.SetRow { scene: "yard", id: id.clone(), table: table.clone(), before: if before.is_empty() { .None } else { .Some(js(before)) }, row: js(row) }
+}
+
+priv fn remove_row(id: str, table: str, before: str) -> scene.Change {
+	scene.Change.RemoveRow { scene: "yard", id: id.clone(), table: table.clone(), before: js(before) }
+}
+
+priv fn delete(id: str) -> scene.Change {
+	scene.Change.Delete { scene: "yard", id: id.clone() }
+}
+
+priv fn spawn(prefix: str, rows: [scene.Row]) -> scene.Change {
+	scene.Change.Spawn { scene: "yard", prefix: prefix.clone(), rows: [scene.Row { table: r.table.clone(), json: js(r.json) } for r in rows] }
+}
+
+/// Every file under the scene root, with temporary files.
+priv fn disk_files() -> Vec<scene.File> needs { std.sys.Fs } fails { std.sys.IoError } {
+	let files: Vec<scene.File> = []
+	for dir in std.sys.Fs.list(ROOT)? {
+		for entry in std.sys.Fs.list("${ROOT}/${dir.name}")? {
+			let path = "${dir.name}/${entry.name}"
+			files.push(scene.File { name: path.clone(), bytes: std.sys.Fs.read("${ROOT}/${path}")? })
+		}
+	}
+	files.sort_by { a, b => a.name.cmp(b.name) }
+	files
+}
+
+/// Formats a failed edit, undo or redo as lines, so that a test can compare all of them at once.
+priv fn refused_lines(problems: [scene.Problem]) -> Vec<str> {
+	[p.line("") for p in problems]
+}
+
+priv enum scene.Step {
+	Edit(Vec<scene.Change>)
+	Undo
+	Redo
+}
+
+/// Runs one step and returns what stopped it, or an empty list.
+/// After a success it checks that the files, `SceneSet`, the live rows and a fresh load agree.
+/// After a failure it checks that nothing changed.
+priv fn run(mut bench: scene.Bench, mut history: scene.History, step: scene.Step) -> Vec<str> needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+	let set_before = bench.set.clone()
+	let w_before = bench.w.clone()
+	let history_before = history.clone()
+	let files_before = disk_files()?
+	bench.tick += 1u64
+	let lines = try {
+		provide { std.sys.Random.Fixed } {
+			match step {
+				scene.Step.Edit(changes) => {
+					let _ = scene.edit(mut history, mut bench.set, mut bench.w, ROOT, changes, bench.tick)?
+				}
+				scene.Step.Undo => assert(scene.undo(mut history, mut bench.set, mut bench.w, ROOT, bench.tick)?.is_some())
+				scene.Step.Redo => assert(scene.redo(mut history, mut bench.set, mut bench.w, ROOT, bench.tick)?.is_some())
+			}
+		}
+		Vec.new<str>()
+	} catch {
+		scene.Refused { problems } => refused_lines(problems)
+		scene.DiskChanged { paths } => ["disk changed: ${p}" for p in paths]
+		scene.DiskFailed { path, kind, not_restored } => ["disk failed: ${path}: ${kind}, not restored: ${std.text.join(not_restored, " ")}"]
+	}
+	if lines.is_empty() {
+		check_agrees(bench)
+	} else {
+		assert(bench.set == set_before)
+		assert(bench.w == w_before)
+		assert(bench.w.entities.write_seq == w_before.entities.write_seq)
+		assert(bench.w.positions.write_seq == w_before.positions.write_seq)
+		assert(disk_files()? == files_before)
+		if !lines[0].starts_with("/") || step is scene.Step.Edit(_) {
+			assert(history == history_before)
+		}
+	}
+	lines
+}
+
+priv fn check_agrees(bench: scene.Bench) needs { std.sys.Fs, std.test.Asserts } {
+	let fresh = test_world()
+	let fresh_set = scene.SceneSet.new()
+	let problems = try {
+		scene.load_dir(mut fresh_set, mut fresh, ROOT, 0u64)?
+		Vec.new<str>()
+	} catch {
+		scene.Refused { problems } => refused_lines(problems)
+	}
+	assert(problems == Vec.new<str>())
+	assert(bench.set.scenes.len() == fresh_set.scenes.len())
+	for i in 0..fresh_set.scenes.len() {
+		let live = bench.set.scenes[i]
+		let loaded = fresh_set.scenes[i]
+		assert(live.name == loaded.name)
+		assert([scene.File { name: e.id.clone(), bytes: e.bytes.clone() } for e in live.entities] == [scene.File { name: e.id.clone(), bytes: e.bytes.clone() } for e in loaded.entities])
+		assert(rows_of(bench.w, live) == rows_of(fresh, loaded))
+	}
+	assert(bench.w.entities.live_count == fresh.entities.live_count)
+	assert(bench.w.positions.len() == fresh.positions.len())
+	assert(bench.w.aims.len() == fresh.aims.len())
+	assert(bench.w.attached_to.len() == fresh.attached_to.len())
+	assert(bench.w.stored_in.len() == fresh.stored_in.len())
+	assert(bench.w.targeting.len() == fresh.targeting.len())
+}
+
+/// The live rows of a scene in the file form.
+priv fn rows_of(w: TestWorld, loaded: scene.LoadedScene) -> Vec<str> needs { std.test.Asserts } {
+	try {
+		[text_of(f.bytes) for f in scene.write(w, loaded)?]
+	} catch {
+		scene.Refused { problems } => {
+			assert(refused_lines(problems) == Vec.new<str>())
+			Vec.new<str>()
+		}
+	}
+}
+
+priv fn row_in_file(id: str, table: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+	file_row(std.sys.Fs.read("${ROOT}/yard/${id}.json")?, id, table) ?? "no row"
+}
+
+const TRUCK_POS: str = "{'x':100000000.125,'y':-0.0,'yaw':0.3}"
+
+test "each kind of change updates the file, SceneSet and the live row" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard(), dock()])?
+		let mine = scene.History.new()
+		let .Some(truck) = bench.set.entity("yard", "truck-00000003") else { assert(false); return () }
+
+		// Replace a row, with a missing field and keys out of order.
+		assert(run(mut bench, mut mine, .Edit([set_row("truck-00000003", "positions", TRUCK_POS, "{ 'y': 1e1, 'x': 7 }")]))? == Vec.new<str>())
+		assert(row_in_file("truck-00000003", "positions")? == js("{'x':7.0,'y':10.0,'yaw':0.1}"))
+		assert(bench.w.positions.get(truck) == .Some(scene.TestPos { x: 7.0, y: 10.0, yaw: 0.1f32 }))
+
+		// Add a row, and a row with references.
+		assert(run(mut bench, mut mine, .Edit([
+			set_row("hook-00000002", "positions", "", "{'x':1.5}"),
+			set_row("hook-00000002", "aims", "", "{'target':{'$$ref':'crane-00000001'}}"),
+			set_row("crane-00000001", "targeting", "[{'$$ref':'truck-00000003'},{'$$ref':'hook-00000002'}]", "[{'$$ref':'hook-00000002'}]"),
+		]))? == Vec.new<str>())
+		assert(mine.undo.len() == 2u64)
+		assert(row_in_file("crane-00000001", "targeting")? == js("[{'$$ref':'hook-00000002'}]"))
+
+		// Remove rows.
+		assert(run(mut bench, mut mine, .Edit([remove_row("hook-00000002", "positions", "{'x':1.5,'y':2.5,'yaw':0.1}")]))? == Vec.new<str>())
+		assert(row_in_file("hook-00000002", "positions")? == "no row")
+
+		// Spawn.
+		assert(run(mut bench, mut mine, .Edit([spawn("crate", [
+			scene.Row { table: "positions", json: "{'x':3}" },
+			scene.Row { table: "attached_to", json: "[{'$$ref':'hook-00000002'}]" },
+		])]))? == Vec.new<str>())
+		let added = mine.undo[3][0].clone()
+		assert(is_id(added.id) && added.id.starts_with("crate-"))
+		assert(bench.w.attached_to.objects_of(bench.set.entity("yard", added.id) ?? ecs.ENTITY_INVALID) == [bench.set.entity("yard", "hook-00000002") ?? ecs.ENTITY_INVALID])
+
+		// Delete, with the crate as a child. `crane` must let go of `hook` first.
+		assert(run(mut bench, mut mine, .Edit([
+			remove_row("crane-00000001", "targeting", "[{'$$ref':'hook-00000002'}]"),
+			delete("hook-00000002"),
+		]))? == Vec.new<str>())
+		assert(bench.set.entity("yard", "hook-00000002").is_none())
+		assert(bench.set.entity("yard", added.id).is_none())
+		assert(!std.sys.Fs.exists("${ROOT}/yard/hook-00000002.json")?)
+
+		// The truck kept its live handle, and undoing everything restores every byte.
+		assert(bench.set.entity("yard", "truck-00000003") == .Some(truck))
+		for _ in 0..5u64 {
+			assert(run(mut bench, mut mine, .Undo)? == Vec.new<str>())
+		}
+		assert(disk_files()?.len() == 5u64)
+		assert(scene.write(bench.w, bench.set.scenes[1])? == yard().files)
+		for _ in 0..5u64 {
+			assert(run(mut bench, mut mine, .Redo)? == Vec.new<str>())
+		}
+		assert(bench.set.scenes[1].entities.len() == 2u64)
+		assert(mine.redo.is_empty())
+	}
+}
+
+test "removing the parent row of an entity leaves its live children attached" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([scene.Source { name: "yard", files: [
+			entity_file("a-00000001", "{}"),
+			entity_file("b-00000002", js("{'attached_to':[{'$$ref':'a-00000001'}]}")),
+			entity_file("c-00000003", js("{'attached_to':[{'$$ref':'b-00000002'}]}")),
+		] }])?
+		let mine = scene.History.new()
+		assert(run(mut bench, mut mine, .Edit([remove_row("b-00000002", "attached_to", "[{'$$ref':'a-00000001'}]")]))? == Vec.new<str>())
+		assert(bench.w.attached_to.len() == 1u64)
+	}
+}
+
+test "an edit is refused if the file holds another row than the expected one" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let mine = scene.History.new()
+		let truck = "truck-00000003"
+		let next = "{'x':1.0,'y':2.0,'yaw':3.0}"
+		let holds = js("but it holds ${TRUCK_POS}")
+		assert(run(mut bench, mut mine, .Edit([set_row(truck, "positions", "{'x':100000000.25,'y':-0.0,'yaw':0.3}", next)]))? == [
+			"/yard/truck-00000003.json: `positions` was expected to hold ${js("{'x':100000000.25,'y':-0.0,'yaw':0.3}")}, ${holds}",
+		])
+		assert(run(mut bench, mut mine, .Edit([set_row(truck, "positions", "", next)]))? == ["/yard/truck-00000003.json: `positions` was expected to hold no row, ${holds}"])
+		assert(run(mut bench, mut mine, .Edit([remove_row(truck, "positions", "{'x':100000000.125,'y':-0.0}")]))?.len() == 1u64)
+		assert(run(mut bench, mut mine, .Edit([remove_row(truck, "positions", "{'x':100000000.125,'y':-0.0,'yaw':0.3,'z':1}")]))?.len() == 1u64)
+		assert(run(mut bench, mut mine, .Edit([remove_row(truck, "positions", "not JSON")]))?.len() == 1u64)
+		assert(run(mut bench, mut mine, .Edit([remove_row(truck, "targeting", "[]")]))? == ["/yard/truck-00000003.json: `targeting` was expected to hold [], but it holds no row"])
+
+		// Plugins may change the live row, but only the file counts.
+		let .Some(e) = bench.set.entity("yard", truck) else { assert(false); return () }
+		bench.w.positions.insert(e, scene.TestPos { x: 5.0 }, 1u64)
+		assert(run(mut bench, mut mine, .Edit([set_row(truck, "positions", "{ 'yaw':3e-1, 'y':0, 'x':100000000.1250 }", next)]))? == Vec.new<str>())
+	}
+}
+
+test "row comparison is by JSON value" {
+	for pair in [("{\"a\":[1,{\"b\":null}],\"c\":\"\\u0041/\"}", " {\"c\" : \"A\\/\",\"a\" : [1.0, {\"b\":null} ]}"), ("1e2", "100"), ("-0", "0")] {
+		assert(same_json(.Some(pair.0.clone()), .Some(pair.1.clone())))
+	}
+	for pair in [("[1,2]", "[2,1]"), ("[1]", "[1,2]"), ("[1,2]", "[1]"), ("{\"a\":1}", "{\"a\":1,\"b\":2}"), ("{\"a\":1,\"b\":2}", "{\"a\":1,\"a\":1}"), ("9007199254740993", "9007199254740992"), ("true", "false"), ("null", "0"), ("{\"a\":1}", "{\"a\":1} x")] {
+		assert(!same_json(.Some(pair.0.clone()), .Some(pair.1.clone())))
+	}
+	assert(same_json(.None, .None) && !same_json(.None, .Some("null")) && !same_json(.Some("null"), .None))
+}
+
+test "one refused edit names every problem in it" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let mine = scene.History.new()
+		assert(run(mut bench, mut mine, .Edit([
+			set_row("truck-00000003", "positions", TRUCK_POS, "{'x':1.0,'z':2.0}"),
+			set_row("truck-00000003", "wheels", "", "{}"),
+			set_row("truck-00000003", "gravity", "", "1.0"),
+			set_row("truck-00000003", "targeting", "", "[{'$$index':0,'$$gen':1}]"),
+			set_row("hook-00000002", "positions", "", "{'x':1.0},'aims':{"),
+			set_row("hook-00000002", "attached_to", "[{'$$ref':'truck-00000003'}]", "[{'$$ref':'truck-00000003'},{'$$ref':'crane-00000001'}]"),
+			set_row("../../etc-00000001", "positions", "", "{'x':1.0}"),
+			set_row("lamp-0000000c", "positions", "", "{'x':1.0}"),
+			delete("lamp-0000000d"),
+			spawn("Crate", []),
+			scene.Change.Delete { scene: "attic", id: "lamp-0000000c" },
+			scene.Change.Spawn { scene: "attic", prefix: "lamp", rows: [] },
+			set_row("crane-00000001", "aims", "", "{}"),
+		]))? == [
+			js("/yard/hook-00000002.json: `positions` is not valid JSON"),
+			"/yard/../../etc-00000001.json: entity is not in this scene",
+			"/yard/lamp-0000000c.json: entity is not in this scene",
+			"/yard: ID prefix `Crate` may hold only lowercase letters, digits and hyphens",
+			"/attic: scene is not loaded",
+			js("/yard/crane-00000001.json: `aims` was expected to hold no row, but it holds {'route':[{'$$ref':'truck-00000003'},{'$$ref':null}],'slot':{'gen':7,'index':3},'target':{'$$ref':'truck-00000003'}}"),
+			"/yard/lamp-0000000d.json: entity is not in this scene",
+			"/attic: scene is not loaded",
+			"/yard/hook-00000002.json: `attached_to` lists 2 parents, but an entity can have only one",
+			"/yard/truck-00000003.json: `gravity` is a singleton resource, which a scene cannot set",
+			"/yard/truck-00000003.json: unknown field `positions.z`",
+			js("/yard/truck-00000003.json: `targeting` holds a live entity handle, but a file must use {'$$ref':'<id>'}"),
+			"/yard/truck-00000003.json: `targeting` must be a list of references",
+			"/yard/truck-00000003.json: unknown table `wheels`",
+		])
+	}
+}
+
+test "undo reverts one row and keeps another client's row of the same entity" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let a = scene.History.new()
+		let b = scene.History.new()
+		let truck = "truck-00000003"
+		let aims = "{'route':[],'slot':{'gen':0,'index':0},'target':{'$$ref':null}}"
+		let moved = "{'x':1.0,'y':2.0,'yaw':3.0}"
+		assert(run(mut bench, mut a, .Edit([set_row(truck, "positions", TRUCK_POS, moved)]))? == Vec.new<str>())
+		assert(run(mut bench, mut b, .Edit([set_row(truck, "aims", aims, "{'target':{'$$ref':'hook-00000002'}}")]))? == Vec.new<str>())
+		assert(run(mut bench, mut a, .Undo)? == Vec.new<str>())
+		assert(row_in_file(truck, "positions")? == js(TRUCK_POS))
+		assert(row_in_file(truck, "aims")? == js("{'route':[],'slot':{'gen':0,'index':0},'target':{'$$ref':'hook-00000002'}}"))
+		assert(run(mut bench, mut b, .Undo)? == Vec.new<str>())
+		assert(rows_of(bench.w, bench.set.scenes[0]) == [text_of(f.bytes) for f in yard().files])
+
+		// `a` edits two entities, `b` edits the row that `a` edited last, and the older edit of `a` stays reachable.
+		assert(run(mut bench, mut a, .Edit([set_row("hook-00000002", "positions", "", moved)]))? == Vec.new<str>())
+		assert(a.redo.is_empty())
+		assert(run(mut bench, mut a, .Edit([set_row(truck, "positions", TRUCK_POS, moved)]))? == Vec.new<str>())
+		assert(run(mut bench, mut b, .Edit([set_row(truck, "positions", moved, "{'x':9.0}")]))? == Vec.new<str>())
+		assert(run(mut bench, mut a, .Undo)? == [js("/yard/truck-00000003.json: `positions` was expected to hold ${moved}, but it holds {'x':9.0,'y':2.5,'yaw':0.1}")])
+		assert(a.undo.len() == 1u64 && a.redo.is_empty())
+		assert(run(mut bench, mut a, .Undo)? == Vec.new<str>())
+		assert(row_in_file("hook-00000002", "positions")? == "no row")
+		assert(row_in_file(truck, "positions")? == js("{'x':9.0,'y':2.5,'yaw':0.1}"))
+		assert(a.undo.is_empty() && scene.undo(mut a, mut bench.set, mut bench.w, ROOT, 9u64)?.is_none())
+	}
+}
+
+/// `ship` and `crew` refer to each other, and `bolt` is two levels below `ship`.
+priv fn harbor() -> scene.Source {
+	scene.Source { name: "yard", files: [
+		entity_file("bolt-00000004", js("{'attached_to':[{'$$ref':'crew-00000002'}],'positions':{'x':0.1,'y':2.5,'yaw':0.1}}")),
+		entity_file("crew-00000002", js("{'attached_to':[{'$$ref':'ship-00000001'}]}")),
+		entity_file("deck-00000003", js("{'attached_to':[{'$$ref':'ship-00000001'}],'targeting':[{'$$ref':'bolt-00000004'}]}")),
+		entity_file("gull-00000005", js("{'positions':{'x':1.0,'y':2.5,'yaw':0.1}}")),
+		entity_file("ship-00000001", js("{'aims':{'route':[],'slot':{'gen':0,'index':0},'target':{'$$ref':'crew-00000002'}},'positions':{'x':100000000.125,'y':2.5,'yaw':0.1}}")),
+	] }
+}
+
+test "undoing a delete restores all descendants with the same bytes and keeps other edits" {
+	provide { std.sys.MemFs } {
+		// This file has spaces and lacks fields. An undo must not tidy it.
+		let source = harbor()
+		source.files[0] = entity_file("bolt-00000004", js("{ 'positions':{'x':3}, 'attached_to':[{'$$ref':'crew-00000002'}] }"))
+		let bench = open_bench([source.clone()])?
+		let a = scene.History.new()
+		let b = scene.History.new()
+		assert(run(mut bench, mut a, .Edit([delete("ship-00000001")]))? == Vec.new<str>())
+		assert([f.name.clone() for f in disk_files()?] == ["yard/gull-00000005.json"])
+		assert(run(mut bench, mut b, .Edit([set_row("gull-00000005", "positions", "{'x':1.0,'y':2.5,'yaw':0.1}", "{'x':8.0}")]))? == Vec.new<str>())
+		assert(run(mut bench, mut a, .Undo)? == Vec.new<str>())
+		let files = disk_files()?
+		assert(files.len() == 5u64)
+		for i in 0..5u64 {
+			if i == 3u64 {
+				assert(row_in_file("gull-00000005", "positions")? == js("{'x':8.0,'y':2.5,'yaw':0.1}"))
+			} else {
+				assert(files[i].bytes == source.files[i].bytes)
+			}
+		}
+		assert(run(mut bench, mut a, .Redo)? == Vec.new<str>())
+		assert(disk_files()?.len() == 1u64)
+	}
+}
+
+test "spawn, set, undo twice and redo twice" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let mine = scene.History.new()
+		assert(run(mut bench, mut mine, .Edit([spawn("crate", [scene.Row { table: "positions", json: "{'x':1.0}" }])]))? == Vec.new<str>())
+		let id = mine.undo[0][0].id.clone()
+		assert(run(mut bench, mut mine, .Edit([set_row(id, "positions", "{'x':1.0,'y':2.5,'yaw':0.1}", "{'x':2.0}")]))? == Vec.new<str>())
+		let files = disk_files()?
+		assert(run(mut bench, mut mine, .Undo)? == Vec.new<str>())
+		assert(run(mut bench, mut mine, .Undo)? == Vec.new<str>())
+		assert(bench.set.entity("yard", id).is_none())
+		assert(run(mut bench, mut mine, .Redo)? == Vec.new<str>())
+		assert(run(mut bench, mut mine, .Redo)? == Vec.new<str>())
+		assert(disk_files()? == files)
+		assert(bench.w.positions.get(bench.set.entity("yard", id) ?? ecs.ENTITY_INVALID) == .Some(scene.TestPos { x: 2.0 }))
+	}
+}
+
+test "a new ID skips the IDs that the scene and the same edit already use" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let mine = scene.History.new()
+		// `Random.Fixed` returns the same bytes for every spawn.
+		assert(run(mut bench, mut mine, .Edit([spawn("crate", []), spawn("crate", [])]))? == Vec.new<str>())
+		assert(run(mut bench, mut mine, .Edit([spawn("crate", [])]))? == Vec.new<str>())
+		assert(bench.set.scenes[0].entities.len() == 6u64)
+	}
+}
+
+test "undoing a spawn is refused after another client changed the entity or refers to it" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let a = scene.History.new()
+		let b = scene.History.new()
+		assert(run(mut bench, mut a, .Edit([spawn("crate", [])]))? == Vec.new<str>())
+		let id = a.undo[0][0].id.clone()
+		assert(run(mut bench, mut b, .Edit([set_row(id, "positions", "", "{'x':1.0}")]))? == Vec.new<str>())
+		let older = a.clone()
+		assert(run(mut bench, mut a, .Undo)? == [js("/yard/${id}.json: entity was expected to hold {'id':'${id}','rows':{}}, but it holds {'id':'${id}','rows':{'positions':{'x':1.0,'y':2.5,'yaw':0.1}}}")])
+		assert(a == scene.History.new())
+
+		assert(run(mut bench, mut b, .Undo)? == Vec.new<str>())
+		assert(run(mut bench, mut b, .Edit([set_row("truck-00000003", "attached_to", "", "[{'$$ref':'${id}'}]")]))? == Vec.new<str>())
+		assert(run(mut bench, mut older, .Undo)? == ["/yard/truck-00000003.json: `attached_to` refers to `${id}`, which is not in this scene"])
+		assert(older == scene.History.new())
+	}
+}
+
+test "a refused redo also drops the entries that build on it" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let a = scene.History.new()
+		let b = scene.History.new()
+		let moved = "{'x':1.0,'y':2.0,'yaw':3.0}"
+		assert(run(mut bench, mut a, .Edit([spawn("crate", [])]))? == Vec.new<str>())
+		let id = a.undo[0][0].id.clone()
+		assert(run(mut bench, mut a, .Edit([set_row("hook-00000002", "positions", "", moved)]))? == Vec.new<str>())
+		assert(run(mut bench, mut a, .Edit([set_row(id, "positions", "", moved)]))? == Vec.new<str>())
+		assert(run(mut bench, mut a, .Edit([set_row("truck-00000003", "targeting", "", "[{'$$ref':'${id}'}]")]))? == Vec.new<str>())
+		assert(run(mut bench, mut a, .Edit([set_row("truck-00000003", "targeting", "[{'$$ref':'${id}'}]", "[{'$$ref':'hook-00000002'}]")]))? == Vec.new<str>())
+		for _ in 0..5u64 {
+			assert(run(mut bench, mut a, .Undo)? == Vec.new<str>())
+		}
+		// `b` gets the same ID, because `Random.Fixed` repeats itself.
+		assert(run(mut bench, mut b, .Edit([spawn("crate", [])]))? == Vec.new<str>())
+		assert(run(mut bench, mut a, .Redo)? == ["/yard/${id}.json: entity already exists"])
+		assert(a.undo.is_empty() && a.redo.len() == 1u64)
+		assert(run(mut bench, mut a, .Redo)? == Vec.new<str>())
+		assert(row_in_file("hook-00000002", "positions")? == js(moved))
+		assert(a.redo.is_empty() && scene.redo(mut a, mut bench.set, mut bench.w, ROOT, 9u64)?.is_none())
+	}
+}
+
+test "a delete is refused if a remaining entity refers to a descendant" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([harbor()])?
+		let mine = scene.History.new()
+		assert(run(mut bench, mut mine, .Edit([set_row("gull-00000005", "targeting", "", "[{'$$ref':'bolt-00000004'}]")]))? == Vec.new<str>())
+		assert(run(mut bench, mut mine, .Edit([delete("ship-00000001")]))? == ["/yard/gull-00000005.json: `targeting` refers to `bolt-00000004`, which is not in this scene"])
+		// The reference may go in the same edit, and so may a child that should survive.
+		assert(run(mut bench, mut mine, .Edit([delete("ship-00000001"), set_row("bolt-00000004", "attached_to", "[{'$$ref':'crew-00000002'}]", "[{'$$ref':'gull-00000005'}]")]))? == Vec.new<str>())
+		assert([f.name.clone() for f in disk_files()?] == ["yard/bolt-00000004.json", "yard/gull-00000005.json"])
+	}
+}
+
+test "an edit is refused if it changes a row twice or changes what it deletes" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([harbor()])?
+		let mine = scene.History.new()
+		assert(run(mut bench, mut mine, .Edit([set_row("crew-00000002", "positions", "", "{'x':1.0}"), set_row("crew-00000002", "positions", "", "{'x':2.0}")]))? == ["/yard/crew-00000002.json: `positions` is changed twice by this edit"])
+		assert(run(mut bench, mut mine, .Edit([set_row("crew-00000002", "positions", "", "{'x':1.0}"), delete("ship-00000001")]))? == ["/yard/crew-00000002.json: entity is both changed and deleted by this edit"])
+		assert(run(mut bench, mut mine, .Edit([]))? == Vec.new<str>())
+		assert(mine == scene.History.new())
+	}
+}
+
+test "an edit is refused if it creates a parent cycle or a dangling reference" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([harbor()])?
+		let mine = scene.History.new()
+		assert(run(mut bench, mut mine, .Edit([set_row("ship-00000001", "attached_to", "", "[{'$$ref':'bolt-00000004'}]")]))? == [
+			"/yard/bolt-00000004.json: parent cycle in `attached_to`: bolt-00000004 -> crew-00000002 -> ship-00000001 -> bolt-00000004",
+		])
+		assert(run(mut bench, mut mine, .Edit([set_row("gull-00000005", "aims", "", "{'target':{'$$ref':'lamp-0000000c'}}")]))? == [
+			"/yard/gull-00000005.json: `aims` refers to `lamp-0000000c`, which is not in this scene",
+		])
+	}
+}
+
+test "an edit keeps live rows that it does not change, and brings back a despawned entity" {
+	provide { std.sys.MemFs, std.sys.Random.Fixed } {
+		let bench = open_bench([harbor()])?
+		let mine = scene.History.new()
+		let .Some(ship) = bench.set.entity("yard", "ship-00000001") else { assert(false); return () }
+		let .Some(gull) = bench.set.entity("yard", "gull-00000005") else { assert(false); return () }
+		let drifted = scene.TestPos { x: 5.0 }
+		bench.w.positions.insert(ship, drifted, 1u64)
+		bench.w.positions.insert(gull, drifted, 1u64)
+		let _ = scene.edit(mut mine, mut bench.set, mut bench.w, ROOT, [set_row("ship-00000001", "attached_to", "", "[{'$$ref':'gull-00000005'}]")], 2u64)?
+		assert(bench.w.positions.get(ship) == .Some(drifted))
+		assert(bench.w.positions.get(gull) == .Some(drifted))
+		assert(row_in_file("ship-00000001", "positions")? == js("{'x':100000000.125,'y':2.5,'yaw':0.1}"))
+
+		assert(ecs.Reflect.despawn_entity(mut bench.w, gull, 3u64))
+		let _ = scene.edit(mut mine, mut bench.set, mut bench.w, ROOT, [set_row("gull-00000005", "targeting", "", "[{'$$ref':'ship-00000001'}]")], 4u64)?
+		let .Some(back) = bench.set.entity("yard", "gull-00000005") else { assert(false); return () }
+		assert(back != gull)
+		assert(bench.w.positions.get(back) == .Some(scene.TestPos { x: 1.0 }))
+		assert(bench.w.targeting.objects_of(back) == [ship])
+	}
+}
+
+test "files that changed on disk are not overwritten, and the undo entry stays" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let mine = scene.History.new()
+		let truck = "${ROOT}/yard/truck-00000003.json"
+		let moved = "{'x':1.0,'y':2.0,'yaw':3.0}"
+		assert(run(mut bench, mut mine, .Edit([set_row("truck-00000003", "positions", TRUCK_POS, moved)]))? == Vec.new<str>())
+		let ours = std.sys.Fs.read(truck)?
+		let changed = ["disk changed: ${truck}"]
+
+		std.sys.Fs.write(truck, yard().files[2].bytes)?
+		assert(run(mut bench, mut mine, .Undo)? == changed)
+		// The disk is reported first, even if the expected row is stale too.
+		assert(run(mut bench, mut mine, .Edit([set_row("truck-00000003", "positions", TRUCK_POS, moved)]))? == changed)
+		std.sys.Fs.remove(truck)?
+		assert(run(mut bench, mut mine, .Undo)? == changed)
+		assert(run(mut bench, mut mine, .Edit([remove_row("truck-00000003", "positions", moved)]))? == changed)
+		std.sys.Fs.write(truck, ours)?
+		assert(run(mut bench, mut mine, .Undo)? == Vec.new<str>())
+
+		// Files that appeared where the edit wants to create one.
+		assert(run(mut bench, mut mine, .Edit([spawn("crate", [])]))? == Vec.new<str>())
+		let id = mine.undo[0][0].id.clone()
+		assert(run(mut bench, mut mine, .Undo)? == Vec.new<str>())
+		std.sys.write_text("${ROOT}/yard/${id}.json", "theirs")?
+		assert(run(mut bench, mut mine, .Redo)? == ["disk changed: ${ROOT}/yard/${id}.json"])
+		assert(run(mut bench, mut mine, .Edit([spawn("crate", [])]))? == ["disk changed: ${ROOT}/yard/${id}.json"])
+
+		// An ID never leads out of the scene directory.
+		std.sys.write_text("/game/key-00000001.json", "secret")?
+		assert(run(mut bench, mut mine, .Edit([set_row("../../key-00000001", "positions", "", moved)]))? == ["/yard/../../key-00000001.json: entity is not in this scene"])
+
+		// The directory has to be loaded again before an edit can use an added file.
+		std.sys.write_text("${ROOT}/yard/lamp-0000000c.json", "theirs")?
+		assert(run(mut bench, mut mine, .Edit([set_row("lamp-0000000c", "positions", "", moved)]))? == ["disk changed: ${ROOT}/yard/lamp-0000000c.json"])
+	}
+}
+
+/// Fails the file change after the first `allowed` ones. If `crashed`, it also fails everything after that.
+priv layer scene.FailingFs(allowed: u64, crashed: bool): std.sys.Fs needs { std.sys.Fs } {
+	let count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+	fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+		allow_change(count, allowed, crashed)?
+		std.sys.Fs.rename_os(from, to)?
+	}
+	fn remove(path: str) fails { std.sys.IoError } {
+		allow_change(count, allowed, crashed)?
+		std.sys.Fs.remove(path)?
+	}
+	fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+		if crashed {
+			fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: "" }
+		}
+		std.sys.Fs.remove_os(path)?
+	}
+	..
+}
+
+priv fn allow_change(count: view std.sync.Shared<std.sync.Atomic<u64>>, allowed: u64, crashed: bool) fails { std.sys.IoError } {
+	let n = std.sync.Shared.with(count) { c => c.fetch_add(1u64, .SeqCst) }
+	if n == allowed || (crashed && n > allowed) {
+		fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: "" }
+	}
+}
+
+/// Runs a step that the file system stops, and checks that the world and the history stay as they were.
+/// Returns the paths that were not restored, or `.None` if the step finished.
+priv fn interrupted(mut bench: scene.Bench, mut history: scene.History, step: scene.Step) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Random, std.test.Asserts } {
+	let set_before = bench.set.clone()
+	let w_before = bench.w.clone()
+	let history_before = history.clone()
+	let not_restored: Vec<str> = []
+	try {
+		match step {
+			scene.Step.Edit(changes) => { let _ = scene.edit(mut history, mut bench.set, mut bench.w, ROOT, changes, 50u64)? }
+			scene.Step.Undo => { let _ = scene.undo(mut history, mut bench.set, mut bench.w, ROOT, 50u64)? }
+			scene.Step.Redo => { let _ = scene.redo(mut history, mut bench.set, mut bench.w, ROOT, 50u64)? }
+		}
+		return .None
+	} catch {
+		scene.DiskFailed { kind, not_restored: paths, .. } => {
+			assert(kind is std.sys.IoKind.Denied)
+			not_restored = paths.clone()
+		}
+		scene.Refused { .. } => assert(false)
+		scene.DiskChanged { .. } => assert(false)
+	}
+	assert(bench.set == set_before)
+	assert(bench.w == w_before)
+	assert(history == history_before)
+	.Some(not_restored)
+}
+
+/// The last step of `steps` makes `writes` file changes.
+priv struct scene.Case {
+	source: scene.Source
+	steps: Vec<scene.Step>
+	writes: u64
+	/// No write may leave fewer rows than this in `positions`.
+	positions: u64
+}
+
+priv fn several_file_cases() -> Vec<scene.Case> {
+	let remove: Vec<scene.Change> = [delete("ship-00000001")]
+	// Moves `bolt` away from the deleted entities, and spawns a child for it.
+	let rescue: Vec<scene.Change> = [
+		delete("ship-00000001"),
+		set_row("bolt-00000004", "attached_to", "[{'$$ref':'crew-00000002'}]", "[{'$$ref':'gull-00000005'}]"),
+		spawn("crate", [scene.Row { table: "attached_to", json: "[{'$$ref':'bolt-00000004'}]" }]),
+	]
+	// Turns a -> b -> c -> d into c -> d -> a -> b. `c` keeps its parent row and is not part of the edit.
+	let chain = scene.Source { name: "yard", files: [
+		entity_file("a-00000001", js("{'attached_to':[{'$$ref':'b-00000002'}]}")),
+		entity_file("b-00000002", js("{'attached_to':[{'$$ref':'c-00000003'}]}")),
+		entity_file("c-00000003", js("{'attached_to':[{'$$ref':'d-00000004'}]}")),
+		entity_file("d-00000004", "{}"),
+	] }
+	let turn: Vec<scene.Change> = [
+		set_row("d-00000004", "attached_to", "", "[{'$$ref':'a-00000001'}]"),
+		remove_row("b-00000002", "attached_to", "[{'$$ref':'c-00000003'}]"),
+	]
+	// `a` and `b` swap places in two parent tables at once, so neither file can be written first as a whole.
+	let pair = scene.Source { name: "yard", files: [
+		entity_file("a-00000001", js("{'attached_to':[{'$$ref':'b-00000002'}],'positions':{'x':1.0,'y':2.5,'yaw':0.1}}")),
+		entity_file("b-00000002", js("{'positions':{'x':2.0,'y':2.5,'yaw':0.1},'stored_in':[{'$$ref':'a-00000001'}]}")),
+	] }
+	let swap: Vec<scene.Change> = [
+		remove_row("a-00000001", "attached_to", "[{'$$ref':'b-00000002'}]"),
+		set_row("a-00000001", "stored_in", "", "[{'$$ref':'b-00000002'}]"),
+		remove_row("b-00000002", "stored_in", "[{'$$ref':'a-00000001'}]"),
+		set_row("b-00000002", "attached_to", "", "[{'$$ref':'a-00000001'}]"),
+	]
+	[
+		// Deleting `ship` takes four files, and one more write because `ship` and `crew` refer to each other.
+		scene.Case { source: harbor(), steps: [.Edit(remove.clone())], writes: 5u64, positions: 1u64 },
+		scene.Case { source: harbor(), steps: [.Edit(remove.clone()), .Undo], writes: 5u64, positions: 1u64 },
+		scene.Case { source: harbor(), steps: [.Edit(remove.clone()), .Undo, .Redo], writes: 5u64, positions: 1u64 },
+		scene.Case { source: harbor(), steps: [.Edit(rescue.clone())], writes: 6u64, positions: 2u64 },
+		scene.Case { source: harbor(), steps: [.Edit(rescue.clone()), .Undo], writes: 6u64, positions: 2u64 },
+		scene.Case { source: chain.clone(), steps: [.Edit(turn.clone())], writes: 2u64, positions: 0u64 },
+		scene.Case { source: chain.clone(), steps: [.Edit(turn.clone()), .Undo], writes: 2u64, positions: 0u64 },
+		scene.Case { source: pair, steps: [.Edit(swap)], writes: 3u64, positions: 2u64 },
+	]
+}
+
+/// Loads `case` and runs all of its steps except the last.
+priv fn open_case(case: scene.Case, mut history: scene.History) -> scene.Bench needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, scene.Refused } {
+	let bench = open_bench([case.source.clone()])?
+	for i in 0..case.steps.len() - 1u64 {
+		assert(run(mut bench, mut history, case.steps[i])? == Vec.new<str>())
+	}
+	bench
+}
+
+test "the scene loads if a crash follows any write of an edit of several files" {
+	let found_leftover = false
+	for case in several_file_cases() {
+		let last = case.steps.len() - 1u64
+		for n in 0..=case.writes {
+			provide { std.sys.MemFs } {
+				let history = scene.History.new()
+				let bench = open_case(case, mut history)?
+				let left = provide { scene.FailingFs(n, true), std.sys.Random.Fixed } { interrupted(mut bench, mut history, case.steps[last]) }
+				assert(left.is_none() == (n == case.writes))
+				if left is .Some(paths) {
+					assert(paths.is_empty() == (n == 0u64))
+					// The crash may also leave a temporary file behind.
+					let set = scene.SceneSet.new()
+					let w = test_world()
+					scene.load_dir(mut set, mut w, ROOT, 0u64)?
+					assert(w.positions.len() >= case.positions)
+					for file in disk_files()? {
+						found_leftover = found_leftover || file.name.contains(".json.blood-tmp-")
+					}
+				}
+			}
+		}
+	}
+	assert(found_leftover)
+}
+
+test "a failed write restores the files that the edit already changed" {
+	for case in several_file_cases() {
+		let last = case.steps.len() - 1u64
+		for n in 0..case.writes {
+			provide { std.sys.MemFs } {
+				let history = scene.History.new()
+				let bench = open_case(case, mut history)?
+				let files = disk_files()?
+				let left = provide { scene.FailingFs(n, false), std.sys.Random.Fixed } { interrupted(mut bench, mut history, case.steps[last]) }
+				assert(left == .Some([]))
+				assert(disk_files()? == files)
+				// Nothing blocks a second try.
+				assert(run(mut bench, mut history, case.steps[last])? == Vec.new<str>())
+			}
+		}
+	}
+}
+
+test "a small move far from the origin is exact in the file and in the live row" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let mine = scene.History.new()
+		assert(run(mut bench, mut mine, .Edit([set_row("truck-00000003", "positions", TRUCK_POS, "{'x':100000000.375,'y':-0.0,'yaw':0.3}")]))? == Vec.new<str>())
+		assert(row_in_file("truck-00000003", "positions")? == js("{'x':100000000.375,'y':-0.0,'yaw':0.3}"))
+		let .Some(pos) = bench.w.positions.get(bench.set.entity("yard", "truck-00000003") ?? ecs.ENTITY_INVALID) else { assert(false); return () }
+		assert(pos.x - 100000000.125 == 0.25)
+	}
+}
