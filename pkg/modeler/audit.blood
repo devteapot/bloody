@@ -102,6 +102,9 @@ pub struct modeler.AuditTri {
 priv struct MeshTriIndex {
 	pub tris: Vec<modeler.AuditTri>
 	pub verts: Vec<spatial.Vec3>
+	pub part_bases: Vec<u32>
+	pub vertex_sources: Vec<u64>
+	pub component_sources: Vec<u64>
 	pub component_points: Vec<spatial.Vec3>
 	pub bvh: spatial.Bvh3D
 	pub closed: bool
@@ -562,9 +565,8 @@ priv fn point_inside(idx: MeshTriIndex, p_local: spatial.Vec3) -> bool {
 				}
 			}
 		}
-		if (hits % 2u32) == 1u32 {
-			votes += 1u32
-		}
+		if (hits % 2u32) == 1u32 { votes += 1u32 }
+		if di == 1u64 && votes != 1u32 { return votes == 2u32 }
 	}
 	votes >= 2u32
 }
@@ -776,6 +778,7 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 	let total_v = emesh.total_vertices()
 	let local_verts: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(total_v)
 	let qkeys: Vec<PosKey> = Vec.with_capacity<PosKey>(total_v)
+	let vertex_sources: Vec<u64> = []
 	let unique_verts: Vec<spatial.Vec3> = []
 	let seen_pos = Set.new<PosKey>()
 	let all_indices: Vec<u32> = []
@@ -802,6 +805,7 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 				qkeys.push(qk)
 				if seen_pos.insert(qk) {
 					unique_verts.push(lp)
+					vertex_sources.push(v_base.to_u64()+vi)
 				}
 			}
 		}
@@ -867,6 +871,7 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 	}
 	bvh.rebuild()
 
+	let component_sources: Vec<u64> = []
 	let component_points: Vec<spatial.Vec3> = []
 	let seen_roots = Set.new<u64>()
 	for vi in 0u64..total_v {
@@ -875,6 +880,7 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 			let root = uf_find(mut parent, vi)
 			if seen_roots.insert(root) {
 				component_points.push(local_verts[root])
+				component_sources.push(root)
 			}
 		}
 	}
@@ -883,6 +889,9 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 	MeshTriIndex {
 		tris: tris,
 		verts: unique_verts,
+		part_bases: bases,
+		vertex_sources: vertex_sources,
+		component_sources: component_sources,
 		component_points: component_points,
 		bvh: bvh,
 		closed: !empty && non_finite == 0u32 && open_edges == 0u32 && !non_manifold,
@@ -890,6 +899,39 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 		degen: degen,
 		open_edges: open_edges,
 		empty: empty,
+	}
+}
+
+// Points use the original part order. The SAH build permutes entries, so
+// refresh each entry by triangle id before folding children into their parents.
+priv fn refit_mesh_tri_index(mut idx: MeshTriIndex, points: [spatial.Vec3]) {
+	for i in 0..idx.verts.len() { idx.verts[i] = points[idx.vertex_sources[i]] }
+	for i in 0..idx.component_points.len() { idx.component_points[i] = points[idx.component_sources[i]] }
+	for t in mut idx.tris {
+		let base = idx.part_bases[t.part_idx.to_u64()]
+		let tri = make_audit_tri(points[(base+t.v0).to_u64()],points[(base+t.v1).to_u64()],points[(base+t.v2).to_u64()])
+		tri.part_idx = t.part_idx
+		tri.tri_idx = t.tri_idx
+		tri.v0 = t.v0
+		tri.v1 = t.v1
+		tri.v2 = t.v2
+		t = tri
+	}
+	for entry in mut idx.bvh.entries {
+		entry.bounds = tri_to_aabb(idx.tris[entry.entity.index.to_u64()])
+	}
+	let i = idx.bvh.nodes.len()
+	while i > 0u64 {
+		i -= 1u64
+		let n = idx.bvh.nodes[i]
+		let first = n.left_or_first.to_u64()
+		if n.count == 0u32 {
+			idx.bvh.nodes[i].bounds = idx.bvh.nodes[first].bounds.union(idx.bvh.nodes[n.right.to_u64()].bounds)
+		} else {
+			let bounds = idx.bvh.entries[first].bounds
+			for j in 1..n.count.to_u64() { bounds = bounds.union(idx.bvh.entries[first+j].bounds) }
+			idx.bvh.nodes[i].bounds = bounds
+		}
 	}
 }
 
@@ -1226,9 +1268,7 @@ priv fn query_node_pair(
 	} else {
 		(std.f32.max(box_dist, eff_cut), MEASURE_LOWER_BOUND)
 	}
-	let (depth, axis, depth_known) = if coplanar_count > 0u32 {
-		(0.0f32, zero_v, true)
-	} else if any_pierce && need_depth {
+	let (depth, axis, depth_known) = if any_pierce && need_depth {
 		compute_inside_depth(
 			edge_list_a, edge_list_b,
 			idx_a, idx_b, mat_a, inv_a, mat_b, inv_b, ba, bb,
@@ -1641,10 +1681,11 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 				mesh_indices, node_mesh_ids, node_world_mats, node_inv_mats, node_bounds,
 			)
 			let cop_area_mm2 = res.coplanar_area_m2 * 1_000_000.0f32
-			let rel = if res.coplanar_count > 0u32 && cop_area_mm2 > coplanar_min_area {
-				"coplanar_overlap"
-			} else if res.pierce && (!res.depth_known || res.depth > contact_tol) {
+			let z_fighting = res.coplanar_count > 0u32 && cop_area_mm2 > coplanar_min_area
+			let rel = if res.pierce && (!res.depth_known || res.depth > contact_tol) {
 				"penetration"
+			} else if z_fighting {
+				"coplanar_overlap"
 			} else if res.pierce || res.coplanar_count > 0u32 || (res.kind == MEASURE_EXACT && res.min_distance <= contact_tol) {
 				"contact"
 			} else {
@@ -1668,8 +1709,10 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 					coplanar_tri_pairs: res.coplanar_count,
 					coplanar_area_mm2: cop_area_mm2,
 				}
-				if rel == "coplanar_overlap" {
-					coplanar_warnings.push(pr.clone())
+				if z_fighting {
+					let warning = pr.clone()
+					warning.relation = "coplanar_overlap"
+					coplanar_warnings.push(move warning)
 				}
 				pair_slots.push(make_node_pair_key(a, b))
 				pairs.push(move pr)
