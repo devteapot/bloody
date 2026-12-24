@@ -1,0 +1,359 @@
+namespace scene;
+
+// An entity file is one line of JSON and a newline:
+//   {"id":"crate-3f9a1c07","rows":{"bodies":{"px":1.0},"child_of":[{"$ref":"core-51d2a0be"}]}}
+// `rows` maps a table name to the entity's row in it. A relation row is the list of its targets.
+// Keys are sorted at every level. An entity field that points at nothing is `{"$ref":null}`.
+
+priv fn is_name_byte(c: u8) -> bool {
+	(c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+}
+
+priv fn is_name(s: str) -> bool {
+	for i in 0..s.len() {
+		if !is_name_byte(s.byte(i)) {
+			return false
+		}
+	}
+	!s.is_empty() && s.byte(0u64) != '-'
+}
+
+/// Accepts a name, a hyphen and eight lowercase hex digits.
+priv fn is_id(s: str) -> bool {
+	if !is_name(s) || s.len() < 10u64 || s.byte(s.len() - 9u64) != '-' {
+		return false
+	}
+	for i in s.len() - 8u64..s.len() {
+		let c = s.byte(i)
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	true
+}
+
+priv fn file_name(id: str) -> str {
+	"${id}.json"
+}
+
+/// Reads the table names and row JSON from an entity file. References in the rows are still IDs.
+priv fn read_entity(bytes: Vec<u8>, id: str, mut causes: Vec<str>) -> Vec<(str, str)> {
+	let lines: u64 = 0u64
+	for b in bytes {
+		if b == '\n' {
+			lines += 1u64
+		}
+	}
+	if bytes.is_empty() || bytes[bytes.len() - 1u64] != '\n' {
+		causes.push("file must end with a newline")
+		return []
+	}
+	if lines > 1u64 {
+		causes.push("file must be a single line, but it has ${lines}")
+		return []
+	}
+	try {
+		let text = std.text.from_utf8_slice(bytes.view_of()[0u64..bytes.len() - 1u64])?
+		// Decoding the whole line first means that the cursors below only see valid JSON.
+		let _ = std.json.decode<std.json.Value>(text)?
+		read_line(text, id, mut causes)?
+	} catch {
+		std.Malformed { .. } => {
+			causes.push("file is not UTF-8 text")
+			[]
+		}
+		std.json.Bad { at, .. } => {
+			causes.push("invalid JSON at column ${at + 1u64}")
+			[]
+		}
+	}
+}
+
+priv fn read_line(text: str, id: str, mut causes: Vec<str>) -> Vec<(str, str)> fails { std.json.Bad, std.Malformed } {
+	let rows: Vec<(str, str)> = []
+	let entry = std.json.Cursor.new(text)
+	if entry.kind()? != std.json.Kind.Object {
+		causes.push("file must hold a JSON object")
+		return rows
+	}
+	let ids: u64 = 0u64
+	let row_maps: u64 = 0u64
+	while entry.next_field()? is .Some(f) {
+		let key = f.key_str()?
+		if key == "id" {
+			ids += 1u64
+			if f.value.kind()? != std.json.Kind.Str || f.value.as_str()? != id {
+				causes.push("`id` must match the file name")
+			}
+		} else if key == "rows" {
+			row_maps += 1u64
+			if f.value.kind()? != std.json.Kind.Object {
+				causes.push("`rows` must be an object")
+				continue
+			}
+			let tables = f.value
+			let seen = Set.new<str>()
+			while tables.next_field()? is .Some(row) {
+				let table = row.key_str()?
+				if seen.insert(table.clone()) {
+					rows.push((table, std.text.from_utf8_slice(row.value.raw()?)?))
+				} else {
+					causes.push("`${table}` appears twice")
+				}
+			}
+		} else {
+			causes.push("unknown key `${key}`")
+		}
+	}
+	if ids != 1u64 || row_maps != 1u64 {
+		causes.push("file must have one `id` and one `rows`")
+	}
+	rows
+}
+
+priv enum scene.RefKind {
+	NotRef
+	Nothing
+	Id(str)
+	Malformed
+}
+
+priv fn read_ref(obj: std.json.Cursor) -> scene.RefKind fails { std.json.Bad } {
+	let .Some(target) = obj.get_field("$$ref")? else {
+		return scene.RefKind.NotRef
+	}
+	let fields = obj
+	let count: u64 = 0u64
+	while fields.next_field()? is .Some(_) {
+		count += 1u64
+	}
+	if count != 1u64 {
+		return scene.RefKind.Malformed
+	}
+	match target.kind()? {
+		std.json.Kind.Null => scene.RefKind.Nothing,
+		std.json.Kind.Str => scene.RefKind.Id(target.as_str()?),
+		_ => scene.RefKind.Malformed,
+	}
+}
+
+/// Replaces each `$ref` in a row with the live entity handle for its ID.
+/// A bad reference becomes `stand_in`, so that the rest of the row can still be checked.
+priv fn resolve_refs(
+	json: str,
+	table: str,
+	ids: Map<str, ecs.Entity>,
+	stand_in: ecs.Entity,
+	mut causes: Vec<str>,
+) -> str fails { std.json.Bad, std.Malformed } {
+	ecs.rewrite_json_objects(json) { obj, mut out =>
+		let entity: Option<ecs.Entity> = match read_ref(obj)? {
+			scene.RefKind.NotRef => {
+				if ecs.entity_at_cursor(obj).is_some() {
+					causes.push("`${table}` holds a live entity handle, but a file must use {\"$$ref\":\"<id>\"}")
+					.Some(stand_in)
+				} else {
+					.None
+				}
+			}
+			scene.RefKind.Nothing => .Some(ecs.ENTITY_INVALID),
+			scene.RefKind.Id(id) => {
+				if ids.lookup(id) is .Some(found) {
+					.Some(found)
+				} else {
+					causes.push("`${table}` refers to `${id}`, which is not in this scene")
+					.Some(stand_in)
+				}
+			}
+			scene.RefKind.Malformed => {
+				causes.push("`${table}` has a malformed reference, which must be {\"$$ref\":\"<id>\"}")
+				.Some(stand_in)
+			}
+		}
+		if entity is .Some(e) {
+			out.push_str(std.json.encode(e))
+			true
+		} else {
+			false
+		}
+	}?
+}
+
+priv fn relation_targets(json: str, table: str, mut causes: Vec<str>) -> Vec<str> fails { std.json.Bad } {
+	let targets: Vec<str> = []
+	let row = std.json.Cursor.new(json)
+	let ok = row.kind()? == std.json.Kind.Array
+	while ok && row.next_elem()? is .Some(elem) {
+		ok = false
+		if elem.kind()? == std.json.Kind.Object {
+			match read_ref(elem)? {
+				scene.RefKind.Id(id) => {
+					targets.push(id)
+					ok = true
+				}
+				_ => {}
+			}
+		}
+	}
+	if !ok {
+		causes.push("`${table}` must be a list of references")
+	}
+	targets
+}
+
+/// Compares a row in the file with the row the table kept, and reports what the decoder ignored.
+priv fn find_lost(file: std.json.Cursor, saved: std.json.Cursor, path: str, mut causes: Vec<str>) fails { std.json.Bad } {
+	let kind = file.kind()?
+	if kind == std.json.Kind.Object {
+		if read_ref(file)? is scene.RefKind.NotRef {
+			if saved.kind()? != std.json.Kind.Object {
+				causes.push("`${path}` cannot hold an object")
+				return ()
+			}
+			let fields = file
+			while fields.next_field()? is .Some(f) {
+				let key = f.key_str()?
+				if saved.get_field(key)? is .Some(kept) {
+					find_lost(f.value, kept, "${path}.${key}", mut causes)?
+				} else {
+					causes.push("unknown field `${path}.${key}`")
+				}
+			}
+		} else if ecs.entity_at_cursor(saved).is_none() {
+			causes.push("`${path}` cannot hold a reference")
+		}
+	} else if kind == std.json.Kind.Array {
+		let items = file
+		let kept = if saved.kind()? == std.json.Kind.Array { json_items(saved)? } else { 0u64 }
+		if json_items(file)? != kept {
+			causes.push("`${path}` lists ${json_items(file)?} items but keeps ${kept}")
+			return ()
+		}
+		let kept_items = saved
+		let i: u64 = 0u64
+		while items.next_elem()? is .Some(item) {
+			if kept_items.next_elem()? is .Some(kept_item) {
+				find_lost(item, kept_item, "${path}[${i}]", mut causes)?
+			}
+			i += 1u64
+		}
+	}
+}
+
+priv fn json_items(list: std.json.Cursor) -> u64 fails { std.json.Bad } {
+	let items = list
+	let n: u64 = 0u64
+	while items.next_elem()? is .Some(_) {
+		n += 1u64
+	}
+	n
+}
+
+/// Writes the file of every entity in `loaded` from its current rows in `w`.
+/// It loads the result once as a check, so it refuses anything that `scene.load` would refuse.
+pub fn scene.write<W: ecs.Reflect + std.Clone + std.Storable>(w: W, loaded: scene.LoadedScene) -> Vec<scene.File> fails { scene.Refused } {
+	let ids = Map.new<ecs.Entity, str>()
+	for item in loaded.entities {
+		ids.insert(item.entity, item.id.clone())
+	}
+	let files: Vec<scene.File> = []
+	let problems: Vec<scene.Problem> = []
+	for item in loaded.entities {
+		let causes: Vec<str> = []
+		let line = write_entity(w, ids, item, mut causes)
+		for cause in causes {
+			problems.push(scene.Problem { scene: loaded.name.clone(), file: file_name(item.id), cause: cause.clone() })
+		}
+		files.push(scene.File { name: file_name(item.id), bytes: std.bytes.of_str("${line}\n") })
+	}
+	if !problems.is_empty() {
+		fail scene.Refused { problems: move problems }
+	}
+	let source = scene.Source { name: loaded.name.clone(), files: move files }
+	let trial = w.clone()
+	let trial_set = scene.SceneSet.new()
+	scene.load(mut trial_set, mut trial, [source.clone()], 0u64)?
+	source.files
+}
+
+priv fn write_entity<W: ecs.Reflect>(
+	w: W,
+	ids: Map<ecs.Entity, str>,
+	item: scene.SceneEntity,
+	mut causes: Vec<str>,
+) -> str {
+	if !ecs.Reflect.is_entity_alive(w, item.entity) {
+		causes.push("entity is no longer alive")
+		return ""
+	}
+	let rows: Vec<str> = []
+	for t in 0..ecs.Reflect.table_count(w) {
+		let .Some(info) = ecs.Reflect.table_info(w, t) else { continue }
+		if info.storage == "resource" {
+			continue
+		}
+		let .Some(live) = ecs.Reflect.get_json(w, t, item.entity) else { continue }
+		let row = try {
+			ecs.rewrite_json_objects(live) { obj, mut out =>
+				if ecs.entity_at_cursor(obj) is .Some(e) {
+					let target = ids.lookup(e)
+					if target.is_none() && e.is_valid() {
+						causes.push("`${info.name}` refers to an entity outside the scene")
+					}
+					out.push_str("{\"$$ref\":${std.json.encode(target)}}")
+					true
+				} else {
+					false
+				}
+			}?
+		} catch {
+			std.json.Bad { .. } => "null",
+			std.Malformed { .. } => "null",
+		}
+		rows.push("${std.json.encode(info.name)}:${row}")
+	}
+	let line = "{\"id\":${std.json.encode(item.id)},\"rows\":{${std.text.join(rows, ",")}}}"
+	let sorted = std.bytes.Bytes.with_capacity(line.len())
+	try {
+		sort_keys(std.json.Cursor.new(line), mut sorted)?
+		sorted.to_str()?
+	} catch {
+		std.json.Bad { .. } => line,
+		std.Malformed { .. } => line,
+	}
+}
+
+priv fn sort_keys(cur: std.json.Cursor, mut out: std.bytes.Bytes) fails { std.json.Bad } {
+	let kind = cur.kind()?
+	if kind == std.json.Kind.Object {
+		let fields = cur
+		let keys: Vec<str> = []
+		while fields.next_field()? is .Some(f) {
+			keys.push(f.key_str()?)
+		}
+		keys.sort()
+		out.push_byte('{')
+		for i in 0..keys.len() {
+			if i > 0u64 {
+				out.push_byte(',')
+			}
+			out.push_str("${std.json.encode(keys[i])}:")
+			sort_keys(cur.field(keys[i])?, mut out)?
+		}
+		out.push_byte('}')
+	} else if kind == std.json.Kind.Array {
+		let items = cur
+		let first = true
+		out.push_byte('[')
+		while items.next_elem()? is .Some(item) {
+			if !first {
+				out.push_byte(',')
+			}
+			first = false
+			sort_keys(item, mut out)?
+		}
+		out.push_byte(']')
+	} else {
+		out.push_bytes(cur.raw()?)
+	}
+}
