@@ -56,6 +56,8 @@ for side, sign in [("L", 1), ("R", -1)]:
 m.rig(root="Kestrel", consolidate_rigid=True)
 ```
 
+Use `m.node("Boot.L")` to get a `NodeHandle` for an existing node. For example, `m.node("Boot.L").socket("heel", (0, -87, -90))` adds a socket to the left boot. An unknown ID raises `KeyError`.
+
 Choose a joint kind before you write poses. Use document units for distances and degrees for angles.
 
 | Kind | Joint settings | Pose value |
@@ -102,8 +104,8 @@ walk = m.clip("walk", duration=1, fps=60)
 walk.key(0, {"Kestrel": {"offset": (0, -45, 0)}, "Hip.L": -14, "Ankle.L": 14})
 walk.key(0.25, {"Kestrel": {"offset": (0, -35, 0)}, "Hip.L": 0, "Ankle.L": 0})
 walk.mirror_cycle().root_motion((0, 0, 300))
-walk.plant("Boot.L", window=(0, 0.42), ik_tip="Ankle.L")
-walk.plant("Boot.R", window=(0.5, 0.92), ik_tip="Ankle.R")
+walk.plant("Boot.L", window=(0, 0.42), ik_tip="Ankle.L", sole_nodes=["Boot.L"])
+walk.plant("Boot.R", window=(0.5, 0.92), ik_tip="Ankle.R", sole_nodes=["Boot.R"])
 
 wave = m.clip("wave", duration=1.6, loop=False)
 wave.key(0, pose="rest").key(0.6, {"Elbow.L": -40, "Lift": 30})
@@ -112,7 +114,9 @@ wave.key(1.6, pose="rest", ease="ease")
 
 Omitted joints hold their last value. Use `pose="rest"` to reset all joints. Set `ease` to `spline`, `linear`, `ease`, or `step`. Keep each step channel separate from continuous interpolation.
 
-Use `mirror_cycle()` to shift mirrored keys by half a cycle. Call `plant` for each foot. Omit `window` to detect contact by height. Set `heel_socket` and `toe_socket` to check the sole. For other inverse kinematics targets, call `clip.ik(tip, [(time, world_position)], pole=(0, 0, 1))`. The available solvers are `two_bone`, `fabrik`, and `aim`.
+Use `mirror_cycle()` to shift mirrored keys by half a cycle. Call `plant` for each foot. Omit `window` to detect contact by height. Set `heel_socket` and `toe_socket` to check the sole. Pass the IDs of the meshes that touch the floor in `sole_nodes`. For a two-piece sole, use `sole_nodes=["Heel.L", "Tread.L"]`.
+
+For other inverse kinematics targets, call `clip.ik(tip, [(time, world_position)], pole=(0, 0, 1))`. The available solvers are `two_bone`, `fabrik`, and `aim`.
 
 By default, `root_motion` records travel per cycle and leaves the clip in place. Pass `yaw_deg` to turn or `bake=True` to put travel on the root track.
 
@@ -162,7 +166,9 @@ rows = bm.centerline_gaussian_weights(vertices, path, [0, 0.5, 1], sigma=0.2)
 j.mesh("Tuft", vertices, [[0, 1, 2]], cream).skin_explicit(bones, *rows)
 ```
 
-For explicit weights, supply one row per evaluated vertex in material part order. Sharp edges and modifiers can split vertices. Each row has four indices into `bones` and four weights. Pad unused slots with zeros.
+For `skin_explicit(bones, joints, weights)`, supply one row per source vertex. On a plain `mesh`, use the order of `positions`. Every copy at a sharp edge or material seam inherits the same row. For generated geometry or modifiers that change topology, use the vertex order after generation and modifiers, before the evaluator splits vertices. Each row has four indices into `bones` and four weights. Pad unused slots with zeros.
+
+To give split copies different weights, supply one row per evaluated vertex across all material parts in part order. The evaluator uses this order whenever the row count matches the evaluated count, even if both counts are equal.
 
 The Gaussian helper projects vertices onto the path and normalizes the four closest influences. Anchors and `sigma` use fractions of total path length. Matching seam positions get identical rows when both bands use the same inputs. For a vertical blend, use `bm.height_mask_weights(vertices, 0, 1, y_low=100, y_high=190)`. Both helpers return `joints, weights`.
 
@@ -190,13 +196,20 @@ m.render("out/wave.png", clip="wave", time=0.6)
 m.export("out/kestrel.glb", verify=True)
 ```
 
+Use `m.audit_config` to change individual settings. Distances use document units. The audit measures `coplanar_min_area` in square millimeters. Set `contact_tolerance` before calling `expect_contact` to change its default gap.
+
+```python
+m.audit_config(floor_tol=0.5, max_penetration=1, contact_tolerance=0.25,
+               target_height=1000, height_tol=20, allow_coplanar=False, coplanar_min_area=4)
+```
+
 Use `expect_contact(a, b, max_gap)`, `expect_clearance(a, b, min_gap)`, and `allow_intersection(a, b, max_depth)` to describe part fit. Use `allow_detached` for separate parts and `allow_hidden` for enclosed parts. Run `m.audit("out/audit.json")` for a static report.
 
 The following calls require a native build with the animation inspection commands. Use `probe` to check a socket over time. A filmstrip shares one camera across all frames. Set `travel=True` to view root motion. The sweep returns the contents of `sweep.json`. Its distance settings ending in `_mm` always use millimeters.
 
 ```python
 print(m.probe("walk", "Boot.L/ground"))
-m.filmstrip("out/walk.png", clip="walk", frames=8, cols=4, view="side", overlay="skeleton")
+m.filmstrip("out/walk.png", clip="walk", frames=8, cols=4, view="side", overlay="skeleton", header=True)
 m.filmstrip("out/poses.png", poses=["rest", "crouch"], cols=2)
 j.render("out/coat.png", clip="idle", mode="bone_weights", bone="Chest", focus="Coat")
 m.sweep_config(pose_samples=16, slide_tol_mm=2)
@@ -204,6 +217,8 @@ report = m.sweep("out/sweep", clip="walk", render_worst=True)
 m.frames("out/frames", clip="walk", fps=30, cycles=2, travel=True, video="mp4")
 m.export("out/walk.glb", verify=True, probe_out="out/probe.json")
 ```
+
+Each filmstrip cell has a caption below the image with the pose name or the frame index and time in seconds. Set `header=True` to show the view and, for clips, the name and source frame rate. The adjacent JSON file records `caption_height` and `header_height` in pixels. The `render` and `frames` commands leave images uncaptioned.
 
 Omit `video` for PNG files alone. The SDK keeps the PNG files and adds `animation.mp4` or `animation.webp` in the same directory. Read the path in the result's `video` field. Install ffmpeg on `PATH` or at `/opt/homebrew/bin/ffmpeg`. MP4 needs `libx264` with `yuv420p`. Animated WebP needs `libwebp_anim`. Check the installed encoders with `ffmpeg -encoders`.
 

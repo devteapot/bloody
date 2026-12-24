@@ -99,6 +99,19 @@ def juniper():
 
 
 class RigTests(unittest.TestCase):
+    def test_explicit_weights_follow_sharp_mesh_vertices(self):
+        m = sdk.Model()
+        m.joint("Base", kind="fixed").joint("Tip", (0, 100, 0))
+        vertices = [(0, 0, 0), (100, 0, 0), (0, 100, 0), (0, 0, 100)]
+        m.mesh("Fold", vertices, [[0, 1, 2], [1, 0, 3]], m.material("cloth", "#336699"), smooth=False)
+        rows = sdk.height_mask_weights(vertices, 0, 1, 0, 100)
+        m.node("Fold").skin_explicit(["Base", "Tip"], *rows)
+        self.assertEqual(m.weights("Fold", bin_path=BINARY)["vertices"], 6)
+        for index in range(6):
+            vertex = m.weights("Fold", vertex=index, bin_path=BINARY)
+            self.assertEqual(vertex["bones"], ["Tip" if vertex["position_m"]["y"] > 0 else "Base"])
+            self.assertEqual(vertex["weights"], [1])
+
     def check_native(self, model):
         validation = model.validate(bin_path=BINARY)
         self.assertTrue(validation["ok"])
@@ -161,6 +174,38 @@ class RigTests(unittest.TestCase):
 
 
 class AuthoringTests(unittest.TestCase):
+    def test_node_lookup_and_sole_nodes(self):
+        m = sdk.Model()
+        m.group("Foot")
+        foot = m.node("Foot")
+        self.assertIsInstance(foot, sdk.NodeHandle)
+        foot.socket("ground").group("Sole")
+        with self.assertRaises(KeyError):
+            m.node("Missing")
+        clip = m.clip("walk", duration=1)
+        soles = ["Sole"]
+        clip.plant("Foot", sole_nodes=soles).plant("Foot")
+        soles.append("Other")
+        doc = json.loads(m.to_json())
+        self.assertEqual(doc["nodes"][0]["sockets"][0]["name"], "ground")
+        self.assertEqual(doc["nodes"][1]["parent"], "Foot")
+        self.assertEqual([c["sole_nodes"] for c in doc["clips"][0]["contacts"]], [["Sole"], []])
+
+    def test_partial_audit_settings(self):
+        m = sdk.Model(units="mm", target_height_m=1.5)
+        m.audit_config(floor_tol=0.25, max_penetration=0, contact_tolerance=0.2,
+                       height_tol=4, allow_coplanar=True, coplanar_min_area=1.25).expect_contact("A", "B")
+        self.assertEqual(m.to_dict()["audit"]["target_height"], 1500)
+        m.audit_config(target_height=1650, allow_coplanar=False)
+        audit = json.loads(m.to_json())["audit"]
+        self.assertEqual(audit["pair_expectations"][0]["distance"], 0.2)
+        self.assertEqual(audit["target_height"], 1650)
+        self.assertEqual(audit["height_tol"], 4)
+        self.assertEqual(audit["floor_tol"], 0.25)
+        self.assertEqual(audit["max_penetration"], 0)
+        self.assertIs(audit["allow_coplanar"], False)
+        self.assertEqual(audit["coplanar_min_area"], 1.25)
+
     def test_promote_preserves_rest_transform_and_children(self):
         m = sdk.Model()
         group = m.group("Head", (4, 5, 6), rot_deg=(15, 20, 25), scale=(2, 2, 2))
@@ -259,13 +304,17 @@ class LiveInspectionTests(unittest.TestCase):
         m.render(out / "weights.png", mode="bone_weights", bone="Elbow.L", focus="FlexLine.L",
                  overlay="axes", pose="raised", size=192, bin_path=BINARY)
         sheet = m.filmstrip(out / "walk.png", clip="walk", cycles=2, travel=True, mode="bone_id",
-                            overlay="skeleton", size=160, bin_path=BINARY)
+                            overlay="skeleton", size=160, header=True, bin_path=BINARY)
         self.assertEqual((sheet["frames"], sheet["pool_rebuilds"], sheet["wgpu_errors"]), (8, 0, 0))
-        cells = json.loads((out / "walk.json").read_text())["cells"]
+        report = json.loads((out / "walk.json").read_text())
+        self.assertGreater(report["header_height"], 0)
+        self.assertGreater(report["caption_height"], 0)
+        cells = report["cells"]
         self.assertEqual([cell["time"] for cell in cells], [i / 4 for i in range(8)])
         m.filmstrip(out / "poses.png", poses=["crouch", "rest"], focus="Hip.L", size=96, bin_path=BINARY)
-        self.assertEqual([c["pose"] for c in json.loads((out / "poses.json").read_text())["cells"]],
-                         ["crouch", "rest"])
+        poses = json.loads((out / "poses.json").read_text())
+        self.assertEqual(poses["header_height"], 0)
+        self.assertEqual([c["pose"] for c in poses["cells"]], ["crouch", "rest"])
         seq = m.frames(out / "frames", "walk", fps=3, cycles=2, travel=True, width=128, height=96,
                        mode="clay", overlay="axes", bin_path=BINARY)
         self.assertEqual(seq["pool_rebuilds"], 0)

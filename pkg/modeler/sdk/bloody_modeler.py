@@ -741,11 +741,12 @@ class ClipHandle:
     def plant(
         self, node: str, socket: str = "ground", window: tuple[float, float] | None = None,
         ik_tip: str = "", heel_socket: str = "", toe_socket: str = "", floor_y: float = 0.0,
-        flat_foot: bool = True, lock: bool = True,
+        flat_foot: bool = True, lock: bool = True, sole_nodes: list[str] | None = None,
     ) -> "ClipHandle":
         self._data.setdefault("contacts", []).append({
             "node": node, "socket": socket, "ik_tip": ik_tip, "heel_socket": heel_socket,
             "toe_socket": toe_socket, "floor_y": floor_y, "flat_foot": flat_foot, "lock": lock,
+            "sole_nodes": list(sole_nodes or []),
             "windows": [] if window is None else [{"from": window[0], "to": window[1]}]})
         return self
 
@@ -1500,6 +1501,7 @@ class NodeHandle(_BuilderMixin):
     def skin_explicit(
         self, bones: Sequence[str], joints: Sequence[Sequence[int]], weights: Sequence[Sequence[float]],
     ) -> "NodeHandle":
+        """Supply one row per source vertex or per evaluated vertex in material part order."""
         if len(joints) != len(weights) or any(len(j) != 4 or len(w) != 4 for j, w in zip(joints, weights)):
             raise ValueError("Supply four joint indices and four weights per vertex")
         return self._set_skin("explicit", bones, explicit_joints=[list(row) for row in joints],
@@ -1555,7 +1557,6 @@ class Model(_BuilderMixin):
         self._rig: dict[str, Any] = {}
         self._poses: list[dict[str, Any]] = []
         self._clips: list[dict[str, Any]] = []
-        self._target_height_m: float = float(target_height_m)
         self._sdk_warnings: list[str] = []
         unit_mult = 1000.0 if self.units == "mm" else 1.0
         self._audit: dict[str, Any] = {
@@ -1606,7 +1607,8 @@ class Model(_BuilderMixin):
         geom: dict[str, Any],
         scale: Vec3Like,
     ) -> None:
-        if self._target_height_m <= 0.0 or not material_name:
+        target_height_m = self._audit["target_height"] * (0.001 if self.units == "mm" else 1.0)
+        if target_height_m <= 0.0 or not material_name:
             return
         mat = next((m for m in self._materials if m.get("name") == material_name), None)
         if mat is None:
@@ -1615,10 +1617,10 @@ class Model(_BuilderMixin):
         if strength <= 2.0:
             return
         ext_m = self._estimate_geom_max_extent_m(geom, scale)
-        if 0.0 < ext_m < 0.02 * self._target_height_m:
+        if 0.0 < ext_m < 0.02 * target_height_m:
             msg = (
                 f"Part '{node_id}' ({ext_m * 1000.0:.1f} mm, under 2% of target_height_m="
-                f"{self._target_height_m} m) uses material '{material_name}' with "
+                f"{target_height_m} m) uses material '{material_name}' with "
                 f"emissive_strength={strength} > 2.0; values above bloom_threshold=1.0 bloom "
                 "and may cause halos on small highlights."
             )
@@ -1674,6 +1676,24 @@ class Model(_BuilderMixin):
 
     # Audit expectations
 
+    def audit_config(
+        self, *, floor_tol: float | None = None, max_penetration: float | None = None,
+        contact_tolerance: float | None = None, target_height: float | None = None,
+        height_tol: float | None = None, allow_coplanar: bool | None = None,
+        coplanar_min_area: float | None = None,
+    ) -> "Model":
+        """Set audit distances in model units and coplanar area in square millimeters."""
+        for key, value in {
+            "floor_tol": floor_tol, "max_penetration": max_penetration,
+            "contact_tolerance": contact_tolerance, "target_height": target_height,
+            "height_tol": height_tol, "coplanar_min_area": coplanar_min_area,
+        }.items():
+            if value is not None:
+                self._audit[key] = float(value)
+        if allow_coplanar is not None:
+            self._audit["allow_coplanar"] = allow_coplanar
+        return self
+
     def _pair(self, a: Any, b: Any, kind: str, distance: float) -> "Model":
         self._audit["pair_expectations"].append({
             "a": str(getattr(a, "id", a)),
@@ -1714,12 +1734,17 @@ class Model(_BuilderMixin):
         }
         return self
 
-    def promote_to_joint(self, node_id: str, **options: Any) -> NodeHandle:
+    def node(self, node_id: str) -> NodeHandle:
+        """Return a handle to an existing node or raise KeyError for an unknown id."""
         for node in self._nodes:
             if node["id"] == node_id:
-                node.update(role="joint", joint=_joint_spec(**options))
                 return NodeHandle(self, node)
         raise KeyError(node_id)
+
+    def promote_to_joint(self, node_id: str, **options: Any) -> NodeHandle:
+        node = self.node(node_id)
+        node._data.update(role="joint", joint=_joint_spec(**options))
+        return node
 
     def rig(
         self, root: str = "", *, skin_voxel: float = 0, consolidate_rigid: bool = False,
@@ -1897,7 +1922,8 @@ class Model(_BuilderMixin):
         self, out: str | os.PathLike[str], clip: str | None = None, poses: Sequence[str] | None = None,
         frames: int = 8, cols: int = 4, view: str = "side", mode: str = "pbr", bone: str | None = None,
         focus: str | None = None, travel: bool = False, overlay: str | None = None,
-        size: int = 384, ssaa: int = 2, *, cycles: int = 1, bin_path: str | os.PathLike[str] | None = None,
+        size: int = 384, ssaa: int = 2, *, cycles: int = 1, header: bool = False,
+        bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         if bool(clip) == bool(poses):
             raise ValueError("Supply either a clip or a list of poses")
@@ -1911,6 +1937,8 @@ class Model(_BuilderMixin):
             args.extend(["--poses", ",".join(poses)])
         if travel:
             args.append("--travel")
+        if header:
+            args.append("--header")
         return self._cli("filmstrip", args, bin_path)
 
     def frames(
