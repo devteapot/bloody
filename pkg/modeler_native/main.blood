@@ -131,6 +131,7 @@ pub struct modeler_native.BuildResult {
 	pub bounds_m: modeler_native.BoundsBox
 	pub audit_passed: Option<bool> = .None
 	pub audit_path: str = ""
+	pub sweep_path: str = ""
 	pub glb_path: str = ""
 	pub glb_bytes: u64 = 0u64
 	pub round_trip_ok: Option<bool> = .None
@@ -339,6 +340,7 @@ priv struct RigInfo {
 	pub skin_nodes: Vec<str> = []
 	pub skin_modes: Vec<str> = []
 	pub skin_joint_to_bone: Vec<u32>
+	pub weights: Vec<modeler.WeightDiagnostics> = []
 	pub clips: u64
 	pub issues: Vec<modeler.AuditCheck>
 }
@@ -353,6 +355,7 @@ priv fn cmd_rig_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
 		parents: rig.skeleton.parents.clone(), limits: rig.limits.clone(),
 		skin_joint_to_bone: rig.skin_joint_to_bone.clone(), clips: rig.clips.len(), issues: rig.issues.clone(),
 	}
+	for skin in rig.skins { summary.weights.push(modeler.compute_weight_diagnostics(rig,skin)) }
 	for j in rig.bone_to_skin_joint { summary.deform.push(j >= 0i32) }
 	for node in doc.nodes {
 		if node.skin is .Some(spec) {
@@ -431,12 +434,10 @@ priv fn cmd_weights(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fa
 	1u8
 }
 pub fn modeler_native.export_glb_verified(
-	sc: modeler.EvaluatedScene,
-	rig: modeler.EvaluatedRig,
+	gltf: assets.GltfSceneData,
 	verify: bool,
 	out_path: str,
 ) -> (Vec<u8>, modeler_native.ExportResult) {
-	let gltf = sc.to_gltf_scene_data(rig)
 	let orig_nodes = gltf.nodes.len()
 	let orig_meshes = gltf.meshes.len()
 	let orig_mats = gltf.materials.len()
@@ -472,15 +473,18 @@ pub fn modeler_native.export_glb_verified(
 	(move glb, move res)
 }
 
-/// Composites 6 equal-sized RGBA8 tiles into a 3x2 contact sheet with dark divider borders.
-pub fn modeler_native.composite_contact_sheet_3x2(
+/// Composites equal-sized RGBA tiles in row-major order with a charcoal border.
+pub fn modeler_native.composite_grid(
 	tiles: Vec<Vec<u8>>,
+	cols: u32,
 	cell_w: u32,
 	cell_h: u32,
 	gap: u32,
 ) -> (Vec<u8>, u32, u32) {
-	let sheet_w = cell_w * 3u32 + gap * 4u32
-	let sheet_h = cell_h * 2u32 + gap * 3u32
+	if cols == 0u32 || tiles.is_empty() { return ([],0u32,0u32) }
+	let rows = (tiles.len().to_u32()+cols-1u32)/cols
+	let sheet_w = cell_w * cols + gap * (cols+1u32)
+	let sheet_h = cell_h * rows + gap * (rows+1u32)
 	let total_px = sheet_w.to_u64() * sheet_h.to_u64()
 	let out: Vec<u8> = Vec.with_capacity<u8>(total_px * 4u64)
 	for _ in 0u64..total_px {
@@ -496,13 +500,13 @@ pub fn modeler_native.composite_contact_sheet_3x2(
 	let g = gap.to_u64()
 	let expected_tile_bytes = cw * ch * 4u64
 
-	let count = if tiles.len() < 6u64 { tiles.len() } else { 6u64 }
+	let count = tiles.len()
 	for idx in 0u64..count {
 		if tiles[idx].len() < expected_tile_bytes {
 			continue
 		}
-		let col = idx % 3u64
-		let row = idx / 3u64
+		let col = idx % cols.to_u64()
+		let row = idx / cols.to_u64()
 		let dst_x0 = g + col * (cw + g)
 		let dst_y0 = g + row * (ch + g)
 		for y in 0u64..ch {
@@ -553,8 +557,8 @@ priv fn render_scene_view_png(
 	if width > 0u32 && height > 0u32 {
 		v.aspect = width.to_f32() / height.to_f32()
 	}
-	let pbr = sc.build_pbr_scene(rig, v, modeler.view_frame(sc, rig, v))
-	let rgba = render.render_pbr_offscreen_ssaa(mut cache, pbr, width, height, ssaa)?
+	let frame = modeler.view_frame(sc, rig, v)
+	let rgba = render_frame(mut cache,sc,rig,frame,v,modeler.posed_bounds(sc,rig,v,frame),width,height,ssaa)?
 	render.encode_png_rgba8(width, height, rgba.view_of())
 }
 
@@ -600,25 +604,30 @@ priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fail
 
 priv fn cmd_export(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
 	if args.len() < 2u64 {
-		std.sys.Stdio.eprintln("usage: modeler_native export <model.json> --out <out.glb> [--verify]")
+		std.sys.Stdio.eprintln("usage: modeler_native export <model.json> --out <out.glb> [--verify] [--probe probe.json]")
 		return 2u8
 	}
 	let model_path = args[1u64].clone()
 	let out_path = ""
+	let probe = ""
 	let verify = false
 	let i: u64 = 2u64
 	while i < args.len() {
 		if args[i] == "--out" && i + 1u64 < args.len() {
 			out_path = args[i + 1u64].clone()
 			i += 2u64
+		} else if args[i] == "--probe" && i + 1u64 < args.len() {
+			probe = args[i+1u64].clone()
+			i += 2u64
 		} else if args[i] == "--verify" {
 			verify = true
 			i += 1u64
 		} else {
-			i += 1u64
+			print_usage()?
+			return 2u8
 		}
 	}
-	if out_path.is_empty() {
+	if out_path.is_empty() || out_path == probe || out_path == model_path || probe == model_path {
 		std.sys.Stdio.eprintln("error: export requires --out <out.glb>")
 		return 2u8
 	}
@@ -626,165 +635,25 @@ priv fn cmd_export(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
 	let sc = modeler.evaluate_document(doc)
 	let rig = modeler.evaluate_rig(doc, sc)
 	if rig_failed(rig) { return 1u8 }
-	let (glb, res) = modeler_native.export_glb_verified(sc, rig, verify, out_path)
+	let gltf = sc.to_gltf_scene_data(rig)
+	let (glb, res) = modeler_native.export_glb_verified(gltf, verify, out_path)
 	if res.ok {
 		ensure_parent_dir(out_path)?
+		if !probe.is_empty() {
+			let .Some(decoded) = assets.decode_gltf_scene(glb.view_of()) else { return 1u8 }
+			let json = export_probe(sc,rig,gltf,decoded)
+			ensure_parent_dir(probe)?
+			std.sys.Fs.write(probe,std.bytes.Bytes.into_vec(move json))?
+		}
 		std.sys.Fs.write(out_path, glb)?
 	}
 	std.sys.Stdio.write_out("${std.json.encode(res)}\n")?
 	if res.ok { 0u8 } else { 1u8 }
 }
 
-priv fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, gpu_native.NativeShim } fails { std.sys.IoError, gpu_api.Error } {
-	if args.len() < 2u64 {
-		std.sys.Stdio.eprintln("usage: modeler_native render <model.json> --out <out.png> [--pose <name> | --clip <name> --time <s>] [--view ...] [--azimuth <deg>] [--elevation <deg>] [--focus <id>] [--others show|ghost|hide] [--mode pbr|clay|normals|part_id] [--ortho|--persp] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--no-cyclorama]")
-		return 2u8
-	}
-	let model_path = args[1u64].clone()
-	let out_path = ""
-	let view = modeler.ViewConfig.default()
-	let has_custom_az = false
-	let has_custom_el = false
-	let custom_az = 35.0f32
-	let custom_el = 22.0f32
-	let width: u32 = 800u32
-	let height: u32 = 600u32
-	let ssaa: u32 = 1u32
-
-	let i: u64 = 2u64
-	while i < args.len() {
-		let a = args[i]
-		if a == "--out" && i + 1u64 < args.len() {
-			out_path = args[i + 1u64].clone()
-			i += 2u64
-		} else if a == "--view" && i + 1u64 < args.len() {
-			view.preset = args[i + 1u64].clone()
-			i += 2u64
-		} else if a == "--azimuth" && i + 1u64 < args.len() {
-			if parse_f32_opt(args[i + 1u64]) is .Some(v) {
-				custom_az = v
-				has_custom_az = true
-			}
-			i += 2u64
-		} else if a == "--elevation" && i + 1u64 < args.len() {
-			if parse_f32_opt(args[i + 1u64]) is .Some(v) {
-				custom_el = v
-				has_custom_el = true
-			}
-			i += 2u64
-		} else if a == "--pose" && i + 1u64 < args.len() {
-			view.pose = args[i + 1u64].clone()
-			i += 2u64
-		} else if a == "--clip" && i + 1u64 < args.len() {
-			view.clip = args[i + 1u64].clone()
-			i += 2u64
-		} else if a == "--time" && i + 1u64 < args.len() {
-			let .Some(time) = parse_f32_opt(args[i + 1u64]) else { std.sys.Stdio.eprintln("Invalid --time"); return 2u8 }
-			view.time = time
-			i += 2u64
-		} else if a == "--focus" && i + 1u64 < args.len() {
-			view.focus_node = args[i + 1u64].clone()
-			i += 2u64
-		} else if a == "--others" && i + 1u64 < args.len() {
-			view.focus_visibility = args[i + 1u64].clone()
-			i += 2u64
-		} else if a == "--mode" && i + 1u64 < args.len() {
-			view.shading = args[i + 1u64].clone()
-			i += 2u64
-		} else if a == "--ortho" {
-			view.ortho = true
-			i += 1u64
-		} else if a == "--persp" {
-			view.ortho = false
-			i += 1u64
-		} else if a == "--width" && i + 1u64 < args.len() {
-			if parse_u32_opt(args[i + 1u64]) is .Some(w) {
-				if w > 0u32 { width = w }
-			}
-			i += 2u64
-		} else if a == "--height" && i + 1u64 < args.len() {
-			if parse_u32_opt(args[i + 1u64]) is .Some(h) {
-				if h > 0u32 { height = h }
-			}
-			i += 2u64
-		} else if a == "--size" && i + 1u64 < args.len() {
-			if parse_size_arg(args[i + 1u64]) is .Some((w, h)) {
-				width = w
-				height = h
-			}
-			i += 2u64
-		} else if a == "--ssaa" && i + 1u64 < args.len() {
-			if parse_u32_opt(args[i + 1u64]) is .Some(s) {
-				ssaa = if s >= 2u32 { 2u32 } else { 1u32 }
-			}
-			i += 2u64
-		} else if a == "--no-cyclorama" {
-			view.cyclorama = false
-			i += 1u64
-		} else {
-			i += 1u64
-		}
-	}
-
-	if out_path.is_empty() {
-		std.sys.Stdio.eprintln("error: render requires --out <out.png>")
-		return 2u8
-	}
-
-	if has_custom_az || has_custom_el {
-		let (base_az, base_el) = modeler.camera_preset_angles(view.preset, view.azimuth_deg, view.elevation_deg)
-		view.azimuth_deg = if has_custom_az { custom_az } else { base_az }
-		view.elevation_deg = if has_custom_el { custom_el } else { base_el }
-		view.preset = "custom"
-	}
-
-	let .Some(doc) = load_document_file(model_path) else { return 1u8 }
-	let sc = modeler.evaluate_document(doc)
-	let rig = modeler.evaluate_rig(doc, sc)
-
-	if rig_failed(rig) { return 1u8 }
-	let valid_pose = view.pose.is_empty() || view.pose == "rest"
-	let valid_clip = view.clip.is_empty()
-	for pose in rig.poses { if pose.name == view.pose { valid_pose = true } }
-	for clip in rig.clips { if clip.name == view.clip { valid_clip = true } }
-	if !valid_pose || !valid_clip || (!view.pose.is_empty() && !view.clip.is_empty()) {
-		std.sys.Stdio.eprintln("Specify one existing --pose or --clip")
-		return 2u8
-	}
-	let t_render = std.time.Timer.start()
-	let dev = gpu_native.device_init(false)?
-	defer gpu_native.device_shutdown(dev)
-
-	let png = provide { gpu_native.Gpu.Native(dev) } {
-		let cache = render.GpuCache.init()?
-		defer render.GpuCache.destroy(move cache)
-		render_scene_view_png(mut cache, sc, rig, view, width, height, ssaa)?
-	}
-	let render_ms = t_render.elapsed_ms()
-	let wgpu_errs = gpu_native.device_error_count(dev)
-
-	ensure_parent_dir(out_path)?
-	std.sys.Fs.write(out_path, png)?
-
-	let res = modeler_native.RenderResult {
-		ok: wgpu_errs == 0u32,
-		out: out_path,
-		width: width,
-		height: height,
-		ssaa: ssaa,
-		view: view.preset,
-		mode: view.shading,
-		ortho: view.ortho,
-		render_ms: render_ms,
-		wgpu_errors: wgpu_errs,
-	}
-	std.sys.Stdio.write_out("${std.json.encode(res)}\n")?
-	if wgpu_errs == 0u32 { 0u8 } else { 1u8 }
-}
-
 priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, gpu_native.NativeShim } fails { std.sys.IoError, gpu_api.Error } {
 	if args.len() < 2u64 {
-		std.sys.Stdio.eprintln("usage: modeler_native build <model.json> --out-dir <dir> [--views front_3q,back_3q,side,front] [--sheet] [--export <name.glb>] [--verify] [--audit] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--ortho|--persp] [--mode pbr|clay|normals|part_id] [--focus <id>] [--others show|ghost|hide] [--no-cyclorama]")
+		std.sys.Stdio.eprintln("usage: modeler_native build <model.json> --out-dir <dir> [--views front_3q,back_3q,side,front] [--sheet] [--export <name.glb>] [--verify] [--audit] [--sweep] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--ortho|--persp] [--mode pbr|clay|normals|part_id|skeleton|bone_weights|bone_id] [--bone ID] [--overlay skeleton|axes] [--focus <id>] [--others show|ghost|hide] [--no-cyclorama]")
 		return 2u8
 	}
 	let t_total = std.time.Timer.start()
@@ -795,6 +664,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	let export_name = ""
 	let verify = false
 	let do_audit = false
+	let do_sweep = false
 	let base_view = modeler.ViewConfig.default()
 	let width: u32 = 800u32
 	let height: u32 = 600u32
@@ -817,6 +687,9 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 			i += 2u64
 		} else if a == "--verify" {
 			verify = true
+			i += 1u64
+		} else if a == "--sweep" {
+			do_sweep = true
 			i += 1u64
 		} else if a == "--audit" {
 			do_audit = true
@@ -848,6 +721,12 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 		} else if a == "--persp" {
 			base_view.ortho = false
 			i += 1u64
+		} else if a == "--bone" && i + 1u64 < args.len() {
+			base_view.debug_bone = args[i + 1u64].clone()
+			i += 2u64
+		} else if a == "--overlay" && i + 1u64 < args.len() {
+			base_view.overlay = args[i + 1u64].clone()
+			i += 2u64
 		} else if a == "--mode" && i + 1u64 < args.len() {
 			base_view.shading = args[i + 1u64].clone()
 			i += 2u64
@@ -875,7 +754,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	let .Some(doc) = load_document_file(model_path) else { return 1u8 }
 	let sc = modeler.evaluate_document(doc)
 	let rig = modeler.evaluate_rig(doc, sc)
-	if rig_failed(rig) { return 1u8 }
+	let failed = rig_failed(rig)
 	let eval_ms = t_eval.elapsed_ms()
 
 	let audit_ms: u64 = 0u64
@@ -890,6 +769,13 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 		audit_ms = t_aud.elapsed_ms()
 	}
 
+	if failed { return 1u8 }
+	let sweep_path = ""
+	if do_sweep {
+		sweep_path = std.path.join(out_dir,"sweep.json")
+		let sweep = modeler.sweep_audit(sc,rig,"","")
+		std.sys.Fs.write(sweep_path,std.bytes.of_str(sweep.to_json()))?
+	}
 	let export_ms: u64 = 0u64
 	let glb_path = ""
 	let glb_bytes: u64 = 0u64
@@ -898,7 +784,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	if !export_name.is_empty() {
 		let t_exp = std.time.Timer.start()
 		glb_path = if export_name.contains("/") { export_name.clone() } else { std.path.join(out_dir, export_name) }
-		let (glb, exp_res) = modeler_native.export_glb_verified(sc, rig, verify, glb_path)
+		let (glb, exp_res) = modeler_native.export_glb_verified(sc.to_gltf_scene_data(rig), verify, glb_path)
 		export_ok = exp_res.ok
 		if export_ok {
 			ensure_parent_dir(glb_path)?
@@ -960,11 +846,11 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 					sv.shading = modes[ti].clone()
 					sv.ortho = true
 					sv.aspect = cell_aspect
-					let pbr = sc.build_pbr_scene(rig, sv, modeler.view_frame(sc, rig, sv))
-					let rgba = render.render_pbr_offscreen_ssaa(mut cache, pbr, cell_w, cell_h, ssaa)?
+					let frame = modeler.view_frame(sc,rig,sv)
+					let rgba = render_frame(mut cache,sc,rig,frame,sv,modeler.posed_bounds(sc,rig,sv,frame),cell_w,cell_h,ssaa)?
 					tiles.push(move rgba)
 				}
-				let (sheet_rgba, sw, sh) = modeler_native.composite_contact_sheet_3x2(tiles, cell_w, cell_h, 4u32)
+				let (sheet_rgba, sw, sh) = modeler_native.composite_grid(tiles, 3u32, cell_w, cell_h, 4u32)
 				let sheet_png = render.encode_png_rgba8(sw, sh, sheet_rgba.view_of())
 				sheet_path = std.path.join(out_dir, "sheet.png")
 				std.sys.Fs.write(sheet_path, sheet_png)?
@@ -987,6 +873,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 		bounds_m: bm,
 		audit_passed: audit_passed,
 		audit_path: audit_path,
+		sweep_path: sweep_path,
 		glb_path: glb_path,
 		glb_bytes: glb_bytes,
 		round_trip_ok: round_trip_ok,
@@ -1017,10 +904,11 @@ priv fn render_and_publish_live_preview(
 	let t = std.time.Timer.start()
 	app.modeler.preview_width = width
 	app.modeler.preview_height = height
-	if app.modeler.build_pbr_scene() is .Some(pbr_scene) {
-		let rgba = render.render_pbr_offscreen_ssaa(mut cache, pbr_scene, width, height, ssaa)?
-		let png = render.encode_png_rgba8(width, height, rgba.view_of())
-		srv.publish_preview_png("modeler.viewport", width, height, png.view_of())
+	if app.modeler.scene is .Some(sc) {
+		if app.modeler.rig is .Some(rig) {
+			let png = render_scene_view_png(mut cache, sc, rig, app.modeler.view, width, height, ssaa)?
+			srv.publish_preview_png("modeler.viewport", width, height, png.view_of())
+		}
 	}
 	app.modeler.dirty = false
 	t.elapsed_ns() / 1000u64
@@ -1029,6 +917,7 @@ priv fn render_and_publish_live_preview(
 priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Random, gpu_native.NativeShim } fails { std.sys.IoError, gpu_api.Error } {
 	let model_path = ""
 	let port: u16 = 7744u16
+	let fps = 30u32
 	let width: u32 = 800u32
 	let height: u32 = 600u32
 	let ssaa: u32 = 1u32
@@ -1036,7 +925,12 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	let i: u64 = 1u64
 	while i < args.len() {
 		let a = args[i]
-		if a == "--port" && i + 1u64 < args.len() {
+		if a == "--fps" && i + 1u64 < args.len() {
+			let .Some(rate) = parse_u32_opt(args[i+1u64]) else { return 2u8 }
+			if rate == 0u32 { return 2u8 }
+			fps = rate
+			i += 2u64
+		} else if a == "--port" && i + 1u64 < args.len() {
 			if parse_u16_opt(args[i + 1u64]) is .Some(p) {
 				port = p
 			}
@@ -1099,15 +993,26 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 
 		std.sys.Stdio.write_out("bloody_modeler_serve: listening=127.0.0.1:${srv.port} workspace=plugin:bloody.modeler\n")?
 
+		let clock = std.time.Timer.start()
+		let previous = clock.elapsed_ns()
 		while !app.modeler.quit_requested {
+			let was_playing = app.modeler.playing
 			let (handled, pending_out_bytes) = srv.poll_with_app(mut lp, mut app, last_frame_us)
+			let now = clock.elapsed_ns()
+			if !was_playing || !app.modeler.playing {
+				previous = now
+			} else if now - previous >= 1000000000u64 / fps.to_u64() {
+				lp.ctx.dt = (now - previous).to_f32() * 1e-9f32
+				previous = now
+				plugin.AppRunner.step_update_all(mut app, mut lp.ctx)
+			}
 			if app.modeler.dirty {
 				last_frame_us = render_and_publish_live_preview(mut app, mut srv, mut cache, width, height, ssaa)?
 				let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
 				plugin.AppRunner.sync_studio_all(app, post_q, mut srv.extensions, mut srv.media_catalog)
 			}
 			if handled == 0u64 && pending_out_bytes == 0u64 && !app.modeler.quit_requested {
-				std.time.sleep(std.time.millis(5i64))
+				std.time.sleep(std.time.millis(if app.modeler.playing { 1i64 } else { 5i64 }))
 			}
 		}
 	}
@@ -1115,7 +1020,7 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-	std.sys.Stdio.write_out("usage: modeler_native <subcommand> [options]\n  validate <model.json>\n  rig-info <model.json>\n  weights  <model.json> --node ID [--summary | --vertex N]\n  audit    <model.json> [--out <report.json>]\n  export   <model.json> --out <out.glb> [--verify]\n  render   <model.json> --out <out.png> [--pose <name> | --clip <name> --time <s>] [--view front_3q|back_3q|front|side|back|top] [--azimuth <deg>] [--elevation <deg>] [--focus <node_id>] [--others show|ghost|hide] [--mode pbr|clay|normals|part_id] [--ortho|--persp] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--no-cyclorama]\n  build    <model.json> --out-dir <dir> [--views front_3q,back_3q,side,front] [--sheet] [--export <name.glb>] [--verify] [--audit] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--ortho|--persp] [--mode pbr|clay|normals|part_id] [--focus <node_id>] [--others show|ghost|hide] [--no-cyclorama]\n  serve    [<model.json>] [--port 7744] [--width 800] [--height 600] [--ssaa 1]\n")?
+	std.sys.Stdio.write_out("usage: modeler_native <subcommand> [options]\n  validate <model.json>\n  rig-info <model.json>\n  weights  <model.json> --node ID [--summary | --vertex N]\n  audit    <model.json> [--out <report.json>]\n  export   <model.json> --out <out.glb> [--verify] [--probe probe.json]\n  render   <model.json> --out <out.png> [--pose <name> | --clip <name> --time <s>] [--view front_3q|back_3q|front|side|back|top] [--azimuth <deg>] [--elevation <deg>] [--focus <node_id>] [--others show|ghost|hide] [--mode pbr|clay|normals|part_id|skeleton|bone_weights|bone_id] [--bone ID] [--overlay skeleton|axes] [--ortho|--persp] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--no-cyclorama]\n  filmstrip <model.json> --out sheet.png (--clip NAME --frames N | --poses a,b,c) [--cols C] [--travel] [--cycles K] [render options]\n  frames <model.json> --out-dir DIR --clip NAME [--fps 30] [--travel] [--cycles K] [render options]\n  probe <model.json> --clip NAME --socket NODE/SOCK [--fps N] [--out probe.json]\n  sweep <model.json> --out-dir DIR [--clip NAME] [--joint ID] [--render-worst]\n  build    <model.json> --out-dir <dir> [--views front_3q,back_3q,side,front] [--sheet] [--export <name.glb>] [--verify] [--audit] [--sweep] [--width <w>] [--height <h>] [--size <s>] [--ssaa 1|2] [--ortho|--persp] [--mode pbr|clay|normals|part_id|skeleton|bone_weights|bone_id] [--bone ID] [--overlay skeleton|axes] [--focus <node_id>] [--others show|ghost|hide] [--no-cyclorama]\n  serve    [<model.json>] [--port 7744] [--fps 30] [--width 800] [--height 600] [--ssaa 1]\n")?
 }
 
 pub fn modeler_native.main() -> u8 {
@@ -1143,8 +1048,10 @@ pub fn modeler_native.main() -> u8 {
 					cmd_audit(args)?
 				} else if cmd == "export" {
 					cmd_export(args)?
-				} else if cmd == "render" {
+				} else if cmd == "render" || cmd == "filmstrip" || cmd == "frames" {
 					cmd_render(args)?
+				} else if cmd == "probe" || cmd == "sweep" {
+					cmd_diagnostics(args)?
 				} else if cmd == "build" {
 					cmd_build(args)?
 				} else if cmd == "serve" {

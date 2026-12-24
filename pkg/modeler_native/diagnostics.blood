@@ -1,0 +1,136 @@
+namespace modeler_native;
+
+@derive(std.Json)
+priv struct SocketSample {
+	pub time: f32
+	pub target_m: Option<spatial.Vec3> = .None
+	pub actual_m: spatial.Vec3
+	pub orientation: spatial.Quat
+	pub ik_residual_mm: Option<f32> = .None
+	pub floor_distance_mm: f32
+	pub compensated_m: spatial.Vec3
+}
+
+@derive(std.Json)
+priv struct SocketProbe {
+	pub clip: str
+	pub socket: str
+	pub fps: u32
+	pub frames: Vec<SocketSample> = []
+}
+
+priv fn socket_probe(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, name: str, socket: str, fps: Option<u32>) -> Option<SocketProbe> {
+	if !socket.contains("/") { return .None }
+	let fitting = modeler.resolve_fitting(sc,socket)?
+	let n = fitting.node_idx.to_u64()
+	for i in 0..rig.clips.len() {
+		let clip = rig.clips[i]
+		if clip.name != name { continue }
+		let meta = rig.clip_meta[i]
+		let rate = fps ?? meta.source_fps
+		let count = std.f32.ceil(clip.duration*rate.to_f32()).to_u64()
+		if rate == 0u32 || count > 1000000u64 { return .None }
+		let probe = SocketProbe { clip: name.clone(), socket: socket.clone(), fps: rate }
+		for k in 0..count {
+			let t = k.to_f32()/rate.to_f32()
+			let frame = modeler.clip_frame(sc,rig,name,t)
+			let m = frame.node_world[n].mul(fitting.local)
+			let travel = modeler.travel_transform(clip,t)
+			let actual = anim.matrix_trs(m)
+			let compensated = modeler.xform_point(travel,actual.pos)
+			let target: Option<spatial.Vec3> = .None
+			let floor = 0.0f32
+			for c in meta.contacts {
+				if c.node_idx != fitting.node_idx { continue }
+				floor = c.floor_y_m
+				if "${sc.nodes[n].id}/${c.socket_name}" != socket { continue }
+				for j in 0..c.anchors.len() {
+					let w = c.windows[j]
+					let wrap = w.from > w.to && t <= w.to
+					if !wrap && (t < w.from || (w.from <= w.to && t > w.to)) { continue }
+					let anchor = c.anchors[j]
+					if wrap {
+						let inv = modeler.travel_transform(clip,clip.duration).inverse() ?? spatial.Mat4.identity()
+						anchor = modeler.xform_point(inv,anchor)
+					}
+					target = .Some(modeler.xform_point(travel.inverse() ?? spatial.Mat4.identity(),anchor))
+				}
+			}
+			for task in meta.ik {
+				if task.tip == socket && !task.targets.is_empty() { target = .Some(modeler.ik_target(task.targets.view_of(),t)) }
+			}
+			probe.frames.push(SocketSample {
+				time: t, target_m: target, actual_m: actual.pos, orientation: actual.rot, compensated_m: compensated,
+				floor_distance_mm: (compensated.y-floor)*1000.0f32,
+				ik_residual_mm: match target { .Some(p) => .Some(p.sub(actual.pos).len()*1000.0f32), .None => .None },
+			})
+		}
+		return .Some(move probe)
+	}
+	.None
+}
+
+priv fn cmd_diagnostics(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, gpu_native.NativeShim } fails { std.sys.IoError, gpu_api.Error } {
+	if args.len() < 2u64 { print_usage()?; return 2u8 }
+	let sweep = args[0] == "sweep"
+	let clip = ""
+	let socket = ""
+	let joint = ""
+	let out = ""
+	let fps: Option<u32> = .None
+	let worst = false
+	let i = 2u64
+	while i < args.len() {
+		let a = args[i]
+		i += 1u64
+		if sweep && a == "--render-worst" { worst = true; continue }
+		if i >= args.len() { print_usage()?; return 2u8 }
+		let v = args[i]
+		i += 1u64
+		if a == "--clip" { clip = v.clone() }
+		else if !sweep && a == "--socket" { socket = v.clone() }
+		else if !sweep && a == "--fps" {
+			fps = parse_u32_opt(v)
+			if fps.is_none() { return 2u8 }
+		} else if sweep && a == "--joint" { joint = v.clone() }
+		else if (sweep && a == "--out-dir") || (!sweep && a == "--out") { out = v.clone() }
+		else { print_usage()?; return 2u8 }
+	}
+	let .Some(doc) = load_document_file(args[1]) else { return 1u8 }
+	let sc = modeler.evaluate_document(doc)
+	let rig = modeler.evaluate_rig(doc,sc)
+	if !sweep {
+		if rig_failed(rig) { return 1u8 }
+		let .Some(probe) = socket_probe(sc,rig,clip,socket,fps) else {
+			std.sys.Stdio.eprintln("Supply an existing --clip and --socket NODE/SOCK with a positive frame rate")
+			return 2u8
+		}
+		let json = std.json.encode(probe)
+		if !out.is_empty() { ensure_parent_dir(out)?; std.sys.Fs.write(out,std.bytes.of_str(json))? }
+		std.sys.Stdio.write_out("${json}\n")?
+		return 0u8
+	}
+	if out.is_empty() { print_usage()?; return 2u8 }
+	std.sys.Fs.make_dir_all(out)?
+	let (report,samples) = modeler.sweep_samples(sc,rig,clip,joint)
+	let path = std.path.join(out,"sweep.json")
+	std.sys.Fs.write(path,std.bytes.of_str(report.to_json()))?
+	if worst && !samples.is_empty() {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let cache = render.GpuCache.init()?
+			defer render.GpuCache.destroy(move cache)
+			for k in 0..samples.len() {
+				let sample = samples[k]
+				let v = modeler.ViewConfig { focus_node: sample.focus.clone(), focus_visibility: "ghost", aspect: 1.0f32, overlay: "skeleton" }
+				let bounds = modeler.posed_bounds(sc,rig,v,sample.frame)
+				let rgba = render_frame(mut cache,sc,rig,sample.frame,v,bounds,512u32,512u32,1u32)?
+				std.sys.Fs.write(std.path.join(out,"worst_${k}.png"),render.encode_png_rgba8(512u32,512u32,rgba.view_of()))?
+			}
+		}
+		if gpu_native.device_error_count(dev) != 0u32 { return 1u8 }
+	}
+	std.sys.Stdio.write_out("${report.to_json()}\n")?
+	0u8
+}

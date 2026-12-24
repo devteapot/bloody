@@ -1821,9 +1821,15 @@ class Model(_BuilderMixin):
         return self._cli("weights", args, bin_path)
 
     def probe(
-        self, clip: str, socket: str, *, bin_path: str | os.PathLike[str] | None = None,
+        self, clip: str, socket: str, *, fps: int | None = None, out: str | os.PathLike[str] | None = None,
+        bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
-        return self._cli("probe", ["--clip", clip, "--socket", socket], bin_path)
+        args = ["--clip", clip, "--socket", socket]
+        if fps is not None:
+            args.extend(["--fps", str(fps)])
+        if out is not None:
+            args.extend(["--out", str(out)])
+        return self._cli("probe", args, bin_path)
 
     def audit(
         self, out_json: str | os.PathLike[str] | None = None,
@@ -1891,7 +1897,7 @@ class Model(_BuilderMixin):
         self, out: str | os.PathLike[str], clip: str | None = None, poses: Sequence[str] | None = None,
         frames: int = 8, cols: int = 4, view: str = "side", mode: str = "pbr", bone: str | None = None,
         focus: str | None = None, travel: bool = False, overlay: str | None = None,
-        size: int = 384, ssaa: int = 2, *, bin_path: str | os.PathLike[str] | None = None,
+        size: int = 384, ssaa: int = 2, *, cycles: int = 1, bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         if bool(clip) == bool(poses):
             raise ValueError("Supply either a clip or a list of poses")
@@ -1899,6 +1905,8 @@ class Model(_BuilderMixin):
                 *_view_flags(view, mode, bone, focus, overlay)]
         if clip:
             args.extend(["--clip", clip, "--frames", str(frames)])
+            if cycles != 1:
+                args.extend(["--cycles", str(cycles)])
         elif poses:
             args.extend(["--poses", ",".join(poses)])
         if travel:
@@ -1908,6 +1916,8 @@ class Model(_BuilderMixin):
     def frames(
         self, out_dir: str | os.PathLike[str], clip: str, fps: int = 30, view: str = "front_3q",
         focus: str | None = None, travel: bool = False, cycles: int = 1, video: str | None = None, *,
+        mode: str | None = None, bone: str | None = None, overlay: str | None = None,
+        width: int | None = None, height: int | None = None, ssaa: int | None = None,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         if video not in (None, "mp4", "webp"):
@@ -1920,6 +1930,10 @@ class Model(_BuilderMixin):
             args.extend(["--focus", focus])
         if travel:
             args.append("--travel")
+        for flag, value in (("--mode", mode), ("--bone", bone), ("--overlay", overlay),
+                            ("--width", width), ("--height", height), ("--ssaa", ssaa)):
+            if value is not None:
+                args.extend([flag, str(value)])
         if video:
             previous = {p: p.stat().st_mtime_ns for p in directory.glob("*.png")}
         result = self._cli("frames", args, bin_path)
@@ -1937,6 +1951,7 @@ class Model(_BuilderMixin):
         export_glb: str | None = None,
         verify: bool = True,
         audit: bool = True,
+        sweep: bool = False,
         width: int = 960,
         height: int = 1200,
         ssaa: int = 2,
@@ -1983,6 +1998,8 @@ class Model(_BuilderMixin):
             cmd.append("--verify")
         if audit:
             cmd.append("--audit")
+        if sweep:
+            cmd.append("--sweep")
         if focus:
             cmd.extend(["--focus", str(focus)])
         if not cyclorama:

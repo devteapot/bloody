@@ -10,6 +10,7 @@ pub struct modeler.ResolvedContact {
 	pub heel_socket: str
 	pub toe_socket: str
 	pub windows: Vec<modeler.TimeWindow> = []
+	pub anchors: Vec<spatial.Vec3> = []
 	pub floor_y_m: f32
 	pub flat_foot: bool
 	pub lock: bool
@@ -42,6 +43,7 @@ pub struct modeler.EvaluatedRig {
 	pub clip_meta: Vec<modeler.EvaluatedClipMeta> = []
 	pub poses: Vec<modeler.NamedPose> = []
 	pub issues: Vec<modeler.AuditCheck> = []
+	pub binding_issues: u64 = 0u64
 }
 
 pub struct modeler.EvaluatedSkin {
@@ -194,6 +196,8 @@ priv fn collect_bones(sc: modeler.EvaluatedScene, root: str, mut rig: modeler.Ev
 		}
 		let local = if parent < 0i32 { n.world_mat } else { rig.skeleton.inv_bind[parent.to_u64()].mul(n.world_mat) }
 		let inv = n.world_mat.inverse() ?? spatial.Mat4.identity()
+		// TRS matrices are affine. Rounding det * (1 / det) can spoil the exact glTF row.
+		inv.m[15] = 1.0f32
 		let b = rig.skeleton.add_bone(n.id, parent, anim.matrix_trs(local), inv)
 		rig.limits.push(limit)
 		rig.bone_to_node.push(i.to_u32())
@@ -362,10 +366,10 @@ priv fn drive_bones(rig: modeler.EvaluatedRig, local: [anim.BoneTransform], mut 
 pub fn modeler.pose_frame(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, local: [anim.BoneTransform]) -> modeler.PoseFrame {
 	let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local)
 	if !rig.hose_drivers.is_empty() || !rig.piston_drivers.is_empty() { drive_bones(rig, local, mut world) }
-	frame_from_world(sc, rig, move world)
+	modeler.frame_from_world(sc, rig, move world)
 }
 
-priv fn frame_from_world(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, move world: Vec<spatial.Mat4>) -> modeler.PoseFrame {
+pub fn modeler.frame_from_world(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, move world: Vec<spatial.Mat4>) -> modeler.PoseFrame {
 	let frame = modeler.PoseFrame {}
 	for i in 0..sc.nodes.len() {
 		frame.node_world.push(posed_node(rig, world.view_of(), i))
@@ -391,34 +395,59 @@ pub fn modeler.clip_frame(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig,
 			let local = anim.sample_clip(c, rig.skeleton, t)
 			// Drivers are already baked. Sample their curves exactly as glTF players do.
 			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
-			return frame_from_world(sc, rig, move world)
+			return modeler.frame_from_world(sc, rig, move world)
 		}
 	}
 	modeler.PoseFrame.rest(sc, rig)
 }
 
+/// Only apply completed cycles on top of a clip that already includes travel.
+pub fn modeler.travel_transform(clip: anim.AnimClip, time: f32) -> spatial.Mat4 {
+	if clip.root_motion.len_sq() == 0.0f32 && clip.root_yaw_rad == 0.0f32 { return spatial.Mat4.identity() }
+	let motion = anim.AnimClip {
+		name: "", tracks: [], duration: clip.duration, looping: clip.looping,
+		root_motion: clip.root_motion, root_yaw_rad: clip.root_yaw_rad,
+	}
+	let t = if !clip.root_motion_baked { time } else if clip.looping { std.f32.floor(time / clip.duration) * clip.duration } else { 0.0f32 }
+	let (pos, rot) = anim.extract_root_motion(motion, 0u32, 0.0f32, t)
+	spatial.Mat4.from_trs(pos, rot, spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32))
+}
+
 pub fn modeler.view_frame(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, view: modeler.ViewConfig) -> modeler.PoseFrame {
-	if !view.clip.is_empty() { return modeler.clip_frame(sc, rig, view.clip, view.time) }
+	if !view.clip.is_empty() {
+		let frame = modeler.clip_frame(sc, rig, view.clip, view.time)
+		if view.travel {
+			for clip in rig.clips {
+				if clip.name != view.clip { continue }
+				let motion = modeler.travel_transform(clip, view.time)
+				for m in mut frame.node_world { m = motion.mul(m) }
+				for m in mut frame.bone_world { m = motion.mul(m) }
+				for m in mut frame.palette { m = motion.mul(m) }
+			}
+		}
+		return frame
+	}
 	for pose in rig.poses {
 		if pose.name == view.pose { return modeler.pose_frame(sc, rig, pose.local.view_of()) }
 	}
 	modeler.PoseFrame.rest(sc, rig)
 }
 
+pub fn modeler.skin_vertex_cpu(p: spatial.Vec3, j: assets.JointIndices4, w: spatial.Vec4, palette: [spatial.Mat4]) -> spatial.Vec3 {
+	let ids: [u16; 4] = [j.j0, j.j1, j.j2, j.j3]
+	let weights: [f32; 4] = [w.x, w.y, w.z, w.w]
+	let pt = spatial.Vec3 {}
+	for k in 0..4u64 {
+		if weights[k] > 0.0f32 { pt = pt.add(modeler.xform_point(palette[ids[k].to_u64()], p).scale(weights[k])) }
+	}
+	pt
+}
+
 pub fn modeler.skin_positions_cpu(part: modeler.SkinnedPart, palette: [spatial.Mat4]) -> Vec<spatial.Vec3> {
-	let positions: Vec<spatial.Vec3> = []
+	let positions = Vec.with_capacity<spatial.Vec3>(part.mesh.vertices.len())
 	for i in 0..part.mesh.vertices.len() {
 		let v = part.mesh.vertices[i]
-		let p = spatial.Vec3.new(v.px, v.py, v.pz)
-		let j = part.joints[i]
-		let w = part.weights[i]
-		let ids: [u16; 4] = [j.j0, j.j1, j.j2, j.j3]
-		let weights: [f32; 4] = [w.x, w.y, w.z, w.w]
-		let pt = spatial.Vec3 {}
-		for k in 0..4u64 {
-			if weights[k] > 0.0f32 { pt = pt.add(modeler.xform_point(palette[ids[k].to_u64()], p).scale(weights[k])) }
-		}
-		positions.push(pt)
+		positions.push(modeler.skin_vertex_cpu(spatial.Vec3.new(v.px,v.py,v.pz), part.joints[i], part.weights[i], palette))
 	}
 	positions
 }
@@ -526,6 +555,7 @@ pub fn modeler.evaluate_rig(doc: modeler.ModelDocument, sc: modeler.EvaluatedSce
 	for p in doc.rig.pistons { resolve_piston(sc, p, mut rig) }
 	let bindings = skin_bindings(doc, sc, mut rig)
 	modeler.compute_skin_weights(doc, sc, bindings.view_of(), mut rig)
+	rig.binding_issues = rig.issues.len()
 	modeler.bake_clips(doc, sc, mut rig)
 	rig
 }

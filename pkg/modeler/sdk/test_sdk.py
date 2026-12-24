@@ -1,9 +1,13 @@
 """Run from the repository root after building target/modeler_native."""
 
+import base64
 import json
 import math
 from pathlib import Path
+import socket
+import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -237,6 +241,116 @@ class AuthoringTests(unittest.TestCase):
             clip.baked_frame(0.5, {})
         with self.assertRaises(ValueError):
             clip.key(0)
+
+
+class LiveInspectionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.model = kestrel()
+
+    def test_native_inspection(self):
+        m, out = self.model, self.directory
+        m.render(out / "rest.png", mode="clay", size=160, bin_path=BINARY)
+        m.render(out / "zero.png", mode="clay", clip="wave", time=0, size=160, bin_path=BINARY)
+        self.assertEqual((out / "rest.png").read_bytes(), (out / "zero.png").read_bytes())
+        m.render(out / "bones.png", mode="skeleton", pose="raised", size=192, bin_path=BINARY)
+        m.render(out / "weights.png", mode="bone_weights", bone="Elbow.L", focus="FlexLine.L",
+                 overlay="axes", pose="raised", size=192, bin_path=BINARY)
+        sheet = m.filmstrip(out / "walk.png", clip="walk", cycles=2, travel=True, mode="bone_id",
+                            overlay="skeleton", size=160, bin_path=BINARY)
+        self.assertEqual((sheet["frames"], sheet["pool_rebuilds"], sheet["wgpu_errors"]), (8, 0, 0))
+        cells = json.loads((out / "walk.json").read_text())["cells"]
+        self.assertEqual([cell["time"] for cell in cells], [i / 4 for i in range(8)])
+        m.filmstrip(out / "poses.png", poses=["crouch", "rest"], focus="Hip.L", size=96, bin_path=BINARY)
+        self.assertEqual([c["pose"] for c in json.loads((out / "poses.json").read_text())["cells"]],
+                         ["crouch", "rest"])
+        seq = m.frames(out / "frames", "walk", fps=3, cycles=2, travel=True, width=128, height=96,
+                       mode="clay", overlay="axes", bin_path=BINARY)
+        self.assertEqual(seq["pool_rebuilds"], 0)
+        self.assertEqual(len(list((out / "frames").glob("*.png"))), 6)
+        probe = m.probe("walk", "Boot.L/ground", fps=10, out=out / "socket.json", bin_path=BINARY)
+        self.assertEqual(probe, json.loads((out / "socket.json").read_text()))
+        self.assertEqual(len(probe["frames"]), 10)
+        plant = probe["frames"][2]
+        self.assertLess(plant["ik_residual_mm"], 0.1)
+        self.assertAlmostEqual(plant["compensated_m"]["z"] - plant["actual_m"]["z"], 0.06, places=5)
+        sweep = m.sweep(out, "walk", "Hip.L", True, bin_path=BINARY)
+        self.assertGreater(sweep["poses_tested"], 8)
+        self.assertTrue(0 < len(sweep["worst_poses"]) <= 4)
+        self.assertEqual(len(list(out.glob("worst_*.png"))), len(sweep["worst_poses"]))
+        result = m.build(out / "build", views=[], sheet=False, audit=True, sweep=True, bin_path=BINARY)
+        self.assertTrue(Path(result["audit_path"]).is_file() and Path(result["sweep_path"]).is_file())
+        m.export(out / "rig.glb", probe_out=out / "rig.json", bin_path=BINARY)
+        ref = json.loads((out / "rig.json").read_text())
+        self.assertTrue(ref["vertices"] and not ref["rigid_only"])
+        for row in ref["clips"]["walk"]["samples"]:
+            self.assertIn("Boot.L/ground", row["sockets"])
+            self.assertEqual(len(row["vertices"]), len(ref["vertices"]))
+            for p, q in zip(row["vertices"], row["quantized_vertices"]):
+                self.assertLess(math.dist(p, q), 0.0005)
+
+    def test_playback_and_scrub(self):
+        model = self.model.save(self.directory / "live.json")
+        with subprocess.Popen([BINARY, "serve", model, "--width", "736", "--height", "414", "--port", "0"],
+                              stdout=subprocess.PIPE, text=True) as server:
+            try:
+                line = server.stdout.readline()
+                port = int(line.split("127.0.0.1:")[1].split()[0])
+
+                def command(name, **values):
+                    self.assertTrue(sdk.send_studio_command(name, json.dumps(values), port=port)["ok"])
+
+                def rpc(method, **params):
+                    req = dict(jsonrpc="2.0", id=1, method=method, params_json=json.dumps(params), auth_token="")
+                    with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+                        sock.sendall((json.dumps(req) + "\n").encode())
+                        with sock.makefile() as stream:
+                            reply = json.loads(stream.readline())
+                    self.assertTrue(reply["ok"])
+                    return json.loads(reply["result_json"])
+
+                def preview():
+                    return rpc("studio.plugin_preview", image_key="modeler.viewport", since_seq=0)
+
+                command("set_clip", clip="wave", playing=True)
+                first = preview()
+                time.sleep(0.45)
+                following = preview()
+                self.assertGreater(following["seq"], first["seq"] + 1)
+                self.assertNotEqual(first["data_b64"], following["data_b64"])
+                state = json.loads(rpc("studio.contributions")[0]["media_entries"][0]["tags"][0])
+                self.assertGreater(state["time"], 0.3)
+                for t in (0, 0.5):
+                    command("scrub", time=t)
+                    image = preview()
+                    path = self.directory / f"cli-{t}.png"
+                    self.model.render(path, clip="wave", time=t, width=736, height=414, bin_path=BINARY)
+                    self.assertEqual(base64.b64decode(image["data_b64"]), path.read_bytes())
+                    studio = BINARY.with_name("studio")
+                    if studio.is_file():
+                        capture = self.directory / f"studio-{t}.png"
+                        subprocess.run([studio, "attach", str(port), "--workspace", "animation", "--out", capture],
+                                       check=True, capture_output=True, timeout=30)
+                        self.assertTrue(capture.read_bytes().startswith(b"\x89PNG"))
+                        self.check_viewport(capture, path)
+                command("quit")
+                self.assertEqual(server.wait(timeout=10), 0)
+            finally:
+                if server.poll() is None:
+                    server.terminate()
+
+    def check_viewport(self, capture, path):
+        # The RPC comparison above runs even on SDK installations without Pillow.
+        try:
+            from PIL import Image, ImageChops, ImageStat
+        except ImportError:
+            return
+        with Image.open(capture) as studio, Image.open(path) as cli:
+            viewport = studio.crop((238, 83, 238 + 736, 83 + 414)).convert("RGB")
+            diff = ImageChops.difference(viewport, cli.convert("RGB"))
+            self.assertLessEqual(sum(ImageStat.Stat(diff).mean) / 3, 3)
 
 
 class CommandTests(unittest.TestCase):

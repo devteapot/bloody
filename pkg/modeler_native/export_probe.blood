@@ -1,0 +1,143 @@
+namespace modeler_native;
+
+// The Blender reference script addresses indexed vertices before compaction.
+// Save a used vertex from each primitive and prefer a mixed influence on skins.
+@derive(Copy)
+priv struct VertexRef {
+	pub mesh: u64
+	pub primitive: u64
+	pub vertex: u64
+	pub rigid_node: Option<u64>
+}
+
+priv fn vertex_refs(sc: modeler.EvaluatedScene, scene: assets.GltfSceneData, mut out: std.bytes.Bytes) -> Vec<VertexRef> {
+	let refs: Vec<VertexRef> = []
+	for n in scene.nodes {
+		let .Some(mid) = n.mesh else { continue }
+		let mesh = scene.meshes[mid.to_u64()]
+		let rigid = modeler.focus_index(sc,n.name)
+		if n.skin.is_none() && rigid.is_none() { continue }
+		for pi in 0..mesh.primitives.len() {
+			let p = mesh.primitives[pi]
+			if p.mesh.vertices.is_empty() { continue }
+			let index = if p.mesh.indices.is_empty() { 0u64 } else { p.mesh.indices[0].to_u64() }
+			if n.skin.is_some() {
+				for v in p.mesh.indices {
+					if p.weights[v.to_u64()].x < p.weights[index].x { index = v.to_u64() }
+				}
+			}
+			if !refs.is_empty() { out.push_str(",") }
+			out.push_str("{\"node\":${std.json.encode(n.name)},\"primitive\":${pi},\"vertex\":${index}")
+			if n.skin is .Some(si) {
+				let skin = scene.skins[si.to_u64()]
+				let j = p.joints[index]
+				let w = p.weights[index]
+				let ids: [u16;4] = [j.j0,j.j1,j.j2,j.j3]
+				let weights: [f32;4] = [w.x,w.y,w.z,w.w]
+				out.push_str(",\"weights\":{")
+				let first = true
+				for k in 0..4u64 {
+					if weights[k] <= 0.0f32 { continue }
+					let name = scene.nodes[skin.joints[ids[k].to_u64()].to_u64()].name
+					if !first { out.push_str(",") }
+					first = false
+					out.push_str("${std.json.encode(name)}:${std.json.encode(weights[k])}")
+				}
+				out.push_str("}")
+			}
+			out.push_str("}")
+			refs.push(VertexRef { mesh: mid.to_u64(), primitive: pi, vertex: index, rigid_node: if n.skin.is_none() { rigid } else { .None } })
+		}
+	}
+	refs
+}
+
+priv fn write_point(mut out: std.bytes.Bytes, p: spatial.Vec3) {
+	out.push_str("[${std.json.encode(p.x)},${std.json.encode(p.y)},${std.json.encode(p.z)}]")
+}
+
+priv fn write_vertices(mut out: std.bytes.Bytes, scene: assets.GltfSceneData, frame: modeler.PoseFrame, refs: [VertexRef]) {
+	out.push_str("[")
+	for k in 0..refs.len() {
+		if k > 0u64 { out.push_str(",") }
+		let r = refs[k]
+		let prim = scene.meshes[r.mesh].primitives[r.primitive]
+		let v = prim.mesh.vertices[r.vertex]
+		let point = spatial.Vec3.new(v.px,v.py,v.pz)
+		if r.rigid_node is .Some(i) {
+			write_point(mut out,modeler.xform_point(frame.node_world[i],point))
+		} else {
+			let p = modeler.skin_vertex_cpu(point,prim.joints[r.vertex],prim.weights[r.vertex],frame.palette.view_of())
+			write_point(mut out,p)
+		}
+	}
+	out.push_str("]")
+}
+
+priv fn write_sockets(mut out: std.bytes.Bytes, sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, scene: assets.GltfSceneData, frame: modeler.PoseFrame) {
+	out.push_str("{")
+	let first = true
+	for n in scene.nodes {
+		if n.extras_json != "{\"socket\":true}" { continue }
+		let .Some(i) = modeler.focus_index(sc,scene.nodes[n.parent.to_u64()].name) else { continue }
+		if !first { out.push_str(",") }
+		first = false
+		out.push_str("${std.json.encode(n.name)}:")
+		write_point(mut out,modeler.xform_point(frame.node_world[i],n.translation))
+	}
+	if first && !rig.bone_to_node.is_empty() {
+		let i = rig.bone_to_node[0].to_u64()
+		out.push_str("${std.json.encode(sc.nodes[i].name)}:")
+		write_point(mut out,modeler.xform_point(frame.node_world[i],spatial.Vec3 {}))
+	}
+	out.push_str("}")
+}
+
+priv fn export_probe(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, scene: assets.GltfSceneData, decoded: assets.GltfSceneData) -> std.bytes.Bytes {
+	let out = std.bytes.Bytes.new()
+	let fps = 30u32
+	for meta in rig.clip_meta { if meta.source_fps > fps { fps = meta.source_fps } }
+	out.push_str("{\"fps\":${fps},\"rigid_only\":${scene.skins.is_empty()},\"vertices\":[")
+	let refs = vertex_refs(sc,scene,mut out)
+	out.push_str("],\"clips\":{")
+	for i in 0..rig.clips.len() {
+		let clip = rig.clips[i].clone()
+		clip.looping = false
+		if i > 0u64 { out.push_str(",") }
+		let boundaries: Vec<f32> = []
+		for c in rig.clip_meta[i].contacts {
+			for w in c.windows { boundaries.push(w.from); boundaries.push(w.to) }
+		}
+		let times = boundaries.clone()
+		for sampler in scene.animations[i].samplers {
+			let keys = sampler.input_times
+			for k in 0..keys.len() {
+				times.push(keys[k])
+				if k > 0u64 {
+					for j in 1..4u64 { times.push(std.f32.lerp(keys[k-1u64],keys[k],j.to_f32()*0.25f32)) }
+				}
+			}
+		}
+		times.sort()
+		out.push_str("${std.json.encode(clip.name)}:{\"contact_boundaries\":${std.json.encode(boundaries)},\"samples\":[")
+		let previous = -1.0f32
+		for t in times {
+			if t == previous { continue }
+			if previous >= 0.0f32 { out.push_str(",") }
+			previous = t
+			let local = anim.sample_clip(clip,rig.skeleton,t)
+			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(),local.view_of())
+			let frame = modeler.frame_from_world(sc,rig,move world)
+			out.push_str("{\"time\":${std.json.encode(t)},\"vertices\":")
+			write_vertices(mut out,scene,frame,refs.view_of())
+			out.push_str(",\"quantized_vertices\":")
+			write_vertices(mut out,decoded,frame,refs.view_of())
+			out.push_str(",\"sockets\":")
+			write_sockets(mut out,sc,rig,scene,frame)
+			out.push_str("}")
+		}
+		out.push_str("]}")
+	}
+	out.push_str("}}")
+	out
+}
