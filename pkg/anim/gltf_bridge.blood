@@ -1,0 +1,329 @@
+namespace anim;
+
+pub struct anim.GltfSkinMap {
+	pub skin_joint_to_bone: Vec<u32> = []
+	pub inv_bind: Vec<spatial.Mat4> = []
+}
+
+pub struct anim.GltfRig {
+	pub skeleton: anim.SkeletonAsset
+	pub bone_to_node: Vec<u32> = []
+	/// The nearest ancestor bone, including the node itself, or -1 outside the rig.
+	pub node_to_bone: Vec<i32> = []
+	pub skins: Vec<anim.GltfSkinMap> = []
+	pub clips: Vec<anim.AnimClip> = []
+	pub limits: Vec<anim.JointLimit> = []
+}
+
+priv fn extra_vec3(obj: std.json.Cursor, name: str, fallback: spatial.Vec3) -> spatial.Vec3 fails { std.json.Bad } {
+	let .Some(v) = obj.opt_field(name)? else { return fallback }
+	if v.kind()? == std.json.Kind.Array {
+		return spatial.Vec3.new(v.index(0u64)?.as_f64()?.to_f32(), v.index(1u64)?.as_f64()?.to_f32(), v.index(2u64)?.as_f64()?.to_f32())
+	}
+	spatial.Vec3.new(v.f64_or("x", 0.0)?.to_f32(), v.f64_or("y", 0.0)?.to_f32(), v.f64_or("z", 0.0)?.to_f32())
+}
+
+priv fn node_info(node: assets.GltfNode, fallback: anim.JointLimit) -> (str, anim.JointLimit) {
+	if node.extras_json.is_empty() { return (node.name.clone(), fallback) }
+	let bytes = std.bytes.of_str(node.extras_json)
+	let obj = std.json.Cursor.new(bytes.view_of())
+	try {
+		let name = obj.str_or("id", node.name)?
+		let .Some(j) = obj.opt_field("joint")? else { return (name, fallback) }
+		let kind = j.str_or("kind", "hinge")?
+		let rad = std.f32.PI / 180.0f32
+		let limit = anim.JointLimit {
+			kind: match kind {
+				"fixed" => 0u32,
+				"hinge" => 1u32,
+				"ball" => 2u32,
+				"slide" => 3u32,
+				_ => 4u32,
+			},
+			axis: extra_vec3(j, "axis", spatial.Vec3 { x: 1.0f32 })?,
+			min: if kind == "slide" { j.f64_or("min", 0.0)?.to_f32() } else { j.f64_or("min_deg", -90.0)?.to_f32() * rad },
+			max: if kind == "slide" { j.f64_or("max", 0.0)?.to_f32() } else { j.f64_or("max_deg", 90.0)?.to_f32() * rad },
+			swing: j.f64_or("swing_deg", 45.0)?.to_f32() * rad,
+			twist_min: j.f64_or("twist_min_deg", -30.0)?.to_f32() * rad,
+			twist_max: j.f64_or("twist_max_deg", 30.0)?.to_f32() * rad,
+			twist_axis: extra_vec3(j, "twist_axis", spatial.Vec3 { y: -1.0f32 })?,
+		}
+		(name, limit)
+	} catch { std.json.Bad { .. } => (node.name.clone(), fallback) }
+}
+
+priv fn valid_key_times(times: [f32]) -> bool {
+	if times.is_empty() { return false }
+	for i in 0..times.len() {
+		if !std.f32.is_finite(times[i]) || times[i] < 0.0f32 { return false }
+		if i > 0u64 && times[i] <= times[i - 1u64] { return false }
+	}
+	true
+}
+
+priv fn import_clip(source: assets.GltfAnimation, node_to_bone: [i32]) -> anim.AnimClip {
+	let clip = anim.AnimClip { name: source.name.clone(), duration: 0.0f32, tracks: [] }
+	if !source.extras_json.is_empty() {
+		let bytes = std.bytes.of_str(source.extras_json)
+		let obj = std.json.Cursor.new(bytes.view_of())
+		let (motion, yaw, baked, looping) = try {
+			(extra_vec3(obj, "root_motion_m", spatial.Vec3 {})?,
+				obj.f64_or("root_yaw_deg", 0.0)?.to_f32(),
+				obj.bool_or("root_motion_baked", false)?,
+				obj.bool_or("looping", true)?)
+		} catch { std.json.Bad { .. } => (spatial.Vec3 {}, 0.0f32, false, true) }
+		clip.root_motion = motion
+		clip.root_yaw_rad = yaw * (std.f32.PI / 180.0f32)
+		clip.root_motion_baked = baked
+		clip.looping = looping
+	}
+	let track_indices: Vec<i32> = []
+	for _ in 0..node_to_bone.len() { track_indices.push(-1i32) }
+	for channel in source.channels {
+		let .Some(node) = channel.target_node else { continue }
+		if node.to_u64() >= node_to_bone.len() || channel.sampler.to_u64() >= source.samplers.len() { continue }
+		let bone = node_to_bone[node.to_u64()]
+		let s = source.samplers[channel.sampler.to_u64()]
+		if bone < 0i32 || !valid_key_times(s.input_times.view_of()) { continue }
+		clip.duration = std.f32.max(clip.duration, s.input_times[s.input_times.len() - 1u64])
+		if channel.target_path == .Weights { continue }
+		let interp: anim.InterpMode = match s.interpolation {
+			.Step => .Step,
+			.Linear => .Linear,
+			.CubicSpline => .CubicSpline,
+		}
+		let count = s.input_times.len() * if interp == .CubicSpline { 3u64 } else { 1u64 }
+		let width = if channel.target_path == .Rotation { 4u64 } else { 3u64 }
+		if s.output_components.to_u64() != width || s.output_values.len() != width * count { continue }
+		let bi = bone.to_u64()
+		if track_indices[bi] < 0i32 {
+			track_indices[bi] = clip.tracks.len().to_i32()
+			clip.tracks.push(anim.BoneTrack { bone_index: bone.to_u32() })
+		}
+		let ti = track_indices[bi].to_u64()
+		let v = s.output_values
+		if channel.target_path == .Rotation {
+			let curve = anim.QuatCurve { times: s.input_times.clone(), interp: interp }
+			for k in 0..count {
+				let i = k * 4u64
+				curve.values.push(spatial.Quat.new(v[i], v[i + 1u64], v[i + 2u64], v[i + 3u64]))
+			}
+			clip.tracks[ti].rotation = move curve
+		} else {
+			let curve = anim.Vec3Curve { times: s.input_times.clone(), interp: interp }
+			for k in 0..count {
+				let i = k * 3u64
+				curve.values.push(spatial.Vec3.new(v[i], v[i + 1u64], v[i + 2u64]))
+			}
+			if channel.target_path == .Translation {
+				clip.tracks[ti].translation = move curve
+			} else {
+				clip.tracks[ti].scale = move curve
+			}
+		}
+	}
+	clip
+}
+
+/// glTF matrices use column-major TRS. Keep a possible reflection on the X axis.
+priv fn matrix_trs(m: spatial.Mat4) -> anim.BoneTransform {
+	let x = spatial.Vec3.new(m.m[0], m.m[1], m.m[2])
+	let y = spatial.Vec3.new(m.m[4], m.m[5], m.m[6])
+	let z = spatial.Vec3.new(m.m[8], m.m[9], m.m[10])
+	let reflected = x.cross(y).dot(z) < 0.0f32
+	let basis = m
+	if reflected {
+		for i in 0..3 { basis.m[i] = -basis.m[i] }
+	}
+	anim.BoneTransform {
+		pos: spatial.Vec3.new(m.m[12], m.m[13], m.m[14]),
+		rot: spatial.Quat.from_mat4(basis),
+		scale: spatial.Vec3.new(if reflected { -x.len() } else { x.len() }, y.len(), z.len()),
+	}
+}
+
+/// Walk parent links once, even when node indices put children before parents.
+priv fn parent_order(nodes: [assets.GltfNode]) -> Vec<u64> {
+	let visited: Vec<bool> = []
+	let order: Vec<u64> = []
+	let path: Vec<u64> = []
+	for _ in 0..nodes.len() { visited.push(false) }
+	for i in 0..nodes.len() {
+		let index = i
+		while index < nodes.len() && !visited[index] {
+			visited[index] = true
+			path.push(index)
+			if nodes[index].parent < 0i32 { break }
+			index = nodes[index].parent.to_u64()
+		}
+		while !path.is_empty() {
+			order.push(path.pop() catch { NotFound {} => 0u64 })
+		}
+	}
+	order
+}
+
+pub fn anim.rig_from_gltf(scene: assets.GltfSceneData) -> anim.GltfRig {
+	let rig = anim.GltfRig { skeleton: anim.SkeletonAsset.new() }
+	let targets: Vec<bool> = []
+	let n = scene.nodes.len()
+	for _ in 0..n {
+		targets.push(false)
+		rig.node_to_bone.push(-1i32)
+	}
+	for skin in scene.skins {
+		for j in skin.joints {
+			if j.to_u64() < n { targets[j.to_u64()] = true }
+		}
+	}
+	for source in scene.animations {
+		for ch in source.channels {
+			if ch.target_node is .Some(node) {
+				if node.to_u64() < n { targets[node.to_u64()] = true }
+			}
+		}
+	}
+	let order = parent_order(scene.nodes.view_of())
+	let required = targets.clone()
+	for i in 0..n {
+		let index = order[n - 1u64 - i]
+		let p = scene.nodes[index].parent
+		if required[index] && p >= 0i32 && p.to_u64() < n { required[p.to_u64()] = true }
+	}
+	let world: Vec<spatial.Mat4> = []
+	for index in order {
+		let node = scene.nodes[index]
+		let p = node.parent
+		let parent = if p >= 0i32 && p.to_u64() < n { rig.node_to_bone[p.to_u64()] } else { -1i32 }
+		if !required[index] {
+			rig.node_to_bone[index] = parent
+			continue
+		}
+		let (name, limit) = node_info(node, anim.JointLimit { kind: if targets[index] { 4u32 } else { 0u32 } })
+		let rest = if node.matrix is .Some(m) { matrix_trs(m) } else {
+			anim.BoneTransform { pos: node.translation, rot: node.rotation, scale: node.scale }
+		}
+		let local = node.local_matrix()
+		let w = if parent < 0i32 { local } else { world[parent.to_u64()].mul(local) }
+		world.push(w)
+		let bi = rig.skeleton.add_bone(name, parent, rest, w.inverse() ?? spatial.Mat4.identity())
+		rig.bone_to_node.push(index.to_u32())
+		rig.node_to_bone[index] = bi.to_i32()
+		rig.limits.push(limit)
+	}
+	for skin in scene.skins {
+		let map = anim.GltfSkinMap { inv_bind: skin.inverse_bind_matrices.clone() }
+		for j in skin.joints {
+			if j.to_u64() >= n { continue }
+			map.skin_joint_to_bone.push(rig.node_to_bone[j.to_u64()].to_u32())
+			if map.inv_bind.len() < map.skin_joint_to_bone.len() { map.inv_bind.push(spatial.Mat4.identity()) }
+		}
+		rig.skins.push(move map)
+	}
+	for source in scene.animations {
+		rig.clips.push(import_clip(source, rig.node_to_bone.view_of()))
+	}
+	rig
+}
+
+pub fn anim.compute_skin_palette(bone_world: [spatial.Mat4], skin_map: anim.GltfSkinMap) -> Vec<spatial.Mat4> {
+	let result = Vec.with_capacity<spatial.Mat4>(skin_map.skin_joint_to_bone.len())
+	for j in 0..skin_map.skin_joint_to_bone.len() {
+		let bone = skin_map.skin_joint_to_bone[j].to_u64()
+		result.push(bone_world[bone].mul(skin_map.inv_bind[j]))
+	}
+	result
+}
+
+priv fn gltf_sampler(times: Vec<f32>, width: u32, mode: anim.InterpMode) -> assets.GltfAnimSampler {
+	assets.GltfAnimSampler {
+		input_times: times.clone(),
+		output_components: width,
+		interpolation: match mode {
+			.Step => .Step,
+			.Linear => .Linear,
+			.CubicSpline => .CubicSpline,
+		},
+	}
+}
+
+priv fn append_channel(mut out: assets.GltfAnimation, node: u32, path: assets.GltfTargetPath, move sampler: assets.GltfAnimSampler) {
+	out.channels.push(assets.GltfAnimChannel {
+		sampler: out.samplers.len().to_u32(),
+		target_node: .Some(node),
+		target_path: path,
+	})
+	out.samplers.push(move sampler)
+}
+
+priv fn export_vec3(mut out: assets.GltfAnimation, node: u32, path: assets.GltfTargetPath, curve: anim.Vec3Curve, basis: anim.BoneTransform) {
+	if curve.times.is_empty() { return () }
+	let sampler = gltf_sampler(curve.times, 3u32, curve.interp)
+	for i in 0..curve.values.len() {
+		let v = curve.values[i]
+		let result = spatial.Vec3.new(v.x * basis.scale.x, v.y * basis.scale.y, v.z * basis.scale.z)
+		if path == .Translation {
+			result = basis.rot.rotate_vec3(result)
+			// A derivative transforms as a direction, with no translation.
+			if curve.interp != .CubicSpline || i % 3u64 == 1u64 { result = result.add(basis.pos) }
+		}
+		sampler.output_values.push(result.x)
+		sampler.output_values.push(result.y)
+		sampler.output_values.push(result.z)
+	}
+	append_channel(mut out, node, path, move sampler)
+}
+
+/// Static groups between a bone and its parent contribute the same basis at every key.
+/// The animated ancestor transform cancels in inverse(parent_world) * bone_world.
+priv fn channel_basis(node: u64, bones: [bool], rest_world: [spatial.Mat4], parents: [i32]) -> anim.BoneTransform {
+	if node >= parents.len() { return anim.BoneTransform.identity() }
+	let p = parents[node]
+	if p < 0i32 || p.to_u64() >= rest_world.len() || p.to_u64() >= bones.len() || bones[p.to_u64()] {
+		return anim.BoneTransform.identity()
+	}
+	let inverse = rest_world[p.to_u64()].inverse() ?? spatial.Mat4.identity()
+	let ancestor = p
+	for _ in 0..parents.len() {
+		ancestor = parents[ancestor.to_u64()]
+		if ancestor < 0i32 || ancestor.to_u64() >= parents.len() { break }
+		if bones[ancestor.to_u64()] && ancestor.to_u64() < rest_world.len() {
+			return matrix_trs(inverse.mul(rest_world[ancestor.to_u64()]))
+		}
+	}
+	matrix_trs(inverse)
+}
+
+pub fn anim.clip_to_gltf(clip: anim.AnimClip, bone_to_node: [u32], rest_world: [spatial.Mat4], node_parents: [i32]) -> assets.GltfAnimation {
+	let bones: Vec<bool> = []
+	for _ in 0..node_parents.len() { bones.push(false) }
+	for node in bone_to_node {
+		if node.to_u64() < bones.len() { bones[node.to_u64()] = true }
+	}
+	let motion: Vec<f32> = [clip.root_motion.x, clip.root_motion.y, clip.root_motion.z]
+	let yaw = clip.root_yaw_rad * (180.0f32 / std.f32.PI)
+	let out = assets.GltfAnimation {
+		name: clip.name.clone(),
+		extras_json: "{\"root_motion_m\":${std.json.encode(motion)},\"root_yaw_deg\":${std.json.encode(yaw)},\"root_motion_baked\":${clip.root_motion_baked},\"looping\":${clip.looping}}",
+	}
+	for track in clip.tracks {
+		if track.bone_index.to_u64() >= bone_to_node.len() { continue }
+		let node = bone_to_node[track.bone_index.to_u64()]
+		let basis = channel_basis(node.to_u64(), bones.view_of(), rest_world, node_parents)
+		export_vec3(mut out, node, .Translation, track.translation, basis)
+		if !track.rotation.times.is_empty() {
+			let sampler = gltf_sampler(track.rotation.times, 4u32, track.rotation.interp)
+			for value in track.rotation.values {
+				// Left multiplication is linear in all four components, including tangents.
+				let q = basis.rot.mul(value)
+				sampler.output_values.push(q.x)
+				sampler.output_values.push(q.y)
+				sampler.output_values.push(q.z)
+				sampler.output_values.push(q.w)
+			}
+			append_channel(mut out, node, .Rotation, move sampler)
+		}
+		export_vec3(mut out, node, .Scale, track.scale, basis)
+	}
+	out
+}
