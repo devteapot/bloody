@@ -16,6 +16,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import shutil
 import socket
 import subprocess
@@ -46,9 +47,13 @@ __all__ = [
     "send_studio_command",
     "NodeHandle",
     "Model",
-    "Clip",
+    "ClipHandle",
     "hose_driver",
     "skin_sphere",
+    "skin_box",
+    "skin_capsule",
+    "centerline_gaussian_weights",
+    "height_mask_weights",
 ]
 
 X: str = "x"
@@ -77,7 +82,7 @@ def blender_to_bloody(x: float, y: float, z: float) -> tuple[float, float, float
     return (float(x), float(z), -float(y))
 
 
-def _v_sub(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
+def _v_sub(a: Vec3Like, b: Vec3Like) -> tuple[float, float, float]:
     return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
 
 
@@ -504,6 +509,35 @@ def _run_cli_json(cmd: list[str]) -> dict[str, Any]:
     return json.loads(last_line)
 
 
+def _view_flags(view: str, mode: str, bone: str | None, focus: str | None, overlay: str | None) -> list[str]:
+    flags = ["--view", view, "--mode", mode]
+    for flag, value in (("--bone", bone), ("--focus", focus), ("--overlay", overlay)):
+        if value:
+            flags.extend([flag, value])
+    return flags
+
+
+def _encode_video(directory: pathlib.Path, frames: list[pathlib.Path], fps: int, video: str) -> str:
+    ffmpeg = shutil.which("ffmpeg") or shutil.which("/opt/homebrew/bin/ffmpeg")
+    if not ffmpeg:
+        raise FileNotFoundError("Install ffmpeg to encode video. The PNG frames are in " + str(directory))
+    # Infer the native sequence prefix, padding and starting number. Limit the
+    # input to this run, even if an earlier render left extra frames behind.
+    match = re.fullmatch(r"(.*?)([0-9]+)", min(frames).stem) if frames else None
+    if not match:
+        raise RuntimeError(f"No numbered PNG sequence found in {directory}")
+    prefix, digits = match.groups()
+    start = int(digits)
+    pattern = directory / f"{prefix}%0{len(digits)}d.png"
+    output = directory / f"animation.{video}"
+    codec = (["-c:v", "libx264", "-pix_fmt", "yuv420p"] if video == "mp4"
+             else ["-c:v", "libwebp_anim", "-loop", "0"])
+    subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-y", "-framerate", str(fps),
+                    "-start_number", str(start), "-i", str(pattern), "-frames:v", str(len(frames)),
+                    *codec, str(output)], check=True)
+    return str(output)
+
+
 def send_studio_command(
     command_id: str,
     params_json: str = "{}",
@@ -547,7 +581,7 @@ def send_studio_command(
 
 
 # ---------------------------------------------------------------------------
-# Shared Builder Mixin (Model & NodeHandle)
+# Rigging, skin weights and clips
 # ---------------------------------------------------------------------------
 
 
@@ -555,7 +589,7 @@ def _joint_spec(
     kind: str = "hinge", axis: Vec3Like = (1, 0, 0),
     limits_deg: tuple[float, float] = (-90, 90), *, swing_deg: float = 45,
     twist_deg: tuple[float, float] = (-30, 30), twist_axis: Vec3Like = (0, -1, 0),
-    limits: tuple[float, float] = (0, 0), length: float = 0, deform: bool = True,
+    slide_limits: tuple[float, float] = (0, 0), length: float = 0, deform: bool = True,
 ) -> dict[str, Any]:
     if kind not in {"fixed", "hinge", "ball", "slide", "free"}:
         raise ValueError(f"Unknown joint kind {kind!r}")
@@ -564,51 +598,164 @@ def _joint_spec(
         "min_deg": float(limits_deg[0]), "max_deg": float(limits_deg[1]),
         "swing_deg": float(swing_deg), "twist_axis": _vec3(twist_axis),
         "twist_min_deg": float(twist_deg[0]), "twist_max_deg": float(twist_deg[1]),
-        "min": float(limits[0]), "max": float(limits[1]),
+        "min": float(slide_limits[0]), "max": float(slide_limits[1]),
         "length": float(length), "deform": bool(deform),
     }
 
 
-def hose_driver(start_node: str, end_node: str, start_tangent: Vec3Like, end_tangent: Vec3Like,
-                helpers: Sequence[str], helper_anchors: Sequence[float]) -> dict[str, Any]:
-    if len(helpers) != len(helper_anchors):
-        raise ValueError("Supply one anchor per hose helper")
+def hose_driver(
+    start_node: str, end_node: str, start_tangent: Vec3Like, end_tangent: Vec3Like,
+    helpers: Sequence[str], helper_anchors: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Place helper joints at fractions of the posed hose length."""
+    if helper_anchors is None:
+        helper_anchors = [(i + 1) / (len(helpers) + 1) for i in range(len(helpers))]
+    if not helpers or len(helpers) != len(helper_anchors):
+        raise ValueError("Supply at least one hose helper and one anchor per helper")
     return {"start_node": start_node, "end_node": end_node, "start_tangent": _vec3(start_tangent),
             "end_tangent": _vec3(end_tangent), "helpers": list(helpers), "helper_anchors": list(helper_anchors)}
 
 
-def skin_sphere(bone: str, pos: Vec3Like, radii: Vec3Like, falloff: float = 0) -> dict[str, Any]:
+def skin_sphere(bone: str, pos: Vec3Like, radii: float | Vec3Like, falloff: float = 0) -> dict[str, Any]:
+    if isinstance(radii, (int, float)):
+        radii = (radii, radii, radii)
     return {"shape": "sphere", "bone": bone, "pos": _vec3(pos), "radii": _vec3(radii), "falloff": falloff}
 
 
-class Clip:
+def skin_box(bone: str, pos: Vec3Like, radii: Vec3Like, falloff: float = 0) -> dict[str, Any]:
+    """The radii are world-rest half extents."""
+    return {"shape": "box", "bone": bone, "pos": _vec3(pos), "radii": _vec3(radii), "falloff": falloff}
+
+
+def skin_capsule(bone: str, a: Vec3Like, b: Vec3Like, radius: float, falloff: float = 0) -> dict[str, Any]:
+    return {"shape": "capsule", "bone": bone, "pos": _vec3(a), "b": _vec3(b),
+            "radii": _vec3((radius, radius, radius)), "falloff": falloff}
+
+
+def centerline_gaussian_weights(
+    vertices: Iterable[Vec3Like], centerline_pts: Sequence[Vec3Like],
+    bone_anchors: Sequence[float], sigma: float,
+) -> tuple[list[list[int]], list[list[float]]]:
+    """Project onto a polyline. Anchors and sigma are fractions of its total length."""
+    if not math.isfinite(sigma) or sigma <= 0:
+        raise ValueError("sigma must be positive and finite")
+    if not bone_anchors or any(not 0 <= t <= 1 for t in bone_anchors):
+        raise ValueError("Supply a normalized anchor per bone")
+    segments = []
+    total = 0.0
+    for a, b in zip(centerline_pts, centerline_pts[1:]):
+        delta = _v_sub(b, a)
+        length = _v_len(delta)
+        if length:
+            segments.append((a, delta, length, total))
+            total += length
+    if not total:
+        raise ValueError("The centerline must have nonzero length")
+
+    joints, weights = [], []
+    for vertex in vertices:
+        best = math.inf
+        t = 0.0
+        for start, delta, length, prefix in segments:
+            v = _v_sub(vertex, start)
+            u = min(1.0, max(0.0, _v_dot(v, delta) / (length * length)))
+            dist_sq = sum((v[k] - u * delta[k]) ** 2 for k in range(3))
+            if dist_sq < best:
+                best = dist_sq
+                t = (prefix + u * length) / total
+
+        distances = [(t - anchor) ** 2 for anchor in bone_anchors]
+        indices = sorted(range(len(distances)), key=distances.__getitem__)[:4]
+        # Shift the nearest Gaussian to a unit peak to avoid underflow.
+        peak = distances[indices[0]]
+        row = [math.exp(-0.5 * (distances[i] - peak) / sigma / sigma) for i in indices]
+        norm = sum(row)
+        joints.append(indices + [0] * (4 - len(indices)))
+        weights.append([w / norm for w in row] + [0.0] * (4 - len(row)))
+    return joints, weights
+
+
+def height_mask_weights(
+    vertices: Iterable[Vec3Like], bone_low: int, bone_high: int, y_low: float, y_high: float,
+) -> tuple[list[list[int]], list[list[float]]]:
+    """Blend two indices into the skin bone list linearly between the two heights."""
+    if y_high <= y_low:
+        raise ValueError("y_high must exceed y_low")
+    joints, weights = [], []
+    for vertex in vertices:
+        t = min(1.0, max(0.0, (vertex[1] - y_low) / (y_high - y_low)))
+        joints.append([bone_low, bone_high, 0, 0])
+        weights.append([1.0 - t, t, 0.0, 0.0])
+    return joints, weights
+
+
+class ClipHandle:
+    """Author sparse keys or a time-ordered sequence of solved frames."""
+
     def __init__(self, model: "Model", data: dict[str, Any]) -> None:
         self._model = model
         self._data = data
 
-    def key(self, t: float, joints: dict[str, Any] | None = None, *, pose: str = "",
-            ease: str = "", baked: bool = False) -> "Clip":
-        self._data["baked_frames" if baked else "keys"].append(
+    def key(self, t: float, joints: dict[str, Any] | None = None, pose: str = "",
+            ease: str = "") -> "ClipHandle":
+        if self._data["baked_frames"]:
+            raise ValueError("Cannot mix sparse keys and baked frames")
+        self._data["keys"].append(
             {"t": float(t), "joints": self._model._joint_values(joints or {}), "pose": pose, "ease": ease})
         return self
 
-    def root_motion(self, travel: Vec3Like, yaw_deg: float = 0, bake: bool = False) -> "Clip":
-        self._data.update(root_motion=_vec3(travel), root_yaw_deg=yaw_deg, bake_root_motion=bake)
+    def baked_frame(self, t: float, joints: dict[str, Any]) -> "ClipHandle":
+        if self._data["keys"]:
+            raise ValueError("Cannot mix sparse keys and baked frames")
+        frames = self._data["baked_frames"]
+        if (not frames and t != 0) or (frames and t <= frames[-1]["t"]) or t > self._data["duration"]:
+            raise ValueError("Baked frames must start at zero and advance in time up to the clip duration")
+        frames.append({"t": float(t), "joints": self._model._joint_values(joints)})
         return self
 
-    def mirror_cycle(self) -> "Clip":
+    def oscillate(
+        self, joint: str, amp: float | Vec3Like, phase: float = 0.0, cycles: int = 1,
+        chain: Sequence[str] | None = None, lag: float = 0.0,
+    ) -> "ClipHandle":
+        """Sample a sine every quarter period. Phase is in turns and lag is in seconds."""
+        if not isinstance(cycles, int) or cycles < 1:
+            raise ValueError("cycles must be a positive integer")
+        period = self._data["duration"] / cycles
+        names = [joint, *(chain or ())]
+        for quarter in range(4 * cycles + 1):
+            values = {}
+            for i, name in enumerate(names):
+                scale = math.sin(math.tau * ((quarter % 4) / 4 + phase - i * lag / period))
+                values[name] = amp * scale if isinstance(amp, (int, float)) else [v * scale for v in amp]
+            self.key(self._data["duration"] * quarter / (4 * cycles), values, ease="spline")
+        return self
+
+    def root_motion(self, delta: Vec3Like, yaw_deg: float = 0, bake: bool = False) -> "ClipHandle":
+        self._data.update(root_motion=_vec3(delta), root_yaw_deg=yaw_deg, bake_root_motion=bake)
+        return self
+
+    def mirror_cycle(self) -> "ClipHandle":
         self._data["mirror_cycle"] = True
         return self
 
-    def plant(self, node: str, socket: str, window: tuple[float, float], **options: Any) -> "Clip":
+    def plant(
+        self, node: str, socket: str = "ground", window: tuple[float, float] | None = None,
+        ik_tip: str = "", heel_socket: str = "", toe_socket: str = "", floor_y: float = 0.0,
+        flat_foot: bool = True, lock: bool = True,
+    ) -> "ClipHandle":
         self._data.setdefault("contacts", []).append({
-            "node": node, "socket": socket, "windows": [{"from": window[0], "to": window[1]}], **options})
+            "node": node, "socket": socket, "ik_tip": ik_tip, "heel_socket": heel_socket,
+            "toe_socket": toe_socket, "floor_y": floor_y, "flat_foot": flat_foot, "lock": lock,
+            "windows": [] if window is None else [{"from": window[0], "to": window[1]}]})
         return self
 
-    def ik(self, tip: str, targets: Sequence[tuple[float, Vec3Like]],
-           pole: Vec3Like = (0, 0, 1), **options: Any) -> "Clip":
+    def ik(
+        self, tip: str, targets: Sequence[tuple[float, Vec3Like]], kind: str = "two_bone",
+        chain: int = 2, pole: Vec3Like = (0, 0, 1), weight: float = 1.0,
+    ) -> "ClipHandle":
         self._data.setdefault("ik", []).append({
-            "tip": tip, "pole": _vec3(pole), "targets": [{"t": t, "pos": _vec3(p)} for t, p in targets], **options})
+            "tip": tip, "kind": kind, "chain": chain, "weight": weight, "pole": _vec3(pole),
+            "targets": [{"t": t, "pos": _vec3(p)} for t, p in targets]})
         return self
 
 
@@ -653,7 +800,14 @@ class _BuilderMixin:
         axis: Vec3Like = (1.0, 0.0, 0.0),
         limits_deg: tuple[float, float] = (-90.0, 90.0),
         rot_deg: Vec3Like = (0.0, 0.0, 0.0),
-        *, name: str | None = None, **options: Any,
+        *,
+        name: str | None = None,
+        swing_deg: float = 45,
+        twist_deg: tuple[float, float] = (-30, 30),
+        twist_axis: Vec3Like = (0, -1, 0),
+        slide_limits: tuple[float, float] = (0, 0),
+        length: float = 0,
+        deform: bool = True,
     ) -> "NodeHandle":
         node: dict[str, Any] = {
             "id": str(id),
@@ -661,7 +815,8 @@ class _BuilderMixin:
             "role": "joint",
             "pos": _vec3(at),
             "rot_deg": _vec3(rot_deg),
-            "joint": _joint_spec(kind, axis, limits_deg, **options),
+            "joint": _joint_spec(kind, axis, limits_deg, swing_deg=swing_deg, twist_deg=twist_deg,
+                                 twist_axis=twist_axis, slide_limits=slide_limits, length=length, deform=deform),
         }
         return self._add_node(node, parent)
 
@@ -1325,32 +1480,52 @@ class NodeHandle(_BuilderMixin):
         })
         return self
 
-    def skin(self, bones: Sequence[str] = (), *, mode: str = "auto", **options: Any) -> "NodeHandle":
-        if mode not in {"auto", "nearest", "path", "transfer", "explicit"}:
-            raise ValueError(f"Unknown skin mode {mode!r}")
-        self._data["skin"] = {"mode": mode, "bones": list(bones), **options}
+    def _set_skin(self, mode: str, bones: Sequence[str] = (), **fields: Any) -> "NodeHandle":
+        self._data.pop("bind_bone", None)
+        self._data["skin"] = {"mode": mode, "bones": list(bones), **fields}
         return self
 
-    def skin_explicit(self, bones: Sequence[str], joints: Sequence[Sequence[int]],
-                      weights: Sequence[Sequence[float]], **options: Any) -> "NodeHandle":
+    def skin(
+        self, bones: Sequence[str] = (), *, mode: str = "auto", blend: float = 0.25,
+        smooth_iters: int = 4, regions: Sequence[dict[str, Any]] = (), max_influences: int = 4,
+    ) -> "NodeHandle":
+        if mode not in {"auto", "nearest"}:
+            raise ValueError("Use auto or nearest here, or call skin_path, skin_transfer or skin_explicit")
+        return self._set_skin(mode, bones, blend=blend, smooth_iters=smooth_iters,
+                              regions=list(regions), max_influences=max_influences)
+
+    def skin_nearest(self, bones: Sequence[str] = (), **options: Any) -> "NodeHandle":
+        return self.skin(bones, mode="nearest", **options)
+
+    def skin_explicit(
+        self, bones: Sequence[str], joints: Sequence[Sequence[int]], weights: Sequence[Sequence[float]],
+    ) -> "NodeHandle":
         if len(joints) != len(weights) or any(len(j) != 4 or len(w) != 4 for j, w in zip(joints, weights)):
             raise ValueError("Supply four joint indices and four weights per vertex")
-        return self.skin(bones, mode="explicit", explicit_joints=[list(row) for row in joints],
-                         explicit_weights=[dict(zip("xyzw", map(float, row))) for row in weights], **options)
+        return self._set_skin("explicit", bones, explicit_joints=[list(row) for row in joints],
+                              explicit_weights=[dict(zip("xyzw", map(float, row))) for row in weights])
 
-    def skin_path(self, bones: Sequence[str], *, path_points: Sequence[Vec3Like] = (),
-                  **options: Any) -> "NodeHandle":
-        return self.skin(bones, mode="path", path_points=[_vec3(p) for p in path_points], **options)
+    def skin_path(
+        self, bones: Sequence[str], *, blend: float = 0.25, path_points: Sequence[Vec3Like] = (),
+        anchors: Sequence[float] = (), rigid_start_len: float = 0, rigid_end_len: float = 0,
+        hose_driver: dict[str, Any] | None = None,
+    ) -> "NodeHandle":
+        if anchors and len(anchors) != len(bones):
+            raise ValueError("Supply one anchor per path bone")
+        return self._set_skin("path", bones, blend=blend, path_points=[_vec3(p) for p in path_points],
+                              anchors=list(anchors), rigid_start_len=rigid_start_len,
+                              rigid_end_len=rigid_end_len, hose_driver=hose_driver)
 
-    def skin_transfer(self, hosts: Sequence[str], **options: Any) -> "NodeHandle":
-        return self.skin(mode="transfer", **{"from": list(hosts)}, **options)
+    def skin_transfer(
+        self, hosts: Sequence[str], *, max_dist: float = 0, normal_min_dot: float = -1,
+        regions: Sequence[dict[str, Any]] = (),
+    ) -> "NodeHandle":
+        return self._set_skin("transfer", **{"from": list(hosts)}, max_transfer_dist=max_dist,
+                              transfer_normal_min_dot=normal_min_dot, regions=list(regions))
 
-    def hose_driver(self, *args: Any, **kwargs: Any) -> "NodeHandle":
-        self._data["skin"]["hose_driver"] = hose_driver(*args, **kwargs)
-        return self
-
-    def bind(self, bone_name: str) -> "NodeHandle":
-        self._data["bind_bone"] = str(bone_name)
+    def bind(self, bone_id: str) -> "NodeHandle":
+        self._data.pop("skin", None)
+        self._data["bind_bone"] = bone_id
         return self
 
 
@@ -1395,6 +1570,7 @@ class Model(_BuilderMixin):
             "contact_tolerance": 0.001 * unit_mult,
             "pair_expectations": [],
             "floating_allowed": [],
+            "allow_hidden": [],
         }
 
     def _estimate_geom_max_extent_m(self, geom: dict[str, Any], scale: Vec3Like) -> float:
@@ -1521,15 +1697,37 @@ class Model(_BuilderMixin):
         self._audit["floating_allowed"].append(str(getattr(a, "id", a)))
         return self
 
-    def promote_to_joint(self, id: str, **options: Any) -> NodeHandle:
+    def allow_hidden(self, node_id: str) -> "Model":
+        self._audit["allow_hidden"].append(node_id)
+        return self
+
+    def sweep_config(
+        self, *, enabled: bool = True, pose_samples: int = 16, seed: int = 1,
+        combined_scale: float = 0.7, max_delta_penetration_mm: float = 5, proxy_tris: int = 20000,
+        clip_fps_divisor: int = 2, slide_tol_mm: float = 2, stretch_max: float = 1.6, stretch_min: float = 0.6,
+    ) -> "Model":
+        self._audit["sweep"] = {
+            "enabled": enabled, "pose_samples": pose_samples, "seed": seed, "combined_scale": combined_scale,
+            "max_delta_penetration_mm": max_delta_penetration_mm, "proxy_tris": proxy_tris,
+            "clip_fps_divisor": clip_fps_divisor, "slide_tol_mm": slide_tol_mm,
+            "stretch_max": stretch_max, "stretch_min": stretch_min,
+        }
+        return self
+
+    def promote_to_joint(self, node_id: str, **options: Any) -> NodeHandle:
         for node in self._nodes:
-            if node["id"] == id:
+            if node["id"] == node_id:
                 node.update(role="joint", joint=_joint_spec(**options))
                 return NodeHandle(self, node)
-        raise KeyError(id)
+        raise KeyError(node_id)
 
-    def rig(self, root: str = "", **options: Any) -> "Model":
-        self._rig.update(root=root, **options)
+    def rig(
+        self, root: str = "", *, skin_voxel: float = 0, consolidate_rigid: bool = False,
+        mirror_suffix_l: str = ".L", mirror_suffix_r: str = ".R", mirror_pairs: Sequence[tuple[str, str]] = (),
+    ) -> "Model":
+        self._rig.update(root=root, skin_voxel=skin_voxel, consolidate_rigid=consolidate_rigid,
+                         mirror_suffix_l=mirror_suffix_l, mirror_suffix_r=mirror_suffix_r,
+                         mirror_pairs=[[left, right] for left, right in mirror_pairs])
         return self
 
     def piston(self, sleeve_bone: str, rod_bone: str, sleeve_anchor: str, rod_anchor: str,
@@ -1555,23 +1753,18 @@ class Model(_BuilderMixin):
             result.append({"joint": name, **fields})
         return result
 
-    def pose(self, name: str, joints: dict[str, Any], *, base: str = "", mirror: bool = False) -> "Model":
-        self._poses.append({"name": name, "joints": self._joint_values(joints), "base": base, "mirror": mirror})
+    def pose(self, name: str, joints_dict: dict[str, Any], base: str = "", mirror: bool = False) -> "Model":
+        self._poses.append({"name": name, "joints": self._joint_values(joints_dict), "base": base, "mirror": mirror})
         return self
 
     def clip(self, name: str, duration: float = 1, fps: int = 60, loop: bool = True, *,
-             baked_frames: Sequence[dict[str, Any]] = (), **options: Any) -> Clip:
-        if "root_motion" in options:
-            options["root_motion"] = _vec3(options["root_motion"])
+             interp: str = "spline") -> ClipHandle:
+        if duration <= 0 or fps <= 0:
+            raise ValueError("Clip duration and fps must be positive")
         data = {"name": name, "duration": duration, "fps": fps, "looping": loop,
-                "keys": [], "baked_frames": [], **options}
-        for frame in baked_frames:
-            row = dict(frame)
-            if isinstance(row.get("joints"), dict):
-                row["joints"] = self._joint_values(row["joints"])
-            data["baked_frames"].append(row)
+                "interp": interp, "keys": [], "baked_frames": []}
         self._clips.append(data)
-        return Clip(self, data)
+        return ClipHandle(self, data)
 
     # Serialization
 
@@ -1602,100 +1795,138 @@ class Model(_BuilderMixin):
 
     # CLI & Studio Execution Helpers
 
-    def validate(self, bin_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    def _cli(
+        self, command: str, args: Sequence[str] = (), bin_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
         binary = _resolve_bin(bin_path)
         with tempfile.TemporaryDirectory(prefix="bloody_modeler_") as tmp:
-            doc_path = pathlib.Path(tmp) / "model.json"
-            self.save(doc_path, indent=None)
-            return _run_cli_json([binary, "validate", str(doc_path)])
+            doc = self.save(pathlib.Path(tmp) / "model.json", indent=None)
+            return _run_cli_json([binary, command, str(doc), *args])
+
+    def validate(self, bin_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+        return self._cli("validate", bin_path=bin_path)
+
+    def rig_info(self, bin_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+        return self._cli("rig-info", bin_path=bin_path)
+
+    def weights(
+        self, node: str, summary: bool = True, vertex: int | None = None, *,
+        bin_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        args = ["--node", node]
+        if vertex is not None:
+            args.extend(["--vertex", str(vertex)])
+        elif summary:
+            args.append("--summary")
+        return self._cli("weights", args, bin_path)
+
+    def probe(
+        self, clip: str, socket: str, *, bin_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        return self._cli("probe", ["--clip", clip, "--socket", socket], bin_path)
 
     def audit(
-        self,
-        out_json: str | os.PathLike[str] | None = None,
+        self, out_json: str | os.PathLike[str] | None = None,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
-        binary = _resolve_bin(bin_path)
-        with tempfile.TemporaryDirectory(prefix="bloody_modeler_") as tmp:
-            doc_path = pathlib.Path(tmp) / "model.json"
-            self.save(doc_path, indent=None)
-            cmd = [binary, "audit", str(doc_path)]
-            if out_json is not None:
-                cmd.extend(["--out", str(out_json)])
-            return _run_cli_json(cmd)
+        return self._cli("audit", ["--out", str(out_json)] if out_json is not None else [], bin_path)
+
+    def sweep(
+        self, out_dir: str | os.PathLike[str], clip: str | None = None, joint: str | None = None,
+        render_worst: bool = False, *, bin_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        directory = pathlib.Path(out_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        args = ["--out-dir", str(directory)]
+        if clip:
+            args.extend(["--clip", clip])
+        if joint:
+            args.extend(["--joint", joint])
+        if render_worst:
+            args.append("--render-worst")
+        self._cli("sweep", args, bin_path)
+        return json.loads((directory / "sweep.json").read_text(encoding="utf-8"))
 
     def export(
-        self,
-        out_glb: str | os.PathLike[str],
-        verify: bool = True,
+        self, out_glb: str | os.PathLike[str], verify: bool = True,
+        probe_out: str | os.PathLike[str] | None = None, *,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
-        binary = _resolve_bin(bin_path)
-        with tempfile.TemporaryDirectory(prefix="bloody_modeler_") as tmp:
-            doc_path = pathlib.Path(tmp) / "model.json"
-            self.save(doc_path, indent=None)
-            cmd = [binary, "export", str(doc_path), "--out", str(out_glb)]
-            if verify:
-                cmd.append("--verify")
-            return _run_cli_json(cmd)
+        args = ["--out", str(out_glb)]
+        if verify:
+            args.append("--verify")
+        if probe_out is not None:
+            args.extend(["--probe", str(probe_out)])
+        return self._cli("export", args, bin_path)
 
     def render(
-        self,
-        out_png: str | os.PathLike[str],
-        *,
-        view: str = "front_3q",
-        pose: str = "",
-        clip: str = "",
-        time: float = 0,
-        azimuth: float | None = None,
-        elevation: float | None = None,
-        focus: str | None = None,
-        others: str = "show",
-        mode: str = "pbr",
-        ortho: bool = False,
-        width: int = 800,
-        height: int = 600,
-        size: int | str | None = None,
-        ssaa: int = 1,
-        cyclorama: bool = True,
+        self, out: str | os.PathLike[str], *, view: str = "front_3q", pose: str | None = None,
+        clip: str | None = None, time: float = 0.0, azimuth: float | None = None,
+        elevation: float | None = None, focus: str | None = None, others: str = "show",
+        mode: str = "pbr", bone: str | None = None, overlay: str | None = None,
+        ortho: bool = False, width: int = 800, height: int = 600, size: int | str | None = None,
+        ssaa: int = 1, cyclorama: bool = True, bin_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        if pose and clip:
+            raise ValueError("Choose either a pose or a clip")
+        args = ["--out", str(out), *_view_flags(view, mode, bone, focus, overlay),
+                "--others", others, "--ssaa", str(ssaa), "--ortho" if ortho else "--persp"]
+        if size is not None:
+            args.extend(["--size", str(size)])
+        else:
+            args.extend(["--width", str(width), "--height", str(height)])
+        if pose:
+            args.extend(["--pose", pose])
+        if clip:
+            args.extend(["--clip", clip, "--time", str(time)])
+        if azimuth is not None:
+            args.extend(["--azimuth", str(azimuth)])
+        if elevation is not None:
+            args.extend(["--elevation", str(elevation)])
+        if not cyclorama:
+            args.append("--no-cyclorama")
+        return self._cli("render", args, bin_path)
+
+    def filmstrip(
+        self, out: str | os.PathLike[str], clip: str | None = None, poses: Sequence[str] | None = None,
+        frames: int = 8, cols: int = 4, view: str = "side", mode: str = "pbr", bone: str | None = None,
+        focus: str | None = None, travel: bool = False, overlay: str | None = None,
+        size: int = 384, ssaa: int = 2, *, bin_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        if bool(clip) == bool(poses):
+            raise ValueError("Supply either a clip or a list of poses")
+        args = ["--out", str(out), "--cols", str(cols), "--size", str(size), "--ssaa", str(ssaa),
+                *_view_flags(view, mode, bone, focus, overlay)]
+        if clip:
+            args.extend(["--clip", clip, "--frames", str(frames)])
+        elif poses:
+            args.extend(["--poses", ",".join(poses)])
+        if travel:
+            args.append("--travel")
+        return self._cli("filmstrip", args, bin_path)
+
+    def frames(
+        self, out_dir: str | os.PathLike[str], clip: str, fps: int = 30, view: str = "front_3q",
+        focus: str | None = None, travel: bool = False, cycles: int = 1, video: str | None = None, *,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
-        binary = _resolve_bin(bin_path)
-        with tempfile.TemporaryDirectory(prefix="bloody_modeler_") as tmp:
-            doc_path = pathlib.Path(tmp) / "model.json"
-            self.save(doc_path, indent=None)
-            cmd = [
-                binary,
-                "render",
-                str(doc_path),
-                "--out",
-                str(out_png),
-                "--view",
-                str(view),
-                "--mode",
-                str(mode),
-                "--others",
-                str(others),
-                "--ssaa",
-                str(int(ssaa)),
-                "--ortho" if ortho else "--persp",
-            ]
-            if size is not None:
-                cmd.extend(["--size", str(size)])
-            else:
-                cmd.extend(["--width", str(int(width)), "--height", str(int(height))])
-            if pose:
-                cmd.extend(["--pose", pose])
-            if clip:
-                cmd.extend(["--clip", clip, "--time", str(time)])
-            if azimuth is not None:
-                cmd.extend(["--azimuth", str(float(azimuth))])
-            if elevation is not None:
-                cmd.extend(["--elevation", str(float(elevation))])
-            if focus:
-                cmd.extend(["--focus", str(focus)])
-            if not cyclorama:
-                cmd.append("--no-cyclorama")
-            return _run_cli_json(cmd)
+        if video not in (None, "mp4", "webp"):
+            raise ValueError("video must be mp4 or webp")
+        directory = pathlib.Path(out_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        args = ["--out-dir", str(directory), "--clip", clip, "--fps", str(fps),
+                "--view", view, "--cycles", str(cycles)]
+        if focus:
+            args.extend(["--focus", focus])
+        if travel:
+            args.append("--travel")
+        if video:
+            previous = {p: p.stat().st_mtime_ns for p in directory.glob("*.png")}
+        result = self._cli("frames", args, bin_path)
+        if video:
+            files = [p for p in directory.glob("*.png") if previous.get(p) != p.stat().st_mtime_ns]
+            result["video"] = _encode_video(directory, files, fps, video)
+        return result
 
     def build(
         self,
