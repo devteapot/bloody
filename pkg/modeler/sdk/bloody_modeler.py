@@ -2975,16 +2975,22 @@ class Model(_BuilderMixin):
         Returns the range each joint uses, before the margin, as `joint()` arguments.
         """
         specs = {n["id"]: n["joint"] for n in self._nodes if n.get("joint")}
-        unknown = set(joints or ()) - set(specs)
+        allowed = None if joints is None else set(joints)
+        unknown = (allowed or set()) - set(specs)
         if unknown:
             raise ValueError(f"Unknown joints {sorted(unknown)}")
         for last in (False, False, True):
             info = self._cli("rig-info", bin_path=bin_path, failed_ok=True)
             errors = [i for i in info["issues"] if i["severity"] == "error" and not i["passed"]]
-            widen = any(i["name"] == "pose_limits" for i in errors)
-            if errors and (last or not widen):
-                raise RuntimeError("Fix these before fitting limits: " + " ".join(i["detail"] for i in errors))
-            used = [fit for fit in info["used"] if joints is None or widen or fit["joint"] in joints]
+            unfixable = [
+                i for i in errors
+                if i["name"] != "pose_limits"
+                or (allowed is not None and i["detail"].partition(" leaves its limits ")[0] not in allowed)
+            ]
+            widen = bool(errors) and not unfixable
+            if unfixable or (errors and last):
+                raise RuntimeError("Fix these before fitting limits: " + " ".join(i["detail"] for i in (unfixable or errors)))
+            used = [fit for fit in info["used"] if allowed is None or fit["joint"] in allowed]
             for fit in used:
                 self._fit_joint(specs[fit["joint"]], fit, margin_deg, widen)
             if not widen:

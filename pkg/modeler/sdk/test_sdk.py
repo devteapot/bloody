@@ -228,6 +228,21 @@ class AuthoringTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             m.fit_limits(joints=["Knee"])
 
+        # R3-S7-8: fit_limits(joints=[...]) must not modify unlisted joints, and rejects unlisted limit violations
+        m2 = sdk.Model()
+        a = m2.joint("A", limits_deg=(-10, 10))
+        a.joint("B", limits_deg=(-10, 10))
+        c = m2.clip("c", 1, fps=8, loop=False)
+        c.key(0, {"A": 40, "B": 9})
+        m2.fit_limits(joints=["A"])
+        j2 = lambda name: m2.node(name)._data["joint"]
+        self.assertGreaterEqual(j2("A")["max_deg"], 42)
+        self.assertEqual((j2("B")["min_deg"], j2("B")["max_deg"]), (-10, 10))
+        c.key(0.5, {"B": 40})
+        with self.assertRaisesRegex(RuntimeError, r"\bB leaves its limits\b"):
+            m2.fit_limits(joints=["A"])
+        self.assertEqual((j2("B")["min_deg"], j2("B")["max_deg"]), (-10, 10))
+
     def test_node_lookup_and_sole_nodes(self):
         m = sdk.Model()
         m.group("Foot")

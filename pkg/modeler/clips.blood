@@ -420,8 +420,19 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 			for b in 0..pairs.len() { authored_end[b] = keys[last].values[b].keyed }
 		}
 	}
+	let clip_mode: KeyMode = match spec.interp {
+		"linear" => .Linear,
+		"ease" => .Ease,
+		"spline" => .Spline,
+		"step" => .Step,
+		_ => .Linear,
+	}
 	for b in 0..pairs.len() {
-		let held = Dof {}
+		let first_mode = if direct { KeyMode.Linear } else { clip_mode }
+		for key in keys {
+			if key.values[b].keyed { first_mode = key.values[b].mode; break }
+		}
+		let held = Dof { mode: first_mode }
 		let step = false
 		let continuous = false
 		let channels = StepChannels {}
@@ -434,7 +445,7 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 					if v.angle != 0.0f32 || rotation_differs(v.rot, spatial.Quat.identity()) { channels.rotation = true }
 				} else { continuous = true }
 				held = v
-			} else if !direct { key.values[b] = held }
+			} else if !direct { key.values[b] = held } else { key.values[b].mode = .Linear }
 		}
 		if step && continuous {
 			rig.issues.push(modeler.rig_error("clip_interp", "Mixed STEP and continuous interpolation for ${rig.skeleton.names[b]} on ${spec.name}"))
@@ -654,26 +665,49 @@ priv fn solve_hinged(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.
 	let rest = rig.skeleton.rest_poses[b].rot
 	let now = anim.hinge_angle(rest.inverse().mul(local[b].rot), limit.axis) - std.f32.atan2(upper.cross(lower).dot(axis), upper.dot(lower))
 	let center = (limit.min + limit.max) * 0.5f32
-	let side = 1.0f32
-	let angle = 0.0f32
-	let best = 1.0e9f32
+	let line = span.normalize()
+	let reach = std.f32.max(upper.len() + lower.len(), 0.0001f32)
+	let parent_inv = spatial.Quat.from_mat4(parent_mat(rig, world, a)).inverse()
+	let world_a_rot = spatial.Quat.from_mat4(world[a])
+	let best_a = local[a].rot
+	let best_b = local[b].rot
+	let best = 1.0e30f32
 	for s in [1.0f32, -1.0f32] {
 		let q = now + s * open
 		q += std.f32.round((center - q) / std.f32.TAU) * std.f32.TAU
-		let cost = std.f32.max(std.f32.max(limit.min - q, q - limit.max), 0.0f32) * 1000.0f32 + std.f32.abs(q - center)
-		if cost < best { best = cost; side = s; angle = q }
+		let knee_excess = std.f32.max(std.f32.max(limit.min - q, q - limit.max), 0.0f32)
+		let cand = local.clone()
+		let cand_b = rest.mul(spatial.Quat.from_axis_angle(limit.axis, std.f32.max(limit.min, std.f32.min(q, limit.max))))
+		cand[b].rot = cand_b
+		let bent = anim.compute_world_matrices(rig.skeleton.parents.view_of(), cand.view_of())
+		let bent_span = probe_pos(chain.end, bent.view_of()).sub(root)
+		let turn = if bent_span.len_sq() > 0.0000000001f32 {
+			spatial.Quat.from_rotation_arc(bent_span.normalize(), line)
+		} else {
+			spatial.Quat.identity()
+		}
+		let hint = pole ?? axis.cross(before).scale(s)
+		hint = hint.sub(line.scale(hint.dot(line)))
+		let knee = turn.rotate_vec3(axis).cross(line).scale(s)
+		let twist = 0.0f32
+		if hint.len_sq() > 0.000001f32 && knee.len_sq() > 0.000001f32 {
+			twist = std.f32.atan2(knee.cross(hint).dot(line), knee.dot(hint))
+			turn = spatial.Quat.from_axis_angle(line, twist).mul(turn)
+		}
+		let cand_a = parent_inv.mul(turn).mul(world_a_rot).normalize()
+		cand[a].rot = cand_a
+		let clamped = cand.clone()
+		anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut clamped)
+		let clamped_world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), clamped.view_of())
+		let err = ik_error(chain, clamped_world.view_of(), target, false) / reach
+		let hip_clamp = 1.0f32 - std.f32.min(1.0f32, std.f32.abs(cand_a.dot(clamped[a].rot)))
+		let hip_move = 1.0f32 - std.f32.min(1.0f32, std.f32.abs(local[a].rot.dot(cand_a)))
+		let cost = err * 10000.0f32 + knee_excess * 1000.0f32 + hip_clamp * 1000.0f32
+			+ std.f32.abs(twist) * 10.0f32 + hip_move + std.f32.abs(q - center) * 0.1f32
+		if cost < best { best = cost; best_a = cand_a; best_b = cand_b }
 	}
-	local[b].rot = rest.mul(spatial.Quat.from_axis_angle(limit.axis, std.f32.max(limit.min, std.f32.min(angle, limit.max))))
-	let bent = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
-	let line = span.normalize()
-	let turn = spatial.Quat.from_rotation_arc(probe_pos(chain.end, bent.view_of()).sub(root).normalize(), line)
-	let hint = pole ?? axis.cross(before).scale(side)
-	hint = hint.sub(line.scale(hint.dot(line)))
-	let knee = turn.rotate_vec3(axis).cross(line).scale(side)
-	if hint.len_sq() > 0.000001f32 && knee.len_sq() > 0.000001f32 {
-		turn = spatial.Quat.from_axis_angle(line, std.f32.atan2(knee.cross(hint).dot(line), knee.dot(hint))).mul(turn)
-	}
-	local[a].rot = spatial.Quat.from_mat4(parent_mat(rig, world, a)).inverse().mul(turn).mul(spatial.Quat.from_mat4(world[a])).normalize()
+	local[a].rot = best_a
+	local[b].rot = best_b
 	true
 }
 
