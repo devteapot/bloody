@@ -100,16 +100,17 @@ priv fn has_active_root(w: hot_reload_native.NativeWatcher, attach_dir: str, rec
 	false
 }
 
-priv fn drain_pool_into_pending(mut w: hot_reload_native.NativeWatcher, recursive: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+priv fn drain_pool_into_pending(mut w: hot_reload_native.NativeWatcher, recursive: bool, skip_old: [bool]) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
 	let n = w.entries.len()
 	if n == 0u64 {
 		return ()
 	}
-	let skip_old: Vec<bool> = Vec.with_capacity<bool>(n)
+	let effective_skip: Vec<bool> = Vec.with_capacity<bool>(n)
 	let has_keep = false
 	for i in 0..n {
-		skip_old.push(false)
-		if !w.entries[i].detached && w.entries[i].recursive == recursive {
+		let skip = i < skip_old.len() && skip_old[i]
+		effective_skip.push(skip)
+		if !skip && !w.entries[i].detached && w.entries[i].recursive == recursive {
 			has_keep = true
 		}
 	}
@@ -121,13 +122,13 @@ priv fn drain_pool_into_pending(mut w: hot_reload_native.NativeWatcher, recursiv
 		let _ = seen.insert(w.pending[i].clone())
 	}
 	if recursive {
-		drain_pool_events(mut w.inner, true, mut w.entries, skip_old, mut w.pending, mut seen)
+		drain_pool_events(mut w.inner, true, mut w.entries, effective_skip, mut w.pending, mut seen)
 	} else {
-		drain_pool_events(mut w.flat, false, mut w.entries, skip_old, mut w.pending, mut seen)
+		drain_pool_events(mut w.flat, false, mut w.entries, effective_skip, mut w.pending, mut seen)
 	}
 }
 
-priv fn rebuild_watch_pool(mut w: hot_reload_native.NativeWatcher, recursive: bool, drain_old: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+priv fn rebuild_watch_pool(mut w: hot_reload_native.NativeWatcher, recursive: bool, skip_old: [bool]) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
 	let fresh_opt: Option<watch.Watch> = try {
 		Option.Some(open_watch_inner(recursive)?)
 	} catch {
@@ -178,9 +179,7 @@ priv fn rebuild_watch_pool(mut w: hot_reload_native.NativeWatcher, recursive: bo
 			new_detached.push(true)
 		}
 	}
-	if drain_old {
-		drain_pool_into_pending(mut w, recursive)
-	}
+	drain_pool_into_pending(mut w, recursive, skip_old)
 	for i in 0..n {
 		if w.entries[i].recursive == recursive {
 			w.entries[i].root_id = new_rids[i]
@@ -432,7 +431,7 @@ priv fn watch_impl(mut w: hot_reload_native.NativeWatcher, path: str, recursive:
 					}
 				}
 				if !old_detached && !target_changed {
-					drain_pool_into_pending(mut w, old_rec)
+					drain_pool_into_pending(mut w, old_rec, [])
 				}
 				w.entries[i].attach_dir = attach_dir.clone()
 				w.entries[i].filter_file = filter_file
@@ -447,7 +446,7 @@ priv fn watch_impl(mut w: hot_reload_native.NativeWatcher, path: str, recursive:
 					w.entries[i].file_id = .None
 				}
 				if !old_detached && !has_active_root(w, old_attach_dir, old_rec) {
-					rebuild_watch_pool(mut w, old_rec, true)
+					rebuild_watch_pool(mut w, old_rec, [])
 				}
 				return true
 			}
@@ -547,7 +546,7 @@ pub fn hot_reload_native.NativeWatcher.unwatch(mut w: hot_reload_native.NativeWa
 	}
 	w.entries = move kept
 	if !removed_detached && !has_active_root(w, removed_dir, removed_rec) {
-		rebuild_watch_pool(mut w, removed_rec, true)
+		rebuild_watch_pool(mut w, removed_rec, [])
 	}
 	true
 }
@@ -634,10 +633,16 @@ pub fn hot_reload_native.NativeWatcher.poll_changed(mut w: hot_reload_native.Nat
 		}
 	}
 	if need_rebuild_rec {
-		rebuild_watch_pool(mut w, true, false)
+		rebuild_watch_pool(mut w, true, skip_old.view_of())
 	}
 	if need_rebuild_flat {
-		rebuild_watch_pool(mut w, false, false)
+		rebuild_watch_pool(mut w, false, skip_old.view_of())
+	}
+	if !w.pending.is_empty() {
+		for i in 0..w.pending.len() {
+			push_unique(mut out, mut seen, w.pending[i].clone())
+		}
+		w.pending.clear()
 	}
 	out
 }
@@ -1260,5 +1265,29 @@ test "hot_reload_native preserves queued events across unwatch and recursive upg
 
 		std.sys.write_text(morph, "back_to_file_v2")?
 		assert(poll_until_contains(mut w, morph, POLL_DEADLINE_MS).contains(morph))
+
+		// R4-S8-6: rebuild_watch_pool must drain events that arrive on the old pool before closing it,
+		// while still skipping displaced roots marked in skip_old.
+		let rec_keep = "${tmp.path()}/rec_keep"
+		let rec_drop = "${tmp.path()}/rec_drop"
+		let rec_moved = "${tmp.path()}/rec_moved"
+		std.sys.Fs.make_dir_all(rec_keep)?
+		std.sys.Fs.make_dir_all(rec_drop)?
+		let w_reb = hot_reload_native.NativeWatcher.open()?
+		defer hot_reload_native.NativeWatcher.close(move w_reb)
+		assert(w_reb.watch_recursive(rec_keep))
+		assert(w_reb.watch_recursive(rec_drop))
+		drain_quiet(mut w_reb)
+
+		std.sys.Fs.rename(rec_drop, rec_moved)?
+		std.sys.Fs.make_dir_all(rec_drop)?
+		let keep_ev = "${rec_keep}/during_rebuild.txt"
+		std.sys.write_text(keep_ev, "keep")?
+		std.sys.write_text("${rec_moved}/stale.txt", "stale")?
+		let _ = w_reb.inner.pump()?
+		rebuild_watch_pool(mut w_reb, true, [false, true])
+		let got_reb = poll_until_contains(mut w_reb, keep_ev, 800u64)
+		assert(got_reb.contains(keep_ev))
+		assert(!got_reb.contains("${rec_drop}/stale.txt"))
 	}
 }

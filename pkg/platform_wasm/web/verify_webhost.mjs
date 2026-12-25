@@ -1048,6 +1048,91 @@ check("R3-S8-10: async storage clear() preserves a save written while removeItem
   await clearing3;
   assert.equal(smallWasm.st.len, 0);
   assert.equal(await smallDriver.flush(), false);
+
+  // Case 4 (R4-S8-1): write, flush, write, flush, clear, write("new-game") with queued async flush
+  const deferred = deferredStorage();
+  const removeQueue = [];
+  deferred.removeItem = (key) => new Promise((resolve) => {
+    removeQueue.push(() => { deferred.items.delete(key); resolve(); });
+  });
+  const w4 = fakeWasm();
+  const d4 = createStorageDriver(w4, "slot", deferred);
+  w4.write(pattern(8, 1));
+  const f1 = d4.flush();
+  w4.write(pattern(12, 2));
+  const f2 = d4.flush();
+  const c4 = d4.clear();
+  const newGame = pattern(20, 7);
+  w4.write(newGame);
+  await settle();
+  deferred.writes[0].resolve();
+  await settle();
+  deferred.writes[1].resolve();
+  await settle();
+  removeQueue.shift()();
+  await Promise.all([f1, f2, c4]);
+  assert.deepEqual(w4.read(), newGame, "R4-S8-1: new save must stay in Wasm after clear");
+  assert.equal(w4.isDirty, true, "R4-S8-1: new save must remain dirty after queued flush + clear");
+  const f3 = d4.flush();
+  await settle();
+  assert.equal(deferred.writes.length, 3, "R4-S8-1: later flush must write the new save");
+  deferred.writes[2].resolve();
+  assert.equal(await f3, true);
+  assert.deepEqual(deferred.items.get("slot"), newGame);
+  assert.equal(w4.isDirty, false);
+
+  // Also when a flush is called immediately after clear() + write() while f1 is still in flight
+  const w5 = fakeWasm();
+  const d5 = createStorageDriver(w5, "slot2", deferred);
+  const baseWrites = deferred.writes.length;
+  w5.write(pattern(6, 1));
+  const g1 = d5.flush();
+  w5.write(pattern(10, 2));
+  const g2 = d5.flush();
+  const c5 = d5.clear();
+  const afterClear = pattern(18, 9);
+  w5.write(afterClear);
+  const g3 = d5.flush();
+  assert.notEqual(g3, g2, "R4-S8-1: flush after clear must not coalesce into pre-clear queued flush");
+  await settle();
+  deferred.writes[baseWrites].resolve();
+  await settle();
+  deferred.writes[baseWrites + 1].resolve();
+  await settle();
+  removeQueue.shift()();
+  await settle();
+  deferred.writes[baseWrites + 2].resolve();
+  await Promise.all([g1, g2, c5, g3]);
+  assert.deepEqual(deferred.items.get("slot2"), afterClear);
+  assert.equal(w5.isDirty, false);
+});
+
+check("R4-S8-4: secondary touch pointer does not release or re-press the primary pointer", () => {
+  const canvas = new FakeElement("canvas");
+  const events = [];
+  const input = attachWebInput(canvas, {
+    onPointerDown: (x, y, b) => events.push(["down", x, y, b]),
+    onPointerUp: (x, y, b) => events.push(["up", x, y, b]),
+  });
+
+  canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 10, isPrimary: true, clientX: 50, clientY: 50 });
+  canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 11, isPrimary: false, clientX: 200, clientY: 200 });
+  canvas.fire("pointermove", { buttons: 1, pointerId: 11, isPrimary: false, clientX: 210, clientY: 205 });
+  canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 11, isPrimary: false, clientX: 210, clientY: 205 });
+  canvas.fire("pointercancel", { pointerId: 11, isPrimary: false, clientX: 210, clientY: 205 });
+  assert.equal(input.getPointer().buttons, 1, "R4-S8-4: secondary pointer lift must keep primary button held");
+
+  canvas.fire("pointermove", { buttons: 1, pointerId: 10, isPrimary: true, clientX: 60, clientY: 50 });
+  const mid = input.getPointer();
+  assert.equal(mid.x, 60);
+  assert.equal(mid.y, 50);
+  assert.equal(mid.buttons, 1);
+
+  canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 10, isPrimary: true, clientX: 60, clientY: 50 });
+  assert.deepEqual(events, [["down", 50, 50, 1], ["up", 60, 50, 1]],
+    "R4-S8-4: primary pointer must report exactly one press and one release");
+  assert.equal(input.getPointer().buttons, 0);
+  input.detach();
 });
 
 check("R3-S8-14: lifting one of three fingers resets two-finger gesture baseline without false pinch or rotation", () => {

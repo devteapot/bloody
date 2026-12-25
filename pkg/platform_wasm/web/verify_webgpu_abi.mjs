@@ -356,11 +356,17 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
               assert.equal(ca.view.arrayLayerCount, 1, `color attachment arrayLayerCount must be 1, got ${ca.view.arrayLayerCount}`);
               usedResources.add(ca.view.texture);
             }
-            if (ca.resolveTarget?.texture) {
-              assert.equal(ca.resolveTarget.dimension, "2d", "resolveTarget view must have dimension '2d'");
-              assert.equal(ca.resolveTarget.mipLevelCount, 1, `resolveTarget mipLevelCount must be 1, got ${ca.resolveTarget.mipLevelCount}`);
-              assert.equal(ca.resolveTarget.arrayLayerCount, 1, `resolveTarget arrayLayerCount must be 1, got ${ca.resolveTarget.arrayLayerCount}`);
-              usedResources.add(ca.resolveTarget.texture);
+            if (ca.resolveTarget) {
+              if (ca.resolveTarget.texture) {
+                assert.equal(ca.resolveTarget.dimension, "2d", "resolveTarget view must have dimension '2d'");
+                assert.equal(ca.resolveTarget.mipLevelCount, 1, `resolveTarget mipLevelCount must be 1, got ${ca.resolveTarget.mipLevelCount}`);
+                assert.equal(ca.resolveTarget.arrayLayerCount, 1, `resolveTarget arrayLayerCount must be 1, got ${ca.resolveTarget.arrayLayerCount}`);
+                usedResources.add(ca.resolveTarget.texture);
+              }
+              if (ca.resolveTarget.format && ca.view.format) {
+                assert.equal(ca.view.format, ca.resolveTarget.format,
+                  `MSAA color attachment format ${ca.view.format} must match resolveTarget format ${ca.resolveTarget.format}`);
+              }
             }
             if (passW === 0 && ca.view.width > 0) {
               passW = ca.view.width;
@@ -509,6 +515,19 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
               assert.ok(!rec.ended, "dispatchWorkgroups after compute pass.end()");
               assert.ok(rec.pipelines.length > 0, "dispatchWorkgroups without active compute pipeline");
               assert.ok(x > 0 && y > 0 && z > 0);
+              const activePipe = rec.pipelines[rec.pipelines.length - 1];
+              if (activePipe.desc?.compute?.module?.code?.includes("struct MergeParams")) {
+                const bg0 = rec.bindGroups.findLast((b) => b.index === 0)?.bg;
+                assert.ok(bg0, "MergeParams dispatch requires bind group 0");
+                const wordsBuf = bg0.entries.find((e) => e.binding === 0).resource.buffer;
+                const paramsBuf = bg0.entries.find((e) => e.binding === 1).resource.buffer;
+                const wDv = new DataView(wordsBuf.bytes.buffer, wordsBuf.bytes.byteOffset, wordsBuf.bytes.byteLength);
+                const pDv = new DataView(paramsBuf.bytes.buffer, paramsBuf.bytes.byteOffset, paramsBuf.bytes.byteLength);
+                const w0 = wDv.getUint32(0, true);
+                const w1 = wDv.getUint32(4, true);
+                wDv.setUint32(0, ((w0 & pDv.getUint32(0, true)) | pDv.getUint32(4, true)) >>> 0, true);
+                wDv.setUint32(4, ((w1 & pDv.getUint32(8, true)) | pDv.getUint32(12, true)) >>> 0, true);
+              }
               rec.dispatches.push({ x, y, z });
             },
             end() {
@@ -824,7 +843,8 @@ class CmdBuilder {
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(9).q(6).q(0x18))
     .op(WASM_OP.WRITE_BUF, (p) => p.u(9).u(0).u(6).raw([0, 0, 1, 0, 2, 0]));
   ex.executeBytes(b.bytes());
-  assert.equal(m.log.writeBuffers[0].byteLength, 8, "S8-70: 6-byte write must pad to 8 bytes");
+  assert.deepEqual([...ex.resources.buffers.get(9).bytes], [0, 0, 1, 0, 2, 0, 0, 0],
+    "S8-70: 6-byte write must align cleanly into 8-byte GPU buffer");
 
   const bad = new CmdBuilder()
     .op(WASM_OP.WRITE_BUF, (p) => p.u(9).u(0).u(24).u(1));
@@ -1468,6 +1488,82 @@ class CmdBuilder {
   ex.executeBytes(b2.bytes());
   assert.deepEqual([...ex.resources.buffers.get(3).bytes], [9, 77, 78, 79, 9, 6, 7, 8],
     "R3-S8-4: unaligned write after COPY_BUFFER must preserve copied bytes");
+
+  // R4-S8-3: GPU-written bytes (never written via WRITE_BUF) must survive unaligned WRITE_BUF
+  const bGpu = new CmdBuilder()
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(4).q(16).q(0x88)) // STORAGE | COPY_DST (no COPY_SRC requested)
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(5).q(16).q(0x08)); // COPY_DST only
+  ex.executeBytes(bGpu.bytes());
+  // Simulate GPU compute writing 0x22 to bytes 4..7 and 0x33 to bytes 8..11
+  ex.resources.buffers.get(4).bytes.set([0x22, 0x22, 0x22, 0x22, 0x33, 0x33, 0x33, 0x33], 4);
+  const bMerge = new CmdBuilder()
+    .op(WASM_OP.COPY_BUFFER, (p) => p.u(4).q(0).u(5).q(0).q(16))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(4).u(5).u(1).raw([0xAA]))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(5).u(3).u(6).raw([0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6]));
+  ex.executeBytes(bMerge.bytes());
+  assert.deepEqual([...ex.resources.buffers.get(4).bytes.subarray(4, 8)], [0x22, 0xAA, 0x22, 0x22],
+    "R4-S8-3: single-byte unaligned WRITE_BUF must preserve neighboring GPU-written bytes");
+  assert.deepEqual([...ex.resources.buffers.get(5).bytes.subarray(0, 12)],
+    [0x00, 0x00, 0x00, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0x33, 0x33, 0x33],
+    "R4-S8-3: head+mid+tail unaligned WRITE_BUF after COPY_BUFFER must preserve GPU-written edge bytes");
+  ex.destroy();
+}
+
+// 11. Round 4 regressions: R4-S8-2 (MSAA/MRT swapchain format adaptation) and R4-S8-7 (sub-region WRITE_TEX)
+{
+  const m = createStrictMockGpuDevice("rgba8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
+  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "rgba8unorm");
+  const wgsl = `
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs1() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
+struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
+@fragment fn fs2() -> MrtOut { return MrtOut(vec4<f32>(0.0, 1.0, 0.0, 1.0), vec4<f32>(0.0, 0.0, 1.0, 1.0)); }
+`;
+  const b = new CmdBuilder()
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(wgsl))
+    // MSAA texture with bgra8unorm (swapchain_format default) and one with rgba8unorm
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(10).u(64).u(64).u(1).q(0x10).u(1).u(4))
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(11).u(64).u(64).u(0).q(0x10).u(1).u(4))
+    // Offscreen MRT attachment (rgba16float)
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(12).u(64).u(64).u(3).q(0x10).u(1).u(1))
+    // MSAA pipeline compiled for bgra8unorm (code 1), sampleCount=4
+    .op(WASM_OP.CREATE_RENDER_PIPELINE_EX, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).u(4).u(0).u(0).u(0).u(0).u(0).s("vs").s("fs1"))
+    // MRT pipeline compiled for [rgba16float (3), bgra8unorm (1)]
+    .op(WASM_OP.CREATE_RENDER_PIPELINE_MRT, (p) => p.u(2).u(1).u(2).u(3).u(1).u(0).u(2).u(0).u(0).u(0).u(1).u(0).u(0).u(0).s("vs").s("fs2"))
+    // MSAA pass resolving bgra8unorm MSAA tex to rgba8unorm canvas (0)
+    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    // MSAA pass resolving rgba8unorm MSAA tex to rgba8unorm canvas (0)
+    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(11).u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    // MRT pass targeting [offscreen rgba16float (12), canvas rgba8unorm (0)]
+    .op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(2).u(0).u(0).u(12).f(0).f(0).f(0).f(1).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(2))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.SUBMIT);
+  ex.executeBytes(b.bytes());
+  assert.equal(m.log.renderPasses.length, 3, "R4-S8-2: MSAA and MRT passes to rgba8unorm canvas must all validate");
+  assert.equal(m.log.renderPasses[0].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
+  assert.equal(m.log.renderPasses[1].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
+  assert.equal(m.log.renderPasses[2].pipelines[0].desc.fragment.targets[0].format, "rgba16float");
+  assert.equal(m.log.renderPasses[2].pipelines[0].desc.fragment.targets[1].format, "rgba8unorm");
+
+  // R4-S8-7: small WRITE_TEX into an existing 8x8 texture updates in place without replacing it
+  const bTex = new CmdBuilder()
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(30).u(8).u(8).u(0).q(0x06).u(1).u(1))
+    .op(WASM_OP.WRITE_TEX, (p) => p.u(30).u(4).u(4).raw(new Uint8Array(4 * 4 * 4).fill(0xCC)));
+  ex.executeBytes(bTex.bytes());
+  const texRec = ex.resources.textures.get(30);
+  assert.equal(texRec.width, 8, "R4-S8-7: small WRITE_TEX must not shrink existing texture width");
+  assert.equal(texRec.height, 8, "R4-S8-7: small WRITE_TEX must not shrink existing texture height");
+  assert.equal(m.log.destroyedTextures, 0, "R4-S8-7: small WRITE_TEX must not destroy existing texture");
+  assert.deepEqual(m.log.writeTextures.at(-1).size, [4, 4, 1]);
+  assert.equal(m.log.writeTextures.at(-1).id, texRec.texture.id);
   ex.destroy();
 }
 

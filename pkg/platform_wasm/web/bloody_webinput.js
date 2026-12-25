@@ -137,6 +137,7 @@ export function attachWebInput(canvas, handlers = {}) {
   let mouseDy = 0;
   let pointerButtons = 0;
   let pointerPressedLatch = 0;
+  let activePointerId = null;
   let wheelDelta = 0;
   let wheelXDelta = 0;
   let gamepadsSeen = false;
@@ -220,6 +221,7 @@ export function attachWebInput(canvas, handlers = {}) {
     const pressed = next & ~pointerButtons;
     const released = pointerButtons & ~next;
     pointerButtons = next;
+    if (pointerButtons === 0) activePointerId = null;
     if (pressed) {
       pointerPressedLatch |= pressed;
       if (handlers.onPointerDown) {
@@ -247,6 +249,7 @@ export function attachWebInput(canvas, handlers = {}) {
     hidU32.fill(0);
     hidPressedLatch.fill(0);
     pointerPressedLatch = 0;
+    activePointerId = null;
     updatePointerButtons(pointerX, pointerY, 0);
     mouseDx = 0;
     mouseDy = 0;
@@ -315,7 +318,14 @@ export function attachWebInput(canvas, handlers = {}) {
     if (handlers.onPointerLockChange) handlers.onPointerLockChange(pointerLocked);
   }
 
+  function isIgnoredPointer(e) {
+    if (e.isPrimary === false) return true;
+    if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return true;
+    return false;
+  }
+
   function onPointerMove(e) {
+    if (isIgnoredPointer(e)) return;
     const dom = isDomPointer(e);
     if (!pointerLocked && pointerButtons === 0 && dom) return;
     if (pointerLocked) {
@@ -336,24 +346,31 @@ export function attachWebInput(canvas, handlers = {}) {
     // Chorded mouse buttons arrive as pointermove with updated e.buttons.
     if (typeof e.buttons === "number") {
       updatePointerButtons(pointerX, pointerY, e.buttons);
+      if (pointerButtons !== 0 && activePointerId === null && e.pointerId !== undefined) {
+        activePointerId = e.pointerId;
+      }
     }
     if (handlers.onPointerMove) handlers.onPointerMove(pointerX, pointerY, mouseDx, mouseDy);
   }
 
   function onPointerDown(e) {
-    if (isDomPointer(e)) return;
+    if (isIgnoredPointer(e) || isDomPointer(e)) return;
     const { x, y } = toCanvasCoords(e);
     pointerX = x;
     pointerY = y;
     const bit = mouseButtonBit(e.button);
     const next = typeof e.buttons === "number" ? (e.buttons | bit) : (pointerButtons | bit);
     updatePointerButtons(x, y, next);
+    if (pointerButtons !== 0 && e.pointerId !== undefined) {
+      activePointerId = e.pointerId;
+    }
     if (!pointerLocked && typeof canvas.setPointerCapture === "function") {
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
     }
   }
 
   function onPointerUp(e) {
+    if (isIgnoredPointer(e)) return;
     const bit = mouseButtonBit(e.button);
     const hasButtons = typeof e.buttons === "number";
     const next = hasButtons ? (e.buttons & ~bit) : (pointerButtons & ~bit);
@@ -367,11 +384,13 @@ export function attachWebInput(canvas, handlers = {}) {
   }
 
   function onPointerCancel(e) {
+    if (isIgnoredPointer(e)) return;
     if (pointerButtons === 0 && isDomPointer(e)) return;
     const { x, y } = toCanvasCoords(e);
     pointerX = x;
     pointerY = y;
     pointerPressedLatch = 0;
+    activePointerId = null;
     updatePointerButtons(x, y, 0);
   }
 
@@ -864,6 +883,7 @@ export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", 
   }
 
   let flushedGen = 0;
+  let clearSeq = 0;
   let loadFailed = false;
   let pending = null;
   let activeFlush = null;
@@ -920,7 +940,7 @@ export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", 
     }
   }
 
-  function flushNow() {
+  function flushNow(scheduledClearSeq) {
     const gen = wasmExports.storage_dirty_gen() >>> 0;
     if (loadFailed || gen === 0 || gen === flushedGen) return false;
     const ptr = wasmExports.storage_ptr() >>> 0;
@@ -928,13 +948,15 @@ export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", 
     const bytes = new Uint8Array(wasmExports.memory.buffer, ptr, len).slice();
     const store = backend();
     const ack = () => {
-      wasmExports.storage_ack_flush(gen);
-      flushedGen = gen;
+      if (scheduledClearSeq === clearSeq) {
+        wasmExports.storage_ack_flush(gen);
+        flushedGen = gen;
+      }
       return true;
     };
     const written = store.setItem(storageKey, store.binary ? bytes : bytesToBase64(bytes));
     if (!isThenable(written)) return ack();
-    const flight = { gen, promise: null };
+    const flight = { gen, clearSeq: scheduledClearSeq, promise: null };
     flight.promise = written.then(ack).finally(() => { if (activeFlush === flight) activeFlush = null; });
     activeFlush = flight;
     return flight.promise;
@@ -947,6 +969,7 @@ export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", 
      * later `load` succeeds or `clear` runs, so a new game cannot overwrite the unreadable save.
      */
     load() {
+      queuedFlush = null;
       return serialize(loadNow);
     },
     /**
@@ -954,22 +977,29 @@ export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", 
      * Throws when the backend fails. The save then stays dirty, so calling `flush` again retries.
      */
     flush() {
-      if (!pending) return serialize(flushNow);
+      const scheduledClearSeq = clearSeq;
+      if (!pending) return serialize(() => flushNow(scheduledClearSeq));
       if (queuedFlush) return queuedFlush;
-      if (activeFlush && activeFlush.gen === (wasmExports.storage_dirty_gen() >>> 0)) return activeFlush.promise;
+      if (activeFlush && activeFlush.clearSeq === scheduledClearSeq && activeFlush.gen === (wasmExports.storage_dirty_gen() >>> 0)) {
+        return activeFlush.promise;
+      }
       queuedFlush = serialize(() => {
         queuedFlush = null;
-        return flushNow();
+        return flushNow(scheduledClearSeq);
       });
       return queuedFlush;
     },
     clear() {
       const startGen = wasmExports.storage_dirty_gen() >>> 0;
+      clearSeq++;
+      queuedFlush = null;
       return serialize(() => {
         const finishClear = () => {
           loadFailed = false;
           if ((wasmExports.storage_dirty_gen() >>> 0) === startGen) {
             putInWasm(new Uint8Array(0));
+          } else {
+            flushedGen = 0;
           }
         };
         const removed = backend().removeItem(storageKey);

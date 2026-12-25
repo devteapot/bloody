@@ -979,7 +979,7 @@ priv fn udp_enforce_pending_cap(mut st: server_native.UdpPeerState, now_us: u64)
 }
 
 priv fn udp_prune_recv_seen(mut st: server_native.UdpPeerState) {
-	if !st.channel.has_remote || st.recv_seen.len() <= 512u64 {
+	if !st.channel.has_remote || st.recv_seen.len() < UDP_RECV_HISTORY_WINDOW.to_u64() + 512u64 {
 		return ()
 	}
 	let keys_v = st.recv_seen.keys_view()
@@ -1058,6 +1058,7 @@ priv fn udp_pop_ready(mut st: server_native.UdpPeerState) -> Option<net.NetPacke
 }
 
 /// Rejects payloads over `UDP_MAX_MESSAGE_BYTES` by returning `0`.
+/// Defers wire transmission while `seq` is `UDP_RECV_HISTORY_WINDOW` or more ahead of the oldest unacked message.
 pub fn server_native.UdpPeerState.send_reliable(
 	mut st: server_native.UdpPeerState,
 	fd: std.os.Fd,
@@ -1068,14 +1069,28 @@ pub fn server_native.UdpPeerState.send_reliable(
 	if payload.len() > server_native.UDP_MAX_MESSAGE_BYTES {
 		return 0u32
 	}
+	let in_window = true
+	for i in 0u64..st.retransmit_queue.len() {
+		let oldest = st.retransmit_queue[i].seq
+		if !st.channel.is_acked(oldest) {
+			if seq_sub(st.channel.next_seq, oldest) >= UDP_RECV_HISTORY_WINDOW {
+				in_window = false
+			}
+			break
+		}
+	}
 	let (seq, ack) = st.channel.next_outbound(now_us)
 	let ack_bits = if st.channel.has_remote { st.channel.ack_bits } else { 0u32 }
 	let frag_total = udp_frag_count(payload.len())
-	let initial_end = if frag_total > UDP_BURST_FRAGS { UDP_BURST_FRAGS } else { frag_total }
+	let initial_end = if in_window {
+		if frag_total > UDP_BURST_FRAGS { UDP_BURST_FRAGS } else { frag_total }
+	} else {
+		0u16
+	}
 	for fi in 0u16..initial_end {
 		udp_send_single_frag(fd, remote, seq, ack, ack_bits, payload, fi, frag_total)
 	}
-	if st.channel.has_remote {
+	if in_window && st.channel.has_remote {
 		st.last_ack_remote_seq = st.channel.remote_seq
 		st.ack_dirty = false
 	}
@@ -1111,9 +1126,19 @@ pub fn server_native.UdpPeerState.tick_retransmit(
 	let resent: u64 = 0u64
 	let ack_bits = if st.channel.has_remote { st.channel.ack_bits } else { 0u32 }
 	let kept: Vec<server_native.ReliableQueueItem> = Vec.with_capacity<server_native.ReliableQueueItem>(st.retransmit_queue.len())
+	let has_oldest = false
+	let oldest_seq = 0u32
 	for i in 0u64..st.retransmit_queue.len() {
 		let item = st.retransmit_queue[i].clone()
 		if st.channel.is_acked(item.seq) {
+			continue
+		}
+		if !has_oldest {
+			has_oldest = true
+			oldest_seq = item.seq
+		}
+		if seq_sub(item.seq, oldest_seq) >= UDP_RECV_HISTORY_WINDOW {
+			kept.push(move item)
 			continue
 		}
 		let paced = udp_pace_send_item(fd, remote, mut item, st.channel.remote_seq, ack_bits, now_us)
@@ -1243,8 +1268,8 @@ priv fn udp_drain_socket(
 		udp_prune_retransmit_with_ack(mut st, h.ack, h.ack_bits)
 		st.channel.on_ack(h.ack, h.ack_bits, now_us)
 
-		if st.channel.has_received(h.seq) || st.recv_seen.contains(h.seq) {
-			let age = if st.channel.has_remote { seq_sub(st.channel.remote_seq, h.seq) } else { 0u32 }
+		let age = if st.channel.has_remote { seq_sub(st.channel.remote_seq, h.seq) } else { 0u32 }
+		if st.channel.has_received(h.seq) || (age < UDP_RECV_HISTORY_WINDOW && st.recv_seen.contains(h.seq)) {
 			if send_acks && age >= 32u32 && age < UDP_RECV_HISTORY_WINDOW {
 				udp_send_pure_ack(fd, remote, h.seq, 1u32)
 			} else {
@@ -2622,5 +2647,48 @@ test "server_native delivers 150 KB and 307200-byte reliable UDP messages over l
 		assert(got_stalled == stalled)
 		let rem_stalled = std.hot.with_box_mut<server_native.UdpPeerState, u64>(a_box_exp) { mut st => st.retransmit_queue.len() }
 		assert(rem_stalled == 0u64)
+
+		// R4-S8-5: sending more than 4,096 messages during an outage must not push oldest messages past the receiver window.
+		let (a4_fd, a4_port) = server_native.udp_bind_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move a4_fd)
+		let (b4_fd, b4_port) = server_native.udp_bind_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move b4_fd)
+		let a4_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: a4_port }
+		let b4_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: b4_port }
+		let (blackhole_fd, blackhole_port) = server_native.udp_bind_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move blackhole_fd)
+		let blackhole_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: blackhole_port }
+
+		let tx_out = server_native.UdpPeerState.new()
+		let rx_out = server_native.UdpPeerState.new()
+		let now_out: u64 = 10_000u64
+		for i in 0u32..4200u32 {
+			let msg: Vec<u8> = [(i & 255u32).to_u8(), ((i >> 8u32) & 255u32).to_u8()]
+			assert(tx_out.send_reliable(a4_fd, blackhole_addr, msg.view_of(), now_out) == i + 1u32)
+		}
+		// Link restores: send 4201st message before RTO fires; it must stay deferred until oldest messages are acked.
+		assert(tx_out.send_reliable(a4_fd, b4_addr, [0xAAu8, 0xBBu8], now_out) == 4201u32)
+		assert(rx_out.poll_recv(4u64, b4_fd, a4_addr, now_out).is_none())
+
+		let delivered_out: u64 = 0u64
+		for round in 0u32..256u32 {
+			now_out += tx_out.rto_us
+			let _ = tx_out.tick_retransmit(a4_fd, b4_addr, now_out)
+			for _ in 0u32..32u32 {
+				let got_any = false
+				while rx_out.poll_recv(4u64, b4_fd, a4_addr, now_out).is_some() {
+					delivered_out += 1u64
+					got_any = true
+				}
+				let _ = tx_out.poll_recv(4u64, a4_fd, b4_addr, now_out)
+				if !got_any { break }
+			}
+			let _ = round
+			if delivered_out == 4201u64 && tx_out.retransmit_queue.is_empty() {
+				break
+			}
+		}
+		assert(delivered_out == 4201u64)
+		assert(tx_out.retransmit_queue.is_empty())
 	}
 }
