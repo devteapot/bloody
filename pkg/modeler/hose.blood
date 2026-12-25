@@ -19,6 +19,382 @@ pub struct modeler.ResolvedHoseDriver {
 	pub rest_twist: f32 = 0.0f32
 }
 
+pub struct modeler.HoseEvaluation {
+	pub frames: Vec<anim.BoneTransform> = []
+	pub arc_length: f32 = 0.0f32
+	pub peak_curvature: f32 = 0.0f32
+	pub min_bend_radius: f32 = 1.0e30f32
+	pub over_stretched: bool = false
+	pub bend_violation: bool = false
+	pub end_twist_rad: f32 = 0.0f32
+}
+
+priv const HOSE_SEG_STEPS: u64 = 48u64
+priv const HOSE_TOTAL_STEPS: u64 = 96u64
+
+priv fn perp_to(v: spatial.Vec3, axis: spatial.Vec3) -> spatial.Vec3 {
+	v.sub(axis.scale(v.dot(axis)))
+}
+
+priv fn choose_bow_normal(c: spatial.Vec3, t0: spatial.Vec3, t1: spatial.Vec3, explicit_bow: Option<spatial.Vec3>) -> spatial.Vec3 {
+	if explicit_bow is .Some(b) {
+		let b_sq = b.len_sq()
+		if b_sq > 1.0e-12f32 {
+			let p = perp_to(b, c)
+			if p.len_sq() > 1.0e-8f32 * b_sq { return p.unit() }
+		}
+	}
+	let diff = perp_to(t0.sub(t1), c)
+	if diff.len_sq() > 1.0e-6f32 { return diff.unit() }
+	let side = c.cross(t0.add(t1))
+	if side.len_sq() > 1.0e-6f32 { return side.unit() }
+	let grav = perp_to(spatial.Vec3 { y: -1.0f32 }, c)
+	if grav.len_sq() > 1.0e-6f32 { return grav.unit() }
+	let z_perp = perp_to(spatial.Vec3 { z: 1.0f32 }, c)
+	if z_perp.len_sq() > 1.0e-6f32 { return z_perp.unit() }
+	perp_to(spatial.Vec3 { x: 1.0f32 }, c).unit()
+}
+
+priv fn compute_tm(c: spatial.Vec3, t0: spatial.Vec3, t1: spatial.Vec3) -> spatial.Vec3 {
+	let raw = c.sub(t0.add(t1).scale(0.25f32))
+	if raw.len_sq() > 1.0e-6f32 { raw.unit() } else { c }
+}
+
+@derive(Copy)
+priv struct Centerline {
+	pub a: spatial.Vec3
+	pub delta: spatial.Vec3
+	pub m0: spatial.Vec3
+	pub m1: spatial.Vec3
+}
+
+@derive(Copy)
+priv struct TwoSegCurve {
+	pub s0: Centerline
+	pub s1: Centerline
+	pub straight: bool
+	pub t0: spatial.Vec3
+	pub t1: spatial.Vec3
+	pub chord: spatial.Vec3
+}
+
+priv fn hermite_eval(c: Centerline, t: f32) -> (spatial.Vec3, spatial.Vec3, spatial.Vec3) {
+	let u = 1.0f32 - t
+	let point = c.a.add(c.delta.scale(t * t * (3.0f32 - 2.0f32 * t))).add(c.m0.scale(t * u * u)).sub(c.m1.scale(t * t * u))
+	let d1 = c.delta.scale(6.0f32 * t * u).add(c.m0.scale(u * (1.0f32 - 3.0f32 * t))).add(c.m1.scale(t * (3.0f32 * t - 2.0f32)))
+	let d2 = c.delta.scale(6.0f32 - 12.0f32 * t).add(c.m0.scale(-4.0f32 + 6.0f32 * t)).add(c.m1.scale(6.0f32 * t - 2.0f32))
+	(point, d1, d2)
+}
+
+priv fn make_two_seg(a: spatial.Vec3, b: spatial.Vec3, t0: spatial.Vec3, t1: spatial.Vec3, tm: spatial.Vec3, n: spatial.Vec3, h: f32, m: f32, chord: spatial.Vec3) -> TwoSegCurve {
+	let mid = a.add(b).scale(0.5f32).add(n.scale(h))
+	TwoSegCurve {
+		s0: Centerline { a: a, delta: mid.sub(a), m0: t0.scale(m), m1: tm.scale(m) },
+		s1: Centerline { a: mid, delta: b.sub(mid), m0: tm.scale(m), m1: t1.scale(m) },
+		straight: false,
+		t0: t0,
+		t1: t1,
+		chord: chord,
+	}
+}
+
+priv fn two_seg_point(c: TwoSegCurve, s: f32) -> (spatial.Vec3, spatial.Vec3, spatial.Vec3) {
+	if c.straight {
+		let a = c.s0.a
+		let delta = c.s1.a.add(c.s1.delta).sub(a)
+		return (a.add(delta.scale(s)), c.chord, spatial.Vec3 {})
+	}
+	if s <= 0.5f32 {
+		hermite_eval(c.s0, s * 2.0f32)
+	} else {
+		hermite_eval(c.s1, s * 2.0f32 - 1.0f32)
+	}
+}
+
+priv fn seg_length(c: Centerline, steps: u64) -> f32 {
+	let sum = 0.0f32
+	let prev = c.a
+	let inv = 1.0f32 / steps.to_f32()
+	for k in 1..(steps + 1u64) {
+		let (pt, _, _) = hermite_eval(c, k.to_f32() * inv)
+		sum += pt.sub(prev).len()
+		prev = pt
+	}
+	sum
+}
+
+priv fn two_seg_length(a: spatial.Vec3, b: spatial.Vec3, t0: spatial.Vec3, t1: spatial.Vec3, tm: spatial.Vec3, n: spatial.Vec3, h: f32, m: f32, chord: spatial.Vec3) -> f32 {
+	let c = make_two_seg(a, b, t0, t1, tm, n, h, m, chord)
+	seg_length(c.s0, HOSE_SEG_STEPS) + seg_length(c.s1, HOSE_SEG_STEPS)
+}
+
+priv fn min_h_length(a: spatial.Vec3, b: spatial.Vec3, t0: spatial.Vec3, t1: spatial.Vec3, tm: spatial.Vec3, n: spatial.Vec3, m: f32, span: f32, chord: spatial.Vec3) -> (f32, f32) {
+	let lo = -span
+	let hi = span
+	let phi = 0.61803399f32
+	let c_pt = hi - phi * (hi - lo)
+	let d_pt = lo + phi * (hi - lo)
+	let fc = two_seg_length(a, b, t0, t1, tm, n, c_pt, m, chord)
+	let fd = two_seg_length(a, b, t0, t1, tm, n, d_pt, m, chord)
+	for _ in 0..28u64 {
+		if fc < fd {
+			hi = d_pt
+			d_pt = c_pt
+			fd = fc
+			c_pt = hi - phi * (hi - lo)
+			fc = two_seg_length(a, b, t0, t1, tm, n, c_pt, m, chord)
+		} else {
+			lo = c_pt
+			c_pt = d_pt
+			fc = fd
+			d_pt = lo + phi * (hi - lo)
+			fd = two_seg_length(a, b, t0, t1, tm, n, d_pt, m, chord)
+		}
+	}
+	let hm = 0.5f32 * (lo + hi)
+	(hm, two_seg_length(a, b, t0, t1, tm, n, hm, m, chord))
+}
+
+priv fn wrap_pi(angle: f32) -> f32 {
+	std.f32.rem_euclid(angle + std.f32.PI, std.f32.TAU) - std.f32.PI
+}
+
+priv fn fitted_two_seg(
+	h: modeler.ResolvedHoseDriver,
+	start: spatial.Mat4,
+	end: spatial.Mat4,
+) -> (TwoSegCurve, f32, bool) {
+	let a = origin(start)
+	let b = origin(end)
+	let t0 = modeler.xform_dir(start, h.start_tangent).unit()
+	let t1 = modeler.xform_dir(end, h.end_tangent).unit()
+	let delta = b.sub(a)
+	let d = delta.len()
+	let ref_len = if h.length > 0.0f32 { h.length } else { std.f32.max(d, 1.0f32) }
+	let chord = if d >= 1.0e-6f32 * ref_len {
+		delta.scale(1.0f32 / d)
+	} else if h.rest_chord.len_sq() > 1.0e-12f32 {
+		modeler.xform_dir(start, h.rest_chord).unit()
+	} else if t0.len_sq() > 1.0e-12f32 {
+		t0
+	} else {
+		spatial.Vec3 { x: 1.0f32 }
+	}
+	let n_world = if h.rest_bow.len_sq() > 1.0e-12f32 {
+		let raw_n = modeler.xform_dir(start, h.rest_bow).unit()
+		let p = perp_to(raw_n, chord)
+		if p.len_sq() > 1.0e-6f32 { p.unit() } else { choose_bow_normal(chord, t0, t1, h.bow) }
+	} else {
+		choose_bow_normal(chord, t0, t1, h.bow)
+	}
+	let tm = compute_tm(chord, t0, t1)
+
+	if h.length <= 0.0f32 {
+		let m0 = 0.5f32 * d
+		let (hm, lm) = min_h_length(a, b, t0, t1, tm, n_world, m0, std.f32.max(d, 0.001f32), chord)
+		return (make_two_seg(a, b, t0, t1, tm, n_world, hm, m0, chord), lm, false)
+	}
+
+	let target = h.length
+	if d > target * 1.001f32 {
+		let mid = a.add(b).scale(0.5f32)
+		let curve = TwoSegCurve {
+			s0: Centerline { a: a, delta: mid.sub(a), m0: chord, m1: chord },
+			s1: Centerline { a: mid, delta: b.sub(mid), m0: chord, m1: chord },
+			straight: true,
+			t0: t0,
+			t1: t1,
+			chord: chord,
+		}
+		return (curve, target, true)
+	}
+
+	let m = 0.5f32 * target
+	let (h_min, l_min) = min_h_length(a, b, t0, t1, tm, n_world, m, target, chord)
+	if l_min > target {
+		let lo_m = 0.0f32
+		let hi_m = m
+		let best_h = h_min
+		for _ in 0..26u64 {
+			let mid_m = 0.5f32 * (lo_m + hi_m)
+			let (hm, lm) = min_h_length(a, b, t0, t1, tm, n_world, mid_m, target, chord)
+			if lm > target {
+				hi_m = mid_m
+			} else {
+				lo_m = mid_m
+				best_h = hm
+			}
+			if hi_m - lo_m < 1.0e-5f32 * target { break }
+		}
+		return (make_two_seg(a, b, t0, t1, tm, n_world, best_h, lo_m, chord), target, false)
+	}
+
+	let lo_h = h_min
+	let hi_h = h_min + target
+	let iter_expand = 0u64
+	while iter_expand < 12u64 && two_seg_length(a, b, t0, t1, tm, n_world, hi_h, m, chord) < target {
+		hi_h += target
+		iter_expand += 1u64
+	}
+	let tol = 1.0e-4f32 * target
+	for _ in 0..28u64 {
+		let mid_h = 0.5f32 * (lo_h + hi_h)
+		let lm = two_seg_length(a, b, t0, t1, tm, n_world, mid_h, m, chord)
+		if std.f32.abs(lm - target) <= tol * 0.25f32 {
+			lo_h = mid_h
+			hi_h = mid_h
+			break
+		}
+		if lm < target { lo_h = mid_h } else { hi_h = mid_h }
+	}
+	let h_sol = 0.5f32 * (lo_h + hi_h)
+	(make_two_seg(a, b, t0, t1, tm, n_world, h_sol, m, chord), target, false)
+}
+
+/// Evaluates the two-segment Hermite hose centerline, parallel-transports the fitting frame
+/// with distributed end twist, and reports arc length, peak curvature, and stretch status.
+pub fn modeler.evaluate_hose(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> modeler.HoseEvaluation {
+	let (c, ref_len, over_stretched) = fitted_two_seg(h, start, end)
+	let inv_total = 1.0f32 / HOSE_TOTAL_STEPS.to_f32()
+	let lengths: Vec<f32> = [0.0f32]
+	let tangents: Vec<spatial.Vec3> = []
+	let (p0, d1_0, d2_0) = two_seg_point(c, 0.0f32)
+	let prev_pt = p0
+	let prev_tan = if c.straight { c.chord } else if d1_0.len_sq() > 1.0e-12f32 { d1_0.unit() } else { c.t0 }
+	tangents.push(prev_tan)
+	let peak_k = 0.0f32
+	let kinked = false
+	let speed_floor = 1.0e-4f32 * std.f32.max(ref_len, 0.001f32)
+	if !c.straight {
+		let sp0 = d1_0.len()
+		if sp0 > speed_floor {
+			peak_k = std.f32.max(peak_k, d1_0.cross(d2_0).len() / (sp0 * sp0 * sp0))
+		} else {
+			kinked = true
+		}
+	}
+	for k in 1..(HOSE_TOTAL_STEPS + 1u64) {
+		let (pt, d1, d2) = two_seg_point(c, k.to_f32() * inv_total)
+		let seg_d = pt.sub(prev_pt).len()
+		lengths.push(lengths[k - 1u64] + seg_d)
+		prev_pt = pt
+		let tan = if c.straight {
+			c.chord
+		} else if d1.len_sq() > 1.0e-12f32 {
+			d1.unit()
+		} else {
+			prev_tan
+		}
+		if !c.straight {
+			let sp = d1.len()
+			if sp > speed_floor {
+				let k_val = d1.cross(d2).len() / (sp * sp * sp)
+				if k_val > peak_k { peak_k = k_val }
+			} else {
+				kinked = true
+			}
+			let dot = std.f32.clamp(prev_tan.dot(tan), -1.0f32, 1.0f32)
+			if dot < 0.0f32 {
+				kinked = true
+			}
+			if seg_d > 1.0e-7f32 {
+				let turn = std.f32.acos(dot)
+				let k_disc = turn / seg_d
+				if k_disc > peak_k { peak_k = k_disc }
+			}
+		}
+		prev_tan = tan
+		tangents.push(tan)
+	}
+	let total_len = lengths[HOSE_TOTAL_STEPS]
+
+	// Parallel transport from t = 0 all the way to t = 1, capturing helper frames along the way.
+	let rot = spatial.Quat.from_mat4(start)
+	let tangent = c.t0
+	if c.straight {
+		rot = spatial.Quat.from_rotation_arc(tangent, c.chord).mul(rot).normalize()
+		tangent = c.chord
+	}
+	let frames: Vec<anim.BoneTransform> = []
+	let helper_tangents: Vec<spatial.Vec3> = []
+	let step = 1u64
+	for anchor in h.helper_anchors {
+		let distance = anchor * total_len
+		while step < HOSE_TOTAL_STEPS && lengths[step] < distance {
+			let next = tangents[step]
+			if next.len_sq() > 1.0e-12f32 {
+				rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
+				tangent = next
+			}
+			step += 1u64
+		}
+		let lo = lengths[step - 1u64]
+		let span = lengths[step] - lo
+		let fraction = if span > 1.0e-9f32 { std.f32.clamp((distance - lo) / span, 0.0f32, 1.0f32) } else { 0.0f32 }
+		let s_at = (step.to_f32() - 1.0f32 + fraction) * inv_total
+		let (pt, d1, _) = two_seg_point(c, s_at)
+		let next = if c.straight { c.chord } else if d1.len_sq() > 1.0e-12f32 { d1.unit() } else { tangent }
+		let frame = anim.BoneTransform.identity()
+		frame.pos = pt
+		frame.rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
+		frames.push(frame)
+		helper_tangents.push(next)
+	}
+
+	// Finish parallel transport to t = 1 for end twist computation.
+	while step <= HOSE_TOTAL_STEPS {
+		let next = tangents[step]
+		if next.len_sq() > 1.0e-12f32 {
+			rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
+			tangent = next
+		}
+		step += 1u64
+	}
+	if c.t1.len_sq() > 1.0e-12f32 {
+		rot = spatial.Quat.from_rotation_arc(tangent, c.t1).mul(rot).normalize()
+		tangent = c.t1
+	}
+
+	let end_rot = spatial.Quat.from_mat4(end)
+	let align = spatial.Quat.from_rotation_arc(h.start_tangent.unit(), h.end_tangent.unit())
+	let end_aligned = end_rot.mul(align).normalize()
+	let q_rel = end_aligned.mul(rot.inverse()).normalize()
+	let end_twist = anim.hinge_angle(q_rel, tangent)
+	let delta_twist = if h.length > 0.0f32 { wrap_pi(end_twist - h.rest_twist) } else { 0.0f32 }
+
+	if std.f32.abs(delta_twist) > 1.0e-7f32 {
+		for k in 0..frames.len() {
+			let angle = h.helper_anchors[k] * delta_twist
+			let twist_q = spatial.Quat.from_axis_angle(helper_tangents[k], angle)
+			frames[k].rot = twist_q.mul(frames[k].rot).normalize()
+		}
+	}
+
+	let min_radius = if kinked {
+		0.0f32
+	} else if peak_k > 1.0e-9f32 {
+		1.0f32 / peak_k
+	} else {
+		1.0e30f32
+	}
+	let bend_violation = kinked || (ref_len > 0.0f32 && peak_k * ref_len > 150.0f32)
+	modeler.HoseEvaluation {
+		frames: move frames,
+		arc_length: total_len,
+		peak_curvature: if kinked { 1.0e6f32 } else { peak_k },
+		min_bend_radius: min_radius,
+		over_stretched: over_stretched,
+		bend_violation: bend_violation,
+		end_twist_rad: end_twist,
+	}
+}
+
+/// Invert normalized arc length on a sampled polyline, then evaluate the curve
+/// and its derivative at each anchor. Transport the fitting frame with distributed end twist.
+pub fn modeler.hose_frames(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Vec<anim.BoneTransform> {
+	modeler.evaluate_hose(h, start, end).frames
+}
+
 priv fn resolve_hose(sc: modeler.EvaluatedScene, h: modeler.HoseDriverSpec, mut rig: modeler.EvaluatedRig) {
 	let .Some(a) = modeler.resolve_fitting(sc, h.start_node) else {
 		rig.issues.push(modeler.rig_error("hose_driver", "Missing fitting ${h.start_node}"))
@@ -51,91 +427,37 @@ priv fn resolve_hose(sc: modeler.EvaluatedScene, h: modeler.HoseDriverSpec, mut 
 	}
 	let start = rig.rest_world[a.node_idx.to_u64()].mul(a.local)
 	let end = rig.rest_world[b.node_idx.to_u64()].mul(b.local)
-	driver.length = curve_length(hose_curve(driver, start, end, 1.0f32)) * (1.0f32 + std.f32.max(h.slack, 0.0f32))
-	driver.rest_frames = modeler.hose_frames(driver, start, end)
+	let pa = origin(start)
+	let pb = origin(end)
+	let t0 = modeler.xform_dir(start, h.start_tangent).unit()
+	let t1 = modeler.xform_dir(end, h.end_tangent).unit()
+	let delta = pb.sub(pa)
+	let d = delta.len()
+	let c_rest = if d > 1.0e-6f32 { delta.scale(1.0f32 / d) } else if t0.len_sq() > 1.0e-12f32 { t0 } else { spatial.Vec3 { x: 1.0f32 } }
+	let n_rest = choose_bow_normal(c_rest, t0, t1, h.bow)
+	let inv_start = start.inverse() ?? spatial.Mat4.identity()
+	driver.rest_bow = modeler.xform_dir(inv_start, n_rest).unit()
+	driver.rest_chord = modeler.xform_dir(inv_start, c_rest).unit()
+
+	let tm_rest = compute_tm(c_rest, t0, t1)
+	let (_, min_len) = min_h_length(pa, pb, t0, t1, tm_rest, n_rest, 0.5f32 * d, std.f32.max(d, 0.001f32), c_rest)
+	let base_len = std.f32.max(d, min_len)
+	driver.length = base_len * (1.0f32 + std.f32.max(h.slack, 0.0f32))
+
+	let rest_eval = modeler.evaluate_hose(driver, start, end)
+	driver.rest_twist = rest_eval.end_twist_rad
+	let clean_eval = modeler.evaluate_hose(driver, start, end)
+	driver.rest_frames = move clean_eval.frames
+	if clean_eval.bend_violation {
+		rig.issues.push(modeler.AuditCheck {
+			name: "hose_bend_radius",
+			passed: false,
+			severity: "warning",
+			detail: "Hose between ${h.start_node} and ${h.end_node} kinks at rest (peak curvature ${clean_eval.peak_curvature} /m).",
+			hint: "Add slack or adjust start/end tangents so the hose can bend smoothly.",
+			measured: clean_eval.peak_curvature,
+			limit: 150.0f32 / std.f32.max(driver.length, 0.001f32),
+		})
+	}
 	rig.hose_drivers.push(move driver)
-}
-
-@derive(Copy)
-priv struct Centerline {
-	pub a: spatial.Vec3
-	pub delta: spatial.Vec3
-	pub m0: spatial.Vec3
-	pub m1: spatial.Vec3
-}
-
-priv fn hermite(c: Centerline, t: f32) -> (spatial.Vec3, spatial.Vec3) {
-	let u = 1.0f32 - t
-	let point = c.a.add(c.delta.scale(t*t*(3.0f32 - 2.0f32*t))).add(c.m0.scale(t*u*u)).sub(c.m1.scale(t*t*u))
-	let tangent = c.delta.scale(6.0f32*t*u).add(c.m0.scale(u*(1.0f32 - 3.0f32*t))).add(c.m1.scale(t*(3.0f32*t - 2.0f32)))
-	(point, tangent.unit())
-}
-
-priv fn hose_curve(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4, pull: f32) -> Centerline {
-	let delta = origin(end).sub(origin(start))
-	let d = delta.len()*pull
-	Centerline {
-		a: origin(start), delta: delta,
-		m0: modeler.xform_dir(start, h.start_tangent).unit().scale(d),
-		m1: modeler.xform_dir(end, h.end_tangent).unit().scale(d),
-	}
-}
-
-priv fn curve_length(c: Centerline) -> f32 {
-	let sum = 0.0f32
-	let prev = c.a
-	for k in 1..65u64 {
-		let (point, _) = hermite(c, k.to_f32() / 64.0f32)
-		sum += point.sub(prev).len()
-		prev = point
-	}
-	sum
-}
-
-priv fn fitted_curve(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Centerline {
-	if h.length <= 0.0f32 { return hose_curve(h, start, end, 1.0f32) }
-	let lo = 0.4f32
-	let c = hose_curve(h, start, end, 1.0f32)
-	let along = std.f32.max(c.m0.dot(c.delta), c.m1.dot(c.delta)) / std.f32.max(c.delta.len_sq(), 0.000000001f32)
-	let hi = 2.5f32 / std.f32.max(along, 0.4f32)
-	if curve_length(hose_curve(h, start, end, lo)) >= h.length { return hose_curve(h, start, end, lo) }
-	for _ in 0..16u64 {
-		let mid = (lo+hi)*0.5f32
-		if curve_length(hose_curve(h, start, end, mid)) < h.length { lo = mid } else { hi = mid }
-	}
-	hose_curve(h, start, end, hi)
-}
-
-/// Invert normalized arc length on a sampled polyline, then evaluate the curve
-/// and its derivative at each anchor. Transport the fitting frame without roll.
-pub fn modeler.hose_frames(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Vec<anim.BoneTransform> {
-	let c = fitted_curve(h, start, end)
-	let lengths: Vec<f32> = [0.0f32]
-	let prev = c.a
-	for k in 1..65u64 {
-		let (point, _) = hermite(c, k.to_f32() / 64.0f32)
-		lengths.push(lengths[k - 1u64] + point.sub(prev).len())
-		prev = point
-	}
-	let result: Vec<anim.BoneTransform> = []
-	let rot = spatial.Quat.from_mat4(start)
-	let tangent = c.m0.unit()
-	let k = 1u64
-	for anchor in h.helper_anchors {
-		let distance = anchor * lengths[64]
-		while k < 64u64 && lengths[k] < distance {
-			let (_, next) = hermite(c, k.to_f32() / 64.0f32)
-			rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
-			tangent = next
-			k += 1u64
-		}
-		let lo = lengths[k - 1u64]
-		let fraction = (distance - lo) / std.f32.max(lengths[k] - lo, 0.000000001f32)
-		let (point, next) = hermite(c, (k.to_f32() - 1.0f32 + fraction) / 64.0f32)
-		let frame = anim.BoneTransform.identity()
-		frame.pos = point
-		frame.rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
-		result.push(frame)
-	}
-	result
 }

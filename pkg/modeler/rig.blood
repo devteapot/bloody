@@ -230,6 +230,150 @@ priv fn collect_bones(sc: modeler.EvaluatedScene, root: str, mut rig: modeler.Ev
 	}
 }
 
+priv fn resolve_drivers(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig) {
+	if doc.rig.drivers.is_empty() { return () }
+	let pending: Vec<modeler.ResolvedJointDriver> = []
+	let bone_to_idx = Map.new<u64, u64>()
+	for spec in doc.rig.drivers {
+		let dst_i = rig.bone(spec.joint)
+		if dst_i < 0i32 {
+			rig.issues.push(modeler.rig_error("joint_driver", "Unknown driver follower joint '${spec.joint}'"))
+			continue
+		}
+		let dst = dst_i.to_u64()
+		let dst_kind = rig.limits[dst].kind
+		if dst_kind != 1u32 && dst_kind != 3u32 {
+			rig.issues.push(modeler.rig_error("joint_driver", "Driver follower '${spec.joint}' must be a hinge or slide joint"))
+			continue
+		}
+		if bone_to_idx.lookup(dst).is_some() {
+			rig.issues.push(modeler.rig_error("joint_driver", "Duplicate driver for joint '${spec.joint}'"))
+			continue
+		}
+		if !std.f32.is_finite(spec.offset) {
+			rig.issues.push(modeler.rig_error("joint_driver", "Non-finite driver offset on '${spec.joint}'"))
+			continue
+		}
+		if spec.terms.is_empty() {
+			rig.issues.push(modeler.rig_error("joint_driver", "Driver on '${spec.joint}' needs at least one source joint"))
+			continue
+		}
+		let terms: Vec<modeler.ResolvedDriverTerm> = []
+		let ok = true
+		for term in spec.terms {
+			let src_i = rig.bone(term.source)
+			if src_i < 0i32 {
+				rig.issues.push(modeler.rig_error("joint_driver", "Unknown driver source joint '${term.source}' for '${spec.joint}'"))
+				ok = false
+				break
+			}
+			let src = src_i.to_u64()
+			let src_kind = rig.limits[src].kind
+			if src_kind != 1u32 && src_kind != 3u32 {
+				rig.issues.push(modeler.rig_error("joint_driver", "Driver source '${term.source}' for '${spec.joint}' must be a hinge or slide joint"))
+				ok = false
+				break
+			}
+			if !std.f32.is_finite(term.ratio) {
+				rig.issues.push(modeler.rig_error("joint_driver", "Non-finite driver ratio on '${spec.joint}'"))
+				ok = false
+				break
+			}
+			let deg_rad = modeler.deg_to_rad(1.0f32)
+			let ratio = if src_kind == dst_kind {
+				term.ratio
+			} else if src_kind == 1u32 {
+				term.ratio * sc.unit_scale / deg_rad
+			} else {
+				term.ratio * deg_rad / sc.unit_scale
+			}
+			terms.push(modeler.ResolvedDriverTerm { source_bone: src_i.to_u32(), ratio: ratio })
+		}
+		if !ok { continue }
+		let offset = if dst_kind == 1u32 { modeler.deg_to_rad(spec.offset) } else { spec.offset * sc.unit_scale }
+		let _ = bone_to_idx.insert(dst, pending.len())
+		pending.push(modeler.ResolvedJointDriver { joint_bone: dst_i.to_u32(), terms: move terms, offset: offset })
+	}
+
+	let n = pending.len()
+	let in_deg: Vec<u64> = []
+	let dependents: Vec<Vec<u64>> = []
+	for _ in 0..n {
+		in_deg.push(0u64)
+		dependents.push([])
+	}
+	for i in 0..n {
+		for term in pending[i].terms {
+			if bone_to_idx.lookup(term.source_bone.to_u64()) is .Some(src_idx) {
+				in_deg[i] += 1u64
+				dependents[src_idx].push(i)
+			}
+		}
+	}
+	let queue: Vec<u64> = []
+	for i in 0..n {
+		if in_deg[i] == 0u64 { queue.push(i) }
+	}
+	let sorted: Vec<modeler.ResolvedJointDriver> = []
+	let head = 0u64
+	while head < queue.len() {
+		let u = queue[head]
+		head += 1u64
+		sorted.push(pending[u].clone())
+		for v in dependents[u] {
+			in_deg[v] -= 1u64
+			if in_deg[v] == 0u64 { queue.push(v) }
+		}
+	}
+	if sorted.len() < n {
+		let cyclic = ""
+		for i in 0..n {
+			if in_deg[i] > 0u64 {
+				let name = rig.skeleton.names[pending[i].joint_bone.to_u64()]
+				cyclic = if cyclic.is_empty() { name.clone() } else { "${cyclic}, ${name}" }
+			}
+		}
+		rig.issues.push(modeler.rig_error("driver_cycle", "Cyclic joint driver dependency involving ${cyclic}"))
+	}
+
+	let range_min: Vec<f32> = []
+	let range_max: Vec<f32> = []
+	for b in 0..rig.limits.len() {
+		range_min.push(rig.limits[b].min)
+		range_max.push(rig.limits[b].max)
+	}
+	for d in sorted {
+		let dst = d.joint_bone.to_u64()
+		let _ = rig.driven_bones.insert(dst)
+		let lo = d.offset
+		let hi = d.offset
+		for term in d.terms {
+			let src = term.source_bone.to_u64()
+			let a = term.ratio * range_min[src]
+			let b = term.ratio * range_max[src]
+			lo += std.f32.min(a, b)
+			hi += std.f32.max(a, b)
+		}
+		range_min[dst] = lo
+		range_max[dst] = hi
+		let limit = rig.limits[dst]
+		let multi_turn = limit.kind == 1u32 && (limit.max - limit.min) >= std.f32.TAU - 0.001f32
+		if !multi_turn && (lo < limit.min - 0.0001f32 || hi > limit.max + 0.0001f32) {
+			let name = rig.skeleton.names[dst]
+			if limit.kind == 1u32 {
+				let to_deg = 180.0f32 / std.f32.PI
+				rig.issues.push(modeler.rig_error("driver_range",
+					"Driver on hinge '${name}' spans [${lo * to_deg}, ${hi * to_deg}] deg outside limits [${limit.min * to_deg}, ${limit.max * to_deg}] deg"))
+			} else {
+				let inv_s = 1.0f32 / sc.unit_scale
+				rig.issues.push(modeler.rig_error("driver_range",
+					"Driver on slide '${name}' spans [${lo * inv_s}, ${hi * inv_s}] outside limits [${limit.min * inv_s}, ${limit.max * inv_s}]"))
+			}
+		}
+	}
+	rig.joint_drivers = move sorted
+}
+
 priv fn resolve_piston(sc: modeler.EvaluatedScene, p: modeler.PistonDriverSpec, mut rig: modeler.EvaluatedRig) {
 	let sleeve = rig.bone(p.sleeve_bone)
 	let rod = rig.bone(p.rod_bone)
@@ -557,6 +701,7 @@ pub fn modeler.world_part(sc: modeler.EvaluatedScene, i: u64, source: modeler.Me
 		v.px = p.x; v.py = p.y; v.pz = p.z
 		v.nx = dir.x; v.ny = dir.y; v.nz = dir.z
 	}
+	let src_ids = source.source_vertex_ids.clone()
 	if mat4_det3_f64(n.world_mat) < 0.0 {
 		if mesh.indices.is_empty() {
 			let k: u64 = 0u64
@@ -564,6 +709,11 @@ pub fn modeler.world_part(sc: modeler.EvaluatedScene, i: u64, source: modeler.Me
 				let tmp = mesh.vertices[k + 1u64]
 				mesh.vertices[k + 1u64] = mesh.vertices[k + 2u64]
 				mesh.vertices[k + 2u64] = tmp
+				if k + 2u64 < src_ids.len() {
+					let stmp = src_ids[k + 1u64]
+					src_ids[k + 1u64] = src_ids[k + 2u64]
+					src_ids[k + 2u64] = stmp
+				}
 				k += 3u64
 			}
 		} else {
@@ -582,7 +732,7 @@ pub fn modeler.world_part(sc: modeler.EvaluatedScene, i: u64, source: modeler.Me
 			if sc.materials[k].name == source.material { mat = k.to_u32() }
 		}
 	}
-	modeler.SkinnedPart { mesh: move mesh, material_idx: mat }
+	modeler.SkinnedPart { mesh: move mesh, material_idx: mat, source_vertex_ids: move src_ids }
 }
 
 pub fn modeler.SkinnedPart.primitive(part: modeler.SkinnedPart) -> assets.GltfPrimitive {
@@ -594,6 +744,7 @@ pub struct modeler.SkinBinding {
 	pub owner: u32
 	pub spec: modeler.SkinSpec
 	pub candidate_joints: Vec<u32>
+	pub explicit_path: bool = false
 }
 
 priv fn skin_bindings(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig) -> Vec<modeler.SkinBinding> {
@@ -617,7 +768,6 @@ priv fn skin_bindings(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene, mu
 		if owner < 0i32 { continue }
 		let .Some(raw) = doc.nodes[owner.to_u64()].skin else { continue }
 		let spec = raw.clone()
-		if spec.max_influences > 4u32 { spec.max_influences = 4u32 }
 		let candidates: Vec<u32> = []
 		if spec.bones.is_empty() {
 			for j in 0..rig.skin_joint_to_bone.len() { candidates.push(j.to_u32()) }
@@ -645,12 +795,13 @@ priv fn skin_bindings(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene, mu
 			area.b = area.b.scale(s)
 			area.falloff *= s
 		}
+		let explicit_path = !spec.path_points.is_empty()
 		if spec.path_points.is_empty() {
 			for pt in doc.nodes[i].geometry.path { spec.path_points.push(modeler.xform_point(sc.nodes[i].world_mat, pt.scale(s))) }
 		} else {
 			for pt in mut spec.path_points { pt = pt.scale(s) }
 		}
-		result.push(modeler.SkinBinding { owner: owner.to_u32(), node_idx: i.to_u32(), spec: move spec, candidate_joints: move candidates })
+		result.push(modeler.SkinBinding { owner: owner.to_u32(), node_idx: i.to_u32(), spec: move spec, candidate_joints: move candidates, explicit_path: explicit_path })
 	}
 	result
 }
@@ -688,6 +839,7 @@ pub fn modeler.evaluate_rig(doc: modeler.ModelDocument, sc: modeler.EvaluatedSce
 		}
 	}
 	for p in doc.rig.pistons { resolve_piston(sc, p, mut rig) }
+	resolve_drivers(doc, sc, mut rig)
 	let bindings = skin_bindings(doc, sc, mut rig)
 	modeler.compute_skin_weights(doc, sc, bindings.view_of(), mut rig)
 	rig.binding_issues = rig.issues.len()

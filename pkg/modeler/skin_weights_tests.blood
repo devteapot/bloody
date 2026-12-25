@@ -221,7 +221,8 @@ test "transfer orders hosts and copies barycentric SurfaceHit weights within dis
 	doc.nodes.push(move flipped)
 	let sc = modeler.evaluate_document(doc)
 	let rig = modeler.evaluate_rig(doc,sc)
-	assert(rig.issues.is_empty() && rig.skins.len() == 5u64)
+	assert(rig.skins.len() == 5u64 && rig.issues.len() == 2u64)
+	for issue in rig.issues { assert(issue.name == "skin_transfer_fallback" && issue.severity == "warning") }
 	for node in 4..6u64 {
 		let skin = rig.skins[rig.skin_index(node).to_u64()]
 		let d = modeler.compute_weight_diagnostics(rig,skin)
@@ -498,4 +499,199 @@ test "regression R5-S7-7: skin_sphere respects anisotropic Y and Z radii" {
 		}
 		if tall { assert(captured == 24u64) } else { assert(captured == 0u64) }
 	}
+}
+
+test "max_influences above 4 emits skin_weights error instead of silently clamping" {
+	let doc = triangle_doc()
+	let .Some(raw) = doc.nodes[3].skin else { assert(false); return () }
+	let spec = raw.clone()
+	spec.max_influences = 5u32
+	doc.nodes[3].skin = .Some(move spec)
+	let sc = modeler.evaluate_document(doc)
+	let rig = modeler.evaluate_rig(doc, sc)
+	assert(has_issue(rig.issues.view_of(), "skin_weights") && rig.skins.is_empty())
+}
+
+test "SkinnedPart and WeightDiagnostics record source vertex ids across splits and transfers" {
+	let sharp = weight_triangle()
+	sharp.positions.push(spatial.Vec3 { z: 100.0f32 })
+	sharp.faces.push([1u32, 0u32, 3u32])
+	let doc = triangle_doc()
+	doc.nodes[3].geometry = sharp.clone()
+	doc.nodes[3].skin = .Some(modeler.SkinSpec {
+		mode: "explicit",
+		explicit_joints: [[0u32, 0u32, 0u32, 0u32], [1u32, 0u32, 0u32, 0u32], [2u32, 0u32, 0u32, 0u32], [2u32, 0u32, 0u32, 0u32]],
+		explicit_weights: [
+			spatial.Vec4 { x: 1.0f32, w: 0.0f32 },
+			spatial.Vec4 { x: 1.0f32, w: 0.0f32 },
+			spatial.Vec4 { x: 0.4f32, w: 0.0f32 },
+			spatial.Vec4 { x: 1.0f32, w: 0.0f32 },
+		],
+	})
+	doc.nodes.push(modeler.NodeSpec {
+		id: "Patch", geometry: weight_triangle(), pos: spatial.Vec3.new(20.0f32, 20.0f32, 2.0f32), scale: spatial.Vec3.new(0.1f32, 0.1f32, 0.1f32),
+		skin: .Some(modeler.SkinSpec { mode: "transfer", from: ["Host"], max_transfer_dist: 5.0f32 }),
+	})
+	let sc = modeler.evaluate_document(doc)
+	let rig = modeler.evaluate_rig(doc, sc)
+	assert(rig.issues.is_empty() && rig.skins.len() == 2u64)
+	let host_skin = rig.skins[0]
+	assert(host_skin.parts[0].source_vertex_ids.len() == host_skin.parts[0].mesh.vertices.len())
+	let d_host = modeler.compute_weight_diagnostics(rig, host_skin)
+	for inf in d_host.influences {
+		assert(inf.max_source_vertex >= 0i32)
+		assert(inf.max_source_vertex == host_skin.parts[0].source_vertex_ids[inf.max_vertex].to_i32())
+	}
+	let patch_skin = rig.skins[1]
+	let d_patch = modeler.compute_weight_diagnostics(rig, patch_skin)
+	assert(d_patch.max_transfer_source_vertex >= 0i32)
+	assert(d_patch.max_transfer_source_vertex == patch_skin.parts[0].source_vertex_ids[d_patch.max_transfer_vertex].to_i32())
+}
+
+test "path skinning uses source_vertex_t on coiled tube wraps to prevent wrap cross-talk" {
+	let path: Vec<spatial.Vec3> = []
+	let turns = 2.0f32
+	let steps = 40u64
+	let r = 50.0f32
+	let pitch = 12.0f32
+	for i in 0..(steps + 1u64) {
+		let u = i.to_f32() / steps.to_f32()
+		let ang = u * turns * std.f32.TAU
+		path.push(spatial.Vec3.new(std.f32.cos(ang) * r, u * pitch * turns, std.f32.sin(ang) * r))
+	}
+	let doc = modeler.ModelDocument {
+		units: "mm",
+		nodes: [
+			modeler.NodeSpec { id: "Start", joint: .Some(modeler.JointSpec { kind: "fixed" }) },
+			modeler.NodeSpec { id: "End", parent: "Start", pos: spatial.Vec3 { y: pitch * turns }, joint: .Some(modeler.JointSpec { kind: "hinge" }) },
+			modeler.NodeSpec {
+				id: "Coil", parent: "Start",
+				geometry: modeler.GeometrySpec { kind: "tube", path: move path, radius: 5.5f32, segs: 8u32, path_segs_per_span: 1u32, smooth_spline: false },
+				skin: .Some(modeler.SkinSpec { mode: "path", bones: ["Start", "End"], anchors: [0.0f32, 1.0f32], blend: 0.2f32 }),
+			},
+		],
+	}
+	let sc = modeler.evaluate_document(doc)
+	let mesh = sc.meshes[0]
+	if mesh.source_vertex_t.is_empty() {
+		let vt: Vec<f32> = []
+		for p in mesh.source_positions {
+			vt.push(std.f32.clamp(p.y / (pitch * turns * 0.001f32), 0.0f32, 1.0f32))
+		}
+		sc.meshes[0].source_vertex_t = move vt
+	}
+	// Put a vertex near wrap 0's 3D position with source_vertex_t = 0.95 (on wrap 2) and verify it gets End weight 1.0.
+	let probe_idx = 0u64
+	let min_y = 1.0e30f32
+	for vi in 0..sc.meshes[0].source_positions.len() {
+		if sc.meshes[0].source_positions[vi].y < min_y {
+			min_y = sc.meshes[0].source_positions[vi].y
+			probe_idx = vi
+		}
+	}
+	sc.meshes[0].source_vertex_t[probe_idx] = 0.95f32
+	let rig = modeler.evaluate_rig(doc, sc)
+	assert(rig.issues.is_empty() && rig.skins.len() == 1u64)
+	let part = rig.skins[0].parts[0]
+	let checked = 0u64
+	for vi in 0..part.source_vertex_ids.len() {
+		if part.source_vertex_ids[vi].to_u64() == probe_idx {
+			assert(part.joints[vi].j0 == 1u16 && part.weights[vi].x == 1.0f32)
+			checked += 1u64
+		}
+	}
+	assert(checked > 0u64)
+}
+
+test "transfer fallback restricts candidates to host bones, warns, and rigid transfer assigns uniform weights" {
+	let doc = modeler.ModelDocument {
+		units: "mm",
+		nodes: [
+			modeler.NodeSpec { id: "A", joint: .Some(modeler.JointSpec {}) },
+			modeler.NodeSpec { id: "B", parent: "A", pos: spatial.Vec3 { x: 100.0f32 }, joint: .Some(modeler.JointSpec {}) },
+			modeler.NodeSpec { id: "Unrelated", parent: "A", pos: spatial.Vec3 { x: 25.0f32, y: 25.0f32, z: 20.0f32 }, joint: .Some(modeler.JointSpec { length: 10.0f32 }) },
+			modeler.NodeSpec {
+				id: "Host", geometry: weight_triangle(),
+				skin: .Some(modeler.SkinSpec {
+					mode: "explicit", bones: ["A", "B"],
+					explicit_joints: [[0u32, 0u32, 0u32, 0u32], [1u32, 0u32, 0u32, 0u32], [0u32, 0u32, 0u32, 0u32]],
+					explicit_weights: [
+						spatial.Vec4 { x: 1.0f32, w: 0.0f32 },
+						spatial.Vec4 { x: 1.0f32, w: 0.0f32 },
+						spatial.Vec4 { x: 1.0f32, w: 0.0f32 },
+					],
+				}),
+			},
+			// Far accessory placed right on top of Unrelated bone: fallback must still use Host's bones (A/B), NOT Unrelated!
+			modeler.NodeSpec {
+				id: "FallbackAcc", pos: spatial.Vec3.new(25.0f32, 25.0f32, 20.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(4.0f32, 4.0f32, 4.0f32) },
+				skin: .Some(modeler.SkinSpec { mode: "transfer", from: ["Host"], max_transfer_dist: 2.0f32 }),
+			},
+			// Rigid accessory spanning a weight gradient across Host: every vertex must get identical weights.
+			modeler.NodeSpec {
+				id: "RigidAcc", pos: spatial.Vec3.new(40.0f32, 20.0f32, 1.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(40.0f32, 10.0f32, 2.0f32) },
+				skin: .Some(modeler.SkinSpec { mode: "transfer", from: ["Host"], max_transfer_dist: 5.0f32, rigid: true }),
+			},
+		],
+	}
+	let sc = modeler.evaluate_document(doc)
+	let rig = modeler.evaluate_rig(doc, sc)
+	assert(rig.skins.len() == 3u64)
+	let warn_count = 0u64
+	for issue in rig.issues {
+		assert(issue.name == "skin_transfer_fallback" && issue.severity == "warning")
+		warn_count += 1u64
+	}
+	assert(warn_count == 1u64)
+
+	let fb_skin = rig.skins[rig.skin_index(4u64).to_u64()]
+	assert(fb_skin.diagnostics.fallback_count == fb_skin.diagnostics.vertices)
+	for b in fb_skin.influence_bones { assert(b != 2u32) }
+
+	let rigid_skin = rig.skins[rig.skin_index(5u64).to_u64()]
+	assert(rigid_skin.diagnostics.fallback_count == 0u64 && rigid_skin.diagnostics.transfer_count == rigid_skin.diagnostics.vertices)
+	let part = rigid_skin.parts[0]
+	assert(part.weights.len() > 8u64)
+	let j0 = part.joints[0]
+	let w0 = part.weights[0]
+	assert(w0.x > 0.3f32 && w0.y > 0.3f32)
+	for vi in 1..part.weights.len() {
+		assert(part.joints[vi] == j0 && part.weights[vi] == w0)
+	}
+}
+
+test "path_weights caps rigid_start_len and rigid_end_len so dense helpers are not swallowed" {
+	let path: Vec<spatial.Vec3> = []
+	for i in 0..21u64 { path.push(spatial.Vec3 { y: i.to_f32() * 50.0f32 }) }
+	let doc = modeler.ModelDocument {
+		units: "mm",
+		nodes: [
+			modeler.NodeSpec { id: "Start", joint: .Some(modeler.JointSpec { kind: "fixed" }) },
+		],
+	}
+	let bones: Vec<str> = ["Start"]
+	let anchors: Vec<f32> = [0.0f32]
+	for k in 0..10u64 {
+		let id = "H${k}"
+		let a = (k + 1u64).to_f32() / 11.0f32
+		bones.push(id.clone())
+		anchors.push(a)
+		doc.nodes.push(modeler.NodeSpec { id: id, parent: "Start", pos: spatial.Vec3 { y: a * 1000.0f32 }, joint: .Some(modeler.JointSpec { kind: "fixed" }) })
+	}
+	bones.push("End")
+	anchors.push(1.0f32)
+	doc.nodes.push(modeler.NodeSpec { id: "End", parent: "Start", pos: spatial.Vec3 { y: 1000.0f32 }, joint: .Some(modeler.JointSpec { kind: "fixed" }) })
+	doc.nodes.push(modeler.NodeSpec {
+		id: "Tube", parent: "Start",
+		geometry: modeler.GeometrySpec { kind: "tube", path: move path, radius: 10.0f32, segs: 8u32, path_segs_per_span: 1u32, smooth_spline: false },
+		// 200 mm rigid collars exceed the ~91 mm first/last helper spans; capping must preserve H0 and H9 influences.
+		skin: .Some(modeler.SkinSpec { mode: "path", bones: move bones, anchors: move anchors, blend: 1.0f32, rigid_start_len: 200.0f32, rigid_end_len: 200.0f32 }),
+	})
+	let sc = modeler.evaluate_document(doc)
+	let rig = modeler.evaluate_rig(doc, sc)
+	assert(rig.issues.is_empty() && rig.skins.len() == 1u64)
+	let d = modeler.compute_weight_diagnostics(rig, rig.skins[0])
+	assert(d.influences[1].total > 0.0 && d.influences[10].total > 0.0)
 }
