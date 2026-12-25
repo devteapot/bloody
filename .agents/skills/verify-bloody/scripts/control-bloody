@@ -1,0 +1,223 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+RUN_ID="${BLOODY_VERIFY_RUN_ID:-default}"
+STATE_DIR="${BLOODY_VERIFY_STATE_DIR:-/tmp/bloody-verify-${RUN_ID}}"
+BIN_DIR="${BLOODY_VERIFY_BIN_DIR:-/tmp/bloody-verify-bin}"
+ARTIFACTS_DIR="${BLOODY_VERIFY_ARTIFACTS_DIR:-/tmp/bloody-verify-artifacts-${RUN_ID}}"
+
+usage() {
+	cat <<'EOF'
+usage: control-bloody <command> [args...]
+
+Commands:
+  build                      Build arena3d, inspect_cli, and bloody_studio into BLOODY_VERIFY_BIN_DIR
+  launch                     Copy Arena3D scenes into an isolated workdir and start arena3d serve --port 0
+  doctor                     Verify the launched server PID, port, status, scene list, and workdir
+  cli -- <args...>           Run inspect_cli against the launched server port
+  check                      Run arena3d check in the isolated workdir
+  studio-snap <png> [args..] Run bloody_studio attach <port> --out <png>
+  workdir                    Print the isolated workdir path
+  port                       Print the launched server port
+  artifacts-dir              Print the proof artifacts directory (preserved across teardown)
+  teardown                   Stop the launched server PID and remove scratch state (keeps artifacts)
+
+Environment:
+  BLOODY_VERIFY_RUN_ID         Run identifier for side-by-side isolation (default: default)
+  BLOODY_VERIFY_STATE_DIR      Scratch state directory (default: /tmp/bloody-verify-<run_id>)
+  BLOODY_VERIFY_BIN_DIR        Built binaries directory (default: /tmp/bloody-verify-bin)
+  BLOODY_VERIFY_ARTIFACTS_DIR  Proof output directory kept after teardown (default: /tmp/bloody-verify-artifacts-<run_id>)
+EOF
+}
+
+require_bin() {
+	local name="$1"
+	if [[ ! -x "${BIN_DIR}/${name}" ]]; then
+		echo "error: missing ${BIN_DIR}/${name}; run 'control-bloody build' first" >&2
+		exit 1
+	fi
+}
+
+require_running() {
+	if [[ ! -f "${STATE_DIR}/server.pid" || ! -f "${STATE_DIR}/server.port" ]]; then
+		echo "error: no launched instance in ${STATE_DIR}; run 'control-bloody launch' first" >&2
+		exit 1
+	fi
+	local pid
+	pid="$(cat "${STATE_DIR}/server.pid")"
+	if ! kill -0 "${pid}" 2>/dev/null; then
+		echo "error: server PID ${pid} is not running (see ${STATE_DIR}/server.err)" >&2
+		exit 1
+	fi
+}
+
+cmd_build() {
+	mkdir -p "${BIN_DIR}"
+	(
+		cd "${REPO_ROOT}"
+		blood build arena3d.main -o "${BIN_DIR}/arena3d"
+		blood build inspect_cli.main -o "${BIN_DIR}/inspect_cli"
+		blood build studio.main -o "${BIN_DIR}/bloody_studio"
+	)
+	echo "built binaries in ${BIN_DIR}"
+}
+
+cmd_launch() {
+	require_bin arena3d
+	require_bin inspect_cli
+
+	if [[ -f "${STATE_DIR}/server.pid" ]]; then
+		local existing_pid
+		existing_pid="$(cat "${STATE_DIR}/server.pid")"
+		if kill -0 "${existing_pid}" 2>/dev/null; then
+			echo "error: instance already running in ${STATE_DIR} (PID ${existing_pid}); run teardown or set a distinct BLOODY_VERIFY_RUN_ID" >&2
+			exit 1
+		fi
+	fi
+
+	rm -rf "${STATE_DIR}"
+	mkdir -p "${STATE_DIR}/workdir/games/arena3d" "${ARTIFACTS_DIR}"
+	cp -R "${REPO_ROOT}/games/arena3d/scenes" "${STATE_DIR}/workdir/games/arena3d/scenes"
+	chmod -R u+rwX "${STATE_DIR}/workdir/games/arena3d/scenes"
+
+	(
+		cd "${STATE_DIR}/workdir"
+		exec "${BIN_DIR}/arena3d" serve --port 0 >"${STATE_DIR}/server.out" 2>"${STATE_DIR}/server.err"
+	) &
+	local pid=$!
+	echo "${pid}" >"${STATE_DIR}/server.pid"
+
+	local port=""
+	for _ in $(seq 1 100); do
+		if ! kill -0 "${pid}" 2>/dev/null; then
+			echo "error: arena3d serve exited during startup:" >&2
+			cat "${STATE_DIR}/server.err" >&2 || true
+			cat "${STATE_DIR}/server.out" >&2 || true
+			exit 1
+		fi
+		if [[ -s "${STATE_DIR}/server.out" ]]; then
+			local line
+			line="$(head -n 1 "${STATE_DIR}/server.out")"
+			if [[ "${line}" =~ 127\.0\.0\.1:([0-9]+) ]]; then
+				port="${BASH_REMATCH[1]}"
+				break
+			fi
+		fi
+		sleep 0.05
+	done
+
+	if [[ -z "${port}" ]]; then
+		echo "error: timed out waiting for arena3d serve ready line" >&2
+		kill "${pid}" 2>/dev/null || true
+		cat "${STATE_DIR}/server.err" >&2 || true
+		exit 1
+	fi
+
+	echo "${port}" >"${STATE_DIR}/server.port"
+	echo "${STATE_DIR}/workdir" >"${STATE_DIR}/workdir.path"
+	echo "ready pid=${pid} port=${port} workdir=${STATE_DIR}/workdir artifacts=${ARTIFACTS_DIR}"
+}
+
+cmd_doctor() {
+	require_bin inspect_cli
+	require_running
+	local pid port status_json list_json
+	pid="$(cat "${STATE_DIR}/server.pid")"
+	port="$(cat "${STATE_DIR}/server.port")"
+
+	status_json="$("${BIN_DIR}/inspect_cli" --port "${port}" status)"
+	list_json="$("${BIN_DIR}/inspect_cli" --port "${port}" scene-list)"
+
+	python3 - "${pid}" "${port}" "${STATE_DIR}/workdir" "${status_json}" "${list_json}" <<'PY'
+import json, sys
+pid, port, workdir, status_raw, list_raw = sys.argv[1:6]
+status = json.loads(status_raw)
+listing = json.loads(list_raw)
+assert status.get("title") == "Arena3D", f"unexpected title: {status}"
+assert status.get("world_seq", 0) >= 1, f"expected scene-backed world_seq >= 1: {status}"
+assert status.get("problems", []) == [], f"unexpected scene problems: {status['problems']}"
+assert status.get("held") is False, f"unexpected active hold: {status}"
+scene_names = sorted(s["name"] for s in listing.get("scenes", []))
+assert scene_names == ["deck", "station"], f"unexpected scenes: {scene_names}"
+entity_count = sum(len(s["entities"]) for s in listing["scenes"])
+assert entity_count >= 12, f"expected >=12 scene entities, got {entity_count}"
+print(f"doctor ok pid={pid} port={port} workdir={workdir} world_seq={status['world_seq']} scenes={','.join(scene_names)} entities={entity_count}")
+PY
+}
+
+cmd_cli() {
+	require_bin inspect_cli
+	require_running
+	if [[ "${1:-}" == "--" ]]; then
+		shift
+	fi
+	local port
+	port="$(cat "${STATE_DIR}/server.port")"
+	exec "${BIN_DIR}/inspect_cli" --port "${port}" "$@"
+}
+
+cmd_check() {
+	require_bin arena3d
+	if [[ ! -d "${STATE_DIR}/workdir" ]]; then
+		echo "error: no workdir in ${STATE_DIR}; run 'control-bloody launch' first" >&2
+		exit 1
+	fi
+	(
+		cd "${STATE_DIR}/workdir"
+		"${BIN_DIR}/arena3d" check
+	)
+}
+
+cmd_studio_snap() {
+	require_bin bloody_studio
+	require_running
+	if [[ $# -lt 1 ]]; then
+		echo "error: usage: control-bloody studio-snap <out.png> [extra attach args...]" >&2
+		exit 2
+	fi
+	local out_png="$1"
+	shift
+	local port
+	port="$(cat "${STATE_DIR}/server.port")"
+	mkdir -p "$(dirname "${out_png}")"
+	"${BIN_DIR}/bloody_studio" attach "${port}" --out "${out_png}" "$@"
+	test -s "${out_png}"
+	echo "captured ${out_png}"
+}
+
+cmd_teardown() {
+	if [[ -f "${STATE_DIR}/server.pid" ]]; then
+		local pid
+		pid="$(cat "${STATE_DIR}/server.pid")"
+		if kill -0 "${pid}" 2>/dev/null; then
+			kill "${pid}" 2>/dev/null || true
+			for _ in $(seq 1 40); do
+				if ! kill -0 "${pid}" 2>/dev/null; then
+					break
+				fi
+				sleep 0.05
+			done
+			if kill -0 "${pid}" 2>/dev/null; then
+				kill -9 "${pid}" 2>/dev/null || true
+			fi
+		fi
+	fi
+	rm -rf "${STATE_DIR}"
+	echo "teardown complete (state removed, artifacts preserved at ${ARTIFACTS_DIR})"
+}
+
+case "${1:-}" in
+	build) shift; cmd_build "$@" ;;
+	launch) shift; cmd_launch "$@" ;;
+	doctor) shift; cmd_doctor "$@" ;;
+	cli) shift; cmd_cli "$@" ;;
+	check) shift; cmd_check "$@" ;;
+	studio-snap) shift; cmd_studio_snap "$@" ;;
+	workdir) echo "${STATE_DIR}/workdir" ;;
+	port) require_running; cat "${STATE_DIR}/server.port" ;;
+	artifacts-dir) echo "${ARTIFACTS_DIR}" ;;
+	teardown) shift; cmd_teardown "$@" ;;
+	-h|--help|"") usage ;;
+	*) echo "error: unknown command '$1'" >&2; usage >&2; exit 2 ;;
+esac
