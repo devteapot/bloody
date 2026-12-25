@@ -1000,3 +1000,279 @@ fn cs_double(@builtin(global_invocation_id) gid: vec3<u32>) {
 		assert(!gpu_native.attach_win32_surface(dev, 0u64, 0u64, 640u32, 480u32))
 	}
 }
+
+test "gpu_native handles bind group refcounts, invalid command buffers, pipeline reuse, readback lifetime, odd writes, timestamp overflow, >16 bindings, and texture write overflow" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let bg_wgsl = r#"
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@compute @workgroup_size(1)
+fn main() {
+	let c = textureLoad(tex, vec2<i32>(0, 0), 0);
+	out_buf[0] = u32(c.r * 255.0 + 0.5);
+}
+"#
+			let bg_sh = gpu_api.Gpu.compile_shader(.Wgsl, bg_wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move bg_sh)
+			let bg_pipe = gpu_api.Gpu.create_compute_pipeline(bg_sh, "main")?
+			defer gpu_api.Gpu.destroy_compute_pipeline(move bg_pipe)
+
+			let bg = {
+				let sbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+					size: 16u64,
+					usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+				})?
+				defer gpu_api.Gpu.destroy_buffer(move sbuf)
+				let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 2u32, height: 2u32, format: .Rgba8Unorm,
+					usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move tex)
+				let px4: Vec<u8> = [200u8, 10u8, 20u8, 255u8, 200u8, 10u8, 20u8, 255u8, 200u8, 10u8, 20u8, 255u8, 200u8, 10u8, 20u8, 255u8]
+				gpu_api.Gpu.write_texture_rgba8(mut tex, 2u32, 2u32, px4.view_of())
+
+				gpu_api.Gpu.write_texture_rgba8(mut tex, 0x8000_0000u32, 0x8000_0000u32, px4.view_of())
+
+				let bgb = gpu_api.Gpu.begin_bind_group()
+				gpu_api.Gpu.bind_buffer(mut bgb, 0u32, sbuf, 0u64, 16u64)
+				gpu_api.Gpu.bind_texture(mut bgb, 1u32, tex)
+				gpu_api.Gpu.build_bind_group(move bgb)
+			}
+			defer gpu_api.Gpu.destroy_bind_group(move bg)
+
+			let enc_bg = gpu_api.Gpu.begin_encoder()
+			let cp_bg = gpu_api.Gpu.begin_compute(move enc_bg)
+			gpu_api.Gpu.set_compute_pipeline(mut cp_bg, bg_pipe)
+			gpu_api.Gpu.set_compute_bind_group(mut cp_bg, 0u32, bg)
+			gpu_api.Gpu.dispatch(mut cp_bg, 1u32, 1u32, 1u32)
+			let enc_bg2 = gpu_api.Gpu.end_compute(move cp_bg)
+			let cmd_bg = gpu_api.Gpu.finish(move enc_bg2)
+			let f_bg = gpu_api.Gpu.submit(move cmd_bg)?
+			gpu_api.Gpu.release_fence(move f_bg)
+
+			let bad_sh_ok = try {
+				let s = gpu_api.Gpu.compile_shader(.Wgsl, "not valid wgsl @@@")?
+				gpu_api.Gpu.destroy_shader(move s)
+				true
+			} catch {
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(!bad_sh_ok)
+
+			let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 16u32, height: 16u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move rt)
+
+			let bad_vp_ok = try {
+				let e = gpu_api.Gpu.begin_encoder()
+				let rp = gpu_api.Gpu.begin_render(move e, gpu_api.RenderPassDesc {
+					color: rt.target(),
+					clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				})
+				gpu_api.Gpu.set_viewport(mut rp, 0.0f32, 0.0f32, 99999.0f32, 99999.0f32, 0.0f32, 1.0f32)
+				let e2 = gpu_api.Gpu.end_render(move rp)
+				let c = gpu_api.Gpu.finish(move e2)
+				let f = gpu_api.Gpu.submit(move c)?
+				gpu_api.Gpu.release_fence(move f)
+				true
+			} catch {
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(!bad_vp_ok)
+
+			let bad_disp_ok = try {
+				let e = gpu_api.Gpu.begin_encoder()
+				let cp = gpu_api.Gpu.begin_compute(move e)
+				gpu_api.Gpu.set_compute_pipeline(mut cp, bg_pipe)
+				gpu_api.Gpu.dispatch(mut cp, 100_000u32, 1u32, 1u32)
+				let e2 = gpu_api.Gpu.end_compute(move cp)
+				let c = gpu_api.Gpu.finish(move e2)
+				let f = gpu_api.Gpu.submit(move c)?
+				gpu_api.Gpu.release_fence(move f)
+				true
+			} catch {
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(!bad_disp_ok)
+
+			let bad_bgidx_ok = try {
+				let e = gpu_api.Gpu.begin_encoder()
+				let cp = gpu_api.Gpu.begin_compute(move e)
+				gpu_api.Gpu.set_compute_pipeline(mut cp, bg_pipe)
+				gpu_api.Gpu.set_compute_bind_group(mut cp, 4u32, bg)
+				let e2 = gpu_api.Gpu.end_compute(move cp)
+				let c = gpu_api.Gpu.finish(move e2)
+				let f = gpu_api.Gpu.submit(move c)?
+				gpu_api.Gpu.release_fence(move f)
+				true
+			} catch {
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(!bad_bgidx_ok)
+
+			let reuse_wgsl = r#"
+@group(0) @binding(0) var<storage, read_write> data: array<u32>;
+@compute @workgroup_size(1)
+fn main() { data[0] = data[0] + 1u; }
+"#
+			let rbuf_s = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64,
+				usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST | gpu_api.BUF_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move rbuf_s)
+			let rbgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_buffer(mut rbgb, 0u32, rbuf_s, 0u64, 16u64)
+			let rbg = gpu_api.Gpu.build_bind_group(move rbgb)
+			defer gpu_api.Gpu.destroy_bind_group(move rbg)
+			for _ in 0u32..8u32 {
+				let sh = gpu_api.Gpu.compile_shader(.Wgsl, reuse_wgsl)?
+				defer gpu_api.Gpu.destroy_shader(move sh)
+				let pipe = gpu_api.Gpu.create_compute_pipeline(sh, "main")?
+				defer gpu_api.Gpu.destroy_compute_pipeline(move pipe)
+				let e = gpu_api.Gpu.begin_encoder()
+				let cp = gpu_api.Gpu.begin_compute(move e)
+				gpu_api.Gpu.set_compute_pipeline(mut cp, pipe)
+				gpu_api.Gpu.set_compute_bind_group(mut cp, 0u32, rbg)
+				gpu_api.Gpu.dispatch(mut cp, 1u32, 1u32, 1u32)
+				let e2 = gpu_api.Gpu.end_compute(move cp)
+				let c = gpu_api.Gpu.finish(move e2)
+				let f = gpu_api.Gpu.submit(move c)?
+				gpu_api.Gpu.release_fence(move f)
+			}
+
+			let ticket = {
+				let rb_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+					size: 16u64,
+					usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+				})?
+				defer gpu_api.Gpu.destroy_buffer(move rb_buf)
+				let enc_cp = gpu_api.Gpu.begin_encoder()
+				gpu_api.Gpu.copy_buffer(mut enc_cp, rbuf_s, 0u64, rb_buf, 0u64, 16u64)
+				let cmd_cp = gpu_api.Gpu.finish(move enc_cp)
+				let f_cp = gpu_api.Gpu.submit(move cmd_cp)?
+				gpu_api.Gpu.release_fence(move f_cp)
+				gpu_api.Gpu.request_readback(rb_buf, 0u64, 16u64)?
+			}
+			let rb_out: Vec<u8> = Vec.with_capacity<u8>(16u64)
+			for _ in 0..16 { rb_out.push(0u8) }
+			let poll = gpu_api.Gpu.poll_readback(move ticket, mut rb_out.items.slice_mut(0u64, 16u64))
+			let _ = gpu_api.readback_finish(move poll)
+			assert(std.bytes.load_u32_le(rb_out.view_of(), 0u64) == 8u32)
+
+			let odd_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 6u64,
+				usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move odd_buf)
+			gpu_api.Gpu.write_buffer(mut odd_buf, 0u64, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])
+			for _ in 0u32..3u32 {
+				let e = gpu_api.Gpu.begin_encoder()
+				let c = gpu_api.Gpu.finish(move e)
+				let f = gpu_api.Gpu.submit(move c)?
+				gpu_api.Gpu.release_fence(move f)
+			}
+
+			let qset = gpu_api.Gpu.create_timestamp_query_set(2u32)?
+			defer gpu_api.Gpu.destroy_timestamp_query_set(move qset)
+			let ts_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64,
+				usage: gpu_api.BUF_QUERY_RESOLVE | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move ts_buf)
+			let e_ts = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.resolve_timestamps(mut e_ts, qset, 1u32, 0xFFFF_FFFFu32, ts_buf, 0u64)
+			let c_ts = gpu_api.Gpu.finish(move e_ts)
+			let f_ts = gpu_api.Gpu.submit(move c_ts)?
+			gpu_api.Gpu.release_fence(move f_ts)
+
+			let many_wgsl = r#"
+@group(0) @binding(0) var<uniform> u0: vec4<u32>;
+@group(0) @binding(1) var<uniform> u1: vec4<u32>;
+@group(0) @binding(2) var<uniform> u2: vec4<u32>;
+@group(0) @binding(3) var<uniform> u3: vec4<u32>;
+@group(0) @binding(4) var<uniform> u4: vec4<u32>;
+@group(0) @binding(5) var<uniform> u5: vec4<u32>;
+@group(0) @binding(6) var<uniform> u6: vec4<u32>;
+@group(0) @binding(7) var<uniform> u7: vec4<u32>;
+@group(0) @binding(8) var<uniform> u8: vec4<u32>;
+@group(0) @binding(9) var<uniform> u9: vec4<u32>;
+@group(0) @binding(10) var<uniform> u10: vec4<u32>;
+@group(0) @binding(11) var<uniform> u11: vec4<u32>;
+@group(0) @binding(12) var<storage, read> s0: array<u32>;
+@group(0) @binding(13) var<storage, read> s1: array<u32>;
+@group(0) @binding(14) var<storage, read> s2: array<u32>;
+@group(0) @binding(15) var<storage, read> s3: array<u32>;
+@group(0) @binding(16) var<storage, read_write> out_s: array<u32>;
+@compute @workgroup_size(1)
+fn main() {
+	out_s[0] = u0.x + u1.x + u2.x + u3.x + u4.x + u5.x + u6.x + u7.x + u8.x + u9.x + u10.x + u11.x
+		+ s0[0] + s1[0] + s2[0] + s3[0];
+}
+"#
+			let many_sh = gpu_api.Gpu.compile_shader(.Wgsl, many_wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move many_sh)
+			let many_pipe = gpu_api.Gpu.create_compute_pipeline(many_sh, "main")?
+			defer gpu_api.Gpu.destroy_compute_pipeline(move many_pipe)
+
+			let ubuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move ubuf)
+			let one_u = std.bytes.Bytes.with_capacity(16u64)
+			one_u.push_u32_le(1u32); one_u.push_u32_le(0u32); one_u.push_u32_le(0u32); one_u.push_u32_le(0u32)
+			gpu_api.Gpu.write_buffer(mut ubuf, 0u64, one_u.view_of())
+
+			let in_s = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move in_s)
+			gpu_api.Gpu.write_buffer(mut in_s, 0u64, one_u.view_of())
+
+			let out_s = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move out_s)
+
+			let mbgb = gpu_api.Gpu.begin_bind_group()
+			for bi in 0u32..12u32 {
+				gpu_api.Gpu.bind_buffer(mut mbgb, bi, ubuf, 0u64, 16u64)
+			}
+			for bi in 12u32..16u32 {
+				gpu_api.Gpu.bind_buffer(mut mbgb, bi, in_s, 0u64, 16u64)
+			}
+			gpu_api.Gpu.bind_buffer(mut mbgb, 16u32, out_s, 0u64, 16u64)
+			let mbg = gpu_api.Gpu.build_bind_group(move mbgb)
+			defer gpu_api.Gpu.destroy_bind_group(move mbg)
+
+			let rb_many = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move rb_many)
+
+			let em = gpu_api.Gpu.begin_encoder()
+			let cpm = gpu_api.Gpu.begin_compute(move em)
+			gpu_api.Gpu.set_compute_pipeline(mut cpm, many_pipe)
+			gpu_api.Gpu.set_compute_bind_group(mut cpm, 0u32, mbg)
+			gpu_api.Gpu.dispatch(mut cpm, 1u32, 1u32, 1u32)
+			let em2 = gpu_api.Gpu.end_compute(move cpm)
+			gpu_api.Gpu.copy_buffer(mut em2, out_s, 0u64, rb_many, 0u64, 16u64)
+			let cm = gpu_api.Gpu.finish(move em2)
+			let fm = gpu_api.Gpu.submit(move cm)?
+			gpu_api.Gpu.release_fence(move fm)
+
+			let tm = gpu_api.Gpu.request_readback(rb_many, 0u64, 16u64)?
+			let outm: Vec<u8> = Vec.with_capacity<u8>(16u64)
+			for _ in 0..16 { outm.push(0u8) }
+			let plm = gpu_api.Gpu.poll_readback(move tm, mut outm.items.slice_mut(0u64, 16u64))
+			let _ = gpu_api.readback_finish(move plm)
+			assert(std.bytes.load_u32_le(outm.view_of(), 0u64) == 16u32)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}
