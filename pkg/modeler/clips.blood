@@ -26,8 +26,61 @@ priv fn pose_index(poses: [SparsePose], name: str) -> i32 {
 	-1i32
 }
 
-priv fn side_token(id: str, token: str) -> bool {
-	!token.is_empty() && (id.ends_with(token) || id.contains("${token}-") || id.contains("${token}.") || id.contains("${token}_"))
+priv fn is_side_delim(b: u8) -> bool {
+	b == 45u8 || b == 46u8 || b == 95u8
+}
+
+priv fn bytes_match_at(hay: [u8], pos: u64, needle: [u8]) -> bool {
+	if pos + needle.len() > hay.len() { return false }
+	for j in 0u64..needle.len() {
+		if hay[pos + j] != needle[j] { return false }
+	}
+	true
+}
+
+priv fn replace_side_tokens(id: str, from: str, to: str, only_last: bool) -> Option<str> {
+	if from.is_empty() { return .None }
+	let hb = std.bytes.of_str(id)
+	let fb = std.bytes.of_str(from)
+	let tb = std.bytes.of_str(to)
+	let matches: Vec<u64> = []
+	let k = 0u64
+	while k + fb.len() <= hb.len() {
+		if bytes_match_at(hb.view_of(), k, fb.view_of()) {
+			let after = k + fb.len()
+			if after == hb.len() || is_side_delim(hb[after]) {
+				matches.push(k)
+				k = after
+				continue
+			}
+		}
+		k += 1u64
+	}
+	if matches.is_empty() { return .None }
+	let start_idx = if only_last { matches.len() - 1u64 } else { 0u64 }
+	let out = std.bytes.Bytes.with_capacity(hb.len() + tb.len())
+	let pos = 0u64
+	for mi in start_idx..matches.len() {
+		let mpos = matches[mi]
+		while pos < mpos { out.push_byte(hb[pos]); pos += 1u64 }
+		for b in tb { out.push_byte(b) }
+		pos = mpos + fb.len()
+	}
+	while pos < hb.len() { out.push_byte(hb[pos]); pos += 1u64 }
+	try { .Some(out.to_str()?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn lookup_mirrored_bone(rig: modeler.EvaluatedRig, id: str, from: str, to: str) -> i32 {
+	if replace_side_tokens(id, from, to, false) is .Some(cand) {
+		let idx = rig.bone(cand)
+		if idx >= 0i32 { return idx }
+		if replace_side_tokens(id, from, to, true) is .Some(last_cand) {
+			if last_cand != cand {
+				return rig.bone(last_cand)
+			}
+		}
+	}
+	-1i32
 }
 
 priv fn mirror_map(spec: modeler.RigSpec, rig: modeler.EvaluatedRig) -> Vec<u64> {
@@ -36,8 +89,8 @@ priv fn mirror_map(spec: modeler.RigSpec, rig: modeler.EvaluatedRig) -> Vec<u64>
 		let id = rig.skeleton.names[i]
 		let l = spec.mirror_suffix_l
 		let r = spec.mirror_suffix_r
-		let other = if side_token(id, l) { rig.bone(id.replace(l, r)) }
-			else if side_token(id, r) { rig.bone(id.replace(r, l)) } else { -1i32 }
+		let other = lookup_mirrored_bone(rig, id, l, r)
+		if other < 0i32 { other = lookup_mirrored_bone(rig, id, r, l) }
 		result.push(if other < 0i32 { i } else { other.to_u64() })
 	}
 	for pair in spec.mirror_pairs {
@@ -63,11 +116,26 @@ priv fn dof_rotation(value: Dof, limit: anim.JointLimit) -> spatial.Quat {
 }
 
 priv fn mirror_value(rig: modeler.EvaluatedRig, src: u64, dst: u64, value: Dof) -> Dof {
-	let q = dof_rotation(value, rig.limits[src])
+	let src_limit = rig.limits[src]
+	let q = dof_rotation(value, src_limit)
 	let v = Dof { keyed: true, rot: spatial.Quat.new(q.x, -q.y, -q.z, q.w), offset: value.offset }
 	v.offset.x = -v.offset.x
 	let limit = rig.limits[dst]
-	if limit.kind == 1u32 { v.angle = anim.hinge_angle(v.rot, limit.axis) }
+	if limit.kind == 1u32 {
+		if src_limit.kind == 1u32 {
+			let mirrored_axis = spatial.Vec3.new(src_limit.axis.x, -src_limit.axis.y, -src_limit.axis.z)
+			let proj = mirrored_axis.normalize().dot(limit.axis.normalize())
+			if std.f32.abs(proj) > 0.9999f32 {
+				v.angle = if proj >= 0.0f32 { value.angle } else { -value.angle }
+			} else {
+				let base = anim.hinge_angle(v.rot, limit.axis)
+				let target = if proj >= 0.0f32 { value.angle } else { -value.angle }
+				v.angle = base + std.f32.round((target - base) / std.f32.TAU) * std.f32.TAU
+			}
+		} else {
+			v.angle = anim.hinge_angle(v.rot, limit.axis)
+		}
+	}
 	if limit.kind == 3u32 {
 		let axis = rig.skeleton.rest_poses[dst].rot.rotate_vec3(limit.axis)
 		v.offset = axis.scale(axis.dot(v.offset))
@@ -268,10 +336,10 @@ priv struct PoseKey {
 	pub values: Vec<Dof>
 }
 
-priv fn row_at(mut keys: Vec<PoseKey>, t: f32, rig: modeler.EvaluatedRig) -> u64 {
+priv fn row_at(mut keys: Vec<PoseKey>, t: f32, eps: f32, rig: modeler.EvaluatedRig) -> u64 {
 	let i = keys.len()
-	while i > 0u64 && keys[i - 1u64].t > t + 0.0000001f32 { i -= 1u64 }
-	if i > 0u64 && std.f32.abs(keys[i - 1u64].t - t) < 0.0000001f32 { return i - 1u64 }
+	while i > 0u64 && keys[i - 1u64].t > t + eps { i -= 1u64 }
+	if i > 0u64 && std.f32.abs(keys[i - 1u64].t - t) <= eps { return i - 1u64 }
 	let row = empty_pose(rig, "")
 	keys.push(PoseKey { t: t, values: move row.values })
 	let j = keys.len() - 1u64
@@ -282,6 +350,7 @@ priv fn row_at(mut keys: Vec<PoseKey>, t: f32, rig: modeler.EvaluatedRig) -> u64
 priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pairs: [u64], mut rig: modeler.EvaluatedRig, mut steps: Vec<StepChannels>) -> Vec<PoseKey> {
 	let direct = !spec.baked_frames.is_empty()
 	let source = if direct { spec.baked_frames.view_of() } else { spec.keys.view_of() }
+	let eps = std.f32.max(1.0e-6f32, spec.duration * 2.0e-6f32)
 	let keys: Vec<PoseKey> = []
 	let previous = -1.0f32
 	for key in source {
@@ -305,7 +374,7 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 				.Linear
 			},
 		}
-		let k = row_at(mut keys, key.t, rig)
+		let k = row_at(mut keys, key.t, eps, rig)
 		for b in 0..pairs.len() {
 			if !pose.values[b].keyed { continue }
 			pose.values[b].mode = interp
@@ -317,9 +386,16 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 	}
 	if spec.mirror_cycle && !direct {
 		let original = keys.clone()
+		let dur64 = spec.duration.to_f64()
+		let has_zero = !original.is_empty() && original[0].t <= eps
 		for key in original {
-			let t = std.f32.rem_euclid(key.t + spec.duration * 0.5f32, spec.duration)
-			let k = row_at(mut keys, t, rig)
+			if spec.looping && has_zero && std.f32.abs(key.t - spec.duration) <= eps {
+				continue
+			}
+			let shifted = key.t.to_f64() + dur64 * 0.5
+			let t = (shifted - std.f64.floor(shifted / dur64) * dur64).to_f32()
+			if std.f32.abs(t - spec.duration) <= eps { t = 0.0f32 }
+			let k = row_at(mut keys, t, eps, rig)
 			for i in 0..pairs.len() {
 				if !key.values[i].keyed { continue }
 				let j = pairs[i]
@@ -335,7 +411,15 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 			}
 		}
 	}
-	if keys.is_empty() || keys[0].t > 0.0f32 { let _ = row_at(mut keys, 0.0f32, rig) }
+	if keys.is_empty() || keys[0].t > 0.0f32 { let _ = row_at(mut keys, 0.0f32, eps, rig) }
+	let authored_end: Vec<bool> = []
+	for _ in 0..pairs.len() { authored_end.push(false) }
+	if spec.looping && !direct && !keys.is_empty() {
+		let last = keys.len() - 1u64
+		if std.f32.abs(keys[last].t - spec.duration) <= eps {
+			for b in 0..pairs.len() { authored_end[b] = keys[last].values[b].keyed }
+		}
+	}
 	for b in 0..pairs.len() {
 		let held = Dof {}
 		let step = false
@@ -365,9 +449,24 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 		steps.push(channels)
 	}
 	if spec.looping && !direct {
-		let k = row_at(mut keys, spec.duration, rig)
-		let first = keys[0].values.clone()
-		keys[k].values = move first
+		let k = row_at(mut keys, spec.duration, eps, rig)
+		for b in 0..pairs.len() {
+			let start_v = keys[0].values[b]
+			let end_v = keys[k].values[b]
+			if authored_end[b] {
+				let limit = rig.limits[b]
+				let q0 = dof_rotation(start_v, limit).normalize()
+				let q1 = dof_rotation(end_v, limit).normalize()
+				let pos_diff = end_v.offset.sub(start_v.offset).len()
+				let rot_same = std.f32.abs(q0.dot(q1)) >= 0.99999f32
+				if pos_diff > 0.0001f32 || !rot_same {
+					rig.issues.push(modeler.rig_error("clip_loop",
+						"Looping clip ${spec.name} end key on ${rig.skeleton.names[b]} does not match start pose"))
+				}
+			} else {
+				keys[k].values[b] = start_v
+			}
+		}
 	}
 	keys
 }
@@ -434,7 +533,14 @@ priv fn sample_keys(rig: modeler.EvaluatedRig, keys: [PoseKey], looping: bool, t
 	let dt = keys[j].t - keys[i].t
 	let values: Vec<Dof> = []
 	for b in 0..rig.limits.len() {
-		values.push(interpolate_dof(keys[p].values[b], keys[i].values[b], keys[j].values[b], keys[n].values[b], left, dt, right, (t - keys[i].t) / dt))
+		let vp = keys[p].values[b]
+		let vn = keys[n].values[b]
+		if looping && rig.limits[b].kind == 1u32 {
+			let wrap_delta = keys[last].values[b].angle - keys[0].values[b].angle
+			if p > i { vp.angle -= wrap_delta }
+			if n < j { vn.angle += wrap_delta }
+		}
+		values.push(interpolate_dof(vp, keys[i].values[b], keys[j].values[b], vn, left, dt, right, (t - keys[i].t) / dt))
 	}
 	local_pose(rig, values.view_of())
 }
@@ -1154,5 +1260,6 @@ pub fn modeler.bake_clips(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene
 		}
 		bake_one(sc, spec, poses.view_of(), pairs.view_of(), mut rig)
 	}
+	resolve_soles(doc, sc, mut rig)
 	report_joint_limits(sc.unit_scale, mut rig)
 }

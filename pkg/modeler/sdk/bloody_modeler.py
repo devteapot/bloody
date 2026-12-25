@@ -2757,10 +2757,23 @@ class Model(_BuilderMixin):
         first, first_joint = self._fitting(start)
         last, last_joint = self._fitting(end)
         joint_world, a, b = (self.world_matrix(name) for name in (first_joint.id, start, end))
-        directions = [m[:3, :3] @ np.asarray(t, dtype=np.float64) for m, t in ((a, start_tangent), (b, end_tangent))]
-        directions = [d / np.linalg.norm(d) for d in directions]
+        directions = []
+        for fit_name, mat, tangent, label in (
+            (start, a, start_tangent, "start_tangent"),
+            (end, b, end_tangent, "end_tangent"),
+        ):
+            raw = np.asarray(tangent, dtype=np.float64)
+            if raw.shape != (3,) or not np.all(np.isfinite(raw)) or float(np.linalg.norm(raw)) <= 1e-12:
+                raise ValueError(f"Hose {id!r} has a degenerate {label} at fitting {fit_name!r}")
+            world_dir = mat[:3, :3] @ raw
+            norm = float(np.linalg.norm(world_dir))
+            if not np.all(np.isfinite(world_dir)) or norm <= 1e-12:
+                raise ValueError(f"Hose {id!r} has a degenerate {label} at fitting {fit_name!r}")
+            directions.append(world_dir / norm)
         delta = b[:3, 3] - a[:3, 3]
         gap = float(np.linalg.norm(delta))
+        if not np.isfinite(gap) or gap <= 1e-9:
+            raise ValueError(f"Hose {id!r} fittings {start!r} and {end!r} are coincident")
         t = np.linspace(0, 1, 65)[:, None]
 
         def curve(pull: float) -> tuple[Any, Any]:

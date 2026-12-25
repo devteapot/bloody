@@ -932,6 +932,18 @@ class CommandTests(unittest.TestCase):
                 for i in range(2):
                     (self.directory / f"frame_{i:04d}.png").unlink()
 
+    def test_hose_rejects_degenerate_fittings_and_tangents(self) -> None:
+        m = sdk.Model("hose_bad", units="mm")
+        m.material("mat", "#888888")
+        root = m.joint("Root", (0, 0, 0))
+        root.socket("a", (0, 50, 0)).socket("b", (0, 50, 0)).socket("c", (0, 120, 0))
+        with self.assertRaisesRegex(ValueError, "Root/a"):
+            m.hose("H1", "Root/a", "Root/b", 4, "mat", start_tangent=(0, 1, 0), end_tangent=(0, 1, 0))
+        with self.assertRaisesRegex(ValueError, "Root/a"):
+            m.hose("H2", "Root/a", "Root/c", 4, "mat", start_tangent=(0, 0, 0), end_tangent=(0, 1, 0))
+        with self.assertRaisesRegex(ValueError, "Root/c"):
+            m.hose("H3", "Root/a", "Root/c", 4, "mat", start_tangent=(0, 1, 0), end_tangent=(0, 0, 0))
+
 
 if __name__ == "__main__":
     unittest.main()
