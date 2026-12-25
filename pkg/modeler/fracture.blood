@@ -1,0 +1,583 @@
+namespace modeler;
+
+/// Maximum number of Voronoi fracture seeds allowed in a single prefracture call.
+pub const modeler.MAX_FRACTURE_SEEDS: u64 = 256u64
+
+/// Maximum number of radial sides allowed for a convex prism.
+pub const modeler.MAX_PRISM_SIDES: u64 = 1024u64
+
+priv const CLEAVE_EPS: f32 = 1.0e-5f32
+priv const MIN_PLANE_NORMAL_LEN: f32 = 1.0e-7f32
+priv const MIN_SHARD_VOLUME: f32 = 1.0e-9f32
+priv const MIN_FACE_AREA2: f64 = 1.0e-12
+
+@derive(std.Eq, std.Show)
+pub enum modeler.FractureError {
+	InvalidDimensions(str)
+	InvalidPlane(str)
+	InvalidSeeds(str)
+	EmptyCell(str)
+}
+
+pub fn modeler.FractureError.message(err: modeler.FractureError) -> str {
+	match err {
+		.InvalidDimensions(msg) => "fracture: invalid dimensions: ${msg}",
+		.InvalidPlane(msg) => "fracture: invalid clip plane: ${msg}",
+		.InvalidSeeds(msg) => "fracture: invalid seeds: ${msg}",
+		.EmptyCell(msg) => "fracture: empty cell: ${msg}",
+	}
+}
+
+/// Outward-facing counter-clockwise polygon face of a `modeler.ConvexCell`.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct modeler.ConvexFace {
+	pub normal: spatial.Vec3
+	pub verts: Vec<spatial.Vec3>
+}
+
+/// Mutable convex polyhedron represented as outward-facing CCW polygon faces.
+/// Adapted from Bloodshot's `Cleave3D` half-space convex solid builder.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct modeler.ConvexCell {
+	pub faces: Vec<modeler.ConvexFace>
+}
+
+/// One prefractured convex shard emitted by Voronoi clipping.
+/// Both `mesh` and `hull_points` are centered around `centroid` in the shard's local frame.
+@derive(ecs.CanonicalEq, std.Show)
+pub struct modeler.FractureShard {
+	pub mesh: assets.MeshData
+	pub centroid: spatial.Vec3
+	pub volume: f32
+	pub hull_points: Vec<spatial.Vec3>
+}
+
+priv fn is_finite_vec3(v: spatial.Vec3) -> bool {
+	std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn cl_clamp01(x: f32) -> f32 {
+	if !(x > 0.0f32) {
+		0.0f32
+	} else if x > 1.0f32 {
+		1.0f32
+	} else {
+		x
+	}
+}
+
+priv fn cl_snap_dist(d: f32) -> f32 {
+	if std.f32.abs(d) <= CLEAVE_EPS { 0.0f32 } else { d }
+}
+
+priv fn cl_basis(n: spatial.Vec3) -> (spatial.Vec3, spatial.Vec3) {
+	let ref_v = if std.f32.abs(n.y) < 0.9f32 {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else {
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	}
+	let u = ref_v.cross(n).unit()
+	(u, n.cross(u))
+}
+
+priv fn cl_uv(p: spatial.Vec3, n: spatial.Vec3, scale: f32) -> (f32, f32) {
+	let ax = std.f32.abs(n.x)
+	let ay = std.f32.abs(n.y)
+	let az = std.f32.abs(n.z)
+	if ay >= ax && ay >= az {
+		(p.x * scale, p.z * scale)
+	} else if ax >= az {
+		(p.z * scale, p.y * scale)
+	} else {
+		(p.x * scale, p.y * scale)
+	}
+}
+
+priv fn cl_near(a: spatial.Vec3, b: spatial.Vec3, eps: f32) -> bool {
+	a.sub(b).len_sq() <= eps * eps
+}
+
+priv fn cl_push_unique(mut pts: Vec<spatial.Vec3>, p: spatial.Vec3, eps: f32) {
+	for i in 0u64..pts.len() {
+		if cl_near(pts[i], p, eps) {
+			return ()
+		}
+	}
+	pts.push(p)
+}
+
+priv fn cl_push_face(mut faces: Vec<modeler.ConvexFace>, n: spatial.Vec3, quad: [spatial.Vec3; 4]) {
+	let vs: Vec<spatial.Vec3> = [quad[0], quad[1], quad[2], quad[3]]
+	faces.push(modeler.ConvexFace { normal: n, verts: move vs })
+}
+
+priv fn face_area2_along(verts: [spatial.Vec3], n: spatial.Vec3) -> f64 {
+	let m = verts.len()
+	if m < 3u64 {
+		return 0.0
+	}
+	let p0 = verts[0u64]
+	let nx = n.x.to_f64()
+	let ny = n.y.to_f64()
+	let nz = n.z.to_f64()
+	let area2 = 0.0
+	for i in 1u64..(m - 1u64) {
+		let p1 = verts[i]
+		let p2 = verts[i + 1u64]
+		let ax = p1.x.to_f64() - p0.x.to_f64()
+		let ay = p1.y.to_f64() - p0.y.to_f64()
+		let az = p1.z.to_f64() - p0.z.to_f64()
+		let bx = p2.x.to_f64() - p0.x.to_f64()
+		let by = p2.y.to_f64() - p0.y.to_f64()
+		let bz = p2.z.to_f64() - p0.z.to_f64()
+		let cx = ay * bz - az * by
+		let cy = az * bx - ax * bz
+		let cz = ax * by - ay * bx
+		area2 += cx * nx + cy * ny + cz * nz
+	}
+	area2
+}
+
+priv fn cell_volume_and_centroid(c: modeler.ConvexCell) -> (f32, spatial.Vec3) {
+	if c.faces.len() < 4u64 {
+		return (0.0f32, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+	}
+	let has_ref = false
+	let ref_x = 0.0
+	let ref_y = 0.0
+	let ref_z = 0.0
+	for fi in 0u64..c.faces.len() {
+		if !c.faces[fi].verts.is_empty() {
+			let p = c.faces[fi].verts[0u64]
+			ref_x = p.x.to_f64()
+			ref_y = p.y.to_f64()
+			ref_z = p.z.to_f64()
+			has_ref = true
+			break
+		}
+	}
+	if !has_ref {
+		return (0.0f32, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+	}
+
+	let total_v6 = 0.0
+	let wx = 0.0
+	let wy = 0.0
+	let wz = 0.0
+	for fi in 0u64..c.faces.len() {
+		let m = c.faces[fi].verts.len()
+		if m < 3u64 {
+			continue
+		}
+		let v0 = c.faces[fi].verts[0u64]
+		let ax = v0.x.to_f64() - ref_x
+		let ay = v0.y.to_f64() - ref_y
+		let az = v0.z.to_f64() - ref_z
+		for i in 1u64..(m - 1u64) {
+			let v1 = c.faces[fi].verts[i]
+			let v2 = c.faces[fi].verts[i + 1u64]
+			let bx = v1.x.to_f64() - ref_x
+			let by = v1.y.to_f64() - ref_y
+			let bz = v1.z.to_f64() - ref_z
+			let cx = v2.x.to_f64() - ref_x
+			let cy = v2.y.to_f64() - ref_y
+			let cz = v2.z.to_f64() - ref_z
+			let v6 = ax * (by * cz - bz * cy)
+				+ ay * (bz * cx - bx * cz)
+				+ az * (bx * cy - by * cx)
+			total_v6 += v6
+			wx += v6 * (ax + bx + cx)
+			wy += v6 * (ay + by + cy)
+			wz += v6 * (az + bz + cz)
+		}
+	}
+	if !std.f64.is_finite(total_v6) || total_v6 <= 1.0e-18 {
+		return (0.0f32, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+	}
+	let vol = (total_v6 / 6.0).to_f32()
+	let inv4v = 1.0 / (4.0 * total_v6)
+	let ctr = spatial.Vec3.new(
+		(ref_x + wx * inv4v).to_f32(),
+		(ref_y + wy * inv4v).to_f32(),
+		(ref_z + wz * inv4v).to_f32(),
+	)
+	(vol, ctr)
+}
+
+/// Centered axis-aligned box spanning `[-size/2, +size/2]` on each axis.
+pub fn modeler.ConvexCell.box(size: spatial.Vec3) -> modeler.ConvexCell fails { modeler.FractureError } {
+	if !is_finite_vec3(size) {
+		fail modeler.FractureError.InvalidDimensions("box size must be finite")
+	}
+	let min_dim = CLEAVE_EPS * 2.0f32
+	if size.x <= min_dim || size.y <= min_dim || size.z <= min_dim {
+		fail modeler.FractureError.InvalidDimensions("box dimensions must be strictly positive")
+	}
+	let hx = size.x * 0.5f32
+	let hy = size.y * 0.5f32
+	let hz = size.z * 0.5f32
+	let faces: Vec<modeler.ConvexFace> = Vec.with_capacity<modeler.ConvexFace>(6u64)
+	let p000 = spatial.Vec3.new(-hx, -hy, -hz)
+	let p100 = spatial.Vec3.new(hx, -hy, -hz)
+	let p010 = spatial.Vec3.new(-hx, hy, -hz)
+	let p110 = spatial.Vec3.new(hx, hy, -hz)
+	let p001 = spatial.Vec3.new(-hx, -hy, hz)
+	let p101 = spatial.Vec3.new(hx, -hy, hz)
+	let p011 = spatial.Vec3.new(-hx, hy, hz)
+	let p111 = spatial.Vec3.new(hx, hy, hz)
+	cl_push_face(mut faces, spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32), [p001, p101, p111, p011])
+	cl_push_face(mut faces, spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32), [p100, p000, p010, p110])
+	cl_push_face(mut faces, spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), [p101, p100, p110, p111])
+	cl_push_face(mut faces, spatial.Vec3.new(-1.0f32, 0.0f32, 0.0f32), [p000, p001, p011, p010])
+	cl_push_face(mut faces, spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), [p011, p111, p110, p010])
+	cl_push_face(mut faces, spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32), [p000, p100, p101, p001])
+	modeler.ConvexCell { faces: move faces }
+}
+
+/// Centered regular `sides`-gon prism about Y spanning `[-height/2, +height/2]` (`sides >= 3`).
+pub fn modeler.ConvexCell.prism(radius: f32, height: f32, sides: u64) -> modeler.ConvexCell fails { modeler.FractureError } {
+	if !std.f32.is_finite(radius) || !std.f32.is_finite(height) {
+		fail modeler.FractureError.InvalidDimensions("prism radius and height must be finite")
+	}
+	if radius <= CLEAVE_EPS || height <= CLEAVE_EPS * 2.0f32 {
+		fail modeler.FractureError.InvalidDimensions("prism radius and height must be strictly positive")
+	}
+	if sides < 3u64 || sides > modeler.MAX_PRISM_SIDES {
+		fail modeler.FractureError.InvalidDimensions("prism sides must be in [3, MAX_PRISM_SIDES]")
+	}
+	let hy = height * 0.5f32
+	let faces: Vec<modeler.ConvexFace> = Vec.with_capacity<modeler.ConvexFace>(sides + 2u64)
+	let bot: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(sides)
+	let top: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(sides)
+	let inv = std.f32.TAU / sides.to_f32()
+	for i in 0u64..sides {
+		let a = i.to_f32() * inv
+		let x = radius * std.f32.cos(a)
+		let z = -radius * std.f32.sin(a)
+		bot.push(spatial.Vec3.new(x, -hy, z))
+		top.push(spatial.Vec3.new(x, hy, z))
+	}
+	for i in 0u64..sides {
+		let j = (i + 1u64) % sides
+		let b0 = bot[i]
+		let b1 = bot[j]
+		let t1 = top[j]
+		let t0 = top[i]
+		let n = b1.sub(b0).cross(t0.sub(b0)).unit()
+		cl_push_face(mut faces, n, [b0, b1, t1, t0])
+	}
+	let top_face: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(sides)
+	let bot_face: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(sides)
+	for i in 0u64..sides {
+		top_face.push(top[i])
+		bot_face.push(bot[sides - 1u64 - i])
+	}
+	faces.push(modeler.ConvexFace { normal: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), verts: move top_face })
+	faces.push(modeler.ConvexFace { normal: spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32), verts: move bot_face })
+	modeler.ConvexCell { faces: move faces }
+}
+
+/// Clips `c` against a half-space, keeping points where `dot(p, unit(normal)) <= offset`,
+/// and caps the newly exposed flat cleavage plane.
+pub fn modeler.ConvexCell.clip(mut c: modeler.ConvexCell, normal: spatial.Vec3, offset: f32) fails { modeler.FractureError } {
+	if !is_finite_vec3(normal) || !std.f32.is_finite(offset) {
+		fail modeler.FractureError.InvalidPlane("clip plane normal and offset must be finite")
+	}
+	let len = normal.len()
+	if !std.f32.is_finite(len) || len < MIN_PLANE_NORMAL_LEN {
+		fail modeler.FractureError.InvalidPlane("clip plane normal must have non-zero length")
+	}
+	if c.faces.is_empty() {
+		return ()
+	}
+	let n = normal.unit()
+	let next_faces: Vec<modeler.ConvexFace> = Vec.with_capacity<modeler.ConvexFace>(c.faces.len() + 1u64)
+	let cap: Vec<spatial.Vec3> = []
+	let any_cut = false
+	let dedup_eps = CLEAVE_EPS * 4.0f32
+
+	for fi in 0u64..c.faces.len() {
+		let fn_n = c.faces[fi].normal
+		let m = c.faces[fi].verts.len()
+		if m < 3u64 {
+			continue
+		}
+		let out: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(m + 1u64)
+		let prev = c.faces[fi].verts[m - 1u64]
+		let d_prev = cl_snap_dist(prev.dot(n) - offset)
+		for i in 0u64..m {
+			let cur = c.faces[fi].verts[i]
+			let d_cur = cl_snap_dist(cur.dot(n) - offset)
+			let prev_out = d_prev > 0.0f32
+			let cur_out = d_cur > 0.0f32
+			if prev_out || cur_out {
+				any_cut = true
+			}
+			// Only intersect strictly opposite sides; on-plane vertices (d == 0)
+			// are emitted directly without extrapolating t outside [0, 1].
+			if prev_out != cur_out && d_prev != 0.0f32 && d_cur != 0.0f32 {
+				let t = cl_clamp01(d_prev / (d_prev - d_cur))
+				let hit = prev.add(cur.sub(prev).scale(t))
+				cl_push_unique(mut out, hit, dedup_eps)
+				cl_push_unique(mut cap, hit, dedup_eps)
+			}
+			if !cur_out {
+				cl_push_unique(mut out, cur, dedup_eps)
+				if d_cur == 0.0f32 {
+					cl_push_unique(mut cap, cur, dedup_eps)
+				}
+			}
+			prev = cur
+			d_prev = d_cur
+		}
+		if out.len() >= 3u64 && face_area2_along(out.view_of(), fn_n) > MIN_FACE_AREA2 {
+			next_faces.push(modeler.ConvexFace { normal: fn_n, verts: move out })
+		}
+	}
+
+	if any_cut && cap.len() >= 3u64 {
+		let ctr = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		for i in 0u64..cap.len() {
+			ctr = ctr.add(cap[i])
+		}
+		ctr = ctr.scale(1.0f32 / cap.len().to_f32())
+		let (bu, bv) = cl_basis(n)
+		let ang: Vec<f32> = Vec.with_capacity<f32>(cap.len())
+		for i in 0u64..cap.len() {
+			let r = cap[i].sub(ctr)
+			ang.push(std.f32.atan2(r.dot(bv), r.dot(bu)))
+		}
+		// Insertion sort into CCW order around `n`.
+		for i in 1u64..cap.len() {
+			let kp = cap[i]
+			let ka = ang[i]
+			let j = i
+			while j > 0u64 && ang[j - 1u64] > ka {
+				cap[j] = cap[j - 1u64]
+				ang[j] = ang[j - 1u64]
+				j -= 1u64
+			}
+			cap[j] = kp
+			ang[j] = ka
+		}
+		if face_area2_along(cap.view_of(), n) > MIN_FACE_AREA2 {
+			next_faces.push(modeler.ConvexFace { normal: n, verts: move cap })
+		}
+	}
+
+	if next_faces.len() < 4u64 {
+		next_faces.clear()
+	}
+	c.faces = move next_faces
+}
+
+/// Returns a copy of `c` with every vertex shifted by `offset`.
+pub fn modeler.ConvexCell.translated(c: modeler.ConvexCell, offset: spatial.Vec3) -> modeler.ConvexCell {
+	let faces: Vec<modeler.ConvexFace> = Vec.with_capacity<modeler.ConvexFace>(c.faces.len())
+	for fi in 0u64..c.faces.len() {
+		let m = c.faces[fi].verts.len()
+		let verts: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(m)
+		for i in 0u64..m {
+			verts.push(c.faces[fi].verts[i].add(offset))
+		}
+		faces.push(modeler.ConvexFace { normal: c.faces[fi].normal, verts: move verts })
+	}
+	modeler.ConvexCell { faces: move faces }
+}
+
+/// Exact volume of the closed convex cell (0 if empty or degenerate).
+pub fn modeler.ConvexCell.volume(c: modeler.ConvexCell) -> f32 {
+	let (vol, _) = cell_volume_and_centroid(c)
+	vol
+}
+
+/// Volume-weighted centroid of the closed convex cell.
+pub fn modeler.ConvexCell.centroid(c: modeler.ConvexCell) -> spatial.Vec3 {
+	let (_, ctr) = cell_volume_and_centroid(c)
+	ctr
+}
+
+/// Emits an `assets.MeshData` with hard per-face outward normals and dominant-axis triplanar UVs.
+pub fn modeler.ConvexCell.to_mesh_data(c: modeler.ConvexCell, uv_scale: f32) -> assets.MeshData {
+	let scale = if std.f32.is_finite(uv_scale) { uv_scale } else { 1.0f32 }
+	let vertices: Vec<assets.Vertex3D> = []
+	let indices: Vec<u32> = []
+	for fi in 0u64..c.faces.len() {
+		let n = c.faces[fi].normal.unit()
+		let m = c.faces[fi].verts.len()
+		if m < 3u64 {
+			continue
+		}
+		let base = vertices.len().to_u32()
+		for i in 0u64..m {
+			let p = c.faces[fi].verts[i]
+			let (u, v) = cl_uv(p, n, scale)
+			vertices.push(assets.Vertex3D {
+				px: p.x, py: p.y, pz: p.z,
+				nx: n.x, ny: n.y, nz: n.z,
+				u: u, v: v,
+			})
+		}
+		for i in 1u64..(m - 1u64) {
+			indices.push(base)
+			indices.push(base + i.to_u32())
+			indices.push(base + (i + 1u64).to_u32())
+		}
+	}
+	assets.MeshData { vertices: move vertices, indices: move indices }
+}
+
+/// Extracts the deduplicated convex vertex cloud ready for `physics3d.ConvexHull3D.from_points`.
+pub fn modeler.ConvexCell.hull_points(c: modeler.ConvexCell) -> Vec<spatial.Vec3> {
+	let pts: Vec<spatial.Vec3> = []
+	let dedup_eps = CLEAVE_EPS * 4.0f32
+	for fi in 0u64..c.faces.len() {
+		let m = c.faces[fi].verts.len()
+		for i in 0u64..m {
+			cl_push_unique(mut pts, c.faces[fi].verts[i], dedup_eps)
+		}
+	}
+	pts
+}
+
+/// Prefractures a convex cell into Voronoi shards by clipping against perpendicular bisector
+/// planes between every pair of distinct seeds.
+pub fn modeler.prefracture_voronoi(
+	cell: modeler.ConvexCell,
+	seeds: [spatial.Vec3],
+) -> Vec<modeler.FractureShard> fails { modeler.FractureError } {
+	if seeds.len() == 0u64 {
+		fail modeler.FractureError.InvalidSeeds("seeds must not be empty")
+	}
+	if seeds.len() > modeler.MAX_FRACTURE_SEEDS {
+		fail modeler.FractureError.InvalidSeeds("seed count exceeds MAX_FRACTURE_SEEDS")
+	}
+	for i in 0u64..seeds.len() {
+		if !is_finite_vec3(seeds[i]) {
+			fail modeler.FractureError.InvalidSeeds("seed coordinates must be finite")
+		}
+	}
+	for i in 0u64..seeds.len() {
+		for j in (i + 1u64)..seeds.len() {
+			let d = seeds[j].sub(seeds[i]).len()
+			if !std.f32.is_finite(d) || d < CLEAVE_EPS {
+				fail modeler.FractureError.InvalidSeeds("seeds must be distinct and separated")
+			}
+		}
+	}
+	let (base_vol, _) = cell_volume_and_centroid(cell)
+	if cell.faces.len() < 4u64 || base_vol <= MIN_SHARD_VOLUME {
+		fail modeler.FractureError.EmptyCell("input convex cell has no positive volume")
+	}
+
+	let shards: Vec<modeler.FractureShard> = Vec.with_capacity<modeler.FractureShard>(seeds.len())
+	for i in 0u64..seeds.len() {
+		let si = seeds[i]
+		let shard_cell = cell.clone()
+		for j in 0u64..seeds.len() {
+			if i == j {
+				continue
+			}
+			let sj = seeds[j]
+			let diff = sj.sub(si)
+			let n = diff.unit()
+			let mid = si.add(diff.scale(0.5f32))
+			let offset = mid.dot(n)
+			shard_cell.clip(n, offset)?
+			if shard_cell.faces.is_empty() {
+				break
+			}
+		}
+		if shard_cell.faces.len() < 4u64 {
+			continue
+		}
+		let (vol, ctr) = cell_volume_and_centroid(shard_cell)
+		if vol <= MIN_SHARD_VOLUME || !is_finite_vec3(ctr) {
+			continue
+		}
+		let local_cell = shard_cell.translated(ctr.scale(-1.0f32))
+		let hull = local_cell.hull_points()
+		if hull.len() < 4u64 {
+			continue
+		}
+		let mesh = local_cell.to_mesh_data(1.0f32)
+		if mesh.indices.is_empty() {
+			continue
+		}
+		shards.push(modeler.FractureShard {
+			mesh: move mesh,
+			centroid: ctr,
+			volume: vol,
+			hull_points: move hull,
+		})
+	}
+	shards
+}
+
+priv fn splitmix64_next(mut state: u64) -> u64 {
+	state = std.u64.wrapping_add(state, 0x9E37_79B9_7F4A_7C15u64)
+	let z = state
+	z = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xBF58_476D_1CE4_E5B9u64)
+	z = std.u64.wrapping_mul(z ^ (z >> 27u64), 0x94D0_49BB_1331_11EBu64)
+	z ^ (z >> 31u64)
+}
+
+priv fn rng_signed_unit(mut state: u64) -> f32 {
+	let bits = splitmix64_next(mut state) >> 40u64
+	(bits.to_f32() / 16777215.0f32) * 2.0f32 - 1.0f32
+}
+
+/// Deterministically prefractures an axis-aligned box with `half_extents` into up to `shard_count`
+/// Voronoi shards driven by `seed`.
+pub fn modeler.prefracture_box_seeded(
+	half_extents: spatial.Vec3,
+	shard_count: u64,
+	seed: u64,
+) -> Vec<modeler.FractureShard> fails { modeler.FractureError } {
+	if !is_finite_vec3(half_extents) {
+		fail modeler.FractureError.InvalidDimensions("half_extents must be finite")
+	}
+	if half_extents.x <= CLEAVE_EPS || half_extents.y <= CLEAVE_EPS || half_extents.z <= CLEAVE_EPS {
+		fail modeler.FractureError.InvalidDimensions("half_extents must be strictly positive")
+	}
+	let full_size = half_extents.scale(2.0f32)
+	if !is_finite_vec3(full_size) {
+		fail modeler.FractureError.InvalidDimensions("box size overflows finite range")
+	}
+	if shard_count == 0u64 {
+		fail modeler.FractureError.InvalidSeeds("shard_count must be at least 1")
+	}
+	if shard_count > modeler.MAX_FRACTURE_SEEDS {
+		fail modeler.FractureError.InvalidSeeds("shard_count exceeds MAX_FRACTURE_SEEDS")
+	}
+
+	let cell = modeler.ConvexCell.box(full_size)?
+	let rng = seed ^ 0xA076_1D64_78BD_642Fu64
+	let min_h = std.f32.min(half_extents.x, std.f32.min(half_extents.y, half_extents.z))
+	let min_sep = std.f32.max(CLEAVE_EPS * 4.0f32, min_h * 1.0e-3f32)
+	let seeds: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(shard_count)
+
+	for i in 0u64..shard_count {
+		let chosen = for _ in 0u64..32u64 {
+			let rx = rng_signed_unit(mut rng) * half_extents.x * 0.85f32
+			let ry = rng_signed_unit(mut rng) * half_extents.y * 0.85f32
+			let rz = rng_signed_unit(mut rng) * half_extents.z * 0.85f32
+			let cand = spatial.Vec3.new(rx, ry, rz)
+			let too_close = for k in 0u64..seeds.len() {
+				if cl_near(seeds[k], cand, min_sep) {
+					break true
+				}
+			} else {
+				false
+			}
+			if !too_close {
+				break cand
+			}
+		} else {
+			let t = ((i.to_f32() + 0.5f32) / shard_count.to_f32()) * 2.0f32 - 1.0f32
+			spatial.Vec3.new(t * half_extents.x * 0.85f32, 0.0f32, 0.0f32)
+		}
+		seeds.push(chosen)
+	}
+	modeler.prefracture_voronoi(cell, seeds.view_of())?
+}
