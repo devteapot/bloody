@@ -92,6 +92,12 @@ pub struct camera.CameraBrain {
 	pub damped_fov_y: f32 = 0.9f32
 	pub damped_near_z: f32 = 0.1f32
 	pub damped_far_z: f32 = 500.0f32
+	pub last_heading_x: f64 = 0.0
+	pub last_heading_z: f64 = -1.0
+	pub blend_slerp_up: bool = false
+	pub blend_start_q: spatial.Quat
+	pub blend_end_q: spatial.Quat
+	pub blend_last_q: spatial.Quat
 	pub impulses: Vec<camera.CameraImpulse>
 }
 
@@ -177,33 +183,55 @@ priv fn clamp_fov_y(fov_y: f32) -> f32 {
 	}
 }
 
-priv fn camera_up_for_world_look(pos: spatial.WorldPos, target: spatial.WorldPos) -> spatial.Vec3 {
+priv fn sanitize_heading(hx: f64, hz: f64) -> (f64, f64) {
+	if !std.f64.is_finite(hx) || !std.f64.is_finite(hz) {
+		return (0.0, -1.0)
+	}
+	let len_sq = hx * hx + hz * hz
+	if !std.f64.is_finite(len_sq) || len_sq <= 1.0e-24 {
+		return (0.0, -1.0)
+	}
+	let inv = 1.0 / std.f64.sqrt(len_sq)
+	(hx * inv, hz * inv)
+}
+
+priv fn world_look_dir(pos: spatial.WorldPos, target: spatial.WorldPos) -> Option<(f64, f64, f64)> {
 	let dx = target.x - pos.x
 	let dy = target.y - pos.y
 	let dz = target.z - pos.z
 	if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || !std.f64.is_finite(dz) {
-		return spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+		return .None
 	}
 	let max_abs = std.f64.max(std.f64.abs(dx), std.f64.max(std.f64.abs(dy), std.f64.abs(dz)))
 	if max_abs <= 0.001 && (dx * dx + dy * dy + dz * dz) <= 0.000001 {
-		return spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+		return .None
 	}
 	let nx = dx / max_abs
 	let ny = dy / max_abs
 	let nz = dz / max_abs
 	let inv_len = 1.0 / std.f64.sqrt(nx * nx + ny * ny + nz * nz)
-	let fx = nx * inv_len
-	let fy = ny * inv_len
-	let fz = nz * inv_len
-	let ay = std.f64.abs(fy)
-	if ay <= 0.8 {
-		return spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	.Some((nx * inv_len, ny * inv_len, nz * inv_len))
+}
+
+priv fn camera_up_for_world_look_with_heading(
+	pos: spatial.WorldPos,
+	target: spatial.WorldPos,
+	fallback_hx: f64,
+	fallback_hz: f64,
+) -> (spatial.Vec3, f64, f64) {
+	let (fb_x, fb_z) = sanitize_heading(fallback_hx, fallback_hz)
+	let .Some((fx, fy, fz)) = world_look_dir(pos, target) else {
+		return (spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), fb_x, fb_z)
 	}
 	let h_len = std.f64.sqrt(fx * fx + fz * fz)
 	let (dir_x, dir_z): (f64, f64) = if h_len > 1.0e-12 {
 		(fx / h_len, fz / h_len)
 	} else {
-		(0.0, -1.0)
+		(fb_x, fb_z)
+	}
+	let ay = std.f64.abs(fy)
+	if ay <= 0.8 {
+		return (spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), dir_x, dir_z)
 	}
 	let (uh_x, uh_z): (f64, f64) = if fy > 0.0 {
 		(-dir_x, -dir_z)
@@ -211,14 +239,106 @@ priv fn camera_up_for_world_look(pos: spatial.WorldPos, target: spatial.WorldPos
 		(dir_x, dir_z)
 	}
 	if ay >= 0.95 {
-		return spatial.Vec3.new(uh_x.to_f32(), 0.0f32, uh_z.to_f32())
+		return (spatial.Vec3.new(uh_x.to_f32(), 0.0f32, uh_z.to_f32()), dir_x, dir_z)
 	}
 	let t = smoothstep01(((ay - 0.8) / 0.15).to_f32()).to_f64()
 	let ux = t * uh_x
 	let uy = 1.0 - t
 	let uz = t * uh_z
 	let u_inv = 1.0 / std.f64.sqrt(ux * ux + uy * uy + uz * uz)
-	spatial.Vec3.new((ux * u_inv).to_f32(), (uy * u_inv).to_f32(), (uz * u_inv).to_f32())
+	(spatial.Vec3.new((ux * u_inv).to_f32(), (uy * u_inv).to_f32(), (uz * u_inv).to_f32()), dir_x, dir_z)
+}
+
+priv fn camera_up_for_world_look(pos: spatial.WorldPos, target: spatial.WorldPos) -> spatial.Vec3 {
+	let (up, _, _) = camera_up_for_world_look_with_heading(pos, target, 0.0, -1.0)
+	up
+}
+
+priv fn quat_is_finite(q: spatial.Quat) -> bool {
+	std.f32.is_finite(q.x)
+		&& std.f32.is_finite(q.y)
+		&& std.f32.is_finite(q.z)
+		&& std.f32.is_finite(q.w)
+		&& q.len_sq() > 0.000001f32
+}
+
+priv fn quat_neg(q: spatial.Quat) -> spatial.Quat {
+	spatial.Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+}
+
+priv fn slerp_aligned(a: spatial.Quat, b: spatial.Quat, t: f32) -> spatial.Quat {
+	let qa = a.normalize()
+	let qb = b.normalize()
+	let d = std.f32.clamp(qa.dot(qb), -1.0f32, 1.0f32)
+	if d > 0.9995f32 {
+		return spatial.Quat {
+			x: qa.x + (qb.x - qa.x) * t,
+			y: qa.y + (qb.y - qa.y) * t,
+			z: qa.z + (qb.z - qa.z) * t,
+			w: qa.w + (qb.w - qa.w) * t,
+		}.normalize()
+	}
+	if d < -0.9995f32 {
+		return qa.slerp(qb, t)
+	}
+	let theta = std.f32.acos(d)
+	let sin_theta = std.f32.sin(theta)
+	if std.f32.abs(sin_theta) <= 0.000001f32 {
+		return qa
+	}
+	let w0 = std.f32.sin((1.0f32 - t) * theta) / sin_theta
+	let w1 = std.f32.sin(t * theta) / sin_theta
+	spatial.Quat {
+		x: qa.x * w0 + qb.x * w1,
+		y: qa.y * w0 + qb.y * w1,
+		z: qa.z * w0 + qb.z * w1,
+		w: qa.w * w0 + qb.w * w1,
+	}.normalize()
+}
+
+priv fn camera_basis_quat(
+	pos: spatial.WorldPos,
+	target: spatial.WorldPos,
+	up: spatial.Vec3,
+) -> Option<spatial.Quat> {
+	let .Some((fx, fy, fz)) = world_look_dir(pos, target) else {
+		return .None
+	}
+	let f = spatial.Vec3.new(fx.to_f32(), fy.to_f32(), fz.to_f32()).normalize()
+	let (r, u, fwd) = spatial.camera_basis_rh(
+		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		f,
+		up,
+	)
+	let mat = spatial.Mat4 {
+		m: [
+			r.x, r.y, r.z, 0.0f32,
+			u.x, u.y, u.z, 0.0f32,
+			-fwd.x, -fwd.y, -fwd.z, 0.0f32,
+			0.0f32, 0.0f32, 0.0f32, 1.0f32,
+		],
+	}
+	.Some(spatial.Quat.from_mat4(mat))
+}
+
+priv fn up_from_slerp_quat(
+	q: spatial.Quat,
+	pos: spatial.WorldPos,
+	target: spatial.WorldPos,
+) -> spatial.Vec3 {
+	let r_s = q.rotate_vec3(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)).normalize()
+	let u_s = q.rotate_vec3(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)).normalize()
+	let .Some((fx, fy, fz)) = world_look_dir(pos, target) else {
+		return u_s
+	}
+	let f = spatial.Vec3.new(fx.to_f32(), fy.to_f32(), fz.to_f32()).normalize()
+	if std.f32.abs(f.dot(r_s)) < 0.99f32 {
+		let projected_up = r_s.cross(f).normalize()
+		if projected_up.len_sq() > 0.000001f32 {
+			return projected_up
+		}
+	}
+	u_s
 }
 
 priv fn impulse_is_valid(imp: camera.CameraImpulse) -> bool {
@@ -235,6 +355,7 @@ priv fn impulse_is_valid(imp: camera.CameraImpulse) -> bool {
 pub fn camera.CameraBrain.new(blend_duration: f32) -> camera.CameraBrain {
 	let zero = spatial.WorldPos.new(0.0, 0.0, 0.0)
 	let dur = if std.f32.is_finite(blend_duration) && blend_duration >= 0.0f32 { blend_duration } else { 0.0f32 }
+	let id_q = spatial.Quat.identity()
 	camera.CameraBrain {
 		current_entity: ecs.ENTITY_INVALID,
 		prev_entity: ecs.ENTITY_INVALID,
@@ -245,6 +366,12 @@ pub fn camera.CameraBrain.new(blend_duration: f32) -> camera.CameraBrain {
 		prev_target: zero,
 		damped_pos: zero,
 		damped_target: zero,
+		last_heading_x: 0.0,
+		last_heading_z: -1.0,
+		blend_slerp_up: false,
+		blend_start_q: id_q,
+		blend_end_q: id_q,
+		blend_last_q: id_q,
 		impulses: [],
 	}
 }
@@ -392,6 +519,16 @@ pub fn camera.step_brain(
 	if !std.f32.is_finite(brain.prev_far_z) {
 		brain.prev_far_z = brain.damped_far_z
 	}
+	let (shx, shz) = sanitize_heading(brain.last_heading_x, brain.last_heading_z)
+	brain.last_heading_x = shx
+	brain.last_heading_z = shz
+	if brain.blend_slerp_up
+		&& (!quat_is_finite(brain.blend_start_q)
+			|| !quat_is_finite(brain.blend_end_q)
+			|| !quat_is_finite(brain.blend_last_q))
+	{
+		brain.blend_slerp_up = false
+	}
 
 	let desired_pos = if world_pos_is_finite(raw_pos) {
 		raw_pos
@@ -443,11 +580,30 @@ pub fn camera.step_brain(
 		brain.damped_near_z = desired_near
 		brain.damped_far_z = desired_far
 		brain.blend_progress = 1.0f32
+		brain.blend_slerp_up = false
 		brain.initialized = true
 	} else if active_ent != brain.current_entity {
 		let cur_w = smoothstep01(brain.blend_progress)
-		brain.prev_pos = lerp_world_pos(brain.prev_pos, brain.damped_pos, cur_w.to_f64())
-		brain.prev_target = lerp_world_pos(brain.prev_target, brain.damped_target, cur_w.to_f64())
+		let start_pos = lerp_world_pos(brain.prev_pos, brain.damped_pos, cur_w.to_f64())
+		let start_target = lerp_world_pos(brain.prev_target, brain.damped_target, cur_w.to_f64())
+		let start_up = if brain.blend_slerp_up && brain.blend_progress < 1.0f32 {
+			up_from_slerp_quat(brain.blend_last_q, start_pos, start_target)
+		} else {
+			let (u0, _, _) = camera_up_for_world_look_with_heading(
+				start_pos,
+				start_target,
+				brain.last_heading_x,
+				brain.last_heading_z,
+			)
+			u0
+		}
+		let start_is_steep = if world_look_dir(start_pos, start_target) is .Some((_, sy, _)) {
+			std.f64.abs(sy) > 0.8
+		} else {
+			false
+		}
+		brain.prev_pos = start_pos
+		brain.prev_target = start_target
 		brain.prev_fov_y = std.f32.lerp(brain.prev_fov_y, brain.damped_fov_y, cur_w)
 		brain.prev_near_z = std.f32.lerp(brain.prev_near_z, brain.damped_near_z, cur_w)
 		brain.prev_far_z = std.f32.lerp(brain.prev_far_z, brain.damped_far_z, cur_w)
@@ -458,7 +614,34 @@ pub fn camera.step_brain(
 		brain.damped_fov_y = desired_fov
 		brain.damped_near_z = desired_near
 		brain.damped_far_z = desired_far
-		brain.blend_progress = if brain.blend_duration > 0.0001f32 { 0.0f32 } else { 1.0f32 }
+		if brain.blend_duration > 0.0001f32 {
+			brain.blend_progress = 0.0f32
+			let need_slerp = start_is_steep || (brain.blend_slerp_up && cur_w < 1.0f32)
+			if need_slerp {
+				let (end_up, _, _) = camera_up_for_world_look_with_heading(
+					desired_pos,
+					desired_target,
+					brain.last_heading_x,
+					brain.last_heading_z,
+				)
+				if camera_basis_quat(start_pos, start_target, start_up) is .Some(q0)
+					&& camera_basis_quat(desired_pos, desired_target, end_up) is .Some(q1_raw)
+				{
+					let q1 = if q0.dot(q1_raw) < 0.0f32 { quat_neg(q1_raw) } else { q1_raw }
+					brain.blend_slerp_up = true
+					brain.blend_start_q = q0
+					brain.blend_end_q = q1
+					brain.blend_last_q = q0
+				} else {
+					brain.blend_slerp_up = false
+				}
+			} else {
+				brain.blend_slerp_up = false
+			}
+		} else {
+			brain.blend_progress = 1.0f32
+			brain.blend_slerp_up = false
+		}
 	} else {
 		let damp = vcams.damping[row]
 		let alpha = if !std.f32.is_finite(damp) || damp <= 0.0f32 {
@@ -546,10 +729,47 @@ pub fn camera.step_brain(
 	if degenerate_view {
 		rel_eye = spatial.Vec3.new(rel_eye.x, rel_eye.y, rel_eye.z + 0.1f32)
 	}
+	if brain.blend_progress >= 1.0f32 {
+		brain.blend_slerp_up = false
+	}
 	let up = if degenerate_view {
 		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else if brain.blend_slerp_up {
+		let (end_up, _, _) = camera_up_for_world_look_with_heading(
+			brain.damped_pos,
+			brain.damped_target,
+			brain.last_heading_x,
+			brain.last_heading_z,
+		)
+		if camera_basis_quat(brain.damped_pos, brain.damped_target, end_up) is .Some(q1_raw) {
+			let q1 = if brain.blend_end_q.dot(q1_raw) < 0.0f32 { quat_neg(q1_raw) } else { q1_raw }
+			brain.blend_end_q = q1
+			let q_cur = slerp_aligned(brain.blend_start_q, q1, w)
+			brain.blend_last_q = q_cur
+			up_from_slerp_quat(q_cur, final_pos, final_target)
+		} else {
+			brain.blend_slerp_up = false
+			let (u, hx, hz) = camera_up_for_world_look_with_heading(
+				final_pos,
+				final_target,
+				brain.last_heading_x,
+				brain.last_heading_z,
+			)
+			brain.last_heading_x = hx
+			brain.last_heading_z = hz
+			u
+		}
 	} else {
-		camera_up_for_world_look(final_pos, final_target)
+		brain.blend_slerp_up = false
+		let (u, hx, hz) = camera_up_for_world_look_with_heading(
+			final_pos,
+			final_target,
+			brain.last_heading_x,
+			brain.last_heading_z,
+		)
+		brain.last_heading_x = hx
+		brain.last_heading_z = hz
+		u
 	}
 	let (clamped_near, clamped_far) = clamp_near_far(final_near, final_far)
 
