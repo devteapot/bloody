@@ -1,0 +1,209 @@
+namespace audio_native;
+
+priv fn make_stereo_sine(sample_rate_hz: u32, frames: u64, freq_hz: f64, amp: f64) -> Vec<f32> {
+	let out = Vec.with_capacity<f32>(frames * 2u64)
+	let sr = sample_rate_hz.to_f64()
+	for fi in 0u64..frames {
+		let s = (std.f64.sin(std.f64.TAU * freq_hz * fi.to_f64() / sr) * amp).to_f32()
+		out.push(s)
+		out.push(s)
+	}
+	out
+}
+
+test "calibrated -18 dBFS 1 kHz stereo sine passes BS.1770-4 loudness gate and reports violations when out of range" {
+	let sr = 48000u32
+	let frames = 48000u64 // 1.0 s
+	let amp = std.f64.pow(10.0, -18.0 / 20.0)
+	let stereo = make_stereo_sine(sr, frames, 1000.0, amp)
+
+	let gate = audio_native.LoudnessGate {
+		min_lufs: -20.0f32,
+		max_lufs: -16.0f32,
+		max_true_peak_dbtp: -15.0f32,
+		max_clipped_samples: 0u64,
+	}
+	let rep = audio_native.audit_pcm_loudness(stereo.view_of(), sr, 2u16, gate)?
+	assert(rep.passed)
+	assert(!rep.is_silent)
+	assert(rep.frames == frames)
+	assert(rep.clipped_samples == 0u64)
+	assert(rep.violations.len() == 0u64)
+	assert(std.f32.abs(rep.integrated_lufs - (-18.0f32)) < 0.35f32)
+	assert(std.f32.abs(rep.true_peak_dbtp - (-18.0f32)) < 0.2f32)
+
+	// Mono dual-upmix matches stereo loudness closely.
+	let mono = Vec.with_capacity<f32>(frames)
+	for fi in 0u64..frames {
+		mono.push(stereo[fi * 2u64])
+	}
+	let mono_rep = audio_native.audit_pcm_loudness(mono.view_of(), sr, 1u16, gate)?
+	assert(mono_rep.passed)
+	assert(std.f32.abs(mono_rep.integrated_lufs - rep.integrated_lufs) < 0.01f32)
+
+	// Tighter gates catch both TooLoud and TooQuiet cleanly.
+	let too_quiet_gate = audio_native.LoudnessGate {
+		min_lufs: -14.0f32,
+		max_lufs: -10.0f32,
+		max_true_peak_dbtp: -1.0f32,
+		max_clipped_samples: 0u64,
+	}
+	let quiet_rep = audio_native.audit_pcm_loudness(stereo.view_of(), sr, 2u16, too_quiet_gate)?
+	assert(!quiet_rep.passed)
+	assert(quiet_rep.violations.len() == 1u64)
+	assert(quiet_rep.violations[0u64] is .TooQuiet { .. })
+
+	let too_loud_gate = audio_native.LoudnessGate {
+		min_lufs: -30.0f32,
+		max_lufs: -22.0f32,
+		max_true_peak_dbtp: -1.0f32,
+		max_clipped_samples: 0u64,
+	}
+	let loud_rep = audio_native.audit_pcm_loudness(stereo.view_of(), sr, 2u16, too_loud_gate)?
+	assert(!loud_rep.passed)
+	assert(loud_rep.violations.len() == 1u64)
+	assert(loud_rep.violations[0u64] is .TooLoud { .. })
+}
+
+test "silent and empty PCM buffers report silent floor cleanly without non-finite outputs" {
+	let gate = audio_native.LoudnessGate {
+		min_lufs: -24.0f32,
+		max_lufs: -14.0f32,
+		max_true_peak_dbtp: -1.0f32,
+		max_clipped_samples: 0u64,
+	}
+	let silence: Vec<f32> = Vec.filled(24000u64 * 2u64, 0.0f32)
+	let rep = audio_native.audit_pcm_loudness(silence.view_of(), 48000u32, 2u16, gate)?
+	assert(rep.is_silent)
+	assert(!rep.passed)
+	assert(rep.integrated_lufs.is_finite())
+	assert(rep.true_peak_dbtp.is_finite())
+	assert(rep.integrated_lufs == audio_native.LOUDNESS_SILENT_FLOOR_DB)
+	assert(rep.true_peak_dbtp == audio_native.LOUDNESS_SILENT_FLOOR_DB)
+	assert(rep.clipped_samples == 0u64)
+	assert(rep.violations.len() == 1u64)
+	assert(rep.violations[0u64] is .TooQuiet { .. })
+
+	let empty: Vec<f32> = []
+	let empty_rep = audio_native.audit_pcm_loudness(empty.view_of(), 48000u32, 2u16, gate)?
+	assert(empty_rep.is_silent)
+	assert(!empty_rep.passed)
+	assert(empty_rep.frames == 0u64)
+	assert(empty_rep.integrated_lufs == audio_native.LOUDNESS_SILENT_FLOOR_DB)
+}
+
+test "clipped waveform fails max_clipped_samples and max_true_peak_dbtp and rejects corrupt inputs" {
+	let sr = 48000u32
+	let frames = 24000u64
+	let clipped = make_stereo_sine(sr, frames, 1000.0, 0.25)
+	// Inject 4 stereo samples (2 frames) at >= 1.0 full scale.
+	clipped[4000u64] = 1.0f32
+	clipped[4001u64] = -1.05f32
+	clipped[8000u64] = 1.15f32
+	clipped[8001u64] = 1.0f32
+
+	let gate = audio_native.LoudnessGate {
+		min_lufs: -30.0f32,
+		max_lufs: 0.0f32,
+		max_true_peak_dbtp: -1.0f32,
+		max_clipped_samples: 0u64,
+	}
+	let rep = audio_native.audit_pcm_loudness(clipped.view_of(), sr, 2u16, gate)?
+	assert(!rep.passed)
+	assert(rep.clipped_samples == 4u64)
+	assert(rep.true_peak_dbtp > 0.0f32)
+
+	let saw_tp = false
+	let saw_clip = false
+	for i in 0u64..rep.violations.len() {
+		match rep.violations[i] {
+			.TruePeakExceeded { .. } => { saw_tp = true }
+			.ClippedSamplesExceeded { clipped_samples, max_clipped_samples } => {
+				assert(clipped_samples == 4u64 && max_clipped_samples == 0u64)
+				saw_clip = true
+			}
+			_ => {}
+		}
+	}
+	assert(saw_tp && saw_clip)
+
+	// Mono clipped samples are not double-counted when upmixed for BS.1770-4 metering.
+	let mono_clipped: Vec<f32> = Vec.filled(4800u64, 0.1f32)
+	mono_clipped[100u64] = 1.0f32
+	mono_clipped[200u64] = -1.2f32
+	let mono_rep = audio_native.audit_pcm_loudness(mono_clipped.view_of(), sr, 1u16, gate)?
+	assert(mono_rep.clipped_samples == 2u64)
+
+	// Input and gate validation errors.
+	let bad_gate = audio_native.LoudnessGate { min_lufs: -10.0f32, max_lufs: -20.0f32 }
+	assert((try audio_native.audit_pcm_loudness(clipped.view_of(), sr, 2u16, bad_gate)) is .Err(.InvalidGate(_)))
+	assert((try audio_native.audit_pcm_loudness(clipped.view_of(), 0u32, 2u16, gate)) is .Err(.InvalidInput(_)))
+	assert((try audio_native.audit_pcm_loudness(clipped.view_of(), sr, 4u16, gate)) is .Err(.InvalidInput(_)))
+	let unaligned: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+	assert((try audio_native.audit_pcm_loudness(unaligned, sr, 2u16, gate)) is .Err(.InvalidInput(_)))
+	let with_nan: [f32; 4] = [0.0f32, 0.0f32, std.f32.from_bits(0x7FC0_0000u32), 0.0f32]
+	assert((try audio_native.audit_pcm_loudness(with_nan, sr, 2u16, gate)) is .Err(.NonFiniteSample { index: 2u64 }))
+}
+
+test "WAV file round-trip audit verifies clean and clipped WAV files via TempDir" {
+	let sr = 48000u32
+	let frames = 48000u64
+	let amp = std.f64.pow(10.0, -18.0 / 20.0)
+	let clean_buf = audio.Buffer {
+		sample_rate: sr,
+		samples: make_stereo_sine(sr, frames, 1000.0, amp),
+	}
+
+	let hot_samples = make_stereo_sine(sr, frames, 1000.0, 0.25)
+	hot_samples[1000u64] = 1.1f32
+	hot_samples[1001u64] = -1.1f32
+	let hot_buf = audio.Buffer {
+		sample_rate: sr,
+		samples: hot_samples,
+	}
+
+	let gate = audio_native.LoudnessGate {
+		min_lufs: -20.0f32,
+		max_lufs: -16.0f32,
+		max_true_peak_dbtp: -1.0f32,
+		max_clipped_samples: 0u64,
+	}
+
+	provide { std.sys.SystemFs, std.sys.SystemEnv } {
+		let tmp = std.r#test.TempDir.with_prefix("bloody_loudness_audit")?
+		defer std.r#test.TempDir.close_quiet(move tmp)
+
+		let clean_path = "${tmp.path()}/clean_minus18.wav"
+		audio.write_wav(clean_path, clean_buf)?
+		let clean_rep = audio_native.audit_wav_loudness(clean_path, gate)?
+		assert(clean_rep.passed)
+		assert(!clean_rep.is_silent)
+		assert(clean_rep.sample_rate_hz == sr)
+		assert(clean_rep.frames == frames)
+		assert(clean_rep.clipped_samples == 0u64)
+		assert(std.f32.abs(clean_rep.integrated_lufs - (-18.0f32)) < 0.35f32)
+		assert(std.f32.abs(clean_rep.true_peak_dbtp - (-18.0f32)) < 0.2f32)
+
+		// Float32 WAV preserves >= 1.0 clipping peaks verbatim across disk round-trip.
+		let hot_path = "${tmp.path()}/clipped_f32.wav"
+		let hot_bytes = audio.encode_wav_f32(hot_buf)?
+		std.sys.Fs.write(hot_path, hot_bytes)?
+		let hot_gate = audio_native.LoudnessGate {
+			min_lufs: -30.0f32,
+			max_lufs: 0.0f32,
+			max_true_peak_dbtp: -1.0f32,
+			max_clipped_samples: 0u64,
+		}
+		let hot_rep = audio_native.audit_wav_loudness(hot_path, hot_gate)?
+		assert(!hot_rep.passed)
+		assert(hot_rep.clipped_samples == 2u64)
+		assert(hot_rep.true_peak_dbtp > 0.0f32)
+
+		let bad_path = "${tmp.path()}/corrupt.wav"
+		std.sys.Fs.write(bad_path, std.bytes.of_str("NOT_A_WAV"))?
+		assert((try audio_native.audit_wav_loudness(bad_path, gate)) is .Err(.WavDecode(_)))
+
+		let missing_path = "${tmp.path()}/missing.wav"
+		assert((try audio_native.audit_wav_loudness(missing_path, gate)) is .Err(.Io(_)))
+	}
+}

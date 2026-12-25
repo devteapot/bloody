@@ -1,0 +1,206 @@
+namespace audio_native;
+
+/// Silent floor reported by upstream `audio.measure_lufs` when no 400 ms block crosses
+/// the BS.1770-4 absolute loudness gate (`-70 LUFS`).
+pub const audio_native.LOUDNESS_SILENT_FLOOR_DB: f32 = -120.0f32
+
+/// Errors returned while validating inputs or reading WAV files for loudness auditing.
+@derive(std.Eq, std.Show)
+pub enum audio_native.LoudnessAuditError {
+	InvalidInput(str)
+	InvalidGate(str)
+	NonFiniteSample { index: u64 }
+	Io(str)
+	WavDecode(str)
+}
+
+pub fn audio_native.LoudnessAuditError.message(err: audio_native.LoudnessAuditError) -> str {
+	match err {
+		.InvalidInput(msg) => "loudness_audit: invalid input: ${msg}",
+		.InvalidGate(msg) => "loudness_audit: invalid gate: ${msg}",
+		.NonFiniteSample { index } => "loudness_audit: non-finite PCM sample at index ${index}",
+		.Io(msg) => "loudness_audit: IO error: ${msg}",
+		.WavDecode(msg) => "loudness_audit: WAV decode error: ${msg}",
+	}
+}
+
+/// Acceptance thresholds for offline ITU-R BS.1770-4 loudness and true-peak clip auditing.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct audio_native.LoudnessGate {
+	pub min_lufs: f32 = -24.0f32
+	pub max_lufs: f32 = -14.0f32
+	pub max_true_peak_dbtp: f32 = -1.0f32
+	pub max_clipped_samples: u64 = 0u64
+}
+
+/// Individual gate violation recorded in `audio_native.LoudnessAuditReport`.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum audio_native.LoudnessViolation {
+	TooQuiet { measured_lufs: f32, min_lufs: f32 }
+	TooLoud { measured_lufs: f32, max_lufs: f32 }
+	TruePeakExceeded { measured_dbtp: f32, max_dbtp: f32 }
+	ClippedSamplesExceeded { clipped_samples: u64, max_clipped_samples: u64 }
+}
+
+pub fn audio_native.LoudnessViolation.message(v: audio_native.LoudnessViolation) -> str {
+	match v {
+		.TooQuiet { measured_lufs, min_lufs } => "integrated loudness ${measured_lufs} LUFS is below minimum ${min_lufs} LUFS",
+		.TooLoud { measured_lufs, max_lufs } => "integrated loudness ${measured_lufs} LUFS exceeds maximum ${max_lufs} LUFS",
+		.TruePeakExceeded { measured_dbtp, max_dbtp } => "true peak ${measured_dbtp} dBTP exceeds maximum ${max_dbtp} dBTP",
+		.ClippedSamplesExceeded { clipped_samples, max_clipped_samples } => "clipped samples ${clipped_samples} exceeds maximum ${max_clipped_samples}",
+	}
+}
+
+/// Structured result of an offline BS.1770-4 loudness and 4x true-peak clip audit.
+@derive(std.Show, std.Json)
+pub struct audio_native.LoudnessAuditReport {
+	pub sample_rate_hz: u32
+	pub channels: u16
+	pub frames: u64
+	pub integrated_lufs: f32
+	pub max_momentary_lufs: f32
+	pub lra_lu: f32
+	pub true_peak_dbtp: f32
+	pub clipped_samples: u64
+	pub is_silent: bool
+	pub passed: bool
+	pub violations: Vec<audio_native.LoudnessViolation>
+}
+
+priv fn validate_loudness_gate(gate: audio_native.LoudnessGate) fails { audio_native.LoudnessAuditError } {
+	if !gate.min_lufs.is_finite() || !gate.max_lufs.is_finite() {
+		fail audio_native.LoudnessAuditError.InvalidGate("min_lufs and max_lufs must be finite")
+	}
+	if gate.min_lufs > gate.max_lufs {
+		fail audio_native.LoudnessAuditError.InvalidGate("min_lufs must not exceed max_lufs")
+	}
+	if !gate.max_true_peak_dbtp.is_finite() {
+		fail audio_native.LoudnessAuditError.InvalidGate("max_true_peak_dbtp must be finite")
+	}
+}
+
+priv fn evaluate_loudness_report(
+	sample_rate_hz: u32,
+	channels: u16,
+	frames: u64,
+	stats: audio.LufsStats,
+	clipped_samples: u64,
+	gate: audio_native.LoudnessGate,
+) -> audio_native.LoudnessAuditReport {
+	let is_silent = frames == 0u64 || !stats.integrated_lufs.is_finite() || stats.integrated_lufs <= audio_native.LOUDNESS_SILENT_FLOOR_DB + 0.5f32
+	let violations: Vec<audio_native.LoudnessViolation> = []
+
+	if !stats.integrated_lufs.is_finite() || stats.integrated_lufs < gate.min_lufs {
+		violations.push(audio_native.LoudnessViolation.TooQuiet {
+			measured_lufs: stats.integrated_lufs,
+			min_lufs: gate.min_lufs,
+		})
+	} else if stats.integrated_lufs > gate.max_lufs {
+		violations.push(audio_native.LoudnessViolation.TooLoud {
+			measured_lufs: stats.integrated_lufs,
+			max_lufs: gate.max_lufs,
+		})
+	}
+
+	if !stats.true_peak_dbtp.is_finite() || stats.true_peak_dbtp > gate.max_true_peak_dbtp {
+		violations.push(audio_native.LoudnessViolation.TruePeakExceeded {
+			measured_dbtp: stats.true_peak_dbtp,
+			max_dbtp: gate.max_true_peak_dbtp,
+		})
+	}
+
+	if clipped_samples > gate.max_clipped_samples {
+		violations.push(audio_native.LoudnessViolation.ClippedSamplesExceeded {
+			clipped_samples: clipped_samples,
+			max_clipped_samples: gate.max_clipped_samples,
+		})
+	}
+
+	audio_native.LoudnessAuditReport {
+		sample_rate_hz: sample_rate_hz,
+		channels: channels,
+		frames: frames,
+		integrated_lufs: stats.integrated_lufs,
+		max_momentary_lufs: stats.max_momentary_lufs,
+		lra_lu: stats.lra_lu,
+		true_peak_dbtp: stats.true_peak_dbtp,
+		clipped_samples: clipped_samples,
+		is_silent: is_silent,
+		passed: violations.len() == 0u64,
+		violations: violations,
+	}
+}
+
+/// Audits interleaved mono or stereo `f32` PCM against `gate` using upstream Blood `audio.measure_lufs`.
+/// Mono input is duplicated to dual-mono stereo for BS.1770-4 metering while clipped samples are
+/// counted per original input sample.
+pub fn audio_native.audit_pcm_loudness(
+	pcm: [f32],
+	sample_rate_hz: u32,
+	channels: u16,
+	gate: audio_native.LoudnessGate,
+) -> audio_native.LoudnessAuditReport fails { audio_native.LoudnessAuditError } {
+	validate_loudness_gate(gate)?
+
+	if sample_rate_hz == 0u32 {
+		fail audio_native.LoudnessAuditError.InvalidInput("sample_rate_hz must be greater than zero")
+	}
+	if channels != 1u16 && channels != 2u16 {
+		fail audio_native.LoudnessAuditError.InvalidInput("channels must be 1 (mono) or 2 (stereo)")
+	}
+	let ch = channels.to_u64()
+	if pcm.len() % ch != 0u64 {
+		fail audio_native.LoudnessAuditError.InvalidInput("PCM sample count must be a multiple of channels")
+	}
+
+	let clipped = 0u64
+	for i in 0u64..pcm.len() {
+		let s = pcm[i]
+		if !s.is_finite() {
+			fail audio_native.LoudnessAuditError.NonFiniteSample { index: i }
+		}
+		if std.f32.abs(s) >= 1.0f32 {
+			clipped += 1u64
+		}
+	}
+
+	let frames = pcm.len() / ch
+	let stats = if channels == 2u16 {
+		audio.measure_lufs(pcm, sample_rate_hz)
+	} else {
+		let stereo = Vec.with_capacity<f32>(frames * 2u64)
+		for fi in 0u64..frames {
+			let s = pcm[fi]
+			stereo.push(s)
+			stereo.push(s)
+		}
+		audio.measure_lufs(stereo.view_of(), sample_rate_hz)
+	}
+
+	evaluate_loudness_report(sample_rate_hz, channels, frames, stats, clipped, gate)
+}
+
+/// Audits an upstream stereo `audio.Buffer` against `gate`.
+pub fn audio_native.audit_buffer_loudness(
+	buf: audio.Buffer,
+	gate: audio_native.LoudnessGate,
+) -> audio_native.LoudnessAuditReport fails { audio_native.LoudnessAuditError } {
+	audio_native.audit_pcm_loudness(buf.samples.view_of(), buf.sample_rate, 2u16, gate)?
+}
+
+/// Reads and decodes a RIFF/WAVE file from disk via upstream `audio.decode_wav` and audits it
+/// against `gate`.
+pub fn audio_native.audit_wav_loudness(
+	path: str,
+	gate: audio_native.LoudnessGate,
+) -> audio_native.LoudnessAuditReport needs { std.sys.Fs } fails { audio_native.LoudnessAuditError } {
+	validate_loudness_gate(gate)?
+
+	let raw = try { std.sys.Fs.read(path)? } catch {
+		std.sys.IoError { .. } => fail audio_native.LoudnessAuditError.Io("failed to read WAV file '${path}'")
+	}
+	let buf = try { audio.decode_wav(raw.view_of())? } catch {
+		audio.Error { detail } => fail audio_native.LoudnessAuditError.WavDecode(detail)
+	}
+	audio_native.audit_buffer_loudness(buf, gate)?
+}

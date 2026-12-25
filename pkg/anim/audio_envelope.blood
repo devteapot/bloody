@@ -1,0 +1,248 @@
+namespace anim;
+
+/// Errors returned while validating or baking PCM audio envelopes.
+@derive(std.Eq, std.Show)
+pub enum anim.AudioEnvelopeError {
+	InvalidConfig(str)
+	UnalignedSamples { sample_count: u64, channels: u16 }
+	NonFiniteSample { index: u64 }
+}
+
+pub fn anim.AudioEnvelopeError.message(err: anim.AudioEnvelopeError) -> str {
+	match err {
+		.InvalidConfig(msg) => "audio_envelope: invalid config: ${msg}",
+		.UnalignedSamples { sample_count, channels } => "audio_envelope: sample count ${sample_count} is not a multiple of ${channels} channels",
+		.NonFiniteSample { index } => "audio_envelope: non-finite PCM sample at index ${index}",
+	}
+}
+
+/// Configuration for baking interleaved PCM audio into `anim.ScalarTrack` RMS and peak envelopes.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.AudioEnvelopeConfig {
+	pub sample_rate_hz: u32 = 48000u32
+	pub channels: u16 = 1u16
+	pub window_ms: f32 = 20.0f32
+	pub hop_ms: f32 = 10.0f32
+	pub attack_ms: f32 = 0.0f32
+	pub release_ms: f32 = 0.0f32
+	pub normalize: bool = false
+}
+
+/// Baked RMS and peak envelope tracks plus unnormalized summary statistics.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.AudioEnvelopeTracks {
+	pub rms: anim.ScalarTrack
+	pub peak: anim.ScalarTrack
+	pub max_rms: f32
+	pub max_peak: f32
+	pub duration_sec: f32
+}
+
+/// Wraps baked RMS and peak envelope tracks into an `anim.TimelineAsset` for direct timeline evaluation.
+pub fn anim.AudioEnvelopeTracks.to_timeline(tracks: anim.AudioEnvelopeTracks, name: str) -> anim.TimelineAsset {
+	let asset = anim.TimelineAsset.new(name, tracks.duration_sec)
+	asset.scalar_tracks.push(tracks.rms.clone())
+	asset.scalar_tracks.push(tracks.peak.clone())
+	asset
+}
+
+priv fn validate_envelope_config(cfg: anim.AudioEnvelopeConfig) fails { anim.AudioEnvelopeError } {
+	if cfg.sample_rate_hz == 0u32 {
+		fail anim.AudioEnvelopeError.InvalidConfig("sample_rate_hz must be greater than zero")
+	}
+	if cfg.channels == 0u16 {
+		fail anim.AudioEnvelopeError.InvalidConfig("channels must be greater than zero")
+	}
+	if !cfg.window_ms.is_finite() || cfg.window_ms <= 0.0f32 {
+		fail anim.AudioEnvelopeError.InvalidConfig("window_ms must be finite and greater than zero")
+	}
+	if !cfg.hop_ms.is_finite() || cfg.hop_ms <= 0.0f32 {
+		fail anim.AudioEnvelopeError.InvalidConfig("hop_ms must be finite and greater than zero")
+	}
+	if !cfg.attack_ms.is_finite() || cfg.attack_ms < 0.0f32 {
+		fail anim.AudioEnvelopeError.InvalidConfig("attack_ms must be finite and non-negative")
+	}
+	if !cfg.release_ms.is_finite() || cfg.release_ms < 0.0f32 {
+		fail anim.AudioEnvelopeError.InvalidConfig("release_ms must be finite and non-negative")
+	}
+}
+
+priv fn ms_to_frames(ms: f32, sample_rate_hz: u32) -> u64 {
+	let raw = std.f64.floor(ms.to_f64() * sample_rate_hz.to_f64() / 1000.0 + 0.5)
+	if raw < 1.0 { 1u64 } else { raw.to_u64() }
+}
+
+priv fn smoothing_coeff(hop_sec: f64, tau_ms: f32) -> f64 {
+	if tau_ms <= 0.0f32 {
+		return 0.0
+	}
+	std.f64.exp(-hop_sec / (tau_ms.to_f64() / 1000.0))
+}
+
+priv fn step_envelope(prev: f64, target: f64, attack_coeff: f64, release_coeff: f64) -> f64 {
+	let coeff = if target >= prev { attack_coeff } else { release_coeff }
+	target + coeff * (prev - target)
+}
+
+/// Bakes interleaved `f32` PCM samples into linear `anim.ScalarTrack` RMS and peak envelopes.
+pub fn anim.bake_audio_envelopes(
+	pcm: [f32],
+	config: anim.AudioEnvelopeConfig,
+) -> anim.AudioEnvelopeTracks fails { anim.AudioEnvelopeError } {
+	validate_envelope_config(config)?
+
+	let ch = config.channels.to_u64()
+	if pcm.len() % ch != 0u64 {
+		fail anim.AudioEnvelopeError.UnalignedSamples {
+			sample_count: pcm.len(),
+			channels: config.channels,
+		}
+	}
+
+	for i in 0u64..pcm.len() {
+		if !pcm[i].is_finite() {
+			fail anim.AudioEnvelopeError.NonFiniteSample { index: i }
+		}
+	}
+
+	let frames = pcm.len() / ch
+	if frames == 0u64 {
+		return anim.AudioEnvelopeTracks {
+			rms: anim.ScalarTrack { name: "audio.rms", target_id: 0u32, keyframes: [] },
+			peak: anim.ScalarTrack { name: "audio.peak", target_id: 0u32, keyframes: [] },
+			max_rms: 0.0f32,
+			max_peak: 0.0f32,
+			duration_sec: 0.0f32,
+		}
+	}
+
+	let sr = config.sample_rate_hz.to_f64()
+	let window_frames = ms_to_frames(config.window_ms, config.sample_rate_hz)
+	let hop_frames = ms_to_frames(config.hop_ms, config.sample_rate_hz)
+	let hop_sec = hop_frames.to_f64() / sr
+	let attack_coeff = smoothing_coeff(hop_sec, config.attack_ms)
+	let release_coeff = smoothing_coeff(hop_sec, config.release_ms)
+	let key_count = (frames + hop_frames - 1u64) / hop_frames
+
+	let rms_keys = Vec.with_capacity<anim.ScalarKeyframe>(key_count)
+	let peak_keys = Vec.with_capacity<anim.ScalarKeyframe>(key_count)
+
+	let env_rms = 0.0
+	let env_peak = 0.0
+	let max_rms = 0.0f32
+	let max_peak = 0.0f32
+
+	let start_frame = 0u64
+	while start_frame < frames {
+		let end_frame = if start_frame + window_frames < frames {
+			start_frame + window_frames
+		} else {
+			frames
+		}
+		let start_sample = start_frame * ch
+		let end_sample = end_frame * ch
+		let sum_sq = 0.0
+		let win_peak = 0.0
+		for si in start_sample..end_sample {
+			let s = pcm[si].to_f64()
+			sum_sq += s * s
+			let a = std.f64.abs(s)
+			if a > win_peak {
+				win_peak = a
+			}
+		}
+		let raw_rms = std.f64.sqrt(sum_sq / (end_sample - start_sample).to_f64())
+		env_rms = step_envelope(env_rms, raw_rms, attack_coeff, release_coeff)
+		env_peak = step_envelope(env_peak, win_peak, attack_coeff, release_coeff)
+
+		let rms_val = env_rms.to_f32()
+		let peak_val = env_peak.to_f32()
+		if rms_val > max_rms {
+			max_rms = rms_val
+		}
+		if peak_val > max_peak {
+			max_peak = peak_val
+		}
+
+		let time_sec = (start_frame.to_f64() / sr).to_f32()
+		rms_keys.push(anim.ScalarKeyframe { time: time_sec, value: rms_val, ease: .Linear })
+		peak_keys.push(anim.ScalarKeyframe { time: time_sec, value: peak_val, ease: .Linear })
+		start_frame += hop_frames
+	}
+
+	if config.normalize {
+		if max_rms > 0.0f32 {
+			for key in mut rms_keys {
+				key.value = key.value / max_rms
+			}
+		}
+		if max_peak > 0.0f32 {
+			for key in mut peak_keys {
+				key.value = key.value / max_peak
+			}
+		}
+	}
+
+	anim.AudioEnvelopeTracks {
+		rms: anim.ScalarTrack { name: "audio.rms", target_id: 0u32, keyframes: rms_keys },
+		peak: anim.ScalarTrack { name: "audio.peak", target_id: 0u32, keyframes: peak_keys },
+		max_rms: max_rms,
+		max_peak: max_peak,
+		duration_sec: (frames.to_f64() / sr).to_f32(),
+	}
+}
+
+/// Converts interleaved signed 16-bit PCM to normalized `[-1.0, 1.0)` floats and bakes envelopes.
+pub fn anim.bake_audio_envelopes_i16(
+	pcm: [i16],
+	config: anim.AudioEnvelopeConfig,
+) -> anim.AudioEnvelopeTracks fails { anim.AudioEnvelopeError } {
+	validate_envelope_config(config)?
+
+	let ch = config.channels.to_u64()
+	if pcm.len() % ch != 0u64 {
+		fail anim.AudioEnvelopeError.UnalignedSamples {
+			sample_count: pcm.len(),
+			channels: config.channels,
+		}
+	}
+
+	let samples = Vec.with_capacity<f32>(pcm.len())
+	for i in 0u64..pcm.len() {
+		samples.push(pcm[i].to_f32() / 32768.0f32)
+	}
+	anim.bake_audio_envelopes(samples.view_of(), config)?
+}
+
+/// Evaluates an `anim.ScalarTrack` at `time_sec` in O(log N) using binary search, matching
+/// `anim.evaluate_timeline`'s clamping and easing rules for bidirectional seeking.
+@budget(max_heap_allocs: 0)
+pub fn anim.sample_scalar_track(track: anim.ScalarTrack, time_sec: f32) -> f32 {
+	let n = track.keyframes.len()
+	if n == 0u64 {
+		return 0.0f32
+	}
+	if !time_sec.is_finite() || n == 1u64 || time_sec <= track.keyframes[0u64].time {
+		return track.keyframes[0u64].value
+	}
+	let last = n - 1u64
+	if time_sec >= track.keyframes[last].time {
+		return track.keyframes[last].value
+	}
+	let lo = 0u64
+	let hi = last
+	while lo + 1u64 < hi {
+		let mid = lo + (hi - lo) / 2u64
+		if track.keyframes[mid].time <= time_sec {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	let k0 = track.keyframes[lo]
+	let k1 = track.keyframes[lo + 1u64]
+	let span = k1.time - k0.time
+	let raw_alpha = if span <= 0.000001f32 { 0.0f32 } else { (time_sec - k0.time) / span }
+	let alpha = k0.ease.eval(raw_alpha)
+	std.f32.lerp(k0.value, k1.value, alpha)
+}
