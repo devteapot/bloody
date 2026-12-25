@@ -1033,6 +1033,25 @@ const UNIFORM_SPECS = {
     bufferChecks: [],
   },
 
+  "pkg/render/lut_grade.blood::LutGradeUniforms": {
+    packers: [
+      {
+        label: "LutGradeUniforms (render.pack_lut_grade_uniforms)",
+        file: "pkg/render/lut_grade.blood",
+        fnName: "render.pack_lut_grade_uniforms",
+        bufVar: "u",
+        fieldExpectations: {
+          domain_min: [/^params\.domain_min\.r$/, /^params\.domain_min\.g$/, /^params\.domain_min\.b$/, /^params\.lut_size\.to_f32\(\)$/],
+          domain_max: [/^params\.domain_max\.r$/, /^params\.domain_max\.g$/, /^params\.domain_max\.b$/, /^params\.intensity$/],
+        },
+      },
+    ],
+    bufferChecks: [
+      { file: "pkg/render/lut_grade.blood", fnName: "render.execute_lut_grade_pass", varName: "u_lut", kind: "create" },
+      { file: "pkg/render/lut_grade.blood", fnName: "render.execute_lut_grade_pass", varName: "u_lut", kind: "bind" },
+    ],
+  },
+
   "pkg/render/render.blood::FrameUniforms": {
     packers: [
       {

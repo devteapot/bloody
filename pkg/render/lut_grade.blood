@@ -1,0 +1,463 @@
+namespace render;
+
+/// Minimum allowed 3D LUT grid side length.
+pub const render.LUT3D_MIN_SIZE: u32 = 2u32
+
+/// Maximum allowed 3D LUT grid side length (65 * 65 = 4225 <= 8192 WebGPU 2D texture limit).
+pub const render.LUT3D_MAX_SIZE: u32 = 65u32
+
+/// Validated 3D color lookup table backed by upstream `color.CubeLut.parse_3d`.
+/// Samples are stored in red-fastest Adobe `.cube` order: `idx = r + size * g + size * size * b`.
+pub struct render.Lut3D {
+	pub title: str
+	pub size: u32
+	pub domain_min: color.Rgb
+	pub domain_max: color.Rgb
+	pub data: Vec<color.Rgb>
+}
+
+/// 2D-unwrapped GPU LUT texture payload (`width = lut_size * lut_size`, `height = lut_size`).
+/// Blue slices are arranged horizontally; within slice `bi`, texel `(bi * size + ri, gi)` stores
+/// lattice entry `(ri, gi, bi)`.
+pub struct render.PackedLutTexture {
+	pub width: u32
+	pub height: u32
+	pub lut_size: u32
+	pub format: gpu_api.TextureFormat
+	pub pixels: Vec<u8>
+}
+
+/// Uniform parameters for `render.SHADER_LUT_GRADE_WGSL`.
+@derive(Copy)
+pub struct render.LutGradeUniforms {
+	pub domain_min: color.Rgb
+	pub domain_max: color.Rgb
+	pub lut_size: u32
+	pub intensity: f32
+}
+
+/// Standalone fullscreen WGSL post-grading shader that samples a 2D-unwrapped 3D LUT atlas.
+pub const render.SHADER_LUT_GRADE_WGSL: str = r#"
+struct LutGradeUniforms {
+	domain_min: vec4<f32>,
+	domain_max: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> grade: LutGradeUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+@group(0) @binding(3) var lut_tex: texture_2d<f32>;
+@group(0) @binding(4) var lut_samp: sampler;
+
+struct LutOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_lut_grade(@builtin(vertex_index) vid: u32) -> LutOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: LutOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+fn sample_lut3d_2d(rgb: vec3<f32>) -> vec3<f32> {
+	let lo = grade.domain_min.xyz;
+	let hi = grade.domain_max.xyz;
+	let span = max(hi - lo, vec3<f32>(0.000001));
+	let norm = clamp((rgb - lo) / span, vec3<f32>(0.0), vec3<f32>(1.0));
+	let size_f = max(grade.domain_min.w, 2.0);
+	let max_idx = size_f - 1.0;
+	let b_coord = norm.b * max_idx;
+	let b0 = floor(b_coord);
+	let b1 = min(b0 + 1.0, max_idx);
+	let b_frac = b_coord - b0;
+	let inv_w = 1.0 / (size_f * size_f);
+	let r_texel = norm.r * max_idx + 0.5;
+	let v = (norm.g * max_idx + 0.5) / size_f;
+	let u0 = (b0 * size_f + r_texel) * inv_w;
+	let u1 = (b1 * size_f + r_texel) * inv_w;
+	let s0 = textureSampleLevel(lut_tex, lut_samp, vec2<f32>(u0, v), 0.0).rgb;
+	let s1 = textureSampleLevel(lut_tex, lut_samp, vec2<f32>(u1, v), 0.0).rgb;
+	return mix(s0, s1, b_frac);
+}
+
+@fragment
+fn fs_lut_grade(in: LutOut) -> @location(0) vec4<f32> {
+	let src = textureSampleLevel(src_tex, src_samp, in.uv, 0.0);
+	let strength = clamp(grade.domain_max.w, 0.0, 1.0);
+	if (strength <= 0.0) {
+		return src;
+	}
+	let graded = sample_lut3d_2d(src.rgb);
+	return vec4<f32>(mix(src.rgb, graded, strength), src.a);
+}
+"#
+
+priv fn lut_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn lut_extract_title(source: str) -> str {
+	let raw: [u8] = source
+	let total = raw.len()
+	let at: u64 = 0u64
+	if total >= 3u64 && raw[0] == 239u8 && raw[1] == 187u8 && raw[2] == 191u8 {
+		at = 3u64
+	}
+	while at < total {
+		let start = at
+		at = std.bytes.find_byte2(raw, at, total, '\n', '\r')
+		let line = source[start..at].trim_view()
+		if line.len() > 0u64 && line.byte(0) != '#' {
+			let first = line.next_word(0u64)
+			let key = line[0..first.1]
+			if key == "TITLE" {
+				let rest = line[first.1..line.len()].trim_view()
+				if rest.len() >= 2u64 && rest.byte(0) == '"' {
+					let end = rest.find_byte_in(1u64, rest.len(), '"')
+					if end < rest.len() {
+						return rest[1..end].clone()
+					}
+				}
+				return ""
+			}
+			// Stop scanning once numeric data rows begin.
+			if key != "LUT_3D_SIZE" && key != "DOMAIN_MIN" && key != "DOMAIN_MAX" {
+				return ""
+			}
+		}
+		if at < total && raw[at] == '\r' { at += 1u64 }
+		if at < total && raw[at] == '\n' { at += 1u64 }
+	}
+	""
+}
+
+/// Parses an Adobe `.cube` 3D LUT using upstream `color.CubeLut.parse_3d`, enforcing
+/// `LUT3D_MIN_SIZE..=LUT3D_MAX_SIZE`.
+pub fn render.Lut3D.parse(source: str) -> render.Lut3D fails { color.CubeError } {
+	render.Lut3D.parse_bounded(source, render.LUT3D_MAX_SIZE)?
+}
+
+/// Parses an Adobe `.cube` 3D LUT with an explicit upper grid side limit `max_size`.
+pub fn render.Lut3D.parse_bounded(source: str, max_size: u32) -> render.Lut3D fails { color.CubeError } {
+	if max_size < render.LUT3D_MIN_SIZE || max_size > render.LUT3D_MAX_SIZE {
+		fail color.CubeError { line: 1u64, kind: color.CubeIssue.InvalidSize }
+	}
+	let (side, domain_min, domain_max, data) = color.CubeLut.parse_3d(source, max_size.to_u64())?
+	let title = lut_extract_title(source)
+	render.Lut3D {
+		title: move title,
+		size: side.to_u32(),
+		domain_min: domain_min,
+		domain_max: domain_max,
+		data: move data,
+	}
+}
+
+/// Constructs an identity 3D LUT of side `size` over the unit domain `[0, 1]^3`.
+pub fn render.Lut3D.identity(size: u32) -> render.Lut3D fails { color.CubeError } {
+	if size < render.LUT3D_MIN_SIZE || size > render.LUT3D_MAX_SIZE {
+		fail color.CubeError { line: 1u64, kind: color.CubeIssue.InvalidSize }
+	}
+	let n = size.to_u64()
+	let total = n * n * n
+	let data = Vec.with_capacity<color.Rgb>(total)
+	let denom = (n - 1u64).to_f64()
+	for bi in 0..n {
+		let bf = (bi.to_f64() / denom).to_f32()
+		for gi in 0..n {
+			let gf = (gi.to_f64() / denom).to_f32()
+			for ri in 0..n {
+				let rf = (ri.to_f64() / denom).to_f32()
+				data.push(color.Rgb.new(rf, gf, bf))
+			}
+		}
+	}
+	render.Lut3D {
+		title: "Identity",
+		size: size,
+		domain_min: color.Rgb.new(0.0f32, 0.0f32, 0.0f32),
+		domain_max: color.Rgb.new(1.0f32, 1.0f32, 1.0f32),
+		data: move data,
+	}
+}
+
+@derive(Copy)
+priv struct LutAxis {
+	priv idx: u64
+	priv frac: f64
+}
+
+@inline
+priv fn lut_axis(x: f32, lo: f32, hi: f32, max_i: i32, scale: f64) -> LutAxis {
+	if !(x > lo) { return LutAxis { idx: 0u64, frac: 0.0 } }
+	if x >= hi { return LutAxis { idx: max_i.to_u64(), frac: 1.0 } }
+	let span = hi.to_f64() - lo.to_f64()
+	let p = (x.to_f64() - lo.to_f64()) / span * scale
+	let pi = p.to_i32()
+	let ii = if pi < max_i { pi } else { max_i }
+	LutAxis { idx: ii.to_u64(), frac: p - ii.to_f64() }
+}
+
+@inline
+priv fn lut_lerp_f32(a: f32, b: f32, t: f64) -> f32 {
+	((1.0 - t) * a.to_f64() + t * b.to_f64()).to_f32()
+}
+
+@inline
+priv fn lut_lerp_rgb(a: color.Rgb, b: color.Rgb, t: f64) -> color.Rgb {
+	color.Rgb.new(lut_lerp_f32(a.r, b.r, t), lut_lerp_f32(a.g, b.g, t), lut_lerp_f32(a.b, b.b, t))
+}
+
+/// Evaluates `lut` at `rgb` using deterministic `f64` trilinear interpolation.
+/// Coordinates clamp to `[domain_min, domain_max]`, and `NaN` maps to `domain_min`.
+pub fn render.sample_lut3d(lut: render.Lut3D, rgb: color.Rgb) -> color.Rgb {
+	let n = lut.size.to_u64()
+	if n < 2u64 { return color.Rgb.new(0.0f32, 0.0f32, 0.0f32) }
+	let plane = n * n
+	let expected = plane * n
+	if lut.data.len() != expected { return color.Rgb.new(0.0f32, 0.0f32, 0.0f32) }
+	if lut.domain_min.r >= lut.domain_max.r || lut.domain_min.g >= lut.domain_max.g || lut.domain_min.b >= lut.domain_max.b {
+		return color.Rgb.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	let max_i = (n - 2u64).to_i32()
+	let scale = (n - 1u64).to_f64()
+	let ar = lut_axis(rgb.r, lut.domain_min.r, lut.domain_max.r, max_i, scale)
+	let ag = lut_axis(rgb.g, lut.domain_min.g, lut.domain_max.g, max_i, scale)
+	let ab = lut_axis(rgb.b, lut.domain_min.b, lut.domain_max.b, max_i, scale)
+
+	let data = lut.data.view_of()
+	let i = ar.idx + n * ag.idx + plane * ab.idx
+	let last = i + plane + n + 1u64
+	let rg0 = lut_lerp_rgb(
+		lut_lerp_rgb(data[i], data[i + 1u64], ar.frac),
+		lut_lerp_rgb(data[i + n], data[i + n + 1u64], ar.frac),
+		ag.frac,
+	)
+	let rg1 = lut_lerp_rgb(
+		lut_lerp_rgb(data[i + plane], data[i + plane + 1u64], ar.frac),
+		lut_lerp_rgb(data[last - 1u64], data[last], ar.frac),
+		ag.frac,
+	)
+	lut_lerp_rgb(rg0, rg1, ab.frac)
+}
+
+@inline
+priv fn lut_unit_to_u8(x: f32) -> u8 {
+	if !(x > 0.0f32) { return 0u8 }
+	if x >= 1.0f32 { return 255u8 }
+	(x.to_f64() * 255.0 + 0.5).to_i32().to_u8()
+}
+
+/// Applies `lut` to an RGBA8 pixel buffer with blend `intensity` clamped to `[0.0, 1.0]`.
+/// Alpha channels are preserved verbatim; `intensity <= 0.0` or `NaN` returns an exact copy.
+pub fn render.apply_lut_rgba8(lut: render.Lut3D, pixels: [u8], intensity: f32) -> Vec<u8> {
+	let n = pixels.len
+	let out = Vec.with_capacity<u8>(n)
+	let strength: f64 = if !(intensity > 0.0f32) {
+		0.0
+	} else if intensity >= 1.0f32 {
+		1.0
+	} else {
+		intensity.to_f64()
+	}
+	if strength == 0.0 {
+		for i in 0..n { out.push(pixels[i]) }
+		return out
+	}
+	let full = n / 4u64
+	for p in 0..full {
+		let off = p * 4u64
+		let r0 = pixels[off].to_f32() / 255.0f32
+		let g0 = pixels[off + 1u64].to_f32() / 255.0f32
+		let b0 = pixels[off + 2u64].to_f32() / 255.0f32
+		let graded = render.sample_lut3d(lut, color.Rgb.new(r0, g0, b0))
+		let r_out = if strength == 1.0 { graded.r } else { lut_lerp_f32(r0, graded.r, strength) }
+		let g_out = if strength == 1.0 { graded.g } else { lut_lerp_f32(g0, graded.g, strength) }
+		let b_out = if strength == 1.0 { graded.b } else { lut_lerp_f32(b0, graded.b, strength) }
+		out.push(lut_unit_to_u8(r_out))
+		out.push(lut_unit_to_u8(g_out))
+		out.push(lut_unit_to_u8(b_out))
+		out.push(pixels[off + 3u64])
+	}
+	let rem = full * 4u64
+	for i in rem..n {
+		out.push(pixels[i])
+	}
+	out
+}
+
+/// Packs `lut` into a 2D-unwrapped `Rgba8Unorm` texture (`width = size * size`, `height = size`).
+/// Channels clamp to `[0.0, 1.0]`, and alpha is written as `255`.
+pub fn render.pack_lut3d_rgba8(lut: render.Lut3D) -> render.PackedLutTexture {
+	let n = lut.size.to_u64()
+	let width = n * n
+	let height = n
+	let data = lut.data.view_of()
+	let out = Vec.with_capacity<u8>(width * height * 4u64)
+	if n >= 2u64 && data.len == width * height {
+		for gi in 0..n {
+			for bi in 0..n {
+				let slice_base = bi * width + gi * n
+				for ri in 0..n {
+					let c = data[slice_base + ri]
+					out.push(lut_unit_to_u8(c.r))
+					out.push(lut_unit_to_u8(c.g))
+					out.push(lut_unit_to_u8(c.b))
+					out.push(255u8)
+				}
+			}
+		}
+	}
+	render.PackedLutTexture {
+		width: width.to_u32(),
+		height: height.to_u32(),
+		lut_size: lut.size,
+		format: gpu_api.TextureFormat.Rgba8Unorm,
+		pixels: move out,
+	}
+}
+
+priv fn lut_push_f16_le(mut out: std.bytes.Bytes, v: f32) {
+	let bits = std.f16.to_bits(v.to_f16())
+	out.push_u16_le(bits)
+}
+
+/// Packs `lut` into a 2D-unwrapped `Rgba16Float` texture (`width = size * size`, `height = size`).
+/// Preserves HDR and negative LUT values in IEEE 754 binary16 format; alpha is `1.0`.
+pub fn render.pack_lut3d_rgba16f(lut: render.Lut3D) -> render.PackedLutTexture {
+	let n = lut.size.to_u64()
+	let width = n * n
+	let height = n
+	let data = lut.data.view_of()
+	let out = std.bytes.Bytes.with_capacity(width * height * 8u64)
+	if n >= 2u64 && data.len == width * height {
+		for gi in 0..n {
+			for bi in 0..n {
+				let slice_base = bi * width + gi * n
+				for ri in 0..n {
+					let c = data[slice_base + ri].clean()
+					lut_push_f16_le(mut out, c.r)
+					lut_push_f16_le(mut out, c.g)
+					lut_push_f16_le(mut out, c.b)
+					lut_push_f16_le(mut out, 1.0f32)
+				}
+			}
+		}
+	}
+	render.PackedLutTexture {
+		width: width.to_u32(),
+		height: height.to_u32(),
+		lut_size: lut.size,
+		format: gpu_api.TextureFormat.Rgba16Float,
+		pixels: std.bytes.Bytes.into_vec(move out),
+	}
+}
+
+/// Builds `LutGradeUniforms` from a parsed `render.Lut3D` and blend `intensity`.
+pub fn render.LutGradeUniforms.from_lut(lut: render.Lut3D, intensity: f32) -> render.LutGradeUniforms {
+	render.LutGradeUniforms {
+		domain_min: lut.domain_min,
+		domain_max: lut.domain_max,
+		lut_size: lut.size,
+		intensity: intensity,
+	}
+}
+
+/// Packs `render.LutGradeUniforms` into a 32-byte little-endian WGSL uniform buffer payload.
+pub fn render.pack_lut_grade_uniforms(params: render.LutGradeUniforms) -> Vec<u8> {
+	let u = std.bytes.Bytes.with_capacity(32u64)
+	lut_push_f32_le(mut u, params.domain_min.r)
+	lut_push_f32_le(mut u, params.domain_min.g)
+	lut_push_f32_le(mut u, params.domain_min.b)
+	lut_push_f32_le(mut u, params.lut_size.to_f32())
+	lut_push_f32_le(mut u, params.domain_max.r)
+	lut_push_f32_le(mut u, params.domain_max.g)
+	lut_push_f32_le(mut u, params.domain_max.b)
+	lut_push_f32_le(mut u, params.intensity)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+/// Executes the standalone fullscreen 3D LUT color-grading pass from `src_tex` into `dst_tex`.
+pub fn render.execute_lut_grade_pass(
+	src_tex: gpu_api.Texture,
+	dst_tex: gpu_api.Texture,
+	lut: render.Lut3D,
+	intensity: f32,
+	use_rgba16f: bool,
+) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let packed = if use_rgba16f {
+		render.pack_lut3d_rgba16f(lut)
+	} else {
+		render.pack_lut3d_rgba8(lut)
+	}
+	let lut_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: packed.width,
+		height: packed.height,
+		format: packed.format,
+		usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_texture(move lut_tex)
+
+	let bpp: u32 = if use_rgba16f { 8u32 } else { 4u32 }
+	gpu_api.Gpu.write_texture_mip(
+		mut lut_tex,
+		0u32,
+		0u32,
+		packed.width,
+		packed.height,
+		packed.width * bpp,
+		packed.pixels.view_of(),
+	)
+
+	let u_bytes = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut(lut, intensity))
+	let u_lut = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 32u64,
+		usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move u_lut)
+	gpu_api.Gpu.write_buffer(mut u_lut, 0u64, u_bytes.view_of())
+
+	let shader = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_LUT_GRADE_WGSL)?
+	defer gpu_api.Gpu.destroy_shader(move shader)
+	let pipe = gpu_api.Gpu.create_render_pipeline_ex(
+		shader,
+		"vs_lut_grade",
+		"fs_lut_grade",
+		gpu_api.RenderPipelineDescEx { color_format: .Rgba8Unorm, blend_mode: .Opaque },
+	)?
+	defer gpu_api.Gpu.destroy_render_pipeline(move pipe)
+
+	let bgb = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u_lut, 0u64, 32u64)
+	gpu_api.Gpu.bind_texture(mut bgb, 1u32, src_tex)
+	gpu_api.Gpu.bind_sampler(mut bgb, 2u32, true)
+	gpu_api.Gpu.bind_texture(mut bgb, 3u32, lut_tex)
+	gpu_api.Gpu.bind_sampler(mut bgb, 4u32, true)
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)
+	defer gpu_api.Gpu.destroy_bind_group(move bg)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color: dst_tex.target(),
+			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass, pipe)
+	gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg)
+	gpu_api.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)
+	let enc_done = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc_done)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}

@@ -1,0 +1,375 @@
+namespace render;
+
+priv fn abs_f32(x: f32) -> f32 {
+	if x < 0.0f32 { -x } else { x }
+}
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+	abs_f32(a - b) <= eps
+}
+
+priv fn read_packed_texel_rgba8(tex: render.PackedLutTexture, x: u64, y: u64) -> color.Rgb {
+	let off = (y * tex.width.to_u64() + x) * 4u64
+	color.Rgb.new(
+		tex.pixels[off].to_f32() / 255.0f32,
+		tex.pixels[off + 1u64].to_f32() / 255.0f32,
+		tex.pixels[off + 2u64].to_f32() / 255.0f32,
+	)
+}
+
+priv fn read_packed_texel_rgba16f(tex: render.PackedLutTexture, x: u64, y: u64) -> color.Rgb {
+	let off = (y * tex.width.to_u64() + x) * 8u64
+	let r_bits = std.bytes.load_u16_le(tex.pixels.view_of(), off)
+	let g_bits = std.bytes.load_u16_le(tex.pixels.view_of(), off + 2u64)
+	let b_bits = std.bytes.load_u16_le(tex.pixels.view_of(), off + 4u64)
+	color.Rgb.new(
+		std.f16.from_bits(r_bits).to_f32(),
+		std.f16.from_bits(g_bits).to_f32(),
+		std.f16.from_bits(b_bits).to_f32(),
+	)
+}
+
+priv fn clamp01_domain(v: f32, lo: f32, hi: f32) -> f64 {
+	let span = hi.to_f64() - lo.to_f64()
+	let t = (v.to_f64() - lo.to_f64()) / span
+	if !(t > 0.0) { 0.0 } else if t >= 1.0 { 1.0 } else { t }
+}
+
+priv fn lerp_ch(a: f32, b: f32, t: f64) -> f32 {
+	((1.0 - t) * a.to_f64() + t * b.to_f64()).to_f32()
+}
+
+priv fn sample_packed_2d(tex: render.PackedLutTexture, u: f64, vv: f64, is_f16: bool) -> color.Rgb {
+	let tx = u * tex.width.to_f64() - 0.5
+	let ty = vv * tex.height.to_f64() - 0.5
+	let x0 = if tx < 0.0 { 0u64 } else { tx.to_i32().to_u64() }
+	let y0 = if ty < 0.0 { 0u64 } else { ty.to_i32().to_u64() }
+	let x1 = if x0 + 1u64 < tex.width.to_u64() { x0 + 1u64 } else { tex.width.to_u64() - 1u64 }
+	let y1 = if y0 + 1u64 < tex.height.to_u64() { y0 + 1u64 } else { tex.height.to_u64() - 1u64 }
+	let fx = tx - x0.to_f64()
+	let fy = ty - y0.to_f64()
+	let fx_c = if fx < 0.0 { 0.0 } else if fx > 1.0 { 1.0 } else { fx }
+	let fy_c = if fy < 0.0 { 0.0 } else if fy > 1.0 { 1.0 } else { fy }
+	let c00 = if is_f16 { read_packed_texel_rgba16f(tex, x0, y0) } else { read_packed_texel_rgba8(tex, x0, y0) }
+	let c10 = if is_f16 { read_packed_texel_rgba16f(tex, x1, y0) } else { read_packed_texel_rgba8(tex, x1, y0) }
+	let c01 = if is_f16 { read_packed_texel_rgba16f(tex, x0, y1) } else { read_packed_texel_rgba8(tex, x0, y1) }
+	let c11 = if is_f16 { read_packed_texel_rgba16f(tex, x1, y1) } else { read_packed_texel_rgba8(tex, x1, y1) }
+	let top = color.Rgb.new(lerp_ch(c00.r, c10.r, fx_c), lerp_ch(c00.g, c10.g, fx_c), lerp_ch(c00.b, c10.b, fx_c))
+	let bot = color.Rgb.new(lerp_ch(c01.r, c11.r, fx_c), lerp_ch(c01.g, c11.g, fx_c), lerp_ch(c01.b, c11.b, fx_c))
+	color.Rgb.new(lerp_ch(top.r, bot.r, fy_c), lerp_ch(top.g, bot.g, fy_c), lerp_ch(top.b, bot.b, fy_c))
+}
+
+/// Software reference matching `sample_lut3d_2d` in `SHADER_LUT_GRADE_WGSL` using exact
+/// half-texel-inset 2D bilinear sampling on `tex`.
+priv fn sample_atlas_bilinear(
+	tex: render.PackedLutTexture,
+	domain_min: color.Rgb,
+	domain_max: color.Rgb,
+	rgb: color.Rgb,
+	is_f16: bool,
+) -> color.Rgb {
+	let nr = clamp01_domain(rgb.r, domain_min.r, domain_max.r)
+	let ng = clamp01_domain(rgb.g, domain_min.g, domain_max.g)
+	let nb = clamp01_domain(rgb.b, domain_min.b, domain_max.b)
+
+	let size_f = tex.lut_size.to_f64()
+	let max_idx = size_f - 1.0
+	let b_coord = nb * max_idx
+	let b0_i = b_coord.to_i32()
+	let max_i = (tex.lut_size - 1u32).to_i32()
+	let b0 = if b0_i < max_i { b0_i } else { max_i }
+	let b1 = if b0 + 1 < max_i { b0 + 1 } else { max_i }
+	let b_frac = b_coord - b0.to_f64()
+
+	let inv_w = 1.0 / (size_f * size_f)
+	let r_texel = nr * max_idx + 0.5
+	let v = (ng * max_idx + 0.5) / size_f
+	let u0 = (b0.to_f64() * size_f + r_texel) * inv_w
+	let u1 = (b1.to_f64() * size_f + r_texel) * inv_w
+
+	let s0 = sample_packed_2d(tex, u0, v, is_f16)
+	let s1 = sample_packed_2d(tex, u1, v, is_f16)
+	color.Rgb.new(lerp_ch(s0.r, s1.r, b_frac), lerp_ch(s0.g, s1.g, b_frac), lerp_ch(s0.b, s1.b, b_frac))
+}
+
+priv const IDENTITY_2X2X2_CUBE: str = "TITLE \"Identity 2x2x2\"\nLUT_3D_SIZE 2\n0.0 0.0 0.0\n1.0 0.0 0.0\n0.0 1.0 0.0\n1.0 1.0 0.0\n0.0 0.0 1.0\n1.0 0.0 1.0\n0.0 1.0 1.0\n1.0 1.0 1.0\n"
+
+test "identity .cube LUT produces bit-exact unchanged output on CPU and RGBA8 buffer" {
+	let lut = render.Lut3D.parse(IDENTITY_2X2X2_CUBE)?
+	assert(lut.title == "Identity 2x2x2")
+	assert(lut.size == 2u32)
+	assert(lut.data.len() == 8u64)
+
+	// Bit-exact f32 sampling across interior, corners, and edges on 2x2x2 identity LUT.
+	let probes = [
+		color.Rgb.new(0.0f32, 0.0f32, 0.0f32),
+		color.Rgb.new(1.0f32, 1.0f32, 1.0f32),
+		color.Rgb.new(0.25f32, 0.5f32, 0.75f32),
+		color.Rgb.new(0.125f32, 0.875f32, 0.375f32),
+	]
+	let upstream = color.CubeLut.parse(IDENTITY_2X2X2_CUBE)?
+	for i in 0..probes.len() {
+		let got = render.sample_lut3d(lut, probes[i])
+		let ref_up = color.CubeLut.sample(upstream, probes[i], color.Interpolation.Trilinear)
+		assert(got.r.to_bits() == probes[i].r.to_bits())
+		assert(got.g.to_bits() == probes[i].g.to_bits())
+		assert(got.b.to_bits() == probes[i].b.to_bits())
+		assert(got.r.to_bits() == ref_up.r.to_bits())
+		assert(got.g.to_bits() == ref_up.g.to_bits())
+		assert(got.b.to_bits() == ref_up.b.to_bits())
+	}
+
+	// Bit-exact RGBA8 preservation (including alpha) across every byte value 0..=255.
+	let src = Vec.with_capacity<u8>(256u64 * 4u64)
+	for i in 0..256u64 {
+		let v = i.to_u8()
+		src.push(v)
+		src.push((255u64 - i).to_u8())
+		src.push(((i * 37u64) & 255u64).to_u8())
+		src.push(((i * 73u64) & 255u64).to_u8())
+	}
+	let graded = render.apply_lut_rgba8(lut, src.view_of(), 1.0f32)
+	assert(graded.len() == src.len())
+	for i in 0..src.len() {
+		assert(graded[i] == src[i])
+	}
+
+	// Identity constructor at 17^3 is also bit-exact on RGBA8.
+	let id17 = render.Lut3D.identity(17u32)?
+	let graded17 = render.apply_lut_rgba8(id17, src.view_of(), 1.0f32)
+	for i in 0..src.len() {
+		assert(graded17[i] == src[i])
+	}
+}
+
+test "non-trivial grading .cube LUT with non-unit domain matches exact trilinear math and upstream color" {
+	// 2x2x2 channel-swapping + warm-lift LUT over non-unit domain [0.1, 0.9] x [0.0, 0.8] x [0.2, 1.0]:
+	// Output(r, g, b) = (0.1 + 0.8 * nb, 0.05 + 0.7 * nr, 0.9 * ng)
+	let src_cube = "# Warm channel-swap grading LUT\nTITLE \"Warm Swap\"\nDOMAIN_MIN 0.1 0.0 0.2\nDOMAIN_MAX 0.9 0.8 1.0\nLUT_3D_SIZE 2\n0.10 0.05 0.00\n0.10 0.75 0.00\n0.10 0.05 0.90\n0.10 0.75 0.90\n0.90 0.05 0.00\n0.90 0.75 0.00\n0.90 0.05 0.90\n0.90 0.75 0.90\n"
+	let lut = render.Lut3D.parse(src_cube)?
+	let upstream = color.CubeLut.parse(src_cube)?
+
+	assert(lut.title == "Warm Swap")
+	assert(lut.size == 2u32)
+	assert(approx_f32(lut.domain_min.r, 0.1f32, 1.0e-6f32))
+	assert(approx_f32(lut.domain_max.b, 1.0f32, 1.0e-6f32))
+
+	// At (r=0.3, g=0.6, b=0.4):
+	// nr = (0.3 - 0.1) / 0.8 = 0.25
+	// ng = (0.6 - 0.0) / 0.8 = 0.75
+	// nb = (0.4 - 0.2) / 0.8 = 0.25
+	// Expected: R = 0.1 + 0.8*0.25 = 0.30, G = 0.05 + 0.7*0.25 = 0.225, B = 0.9*0.75 = 0.675
+	let c = color.Rgb.new(0.3f32, 0.6f32, 0.4f32)
+	let got = render.sample_lut3d(lut, c)
+	let up = color.CubeLut.sample(upstream, c, color.Interpolation.Trilinear)
+	assert(approx_f32(got.r, 0.30f32, 1.0e-5f32))
+	assert(approx_f32(got.g, 0.225f32, 1.0e-5f32))
+	assert(approx_f32(got.b, 0.675f32, 1.0e-5f32))
+	assert(got.r.to_bits() == up.r.to_bits())
+	assert(got.g.to_bits() == up.g.to_bits())
+	assert(got.b.to_bits() == up.b.to_bits())
+
+	// Clamping outside domain and NaN -> domain_min.
+	let below = render.sample_lut3d(lut, color.Rgb.new(-1.0f32, -2.0f32, 0.0f32))
+	assert(approx_f32(below.r, 0.10f32, 1.0e-6f32))
+	assert(approx_f32(below.g, 0.05f32, 1.0e-6f32))
+	assert(approx_f32(below.b, 0.00f32, 1.0e-6f32))
+
+	let above = render.sample_lut3d(lut, color.Rgb.new(2.0f32, 2.0f32, 2.0f32))
+	assert(approx_f32(above.r, 0.90f32, 1.0e-6f32))
+	assert(approx_f32(above.g, 0.75f32, 1.0e-6f32))
+	assert(approx_f32(above.b, 0.90f32, 1.0e-6f32))
+
+	let nan_val = std.f32.from_bits(0x7fc0_0000u32)
+	let nan_out = render.sample_lut3d(lut, color.Rgb.new(nan_val, nan_val, nan_val))
+	let nan_up = color.CubeLut.sample(upstream, color.Rgb.new(nan_val, nan_val, nan_val), color.Interpolation.Trilinear)
+	assert(nan_out.r.to_bits() == nan_up.r.to_bits())
+	assert(nan_out.g.to_bits() == nan_up.g.to_bits())
+	assert(nan_out.b.to_bits() == nan_up.b.to_bits())
+	assert(approx_f32(nan_out.r, 0.10f32, 1.0e-6f32))
+
+	// Half-intensity blend in apply_lut_rgba8 preserves alpha and blends 50%.
+	let px: Vec<u8> = [77u8, 153u8, 102u8, 200u8]
+	let full_px = render.apply_lut_rgba8(lut, px.view_of(), 1.0f32)
+	let half_px = render.apply_lut_rgba8(lut, px.view_of(), 0.5f32)
+	let zero_px = render.apply_lut_rgba8(lut, px.view_of(), 0.0f32)
+	assert(full_px[3] == 200u8 && half_px[3] == 200u8 && zero_px[3] == 200u8)
+	assert(zero_px[0] == 77u8 && zero_px[1] == 153u8 && zero_px[2] == 102u8)
+	assert(full_px[0] != px[0] || full_px[1] != px[1] || full_px[2] != px[2])
+	assert(half_px[0] >= 76u8 && half_px[0] <= 79u8)
+}
+
+test "malformed .cube inputs return explicit CubeError issues" {
+	// 1. Bad size (< 2) and oversized (> LUT3D_MAX_SIZE).
+	let err_small = try {
+		let _ = render.Lut3D.parse("LUT_3D_SIZE 1\n0 0 0\n")?
+		Option<color.CubeError>.None
+	} catch { e => .Some(e) }
+	assert(err_small == .Some(color.CubeError { line: 1u64, kind: color.CubeIssue.InvalidSize }))
+
+	let err_big = try {
+		let _ = render.Lut3D.parse("LUT_3D_SIZE 128\n0 0 0\n")?
+		Option<color.CubeError>.None
+	} catch { e => .Some(e) }
+	assert(err_big == .Some(color.CubeError { line: 1u64, kind: color.CubeIssue.InvalidSize }))
+
+	// 2. Reject 1D LUT when loading a 3D LUT.
+	let err_1d = try {
+		let _ = render.Lut3D.parse("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n")?
+		Option<color.CubeError>.None
+	} catch { e => .Some(e) }
+	assert(err_1d == .Some(color.CubeError { line: 1u64, kind: color.CubeIssue.InvalidSize }))
+
+	// 3. Too few rows / too many rows.
+	let err_few = try {
+		let _ = render.Lut3D.parse("LUT_3D_SIZE 2\n0 0 0\n1 0 0\n")?
+		Option<color.CubeError>.None
+	} catch { e => .Some(e) }
+	assert(match err_few { .Some(e) => e.kind == color.CubeIssue.TooFewRows, .None => false })
+
+	let err_many = try {
+		let _ = render.Lut3D.parse("${IDENTITY_2X2X2_CUBE}0.5 0.5 0.5\n")?
+		Option<color.CubeError>.None
+	} catch { e => .Some(e) }
+	assert(match err_many { .Some(e) => e.kind == color.CubeIssue.TooManyRows, .None => false })
+
+	// 4. Non-finite sample value (NaN / inf).
+	let err_nan = try {
+		let _ = render.Lut3D.parse("LUT_3D_SIZE 2\nNaN 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n")?
+		Option<color.CubeError>.None
+	} catch { e => .Some(e) }
+	assert(match err_nan { .Some(e) => e.kind == color.CubeIssue.InvalidNumber, .None => false })
+
+	let err_inf = try {
+		let _ = render.Lut3D.parse("LUT_3D_SIZE 2\n0 inf 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n")?
+		Option<color.CubeError>.None
+	} catch { e => .Some(e) }
+	assert(match err_inf { .Some(e) => e.kind == color.CubeIssue.InvalidNumber, .None => false })
+
+	// 5. Invalid domain (min >= max).
+	let err_dom = try {
+		let _ = render.Lut3D.parse("DOMAIN_MIN 0.5 0.0 0.0\nDOMAIN_MAX 0.5 1.0 1.0\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n")?
+		Option<color.CubeError>.None
+	} catch { e => .Some(e) }
+	assert(match err_dom { .Some(e) => e.kind == color.CubeIssue.InvalidDomain, .None => false })
+
+	// 6. Missing size.
+	let err_missing = try {
+		let _ = render.Lut3D.parse("TITLE \"Empty\"\n")?
+		Option<color.CubeError>.None
+	} catch { e => .Some(e) }
+	assert(match err_missing { .Some(e) => e.kind == color.CubeIssue.MissingSize, .None => false })
+}
+
+test "packed 2D-unwrapped LUT atlas matches trilinear lookup coordinates and runs on Gpu.Sim" {
+	// Build a non-linear 3x3x3 LUT with HDR output in RGBA16F and distinct entries per lattice point.
+	let n: u64 = 3u64
+	let data = Vec.with_capacity<color.Rgb>(27u64)
+	for bi in 0..n {
+		let bf = bi.to_f32() / 2.0f32
+		for gi in 0..n {
+			let gf = gi.to_f32() / 2.0f32
+			for ri in 0..n {
+				let rf = ri.to_f32() / 2.0f32
+				// Distinct channel mapping including slight warm shift.
+				let out_r = rf * 0.8f32 + bf * 0.2f32
+				let out_g = gf * 0.9f32 + 0.05f32
+				let out_b = bf * 0.7f32 + rf * 0.15f32
+				data.push(color.Rgb.new(out_r, out_g, out_b))
+			}
+		}
+	}
+	let lut = render.Lut3D {
+		title: "Atlas3x3x3",
+		size: 3u32,
+		domain_min: color.Rgb.new(0.0f32, 0.0f32, 0.0f32),
+		domain_max: color.Rgb.new(1.0f32, 1.0f32, 1.0f32),
+		data: move data,
+	}
+
+	let tex8 = render.pack_lut3d_rgba8(lut)
+	assert(tex8.width == 9u32 && tex8.height == 3u32 && tex8.lut_size == 3u32)
+	assert(tex8.format == gpu_api.TextureFormat.Rgba8Unorm)
+	assert(tex8.pixels.len() == 9u64 * 3u64 * 4u64)
+
+	let tex16 = render.pack_lut3d_rgba16f(lut)
+	assert(tex16.width == 9u32 && tex16.height == 3u32 && tex16.lut_size == 3u32)
+	assert(tex16.format == gpu_api.TextureFormat.Rgba16Float)
+	assert(tex16.pixels.len() == 9u64 * 3u64 * 8u64)
+
+	// Verify every texel (bi * size + ri, gi) matches lattice entry (ri, gi, bi).
+	for bi in 0..n {
+		for gi in 0..n {
+			for ri in 0..n {
+				let expected = lut.data[bi * 9u64 + gi * 3u64 + ri]
+				let x = bi * 3u64 + ri
+				let t8 = read_packed_texel_rgba8(tex8, x, gi)
+				let t16 = read_packed_texel_rgba16f(tex16, x, gi)
+				assert(approx_f32(t8.r, expected.r, 0.004f32))
+				assert(approx_f32(t8.g, expected.g, 0.004f32))
+				assert(approx_f32(t8.b, expected.b, 0.004f32))
+				assert(approx_f32(t16.r, expected.r, 0.001f32))
+				assert(approx_f32(t16.g, expected.g, 0.001f32))
+				assert(approx_f32(t16.b, expected.b, 0.001f32))
+			}
+		}
+	}
+
+	// Verify 2D half-texel-inset bilinear atlas sampling matches 3D trilinear sampling across
+	// slice boundaries (r = 0.0, 1.0) and interior points (proving zero cross-slice bleed).
+	let test_pts = [
+		color.Rgb.new(0.0f32, 0.0f32, 0.0f32),
+		color.Rgb.new(1.0f32, 0.0f32, 0.0f32),
+		color.Rgb.new(1.0f32, 0.5f32, 0.5f32),
+		color.Rgb.new(0.0f32, 0.75f32, 0.85f32),
+		color.Rgb.new(0.35f32, 0.62f32, 0.28f32),
+		color.Rgb.new(0.88f32, 0.14f32, 0.91f32),
+	]
+	for i in 0..test_pts.len() {
+		let ref3d = render.sample_lut3d(lut, test_pts[i])
+		let got8 = sample_atlas_bilinear(tex8, lut.domain_min, lut.domain_max, test_pts[i], false)
+		let got16 = sample_atlas_bilinear(tex16, lut.domain_min, lut.domain_max, test_pts[i], true)
+		assert(approx_f32(got8.r, ref3d.r, 0.005f32))
+		assert(approx_f32(got8.g, ref3d.g, 0.005f32))
+		assert(approx_f32(got8.b, ref3d.b, 0.005f32))
+		assert(approx_f32(got16.r, ref3d.r, 0.002f32))
+		assert(approx_f32(got16.g, ref3d.g, 0.002f32))
+		assert(approx_f32(got16.b, ref3d.b, 0.002f32))
+	}
+
+	// Verify HDR (> 1.0) and negative LUT values survive RGBA16F packing while RGBA8 clamps to [0, 1].
+	let hdr_cube = "LUT_3D_SIZE 2\n-0.25 0.0 0.0\n2.5 0.0 0.0\n0.0 1.5 0.0\n2.5 1.5 0.0\n0.0 0.0 3.0\n2.5 0.0 3.0\n0.0 1.5 3.0\n2.5 1.5 3.0\n"
+	let hdr_lut = render.Lut3D.parse(hdr_cube)?
+	let hdr16 = render.pack_lut3d_rgba16f(hdr_lut)
+	let hdr8 = render.pack_lut3d_rgba8(hdr_lut)
+	let c_neg = read_packed_texel_rgba16f(hdr16, 0u64, 0u64)
+	let c_peak = read_packed_texel_rgba16f(hdr16, 3u64, 1u64)
+	let c8_neg = read_packed_texel_rgba8(hdr8, 0u64, 0u64)
+	let c8_peak = read_packed_texel_rgba8(hdr8, 3u64, 1u64)
+	assert(approx_f32(c_neg.r, -0.25f32, 1.0e-3f32))
+	assert(approx_f32(c_peak.r, 2.5f32, 1.0e-3f32))
+	assert(approx_f32(c_peak.g, 1.5f32, 1.0e-3f32))
+	assert(approx_f32(c_peak.b, 3.0f32, 1.0e-3f32))
+	assert(c8_neg.r == 0.0f32 && c8_peak.r == 1.0f32 && c8_peak.g == 1.0f32 && c8_peak.b == 1.0f32)
+
+	// Verify uniform packer size (32 bytes) and Gpu.Sim pass execution.
+	let u = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut(lut, 0.75f32))
+	assert(u.len() == 32u64)
+
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let src_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 8u32, height: 8u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move src_tex)
+		let dst_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 8u32, height: 8u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move dst_tex)
+		render.execute_lut_grade_pass(src_tex, dst_tex, lut, 0.75f32, false)?
+		render.execute_lut_grade_pass(src_tex, dst_tex, lut, 0.75f32, true)?
+	}
+}
