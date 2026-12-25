@@ -7,12 +7,6 @@
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 
-/*
- * Cross-platform C11 shim implementing Bloody's gpu_api.Gpu contract over wgpu-native v29.
- * Uses WGPUBackendType_Undefined to automatically select Metal on macOS, Vulkan on Linux
- * (AMD RADV, NVIDIA, Intel, Lavapipe), and DX12/Vulkan on Windows.
- */
-
 #define BGN_MAX_SURFACES 8u
 
 typedef struct BgnTexture {
@@ -27,7 +21,7 @@ typedef struct BgnSurfaceSlot {
     WGPUSurface surface;
     uint32_t width;
     uint32_t height;
-    uint32_t format; /* 0 = RGBA8, 1 = BGRA8 */
+    uint32_t format;
     WGPUTexture current_tex;
     BgnTexture bgn_tex;
 } BgnSurfaceSlot;
@@ -72,7 +66,7 @@ typedef struct BgnWorkTicket {
 
 typedef struct BgnBgEntry {
     uint32_t binding;
-    uint32_t kind; /* 1 = buffer, 2 = texture, 3 = sampler (handle 1=linear, 0=nearest) */
+    uint32_t kind;
     uint64_t handle;
     uint64_t offset;
     uint64_t size;
@@ -274,7 +268,6 @@ uint64_t bgn_init(uint32_t force_fallback) {
 
     BgnHandleWait aw = {0, 0, 0};
     WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
-    /* Let wgpu-native select Metal (macOS), Vulkan (Linux AMD/NVIDIA/Intel), or DX12 (Windows). */
     aopts.backendType = WGPUBackendType_Undefined;
     aopts.powerPreference = WGPUPowerPreference_HighPerformance;
     aopts.forceFallbackAdapter = force_fallback ? WGPU_TRUE : WGPU_FALSE;
@@ -423,13 +416,6 @@ void bgn_shutdown(uint64_t dev_h) {
     free(d);
 }
 
-/*
- * Attaches an OS native window surface to a numbered swapchain slot [0..BGN_MAX_SURFACES-1].
- * kind: 1 = Wayland (handle_a = wl_display*, handle_b = wl_surface*),
- *       2 = Xlib (handle_a = Display*, handle_b = Window),
- *       3 = MetalLayer (handle_a = CAMetalLayer*, handle_b = 0),
- *       4 = WindowsHWND (handle_a = HINSTANCE, handle_b = HWND).
- */
 static uint32_t bgn_attach_surface_slot(
     BgnDevice *d,
     uint32_t surface_id,
@@ -825,8 +811,6 @@ void bgn_destroy_shader(uint64_t sh_h) {
     if (sh_h) wgpuShaderModuleRelease((WGPUShaderModule)(uintptr_t)sh_h);
 }
 
-/* Blend codes match gpu_native.blend_code: 0 Opaque, 1 Alpha, 2 Additive, 3 Premultiplied, 4 Multiply.
- * Returns 0 when the target must be written without blending. */
 static int bgn_blend_state(uint32_t blend_mode, WGPUBlendState *out) {
     *out = (WGPUBlendState)WGPU_BLEND_STATE_INIT;
     out->color.operation = WGPUBlendOperation_Add;
@@ -1651,7 +1635,6 @@ uint64_t bgn_submit(uint64_t dev_h, uint64_t cmd_h) {
         cb.userdata1 = wt;
         wgpuQueueOnSubmittedWorkDone(d->queue, cb);
     }
-    /* Non-blocking poll: advances callbacks without stalling the CPU frame pipeline. */
     (void)(wgpuDevicePoll(d->device, WGPU_FALSE, NULL) & 1u);
     return d->error_count == 0 ? seq : 0u;
 }
