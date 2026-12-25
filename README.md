@@ -27,7 +27,7 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 | `pkg/spatial` | 64-bit `WorldPos`, `Vec2`, `Vec3`, `Mat4`, `Quat`, `Transform3D`, `LocalTransform3D`, `GlobalTransform3D`, `SpatialGrid2D`, binned-SAH `Bvh3D`, `FixedClock`, and hierarchy propagation. |
 | `pkg/input` | `InputFrame`, `ActionMap`, `InputLog`, 256-key `HidKeys`, `GamepadState`, `TouchState`, `ImeState`, and `ActionScheme` with JSON rebinding. |
 | `pkg/assets` | Blake3 `AssetId`, `Handle<T>`, `AssetStore<T>`, `AssetServerState`, `AssetGraph` DAG (`verify.spec` proved), pure-Blood glTF 2.0, GLB, WAV, FLAC, OGG, DDS, KTX2, and JPEG codecs, `DataAssetStore<T>`, `MediaCatalog`, and procedural meshes and textures. |
-| `pkg/scene` | Scene files with one entity per file, strict loading of several scenes into one world, `SceneSet`, unloading, and the `check` command for games. |
+| `pkg/scene` | Scene files with one entity per file, strict loading of several scenes into one world, `SceneSet`, unloading, edits by entity ID with undo and redo, and the `check` command for games. |
 | `pkg/gpu_api` | Linear-handle `service Gpu` across 15 handle types and 18 texture formats (including BC, ETC2, ASTC, sRGB, `Rgba16Float`, and `Depth32Float`), MSAA, MRT, indirect draw, timestamps, `Gpu.Sim`, and `Gpu.Wasm` (49 opcodes). |
 | `pkg/audio_api` | `service Audio` (`play`, `set_bus_gain`, `set_track`, `upload_clip`, `unload_clip`, `play_clip`, `set_bus_effect`), `Audio.Sim`, `Audio.Wasm`, 3D spatial attenuation, and `AudioPlugin`. |
 | `pkg/render` | `RenderGraph.plan`, persistent `linear struct GpuCache`, `Batch2DCache`, `TransientPool`, 2D SDF, sprite, 9-slice, and BiDi TrueType text (`text.blood`, `shaping.blood`), 3-pass GGX PBR with 3x3 PCF shadows, up to 32 dynamic point and spot lights, 256-light Clustered Forward+, SSAO, SSR, ACES and AgX HDR bloom (`pbr_cache.blood`, `pbr_advanced.blood`), DEFLATE PNG encoder, and 2D and 3D TUI renderer. |
@@ -57,7 +57,7 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 
 - **Native backends.** `pkg/gpu_native` (`wgpu-native` v29 with Wayland, X11, Metal, and Win32 surface attachment, swapchains, compute, readback), `pkg/platform_native` (Linux Wayland and X11, macOS Cocoa and `CAMetalLayer`, Windows Win32, mobile bridges, cross-platform gamepads with rumble, PNG and WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice synth, PCM clip mixer, per-bus DSP, and `set_track` music playback over PipeWire, PulseAudio, ALSA, CoreAudio, and WASAPI), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer`, `Transport.UdpPeer`, and `Transport.UdpReliablePeer` over `std.sys.Net`), `pkg/hot_reload_native` (`FileWatcher.Native` over Linux `inotify`, macOS `kqueue`, and polling fallback), and `pkg/plugin_native` (optional C-ABI dynamic plugin loader over `dlopen` and `LoadLibraryA`).
 - **WebAssembly.** `pkg/platform_wasm` (zero-import pull-ABI bridge, unified 2D, 3D, PBR, and compute WebGPU executor in `bloody_webgpu.js`, browser gamepads, touch, IME, and `fetch` plus IndexedDB storage), `pkg/wasm_smoke`.
-- **Agent and editor tooling.** `pkg/agent` (JSON-RPC 2.0 protocol, row-level undo and redo, `StudioContribution` and `StudioEvent` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server with `poll_app_with` and client), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D and 3D viewport transform gizmos), `pkg/studio` (standalone desktop Studio built on Blood's native `ui` and `ui.kit` packages with five workspaces, live plugin contributions, GPU viewport, and TCP attach), `pkg/test_runner`.
+- **Agent and editor tooling.** `pkg/agent` (JSON-RPC 2.0 protocol, row-level undo and redo, `StudioContribution` and `StudioEvent` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server with `poll_app_with` and client, and the `serve` command for games), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D and 3D viewport transform gizmos), `pkg/studio` (standalone desktop Studio built on Blood's native `ui` and `ui.kit` packages with five workspaces, live plugin contributions, GPU viewport, and TCP attach), `pkg/test_runner`.
 
 ## Example games
 
@@ -124,6 +124,37 @@ Each entity is one file at `scenes/<scene>/<id>.json`. The file is one line of J
 blood build arena3d.main -o /tmp/arena3d
 /tmp/arena3d check
 ```
+
+### Editing scenes while a game runs
+
+Run `serve` from the repository root to let several clients edit the scenes and play the game in one process:
+
+```sh
+/tmp/arena3d serve --port 7777
+```
+
+It listens on 127.0.0.1 and prints one line with the address when it is ready. Without `--port` it picks a free port. If the scenes do not load, it prints the problems and exits with status 1.
+
+Each request is one line of JSON, and `params_json` is a string that holds the parameters:
+
+```json
+{"id":1,"method":"scene.get","params_json":"{\"scene\":\"station\",\"id\":\"core-a1f3086c\"}"}
+```
+
+| Method | Parameters | Result |
+|---|---|---|
+| `scene.list` | `{}` | Every scene with its entity IDs, and the live entity behind each ID. |
+| `scene.get` | `{"scene":"station","id":"core-a1f3086c"}` | The rows that the file of this entity holds. |
+| `scene.edit` | `{"changes":[{"Delete":{"scene":"station","id":"core-a1f3086c"}}]}` | What changed in each row. The other changes are `SetRow`, `RemoveRow`, and `Spawn`. |
+| `scene.undo`, `scene.redo` | `{}` | What changed in each row. A client undoes only its own edits, and only until it disconnects. |
+| `play.start` | `{"live":false}` | The status. The game starts at tick 0 from the scene files. |
+| `play.stop` | `{}` | The status. The game's world is discarded. |
+
+An edit writes the files before it answers. `SetRow` and `RemoveRow` carry the row that the client last saw in `before`, and the server refuses the edit if the file holds something else. If somebody changed the files outside the server, the server refuses the edit with `disk_changed` and loads the files again.
+
+`play.start` builds a second copy of the game, so nothing from the simulation reaches the files. While the game plays, `world.*`, `sim.*`, and `studio.*` requests use that copy. While it is stopped, requests that would change the world fail with `not_playing`. With `"live":true`, scene edits also apply to the running game, and only the fields that an edit changed are overwritten.
+
+A game gets this command from `agent_native.serve`, which needs an `agent_native.Game` implementation that hands out the app's world. See `games/arena3d/main.blood`.
 
 ## Documentation
 

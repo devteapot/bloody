@@ -1,0 +1,517 @@
+namespace agent_native;
+
+// ---------------------------------------------------------------------------
+// A running game instance. It holds the edit app, which is built from the scene files, and a second app while the game
+// plays. Clients edit the scenes by entity ID through `scene.*` requests. Nothing from the Play app is ever saved.
+// ---------------------------------------------------------------------------
+
+/// Gives `agent_native.Instance` the world `W` inside an app, because `pkg/scene` clones the world but an app may not be cloneable.
+pub trait agent_native.Game<W> {
+	fn with_world(mut app: Self, use_world: (mut W) -> ());
+}
+
+/// An app with the scenes that were loaded into its world. All three are replaced together.
+priv struct agent_native.LoadedApp<A> {
+	app: A
+	lp: plugin.AppLoop
+	set: scene.SceneSet
+}
+
+/// One picture of the viewport.
+pub struct agent_native.Frame {
+	pub width: u32
+	pub height: u32
+	pub png: Vec<u8>
+}
+
+pub struct agent_native.Instance<A, W> {
+	priv create: fn() -> A
+	/// The directory that holds the scene directories.
+	priv root: str
+	/// The edit app, followed by the Play app while the game plays. The last one answers `world.*` requests.
+	priv apps: Vec<LoadedApp<A>>
+	priv live: bool
+	/// The files hold something that the Play app does not.
+	priv files_newer: bool
+	priv world_seq: u64
+	/// Holds the undo entries for `world.*` writes to the Play app.
+	priv session: agent.AgentSession
+	/// The viewport shows an older state than the last app in `apps`.
+	priv is_frame_old: bool
+	/// The server registry shows an older state than the last app in `apps`.
+	priv are_panels_old: bool
+	pub frame_us: u64
+}
+
+/// Creates an app, starts its plugins and then loads every scene under `root`.
+/// Plugins start first, so the entities they spawn take the first slots.
+priv fn build_app<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	create: fn() -> A,
+	root: str,
+) -> LoadedApp<A> needs { std.sys.Fs } fails { scene.Refused } {
+	let app = create()
+	let lp = plugin.AppLoop.new(60u32)
+	let report = lp.startup(mut app)
+	if !report.ok {
+		fail scene.Refused { problems: [scene.Problem { scene: "", file: "", cause: "plugins cannot start: ${e}" } for e in report.errors] }
+	}
+	let set = scene.SceneSet.new()
+	let problems: Vec<scene.Problem> = []
+	agent_native.Game.with_world(mut app) { mut w =>
+		try {
+			scene.load_dir<W>(mut set, mut w, root, 0u64)?
+		} catch {
+			scene.Refused { problems: found } => problems = found.clone()
+		}
+	}
+	if !problems.is_empty() {
+		lp.shutdown(mut app)
+		fail scene.Refused { problems: move problems }
+	}
+	LoadedApp<A> { app: move app, lp: move lp, set: move set }
+}
+
+/// Builds the edit app from the scene directories under `root`.
+pub fn agent_native.Instance.open<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	create: fn() -> A,
+	root: str,
+) -> agent_native.Instance<A, W> needs { std.sys.Fs } fails { scene.Refused } {
+	agent_native.Instance<A, W> {
+		create: create,
+		root: root.clone(),
+		apps: [build_app<A, W>(create, root)?],
+		live: false,
+		files_newer: false,
+		world_seq: 1u64,
+		session: agent.AgentSession.new(),
+		is_frame_old: true,
+		are_panels_old: true,
+		frame_us: 0u64,
+	}
+}
+
+priv fn is_playing<A, W>(inst: agent_native.Instance<A, W>) -> bool {
+	inst.apps.len() > 1u64
+}
+
+/// Advances the Play app by `dt` seconds of real time, and then answers the requests that have arrived.
+/// `draw` is called only for a viewport request after something changed.
+/// It returns false if there was nothing to do, so the caller can sleep.
+pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+	dt: f32,
+	draw: (A, plugin.AppLoop) -> Option<agent_native.Frame>,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+	let steps: u32 = 0u32
+	if is_playing(inst) && !srv.paused {
+		let frame_input = inst.apps[1].lp.ctx.input.clone()
+		let hid = inst.apps[1].lp.ctx.hid
+		steps = inst.apps[1].lp.step_frame(mut inst.apps[1].app, dt, frame_input, hid)
+		if steps > 0u32 {
+			mark_changed(mut inst)
+		}
+	}
+	start_poll(mut srv)
+	let served = srv.requests_served
+	while next_request(mut srv) is .Some((at, req)) {
+		if inst.are_panels_old {
+			sync_panels(mut inst, mut srv)
+		}
+		if req.method == "studio.viewport_frame" && inst.is_frame_old {
+			let shown = inst.apps.len() - 1u64
+			if draw(inst.apps[shown].app, inst.apps[shown].lp) is .Some(frame) {
+				srv.publish_preview_png("", frame.width, frame.height, frame.png)
+			} else {
+				srv.viewport_data_b64 = ""
+			}
+			inst.is_frame_old = false
+		}
+		let response = answer(mut inst, mut srv, at, req)
+		reply(mut srv, at, response)
+	}
+	let _ = finish_poll(mut srv)
+	steps > 0u32 || srv.requests_served > served
+}
+
+priv fn mark_changed<A, W>(mut inst: agent_native.Instance<A, W>) {
+	inst.is_frame_old = true
+	inst.are_panels_old = true
+}
+
+/// Copies the panels and media of the app that is shown into the server registry.
+priv fn sync_panels<A: plugin.AppRunner, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
+	let shown = inst.apps.len() - 1u64
+	let query = agent.StudioQuery { tick: inst.apps[shown].lp.ctx.tick, paused: srv.paused }
+	plugin.AppRunner.sync_studio_all(inst.apps[shown].app, query, mut srv.extensions, mut srv.media_catalog)
+	for entry in inst.apps[shown].lp.media_catalog.entries {
+		srv.media_catalog.upsert(entry)
+	}
+	// `step_frame` moves these into the catalog, but the edit app takes no steps.
+	for entry in inst.apps[shown].lp.ctx.media_entries {
+		srv.media_catalog.upsert(entry)
+	}
+	inst.are_panels_old = false
+}
+
+/// Call this whenever another app starts to answer `world.*` requests.
+priv fn show_other_app<A, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
+	inst.world_seq += 1u64
+	inst.session = agent.AgentSession.new()
+	srv.paused = false
+	srv.extensions.clear()
+	srv.media_catalog = assets.MediaCatalog.new()
+	mark_changed(mut inst)
+}
+
+/// Why a request failed. `code` is short and stable, and `details_json` holds the rest.
+priv struct agent_native.Failure {
+	code: str
+	details_json: str = ""
+}
+
+priv fn answer<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+	at: u64,
+	req: agent.RpcRequest,
+) -> str needs { std.sys.Fs, std.sys.Random } {
+	try {
+		let result: str = match req.method {
+			"scene.list" => std.json.encode(list_scenes(inst)),
+			"scene.get" => {
+				let p = params<agent_native.SceneGetParams>(req)?
+				let .Some(rows) = inst.apps[0].set.rows(p.scene, p.id) else { fail Failure { code: "unknown_entity" } }
+				std.json.encode(agent_native.SceneEntityRows { scene: p.scene.clone(), id: p.id.clone(), rows: rows })
+			}
+			"scene.edit" => {
+				let p = params<agent_native.SceneEditParams>(req)?
+				std.json.encode(change_scenes(mut inst, mut srv, at, SceneStep.Edit(p.changes.clone()))?)
+			}
+			"scene.undo" => std.json.encode(change_scenes(mut inst, mut srv, at, SceneStep.Undo)?),
+			"scene.redo" => std.json.encode(change_scenes(mut inst, mut srv, at, SceneStep.Redo)?),
+			"play.start" => {
+				let p = params<agent_native.PlayParams>(req)?
+				start_play(mut inst, mut srv, p.live)?
+				std.json.encode(instance_status(inst, srv, at))
+			}
+			"play.stop" => {
+				stop_play(mut inst, mut srv)?
+				std.json.encode(instance_status(inst, srv, at))
+			}
+			"studio.status" => std.json.encode(instance_status(inst, srv, at)),
+			_ => return answer_from_world(mut inst, mut srv, req)?,
+		}
+		agent.ok_response(req.id, result)
+	} catch {
+		Failure { code, details_json } => agent.error_response(req.id, code, details_json)
+	}
+}
+
+priv fn params<P: std.Json>(req: agent.RpcRequest) -> P fails { Failure } {
+	try {
+		std.json.decode<P>(req.params_json)?
+	} catch {
+		std.json.Bad { .. } => fail Failure { code: "bad_params" }
+	}
+}
+
+/// Lets the shared dispatcher answer from the app that is shown, and does what the request asks of that app.
+priv fn answer_from_world<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+	req: agent.RpcRequest,
+) -> str fails { Failure } {
+	let writes = agent.changes_world(req.method)
+	if writes && !is_playing(inst) {
+		// The edit world must hold what its files hold.
+		fail Failure { code: "not_playing" }
+	}
+	let shown = inst.apps.len() - 1u64
+	let tick = inst.apps[shown].lp.ctx.tick
+	let out = dispatch_studio_or_agent(mut srv, mut inst.session, mut inst.apps[shown].app, req, tick, inst.frame_us)
+	match out.control {
+		.Some(agent.ControlAction.Step { ticks }) => inst.apps[shown].lp.step_fixed_n(mut inst.apps[shown].app, ticks),
+		// The frame stays in force until the next one.
+		.Some(agent.ControlAction.InjectInput { frame }) => inst.apps[shown].lp.ctx.input = frame.clone(),
+		.None => {}
+	}
+	if writes {
+		mark_changed(mut inst)
+	}
+	send_panel_events(mut inst, mut srv)
+	out.response_json
+}
+
+// The lowering step of Blood 0.0.22 refuses `with_world` on an element of `inst.apps` if the function uses `inst` again.
+// The functions that take a `mut app` exist for that reason.
+
+priv fn copy_world<A: agent_native.Game<W>, W: std.Clone + std.Storable>(mut app: A) -> Vec<W> {
+	let out: Vec<W> = []
+	agent_native.Game.with_world(mut app) { mut w: W =>
+		// The checker takes the clone of a generic value for a view of it, so this keeps the original and leaves the clone.
+		let copy = w.clone()
+		out.push(std.mem.replace(mut w, move copy))
+	}
+	out
+}
+
+priv fn put_world<A: agent_native.Game<W>, W: std.Clone + std.Storable>(mut app: A, saved: W) {
+	agent_native.Game.with_world(mut app) { mut w: W => w = saved.clone() }
+}
+
+/// Hands the events that clients sent to panels to the plugins of the app that is shown.
+/// A plugin of the edit app may answer with a change of its world. That change is taken back, because the files do not hold it.
+priv fn send_panel_events<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+) {
+	let _ = srv.drain_ext_invocations()
+	let events = srv.drain_plugin_events()
+	if events.is_empty() {
+		return
+	}
+	let shown = inst.apps.len() - 1u64
+	let saved = if is_playing(inst) { Vec.new<W>() } else { copy_world<A, W>(mut inst.apps[0].app) }
+	let _ = plugin.AppRunner.dispatch_events_all(mut inst.apps[shown].app, events, mut inst.apps[shown].lp.ctx)
+	for before in saved {
+		put_world<A, W>(mut inst.apps[0].app, before)
+	}
+	mark_changed(mut inst)
+}
+
+// ---------------------------------------------------------------------------
+// Scenes
+// ---------------------------------------------------------------------------
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent_native.SceneGetParams {
+	pub scene: str
+	pub id: str
+}
+
+/// The rows of one entity as its file holds them.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent_native.SceneEntityRows {
+	pub scene: str
+	pub id: str
+	pub rows: Vec<scene.Row>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent_native.SceneEditParams {
+	pub changes: Vec<scene.Change>
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct agent_native.PlayParams {
+	/// Also apply accepted scene edits to the running game.
+	pub live: bool = false
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent_native.ListedEntity {
+	pub id: str
+	/// The handle in the world that answers `world.*` requests. It is null if that world no longer has the entity.
+	pub entity: Option<ecs.Entity>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent_native.ListedScene {
+	pub name: str
+	pub entities: Vec<agent_native.ListedEntity>
+}
+
+/// The loaded scenes. The handles are valid while `world_seq` in the status stays the same.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent_native.SceneListing {
+	pub world_seq: u64
+	pub scenes: Vec<agent_native.ListedScene>
+}
+
+/// The details of `disk_changed` and `disk_failed`. `kind` and `not_restored` are empty for `disk_changed`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct agent_native.DiskDetails {
+	pub paths: Vec<str>
+	pub kind: str = ""
+	pub not_restored: Vec<str> = []
+	/// The scenes were loaded from the files again before this response.
+	pub reloaded: bool
+	/// Why loading the files again failed. The scenes then still hold what they held before.
+	pub problems: Vec<scene.Problem>
+}
+
+priv enum agent_native.SceneStep {
+	Edit(Vec<scene.Change>)
+	Undo
+	Redo
+}
+
+priv fn list_scenes<A: ecs.Reflect, W>(inst: agent_native.Instance<A, W>) -> agent_native.SceneListing {
+	let shown = inst.apps.len() - 1u64
+	let handles = Map.new<str, ecs.Entity>()
+	for loaded in inst.apps[shown].set.scenes {
+		for item in loaded.entities {
+			if ecs.Reflect.is_entity_alive(inst.apps[shown].app, item.entity) {
+				handles.insert("${loaded.name}/${item.id}", item.entity)
+			}
+		}
+	}
+	agent_native.SceneListing {
+		world_seq: inst.world_seq,
+		scenes: [agent_native.ListedScene {
+			name: loaded.name.clone(),
+			entities: [agent_native.ListedEntity { id: item.id.clone(), entity: handles.lookup("${loaded.name}/${item.id}") } for item in loaded.entities],
+		} for loaded in inst.apps[0].set.scenes],
+	}
+}
+
+priv fn instance_status<A: ecs.Reflect, W>(inst: agent_native.Instance<A, W>, srv: agent_native.RpcServer, at: u64) -> agent_native.StudioStatus {
+	let shown = inst.apps.len() - 1u64
+	agent_native.StudioStatus {
+		undo_depth: srv.peers[at].history.undo.len(),
+		redo_depth: srv.peers[at].history.redo.len(),
+		playing: is_playing(inst),
+		live: inst.live,
+		files_newer: inst.files_newer,
+		world_seq: inst.world_seq,
+		..studio_status(srv, inst.session, inst.apps[shown].app, inst.apps[shown].lp.ctx.tick, inst.frame_us)
+	}
+}
+
+/// Runs one edit, undo or redo for the client at `at`, on the files and the edit app.
+priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+	at: u64,
+	step: SceneStep,
+) -> Vec<scene.Delta> needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+	let set = std.mem.replace(mut inst.apps[0].set, scene.SceneSet.new())
+	let tick = inst.apps[0].lp.ctx.tick
+	let out = run_scene_step<A, W>(mut inst.apps[0].app, mut set, mut srv.peers[at].history, inst.root, step, tick)
+	inst.apps[0].set = move set
+	let done = match out {
+		SceneOutcome.Done(deltas) => deltas.clone(),
+		SceneOutcome.Failed(failure) => fail failure.clone(),
+		SceneOutcome.OnDisk { code, details } => {
+			// The edit app no longer matches the files, so load them before the client tries again.
+			let problems = if details.reloaded { reload(mut inst, mut srv) } else { Vec.new<scene.Problem>() }
+			let reloaded = details.reloaded && problems.is_empty()
+			fail Failure { code: code.clone(), details_json: std.json.encode(agent_native.DiskDetails { reloaded: reloaded, problems: problems, ..details.clone() }) }
+		}
+	}
+	if inst.live {
+		let play_tick = inst.apps[1].lp.ctx.tick
+		scene.apply_live(mut inst.apps[1].set, mut inst.apps[1].app, done, play_tick)
+	}
+	files_changed(mut inst)
+	mark_changed(mut inst)
+	done
+}
+
+priv enum agent_native.SceneOutcome {
+	Done(Vec<scene.Delta>)
+	Failed(Failure)
+	/// `details.reloaded` says whether the scenes have to be loaded again.
+	OnDisk { code: str, details: agent_native.DiskDetails }
+}
+
+priv fn run_scene_step<A: agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut app: A,
+	mut set: scene.SceneSet,
+	mut history: scene.History,
+	root: str,
+	step: SceneStep,
+	tick: u64,
+) -> SceneOutcome needs { std.sys.Fs, std.sys.Random } {
+	let out = SceneOutcome.Done([])
+	agent_native.Game.with_world(mut app) { mut w =>
+		out = try {
+			match step {
+				SceneStep.Edit(changes) => SceneOutcome.Done(scene.edit<W>(mut history, mut set, mut w, root, changes, tick)?)
+				SceneStep.Undo => if scene.undo<W>(mut history, mut set, mut w, root, tick)? is .Some(deltas) {
+					SceneOutcome.Done(deltas)
+				} else {
+					SceneOutcome.Failed(Failure { code: "nothing_to_undo" })
+				}
+				SceneStep.Redo => if scene.redo<W>(mut history, mut set, mut w, root, tick)? is .Some(deltas) {
+					SceneOutcome.Done(deltas)
+				} else {
+					SceneOutcome.Failed(Failure { code: "nothing_to_redo" })
+				}
+			}
+		} catch {
+			scene.Refused { problems } => SceneOutcome.Failed(Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) })
+			scene.DiskChanged { paths } => SceneOutcome.OnDisk { code: "disk_changed", details: agent_native.DiskDetails { paths: paths.clone(), reloaded: true, problems: [] } }
+			scene.DiskFailed { path, kind, not_restored } => SceneOutcome.OnDisk {
+				code: "disk_failed",
+				details: agent_native.DiskDetails { paths: [path.clone()], kind: "${kind}", not_restored: not_restored.clone(), reloaded: !not_restored.is_empty(), problems: [] },
+			}
+		}
+	}
+	out
+}
+
+/// Compares the files with what the Play app was built from. Call it after the edit app or its scenes changed.
+priv fn files_changed<A, W>(mut inst: agent_native.Instance<A, W>) {
+	inst.files_newer = is_playing(inst) && !inst.apps[0].set.same_files(inst.apps[1].set)
+}
+
+/// Replaces the edit app with one that is built from the files. On failure it changes nothing and returns every problem.
+priv fn reload<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+) -> Vec<scene.Problem> needs { std.sys.Fs } {
+	try {
+		let next = build_app<A, W>(inst.create, inst.root)?
+		inst.apps[0].lp.shutdown(mut inst.apps[0].app)
+		inst.apps[0] = move next
+	} catch {
+		scene.Refused { problems } => return problems.clone()
+	}
+	files_changed(mut inst)
+	if !is_playing(inst) {
+		show_other_app(mut inst, mut srv)
+	}
+	[]
+}
+
+// ---------------------------------------------------------------------------
+// Play and Stop
+// ---------------------------------------------------------------------------
+
+/// Builds the Play app from the files. The edit app stays as it is, also on failure.
+priv fn start_play<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+	live: bool,
+) needs { std.sys.Fs } fails { Failure } {
+	if is_playing(inst) {
+		fail Failure { code: "already_playing" }
+	}
+	let play = try {
+		build_app<A, W>(inst.create, inst.root)?
+	} catch {
+		scene.Refused { problems } => fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) }
+	}
+	inst.apps.push(move play)
+	inst.live = live
+	files_changed(mut inst)
+	if inst.files_newer {
+		// The files changed on disk since the edit app loaded them, so bring the edit app up to date as well.
+		let _ = reload(mut inst, mut srv)
+	}
+	show_other_app(mut inst, mut srv)
+}
+
+/// Shuts the Play app down and discards it.
+priv fn stop_play<A: plugin.AppRunner, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) fails { Failure } {
+	if !is_playing(inst) {
+		fail Failure { code: "not_playing" }
+	}
+	inst.apps[1].lp.shutdown(mut inst.apps[1].app)
+	inst.apps.truncate(1u64)
+	inst.live = false
+	inst.files_newer = false
+	show_other_app(mut inst, mut srv)
+}

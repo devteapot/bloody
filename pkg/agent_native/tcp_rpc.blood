@@ -18,6 +18,14 @@ pub struct agent_native.StudioStatus {
 	pub undo_depth: u64 = 0u64
 	pub redo_depth: u64 = 0u64
 	pub frame_us: u64 = 0u64
+	/// The fields below stay at their defaults on a host that serves one world without scenes.
+	pub playing: bool = false
+	pub live: bool = false
+	/// The scene files hold something that the running game does not.
+	pub files_newer: bool = false
+	/// Increases each time another world starts to answer `world.*` requests.
+	/// A live handle from an earlier world can name a different entity.
+	pub world_seq: u64 = 0u64
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -39,6 +47,10 @@ pub linear struct agent_native.RpcPeer {
 	pub inbox: std.bytes.Bytes
 	pub outbox: std.bytes.Bytes
 	pub scan_from: u64
+	/// The scene edits of this client. They go away with the connection.
+	pub history: scene.History
+	/// The server closes the connection at the end of the current poll.
+	pub closing: bool
 }
 
 /// Non-blocking TCP JSON-RPC server embedded in a running game loop.
@@ -276,142 +288,195 @@ priv fn pop_peer_line(mut peer: agent_native.RpcPeer) -> (u32, str) {
 	(1u32, trimmed)
 }
 
-priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
-	srv_title: str,
-	bearer_token: str,
-	vp_format: str,
-	vp_w: u32,
-	vp_h: u32,
-	vp_seq: u64,
-	vp_data_b64: str,
-	media_catalog: assets.MediaCatalog,
-	mut paused: bool,
-	mut extensions: agent.ExtensionRegistry,
+/// Accepts waiting clients, sends queued responses, and reads the bytes that have arrived.
+priv fn start_poll(mut srv: agent_native.RpcServer) needs { std.sys.Net } {
+	// Accept any pending non-blocking clients (cap per frame at 8)
+	for _ in 0u32..8u32 {
+		let accepted = try {
+			let peer_fd = std.sys.Net.accept_nonblocking(srv.listener)?
+			srv.peers.push_linear(agent_native.RpcPeer {
+				fd: move peer_fd,
+				inbox: std.bytes.Bytes.with_capacity(512u64),
+				outbox: std.bytes.Bytes.with_capacity(512u64),
+				scan_from: 0u64,
+				history: scene.History.new(),
+				closing: false,
+			})
+			true
+		} catch {
+			std.sys.IoError { .. } => false,
+		}
+		if !accepted { break }
+	}
+	// The checker does not lend out linear elements in a `for` loop, so this counts by hand.
+	let at: u64 = 0u64
+	while at < srv.peers.len() {
+		// Up to 1 MiB per poll, and nothing from a client that has not taken its last response yet
+		let is_open = flush_peer_outbox(mut srv.peers[at]) && (srv.peers[at].outbox.len() > 0u64 || recv_peer_inbox(mut srv.peers[at]))
+		srv.peers[at].closing = !is_open
+		at += 1u64
+	}
+}
+
+/// Returns the next request that has arrived and the index of its peer.
+/// It answers a line that is not a request itself and closes that connection. A web page can send an HTTP request
+/// to this port, and the body may hold a line that is a valid request. The server must not reach that line.
+priv fn next_request(mut srv: agent_native.RpcServer) -> Option<(u64, agent.RpcRequest)> needs { std.sys.Net } {
+	for at in 0u64..srv.peers.len() {
+		while !srv.peers[at].closing && srv.peers[at].outbox.len() == 0u64 {
+			let (status, line) = pop_peer_line(mut srv.peers[at])
+			if status == 0u32 {
+				break
+			}
+			if status == 2u32 {
+				reply(mut srv, at, agent.error_response(0u64, "request_too_large", ""))
+				srv.peers[at].closing = true
+				break
+			}
+			if line.is_empty() {
+				continue
+			}
+			let req = try {
+				std.json.decode<agent.RpcRequest>(line)?
+			} catch {
+				std.json.Bad { .. } => {
+					reply(mut srv, at, agent.error_response(0u64, "invalid_rpc_json", ""))
+					srv.peers[at].closing = true
+					break
+				}
+			}
+			if bearer_matches(srv.bearer_token, req.auth_token) {
+				return .Some((at, req))
+			}
+			reply(mut srv, at, agent.error_response(req.id, "unauthorized", ""))
+		}
+	}
+	.None
+}
+
+/// Queues a response line for the peer at `at` and sends what the socket takes.
+priv fn reply(mut srv: agent_native.RpcServer, at: u64, response_json: str) needs { std.sys.Net } {
+	srv.peers[at].outbox.push_str(response_json)
+	srv.peers[at].outbox.push_byte('\n')
+	if !flush_peer_outbox(mut srv.peers[at]) {
+		srv.peers[at].closing = true
+	}
+	srv.requests_served += 1u64
+}
+
+/// Drops the closed connections, and returns how many response bytes still wait.
+priv fn finish_poll(mut srv: agent_native.RpcServer) -> u64 needs { std.sys.Net } {
+	let any_closing = false
+	for at in 0u64..srv.peers.len() {
+		any_closing = any_closing || srv.peers[at].closing
+	}
+	if any_closing {
+		let kept = Vec.new_linear<agent_native.RpcPeer>()
+		let old_peers = std.mem.replace(mut srv.peers, Vec.new_linear<agent_native.RpcPeer>())
+		old_peers.drain_with { move peer =>
+			if peer.closing {
+				let agent_native.RpcPeer { fd, .. } = move peer
+				std.sys.Net.close_quiet(move fd)
+			} else {
+				kept.push_linear(move peer)
+			}
+		}
+		let old_empty = std.mem.replace(mut srv.peers, move kept)
+		old_empty.drain_with { move peer =>
+			let agent_native.RpcPeer { fd, .. } = move peer
+			std.sys.Net.close_quiet(move fd)
+		}
+	}
+	srv.pending_out_bytes()
+}
+
+priv fn studio_status<W: ecs.Reflect>(
+	srv: agent_native.RpcServer,
+	session: agent.AgentSession,
+	w: W,
+	tick: u64,
 	frame_us: u64,
+) -> agent_native.StudioStatus {
+	agent_native.StudioStatus {
+		title: srv.app_title.clone(),
+		tick: tick,
+		paused: srv.paused,
+		entity_count: ecs.Reflect.live_entities(w).len(),
+		table_count: ecs.Reflect.table_count(w),
+		tx_count: session.tx_count,
+		undo_depth: session.undo_stack.len(),
+		redo_depth: session.redo_stack.len(),
+		frame_us: frame_us,
+	}
+}
+
+/// Answers one request from the server's registry, viewport and media, or from the world `w`.
+priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
+	mut srv: agent_native.RpcServer,
 	mut session: agent.AgentSession,
 	mut w: W,
-	req_line: str,
+	req: agent.RpcRequest,
 	tick: u64,
+	frame_us: u64,
 ) -> agent.RpcDispatchOut {
-	let req = try {
-		std.json.decode<agent.RpcRequest>(req_line)?
-	} catch {
-		std.json.Bad { .. } => {
-			return agent.RpcDispatchOut {
-				response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: 0u64, ok: false, result_json: "", error: "invalid_rpc_json" }),
-				control: .None,
+	if srv.extensions.handle_rpc(req, tick) is .Some(ext_resp) {
+		return agent.RpcDispatchOut { response_json: std.json.encode(ext_resp), control: .None }
+	}
+	let result: Option<str> = match req.method {
+		"studio.viewport_frame" => .Some(std.json.encode(viewport_frame(srv, req.params_json))),
+		"studio.media_catalog" => .Some(std.json.encode(srv.media_catalog)),
+		"studio.status" => .Some(std.json.encode(studio_status(srv, session, w, tick, frame_us))),
+		"studio.pause" => {
+			srv.paused = true
+			.Some("{\"paused\":true}")
+		}
+		"studio.resume" => {
+			srv.paused = false
+			.Some("{\"paused\":false}")
+		}
+		"studio.inspect_entity" => {
+			let p = try { std.json.decode<agent.EntityParam>(req.params_json)? } catch {
+				std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 			}
+			.Some(std.json.encode(entity_rows(w, p.entity)))
 		}
+		_ => .None,
 	}
-
-	if !bearer_matches(bearer_token, req.auth_token) {
-		return agent.RpcDispatchOut {
-			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: false, result_json: "", error: "unauthorized" }),
-			control: .None,
-		}
+	if result is .Some(json) {
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, json), control: .None }
 	}
+	agent.dispatch_request(mut session, mut w, req, tick)
+}
 
-	if extensions.handle_rpc(req, tick) is .Some(ext_resp) {
-		return agent.RpcDispatchOut {
-			response_json: std.json.encode(ext_resp),
-			control: .None,
-		}
+priv fn viewport_frame(srv: agent_native.RpcServer, params_json: str) -> agent.ViewportFrameResult {
+	let p = try { std.json.decode<agent.ViewportFrameParams>(params_json)? } catch {
+		std.json.Bad { .. } => agent.ViewportFrameParams {},
 	}
+	let has_frame = !srv.viewport_data_b64.is_empty()
+	let unchanged = has_frame && p.since_seq > 0u64 && srv.viewport_seq == p.since_seq
+	agent.ViewportFrameResult {
+		has_frame: has_frame,
+		unchanged: unchanged,
+		format: srv.viewport_format.clone(),
+		width: srv.viewport_w,
+		height: srv.viewport_h,
+		seq: srv.viewport_seq,
+		data_b64: if unchanged { "" } else { srv.viewport_data_b64.clone() },
+	}
+}
 
-	if req.method == "studio.viewport_frame" {
-		let p = try { std.json.decode<agent.ViewportFrameParams>(req.params_json)? } catch {
-			std.json.Bad { .. } => agent.ViewportFrameParams {},
-		}
-		let has_frame = !vp_data_b64.is_empty()
-		let vp_frame = if has_frame && p.since_seq > 0u64 && vp_seq == p.since_seq {
-			agent.ViewportFrameResult {
-				has_frame: true,
-				unchanged: true,
-				format: vp_format.clone(),
-				width: vp_w,
-				height: vp_h,
-				seq: vp_seq,
-				data_b64: "",
+priv fn entity_rows<W: ecs.Reflect>(w: W, entity: ecs.Entity) -> Vec<agent_native.EntityRowJson> {
+	let rows: Vec<agent_native.EntityRowJson> = []
+	for ti in 0u64..ecs.Reflect.table_count(w) {
+		if ecs.Reflect.get_json(w, ti, entity) is .Some(val) {
+			let tname = match ecs.Reflect.table_info(w, ti) {
+				.Some(info) => info.name,
+				.None => "table_${ti}",
 			}
-		} else {
-			agent.ViewportFrameResult {
-				has_frame: has_frame,
-				unchanged: false,
-				format: vp_format.clone(),
-				width: vp_w,
-				height: vp_h,
-				seq: vp_seq,
-				data_b64: vp_data_b64.clone(),
-			}
-		}
-		return agent.RpcDispatchOut {
-			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: std.json.encode(vp_frame), error: "" }),
-			control: .None,
+			rows.push(agent_native.EntityRowJson { table_idx: ti, table_name: tname, json_value: val })
 		}
 	}
-
-	if req.method == "studio.media_catalog" {
-		return agent.RpcDispatchOut {
-			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: std.json.encode(media_catalog), error: "" }),
-			control: .None,
-		}
-	}
-
-	if req.method == "studio.status" {
-		let st = agent_native.StudioStatus {
-			title: srv_title.clone(),
-			tick: tick,
-			paused: paused,
-			entity_count: ecs.Reflect.live_entities(w).len(),
-			table_count: ecs.Reflect.table_count(w),
-			tx_count: session.tx_count,
-			undo_depth: session.undo_stack.len(),
-			redo_depth: session.redo_stack.len(),
-			frame_us: frame_us,
-		}
-		return agent.RpcDispatchOut {
-			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: std.json.encode(st), error: "" }),
-			control: .None,
-		}
-	}
-	if req.method == "studio.pause" {
-		paused = true
-		return agent.RpcDispatchOut {
-			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: "{\"paused\":true}", error: "" }),
-			control: .None,
-		}
-	}
-	if req.method == "studio.resume" {
-		paused = false
-		return agent.RpcDispatchOut {
-			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: "{\"paused\":false}", error: "" }),
-			control: .None,
-		}
-	}
-	if req.method == "studio.inspect_entity" {
-		let p = try { std.json.decode<agent.EntityParam>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut {
-				response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: false, result_json: "", error: "bad_params" }),
-				control: .None,
-			},
-		}
-		let rows: Vec<agent_native.EntityRowJson> = []
-		let n = ecs.Reflect.table_count(w)
-		for ti in 0u64..n {
-			if ecs.Reflect.get_json(w, ti, p.entity) is .Some(val) {
-				let tname = match ecs.Reflect.table_info(w, ti) {
-					.Some(info) => info.name,
-					.None => "table_${ti}",
-				}
-				rows.push(agent_native.EntityRowJson { table_idx: ti, table_name: tname, json_value: val })
-			}
-		}
-		return agent.RpcDispatchOut {
-			response_json: std.json.encode(agent.RpcResponse { jsonrpc: "2.0", id: req.id, ok: true, result_json: std.json.encode(rows), error: "" }),
-			control: .None,
-		}
-	}
-	agent.dispatch_rpc(mut session, mut w, req_line, tick)
+	rows
 }
 
 priv fn poll_app_prefix<A: plugin.AppRunner + ecs.Reflect>(
@@ -504,124 +569,17 @@ pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
 	frame_us: u64,
 	on_control: (mut W, move agent.ControlAction, mut u64) -> (),
 ) -> (u64, u64) needs { std.sys.Net } {
-	// Accept any pending non-blocking clients (cap per frame at 8)
-	for _ in 0u32..8u32 {
-		let accepted = try {
-			let peer_fd = std.sys.Net.accept_nonblocking(srv.listener)?
-			srv.peers.push_linear(agent_native.RpcPeer {
-				fd: move peer_fd,
-				inbox: std.bytes.Bytes.with_capacity(512u64),
-				outbox: std.bytes.Bytes.with_capacity(512u64),
-				scan_from: 0u64,
-			})
-			true
-		} catch {
-			std.sys.IoError { .. } => false,
+	start_poll(mut srv)
+	let served = srv.requests_served
+	while next_request(mut srv) is .Some((at, req)) {
+		let out = dispatch_studio_or_agent(mut srv, mut session, mut w, req, tick, frame_us)
+		if out.control is .Some(ctrl) {
+			on_control(mut w, move ctrl, mut tick)
 		}
-		if !accepted { break }
+		reply(mut srv, at, out.response_json)
 	}
-
-	let handled: u64 = 0u64
-	let pending_out_bytes: u64 = 0u64
-	let n_peers = srv.peers.len()
-	let dead_flags: Vec<bool> = Vec.with_capacity<bool>(n_peers)
-	let any_dead = false
-
-	for idx in 0u64..n_peers {
-		// 1. Flush pending outbox first
-		let dead = !flush_peer_outbox(mut srv.peers[idx])
-
-		// 2. Backpressure: only read/dispatch if outbox is empty
-		if !dead && srv.peers[idx].outbox.len() == 0u64 {
-			// 3. Read up to 1 MiB per frame in 64 KiB chunks until WouldBlock
-			if !recv_peer_inbox(mut srv.peers[idx]) {
-				dead = true
-			}
-
-			// 4. Scan complete '\n'-delimited lines from scan_from, stopping if outbox fills
-			while !dead && srv.peers[idx].outbox.len() == 0u64 {
-				let (status, trimmed) = pop_peer_line(mut srv.peers[idx])
-				if status == 0u32 {
-					break
-				}
-				if status == 2u32 {
-					let err_json = std.json.encode(agent.RpcResponse {
-						jsonrpc: "2.0",
-						id: 0u64,
-						ok: false,
-						result_json: "",
-						error: "request_too_large",
-					})
-					srv.peers[idx].outbox.push_str(err_json)
-					srv.peers[idx].outbox.push_byte('\n')
-					let _ = flush_peer_outbox(mut srv.peers[idx])
-					dead = true
-					break
-				}
-				if !trimmed.is_empty() {
-					let p_flag = srv.paused
-					let out = dispatch_studio_or_agent(
-						srv.app_title,
-						srv.bearer_token,
-						srv.viewport_format,
-						srv.viewport_w,
-						srv.viewport_h,
-						srv.viewport_seq,
-						srv.viewport_data_b64,
-						srv.media_catalog,
-						mut p_flag,
-						mut srv.extensions,
-						frame_us,
-						mut session,
-						mut w,
-						trimmed,
-						tick,
-					)
-					srv.paused = p_flag
-					if out.control is .Some(ctrl) {
-						on_control(mut w, move ctrl, mut tick)
-					}
-					// 5. Append response + '\n' to outbox and flush once more
-					srv.peers[idx].outbox.push_str(out.response_json)
-					srv.peers[idx].outbox.push_byte('\n')
-					if !flush_peer_outbox(mut srv.peers[idx]) {
-						dead = true
-					}
-					handled += 1u64
-					srv.requests_served += 1u64
-				}
-			}
-		}
-
-		dead_flags.push(dead)
-		if dead {
-			any_dead = true
-		} else {
-			pending_out_bytes += srv.peers[idx].outbox.len()
-		}
-	}
-
-	// 6. Remove dead peers in one order-preserving drain_with pass
-	if any_dead {
-		let kept = Vec.new_linear<agent_native.RpcPeer>()
-		let cur_i: u64 = 0u64
-		let old_peers = std.mem.replace(mut srv.peers, Vec.new_linear<agent_native.RpcPeer>())
-		old_peers.drain_with { move peer =>
-			if dead_flags[cur_i] {
-				let agent_native.RpcPeer { fd, .. } = move peer
-				std.sys.Net.close_quiet(move fd)
-			} else {
-				kept.push_linear(move peer)
-			}
-			cur_i += 1u64
-		}
-		let old_empty = std.mem.replace(mut srv.peers, move kept)
-		old_empty.drain_with { move peer =>
-			let agent_native.RpcPeer { fd, .. } = move peer
-			std.sys.Net.close_quiet(move fd)
-		}
-	}
-	(handled, pending_out_bytes)
+	let pending_out_bytes = finish_poll(mut srv)
+	(srv.requests_served - served, pending_out_bytes)
 }
 
 /// Blocking TCP JSON-RPC client used by Bloody Studio and remote inspection scripts.

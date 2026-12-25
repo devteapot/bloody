@@ -34,7 +34,7 @@ The engine splits into three tiers.
 | Core | `pkg/gpu_api` | `[]` | Pure-Blood `service Gpu` contract, linear typestate handles, `Gpu.Sim` non-rasterizing layer |
 | Core | `pkg/audio_api` | `[]` | Pure-Blood `service Audio` contract and `Audio.Sim` layer over Blood's `pkg/audio` |
 | Core | `pkg/assets` | `[]` | Content-hashed `AssetId`, generational `Handle<T>`, asset dependency graph, `service AssetSource`, procedural generators |
-| Core | `pkg/scene` | `[]` | Entity files, strict multi-scene loading over `ecs.Reflect`, `SceneSet`, and the `check` command. Directory reading needs `std.sys.Fs` from the caller |
+| Core | `pkg/scene` | `[]` | Entity files, strict multi-scene loading over `ecs.Reflect`, `SceneSet`, edits with undo and redo, and the `check` command. File access needs `std.sys.Fs` from the caller |
 | Core | `pkg/render` | `[]` | `RenderWorld`, extraction helpers, data-only `RenderGraph` planner, 2D and 3D pass building blocks, capability tiers |
 | Core | `pkg/physics2d` | `[]` | Pure-Blood fixed-timestep 2D collision and rigid body module with `Serial` and `Pool` kernel layers |
 | Core | `pkg/net` | `[]` | Replication policy parser, `NetId` to `Entity` map, delta snapshots, spatial interest queries, client prediction, rollback buffers, `service Transport` |
@@ -43,7 +43,7 @@ The engine splits into three tiers.
 | Backends | `pkg/server_native` | `[]` (`test_caps: [.Scheduler, .Net]`) | Headless multi-zone server runtime wiring `std.tasks.PoolTasks`, `Pool` kernel layers, tick loop, and native transport |
 | Backends | `pkg/gpu_native` | `ffi` | Local C FFI layer implementing `service Gpu` over `wgpu-native` v29 on Linux and macOS |
 | Backends | `pkg/platform_native` | `ffi` | Native windowing, `RawWindowHandle` handoff to `pkg/gpu_native`, input, audio output, filesystem `AssetSource`, and native `Transport` on Linux and macOS |
-| Backends | `pkg/agent_native` | `[]` (`test_caps: [.Net]`) | In-game stdio and socket JSON-RPC listener serving `pkg/agent` transactions |
+| Backends | `pkg/agent_native` | `[]` (`test_caps: [.Net, .Fs, .Clock]`) | In-game stdio and socket JSON-RPC listener serving `pkg/agent` transactions, and the `serve` command with scene edits and Play |
 | Backends | `pkg/platform_wasm` | `ffi` | `wasm32-unknown-unknown` `cdylib` command-buffer pull ABI bridging browser WebGPU, WebAudio, `fetch`, and WebSocket |
 | Optional | `pkg/physics3d` | `[]` | Optional 3D physics module kept off the core critical path |
 | Tools | `pkg/inspect_cli` | `[.Stdio, .Fs, .Env]` | Standalone `bloody inspect` JSON-RPC client binary connecting to game or test processes |
@@ -315,7 +315,8 @@ An agent-first engine exposes world state, inputs, frames, and invariants throug
 
 `pkg/agent` defines a typed `Transaction` model. World mutations execute directly through `W: ecs.Reflect`, covering spawn entity, despawn entity, set field via JSON, attach relation, snapshot, and restore. Control requests such as `Step(n)` and `InjectInput` return to the per-game host, which invokes its own static tick function.
 
-- **Coding agents.** `pkg/agent_native` hosts the in-game stdio and socket JSON-RPC listener. The standalone `bloody inspect` binary in `pkg/inspect_cli` connects to the running game binary or headless test process to run queries, inject inputs, check invariants, and capture offscreen PNGs.
+- **Coding agents.** `pkg/agent_native` hosts the in-game stdio and socket JSON-RPC listener. The standalone `bloody inspect` binary in `pkg/inspect_cli` connects to the running game binary or headless test process to run queries, inject inputs, check invariants, and capture offscreen PNGs. The listener closes a connection after its first line that is not a valid request, because a web page can send an HTTP request to a loopback port.
+- **Scene editing and Play.** `agent_native.Instance` holds an edit app built from the scene files and, while the game plays, a second app built from the same files. `scene.*` requests change the files and the edit app, and each connection has its own `scene.History`. `world.*` requests go to the Play app and are refused while the game is stopped. `scene.apply_live` can also apply accepted edits to the Play app by entity ID.
 - **Per-game editor binary.** Because Blood has no `dyn Trait`, `pkg/editor` is a library compiled alongside a game's concrete `World` into a per-game editor binary built on Blood's `pkg/ui`. Every gizmo drag, inspector edit, and hierarchy change executes the exact same `Transaction` values.
 - **Viewport integration.** Because `pkg/ui` hides its GPU device while reserving slots via `ui.View.surface`, Milestone 2B spikes three concrete viewport bridges, including CPU readback into `WindowHost.upload_external`, a native child surface handle, and a second HTML canvas on WebAssembly.
 - **Data-first scenes.** `pkg/scene` stores each entity as one line of JSON at `scenes/<scene>/<id>.json`, and `ecs.Reflect` maps its rows to tables. One line per entity makes Git report a conflict when two branches change the same entity. Loading refuses unknown tables and fields, dangling references, second parents, and parent cycles. `SceneSet` records the scene, ID, live entity, and file bytes of each loaded entity. Typed Blood code is reserved for reusable prefabs and procedural generators.
