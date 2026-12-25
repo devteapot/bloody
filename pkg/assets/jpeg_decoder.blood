@@ -296,7 +296,7 @@ priv fn jpg_decode_block(
 	dc_tbl: JpgHuffTable,
 	ac_tbl: JpgHuffTable,
 	qt: [u16; 64],
-	mut dc_pred: i32,
+	mut dc_pred: i64,
 	cos_tbl: [f32; 64],
 ) -> Option<[u8; 64]> {
 	let coeffs: [f32; 64] = [
@@ -324,8 +324,8 @@ priv fn jpg_decode_block(
 		}
 		jpg_extend_sign(raw_dc, dc_cat.to_u32())
 	}
-	dc_pred = dc_pred + dc_diff
-	coeffs[0] = (dc_pred * qt[0].to_i32()).to_f32()
+	dc_pred = dc_pred + dc_diff.to_i64()
+	coeffs[0] = (dc_pred * qt[0].to_i64()).to_f32()
 
 	let k: u64 = 1u64
 	while k < 64u64 {
@@ -353,7 +353,7 @@ priv fn jpg_decode_block(
 		}
 		let ac_val = jpg_extend_sign(raw_ac, sz)
 		let natural_idx = jpg_zigzag_index(k)
-		coeffs[natural_idx] = (ac_val * qt[k].to_i32()).to_f32()
+		coeffs[natural_idx] = (ac_val.to_i64() * qt[k].to_i64()).to_f32()
 		k += 1u64
 	}
 
@@ -593,22 +593,38 @@ pub fn assets.decode_jpeg_rgba8(bytes: [u8]) -> Option<assets.TextureData> {
 		}
 	}
 
-	let cos_tbl = jpg_build_dct_cos_table()
+	// ITU-T T.81 A.2.2: a single-component (non-interleaved) scan always has one 8x8 data unit per MCU.
+	if num_comps == 1u64 {
+		comps[0].h_samp = 1u32
+		comps[0].v_samp = 1u32
+		max_h = 1u32
+		max_v = 1u32
+	}
+
 	let mcu_w = max_h * 8u32
 	let mcu_h = max_v * 8u32
 	let mcus_x = (width + mcu_w - 1u32) / mcu_w
 	let mcus_y = (height + mcu_h - 1u32) / mcu_h
-	let total_mcus = mcus_x * mcus_y
+	let total_mcus_u64 = mcus_x.to_u64() * mcus_y.to_u64()
+	let total_mcus = total_mcus_u64.to_u32()
 
-	let w64 = width.to_u64()
-	let h64 = height.to_u64()
-	let rgba = Vec.with_capacity<u8>(w64 * h64 * 4u64)
-	for _ in 0..(w64 * h64 * 4u64) {
-		rgba.push(0u8)
+	// Every 8x8 block requires at least 2 bits (1-bit DC symbol + 1-bit AC EOB), so 1 byte holds at most 4 blocks.
+	let blocks_per_mcu: u64 = 0u64
+	for c in 0..num_comps {
+		blocks_per_mcu += comps[c].h_samp.to_u64() * comps[c].v_samp.to_u64()
+	}
+	let avail_scan_bytes = bytes.len() - sos_data_start
+	if total_mcus_u64 * blocks_per_mcu > avail_scan_bytes * 4u64 {
+		return .None
 	}
 
+	let cos_tbl = jpg_build_dct_cos_table()
+	let w64 = width.to_u64()
+	let h64 = height.to_u64()
+	let rgba = Vec.new<u8>()
+
 	let reader = JpgBitReader { pos: sos_data_start, bit_buf: 0u32, bit_cnt: 0u32, hit_marker: 0u8 }
-	let dc_pred: [i32; 3] = [0i32, 0i32, 0i32]
+	let dc_pred: [i64; 3] = [0i64, 0i64, 0i64]
 	let mcu_index: u32 = 0u32
 
 	let comp_bufs: Vec<Vec<u8>> = []
@@ -620,7 +636,18 @@ pub fn assets.decode_jpeg_rgba8(bytes: [u8]) -> Option<assets.TextureData> {
 		comp_bufs.push(cb)
 	}
 
+	// Incremental MCU-row strip buffer (at most mcu_h rows at a time).
+	let strip_buf: Vec<u8> = []
+
 	for my in 0..mcus_y {
+		let base_y = (my * mcu_h).to_u64()
+		let strip_rows = if base_y + mcu_h.to_u64() <= h64 { mcu_h.to_u64() } else { h64 - base_y }
+		let strip_bytes = strip_rows * w64 * 4u64
+		strip_buf.clear()
+		for _ in 0..strip_bytes {
+			strip_buf.push(0u8)
+		}
+
 		for mx in 0..mcus_x {
 			for c in 0..num_comps {
 				let comp = comps[c]
@@ -652,26 +679,19 @@ pub fn assets.decode_jpeg_rgba8(bytes: [u8]) -> Option<assets.TextureData> {
 			}
 
 			let base_x = (mx * mcu_w).to_u64()
-			let base_y = (my * mcu_h).to_u64()
-			for py in 0..mcu_h.to_u64() {
-				let img_y = base_y + py
-				if img_y >= h64 {
-					continue
-				}
+			for py in 0..strip_rows {
 				for px in 0..mcu_w.to_u64() {
 					let img_x = base_x + px
 					if img_x >= w64 {
 						continue
 					}
-					let dst = (img_y * w64 + img_x) * 4u64
+					let dst = (py * w64 + img_x) * 4u64
 					if num_comps == 1u64 {
-						let sy = (py * comps[0].v_samp.to_u64()) / max_v.to_u64()
-						let sx = (px * comps[0].h_samp.to_u64()) / max_h.to_u64()
-						let v = comp_bufs[0][sy * (comps[0].h_samp * 8u32).to_u64() + sx]
-						rgba[dst] = v
-						rgba[dst + 1u64] = v
-						rgba[dst + 2u64] = v
-						rgba[dst + 3u64] = 255u8
+						let v = comp_bufs[0][py * 8u64 + px]
+						strip_buf[dst] = v
+						strip_buf[dst + 1u64] = v
+						strip_buf[dst + 2u64] = v
+						strip_buf[dst + 3u64] = 255u8
 					} else {
 						let y_sy = (py * comps[0].v_samp.to_u64()) / max_v.to_u64()
 						let y_sx = (px * comps[0].h_samp.to_u64()) / max_h.to_u64()
@@ -688,10 +708,10 @@ pub fn assets.decode_jpeg_rgba8(bytes: [u8]) -> Option<assets.TextureData> {
 						let gf = std.f32.clamp(std.f32.round(yv - 0.344136f32 * cb - 0.714136f32 * cr), 0.0f32, 255.0f32)
 						let bf = std.f32.clamp(std.f32.round(yv + 1.772f32 * cb), 0.0f32, 255.0f32)
 
-						rgba[dst] = rf.to_u8()
-						rgba[dst + 1u64] = gf.to_u8()
-						rgba[dst + 2u64] = bf.to_u8()
-						rgba[dst + 3u64] = 255u8
+						strip_buf[dst] = rf.to_u8()
+						strip_buf[dst + 1u64] = gf.to_u8()
+						strip_buf[dst + 2u64] = bf.to_u8()
+						strip_buf[dst + 3u64] = 255u8
 					}
 				}
 			}
@@ -701,10 +721,14 @@ pub fn assets.decode_jpeg_rgba8(bytes: [u8]) -> Option<assets.TextureData> {
 				if !jpg_consume_restart(bytes, mut reader) {
 					return .None
 				}
-				dc_pred[0] = 0i32
-				dc_pred[1] = 0i32
-				dc_pred[2] = 0i32
+				dc_pred[0] = 0i64
+				dc_pred[1] = 0i64
+				dc_pred[2] = 0i64
 			}
+		}
+
+		for i in 0..strip_bytes {
+			rgba.push(strip_buf[i])
 		}
 	}
 
@@ -981,7 +1005,7 @@ pub fn assets.encode_jpeg_with_subsampling(
 	subsampling: assets.JpegSubsampling,
 	restart_interval: u16,
 ) -> Vec<u8> {
-	if width == 0u32 || height == 0u32 || rgba.len() < width.to_u64() * height.to_u64() * 4u64 {
+	if width == 0u32 || height == 0u32 || width > 65535u32 || height > 65535u32 || rgba.len() < width.to_u64() * height.to_u64() * 4u64 {
 		return []
 	}
 	let luma_qt = jpg_std_luma_qt_zz()

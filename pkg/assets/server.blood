@@ -115,12 +115,17 @@ pub fn assets.Handle.to_weak<T>(h: assets.Handle<T>) -> assets.WeakHandle<T> {
 	assets.WeakHandle<T> { index: h.index, gen: h.gen, id: h.id }
 }
 
-/// Upgrades a weak handle to a strong handle if the asset is still live and strongly referenced.
+/// Upgrades a weak handle to a strong handle if the asset is still live, strongly referenced,
+/// and has not been collected since the handle was created.
 pub fn assets.WeakHandle.upgrade<T>(
 	w: assets.WeakHandle<T>,
 	server: assets.AssetServerState,
 ) -> Option<assets.Handle<T>> {
 	if server.strong_count(w.id) == 0u32 {
+		return .None
+	}
+	let live_gen = server.generations.lookup(w.id) ?? 1u32
+	if w.gen != live_gen {
 		return .None
 	}
 	match server.load_state(w.id) {
@@ -175,8 +180,9 @@ pub struct assets.AssetServerState {
 	pub states: Map<assets.AssetId, assets.LoadState>
 	pub strong_refs: Map<assets.AssetId, u32>
 	pub weak_refs: Map<assets.AssetId, u32>
+	pub generations: Map<assets.AssetId, u32>
 	pub path_to_id: Map<str, assets.AssetId>
-	pub id_to_path: Map<assets.AssetId, str>
+	pub id_to_paths: Map<assets.AssetId, Vec<str>>
 	pub sub_assets: Map<str, Vec<str>>
 	pub events: Vec<assets.AssetEvent>
 	pub deps_notified: Set<assets.AssetId>
@@ -187,11 +193,47 @@ pub fn assets.AssetServerState.new() -> assets.AssetServerState {
 		states: Map.new<assets.AssetId, assets.LoadState>(),
 		strong_refs: Map.new<assets.AssetId, u32>(),
 		weak_refs: Map.new<assets.AssetId, u32>(),
+		generations: Map.new<assets.AssetId, u32>(),
 		path_to_id: Map.new<str, assets.AssetId>(),
-		id_to_path: Map.new<assets.AssetId, str>(),
+		id_to_paths: Map.new<assets.AssetId, Vec<str>>(),
 		sub_assets: Map.new<str, Vec<str>>(),
 		events: [],
 		deps_notified: Set.new<assets.AssetId>(),
+	}
+}
+
+priv fn server_remove_id_path(mut id_to_paths: Map<assets.AssetId, Vec<str>>, id: assets.AssetId, path: str) {
+	if id_to_paths.lookup(id) is .Some(paths) {
+		let kept: Vec<str> = []
+		for i in 0..paths.len() {
+			if paths[i] != path {
+				kept.push(paths[i].clone())
+			}
+		}
+		if kept.is_empty() {
+			let _ = id_to_paths.remove(id)
+		} else {
+			id_to_paths.insert(id, move kept)
+		}
+	}
+}
+
+priv fn server_remove_sub_asset_entry(mut sub_assets: Map<str, Vec<str>>, full_path: str) {
+	let parsed = assets.AssetPath.parse(full_path)
+	if parsed.label.is_some() {
+		if sub_assets.lookup(parsed.path) is .Some(subs) {
+			let kept: Vec<str> = []
+			for i in 0..subs.len() {
+				if subs[i] != full_path {
+					kept.push(subs[i].clone())
+				}
+			}
+			if kept.is_empty() {
+				let _ = sub_assets.remove(parsed.path)
+			} else {
+				sub_assets.insert(parsed.path, move kept)
+			}
+		}
 	}
 }
 
@@ -201,8 +243,17 @@ pub fn assets.AssetServerState.register_path(
 	full_path: str,
 	id: assets.AssetId,
 ) {
+	if s.path_to_id.lookup(full_path) is .Some(old_id) {
+		if old_id != id {
+			server_remove_id_path(mut s.id_to_paths, old_id, full_path)
+		}
+	}
 	s.path_to_id.insert(full_path.clone(), id)
-	s.id_to_path.insert(id, full_path.clone())
+	let paths = s.id_to_paths.lookup(id) ?? Vec.new<str>()
+	if !paths.contains(full_path) {
+		paths.push(full_path.clone())
+	}
+	s.id_to_paths.insert(id, move paths)
 	let parsed = assets.AssetPath.parse(full_path)
 	if parsed.label.is_some() {
 		let subs = s.sub_assets.lookup(parsed.path) ?? Vec.new<str>()
@@ -355,8 +406,16 @@ pub fn assets.AssetServerState.collect_unused(mut s: assets.AssetServerState) ->
 		let _ = s.states.remove(id)
 		let _ = s.strong_refs.remove(id)
 		let _ = s.deps_notified.remove(id)
-		if s.id_to_path.remove(id) is .Some(p) {
-			let _ = s.path_to_id.remove(p)
+		let next_gen = (s.generations.lookup(id) ?? 1u32) + 1u32
+		s.generations.insert(id, next_gen)
+		if s.id_to_paths.remove(id) is .Some(paths) {
+			for pi in 0..paths.len() {
+				let p = paths[pi]
+				if s.path_to_id.lookup(p) == .Some(id) {
+					let _ = s.path_to_id.remove(p)
+					server_remove_sub_asset_entry(mut s.sub_assets, p)
+				}
+			}
 		}
 		s.events.push(assets.AssetEvent.Removed(id))
 	}
@@ -376,20 +435,22 @@ pub fn assets.AssetServerState.recursive_load_state(
 		assets.LoadState.Loaded => {}
 	}
 	let has_pending_dep = false
-	if s.id_to_path.lookup(id) is .Some(path) {
-		let deps = graph.transitive_deps_names(path)
-		for i in 0..deps.len() {
-			let dep_name = deps[i]
-			let dep_state = if s.path_to_id.lookup(dep_name) is .Some(dep_id) {
-				s.load_state(dep_id)
-			} else {
-				assets.LoadState.NotLoaded
-			}
-			match dep_state {
-				assets.LoadState.Failed(err) => return assets.LoadState.Failed(err.clone()),
-				assets.LoadState.NotLoaded => { has_pending_dep = true }
-				assets.LoadState.Loading => { has_pending_dep = true }
-				assets.LoadState.Loaded => {}
+	if s.id_to_paths.lookup(id) is .Some(paths) {
+		for pi in 0..paths.len() {
+			let deps = graph.transitive_deps_names(paths[pi])
+			for i in 0..deps.len() {
+				let dep_name = deps[i]
+				let dep_state = if s.path_to_id.lookup(dep_name) is .Some(dep_id) {
+					s.load_state(dep_id)
+				} else {
+					assets.LoadState.NotLoaded
+				}
+				match dep_state {
+					assets.LoadState.Failed(err) => return assets.LoadState.Failed(err.clone()),
+					assets.LoadState.NotLoaded => { has_pending_dep = true }
+					assets.LoadState.Loading => { has_pending_dep = true }
+					assets.LoadState.Loaded => {}
+				}
 			}
 		}
 	}

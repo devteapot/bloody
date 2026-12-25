@@ -66,6 +66,8 @@ pub struct assets.AssetStore<T> {
 	pub gens: Vec<u32>
 	pub ids: Vec<assets.AssetId>
 	pub by_id: Map<assets.AssetId, u32>
+	pub free_slots: Vec<u32>
+	pub id_gens: Map<assets.AssetId, u32>
 }
 
 pub fn assets.AssetStore.new<T>() -> assets.AssetStore<T> {
@@ -74,6 +76,8 @@ pub fn assets.AssetStore.new<T>() -> assets.AssetStore<T> {
 		gens: [],
 		ids: [],
 		by_id: Map.new<assets.AssetId, u32>(),
+		free_slots: [],
+		id_gens: Map.new<assets.AssetId, u32>(),
 	}
 }
 
@@ -83,17 +87,28 @@ pub fn assets.AssetStore.insert<T>(mut store: assets.AssetStore<T>, id: assets.A
 		store.items[i] = .Some(move asset)
 		return assets.Handle<T> { index: idx, gen: store.gens[i], id: id }
 	}
+	let next_gen = (store.id_gens.lookup(id) ?? 0u32) + 1u32
+	store.id_gens.insert(id, next_gen)
+	if !store.free_slots.is_empty() {
+		let idx = store.free_slots.pop() catch { std.NotFound { .. } => 0u32 }
+		let i = idx.to_u64()
+		store.items[i] = .Some(move asset)
+		store.gens[i] = next_gen
+		store.ids[i] = id
+		store.by_id.insert(id, idx)
+		return assets.Handle<T> { index: idx, gen: next_gen, id: id }
+	}
 	let idx = store.items.len().to_u32()
 	store.items.push(.Some(move asset))
-	store.gens.push(1u32)
+	store.gens.push(next_gen)
 	store.ids.push(id)
 	store.by_id.insert(id, idx)
-	assets.Handle<T> { index: idx, gen: 1u32, id: id }
+	assets.Handle<T> { index: idx, gen: next_gen, id: id }
 }
 
 pub fn assets.AssetStore.get_cloned<T: std.Clone>(store: assets.AssetStore<T>, h: assets.Handle<T>) -> Option<T> {
 	let i = h.index.to_u64()
-	if i >= store.items.len() || store.gens[i] != h.gen {
+	if i >= store.items.len() || store.gens[i] != h.gen || store.ids[i] != h.id {
 		return .None
 	}
 	if store.items[i] is .Some(v) {
@@ -105,11 +120,12 @@ pub fn assets.AssetStore.get_cloned<T: std.Clone>(store: assets.AssetStore<T>, h
 
 pub fn assets.AssetStore.remove<T>(mut store: assets.AssetStore<T>, h: assets.Handle<T>) -> bool {
 	let i = h.index.to_u64()
-	if i >= store.items.len() || store.gens[i] != h.gen || store.items[i].is_none() {
+	if i >= store.items.len() || store.gens[i] != h.gen || store.ids[i] != h.id || store.items[i].is_none() {
 		return false
 	}
 	store.items[i] = .None
 	store.gens[i] = store.gens[i] + 1u32
+	store.free_slots.push(h.index)
 	let _ = store.by_id.remove(h.id)
 	true
 }
@@ -177,16 +193,20 @@ pub struct assets.AssetGraph {
 	pub nodes: Vec<u32> = []
 	pub edges: Vec<assets.AssetEdge> = []
 	pub names: Vec<str> = []
+	pub next_id: u32 = 0u32
 }
 
 pub fn assets.AssetGraph.new() -> assets.AssetGraph {
-	assets.AssetGraph { nodes: [], edges: [], names: [] }
+	assets.AssetGraph { nodes: [], edges: [], names: [], next_id: 0u32 }
 }
 
 pub fn assets.AssetGraph.add_node(mut g: assets.AssetGraph, id: u32) {
 	if !g.nodes.contains(id) {
 		g.nodes.push(id)
 		g.names.push("asset_${id}")
+	}
+	if id < 0xFFFFFFFFu32 && id + 1u32 > g.next_id {
+		g.next_id = id + 1u32
 	}
 }
 
@@ -196,7 +216,11 @@ pub fn assets.AssetGraph.add_named_node(mut g: assets.AssetGraph, name: str) -> 
 			return g.nodes[i]
 		}
 	}
-	let id = g.nodes.len().to_u32()
+	let id = g.next_id
+	while g.nodes.contains(id) {
+		id += 1u32
+	}
+	g.next_id = if id < 0xFFFFFFFFu32 { id + 1u32 } else { id }
 	g.nodes.push(id)
 	g.names.push(name.clone())
 	id
@@ -264,30 +288,50 @@ pub fn assets.AssetGraph.add_dep(mut g: assets.AssetGraph, asset: u32, dep: u32)
 
 /// Returns a deterministic dependency-first load order (dependencies appear before dependents).
 pub fn assets.AssetGraph.load_order(g: assets.AssetGraph) -> Vec<u32> fails { assets.AssetError } {
-	let done: Vec<u32> = []
-	let remaining = g.nodes.clone()
-	while !remaining.is_empty() {
-		let progressed = false
-		let i: u64 = 0
-		while i < remaining.len() {
-			let n = remaining[i]
-			let ready = true
-			for e in 0..g.edges.len() {
-				if g.edges[e].asset == n && !done.contains(g.edges[e].dep) {
-					ready = false
-				}
-			}
-			if ready {
-				done.push(n)
-				ecs.vec_swap_remove_drop(mut remaining, i)
-				progressed = true
-			} else {
-				i += 1
+	let n = g.nodes.len()
+	let node_to_idx = Map.new<u32, u64>()
+	let in_degree: Vec<u32> = Vec.with_capacity<u32>(n)
+	let dependents: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(n)
+	for i in 0..n {
+		node_to_idx.insert(g.nodes[i], i)
+		in_degree.push(0u32)
+		dependents.push(Vec.new<u64>())
+	}
+	let seen_edges = Set.new<assets.AssetEdge>()
+	for e in 0..g.edges.len() {
+		let edge = g.edges[e]
+		if !seen_edges.insert(edge) {
+			continue
+		}
+		if node_to_idx.lookup(edge.asset) is .Some(asset_idx) {
+			in_degree[asset_idx] = in_degree[asset_idx] + 1u32
+			if node_to_idx.lookup(edge.dep) is .Some(dep_idx) {
+				dependents[dep_idx].push(asset_idx)
 			}
 		}
-		if !progressed {
-			fail assets.AssetError.CycleDetected("asset dependency cycle")
+	}
+	let queue: Vec<u64> = Vec.with_capacity<u64>(n)
+	for i in 0..n {
+		if in_degree[i] == 0u32 {
+			queue.push(i)
 		}
+	}
+	let done: Vec<u32> = Vec.with_capacity<u32>(n)
+	let head: u64 = 0u64
+	while head < queue.len() {
+		let u = queue[head]
+		head += 1u64
+		done.push(g.nodes[u])
+		for k in 0..dependents[u].len() {
+			let v = dependents[u][k]
+			in_degree[v] = in_degree[v] - 1u32
+			if in_degree[v] == 0u32 {
+				queue.push(v)
+			}
+		}
+	}
+	if done.len() != n {
+		fail assets.AssetError.CycleDetected("asset dependency cycle")
 	}
 	done
 }
@@ -355,9 +399,28 @@ pub fn assets.gen_cube_mesh() -> assets.MeshData {
 	assets.MeshData { vertices: verts, indices: inds }
 }
 
+priv const MAX_PROC_TEX_PIXELS: u64 = 67108864u64
+
+priv fn proc_tex_pixels_checked(width: u32, height: u32) -> Option<u64> {
+	let w = width.to_u64()
+	let h = height.to_u64()
+	if w == 0u64 || h == 0u64 || w > MAX_PROC_TEX_PIXELS || h > MAX_PROC_TEX_PIXELS {
+		return .None
+	}
+	let total = w * h
+	if total > MAX_PROC_TEX_PIXELS {
+		.None
+	} else {
+		.Some(total)
+	}
+}
+
 pub fn assets.gen_checker_rgba8(width: u32, height: u32, tile: u32) -> Vec<u8> {
+	let .Some(total_px) = proc_tex_pixels_checked(width, height) else {
+		return []
+	}
 	let t = if tile == 0u32 { 1u32 } else { tile }
-	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	let out: Vec<u8> = Vec.with_capacity<u8>(total_px * 4u64)
 	for y in 0..height {
 		for x in 0..width {
 			let odd = (((x / t) + (y / t)) & 1u32) == 1u32
@@ -523,8 +586,8 @@ pub fn assets.gen_torus_mesh(major_segs: u32, minor_segs: u32, major_r: f32, min
 			let b = (i + 1u32) * stride + j
 			let c = (i + 1u32) * stride + j + 1u32
 			let d = i * stride + j + 1u32
-			inds.push(a); inds.push(b); inds.push(d)
-			inds.push(b); inds.push(c); inds.push(d)
+			inds.push(a); inds.push(d); inds.push(b)
+			inds.push(b); inds.push(d); inds.push(c)
 		}
 	}
 	assets.MeshData { vertices: verts, indices: inds }
@@ -578,11 +641,17 @@ pub fn assets.gen_white_texture() -> assets.TextureData {
 }
 
 pub fn assets.gen_checker_texture(width: u32, height: u32, tile: u32) -> assets.TextureData {
+	if proc_tex_pixels_checked(width, height).is_none() {
+		return assets.TextureData { width: 0u32, height: 0u32, rgba: [] }
+	}
 	assets.TextureData { width: width, height: height, rgba: assets.gen_checker_rgba8(width, height, tile) }
 }
 
 pub fn assets.gen_brick_texture(width: u32, height: u32) -> assets.TextureData {
-	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	let .Some(total_px) = proc_tex_pixels_checked(width, height) else {
+		return assets.TextureData { width: 0u32, height: 0u32, rgba: [] }
+	}
+	let out: Vec<u8> = Vec.with_capacity<u8>(total_px * 4u64)
 	let bw = if width >= 16u32 { width / 4u32 } else { 4u32 }
 	let bh = if height >= 16u32 { height / 8u32 } else { 2u32 }
 	for y in 0..height {
@@ -604,7 +673,10 @@ pub fn assets.gen_brick_texture(width: u32, height: u32) -> assets.TextureData {
 }
 
 pub fn assets.gen_neon_grid_texture(width: u32, height: u32) -> assets.TextureData {
-	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	let .Some(total_px) = proc_tex_pixels_checked(width, height) else {
+		return assets.TextureData { width: 0u32, height: 0u32, rgba: [] }
+	}
+	let out: Vec<u8> = Vec.with_capacity<u8>(total_px * 4u64)
 	let cell = if width >= 16u32 { width / 4u32 } else { 4u32 }
 	for y in 0..height {
 		let ly = y % cell
@@ -622,7 +694,10 @@ pub fn assets.gen_neon_grid_texture(width: u32, height: u32) -> assets.TextureDa
 }
 
 pub fn assets.gen_planet_bands_texture(width: u32, height: u32) -> assets.TextureData {
-	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	let .Some(total_px) = proc_tex_pixels_checked(width, height) else {
+		return assets.TextureData { width: 0u32, height: 0u32, rgba: [] }
+	}
+	let out: Vec<u8> = Vec.with_capacity<u8>(total_px * 4u64)
 	for y in 0..height {
 		let v = y.to_f32() / height.to_f32()
 		let band = 0.5f32 + 0.5f32 * std.f32.sin(v * std.f32.TAU * 6.0f32)
@@ -639,7 +714,10 @@ pub fn assets.gen_planet_bands_texture(width: u32, height: u32) -> assets.Textur
 }
 
 pub fn assets.gen_radial_glow_texture(width: u32, height: u32) -> assets.TextureData {
-	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	let .Some(total_px) = proc_tex_pixels_checked(width, height) else {
+		return assets.TextureData { width: 0u32, height: 0u32, rgba: [] }
+	}
+	let out: Vec<u8> = Vec.with_capacity<u8>(total_px * 4u64)
 	for y in 0..height {
 		let dy = ((y.to_f32() + 0.5f32) / height.to_f32()) * 2.0f32 - 1.0f32
 		for x in 0..width {
@@ -732,9 +810,11 @@ priv fn font_glyph_bits(ch_in: u8) -> u64 {
 		93u8 => pack(14, 2, 2, 2, 2, 2, 14),
 		94u8 => pack(4, 10, 17, 0, 0, 0, 0),
 		95u8 => pack(0, 0, 0, 0, 0, 0, 31),
+		96u8 => pack(8, 4, 2, 0, 0, 0, 0),
 		123u8 => pack(6, 8, 8, 16, 8, 8, 6),
 		124u8 => pack(4, 4, 4, 4, 4, 4, 4),
 		125u8 => pack(12, 2, 2, 1, 2, 2, 12),
+		126u8 => pack(0, 0, 8, 21, 2, 0, 0),
 		_ => 0u64,
 	}
 }
