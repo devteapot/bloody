@@ -1,0 +1,354 @@
+namespace scene;
+
+/// One file in a scene directory.
+@derive(std.Eq, std.Show)
+pub struct scene.File {
+	pub name: str
+	pub bytes: Vec<u8>
+}
+
+/// The name and files of one scene directory.
+@derive(std.Eq, std.Show)
+pub struct scene.Source {
+	pub name: str
+	pub files: Vec<scene.File>
+}
+
+/// Why a scene cannot be loaded or written. `file` is empty when the problem belongs to the whole scene.
+@derive(std.Eq, std.Show, std.Json)
+pub struct scene.Problem {
+	pub scene: str
+	pub file: str
+	pub cause: str
+}
+
+/// Formats the problem as one line that starts with the path under `root`.
+pub fn scene.Problem.line(p: scene.Problem, root: str) -> str {
+	let path = root.clone()
+	if !p.scene.is_empty() {
+		path = "${path}/${p.scene}"
+	}
+	if !p.file.is_empty() {
+		path = "${path}/${p.file}"
+	}
+	"${path}: ${p.cause}".replace("\n", "\\n")
+}
+
+/// Every problem found in one operation. The operation changed nothing.
+@derive(std.Eq, std.Show, std.Json)
+pub struct scene.Refused {
+	pub problems: Vec<scene.Problem>
+}
+
+/// One entity of a loaded scene, with the content of its file.
+@derive(std.Eq, std.Show)
+pub struct scene.SceneEntity {
+	pub id: str
+	pub entity: ecs.Entity
+	pub bytes: Vec<u8>
+}
+
+@derive(std.Eq, std.Show)
+pub struct scene.LoadedScene {
+	pub name: str
+	pub entities: Vec<scene.SceneEntity>
+}
+
+/// Records which scenes a world holds and which live entity each ID stands for.
+/// It belongs to exactly one world. Replace both together.
+@derive(std.Eq, std.Show)
+pub struct scene.SceneSet {
+	pub scenes: Vec<scene.LoadedScene> = []
+}
+
+pub fn scene.SceneSet.new() -> scene.SceneSet {
+	scene.SceneSet {}
+}
+
+/// Finds the live entity for `id` in the loaded scene `name`.
+pub fn scene.SceneSet.entity(set: scene.SceneSet, name: str, id: str) -> Option<ecs.Entity> {
+	for loaded in set.scenes {
+		if loaded.name == name {
+			for item in loaded.entities {
+				if item.id == id {
+					return .Some(item.entity)
+				}
+			}
+		}
+	}
+	.None
+}
+
+/// Returns the rows that the file of `id` in the loaded scene `name` holds, for `before` in an edit.
+pub fn scene.SceneSet.rows(set: scene.SceneSet, name: str, id: str) -> Option<Vec<scene.Row>> {
+	let at = find_scene(set, name)?
+	let i = find_entity(set.scenes[at], id)?
+	let ignored: Vec<str> = []
+	.Some([scene.Row { table: row.0.clone(), json: row.1.clone() } for row in read_entity(set.scenes[at].entities[i].bytes, id, mut ignored)])
+}
+
+/// Returns true if both sets hold the same scenes and entities with the same file content.
+pub fn scene.SceneSet.same_files(a: scene.SceneSet, b: scene.SceneSet) -> bool {
+	if a.scenes.len() != b.scenes.len() {
+		return false
+	}
+	for i in 0..a.scenes.len() {
+		let left = a.scenes[i]
+		let right = b.scenes[i]
+		if left.name != right.name || left.entities.len() != right.entities.len() {
+			return false
+		}
+		for k in 0..left.entities.len() {
+			if left.entities[k].id != right.entities[k].id || left.entities[k].bytes != right.entities[k].bytes {
+				return false
+			}
+		}
+	}
+	true
+}
+
+/// Adds the entities of every scene in `sources` to `w` and records them in `set`.
+/// On any problem it reports all of them and leaves `set` and `w` as they were.
+pub fn scene.load<W: ecs.Reflect + std.Clone>(
+	mut set: scene.SceneSet,
+	mut w: W,
+	sources: [scene.Source],
+	tick: u64,
+) fails { scene.Refused } {
+	load_after(mut set, mut w, sources, tick, [])?
+}
+
+/// Loads `sources` unless `earlier` or the load itself has problems, and reports both together.
+priv fn load_after<W: ecs.Reflect + std.Clone>(
+	mut set: scene.SceneSet,
+	mut w: W,
+	sources: [scene.Source],
+	tick: u64,
+	move earlier: Vec<scene.Problem>,
+) fails { scene.Refused } {
+	let problems = move earlier
+	let next_set = set.clone()
+	let next_world = w.clone()
+	for source in sources {
+		load_source(mut next_set, mut next_world, source, tick, mut problems)
+	}
+	if !problems.is_empty() {
+		fail scene.Refused { problems: move problems }
+	}
+	set = move next_set
+	w = move next_world
+}
+
+/// Despawns the entities of the loaded scene `name`. Returns false if that scene is not loaded.
+pub fn scene.unload<W: ecs.Reflect>(mut set: scene.SceneSet, mut w: W, name: str, tick: u64) -> bool {
+	for i in 0..set.scenes.len() {
+		if set.scenes[i].name == name {
+			let loaded = set.scenes.remove(i) catch { std.NotFound { .. } => return false }
+			for item in loaded.entities {
+				let _ = ecs.Reflect.despawn_entity(mut w, item.entity, tick)
+			}
+			return true
+		}
+	}
+	false
+}
+
+/// Parent IDs by child ID for one `ecs.Relation<ecs.ChildOf>` table.
+priv struct scene.ParentTable {
+	table: str
+	parents: Map<str, Vec<str>>
+}
+
+priv fn load_source<W: ecs.Reflect>(
+	mut set: scene.SceneSet,
+	mut w: W,
+	source: scene.Source,
+	tick: u64,
+	mut problems: Vec<scene.Problem>,
+) {
+	for loaded in set.scenes {
+		if loaded.name == source.name {
+			problems.push(scene.Problem { scene: source.name.clone(), file: "", cause: "scene is already loaded" })
+			return ()
+		}
+	}
+	if !is_name(source.name) {
+		problems.push(scene.Problem {
+			scene: source.name.clone(),
+			file: "",
+			cause: "scene name may hold only lowercase letters, digits and hyphens",
+		})
+	}
+
+	// Every entity exists before any row loads, so a reference can point at a file that sorts later.
+	let ids = Map.new<str, ecs.Entity>()
+	let entities: Vec<scene.SceneEntity> = []
+	for file in source.files {
+		let id = if file.name.ends_with(".json") { file.name.replace(".json", "") } else { "" }
+		if !is_id(id) || file.name != file_name(id) {
+			problems.push(scene.Problem {
+				scene: source.name.clone(),
+				file: file.name.clone(),
+				cause: "file name must be an entity ID and .json, such as crate-3f9a1c07.json",
+			})
+		} else if ids.contains(id) {
+			problems.push(scene.Problem { scene: source.name.clone(), file: file.name.clone(), cause: "file is listed twice" })
+		} else {
+			let entity = ecs.Reflect.spawn_entity(mut w)
+			ids.insert(id.clone(), entity)
+			entities.push(scene.SceneEntity { id: id, entity: entity, bytes: file.bytes.clone() })
+		}
+	}
+
+	let _ = load_rows(mut w, source.name, entities, ids, tick, mut problems) { _, _ => true }
+	set.scenes.push(scene.LoadedScene { name: source.name.clone(), entities: move entities })
+}
+
+/// Checks every row of `entities`, writes the ones that `is_changed` accepts by ID and table to `w`,
+/// and returns the parents it found.
+priv fn load_rows<W: ecs.Reflect>(
+	mut w: W,
+	scene_name: str,
+	entities: [scene.SceneEntity],
+	ids: Map<str, ecs.Entity>,
+	tick: u64,
+	mut problems: Vec<scene.Problem>,
+	is_changed: (str, str) -> bool,
+) -> Vec<scene.ParentTable> {
+	let parent_tables: Vec<scene.ParentTable> = []
+	for item in entities {
+		let causes: Vec<str> = []
+		let rows = read_entity(item.bytes, item.id, mut causes)
+		for i in 0..rows.len() {
+			let (table, json) = rows[i]
+			let ok = try {
+				load_row(mut w, ids, item, table, json, is_changed(item.id, table), tick, mut parent_tables, mut causes)?
+				true
+			} catch {
+				std.json.Bad { .. } => false,
+				std.Malformed { .. } => false,
+			}
+			if !ok {
+				causes.push("`${table}` is not valid JSON")
+			}
+		}
+		for cause in causes {
+			problems.push(scene.Problem { scene: scene_name.clone(), file: file_name(item.id), cause: cause.clone() })
+		}
+	}
+	for pt in parent_tables {
+		for cycle in find_cycles(pt.parents) {
+			problems.push(scene.Problem {
+				scene: scene_name.clone(),
+				file: file_name(cycle[0]),
+				cause: "parent cycle in `${pt.table}`: ${std.text.join(cycle, " -> ")}",
+			})
+		}
+	}
+	parent_tables
+}
+
+/// Checks one table row for `item` and appends every reason to refuse it to `causes`.
+/// Only a changed row is written to `w`, because plugins may have changed the live row.
+priv fn load_row<W: ecs.Reflect>(
+	mut w: W,
+	ids: Map<str, ecs.Entity>,
+	item: scene.SceneEntity,
+	table: str,
+	json: str,
+	is_changed: bool,
+	tick: u64,
+	mut parent_tables: Vec<scene.ParentTable>,
+	mut causes: Vec<str>,
+) fails { std.json.Bad, std.Malformed } {
+	let .Some(idx) = ecs.find_table_by_name(w, table) else {
+		causes.push("unknown table `${table}`")
+		return ()
+	}
+	let .Some(info) = ecs.Reflect.table_info(w, idx) else { return () }
+	if info.storage == "resource" {
+		causes.push("`${table}` is a singleton resource, which a scene cannot set")
+		return ()
+	}
+	let earlier = causes.len()
+	let live = resolve_refs(json, table, ids, item.entity, mut causes)?
+	if info.storage == "relation" {
+		let targets = relation_targets(json, table, mut causes)?
+		if info.relation == "ecs.ChildOf" {
+			if targets.len() > 1u64 {
+				causes.push("`${table}` lists ${targets.len()} parents, but an entity can have only one")
+			}
+			add_parents(mut parent_tables, table, item.id, move targets)
+		}
+		if causes.len() > earlier {
+			return ()
+		}
+	}
+	if !is_changed {
+		return ()
+	}
+	if !ecs.Reflect.set_json(mut w, idx, item.entity, live, tick) {
+		causes.push("`${table}` refused the row, so a field has the wrong type or a required field is missing")
+		return ()
+	}
+	let .Some(saved) = ecs.Reflect.get_json(w, idx, item.entity) else {
+		causes.push("`${table}` row is empty")
+		return ()
+	}
+	find_lost(std.json.Cursor.new(json), std.json.Cursor.new(saved), table, mut causes)?
+}
+
+priv fn add_parents(mut tables: Vec<scene.ParentTable>, table: str, child: str, move parents: Vec<str>) {
+	for i in 0..tables.len() {
+		if tables[i].table == table {
+			tables[i].parents.insert(child.clone(), move parents)
+			return ()
+		}
+	}
+	let by_child = Map.new<str, Vec<str>>()
+	by_child.insert(child.clone(), move parents)
+	tables.push(scene.ParentTable { table: table.clone(), parents: move by_child })
+}
+
+/// Returns each cycle as the IDs along it, with the first ID repeated at the end.
+priv fn find_cycles(parents: Map<str, Vec<str>>) -> Vec<Vec<str>> {
+	let cycles: Vec<Vec<str>> = []
+	let done = Set.new<str>()
+	for start in parents.keys_view() {
+		if done.contains(start) {
+			continue
+		}
+		// `path` is the chain from `start` upwards, and `next[i]` is the parent of `path[i]` to try next.
+		let path: Vec<str> = [start.clone()]
+		let next: Vec<u64> = [0u64]
+		let on_path = Set.new<str>()
+		let _ = on_path.insert(start.clone())
+		while !path.is_empty() {
+			let top = path.len() - 1u64
+			let ups = parents.lookup(path[top]) ?? []
+			if next[top] == ups.len() {
+				let _ = on_path.remove(path[top])
+				let _ = done.insert(path[top].clone())
+				path.truncate(top)
+				next.truncate(top)
+				continue
+			}
+			let up = ups[next[top]].clone()
+			next[top] += 1u64
+			if on_path.contains(up) {
+				let from: u64 = 0u64
+				while path[from] != up {
+					from += 1u64
+				}
+				let cycle = path.slice(from, path.len())
+				cycle.push(up)
+				cycles.push(cycle)
+			} else if !done.contains(up) {
+				let _ = on_path.insert(up.clone())
+				path.push(up)
+				next.push(0u64)
+			}
+		}
+	}
+	cycles
+}

@@ -9,8 +9,6 @@ pub enum agent.Transaction {
 	SetComponentByName { pub table_name: str, pub entity: ecs.Entity, pub json: str }
 	RemoveComponent { pub table_idx: u64, pub entity: ecs.Entity }
 	RemoveComponentByName { pub table_name: str, pub entity: ecs.Entity }
-	RestoreSnapshot { pub snapshot_json: str }
-	LoadScene { pub scene_json: str }
 }
 
 /// Control requests returned to the per-game host so it can invoke its own static tick function.
@@ -18,49 +16,6 @@ pub enum agent.Transaction {
 pub enum agent.ControlAction {
 	Step { pub ticks: u64 }
 	InjectInput { pub frame: input.InputFrame }
-}
-
-@derive(std.Eq, std.Show, std.Json)
-pub enum agent.HistoryEntry {
-	UndoSpawn {
-		pub label: str
-		pub entity: ecs.Entity
-	}
-	RowDelta {
-		pub label: str
-		pub table_idx: u64
-		pub entity: ecs.Entity
-		pub prev_json: Option<str>
-		pub next_json: str
-	}
-	RowRemoved {
-		pub label: str
-		pub table_idx: u64
-		pub entity: ecs.Entity
-		pub prev_json: str
-	}
-	FullSnapshot {
-		pub label: str
-		pub before_json: str
-		pub after_json: str
-	}
-}
-
-/// Undo/redo transaction log over any `W: ecs.Reflect` world.
-pub struct agent.AgentSession {
-	pub undo_stack: Vec<agent.HistoryEntry>
-	pub redo_stack: Vec<agent.HistoryEntry>
-	pub recorded_inputs: input.InputLog
-	pub tx_count: u64
-}
-
-pub fn agent.AgentSession.new() -> agent.AgentSession {
-	agent.AgentSession {
-		undo_stack: [],
-		redo_stack: [],
-		recorded_inputs: input.InputLog.new(),
-		tx_count: 0u64,
-	}
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -109,143 +64,38 @@ pub fn agent.remove_component_row<W: ecs.Reflect>(
 	ecs.Reflect.unpack_table(mut w, table_idx, repacked.view_of(), tick)
 }
 
-pub fn agent.apply_transaction<W: ecs.Reflect>(
-	mut session: agent.AgentSession,
-	mut w: W,
-	tx: agent.Transaction,
-	tick: u64,
-) -> agent.TxResult {
+/// Applies one change to `w`. A change that is refused leaves `w` as it was.
+pub fn agent.apply_transaction<W: ecs.Reflect>(mut w: W, tx: agent.Transaction, tick: u64) -> agent.TxResult {
 	match tx {
-		agent.Transaction.Spawn => {
-			let e = ecs.Reflect.spawn_entity(mut w)
-			session.undo_stack.push(agent.HistoryEntry.UndoSpawn {
-				label: "spawned",
-				entity: e,
-			})
-			session.redo_stack.clear()
-			session.tx_count += 1u64
-			return agent.TxResult { ok: true, spawned: .Some(e), message: "spawned" }
+		agent.Transaction.Spawn => agent.TxResult { ok: true, spawned: .Some(ecs.Reflect.spawn_entity(mut w)), message: "spawned" }
+		agent.Transaction.Despawn { entity } => {
+			let ok = ecs.Reflect.despawn_entity(mut w, entity, tick)
+			agent.TxResult { ok: ok, message: if ok { "despawned" } else { "not_found" } }
 		}
 		agent.Transaction.SetComponent { table_idx, entity, json } => {
-			let prev = ecs.Reflect.get_json(w, table_idx, entity)
 			let ok = ecs.Reflect.set_json(mut w, table_idx, entity, json, tick)
-			if ok {
-				session.undo_stack.push(agent.HistoryEntry.RowDelta {
-					label: if prev.is_some() { "updated" } else { "inserted" },
-					table_idx: table_idx,
-					entity: entity,
-					prev_json: prev,
-					next_json: json.clone(),
-				})
-				session.redo_stack.clear()
-				session.tx_count += 1u64
-			}
-			return agent.TxResult { ok: ok, spawned: .None, message: if ok { "updated" } else { "invalid_table_or_json" } }
+			agent.TxResult { ok: ok, message: if ok { "updated" } else { "invalid_table_or_json" } }
 		}
 		agent.Transaction.SetComponentByName { table_name, entity, json } => {
 			let .Some(table_idx) = ecs.find_table_by_name(w, table_name) else {
-				return agent.TxResult { ok: false, spawned: .None, message: "unknown_table:${table_name}" }
+				return agent.TxResult { ok: false, message: "unknown_table:${table_name}" }
 			}
-			return agent.apply_transaction(
-				mut session,
-				mut w,
-				agent.Transaction.SetComponent { table_idx: table_idx, entity: entity, json: json.clone() },
-				tick,
-			)
+			agent.apply_transaction(mut w, agent.Transaction.SetComponent { table_idx: table_idx, entity: entity, json: json.clone() }, tick)
 		}
 		agent.Transaction.RemoveComponent { table_idx, entity } => {
-			let .Some(prev) = ecs.Reflect.get_json(w, table_idx, entity) else {
-				return agent.TxResult { ok: false, spawned: .None, message: "not_found" }
+			if ecs.Reflect.get_json(w, table_idx, entity).is_none() {
+				return agent.TxResult { ok: false, message: "not_found" }
 			}
 			let ok = agent.remove_component_row(mut w, table_idx, entity, tick)
-			if ok {
-				session.undo_stack.push(agent.HistoryEntry.RowRemoved {
-					label: "removed",
-					table_idx: table_idx,
-					entity: entity,
-					prev_json: prev,
-				})
-				session.redo_stack.clear()
-				session.tx_count += 1u64
-			}
-			return agent.TxResult { ok: ok, spawned: .None, message: if ok { "removed" } else { "remove_failed" } }
+			agent.TxResult { ok: ok, message: if ok { "removed" } else { "remove_failed" } }
 		}
 		agent.Transaction.RemoveComponentByName { table_name, entity } => {
 			let .Some(table_idx) = ecs.find_table_by_name(w, table_name) else {
-				return agent.TxResult { ok: false, spawned: .None, message: "unknown_table:${table_name}" }
+				return agent.TxResult { ok: false, message: "unknown_table:${table_name}" }
 			}
-			return agent.apply_transaction(
-				mut session,
-				mut w,
-				agent.Transaction.RemoveComponent { table_idx: table_idx, entity: entity },
-				tick,
-			)
+			agent.apply_transaction(mut w, agent.Transaction.RemoveComponent { table_idx: table_idx, entity: entity }, tick)
 		}
-		_ => {}
 	}
-	let before = ecs.Reflect.snapshot_json(w)
-	let res = match tx {
-		agent.Transaction.Despawn { entity } => {
-			let ok = ecs.Reflect.despawn_entity(mut w, entity, tick)
-			agent.TxResult { ok: ok, spawned: .None, message: if ok { "despawned" } else { "not_found" } }
-		}
-		agent.Transaction.RestoreSnapshot { snapshot_json } => {
-			let ok = ecs.Reflect.restore_json(mut w, snapshot_json, tick)
-			agent.TxResult { ok: ok, spawned: .None, message: if ok { "restored" } else { "bad_snapshot" } }
-		}
-		agent.Transaction.LoadScene { scene_json } => {
-			let ok = assets.load_scene_json(mut w, scene_json, tick)
-			agent.TxResult { ok: ok, spawned: .None, message: if ok { "scene_loaded" } else { "bad_scene" } }
-		}
-		_ => agent.TxResult { ok: false, spawned: .None, message: "unreachable" },
-	}
-	if res.ok {
-		let after = ecs.Reflect.snapshot_json(w)
-		session.undo_stack.push(agent.HistoryEntry.FullSnapshot {
-			label: res.message.clone(),
-			before_json: before,
-			after_json: after,
-		})
-		session.redo_stack.clear()
-		session.tx_count += 1u64
-	}
-	res
-}
-
-pub fn agent.undo<W: ecs.Reflect>(mut session: agent.AgentSession, mut w: W, tick: u64) -> bool {
-	let entry = session.undo_stack.pop() catch { std.NotFound { .. } => return false }
-	let ok = match entry {
-		agent.HistoryEntry.UndoSpawn { entity, .. } => ecs.Reflect.despawn_entity(mut w, entity, tick),
-		agent.HistoryEntry.RowDelta { table_idx, entity, prev_json, .. } => match prev_json {
-			.Some(pj) => ecs.Reflect.set_json(mut w, table_idx, entity, pj, tick),
-			.None => agent.remove_component_row(mut w, table_idx, entity, tick),
-		},
-		agent.HistoryEntry.RowRemoved { table_idx, entity, prev_json, .. } => ecs.Reflect.set_json(mut w, table_idx, entity, prev_json, tick),
-		agent.HistoryEntry.FullSnapshot { before_json, .. } => ecs.Reflect.restore_json(mut w, before_json, tick),
-	}
-	if ok {
-		session.redo_stack.push(entry)
-	}
-	ok
-}
-
-pub fn agent.redo<W: ecs.Reflect>(mut session: agent.AgentSession, mut w: W, tick: u64) -> bool {
-	let entry = session.redo_stack.pop() catch { std.NotFound { .. } => return false }
-	let next_entry = entry.clone()
-	let ok = match entry {
-		agent.HistoryEntry.UndoSpawn { label, .. } => {
-			let new_e = ecs.Reflect.spawn_entity(mut w)
-			next_entry = agent.HistoryEntry.UndoSpawn { label: label, entity: new_e }
-			true
-		}
-		agent.HistoryEntry.RowDelta { table_idx, entity, next_json, .. } => ecs.Reflect.set_json(mut w, table_idx, entity, next_json, tick),
-		agent.HistoryEntry.RowRemoved { table_idx, entity, .. } => agent.remove_component_row(mut w, table_idx, entity, tick),
-		agent.HistoryEntry.FullSnapshot { after_json, .. } => ecs.Reflect.restore_json(mut w, after_json, tick),
-	}
-	if ok {
-		session.undo_stack.push(next_entry)
-	}
-	ok
 }
 
 // ---------------------------------------------------------------------------
@@ -288,9 +138,9 @@ pub struct agent.ApplyTransformParams {
 	pub entity: ecs.Entity
 	pub table_name: str = ""
 	pub mode: str = "translate"
-	pub dx: f32 = 0.0f32
-	pub dy: f32 = 0.0f32
-	pub dz: f32 = 0.0f32
+	pub dx: f64 = 0.0
+	pub dy: f64 = 0.0
+	pub dz: f64 = 0.0
 }
 
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
@@ -365,17 +215,15 @@ pub struct agent.StepParams {
 }
 
 @derive(std.Eq, std.Show, std.Json)
-pub struct agent.SnapshotParam {
-	pub snapshot_json: str
-}
-
-@derive(std.Eq, std.Show, std.Json)
 pub struct agent.RpcDispatchOut {
 	pub response_json: str
 	pub control: Option<agent.ControlAction>
+	/// The request changed the world. A step or an input is in `control` instead.
+	pub is_write: bool = false
 }
 
-priv fn make_ok_resp(id: u64, result_json: str) -> str {
+/// Encodes a successful response.
+pub fn agent.ok_response(id: u64, result_json: str) -> str {
 	std.json.encode(agent.RpcResponse {
 		jsonrpc: "2.0",
 		id: id,
@@ -385,12 +233,13 @@ priv fn make_ok_resp(id: u64, result_json: str) -> str {
 	})
 }
 
-priv fn make_err_resp(id: u64, err: str) -> str {
+/// Encodes a failed response. `error` is a short stable code, and `details_json` holds what else the client needs, or nothing.
+pub fn agent.error_response(id: u64, err: str, details_json: str) -> str {
 	std.json.encode(agent.RpcResponse {
 		jsonrpc: "2.0",
 		id: id,
 		ok: false,
-		result_json: "",
+		result_json: details_json.clone(),
 		error: err.clone(),
 	})
 }
@@ -468,34 +317,23 @@ priv fn json_get_f32(raw: str, key: str) -> Option<f32> {
 	try { .Some(std.json.decode<f32>(slice)?) } catch { std.json.Bad { .. } => .None }
 }
 
-priv fn json_patch_f32(raw: str, key: str, delta: f32) -> Option<str> {
+/// Adds `delta` to the number at the top-level field `key`, or returns `.None` if there is no such number.
+/// The sum is an `f64`, so an `f64` field keeps small moves far from the origin. An `f32` field rounds it when the row is stored.
+/// The result is at least `lowest`.
+priv fn json_add_from(raw: str, key: str, delta: f64, lowest: f64) -> Option<str> {
 	let .Some((s, e)) = json_find_top_value_span(raw, key) else { return .None }
-	let slice = raw[s..e].clone()
-	let cur = try { std.json.decode<f32>(slice)? } catch { std.json.Bad { .. } => return .None }
-	let next_v = cur + delta
-	let enc = std.json.encode(next_v)
-	.Some("${raw[0u64..s]}${enc}${raw[e..raw.len()]}")
+	let cur = try { std.json.decode<f64>(raw[s..e].clone())? } catch { std.json.Bad { .. } => return .None }
+	.Some("${raw[0u64..s]}${std.json.encode(std.f64.max(lowest, cur + delta))}${raw[e..raw.len()]}")
 }
 
-priv fn json_patch_f32_mul(raw: str, key: str, delta: f32) -> Option<str> {
-	let .Some((s, e)) = json_find_top_value_span(raw, key) else { return .None }
-	let slice = raw[s..e].clone()
-	let cur = try { std.json.decode<f32>(slice)? } catch { std.json.Bad { .. } => return .None }
-	let next_v = std.f32.max(0.05f32, cur + delta)
-	let enc = std.json.encode(next_v)
-	.Some("${raw[0u64..s]}${enc}${raw[e..raw.len()]}")
-}
-
-/// Extracts parent/child `ChildOf` links across relation tables in any `W: ecs.Reflect` world.
+/// Lists the parent of each entity, from the tables whose relation is `ecs.ChildOf`.
 pub fn agent.extract_hierarchy<W: ecs.Reflect>(w: W) -> Vec<agent.HierarchyLink> {
 	let out: Vec<agent.HierarchyLink> = []
 	let n = ecs.Reflect.table_count(w)
 	let ents = ecs.Reflect.live_entities(w)
 	for ti in 0u64..n {
 		let .Some(info) = ecs.Reflect.table_info(w, ti) else { continue }
-		if info.storage != "relation" && !info.name.contains("child") && !info.name.contains("parent") {
-			continue
-		}
+		if info.relation != "ecs.ChildOf" { continue }
 		for ei in 0u64..ents.len() {
 			let child = ents[ei]
 			let .Some(j) = ecs.Reflect.get_json(w, ti, child) else { continue }
@@ -511,15 +349,42 @@ pub fn agent.extract_hierarchy<W: ecs.Reflect>(w: W) -> Vec<agent.HierarchyLink>
 	out
 }
 
-/// Applies a translate, rotate, or scale transform delta to an entity's transform/position table
-/// through an undoable `SetComponentByName` transaction.
+/// Reports whether a row of `table` holds the position of its entity.
+pub fn agent.is_transform_row(table: str, json: str) -> bool {
+	json_get_f32(json, "px").is_some() || json_get_f32(json, "x").is_some() || table.contains("transform") || table.contains("pos")
+}
+
+/// Adds a translate, rotate or scale delta to a transform row. Returns `.None` if the row has no matching field.
+pub fn agent.moved_row(json: str, mode: str, dx: f64, dy: f64, dz: f64) -> Option<str> {
+	let lowest = if mode == "scale" { 0.05 } else { std.f64.NEG_INFINITY }
+	let uniform = if dx != 0.0 { dx } else if dy != 0.0 { dy } else { dz }
+	// The first group with a field of the row decides.
+	let groups: Vec<Vec<(str, f64)>> = match mode {
+		"scale" => [[("sx", dx), ("sy", dy), ("sz", dz)], [("scale", uniform)]],
+		"rotate" => [[("yaw", dy), ("pitch", dx), ("roll", dz)], [("rx", dx), ("ry", dy), ("rz", dz)], [("rot", dy + dx)]],
+		_ => [[("px", dx), ("py", dy), ("pz", dz)], [("x", dx), ("y", dy), ("z", dz)]],
+	}
+	for group in groups {
+		if add_fields(json, group, lowest) is .Some(row) { return .Some(row) }
+	}
+	.None
+}
+
+/// Adds each delta to its field, and skips the fields that the row does not have.
+priv fn add_fields(json: str, deltas: [(str, f64)], lowest: f64) -> Option<str> {
+	let out: Option<str> = .None
+	for (key, delta) in deltas {
+		if json_add_from(out ?? json, key, delta, lowest) is .Some(next) { out = .Some(next) }
+	}
+	out
+}
+
+/// Moves, rotates or scales an entity through a `SetComponentByName` transaction on its transform table.
 pub fn agent.apply_transform_delta<W: ecs.Reflect>(
-	mut session: agent.AgentSession,
 	mut w: W,
 	p: agent.ApplyTransformParams,
 	tick: u64,
 ) -> agent.TxResult {
-	let tcount = ecs.Reflect.table_count(w)
 	let target_name = p.table_name.clone()
 	let cur_json = ""
 	if !target_name.is_empty() {
@@ -531,10 +396,10 @@ pub fn agent.apply_transform_delta<W: ecs.Reflect>(
 		}
 		cur_json = j
 	} else {
-		for ti in 0u64..tcount {
+		for ti in 0u64..ecs.Reflect.table_count(w) {
 			let .Some(info) = ecs.Reflect.table_info(w, ti) else { continue }
 			let .Some(j) = ecs.Reflect.get_json(w, ti, p.entity) else { continue }
-			if json_get_f32(j, "px").is_some() || json_get_f32(j, "x").is_some() || info.name.contains("transform") || info.name.contains("pos") {
+			if agent.is_transform_row(info.name, j) {
 				target_name = info.name
 				cur_json = j
 				break
@@ -544,45 +409,12 @@ pub fn agent.apply_transform_delta<W: ecs.Reflect>(
 	if target_name.is_empty() || cur_json.is_empty() {
 		return agent.TxResult { ok: false, spawned: .None, message: "no_transform_component" }
 	}
-	let patched = cur_json.clone()
-	let changed = false
-	if p.mode == "scale" {
-		if json_patch_f32_mul(patched, "sx", p.dx) is .Some(s1) { patched = s1; changed = true }
-		if json_patch_f32_mul(patched, "sy", p.dy) is .Some(s2) { patched = s2; changed = true }
-		if json_patch_f32_mul(patched, "sz", p.dz) is .Some(s3) { patched = s3; changed = true }
-		if !changed {
-			let uniform = if p.dx != 0.0f32 { p.dx } else if p.dy != 0.0f32 { p.dy } else { p.dz }
-			if json_patch_f32_mul(patched, "scale", uniform) is .Some(s4) { patched = s4; changed = true }
-		}
-	} else if p.mode == "rotate" {
-		if json_patch_f32(patched, "yaw", p.dy) is .Some(r1) { patched = r1; changed = true }
-		if json_patch_f32(patched, "pitch", p.dx) is .Some(r2) { patched = r2; changed = true }
-		if json_patch_f32(patched, "roll", p.dz) is .Some(r3) { patched = r3; changed = true }
-		if !changed {
-			if json_patch_f32(patched, "rx", p.dx) is .Some(r4) { patched = r4; changed = true }
-			if json_patch_f32(patched, "ry", p.dy) is .Some(r5) { patched = r5; changed = true }
-			if json_patch_f32(patched, "rz", p.dz) is .Some(r6) { patched = r6; changed = true }
-		}
-		if !changed {
-			if json_patch_f32(patched, "rot", p.dy + p.dx) is .Some(r7) { patched = r7; changed = true }
-		}
-	} else {
-		if json_patch_f32(patched, "px", p.dx) is .Some(t1) { patched = t1; changed = true }
-		if json_patch_f32(patched, "py", p.dy) is .Some(t2) { patched = t2; changed = true }
-		if json_patch_f32(patched, "pz", p.dz) is .Some(t3) { patched = t3; changed = true }
-		if !changed {
-			if json_patch_f32(patched, "x", p.dx) is .Some(t4) { patched = t4; changed = true }
-			if json_patch_f32(patched, "y", p.dy) is .Some(t5) { patched = t5; changed = true }
-			if json_patch_f32(patched, "z", p.dz) is .Some(t6) { patched = t6; changed = true }
-		}
-	}
-	if !changed {
+	let .Some(moved) = agent.moved_row(cur_json, p.mode, p.dx, p.dy, p.dz) else {
 		return agent.TxResult { ok: false, spawned: .None, message: "no_matching_transform_fields" }
 	}
 	agent.apply_transaction(
-		mut session,
 		mut w,
-		agent.Transaction.SetComponentByName { table_name: target_name, entity: p.entity, json: patched },
+		agent.Transaction.SetComponentByName { table_name: target_name, entity: p.entity, json: moved },
 		tick,
 	)
 }
@@ -648,10 +480,18 @@ pub fn agent.pick_entity_world<W: ecs.Reflect>(w: W, p: agent.PickEntityParams) 
 	}
 }
 
+/// Returns true for the requests that change the world or the simulation.
+/// List every such method of `agent.dispatch_request` here, because a host can refuse them.
+pub fn agent.changes_world(method: str) -> bool {
+	match method {
+		"world.spawn" | "world.despawn" | "world.set" | "world.set_by_name" => true,
+		"studio.remove_component" | "studio.apply_transform" | "studio.pause" | "studio.resume" => true,
+		_ => method.starts_with("sim."),
+	}
+}
+
 /// Dispatches one JSON-RPC line against any `W: ecs.Reflect` world.
-/// Control methods (`sim.step`, `sim.input`) return an `Option<ControlAction>` to the per-game host.
 pub fn agent.dispatch_rpc<W: ecs.Reflect>(
-	mut session: agent.AgentSession,
 	mut w: W,
 	req_line: str,
 	tick: u64,
@@ -661,151 +501,136 @@ pub fn agent.dispatch_rpc<W: ecs.Reflect>(
 	} catch {
 		std.json.Bad { .. } => {
 			return agent.RpcDispatchOut {
-				response_json: make_err_resp(0u64, "invalid_rpc_json"),
+				response_json: agent.error_response(0u64, "invalid_rpc_json", ""),
 				control: .None,
 			}
 		}
 	}
+	agent.dispatch_request(mut w, req, tick)
+}
 
+/// Dispatches one decoded request against any `W: ecs.Reflect` world.
+/// Control methods (`sim.step`, `sim.input`) return an `Option<ControlAction>` to the per-game host.
+pub fn agent.dispatch_request<W: ecs.Reflect>(
+	mut w: W,
+	req: agent.RpcRequest,
+	tick: u64,
+) -> agent.RpcDispatchOut {
 	if req.method == "world.schema" {
 		let s = ecs.Reflect.world_schema(w)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(s)), control: .None }
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(s)), control: .None }
 	}
 	if req.method == "world.entities" {
 		let ents = ecs.Reflect.live_entities(w)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(ents)), control: .None }
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(ents)), control: .None }
 	}
 	if req.method == "world.snapshot" {
 		let snap = ecs.Reflect.snapshot_json(w)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, snap), control: .None }
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, snap), control: .None }
 	}
 	if req.method == "world.spawn" {
-		let res = agent.apply_transaction(mut session, mut w, agent.Transaction.Spawn, tick)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+		let res = agent.apply_transaction(mut w, agent.Transaction.Spawn, tick)
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
 	}
 	if req.method == "world.despawn" {
 		let p = try { std.json.decode<agent.EntityParam>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
-		let res = agent.apply_transaction(mut session, mut w, agent.Transaction.Despawn { entity: p.entity }, tick)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+		let res = agent.apply_transaction(mut w, agent.Transaction.Despawn { entity: p.entity }, tick)
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
 	}
 	if req.method == "world.get" {
 		let p = try { std.json.decode<agent.GetParams>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
 		match ecs.Reflect.get_json(w, p.table_idx, p.entity) {
-			.Some(j) => return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, j), control: .None },
-			.None => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "not_found"), control: .None },
+			.Some(j) => return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, j), control: .None },
+			.None => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "not_found", ""), control: .None },
 		}
 	}
 	if req.method == "world.set" {
 		let p = try { std.json.decode<agent.SetParams>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
 		let res = agent.apply_transaction(
-			mut session,
 			mut w,
 			agent.Transaction.SetComponent { table_idx: p.table_idx, entity: p.entity, json: p.json },
 			tick,
 		)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
 	}
 	if req.method == "world.get_by_name" {
 		let p = try { std.json.decode<agent.GetByNameParams>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
 		let .Some(tidx) = ecs.find_table_by_name(w, p.table_name) else {
-			return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "unknown_table"), control: .None }
+			return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "unknown_table", ""), control: .None }
 		}
 		match ecs.Reflect.get_json(w, tidx, p.entity) {
-			.Some(j) => return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, j), control: .None },
-			.None => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "not_found"), control: .None },
+			.Some(j) => return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, j), control: .None },
+			.None => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "not_found", ""), control: .None },
 		}
 	}
 	if req.method == "world.set_by_name" {
 		let p = try { std.json.decode<agent.SetByNameParams>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
 		let res = agent.apply_transaction(
-			mut session,
 			mut w,
 			agent.Transaction.SetComponentByName { table_name: p.table_name, entity: p.entity, json: p.json },
 			tick,
 		)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
-	}
-	if req.method == "world.restore" {
-		let p = try { std.json.decode<agent.SnapshotParam>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
-		}
-		let res = agent.apply_transaction(
-			mut session,
-			mut w,
-			agent.Transaction.RestoreSnapshot { snapshot_json: p.snapshot_json },
-			tick,
-		)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
-	}
-	if req.method == "world.undo" {
-		let ok = agent.undo(mut session, mut w, tick)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, if ok { "true" } else { "false" }), control: .None }
-	}
-	if req.method == "world.redo" {
-		let ok = agent.redo(mut session, mut w, tick)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, if ok { "true" } else { "false" }), control: .None }
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
 	}
 	if req.method == "sim.step" {
 		let p = try { std.json.decode<agent.StepParams>(req.params_json)? } catch {
 			std.json.Bad { .. } => agent.StepParams { ticks: 1u64 },
 		}
 		return agent.RpcDispatchOut {
-			response_json: make_ok_resp(req.id, "{\"scheduled_ticks\":${p.ticks}}"),
+			response_json: agent.ok_response(req.id, "{\"scheduled_ticks\":${p.ticks}}"),
 			control: .Some(agent.ControlAction.Step { ticks: p.ticks }),
 		}
 	}
 	if req.method == "sim.input" {
 		let f = try { std.json.decode<input.InputFrame>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_input_frame"), control: .None },
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_input_frame", ""), control: .None },
 		}
-		session.recorded_inputs.record(f)
 		return agent.RpcDispatchOut {
-			response_json: make_ok_resp(req.id, "{\"queued_tick\":${f.tick}}"),
+			response_json: agent.ok_response(req.id, "{\"queued_tick\":${f.tick}}"),
 			control: .Some(agent.ControlAction.InjectInput { frame: f }),
 		}
 	}
 	if req.method == "studio.hierarchy" {
 		let links = agent.extract_hierarchy(w)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(links)), control: .None }
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(links)), control: .None }
 	}
 	if req.method == "studio.remove_component" {
 		let p = try { std.json.decode<agent.RemoveComponentParams>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
 		let res = agent.apply_transaction(
-			mut session,
 			mut w,
 			agent.Transaction.RemoveComponentByName { table_name: p.table_name, entity: p.entity },
 			tick,
 		)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
 	}
 	if req.method == "studio.apply_transform" {
 		let p = try { std.json.decode<agent.ApplyTransformParams>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
-		let res = agent.apply_transform_delta(mut session, mut w, p, tick)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(res)), control: .None }
+		let res = agent.apply_transform_delta(mut w, p, tick)
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
 	}
 	if req.method == "studio.pick_entity" {
 		let p = try { std.json.decode<agent.PickEntityParams>(req.params_json)? } catch {
-			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: make_err_resp(req.id, "bad_params"), control: .None },
+			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
 		let hit = agent.pick_entity_world(w, p)
-		return agent.RpcDispatchOut { response_json: make_ok_resp(req.id, std.json.encode(hit)), control: .None }
+		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(hit)), control: .None }
 	}
 	agent.RpcDispatchOut {
-		response_json: make_err_resp(req.id, "unknown_method:${req.method}"),
+		response_json: agent.error_response(req.id, "unknown_method:${req.method}", ""),
 		control: .None,
 	}
 }
@@ -844,12 +669,11 @@ priv struct AgentTestWorld {
 	pub tags: ecs.Sparse<AgentTag>
 }
 
-test "agent transactions, undo/redo, and JSON-RPC dispatch over ecs.Reflect" {
+test "agent transactions and JSON-RPC dispatch over ecs.Reflect" {
 	let w = AgentTestWorld { entities: ecs.Entities.new(), tags: ecs.Sparse.new<AgentTag>() }
-	let session = agent.AgentSession.new()
 
 	// Spawn via JSON-RPC
-	let r1 = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 1u64, method: "world.spawn" }), 1u64)
+	let r1 = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 1u64, method: "world.spawn" }), 1u64)
 	let resp1 = std.json.decode<agent.RpcResponse>(r1.response_json)?
 	assert(resp1.ok)
 	let tx1 = std.json.decode<agent.TxResult>(resp1.result_json)?
@@ -857,19 +681,19 @@ test "agent transactions, undo/redo, and JSON-RPC dispatch over ecs.Reflect" {
 
 	// Set component via JSON-RPC
 	let set_p = std.json.encode(agent.SetParams { table_idx: 0u64, entity: e, json: "{\"hp\":100}" })
-	let r2 = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 2u64, method: "world.set", params_json: set_p }), 2u64)
+	let r2 = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 2u64, method: "world.set", params_json: set_p }), 2u64)
 	assert(std.json.decode<agent.RpcResponse>(r2.response_json)?.ok)
 	assert(w.tags.get_cloned(e) == .Some(AgentTag { hp: 100i32 }))
 
-	// Undo restores hp removal, redo puts hp back
-	assert(agent.undo(mut session, mut w, 3u64))
-	assert(w.tags.get_cloned(e).is_none())
-	assert(agent.redo(mut session, mut w, 4u64))
+	// Only an accepted change counts as a write.
+	assert(r1.is_write && r2.is_write)
+	let bad_p = std.json.encode(agent.SetParams { table_idx: 0u64, entity: e, json: "{\"hp\":\"full\"}" })
+	assert(!agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 2u64, method: "world.set", params_json: bad_p }), 2u64).is_write)
+	assert(!agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 2u64, method: "world.entities" }), 2u64).is_write)
 	assert(w.tags.get_cloned(e) == .Some(AgentTag { hp: 100i32 }))
 
 	// Step returns ControlAction to per-game host
 	let r3 = agent.dispatch_rpc(
-		mut session,
 		mut w,
 		std.json.encode(agent.RpcRequest { id: 3u64, method: "sim.step", params_json: "{\"ticks\":5}" }),
 		5u64,
@@ -890,40 +714,34 @@ priv struct StudioRpcTestWorld {
 	pub entities: ecs.Entities
 	pub transforms: ecs.Sparse<AgentXform>
 	pub child_of: ecs.Relation<ecs.ChildOf>
+	pub child_targets: ecs.Relation<AgentTargets>
 }
 
-test "agent lightweight UndoSpawn, studio.hierarchy, studio.apply_transform, studio.pick_entity, and studio.remove_component" {
+@derive(Copy)
+priv struct AgentTargets {}
+
+test "agent studio.hierarchy, studio.apply_transform, studio.pick_entity, and studio.remove_component" {
 	let w = StudioRpcTestWorld {
 		entities: ecs.Entities.new(),
 		transforms: ecs.Sparse.new<AgentXform>(),
 		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		child_targets: ecs.Relation.new<AgentTargets>(),
 	}
-	let session = agent.AgentSession.new()
 
-	// 1. Spawn records lightweight UndoSpawn instead of FullSnapshot
-	let res_p = agent.apply_transaction(mut session, mut w, agent.Transaction.Spawn, 1u64)
-	let .Some(parent) = res_p.spawned else { assert(false); return () }
-	assert(session.undo_stack.len() == 1u64)
-	match session.undo_stack[0] {
-		agent.HistoryEntry.UndoSpawn { entity, .. } => assert(entity == parent),
-		_ => assert(false),
-	}
-	// Undo & redo UndoSpawn
-	assert(agent.undo(mut session, mut w, 2u64))
-	assert(!w.entities.is_alive(parent))
-	assert(agent.redo(mut session, mut w, 3u64))
-	let live = ecs.Reflect.live_entities(w)
-	assert(live.len() == 1u64)
-	let p_ent = live[0]
+	// 1. Spawn returns the new entity
+	let res_p = agent.apply_transaction(mut w, agent.Transaction.Spawn, 1u64)
+	let .Some(p_ent) = res_p.spawned else { assert(false); return () }
+	assert(ecs.Reflect.live_entities(w) == [p_ent])
 
-	let res_c = agent.apply_transaction(mut session, mut w, agent.Transaction.Spawn, 4u64)
+	let res_c = agent.apply_transaction(mut w, agent.Transaction.Spawn, 4u64)
 	let .Some(child) = res_c.spawned else { assert(false); return () }
 	w.transforms.insert(p_ent, AgentXform { px: 0.0f32, py: 0.0f32, pz: -5.0f32, scale: 1.0f32 }, 4u64)
 	w.transforms.insert(child, AgentXform { px: 4.0f32, py: 0.0f32, pz: -5.0f32, scale: 1.0f32 }, 4u64)
 	let _ = w.child_of.add(child, p_ent, 4u64)
 
-	// 2. studio.hierarchy returns ChildOf link
-	let h_out = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 10u64, method: "studio.hierarchy" }), 5u64)
+	// 2. studio.hierarchy returns the ChildOf link and no link of another relation
+	let _ = w.child_targets.add(p_ent, child, 4u64)
+	let h_out = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 10u64, method: "studio.hierarchy" }), 5u64)
 	let h_resp = std.json.decode<agent.RpcResponse>(h_out.response_json)?
 	assert(h_resp.ok)
 	let links = std.json.decode<Vec<agent.HierarchyLink>>(h_resp.result_json)?
@@ -931,25 +749,55 @@ test "agent lightweight UndoSpawn, studio.hierarchy, studio.apply_transform, stu
 
 	// 3. studio.pick_entity hits p_ent along -Z ray
 	let pick_p = std.json.encode(agent.PickEntityParams { ox: 0.0f32, oy: 0.0f32, oz: 0.0f32, dx: 0.0f32, dy: 0.0f32, dz: -1.0f32 })
-	let pick_out = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 11u64, method: "studio.pick_entity", params_json: pick_p }), 5u64)
+	let pick_out = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 11u64, method: "studio.pick_entity", params_json: pick_p }), 5u64)
 	let pick_resp = std.json.decode<agent.RpcResponse>(pick_out.response_json)?
 	assert(pick_resp.ok)
 	let hit = std.json.decode<agent.PickEntityResult>(pick_resp.result_json)?
 	assert(hit.hit && hit.entity == .Some(p_ent) && hit.distance > 3.5f32 && hit.distance < 5.0f32)
 
-	// 4. studio.apply_transform translates p_ent and is undoable
-	let tr_p = std.json.encode(agent.ApplyTransformParams { entity: p_ent, mode: "translate", dx: 2.5f32, dy: -1.0f32, dz: 0.5f32 })
-	let tr_out = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 12u64, method: "studio.apply_transform", params_json: tr_p }), 6u64)
+	// 4. studio.apply_transform translates p_ent
+	let tr_p = std.json.encode(agent.ApplyTransformParams { entity: p_ent, mode: "translate", dx: 2.5, dy: -1.0, dz: 0.5 })
+	let tr_out = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 12u64, method: "studio.apply_transform", params_json: tr_p }), 6u64)
 	assert(std.json.decode<agent.RpcResponse>(tr_out.response_json)?.ok)
 	assert(w.transforms.get_cloned(p_ent) == .Some(AgentXform { px: 2.5f32, py: -1.0f32, pz: -4.5f32, scale: 1.0f32 }))
-	assert(agent.undo(mut session, mut w, 7u64))
-	assert(w.transforms.get_cloned(p_ent) == .Some(AgentXform { px: 0.0f32, py: 0.0f32, pz: -5.0f32, scale: 1.0f32 }))
 
-	// 5. studio.remove_component removes component and undo restores it
+	// 5. studio.remove_component removes one row and keeps the others
 	let rm_p = std.json.encode(agent.RemoveComponentParams { table_name: "transforms", entity: child })
-	let rm_out = agent.dispatch_rpc(mut session, mut w, std.json.encode(agent.RpcRequest { id: 13u64, method: "studio.remove_component", params_json: rm_p }), 8u64)
+	let rm_out = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 13u64, method: "studio.remove_component", params_json: rm_p }), 8u64)
 	assert(std.json.decode<agent.RpcResponse>(rm_out.response_json)?.ok)
 	assert(w.transforms.get_cloned(child).is_none())
-	assert(agent.undo(mut session, mut w, 9u64))
-	assert(w.transforms.get_cloned(child) == .Some(AgentXform { px: 4.0f32, py: 0.0f32, pz: -5.0f32, scale: 1.0f32 }))
+	assert(w.transforms.get_cloned(p_ent).is_some())
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct FarPos {
+	pub px: f64
+	pub py: f64
+	pub pz: f64
+}
+
+@derive(ecs.World)
+priv struct FarWorld {
+	pub entities: ecs.Entities
+	pub positions: ecs.Dense<FarPos>
+	pub transforms: ecs.Sparse<AgentXform>
+}
+
+test "studio.apply_transform keeps a small move of an f64 position far from the origin" {
+	let w = FarWorld { entities: ecs.Entities.new(), positions: ecs.Dense.new<FarPos>(), transforms: ecs.Sparse.new<AgentXform>() }
+	let far = w.entities.spawn()
+	w.positions.insert(far, FarPos { px: 100_000_000.0, py: 0.0, pz: -50_000_000.0 }, 1u64)
+	let near = w.entities.spawn()
+	w.transforms.insert(near, AgentXform { px: 0.1f32, py: 0.0f32, pz: 0.0f32, scale: 1.0f32 }, 1u64)
+	for (e, table) in [(far, "positions"), (near, "transforms")] {
+		let params = "{\"entity\":${std.json.encode(e)},\"table_name\":\"${table}\",\"dx\":0.01,\"dz\":-0.01}"
+		let out = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { method: "studio.apply_transform", params_json: params }), 2u64)
+		assert(std.json.decode<agent.TxResult>(std.json.decode<agent.RpcResponse>(out.response_json)?.result_json)?.ok)
+	}
+	assert(w.positions.get_cloned(far) == .Some(FarPos { px: 100_000_000.01, py: 0.0, pz: -50_000_000.01 }))
+	assert(w.transforms.get_cloned(near) == .Some(AgentXform { px: 0.11f32, py: 0.0f32, pz: -0.01f32, scale: 1.0f32 }))
+	// A scale stays above zero.
+	let shrink = "{\"entity\":${std.json.encode(near)},\"table_name\":\"transforms\",\"mode\":\"scale\",\"dx\":-9.0}"
+	let _ = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { method: "studio.apply_transform", params_json: shrink }), 3u64)
+	assert(w.transforms.get_cloned(near) == .Some(AgentXform { px: 0.11f32, py: 0.0f32, pz: -0.01f32, scale: 0.05f32 }))
 }

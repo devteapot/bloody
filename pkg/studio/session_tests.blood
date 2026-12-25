@@ -1,0 +1,783 @@
+namespace studio;
+
+// These tests drive one server with real loopback connections and one or two Studios without a window. The scene
+// files are in memory, and the test counts the milliseconds itself.
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct YardBody {
+	pub x: f64
+	pub y: f64 = 0.0
+	pub hp: i64 = 10i64
+}
+
+@derive(Copy)
+priv struct Targets {}
+
+@derive(ecs.World)
+priv struct YardWorld {
+	pub entities: ecs.Entities
+	pub bodies: ecs.Dense<YardBody>
+	pub child_of: ecs.Relation<ecs.ChildOf>
+	pub targets: ecs.Relation<Targets>
+}
+
+/// Spawns one entity at startup and moves every body up by 1 per tick.
+@derive(Copy)
+priv struct RisePlugin {}
+
+impl plugin.Plugin for RisePlugin {
+	fn meta(_p: RisePlugin) -> plugin.PluginMeta { plugin.PluginMeta { id: "rise", name: "Rise" } }
+	fn init(mut _p: RisePlugin, mut ctx: plugin.PluginCtx) {
+		let _ = ctx.world_spawn()
+	}
+	fn fixed_update(mut _p: RisePlugin, mut ctx: plugin.PluginCtx) {
+		for (e, _) in ctx.world_table_rows("bodies") {
+			if ctx.world_get<YardBody>("bodies", e) is .Some(body) {
+				ctx.world_set("bodies", e, YardBody { y: body.y + 1.0, ..body })
+			}
+		}
+	}
+	fn update(mut _p: RisePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: RisePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: RisePlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(_p: RisePlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> { .None }
+	fn on_studio_event(mut _p: RisePlugin, _ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool { false }
+	fn shutdown(mut _p: RisePlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct YardApp {
+	@plugin.App(kind: "world")
+	pub world: YardWorld
+	@plugin.App(order: "10")
+	pub rise: RisePlugin
+}
+
+impl agent_native.Game<YardWorld> for YardApp {
+	fn with_world(mut app: YardApp, use_world: (mut YardWorld) -> ()) { use_world(mut app.world) }
+}
+
+priv fn yard_world() -> YardWorld {
+	YardWorld { entities: ecs.Entities.new(), bodies: ecs.Dense.new<YardBody>(), child_of: ecs.Relation.new<ecs.ChildOf>(), targets: ecs.Relation.new<Targets>() }
+}
+
+priv fn yard_app() -> YardApp { YardApp { world: yard_world(), rise: RisePlugin {} } }
+
+priv fn draw_yard(_app: YardApp, lp: plugin.AppLoop) -> Option<agent_native.Frame> {
+	.Some(agent_native.Frame { width: lp.ctx.tick.to_u32() + 1u32, height: 1u32, png: [1u8] })
+}
+
+const ROOT: str = "/game/scenes"
+const SHIP: str = "ship-00000001"
+const CREW: str = "crew-00000002"
+const ROCK: str = "rock-00000003"
+const ROCK_4: str = "{'hp':5,'x':4.0,'y':0.0}"
+const ROCK_5: str = "{'hp':5,'x':5.0,'y':0.0}"
+const ROCK_6: str = "{'hp':5,'x':6.0,'y':0.0}"
+
+/// Lets a test write JSON with single quotes.
+priv fn js(text: str) -> str { text.replace("'", "\"") }
+
+priv fn write_entity(id: str, rows: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+	std.sys.Fs.write("${ROOT}/yard/${id}.json", std.bytes.of_str(js("{'id':'${id}','rows':${rows}}\n")))?
+}
+
+priv fn read_entity(id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+	std.bytes.to_str(std.sys.Fs.read("${ROOT}/yard/${id}.json")?)?
+}
+
+priv linear struct Desk {
+	s: studio.Session
+	st: studio.State
+}
+
+/// A server with the Studios that are attached to it.
+priv linear struct Rig {
+	inst: agent_native.Instance<YardApp, YardWorld>
+	srv: agent_native.RpcServer
+	desks: Vec<Desk>
+	now_ms: u64
+}
+
+/// Opens a ship with a crew member, a rock, and `studios` Studios that have loaded everything.
+priv fn open_rig(studios: u64) -> Rig needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } fails { std.sys.IoError, scene.Refused } {
+	std.sys.Fs.make_dir_all("${ROOT}/yard")?
+	write_entity(SHIP, "{'bodies':{'hp':10,'x':1.0,'y':0.0}}")?
+	write_entity(CREW, "{'child_of':[{'$$ref':'ship-00000001'}]}")?
+	write_entity(ROCK, "{'bodies':${ROCK_4}}")?
+	let inst = agent_native.Instance.open<YardApp, YardWorld>(yard_app, ROOT)?
+	let srv = agent_native.RpcServer.bind_loopback(0u16, "Yard")?
+	let rig = Rig { inst: move inst, srv: move srv, desks: Vec.new_linear<Desk>(), now_ms: 0u64 }
+	errdefer close_rig(move rig)
+	for _ in 0..studios {
+		rig.desks.push_linear(Desk { s: studio.Session.open(rig.srv.port)?, st: studio.State.new("yard", "") })
+	}
+	run(mut rig, 50u64)
+	let at: u64 = 0u64
+	while at < rig.desks.len() {
+		assert(rig.desks[at].s.is_loaded() && rig.desks[at].st.connected)
+		at += 1u64
+	}
+	rig
+}
+
+priv fn close_rig(move rig: Rig) needs { std.sys.Net } {
+	let Rig { srv, desks, .. } = move rig
+	desks.drain_with { move desk =>
+		let Desk { s, .. } = move desk
+		s.close()
+	}
+	srv.close()
+}
+
+/// Lets the server and all Studios run for `ms` milliseconds.
+priv fn run(mut rig: Rig, ms: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher } {
+	for _ in 0..ms {
+		rig.now_ms += 1u64
+		let _ = rig.inst.poll(mut rig.srv, 0.001f32, draw_yard)
+		let at: u64 = 0u64
+		while at < rig.desks.len() {
+			let _ = rig.desks[at].s.step(mut rig.desks[at].st, rig.now_ms)
+			at += 1u64
+		}
+	}
+}
+
+/// Does what the user of the Studio at `at` asks for, and lets every Studio load the result.
+priv fn tell(mut rig: Rig, at: u64, move msg: studio.Msg) needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher } {
+	rig.desks[at].s.handle(mut rig.desks[at].st, move msg)
+	run(mut rig, 300u64)
+}
+
+priv fn in_yard(id: str) -> studio.Selection { studio.Selection.InScene { scene: "yard", id: id.clone() } }
+
+priv fn pick(mut rig: Rig, at: u64, id: str) needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher } {
+	tell(mut rig, at, studio.Msg.SelectEntity { selection: in_yard(id) })
+}
+
+/// Types a row and applies it.
+priv fn set_row(mut rig: Rig, at: u64, row: str) needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher } {
+	tell(mut rig, at, studio.Msg.EditInspectorJson { value: js(row) })
+	tell(mut rig, at, studio.Msg.ApplyInspectorPatch)
+}
+
+/// The parts that the Studio at `at` has asked for after `since_ms`.
+priv fn loads_after(rig: Rig, at: u64, since_ms: u64) -> Vec<Part> {
+	[p.part for p in rig.desks[at].s.parts if (p.sent_ms ?? 0u64) > since_ms]
+}
+
+priv fn told(st: studio.State, text: str) -> bool { st.notices.any({ n => n.contains(text) }) }
+
+priv fn labels(st: studio.State) -> Vec<str> { ["${row.depth} ${row.label}" for row in st.tree] }
+
+test "an edit in one Studio shows up in the other, which keeps its selection and its draft" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(2u64)?
+		defer close_rig(move rig)
+		// The child is below its parent, and the entity of the plugin comes after the scenes.
+		assert(labels(rig.desks[0].st) == ["0 yard", "0 ${ROCK}", "0 ${SHIP}", "1 ${CREW}", "0 Not in a scene", "0 Entity 0"])
+
+		pick(mut rig, 0u64, ROCK)
+		pick(mut rig, 1u64, ROCK)
+		assert(studio.field_text(rig.desks[0].st) == js(ROCK_4) && studio.current_draft(rig.desks[0].st) is .None)
+		tell(mut rig, 0u64, studio.Msg.EditInspectorJson { value: js(ROCK_6) })
+		set_row(mut rig, 1u64, ROCK_5)
+		assert(read_entity(ROCK)?.contains("\"x\":5.0") && rig.desks[1].st.notices.is_empty())
+		assert(studio.current_draft(rig.desks[1].st) is .None && studio.field_text(rig.desks[1].st) == js(ROCK_5))
+
+		assert(rig.desks[0].st.selection == in_yard(ROCK) && rig.desks[0].st.rows[0].json == js(ROCK_5))
+		let .Some(draft) = studio.current_draft(rig.desks[0].st) else { assert(false); return () }
+		assert(draft.text == js(ROCK_6) && draft.before == .Some(js(ROCK_4)) && studio.is_draft_stale(rig.desks[0].st, draft))
+
+		// The server refuses the draft, because it started from the old row.
+		tell(mut rig, 0u64, studio.Msg.ApplyInspectorPatch)
+		assert(told(rig.desks[0].st, "Apply bodies failed. ${ROOT}/yard/${ROCK}.json: "))
+		assert(read_entity(ROCK)?.contains("\"x\":5.0") && studio.field_text(rig.desks[0].st) == js(ROCK_6))
+
+		// The draft waits while another entity is selected.
+		pick(mut rig, 0u64, SHIP)
+		assert(studio.field_text(rig.desks[0].st).contains("\"x\":1.0") && rig.desks[0].st.notices.is_empty())
+		pick(mut rig, 0u64, ROCK)
+		assert(studio.field_text(rig.desks[0].st) == js(ROCK_6))
+		tell(mut rig, 0u64, studio.Msg.DiscardDraft)
+		assert(studio.field_text(rig.desks[0].st) == js(ROCK_5) && rig.desks[0].st.drafts.is_empty())
+		set_row(mut rig, 0u64, ROCK_6)
+		assert(rig.desks[1].st.rows[0].json == js(ROCK_6))
+
+		// The edit of the other Studio is in the way of this undo.
+		assert(rig.desks[1].st.status.undo_depth == 1u64)
+		tell(mut rig, 1u64, .Undo)
+		assert(told(rig.desks[1].st, "Undo failed. ${ROOT}/yard/${ROCK}.json: ") && read_entity(ROCK)?.contains("\"x\":6.0"))
+		tell(mut rig, 0u64, .Undo)
+		assert(rig.desks[1].st.rows[0].json == js(ROCK_5) && rig.desks[0].st.status.redo_depth == 1u64)
+		tell(mut rig, 0u64, .Redo)
+		assert(rig.desks[1].st.rows[0].json == js(ROCK_6))
+	}
+}
+
+test "text that is typed while an edit is on its way stays, and starts from the applied row" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(1u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, ROCK)
+		tell(mut rig, 0u64, studio.Msg.EditInspectorJson { value: js(ROCK_5) })
+		rig.desks[0].s.handle(mut rig.desks[0].st, .ApplyInspectorPatch)
+		tell(mut rig, 0u64, studio.Msg.EditInspectorJson { value: js(ROCK_6) })
+		assert(read_entity(ROCK)?.contains("\"x\":5.0") && studio.field_text(rig.desks[0].st) == js(ROCK_6))
+		tell(mut rig, 0u64, .ApplyInspectorPatch)
+		assert(read_entity(ROCK)?.contains("\"x\":6.0") && rig.desks[0].st.notices.is_empty() && rig.desks[0].st.drafts.is_empty())
+	}
+}
+
+test "a Studio loads only what changed, and sends nothing while nothing changes" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(2u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, ROCK)
+		pick(mut rig, 1u64, ROCK)
+		let served = rig.srv.requests_served
+		run(mut rig, 10000u64)
+		assert(rig.srv.requests_served == served)
+
+		// Only the media catalog, and no Studio shows it.
+		rig.srv.media_catalog.upsert(assets.MediaAssetEntry { id: "horn", name: "horn", kind: .Audio })
+		run(mut rig, 300u64)
+		assert(rig.srv.requests_served == served)
+
+		let since = rig.now_ms
+		rig.srv.register_contribution(agent.StudioContribution { id: "host", name: "Host" })
+		run(mut rig, 300u64)
+		assert(loads_after(rig, 0u64, since) == [Part.Extensions, Part.Contributions])
+		assert(rig.desks[0].st.contributions.len() == 1u64)
+		// Each Studio: the answer to `events.next`, two loads, and the status.
+		assert(rig.srv.requests_served == served + 8u64)
+
+		since = rig.now_ms
+		served = rig.srv.requests_served
+		set_row(mut rig, 1u64, ROCK_5)
+		assert(loads_after(rig, 0u64, since) == [Part.Scenes, Part.FileRows, Part.Picture])
+		// The edit and its status, and for each Studio the answer to `events.next`, three loads and the status.
+		assert(rig.srv.requests_served == served + 12u64)
+
+		// A Studio that shows the assets loads them, and no longer the picture.
+		since = rig.now_ms
+		tell(mut rig, 0u64, studio.Msg.SelectWorkspace { ws: studio.WS_ASSETS })
+		assert(loads_after(rig, 0u64, since) == [Part.Media] && rig.desks[0].st.assets_ws.items.any({ i => i.name == "horn" }))
+		since = rig.now_ms
+		set_row(mut rig, 1u64, ROCK_6)
+		tell(mut rig, 1u64, .Spawn)
+		assert(loads_after(rig, 0u64, since) == [Part.Scenes, Part.FileRows])
+		// Nothing that changed in the meantime is missing when it shows the scene again.
+		assert(rig.desks[0].st.entities.len() == 4u64)
+		tell(mut rig, 0u64, studio.Msg.SelectWorkspace { ws: studio.WS_SCENE })
+		assert(rig.desks[0].st.entities.len() == 5u64 && rig.desks[0].st.viewport_seq == rig.srv.viewport_seq)
+	}
+}
+
+test "a deleted selection is cleared, and the user hears about it" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(2u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, CREW)
+		pick(mut rig, 1u64, SHIP)
+		// The crew goes with the ship.
+		tell(mut rig, 1u64, .DeleteSelected)
+		assert(rig.desks[0].st.selection == .None && rig.desks[0].st.rows.is_empty() && told(rig.desks[0].st, "yard/${CREW} was deleted"))
+		// The Studio that deleted it needs no message.
+		assert(rig.desks[1].st.selection == .None && rig.desks[1].st.notices.is_empty())
+		assert(labels(rig.desks[0].st) == ["0 yard", "0 ${ROCK}", "0 Not in a scene", "0 Entity 0"])
+	}
+}
+
+test "the outliner and the row counts follow the tables that they read" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(2u64)?
+		defer close_rig(move rig)
+		tell(mut rig, 0u64, studio.Msg.SelectBottomTab { tab: 1u32 })
+		pick(mut rig, 1u64, CREW)
+		assert(labels(rig.desks[0].st)[3] == "1 ${CREW}")
+		tell(mut rig, 1u64, studio.Msg.RemoveComponent { table: "child_of" })
+		assert(labels(rig.desks[0].st) == ["0 yard", "0 ${CREW}", "0 ${ROCK}", "0 ${SHIP}", "0 Not in a scene", "0 Entity 0"])
+		tell(mut rig, 1u64, studio.Msg.AddComponent { table: "bodies" })
+		set_row(mut rig, 1u64, ROCK_4)
+		assert([t.row_count for t in rig.desks[0].st.schema.tables if t.name == "bodies"] == [3u64])
+	}
+}
+
+test "Spawn goes to the scene that the user picked, and components can be added and removed" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		std.sys.Fs.make_dir_all("${ROOT}/dock")?
+		std.sys.Fs.write("${ROOT}/dock/pier-00000004.json", std.bytes.of_str(js("{'id':'pier-00000004','rows':{}}\n")))?
+		let rig = open_rig(1u64)?
+		defer close_rig(move rig)
+		tell(mut rig, 0u64, .Spawn)
+		assert(told(rig.desks[0].st, "Click the scene") && rig.desks[0].st.selection == .None)
+		tell(mut rig, 0u64, studio.Msg.SelectScene { name: "dock" })
+		tell(mut rig, 0u64, .Spawn)
+		assert(rig.desks[0].st.selection is .InScene { scene: "dock", .. } && rig.desks[0].st.listing.scenes[0].entities.len() == 2u64)
+		// The scene of the selection.
+		pick(mut rig, 0u64, ROCK)
+		tell(mut rig, 0u64, .Spawn)
+		assert(rig.desks[0].st.selection is .InScene { scene: "yard", .. } && rig.desks[0].st.rows.is_empty())
+
+		assert(studio.addable_tables(rig.desks[0].st) == ["bodies", "child_of", "targets"])
+		tell(mut rig, 0u64, studio.Msg.AddComponent { table: "child_of" })
+		assert(studio.field_text(rig.desks[0].st) == "[]")
+		tell(mut rig, 0u64, .DiscardDraft)
+		tell(mut rig, 0u64, studio.Msg.AddComponent { table: "bodies" })
+		tell(mut rig, 0u64, .ApplyInspectorPatch)
+		assert(told(rig.desks[0].st, "Apply bodies failed. ") && studio.field_text(rig.desks[0].st) == "{}")
+		set_row(mut rig, 0u64, "{'x':2.0}")
+		assert(rig.desks[0].st.rows.len() == 1u64 && rig.desks[0].st.drafts.is_empty() && rig.desks[0].st.notices.is_empty())
+		assert(studio.addable_tables(rig.desks[0].st) == ["child_of", "targets"])
+		tell(mut rig, 0u64, studio.Msg.RemoveComponent { table: "bodies" })
+		assert(rig.desks[0].st.rows.is_empty() && rig.desks[0].st.selected_table.is_empty())
+	}
+}
+
+test "the selection stays through Play and Stop, and only the file rows can be edited" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(2u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, ROCK)
+		assert(studio.play_label(rig.desks[0].st) == "Stopped" && rig.desks[0].st.world_rows.is_empty())
+		// Pause and Step do nothing while the game is stopped.
+		let served = rig.srv.requests_served
+		tell(mut rig, 0u64, .TogglePause)
+		tell(mut rig, 0u64, .StepOne)
+		assert(rig.srv.requests_served == served)
+
+		tell(mut rig, 1u64, .Play)
+		assert(studio.play_label(rig.desks[0].st) == "Playing" && rig.desks[0].st.selection == in_yard(ROCK))
+		tell(mut rig, 1u64, .TogglePause)
+		assert(studio.play_label(rig.desks[0].st) == "Paused" && rig.desks[0].st.status.tick > 10u64)
+		assert(rig.desks[0].st.rows == [scene.Row { table: "bodies", json: js(ROCK_4) }])
+		assert(rig.desks[0].st.world_rows == [scene.Row { table: "bodies", json: js("{'x':4.0,'y':${rig.desks[0].st.status.tick}.0,'hp':5}") }])
+		let tick = rig.desks[0].st.status.tick
+		tell(mut rig, 0u64, .StepOne)
+		assert(rig.desks[1].st.status.tick == tick + 1u64)
+		assert(rig.desks[0].st.world_rows[0].json == js("{'x':4.0,'y':${tick + 1u64}.0,'hp':5}"))
+
+		// The edit goes to the file. The game does not see it, so the files are newer.
+		set_row(mut rig, 0u64, ROCK_5)
+		assert(read_entity(ROCK)?.contains("\"x\":5.0") && rig.desks[0].st.world_rows[0].json.contains("\"x\":4.0"))
+		assert(studio.warnings(rig.desks[1].st) == ["The scene files have changed since Play started."])
+
+		// The entity of the plugin can be edited now, but Stop discards that and the entity.
+		let .Live { entity } = rig.desks[1].st.tree[5].selection else { assert(false); return () }
+		tell(mut rig, 1u64, studio.Msg.SelectEntity { selection: studio.Selection.Live { entity: entity } })
+		assert(studio.can_edit(rig.desks[1].st) && rig.desks[1].st.rows.is_empty())
+		tell(mut rig, 1u64, studio.Msg.AddComponent { table: "bodies" })
+		set_row(mut rig, 1u64, "{'x':7.0}")
+		assert(rig.desks[1].st.notices.is_empty() && rig.desks[1].st.rows[0].json == js("{'x':7.0,'y':0.0,'hp':10}"))
+
+		tell(mut rig, 0u64, .Stop)
+		assert(studio.play_label(rig.desks[1].st) == "Stopped" && studio.warnings(rig.desks[1].st).is_empty())
+		assert(rig.desks[1].st.selection == .None && told(rig.desks[1].st, "Entity 0 belonged to a world that was replaced"))
+		assert(rig.desks[0].st.selection == in_yard(ROCK) && rig.desks[0].st.world_rows.is_empty())
+		tell(mut rig, 1u64, studio.Msg.SelectEntity { selection: rig.desks[1].st.tree[5].selection.clone() })
+		assert(!studio.can_edit(rig.desks[1].st))
+
+		tell(mut rig, 0u64, .PlayLive)
+		assert(studio.play_label(rig.desks[1].st) == "Playing live")
+	}
+}
+
+test "a request that names a live entity is not sent once the world was replaced" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(2u64)?
+		defer close_rig(move rig)
+		tell(mut rig, 0u64, .Play)
+		tell(mut rig, 0u64, studio.Msg.SelectEntity { selection: rig.desks[0].st.tree[5].selection.clone() })
+		assert(rig.desks[0].st.selection is .Live { .. } && rig.srv.tx_count == 0u64)
+		// The other Studio stops and starts the game before this one hears of it.
+		rig.desks[1].s.handle(mut rig.desks[1].st, .Stop)
+		for _ in 0u32..50u32 {
+			rig.now_ms += 1u64
+			let _ = rig.inst.poll(mut rig.srv, 0.0f32, draw_yard)
+			let _ = rig.desks[1].s.step(mut rig.desks[1].st, rig.now_ms)
+		}
+		rig.desks[1].s.handle(mut rig.desks[1].st, .Play)
+		let _ = rig.inst.poll(mut rig.srv, 0.0f32, draw_yard)
+		tell(mut rig, 0u64, .DeleteSelected)
+		assert(told(rig.desks[0].st, "was not sent") && rig.srv.tx_count == 0u64 && rig.desks[0].st.status.entity_count == 4u64)
+	}
+}
+
+test "a load of the files gives every entity another handle, and the selection stays" {
+	let watcher = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(watcher)
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Mock(watcher) } {
+		let rig = open_rig(1u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, ROCK)
+		let old = studio.handle_of(rig.desks[0].st, in_yard(ROCK))
+		write_entity("buoy-00000000", "{}")?
+		write_entity(ROCK, "{'bodies':${ROCK_5}}")?
+		hot_reload.mock_watcher_push(watcher, "${ROOT}/yard/${ROCK}.json")
+		hot_reload.mock_watcher_push(watcher, "${ROOT}/yard/buoy-00000000.json")
+		let gaps = 0u32
+		for _ in 0u32..500u32 {
+			run(mut rig, 1u64)
+			if rig.desks[0].st.status.world_seq == 2u64 && rig.desks[0].st.listing.world_seq != 2u64 {
+				// The new list is still on its way, so there is no handle to send.
+				assert(studio.handle_of(rig.desks[0].st, in_yard(ROCK)) is .None)
+				gaps += 1u32
+			}
+		}
+		assert(gaps > 0u32)
+		let handle = studio.handle_of(rig.desks[0].st, in_yard(ROCK))
+		assert(handle.is_some() && handle != old && rig.desks[0].st.status.world_seq == 2u64)
+		assert(rig.desks[0].st.selection == in_yard(ROCK) && studio.field_text(rig.desks[0].st) == js(ROCK_5))
+
+		// A file that does not load.
+		write_entity(ROCK, "{'bodies':{'x':'far'}}")?
+		hot_reload.mock_watcher_push(watcher, "${ROOT}/yard/${ROCK}.json")
+		run(mut rig, 500u64)
+		let warnings = studio.warnings(rig.desks[0].st)
+		assert(warnings.len() == 2u64 && warnings[1].starts_with("${ROOT}/yard/${ROCK}.json: "))
+		assert(studio.field_text(rig.desks[0].st) == js(ROCK_5))
+		write_entity(ROCK, "{'bodies':${ROCK_6}}")?
+		hot_reload.mock_watcher_push(watcher, "${ROOT}/yard/${ROCK}.json")
+		run(mut rig, 500u64)
+		assert(studio.warnings(rig.desks[0].st).is_empty() && studio.field_text(rig.desks[0].st) == js(ROCK_6))
+	}
+}
+
+test "editing is off while another program holds the scenes" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(1u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, ROCK)
+		let holder = agent_native.RpcClient.connect_loopback(rig.srv.port)?
+		let _ = holder.send("scene.hold", "{}")
+		run(mut rig, 300u64)
+		assert(studio.warnings(rig.desks[0].st) == ["Editing is off while another program changes the scene files."] && !studio.can_edit(rig.desks[0].st))
+		tell(mut rig, 0u64, .Spawn)
+		assert(told(rig.desks[0].st, "Spawn in yard failed. Another program changes the scene files."))
+		holder.close()
+		run(mut rig, 300u64)
+		assert(studio.warnings(rig.desks[0].st).is_empty() && studio.can_edit(rig.desks[0].st))
+	}
+}
+
+test "one drag is one edit and one undo step, and a small drag far from the origin arrives" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(2u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, ROCK)
+		pick(mut rig, 1u64, ROCK)
+		set_row(mut rig, 0u64, "{'hp':5,'x':100000000.0,'y':0.0}")
+		let served = rig.srv.requests_served
+		tell(mut rig, 0u64, studio.Msg.GizmoPick { axis: editor.GIZMO_AXIS_X, x: 600.0f32, y: 300.0f32 })
+		tell(mut rig, 0u64, studio.Msg.GizmoDrag { x: 640.0f32, y: 310.0f32 })
+		assert((studio.shown_row(rig.desks[0].st, "bodies") ?? "") == js("{'hp':5,'x':100000000.8,'y':0.0}"))
+		assert(studio.shown_gizmo(rig.desks[0].st).origin_x - rig.desks[0].st.gizmo.origin_x > 39.9f32)
+		tell(mut rig, 0u64, studio.Msg.GizmoDrag { x: 600.0f32 + 0.0625f32, y: 300.0f32 })
+		assert(rig.srv.requests_served == served && rig.desks[0].st.status.undo_depth == 1u64)
+		tell(mut rig, 0u64, .GizmoRelease)
+		// 0.0625 pixels are 0.00125 units.
+		assert(read_entity(ROCK)?.contains("\"x\":100000000.00125") && rig.desks[0].st.drag is .None)
+		assert(rig.desks[1].st.rows[0].json.contains("100000000.00125"))
+		assert(rig.desks[0].st.status.undo_depth == 2u64)
+		tell(mut rig, 0u64, .Undo)
+		assert(rig.desks[0].st.rows[0].json.contains("\"x\":100000000.0,"))
+
+		// A drag that comes back to its start, and one that Escape cancels.
+		served = rig.srv.requests_served
+		tell(mut rig, 0u64, studio.Msg.GizmoPick { axis: editor.GIZMO_AXIS_X, x: 600.0f32, y: 300.0f32 })
+		tell(mut rig, 0u64, studio.Msg.GizmoDrag { x: 650.0f32, y: 300.0f32 })
+		tell(mut rig, 0u64, studio.Msg.GizmoDrag { x: 600.0f32, y: 300.0f32 })
+		tell(mut rig, 0u64, .GizmoRelease)
+		tell(mut rig, 0u64, studio.Msg.GizmoPick { axis: editor.GIZMO_AXIS_X, x: 600.0f32, y: 300.0f32 })
+		tell(mut rig, 0u64, studio.Msg.GizmoDrag { x: 650.0f32, y: 300.0f32 })
+		tell(mut rig, 0u64, .GizmoCancel)
+		tell(mut rig, 0u64, .GizmoRelease)
+		assert(rig.srv.requests_served == served && rig.desks[0].st.drag is .None)
+
+		// The row changes during the drag, so the server refuses the drag.
+		tell(mut rig, 0u64, studio.Msg.GizmoPick { axis: editor.GIZMO_AXIS_X, x: 600.0f32, y: 300.0f32 })
+		tell(mut rig, 0u64, studio.Msg.GizmoDrag { x: 650.0f32, y: 300.0f32 })
+		set_row(mut rig, 1u64, ROCK_5)
+		tell(mut rig, 0u64, .GizmoRelease)
+		assert(told(rig.desks[0].st, "Move yard/${ROCK} failed. ") && read_entity(ROCK)?.contains("\"x\":5.0"))
+		assert((studio.shown_row(rig.desks[0].st, "bodies") ?? "") == js(ROCK_5))
+	}
+}
+
+test "a burst of changes and a running game are loaded with pauses, and the last state always arrives" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(1u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, ROCK)
+		let writer = agent_native.RpcClient.connect_loopback(rig.srv.port)?
+		defer writer.close()
+		writer.set_nonblocking()?
+		let since = rig.now_ms
+		let served = rig.srv.requests_served
+		let row = js(ROCK_4)
+		for i in 0u64..200u64 {
+			let next = js("{'hp':${i},'x':4.0,'y':0.0}")
+			let _ = writer.send("scene.edit", std.json.encode(agent_native.SceneEditParams { changes: [scene.Change.SetRow { scene: "yard", id: ROCK, table: "bodies", before: .Some(row), row: next.clone() }] }))
+			row = next
+			run(mut rig, 2u64)
+			// The first change was loaded at once.
+			if i == 5u64 { assert(!loads_after(rig, 0u64, since).is_empty()) }
+		}
+		run(mut rig, 300u64)
+		assert(rig.desks[0].st.rows[0].json == js("{'hp':199,'x':4.0,'y':0.0}"))
+		// 400 ms with one round of 4 requests per 100 ms, and an `events.next` every 50 ms.
+		assert(rig.srv.requests_served - served - 200u64 <= 45u64)
+
+		tell(mut rig, 0u64, .Play)
+		served = rig.srv.requests_served
+		run(mut rig, 1000u64)
+		assert(rig.srv.requests_served - served <= 80u64 && rig.desks[0].st.status.tick > 60u64)
+		tell(mut rig, 0u64, .TogglePause)
+		assert(rig.desks[0].st.world_rows[0].json == js("{'x':4.0,'y':${rig.desks[0].st.status.tick}.0,'hp':199}"))
+		assert(rig.desks[0].st.viewport_seq == rig.srv.viewport_seq && rig.srv.viewport_w.to_u64() == rig.desks[0].st.status.tick + 1u64)
+	}
+}
+
+/// The server closes one connection of the only Studio during a drag of the rock.
+priv fn break_peer(mut rig: Rig, peer: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } {
+	tell(mut rig, 0u64, studio.Msg.DismissNotices)
+	tell(mut rig, 0u64, studio.Msg.GizmoPick { axis: editor.GIZMO_AXIS_X, x: 600.0f32, y: 300.0f32 })
+	tell(mut rig, 0u64, studio.Msg.GizmoDrag { x: 650.0f32, y: 300.0f32 })
+	assert(rig.desks[0].st.drag is .Some(_))
+	let since = rig.now_ms
+	rig.srv.peers[peer].at_eof = true
+	run(mut rig, 5u64)
+	assert(rig.desks[0].st.drag is .None)
+	run(mut rig, 600u64)
+	tell(mut rig, 0u64, .GizmoRelease)
+	assert(rig.desks[0].st.connected && rig.desks[0].s.is_loaded() && rig.srv.peers.len() == 2u64)
+	assert(told(rig.desks[0].st, "The undo history of the old connection is gone") && rig.desks[0].st.status.undo_depth == 0u64)
+	let loads = loads_after(rig, 0u64, since)
+	assert([Part.Scenes, Part.Entities, Part.Links, Part.FileRows, Part.Extensions, Part.Contributions, Part.Picture].all({ p => loads.contains(p) }))
+	assert(rig.desks[0].st.selection == in_yard(ROCK) && studio.field_text(rig.desks[0].st) == js(ROCK_6))
+}
+
+test "a lost connection is opened again, everything is loaded, and nothing half done is sent" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(1u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, ROCK)
+		set_row(mut rig, 0u64, ROCK_5)
+		tell(mut rig, 0u64, studio.Msg.EditInspectorJson { value: js(ROCK_6) })
+		// Either connection can break. The first one owns the undo history.
+		break_peer(mut rig, 0u64)
+		assert(read_entity(ROCK)?.contains("\"x\":5.0"))
+		break_peer(mut rig, 1u64)
+		assert(read_entity(ROCK)?.contains("\"x\":5.0"))
+	}
+}
+
+test "a Studio finds a server that has started again on the same port" {
+	// Each server draws its own `instance`.
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Live, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(1u64)?
+		defer close_rig(move rig)
+		tell(mut rig, 0u64, .Play)
+		pick(mut rig, 0u64, ROCK)
+		tell(mut rig, 0u64, studio.Msg.EditInspectorJson { value: js(ROCK_6) })
+		let port = rig.srv.port
+		std.mem.replace(mut rig.srv, agent_native.RpcServer.bind_loopback(0u16, "Other")?).close()
+		run(mut rig, 1200u64)
+		assert(!rig.desks[0].st.connected && studio.warnings(rig.desks[0].st) == ["Studio has no connection to ${rig.desks[0].st.endpoint} and tries to open one."])
+		// An edit is refused here, and it is not kept for later.
+		tell(mut rig, 0u64, .Spawn)
+		assert(told(rig.desks[0].st, "Spawn in yard needs a connection to the server."))
+		// The first picture of the new server has a number that Studio has seen before.
+		rig.desks[0].st.viewport_seq = 1u64
+		rig.desks[0].st.new_picture = .None
+
+		write_entity(ROCK, "{'bodies':${ROCK_5}}")?
+		write_entity("buoy-00000000", "{}")?
+		rig.inst = agent_native.Instance.open<YardApp, YardWorld>(yard_app, ROOT)?
+		std.mem.replace(mut rig.srv, agent_native.RpcServer.bind_loopback(port, "Yard")?).close()
+		run(mut rig, 900u64)
+		assert(rig.desks[0].st.connected && studio.play_label(rig.desks[0].st) == "Stopped")
+		assert(labels(rig.desks[0].st) == ["0 yard", "0 buoy-00000000", "0 ${ROCK}", "0 ${SHIP}", "1 ${CREW}", "0 Not in a scene", "0 Entity 0"])
+		assert(rig.desks[0].st.selection == in_yard(ROCK) && rig.desks[0].st.rows[0].json == js(ROCK_5))
+		let .Some(draft) = studio.current_draft(rig.desks[0].st) else { assert(false); return () }
+		assert(draft.text == js(ROCK_6) && studio.is_draft_stale(rig.desks[0].st, draft))
+		assert(rig.srv.viewport_seq == 1u64 && rig.desks[0].st.new_picture is .Some(_))
+	}
+}
+
+/// Lets a host without scenes and its Studio run for `ms` milliseconds.
+priv fn run_host(mut srv: agent_native.RpcServer, mut w: YardWorld, mut tick: u64, mut desk: Desk, mut now_ms: u64, ms: u64) needs { std.sys.Net } {
+	for _ in 0..ms {
+		now_ms += 1u64
+		let _ = srv.poll_once(mut w, mut tick, 16u64) { mut _w, move action, mut t =>
+			if action is agent.ControlAction.Step { ticks, .. } { t += ticks }
+		}
+		let _ = desk.s.step(mut desk.st, now_ms)
+	}
+}
+
+test "a host without scenes works with handles, and Studio may edit while it runs" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Host")?
+		defer srv.close()
+		let w = yard_world()
+		let hub = w.entities.spawn()
+		w.bodies.insert(hub, YardBody { x: 1.0 }, 1u64)
+		let arm = w.entities.spawn()
+		let _ = w.child_of.add(arm, hub, 1u64)
+		let desk = Desk { s: studio.Session.open(srv.port)?, st: studio.State.new("host", "") }
+		defer {
+			let Desk { s, .. } = move desk
+			s.close()
+		}
+		let tick = 0u64
+		let now = 0u64
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 50u64)
+		assert(desk.s.is_loaded() && !studio.has_scenes(desk.st) && studio.play_label(desk.st) == "Playing")
+		assert(labels(desk.st) == ["0 Entity 0", "1 Entity 1"])
+		let served = srv.requests_served
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 2000u64)
+		assert(srv.requests_served == served)
+
+		desk.s.handle(mut desk.st, studio.Msg.SelectEntity { selection: studio.Selection.Live { entity: hub } })
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 200u64)
+		assert(studio.can_edit(desk.st) && studio.field_text(desk.st) == js("{'x':1.0,'y':0.0,'hp':10}"))
+		desk.s.handle(mut desk.st, studio.Msg.EditInspectorJson { value: js(ROCK_4) })
+		desk.s.handle(mut desk.st, .ApplyInspectorPatch)
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 200u64)
+		assert(w.bodies.get_cloned(hub) == .Some(YardBody { x: 4.0, hp: 5i64 }) && desk.st.drafts.is_empty())
+		desk.s.handle(mut desk.st, studio.Msg.GizmoPick { axis: editor.GIZMO_AXIS_X, x: 600.0f32, y: 300.0f32 })
+		desk.s.handle(mut desk.st, studio.Msg.GizmoDrag { x: 650.0f32, y: 300.0f32 })
+		desk.s.handle(mut desk.st, .GizmoRelease)
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 200u64)
+		assert(w.bodies.get_cloned(hub) == .Some(YardBody { x: 5.0, hp: 5i64 }) && desk.st.drag is .None)
+		assert(desk.st.rows[0].json == js("{'x':5.0,'y':0.0,'hp':5}"))
+		desk.s.handle(mut desk.st, studio.Msg.RemoveComponent { table: "bodies" })
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 200u64)
+		assert(w.bodies.get_cloned(hub) is .None && desk.st.rows.is_empty())
+
+		desk.s.handle(mut desk.st, .Spawn)
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 200u64)
+		assert(desk.st.tree.len() == 3u64 && desk.st.selection is .Live { entity } && entity.index == 2u32)
+		desk.s.handle(mut desk.st, .DeleteSelected)
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 200u64)
+		assert(desk.st.tree.len() == 2u64 && desk.st.selection == .None && desk.st.notices.is_empty())
+
+		desk.s.handle(mut desk.st, .TogglePause)
+		desk.s.handle(mut desk.st, .StepOne)
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 200u64)
+		assert(srv.paused && studio.play_label(desk.st) == "Paused" && tick == 1u64)
+
+		// Its host may remove the entity itself.
+		desk.s.handle(mut desk.st, studio.Msg.SelectEntity { selection: studio.Selection.Live { entity: arm } })
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 200u64)
+		let _ = YardWorld.despawn(mut w, arm, 9u64)
+		run_host(mut srv, mut w, mut tick, mut desk, mut now, 200u64)
+		assert(desk.st.selection == .None && told(desk.st, "Entity 1 was removed"))
+	}
+}
+
+test "a panel keeps what the user has just done until the plugin has answered" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let rig = open_rig(1u64)?
+		defer close_rig(move rig)
+		let part = Loaded { part: .Contributions, of: .None, json: "[{\"id\":\"late\",\"name\":\"Late\"}]" }
+		send_plugin_event(mut rig.desks[0].s, "late", agent.StudioEvent.PlayStateChanged { paused: false, tick: 0u64 })
+		take_part(mut rig.desks[0].s, mut rig.desks[0].st, part)
+		assert(rig.desks[0].st.contributions.is_empty())
+		run(mut rig, 300u64)
+		take_part(mut rig.desks[0].s, mut rig.desks[0].st, part)
+		assert(rig.desks[0].st.contributions[0].id == "late")
+	}
+}
+
+test "a media catalog from the server replaces the last one, and the selected item stays" {
+	let st = studio.State.new("yard", "")
+	st.assets_ws.items = [studio.AssetItem { name: "own.png", path: "/own.png", category: studio.ASSET_CAT_TEXTURES, format: "PNG", metrics: "", status: "disk", ref_idx: 0u64 }]
+	let clips = st.assets_ws.audio_clips.len()
+	let horn = assets.MediaAssetEntry { id: "horn", name: "horn", kind: .Audio, waveform_peaks: [0.5f32] }
+	let bell = assets.MediaAssetEntry { id: "bell", name: "bell", kind: .Audio, waveform_peaks: [0.25f32] }
+	merge_remote_media_catalog(mut st, assets.MediaCatalog { entries: [horn, bell.clone()] })
+	assert([i.name.clone() for i in st.assets_ws.items] == ["own.png", "horn", "bell"] && st.assets_ws.audio_clips.len() == clips + 2u64)
+	st.assets_ws.selected_item = 2u64
+	merge_remote_media_catalog(mut st, assets.MediaCatalog { entries: [bell] })
+	assert([i.name.clone() for i in st.assets_ws.items] == ["own.png", "bell"] && st.assets_ws.selected_item == 1u64)
+	// A clip that comes again takes its old place, so the list does not grow with each change.
+	assert(st.assets_ws.items[1].ref_idx == clips + 1u64 && st.assets_ws.audio_clips.len() == clips + 2u64)
+}
+
+/// Draws the window without a display, and returns every text in it.
+priv fn drawn(st: studio.State) -> str {
+	let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
+	let sh = ui.Window.headless(.Dark)
+	let _ = sc.step_with(st, mut sh, ui.OutlineText {}, studio.draw)
+	let bytes = sc.slab.v.decl.bytes.view_of()
+	std.text.join([std.text.from_utf8_lossy(bytes[r.byte_off.to_u64()..r.byte_off.to_u64() + r.byte_len.to_u64()]) for r in sh.core.fb.runs], "\n")
+}
+
+test "the window shows the state of the server, both rows of an entity, and why an edit failed" {
+	let watcher = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(watcher)
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Mock(watcher) } {
+		let rig = open_rig(2u64)?
+		defer close_rig(move rig)
+		pick(mut rig, 0u64, ROCK)
+		let stopped = drawn(rig.desks[0].st)
+		assert(["Play", "Play live", "Stopped", "yard", ROCK, "Not in a scene", "Entity 0", "bodies"].all({ t => stopped.contains(t) }))
+		assert(!stopped.contains("Step") && !stopped.contains("In the running game"))
+
+		tell(mut rig, 0u64, .Play)
+		tell(mut rig, 0u64, studio.Msg.EditInspectorJson { value: js(ROCK_6) })
+		pick(mut rig, 1u64, ROCK)
+		set_row(mut rig, 1u64, ROCK_5)
+		tell(mut rig, 0u64, .ApplyInspectorPatch)
+		let playing = drawn(rig.desks[0].st)
+		assert(["Stop", "Step", "Playing", "In the running game, read only", "Discard", "The scene files have changed since Play started.", "Apply bodies failed."].all({ t => playing.contains(t) }))
+		tell(mut rig, 0u64, studio.Msg.SelectEntity { selection: rig.desks[0].st.tree[5].selection.clone() })
+		assert(drawn(rig.desks[0].st).contains("Not in a scene file. Stop discards changes."))
+		tell(mut rig, 0u64, .Stop)
+
+		write_entity(ROCK, "{'bodies':{'x':'far'}}")?
+		hot_reload.mock_watcher_push(watcher, "${ROOT}/yard/${ROCK}.json")
+		run(mut rig, 500u64)
+		assert(drawn(rig.desks[0].st).contains("${ROOT}/yard/${ROCK}.json: "))
+	}
+}
+
+/// Gives inputs that arrive between two frames to a window without a display, and then draws the next frame.
+priv fn give(mut sc: ui.Scene<studio.Msg>, mut sh: ui.Window, mut st: studio.State, inputs: Vec<ui.Input>) {
+	for input in inputs {
+		sc.input_with(mut st, input, studio.draw, |mut shown, move m, move cmds| {
+			studio.receive(mut shown, move m)
+			cmds
+		})
+	}
+	st.is_typing = studio.is_typing(sc)
+	sc.invalidate()
+	let _ = sc.step_with(st, mut sh, ui.OutlineText {}, studio.draw)
+}
+
+test "a letter is text while a field has the focus, and a shortcut otherwise" {
+	let st = studio.State.new("127.0.0.1:1", "Test")
+	st.connected = true
+	st.status.world_seq = 1u64
+	st.selection = studio.Selection.InScene { scene: "yard", id: ROCK }
+	st.rows_of = st.selection.clone()
+	st.rows = [scene.Row { table: "bodies", json: "{}" }]
+	st.selected_table = "bodies"
+	let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
+	let sh = ui.Window.headless(.Dark)
+	let _ = sc.step_with(st, mut sh, ui.OutlineText {}, studio.draw)
+	give(mut sc, mut sh, mut st, [ui.Input.Key { key: .Char { ch: 'z' } }])
+	assert(!st.is_typing && std.mem.take(mut st.pending_msgs) == [studio.Msg.Undo])
+
+	assert(!sc.slab.v.fields.is_empty())
+	let field = sc.slab.v.fields[0].id
+	give(mut sc, mut sh, mut st, [ui.Input.Focus { id: field }, ui.Input.Key { key: .End }])
+	assert(st.is_typing)
+	// All three letters arrive before the next frame.
+	let letters: Vec<u32> = ['z', 'w', 'q']
+	give(mut sc, mut sh, mut st, [ui.Input.Key { key: .Char { ch: letter } } for letter in letters])
+	assert(st.pending_msgs.is_empty() && studio.field_text(st) == "{}zwq")
+}

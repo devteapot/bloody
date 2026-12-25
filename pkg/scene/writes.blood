@@ -1,0 +1,165 @@
+namespace scene;
+
+/// Replaces, creates or removes the file at `path`. `.None` means that the file does not exist.
+priv struct scene.Write {
+	path: str
+	before: Option<Vec<u8>>
+	after: Option<Vec<u8>>
+}
+
+priv fn entity_path(set: scene.SceneSet, root: str, file: FileEdit) -> str {
+	"${root}/${set.scenes[file.scene].name}/${file_name(file.id)}"
+}
+
+/// Fails if a file that the edit changes, creates or removes differs from what `set` holds.
+priv fn check_disk(set: scene.SceneSet, root: str, files: [FileEdit]) needs { std.sys.Fs } fails { scene.DiskChanged, scene.DiskFailed } {
+	let paths: Vec<str> = []
+	for file in files {
+		let path = entity_path(set, root, file)
+		let found: Option<Vec<u8>> = try {
+			.Some(std.sys.Fs.read(path)?)
+		} catch {
+			std.sys.IoError { kind, .. } => {
+				if !(kind is std.sys.IoKind.NotFound) {
+					fail scene.DiskFailed { path: path, kind: kind, not_restored: [] }
+				}
+				.None
+			}
+		}
+		if found != file.before {
+			paths.push(path)
+		}
+	}
+	if !paths.is_empty() {
+		fail scene.DiskChanged { paths: move paths }
+	}
+}
+
+/// Orders the writes of an edit so that the scene still loads after each one.
+/// Two entities can refer to each other, and then no order of whole files works.
+/// One of them is therefore written twice, first with only the rows that the edit does not change.
+priv fn order_writes(set: scene.SceneSet, root: str, plan: Plan, staged: [StagedScene]) -> Vec<scene.Write> {
+	let waits = find_waits(plan, staged)
+	let writes: Vec<scene.Write> = []
+	let on_disk: Vec<Option<Vec<u8>>> = [f.before.clone() for f in plan.files]
+	let started: Vec<bool> = [false for _ in plan.files]
+	let done: Vec<bool> = [false for _ in plan.files]
+	let reduced: Vec<bool> = [false for _ in plan.files]
+	for start in 0..plan.files.len() {
+		if started[start] {
+			continue
+		}
+		// `path` is a chain of files that each wait for the next one. `next[i]` counts the waits of `path[i]` that are met.
+		started[start] = true
+		let path: Vec<u64> = [start]
+		let next: Vec<u64> = [0u64]
+		while !path.is_empty() {
+			let top = path.len() - 1u64
+			let i = path[top]
+			if next[top] == waits[i].len() {
+				writes.push(scene.Write { path: entity_path(set, root, plan.files[i]), before: on_disk[i].clone(), after: plan.files[i].after.clone() })
+				done[i] = true
+				path.truncate(top)
+				next.truncate(top)
+				continue
+			}
+			let j = waits[i][next[top]]
+			next[top] += 1u64
+			if !started[j] {
+				started[j] = true
+				path.push(j)
+				next.push(0u64)
+			} else if !done[j] && !reduced[j] {
+				let rest: Option<Vec<u8>> = .Some(unchanged_rows(plan.files[j]))
+				writes.push(scene.Write { path: entity_path(set, root, plan.files[j]), before: on_disk[j].clone(), after: rest.clone() })
+				on_disk[j] = rest
+				reduced[j] = true
+			}
+		}
+	}
+	writes
+}
+
+/// For each file in `plan`, lists the files that must be written first.
+priv fn find_waits(plan: Plan, staged: [StagedScene]) -> Vec<Vec<u64>> {
+	let waits: Vec<Vec<u64>> = [[] for _ in plan.files]
+	for i in 0..plan.files.len() {
+		let at = plan.files[i].scene
+		let is_kept = plan.files[i].before.is_some() && plan.files[i].after.is_some()
+		// A new entity must exist before another file refers to it.
+		for id in refs_in(text_of(plan.files[i].after ?? [])) {
+			if plan.by_key.lookup(file_key(at, id)) is .Some(j) {
+				if j != i && plan.files[j].before.is_none() {
+					waits[i].push(j)
+				}
+			}
+		}
+		// The last reference to a deleted entity must be gone before the entity is.
+		for id in refs_in(text_of(plan.files[i].before ?? [])) {
+			if plan.by_key.lookup(file_key(at, id)) is .Some(j) {
+				if j != i && plan.files[j].after.is_none() {
+					waits[j].push(i)
+				}
+			}
+		}
+		// All ancestors must have their new parent before this entity gets one, or the old and new parents could form a cycle.
+		for s in staged {
+			for pt in s.parent_tables {
+				if s.at != at || !is_kept || !plan.files[i].tables.contains(pt.table) {
+					continue
+				}
+				let ups = pt.parents.lookup(plan.files[i].id) ?? []
+				while !ups.is_empty() {
+					if plan.by_key.lookup(file_key(at, ups[0])) is .Some(j) {
+						waits[i].push(j)
+					}
+					ups = pt.parents.lookup(ups[0]) ?? []
+				}
+			}
+		}
+	}
+	waits
+}
+
+/// Returns the file with only the rows that the edit leaves alone.
+priv fn unchanged_rows(file: FileEdit) -> Vec<u8> {
+	let ignored: Vec<str> = []
+	let rows: Vec<(str, str)> = []
+	if file.before is .Some(bytes) && file.after.is_some() {
+		rows = read_entity(bytes, file.id, mut ignored)
+		rows.retain { row => !file.tables.contains(row.0) }
+	}
+	std.bytes.of_str(entity_text(file.id, rows))
+}
+
+/// Performs `writes` in order. If one fails, it puts the earlier files back in reverse order.
+priv fn write_files(writes: [scene.Write]) needs { std.sys.Fs } fails { scene.DiskFailed } {
+	for i in 0..writes.len() {
+		try {
+			put_file(writes[i].path, writes[i].after)?
+		} catch {
+			std.sys.IoError { kind, .. } => {
+				let not_restored: Vec<str> = []
+				for back in 1..=i {
+					let earlier = writes[i - back]
+					try {
+						put_file(earlier.path, earlier.before)?
+					} catch {
+						std.sys.IoError { .. } => not_restored.push(earlier.path.clone()),
+					}
+				}
+				fail scene.DiskFailed { path: writes[i].path.clone(), kind: kind, not_restored: move not_restored }
+			}
+		}
+	}
+}
+
+/// `write_atomic` writes `.<file name>.blood-tmp-<pid>-<number>` beside the file and renames it.
+/// A crash can leave that file behind. `scene.read_dir` skips it because its name starts with a dot.
+priv fn put_file(path: str, bytes: Option<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+	if bytes is .Some(content) {
+		std.sys.Fs.write_atomic(path, content)?
+	} else {
+		std.sys.Fs.remove(path)?
+	}
+}

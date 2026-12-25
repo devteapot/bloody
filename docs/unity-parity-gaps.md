@@ -25,7 +25,7 @@ This report compares the 37 Bloody packages under `pkg/` (`ls -1 pkg`) against U
 | Profiler and diagnostics | Deep CPU, GPU, and Memory Profiler, Frame Debugger draw-call stepping. | `diagnostics.Profiler`, `DiagnosticsStore`, Chrome Trace JSON export, `ecs.Reflect` memory counts, `TimestampQuerySet` GPU timing, and Studio profiler panels (`pkg/diagnostics`, `pkg/studio`). No per-draw Frame Debugger inspector. | Partial |
 | Cross-platform build profiles | Windows, macOS, Linux, WebGL and WebGPU, iOS, Android, and consoles via IL2CPP and Burst. | Linux X11 and Wayland, macOS Cocoa and Metal, Windows Win32, iOS and Android bridges (`pkg/platform_native`), and 49-opcode `wasm32-unknown-unknown` WebGPU pull ABI (`pkg/platform_wasm`). No console SDK backends or store packaging pipeline. | Partial |
 | Networking and Multiplayer Play Mode | Ghost snapshots, delta bit-packing, prediction, lag compensation, interest, local multi-client Play Mode. | `pkg/net` (`@ecs.World(policy: "replicate=...")`, `WorldDelta`, `InterestDeltaBin`, `PredictionBuffer`, `SnapshotInterpolator`, `LagCompensationHistory`, WebSocket codec) and `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer`, `Transport.UdpReliablePeer`). No unreliable UDP or QUIC datagrams, bit-level quantization, or local multi-client Play Mode launcher. | Ahead on ECS integration and multi-zone, partial on transport and launcher |
-| Editor, plugins, and verification | Unity Editor (Scene and Game views, gizmos, Inspector, Play Mode), Package Manager, Test Framework. | Standalone Bloody Studio (`pkg/studio`), `pkg/editor` 2D and 3D gizmos, `pkg/agent` JSON-RPC 2.0 with row-level undo and redo, `pkg/agent_native.RpcServer.poll_app_with`, `@derive(plugin.App)` compile-time plugins (`pkg/plugin`), `pkg/scripting`, `pkg/plugin_native`, `pkg/hot_reload`, and `verify.spec` proofs. | Ahead on agent RPC, undo, and proofs, partial on visual authoring polish |
+| Editor, plugins, and verification | Unity Editor (Scene and Game views, gizmos, Inspector, Play Mode), Package Manager, Test Framework. | Standalone Bloody Studio (`pkg/studio`), `pkg/editor` 2D and 3D gizmos, `pkg/agent` JSON-RPC 2.0, `pkg/scene` edits with undo and redo, `pkg/agent_native.RpcServer.poll_app_with`, `@derive(plugin.App)` compile-time plugins (`pkg/plugin`), `pkg/scripting`, `pkg/plugin_native`, `pkg/hot_reload`, and `verify.spec` proofs. | Ahead on agent RPC, undo, and proofs, partial on visual authoring polish |
 
 ## 2. Remaining Unity 6 gaps
 
@@ -56,6 +56,6 @@ This report compares the 37 Bloody packages under `pkg/` (`ls -1 pkg`) against U
 3. **Built-in `verify.spec` formal verification and `Sim` layers (`Gpu.Sim`, `Audio.Sim`, `Transport.Sim`).**
 4. **Native 64-bit large-world coordinates (`spatial.WorldPos`)** throughout transforms and camera-relative projection.
 5. **Compile-time linear GPU handle typestate safety** across 15 `linear` handle types.
-6. **Agent-first JSON-RPC protocol, row-level undo and redo, and Bloody Studio** with declarative `caps: []` plugin contributions.
+6. **Agent-first JSON-RPC protocol, scene edits with undo and redo, and Bloody Studio** with declarative `caps: []` plugin contributions.
 7. **Built-in GPU-free `MultiZoneServer<W>`** for headless MMO simulation.
 8. **Zero-import WebAssembly pull ABI and 0.33 s `std.hot` live dylib reload.**

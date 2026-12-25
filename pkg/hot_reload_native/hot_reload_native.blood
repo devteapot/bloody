@@ -18,6 +18,8 @@ pub fn hot_reload_native.watcher_new() -> u64 needs { hot_reload_native.WatcherS
 }
 
 /// Registers a file or directory `path` on the native OS file watcher.
+///
+/// `path` stays registered when it is removed or replaced. The watcher reports `path` when that happens.
 pub fn hot_reload_native.watcher_watch(w: u64, path: str) -> bool needs { hot_reload_native.WatcherShim } {
 	if w == 0u64 || path.is_empty() {
 		return false
@@ -27,6 +29,8 @@ pub fn hot_reload_native.watcher_watch(w: u64, path: str) -> bool needs { hot_re
 }
 
 /// Registers a directory `path` and all nested subdirectories recursively on the native OS file watcher.
+///
+/// Returns false if a subdirectory cannot be watched. `path` stays registered when it is removed or replaced.
 pub fn hot_reload_native.watcher_watch_recursive(w: u64, path: str) -> bool needs { hot_reload_native.WatcherShim } {
 	if w == 0u64 || path.is_empty() {
 		return false
@@ -51,7 +55,10 @@ pub fn hot_reload_native.watcher_destroy(w: u64) needs { hot_reload_native.Watch
 	}
 }
 
-/// Live OS `hot_reload.FileWatcher` layer backed by `inotify` (Linux) or `kqueue` (macOS).
+/// Live OS `hot_reload.FileWatcher` layer. See `WatcherShim` for the system call on each platform.
+///
+/// A reported path that is a directory means that anything below it may have changed. The layer reports
+/// the registered paths themselves when the system lost events.
 pub layer FileWatcher.Native(w: u64): hot_reload.FileWatcher needs { hot_reload_native.WatcherShim } {
 	fn poll_changed() -> Vec<str> {
 		if w == 0u64 {
@@ -215,6 +222,166 @@ test "hot_reload_native supports watcher_unwatch and recursive subdirectory watc
 			std.sys.write_text(file_a, "fn main_v2() {}")?
 			let file_c = "${sub}/after_unwatch.wgsl"
 			std.sys.write_text(file_c, "ignored")?
+			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+		}
+	}
+}
+
+/// Makes a directory with the file `old/a.txt` and watches it recursively.
+priv fn start_watch(name: str) -> (str, u64) needs { std.sys.Fs, hot_reload_native.WatcherShim } fails { std.sys.IoError } {
+	let (pid, seq) = std.sys.Fs.temp_seed(name)
+	let root = "/tmp/${name}_${pid}_${seq}"
+	std.sys.Fs.make_dir_all("${root}/old")?
+	std.sys.write_text("${root}/old/a.txt", "a")?
+	let w = hot_reload_native.watcher_new()
+	assert(w != 0u64)
+	assert(hot_reload_native.watcher_watch_recursive(w, root))
+	(root, w)
+}
+
+priv fn stop_watch(root: str, w: u64) needs { std.sys.Fs, hot_reload_native.WatcherShim } {
+	hot_reload_native.watcher_destroy(w)
+	let _ = try { std.sys.Fs.remove_tree(root)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+test "a recursive watch reports a file that is replaced by a rename, and a deleted file" {
+	provide { std.sys.SystemFs, hot_reload_native.WatcherShim } {
+		let (root, w) = start_watch("bloody_watch_rename")?
+		defer stop_watch(root, w)
+		provide { hot_reload_native.FileWatcher.Native(w) } {
+			let file = "${root}/old/a.txt"
+			for text in ["b", "c"] {
+				std.sys.write_text("${root}/old/next", text)?
+				let _ = hot_reload.FileWatcher.poll_changed()
+				std.sys.Fs.rename("${root}/old/next", file)?
+				assert(hot_reload.FileWatcher.poll_changed().contains(file))
+			}
+			std.sys.Fs.remove(file)?
+			assert(hot_reload.FileWatcher.poll_changed().contains(file))
+			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+		}
+	}
+}
+
+test "a recursive watch follows a directory that is deleted and created again between two polls" {
+	provide { std.sys.SystemFs, hot_reload_native.WatcherShim } {
+		let (root, w) = start_watch("bloody_watch_again")?
+		defer stop_watch(root, w)
+		provide { hot_reload_native.FileWatcher.Native(w) } {
+			let dir = "${root}/old"
+			let file = "${dir}/a.txt"
+			std.sys.Fs.remove_tree(dir)?
+			std.sys.Fs.make_dir_all(dir)?
+			std.sys.write_text(file, "b")?
+			assert(hot_reload.FileWatcher.poll_changed().contains(file))
+			std.sys.write_text(file, "c")?
+			assert(hot_reload.FileWatcher.poll_changed().contains(file))
+			// The same with a poll in between.
+			std.sys.Fs.remove_tree(dir)?
+			assert(hot_reload.FileWatcher.poll_changed().contains(dir))
+			std.sys.Fs.make_dir_all(dir)?
+			std.sys.write_text(file, "d")?
+			assert(hot_reload.FileWatcher.poll_changed().contains(file))
+			std.sys.write_text(file, "e")?
+			assert(hot_reload.FileWatcher.poll_changed().contains(file))
+		}
+	}
+}
+
+test "a recursive watch reports the files of a moved directory at their new path" {
+	provide { std.sys.SystemFs, hot_reload_native.WatcherShim } {
+		let (root, w) = start_watch("bloody_watch_move")?
+		defer stop_watch(root, w)
+		provide { hot_reload_native.FileWatcher.Native(w) } {
+			std.sys.Fs.make_dir_all("${root}/old/deep")?
+			let _ = hot_reload.FileWatcher.poll_changed()
+			std.sys.Fs.rename("${root}/old", "${root}/new")?
+			let moved = hot_reload.FileWatcher.poll_changed()
+			assert(moved.contains("${root}/old"))
+			assert(moved.contains("${root}/new/a.txt"))
+			for file in ["${root}/new/a.txt", "${root}/new/deep/b.txt"] {
+				std.sys.write_text(file, "b")?
+				let changed = hot_reload.FileWatcher.poll_changed()
+				assert(changed.contains(file))
+				assert(!changed.any({ p => p.starts_with("${root}/old") }))
+			}
+			// A directory that leaves the watched directory is not reported any more.
+			let outside = "${root}_outside"
+			std.sys.Fs.rename("${root}/new", outside)?
+			assert(hot_reload.FileWatcher.poll_changed().contains("${root}/new"))
+			std.sys.write_text("${outside}/deep/b.txt", "c")?
+			let after = hot_reload.FileWatcher.poll_changed()
+			std.sys.Fs.remove_tree(outside)?
+			assert(after.is_empty())
+		}
+	}
+}
+
+test "a watched directory stays watched when it is removed or replaced" {
+	provide { std.sys.SystemFs, hot_reload_native.WatcherShim } {
+		let (root, w) = start_watch("bloody_watch_root")?
+		defer stop_watch(root, w)
+		provide { hot_reload_native.FileWatcher.Native(w) } {
+			let file = "${root}/old/a.txt"
+			std.sys.Fs.remove_tree(root)?
+			assert(hot_reload.FileWatcher.poll_changed().contains(root))
+			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+			std.sys.Fs.make_dir_all("${root}/old")?
+			std.sys.write_text(file, "b")?
+			let back = hot_reload.FileWatcher.poll_changed()
+			assert(back.contains(root))
+			assert(back.contains(file))
+			std.sys.write_text(file, "c")?
+			assert(hot_reload.FileWatcher.poll_changed().contains(file))
+
+			// A rename takes the watched directory away and puts another one in its place.
+			let other = "${root}_other"
+			std.sys.Fs.make_dir_all("${other}/old")?
+			std.sys.write_text("${other}/old/a.txt", "d")?
+			std.sys.Fs.rename(root, "${root}_gone")?
+			std.sys.Fs.rename(other, root)?
+			let swapped = hot_reload.FileWatcher.poll_changed()
+			std.sys.Fs.remove_tree("${root}_gone")?
+			assert(swapped.contains(root))
+			let _ = hot_reload.FileWatcher.poll_changed()
+			std.sys.write_text(file, "e")?
+			assert(hot_reload.FileWatcher.poll_changed().contains(file))
+		}
+	}
+}
+
+test "after the system lost events the watcher reports the watched directory and watches new subdirectories" {
+	provide { std.sys.SystemFs, hot_reload_native.WatcherShim } {
+		let (root, w) = start_watch("bloody_watch_lost")?
+		defer stop_watch(root, w)
+		provide { hot_reload_native.FileWatcher.Native(w) } {
+			// Linux keeps 16384 events. The files alternate because equal events in a row count as one.
+			std.sys.write_text("${root}/old/b.txt", "b")?
+			let _ = hot_reload.FileWatcher.poll_changed()
+			for i in 0u32..9000u32 {
+				std.sys.write_text(if i % 2u32 == 0u32 { "${root}/old/a.txt" } else { "${root}/old/b.txt" }, "x")?
+			}
+			std.sys.Fs.make_dir_all("${root}/late/deep")?
+			let changed = hot_reload.FileWatcher.poll_changed()
+			assert(changed.contains(root))
+			let file = "${root}/late/deep/c.txt"
+			std.sys.write_text(file, "c")?
+			assert(hot_reload.FileWatcher.poll_changed().contains(file))
+			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+		}
+	}
+}
+
+test "a recursive watch is refused when a subdirectory cannot be watched" {
+	provide { std.sys.SystemFs, hot_reload_native.WatcherShim } {
+		let (root, w) = start_watch("bloody_watch_deep")?
+		defer stop_watch(root, w)
+		assert(hot_reload_native.watcher_unwatch(w, root))
+		// The watcher follows 64 levels.
+		std.sys.Fs.make_dir_all("${root}${"/d".repeat(70u64)}")?
+		assert(!hot_reload_native.watcher_watch_recursive(w, root))
+		std.sys.write_text("${root}/old/a.txt", "b")?
+		provide { hot_reload_native.FileWatcher.Native(w) } {
 			assert(hot_reload.FileWatcher.poll_changed().is_empty())
 		}
 	}

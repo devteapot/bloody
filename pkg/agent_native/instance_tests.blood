@@ -1,0 +1,945 @@
+namespace agent_native;
+
+// These tests drive a small game over real loopback connections, with its scene files in memory.
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct MiniBody {
+	pub x: f64
+	pub y: f64 = 0.0
+	pub hp: i64 = 10i64
+}
+
+@derive(ecs.World)
+priv struct MiniWorld {
+	pub entities: ecs.Entities
+	pub bodies: ecs.Dense<MiniBody>
+	pub child_of: ecs.Relation<ecs.ChildOf>
+}
+
+/// Spawns one entity at startup, moves every body up by 1 per tick, and spawns an entity for each studio event.
+@derive(Copy)
+priv struct LiftPlugin {
+	steps: u64 = 0u64
+}
+
+impl plugin.Plugin for LiftPlugin {
+	fn meta(_p: LiftPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "lift", name: "Lift" }
+	}
+	fn init(mut _p: LiftPlugin, mut ctx: plugin.PluginCtx) {
+		let _ = ctx.world_spawn()
+		ctx.register_media(assets.MediaAssetEntry { id: "at-start" })
+	}
+	fn fixed_update(mut p: LiftPlugin, mut ctx: plugin.PluginCtx) {
+		p.steps += 1u64
+		if p.steps == 1u64 {
+			ctx.register_media(assets.MediaAssetEntry { id: "in-play" })
+		}
+		for (e, _) in ctx.world_table_rows("bodies") {
+			if ctx.world_get<MiniBody>("bodies", e) is .Some(body) {
+				ctx.world_set("bodies", e, MiniBody { y: body.y + 1.0 + ctx.input.axis_y.to_f64(), ..body })
+			}
+		}
+	}
+	fn update(mut _p: LiftPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: LiftPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: LiftPlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(p: LiftPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		// The ID differs once the game has run, so a contribution that was left behind shows up next to the right one.
+		.Some(agent.StudioContribution { id: if p.steps == 0u64 { "still" } else { "moving" }, name: "steps ${p.steps}" })
+	}
+	fn on_studio_event(mut _p: LiftPlugin, _ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		let _ = ctx.world_spawn()
+		true
+	}
+	fn shutdown(mut _p: LiftPlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct MiniApp {
+	@plugin.App(kind: "world")
+	pub world: MiniWorld
+
+	@plugin.App(order: "10")
+	pub lift: LiftPlugin
+}
+
+impl agent_native.Game<MiniWorld> for MiniApp {
+	fn with_world(mut app: MiniApp, use_world: (mut MiniWorld) -> ()) {
+		use_world(mut app.world)
+	}
+}
+
+priv fn mini_world() -> MiniWorld {
+	MiniWorld { entities: ecs.Entities.new(), bodies: ecs.Dense.new<MiniBody>(), child_of: ecs.Relation.new<ecs.ChildOf>() }
+}
+
+priv fn mini_app() -> MiniApp {
+	MiniApp { world: mini_world(), lift: LiftPlugin {} }
+}
+
+const ROOT: str = "/game/scenes"
+const SHIP: str = "ship-00000001"
+const CREW: str = "crew-00000002"
+const ROCK: str = "rock-00000003"
+
+/// Lets a test write JSON with single quotes.
+priv fn js(text: str) -> str {
+	text.replace("'", "\"")
+}
+
+priv fn write_entity(id: str, rows: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+	std.sys.Fs.write("${ROOT}/yard/${id}.json", std.bytes.of_str(js("{'id':'${id}','rows':${rows}}\n")))?
+}
+
+priv fn read_entity(id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+	std.bytes.to_str(std.sys.Fs.read("${ROOT}/yard/${id}.json")?)?
+}
+
+/// A ship with a crew member, and a rock.
+priv fn write_yard() needs { std.sys.Fs } fails { std.sys.IoError } {
+	std.sys.Fs.make_dir_all("${ROOT}/yard")?
+	write_entity(SHIP, "{'bodies':{'hp':10,'x':1.0,'y':0.0}}")?
+	write_entity(CREW, "{'child_of':[{'$$ref':'ship-00000001'}]}")?
+	write_entity(ROCK, "{'bodies':{'hp':5,'x':4.0,'y':0.0}}")?
+}
+
+priv fn open_mini() -> agent_native.Instance<MiniApp, MiniWorld> needs { std.sys.Fs } fails { std.sys.IoError, scene.Refused } {
+	write_yard()?
+	agent_native.Instance.open<MiniApp, MiniWorld>(mini_app, ROOT)?
+}
+
+/// The frame shows the sum of all X values and the tick, so a test can tell which state was drawn.
+priv fn draw_mini(app: MiniApp, lp: plugin.AppLoop) -> Option<agent_native.Frame> {
+	let sum = 0.0
+	for e in app.world.entities.live_entities() {
+		sum += (app.world.bodies.get_cloned(e) ?? MiniBody { x: 0.0 }).x
+	}
+	.Some(agent_native.Frame { width: sum.to_u32(), height: lp.ctx.tick.to_u32() + 1u32, png: [1u8] })
+}
+
+/// Runs the instance until `cli` has received a whole line, or returns "" if the server closed the connection.
+priv fn next_line(mut inst: agent_native.Instance<MiniApp, MiniWorld>, mut srv: agent_native.RpcServer, mut cli: agent_native.RpcClient) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+	std.sys.Net.set_nonblocking(cli.fd, true)?
+	for _ in 0u32..200000u32 {
+		let _ = inst.poll(mut srv, 0.0f32, draw_mini)
+		let is_open = try {
+			std.sys.Net.recv_upto(cli.fd, mut cli.recv_buf, 65536u64)? > 0u64
+		} catch {
+			err => is_would_block(err),
+		}
+		let len = cli.recv_buf.len()
+		let nl = std.bytes.find_byte(cli.recv_buf, 0u64, len, '\n')
+		if nl < len {
+			let line = std.bytes.to_str(cli.recv_buf.view_span(std.bytes.Span { off: 0u32, len: nl.to_u32() }))?
+			cli.recv_buf.consume(nl + 1u64)
+			return line
+		}
+		if !is_open {
+			return ""
+		}
+	}
+	assert(false)
+	""
+}
+
+/// Sends one request with single quotes in `params`, and returns the response.
+priv fn ask(mut inst: agent_native.Instance<MiniApp, MiniWorld>, mut srv: agent_native.RpcServer, mut cli: agent_native.RpcClient, method: str, params: str) -> agent.RpcResponse needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+	cli.next_id += 1u64
+	std.sys.Net.send(cli.fd, "${std.json.encode(agent.RpcRequest { id: cli.next_id, method: method.clone(), params_json: js(params) })}\n")?
+	let resp = std.json.decode<agent.RpcResponse>(next_line(mut inst, mut srv, mut cli)?)?
+	assert(resp.id == cli.next_id && resp.ok == resp.error.is_empty())
+	resp
+}
+
+/// The result of a request that must succeed.
+priv fn done<T: std.Json>(resp: agent.RpcResponse) -> T needs { std.test.Asserts } fails { std.json.Bad } {
+	assert(resp.error == "")
+	std.json.decode<T>(resp.result_json)?
+}
+
+/// The edit that changes the body of `id` from `before` to `row`.
+priv fn set_body(id: str, before: str, row: str) -> str {
+	std.json.encode(agent_native.SceneEditParams { changes: [
+		scene.Change.SetRow { scene: "yard", id: id.clone(), table: "bodies", before: .Some(js(before)), row: js(row) },
+	] })
+}
+
+/// The body of `id` in the edit app for 0, or in the Play app for 1.
+priv fn body(inst: agent_native.Instance<MiniApp, MiniWorld>, app: u64, id: str) -> Option<MiniBody> {
+	inst.apps[app].app.world.bodies.get_cloned(inst.apps[app].set.entity("yard", id) ?? ecs.ENTITY_INVALID)
+}
+
+/// Lets the Play app run for `ticks` ticks of real time.
+priv fn run_ticks(mut inst: agent_native.Instance<MiniApp, MiniWorld>, mut srv: agent_native.RpcServer, ticks: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher } {
+	let end = inst.apps[1].lp.ctx.tick + ticks
+	while inst.apps[1].lp.ctx.tick < end {
+		let _ = inst.poll(mut srv, 0.0167f32, draw_mini)
+	}
+}
+
+const ROCK_4: str = "{'hp':5,'x':4.0,'y':0.0}"
+const ROCK_5: str = "{'hp':5,'x':5.0,'y':0.0}"
+const ROCK_6: str = "{'hp':5,'x':6.0,'y':0.0}"
+const SHIP_1: str = "{'hp':10,'x':1.0,'y':0.0}"
+const SHIP_2: str = "{'hp':10,'x':2.0,'y':0.0}"
+
+test "two clients edit the scenes, and each one undoes only its own edits" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+
+		// The plugin started before the scenes, so its entity has the first slot.
+		let listing = done<agent_native.SceneListing>(ask(mut inst, mut srv, mut a, "scene.list", "{}")?)?
+		assert(listing.world_seq == 1u64 && listing.scenes.len() == 1u64 && listing.scenes[0].name == "yard")
+		assert([e.id.clone() for e in listing.scenes[0].entities] == [CREW, ROCK, SHIP])
+		assert((listing.scenes[0].entities[0].entity ?? ecs.ENTITY_INVALID).index == 1u32)
+		let rows = done<agent_native.SceneEntityRows>(ask(mut inst, mut srv, mut a, "scene.get", "{'scene':'yard','id':'crew-00000002'}")?)?
+		assert(rows.rows == [scene.Row { table: "child_of", json: js("[{'$$ref':'ship-00000001'}]") }])
+		assert(ask(mut inst, mut srv, mut a, "scene.get", "{'scene':'yard','id':'gone-00000009'}")?.error == "unknown_entity")
+		assert(ask(mut inst, mut srv, mut a, "scene.get", "{'scene':'yard'}")?.error == "bad_params")
+		assert(ask(mut inst, mut srv, mut a, "scene.nonsense", "{}")?.error.starts_with("unknown_method"))
+
+		// Different entities.
+		let deltas = done<Vec<scene.Delta>>(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?)?
+		assert(deltas == [scene.Delta { scene: "yard", id: ROCK, table: .Some("bodies"), before: .Some(js(ROCK_4)), after: .Some(js(ROCK_5)) }])
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+		assert(read_entity(ROCK)?.contains("\"x\":5.0") && read_entity(SHIP)?.contains("\"x\":2.0"))
+
+		// A stale `before` changes nothing.
+		let stale = ask(mut inst, mut srv, mut b, "scene.edit", set_body(ROCK, ROCK_4, ROCK_6))?
+		assert(stale.error == "refused" && std.json.decode<scene.Refused>(stale.result_json)?.problems.len() == 1u64)
+		assert(read_entity(ROCK)?.contains("\"x\":5.0"))
+
+		// The same row. The undo of `a` would take back the edit of `b`, so it is refused.
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(ROCK, ROCK_5, ROCK_6))?.ok)
+		let of_a = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?
+		let of_b = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut b, "studio.status", "{}")?)?
+		assert(of_a.undo_depth == 1u64 && of_b.undo_depth == 2u64 && !of_a.playing)
+		assert(ask(mut inst, mut srv, mut a, "scene.undo", "{}")?.error == "refused")
+		assert(read_entity(ROCK)?.contains("\"x\":6.0"))
+		assert(ask(mut inst, mut srv, mut a, "scene.undo", "{}")?.error == "nothing_to_undo")
+
+		let undone = done<Vec<scene.Delta>>(ask(mut inst, mut srv, mut b, "scene.undo", "{}")?)?
+		assert(undone[0].id == ROCK && undone[0].after == .Some(js(ROCK_5)))
+		assert(done<Vec<scene.Delta>>(ask(mut inst, mut srv, mut b, "scene.undo", "{}")?)?[0].id == SHIP)
+		// The first edit of `a` is still there.
+		assert(read_entity(ROCK)?.contains("\"x\":5.0") && read_entity(SHIP)?.contains("\"x\":1.0"))
+		assert(ask(mut inst, mut srv, mut a, "scene.redo", "{}")?.error == "nothing_to_redo")
+		assert(done<Vec<scene.Delta>>(ask(mut inst, mut srv, mut b, "scene.redo", "{}")?)?[0].id == SHIP)
+		assert(body(inst, 0u64, SHIP) == .Some(MiniBody { x: 2.0 }))
+	}
+}
+
+test "the undo history goes away with its connection" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		if true {
+			let a = agent_native.RpcClient.connect_loopback(srv.port)?
+			defer agent_native.RpcClient.close(move a)
+			assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?.ok)
+		}
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		assert(ask(mut inst, mut srv, mut b, "scene.undo", "{}")?.error == "nothing_to_undo")
+		assert(read_entity(ROCK)?.contains("\"x\":5.0"))
+	}
+}
+
+test "an edit on files that somebody else changed is refused, and the next one works" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+
+		write_entity(ROCK, "{'bodies':{'hp':5,'x':5.0,'y':0.0}}")?
+		let changed = ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_4, ROCK_6))?
+		let details = std.json.decode<agent_native.DiskDetails>(changed.result_json)?
+		assert(changed.error == "disk_changed" && details.reloaded && details.problems.is_empty() && details.paths.len() == 1u64)
+		assert(details.paths[0].ends_with("yard/${ROCK}.json"))
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 5.0, hp: 5i64 }))
+		assert(done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?.world_seq == 2u64)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_5, ROCK_6))?.ok)
+
+		// Files that do not load keep the last valid state, and every problem is in the response.
+		write_entity(ROCK, "{'bodies':{'hp':'many'}}")?
+		write_entity(CREW, "{'child_of':[{'$$ref':'gone-00000009'}]}")?
+		let broken = ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_6, ROCK_4))?
+		let left = std.json.decode<agent_native.DiskDetails>(broken.result_json)?
+		assert(broken.error == "disk_changed" && !left.reloaded && left.problems.len() == 2u64)
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 6.0, hp: 5i64 }))
+		let status = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?
+		assert(status.world_seq == 2u64 && status.undo_depth == 2u64 && status.problems == left.problems)
+
+		// The history survives the reload.
+		write_entity(ROCK, "{'bodies':{'hp':5,'x':6.0,'y':0.0}}")?
+		write_entity(CREW, "{'child_of':[{'$$ref':'ship-00000001'}]}")?
+		assert(ask(mut inst, mut srv, mut a, "scene.undo", "{}")?.ok && ask(mut inst, mut srv, mut a, "scene.undo", "{}")?.ok)
+		assert(body(inst, 0u64, SHIP) == .Some(MiniBody { x: 1.0 }))
+	}
+}
+
+/// After `allowed` file changes, every further one fails.
+priv layer agent_native.FullDisk(allowed: u64): std.sys.Fs needs { std.sys.Fs } {
+	let count: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+	fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+		let n = std.sync.Shared.with(count) { c => c.fetch_add(1u64, .SeqCst) }
+		if n >= allowed {
+			fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: "" }
+		}
+		std.sys.Fs.rename_os(from, to)?
+	}
+	..
+}
+
+test "after a failed write that could not be undone, the edit app shows what the files hold" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let both = std.json.encode(agent_native.SceneEditParams { changes: [
+			scene.Change.SetRow { scene: "yard", id: ROCK, table: "bodies", before: .Some(js(ROCK_4)), row: js(ROCK_5) },
+			scene.Change.SetRow { scene: "yard", id: SHIP, table: "bodies", before: .Some(js(SHIP_1)), row: js(SHIP_2) },
+		] })
+		let none = provide { agent_native.FullDisk(0u64) } { ask(mut inst, mut srv, mut a, "scene.edit", both)? }
+		let clean = std.json.decode<agent_native.DiskDetails>(none.result_json)?
+		assert(none.error == "disk_failed" && !clean.reloaded && clean.not_restored.is_empty() && !clean.kind.is_empty())
+		assert(inst.world_seq == 1u64)
+
+		let half = provide { agent_native.FullDisk(1u64) } { ask(mut inst, mut srv, mut a, "scene.edit", both)? }
+		let torn = std.json.decode<agent_native.DiskDetails>(half.result_json)?
+		assert(half.error == "disk_failed" && torn.reloaded && torn.not_restored.len() == 1u64)
+		assert(inst.world_seq == 2u64)
+		// The file that was written stays, and the edit app has loaded it.
+		let has_rock = torn.not_restored[0].contains(ROCK)
+		assert(has_rock || torn.not_restored[0].contains(SHIP))
+		assert(read_entity(ROCK)?.contains(if has_rock { "\"x\":5.0" } else { "\"x\":4.0" }))
+		assert(read_entity(SHIP)?.contains(if has_rock { "\"x\":1.0" } else { "\"x\":2.0" }))
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: if has_rock { 5.0 } else { 4.0 }, hp: 5i64 }))
+		assert(body(inst, 0u64, SHIP) == .Some(MiniBody { x: if has_rock { 1.0 } else { 2.0 } }))
+	}
+}
+
+test "Play runs a separate world that is never saved" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+
+		// The edit app never takes a step.
+		for _ in 0u32..5u32 {
+			assert(!inst.poll(mut srv, 0.1f32, draw_mini))
+		}
+		assert(inst.apps[0].lp.ctx.tick == 0u64)
+		assert(ask(mut inst, mut srv, mut a, "play.stop", "{}")?.error == "not_playing")
+
+		let started = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.start", "{}")?)?
+		assert(started.playing && !started.live && !started.files_newer && !started.paused)
+		assert(started.world_seq == 2u64 && started.tick == 0u64 && started.entity_count == 4u64)
+		assert(ask(mut inst, mut srv, mut a, "play.start", "{'live':true}")?.error == "already_playing")
+		run_ticks(mut inst, mut srv, 3u64)
+		assert(body(inst, 1u64, ROCK) == .Some(MiniBody { x: 4.0, y: 3.0, hp: 5i64 }))
+
+		// `sim.*`, pause and resume act on the Play app.
+		assert(ask(mut inst, mut srv, mut a, "studio.pause", "{}")?.ok)
+		assert(!inst.poll(mut srv, 0.1f32, draw_mini) && inst.apps[1].lp.ctx.tick == 3u64)
+		assert(ask(mut inst, mut srv, mut a, "sim.input", "{'axis_y':2.0}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "sim.step", "{'ticks':2}")?.ok)
+		assert(body(inst, 1u64, ROCK) == .Some(MiniBody { x: 4.0, y: 9.0, hp: 5i64 }))
+		assert(ask(mut inst, mut srv, mut a, "studio.resume", "{}")?.ok)
+		run_ticks(mut inst, mut srv, 1u64)
+		assert(body(inst, 1u64, ROCK) == .Some(MiniBody { x: 4.0, y: 12.0, hp: 5i64 }))
+
+		// `world.*` changes the Play world only.
+		let listing = done<agent_native.SceneListing>(ask(mut inst, mut srv, mut a, "scene.list", "{}")?)?
+		let rock = listing.scenes[0].entities[1].entity ?? ecs.ENTITY_INVALID
+		assert(done<Vec<agent_native.EntityRowJson>>(ask(mut inst, mut srv, mut a, "studio.inspect_entity", std.json.encode(agent.EntityParam { entity: rock }))?)?[0].json_value.contains("\"y\":12.0"))
+		assert(ask(mut inst, mut srv, mut a, "world.despawn", std.json.encode(agent.EntityParam { entity: rock }))?.ok)
+		let after = done<agent_native.SceneListing>(ask(mut inst, mut srv, mut a, "scene.list", "{}")?)?
+		assert(after.scenes[0].entities[1] == agent_native.ListedEntity { id: ROCK, entity: .None })
+
+		// An edit reaches the files and the edit app.
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+		assert(body(inst, 1u64, SHIP) == .Some(MiniBody { x: 1.0, y: 12.0 }))
+		assert(ask(mut inst, mut srv, mut a, "studio.pause", "{}")?.ok)
+
+		let stopped = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.stop", "{}")?)?
+		assert(!stopped.playing && !stopped.paused && stopped.world_seq == 3u64 && stopped.tick == 0u64 && stopped.entity_count == 4u64)
+		assert(read_entity(SHIP)? == js("{'id':'ship-00000001','rows':{'bodies':{'hp':10,'x':2.0,'y':0.0}}}\n"))
+		assert(read_entity(ROCK)? == js("{'id':'rock-00000003','rows':{'bodies':{'hp':5,'x':4.0,'y':0.0}}}\n"))
+		assert(body(inst, 0u64, SHIP) == .Some(MiniBody { x: 2.0 }))
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 4.0, hp: 5i64 }))
+		// The next Play starts from the files again, at tick 0.
+		let again = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.start", "{}")?)?
+		assert(again.world_seq == 4u64 && again.tick == 0u64 && again.tx_count == 0u64 && body(inst, 1u64, SHIP) == .Some(MiniBody { x: 2.0 }))
+	}
+}
+
+test "with live on, edits also reach the running game" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		assert(done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.start", "{'live':true}")?)?.live)
+		run_ticks(mut inst, mut srv, 3u64)
+
+		// The changed field arrives, and the simulated one in the same row stays.
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?.ok)
+		assert(body(inst, 1u64, ROCK) == .Some(MiniBody { x: 5.0, y: 3.0, hp: 5i64 }))
+		assert(ask(mut inst, mut srv, mut a, "scene.undo", "{}")?.ok)
+		assert(body(inst, 1u64, ROCK) == .Some(MiniBody { x: 4.0, y: 3.0, hp: 5i64 }))
+		assert(ask(mut inst, mut srv, mut a, "scene.redo", "{}")?.ok)
+		assert(body(inst, 1u64, ROCK) == .Some(MiniBody { x: 5.0, y: 3.0, hp: 5i64 }))
+
+		// Spawn and delete.
+		let spawned = done<Vec<scene.Delta>>(ask(mut inst, mut srv, mut a, "scene.edit", "{'changes':[{'Spawn':{'scene':'yard','prefix':'gull','rows':[{'table':'bodies','json':'{\\'x\\':9.0}'}]}}]}")?)?
+		assert(body(inst, 1u64, spawned[0].id) == .Some(MiniBody { x: 9.0 }))
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", "{'changes':[{'Delete':{'scene':'yard','id':'ship-00000001'}}]}")?.ok)
+		assert(inst.apps[1].set.entity("yard", SHIP).is_none() && inst.apps[1].set.entity("yard", CREW).is_none())
+		assert(!done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?.files_newer)
+
+		// The game destroyed the rock, so the edit reaches only the file.
+		let rock = inst.apps[1].set.entity("yard", ROCK) ?? ecs.ENTITY_INVALID
+		assert(ask(mut inst, mut srv, mut a, "world.despawn", std.json.encode(agent.EntityParam { entity: rock }))?.ok)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_5, ROCK_6))?.ok)
+		assert(body(inst, 1u64, ROCK).is_none() && read_entity(ROCK)?.contains("\"x\":6.0"))
+		assert(done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?.files_newer)
+
+		// `live` ends with Stop.
+		assert(!done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.stop", "{}")?)?.live)
+		assert(ask(mut inst, mut srv, mut a, "scene.undo", "{}")?.ok)
+		assert(!done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.start", "{}")?)?.live)
+	}
+}
+
+test "the status tells when the files are newer than the running game" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		// Without a game there is nothing to be newer than.
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?.ok)
+		assert(!done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?.files_newer)
+		assert(!done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.start", "{}")?)?.files_newer)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_5, ROCK_6))?.ok)
+		assert(done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?.files_newer)
+		assert(ask(mut inst, mut srv, mut a, "scene.undo", "{}")?.ok)
+		assert(!done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?.files_newer)
+
+		// A reload while the game runs brings in newer files, but the game keeps answering `world.*`.
+		write_entity(ROCK, "{'bodies':{'hp':5,'x':6.0,'y':0.0}}")?
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_5, ROCK_4))?.error == "disk_changed")
+		let status = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?
+		assert(status.files_newer && status.world_seq == 2u64 && status.playing)
+		assert(!done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.stop", "{}")?)?.files_newer)
+
+		// Play reads the files, so it also refreshes an edit app that is behind them.
+		write_entity(ROCK, "{'bodies':{'hp':5,'x':4.0,'y':0.0}}")?
+		assert(!done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.start", "{}")?)?.files_newer)
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 4.0, hp: 5i64 }))
+	}
+}
+
+test "a stopped game refuses every request that would change its world" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let before = ecs.Reflect.snapshot_json(inst.apps[0].app)
+		for method in [
+			"world.spawn", "world.despawn", "world.set", "world.set_by_name",
+			"studio.remove_component", "studio.apply_transform", "studio.pause", "studio.resume", "sim.step", "sim.input",
+		] {
+			assert(ask(mut inst, mut srv, mut a, method, "{}")?.error == "not_playing")
+		}
+		for method in ["world.undo", "world.redo", "world.restore"] {
+			assert(ask(mut inst, mut srv, mut a, method, "{}")?.error == "unknown_method:${method}")
+		}
+		assert(ecs.Reflect.snapshot_json(inst.apps[0].app) == before && inst.apps[0].lp.ctx.tick == 0u64 && !srv.paused)
+		assert(ask(mut inst, mut srv, mut a, "world.schema", "{}")?.ok && ask(mut inst, mut srv, mut a, "studio.hierarchy", "{}")?.ok)
+		// A panel can ask its plugin for a change. The edit world keeps what the files hold.
+		assert(ask(mut inst, mut srv, mut a, "studio.contributions", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "studio.ext_invoke", "{'ext_id':'still','command_id':'go'}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "studio.plugin_event", "{'plugin_id':'*','event':{'Command':{'command_id':'go','params_json':'{}'}}}")?.ok)
+		assert(ecs.Reflect.snapshot_json(inst.apps[0].app) == before)
+		// The same event changes the Play world.
+		assert(ask(mut inst, mut srv, mut a, "play.start", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "studio.plugin_event", "{'plugin_id':'*','event':{'Command':{'command_id':'go','params_json':'{}'}}}")?.ok)
+		assert(inst.apps[1].app.world.entities.live_count == 5u64)
+	}
+}
+
+test "Play is refused on broken files, and the edit app still answers" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		write_entity(ROCK, "{'bodies':{'hp':'many'}}")?
+		write_entity(CREW, "{'child_of':[{'$$ref':'gone-00000009'}]}")?
+		let refused = ask(mut inst, mut srv, mut a, "play.start", "{}")?
+		assert(refused.error == "refused" && std.json.decode<scene.Refused>(refused.result_json)?.problems.len() == 2u64)
+		let status = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?
+		assert(!status.playing && status.world_seq == 1u64 && status.entity_count == 4u64)
+		assert(status.problems.len() == 2u64 && status.scenes_dir == ROOT)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+		write_entity(ROCK, "{'bodies':{'hp':5,'x':4.0,'y':0.0}}")?
+		write_entity(CREW, "{'child_of':[{'$$ref':'ship-00000001'}]}")?
+		assert(done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.start", "{}")?)?.problems.is_empty())
+	}
+}
+
+/// Tells the watcher that the file of `id` changed.
+priv fn report(watcher: u64, id: str) {
+	hot_reload.mock_watcher_push(watcher, "${ROOT}/yard/${id}.json")
+}
+
+/// Changes the file of the rock from outside the server.
+priv fn move_rock(watcher: u64, x: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+	write_entity(ROCK, "{'bodies':{'hp':5,'x':${x},'y':0.0}}")?
+	report(watcher, ROCK)
+}
+
+test "a change from outside is loaded once, after the files have been quiet" {
+	let watcher = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(watcher)
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Mock(watcher) } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		assert(!inst.poll(mut srv, 9.0f32, draw_mini))
+
+		move_rock(watcher, "5.0")?
+		assert(!inst.poll(mut srv, 9.0f32, draw_mini) && !inst.poll(mut srv, 0.06f32, draw_mini))
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 4.0, hp: 5i64 }))
+		assert(inst.poll(mut srv, 0.06f32, draw_mini))
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 5.0, hp: 5i64 }) && inst.world_seq == 2u64)
+		assert(!inst.poll(mut srv, 9.0f32, draw_mini))
+
+		// Each change starts the wait again, also one that puts back what the edit app holds.
+		for i in 0u32..20u32 {
+			move_rock(watcher, "${i}.0")?
+			assert(!inst.poll(mut srv, 0.06f32, draw_mini) && !inst.poll(mut srv, 0.06f32, draw_mini))
+			report(watcher, SHIP)
+			assert(!inst.poll(mut srv, 0.06f32, draw_mini) && !inst.poll(mut srv, 0.06f32, draw_mini))
+		}
+		assert(inst.world_seq == 2u64)
+		assert(inst.poll(mut srv, 0.06f32, draw_mini))
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 19.0, hp: 5i64 }) && inst.world_seq == 3u64)
+
+		// Files that end up as they were are compared, but not loaded.
+		move_rock(watcher, "5.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini))
+		move_rock(watcher, "19.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini))
+		assert(inst.poll(mut srv, 0.2f32, draw_mini) && inst.world_seq == 3u64)
+
+		// Paths that are not a part of the scenes.
+		let left_behind = "${ROOT}/yard/.${ROCK}.json.blood-tmp-1-1"
+		std.sys.Fs.write(left_behind, [1u8])?
+		for path in ["/game/scenes2", "/game/other/a.json", "${ROOT}/.git", left_behind, "${ROOT}/yard/gone.json"] {
+			hot_reload.mock_watcher_push(watcher, path)
+		}
+		assert(!inst.poll(mut srv, 0.2f32, draw_mini) && !inst.poll(mut srv, 0.2f32, draw_mini))
+	}
+}
+
+test "writes by the server cause no reload and do not delay one" {
+	let watcher = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(watcher)
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Mock(watcher) } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+		report(watcher, SHIP)
+		assert(!inst.poll(mut srv, 0.2f32, draw_mini) && !inst.poll(mut srv, 0.2f32, draw_mini))
+
+		move_rock(watcher, "5.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && !inst.poll(mut srv, 0.06f32, draw_mini))
+		assert(ask(mut inst, mut srv, mut a, "scene.undo", "{}")?.ok)
+		report(watcher, SHIP)
+		assert(inst.poll(mut srv, 0.06f32, draw_mini) && inst.world_seq == 2u64)
+		// The history survives the reload.
+		assert(ask(mut inst, mut srv, mut a, "scene.redo", "{}")?.ok)
+		report(watcher, SHIP)
+		assert(!inst.poll(mut srv, 0.2f32, draw_mini))
+		assert(body(inst, 0u64, SHIP) == .Some(MiniBody { x: 2.0 }) && body(inst, 0u64, ROCK) == .Some(MiniBody { x: 5.0, hp: 5i64 }))
+
+		// A later write from outside does delay it, also with the same content.
+		move_rock(watcher, "4.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && !inst.poll(mut srv, 0.06f32, draw_mini))
+		report(watcher, SHIP)
+		assert(!inst.poll(mut srv, 0.06f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+		move_rock(watcher, "5.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+
+		// While the game plays, the edit app follows the files and the running game does not.
+		assert(ask(mut inst, mut srv, mut a, "play.start", "{}")?.ok)
+		move_rock(watcher, "6.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+		let status = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?
+		assert(status.playing && status.files_newer && status.world_seq == 5u64)
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 6.0, hp: 5i64 }))
+		assert((body(inst, 1u64, ROCK) ?? MiniBody { x: 0.0 }).x == 5.0)
+	}
+}
+
+test "broken files keep the last valid state, and the status lists the problems until a load succeeds" {
+	let watcher = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(watcher)
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Mock(watcher) } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		move_rock(watcher, "'far'")?
+		let _ = inst.poll(mut srv, 0.0f32, draw_mini)
+		assert(inst.poll(mut srv, 0.2f32, draw_mini))
+
+		// This client connects after the failed load.
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let status = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?
+		assert(status.problems.len() == 1u64 && status.problems[0].line(status.scenes_dir).starts_with("${ROOT}/yard/${ROCK}.json: "))
+		assert(status.world_seq == 1u64 && body(inst, 0u64, ROCK) == .Some(MiniBody { x: 4.0, hp: 5i64 }))
+
+		// Entities whose files are fine can still be edited.
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+		report(watcher, SHIP)
+		assert(inst.poll(mut srv, 0.2f32, draw_mini) && inst.problems.len() == 1u64)
+		assert(!inst.poll(mut srv, 0.2f32, draw_mini))
+
+		// The file is as it was, so there is nothing to load.
+		move_rock(watcher, "4.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+		assert(inst.problems.is_empty() && inst.world_seq == 1u64)
+
+		// The ship becomes a child of its own crew. The problem goes away when a client changes the crew.
+		write_entity(SHIP, "{'bodies':{'hp':10,'x':3.0,'y':0.0},'child_of':[{'$$ref':'crew-00000002'}]}")?
+		report(watcher, SHIP)
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+		assert(!inst.problems.is_empty())
+		let leave = scene.Change.RemoveRow { scene: "yard", id: CREW, table: "child_of", before: js("[{'$$ref':'ship-00000001'}]") }
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", std.json.encode(agent_native.SceneEditParams { changes: [leave] }))?.ok)
+		report(watcher, CREW)
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+		assert(inst.problems.is_empty() && inst.world_seq == 2u64)
+		assert(body(inst, 0u64, SHIP) == .Some(MiniBody { x: 3.0 }))
+	}
+}
+
+test "a scene directory that appears or disappears is loaded or unloaded" {
+	let watcher = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(watcher)
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Mock(watcher) } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		std.sys.Fs.make_dir_all("${ROOT}/dock")?
+		hot_reload.mock_watcher_push(watcher, "${ROOT}/dock")
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+		assert([s.name.clone() for s in inst.apps[0].set.scenes] == ["dock", "yard"])
+
+		std.sys.Fs.write("${ROOT}/dock/${SHIP}.json", std.bytes.of_str(js("{'id':'${SHIP}','rows':{'bodies':{'x':7.0}}}\n")))?
+		hot_reload.mock_watcher_push(watcher, "${ROOT}/dock/${SHIP}.json")
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+		assert(inst.apps[0].set.entity("dock", SHIP).is_some())
+
+		// The watcher reports the watched directory itself when it lost events.
+		std.sys.Fs.remove_tree("${ROOT}/dock")?
+		hot_reload.mock_watcher_push(watcher, ROOT)
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+		assert(inst.apps[0].set.scenes.len() == 1u64 && inst.world_seq == 4u64)
+	}
+}
+
+test "while a client holds the scenes, nobody can change them or start the game" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?.ok)
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(ROCK, ROCK_5, ROCK_6))?.ok)
+		assert(ask(mut inst, mut srv, mut b, "scene.undo", "{}")?.ok && ask(mut inst, mut srv, mut b, "play.start", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "scene.release", "{}")?.error == "not_held")
+
+		// A second hold by the same client changes nothing.
+		assert(done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "scene.hold", "{}")?)?.held)
+		assert(ask(mut inst, mut srv, mut a, "scene.hold", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.error == "held")
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.error == "held")
+		assert(ask(mut inst, mut srv, mut b, "scene.undo", "{}")?.error == "held")
+		assert(ask(mut inst, mut srv, mut b, "scene.redo", "{}")?.error == "held")
+		assert(ask(mut inst, mut srv, mut b, "scene.release", "{}")?.error == "not_held")
+		assert(read_entity(SHIP)?.contains("\"x\":1.0") && read_entity(ROCK)?.contains("\"x\":5.0"))
+
+		// Reads, the running game and Stop keep working.
+		assert(ask(mut inst, mut srv, mut b, "scene.list", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut b, "scene.get", "{'scene':'yard','id':'rock-00000003'}")?.ok)
+		run_ticks(mut inst, mut srv, 3u64)
+		let status = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut b, "studio.status", "{}")?)?
+		assert(status.held && status.playing && status.tick >= 3u64)
+		assert(ask(mut inst, mut srv, mut b, "play.stop", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut b, "play.start", "{}")?.error == "held")
+
+		// The scenes are free again after the last of two holds.
+		assert(ask(mut inst, mut srv, mut b, "scene.hold", "{}")?.ok)
+		assert(done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "scene.release", "{}")?)?.held)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.error == "held")
+		let last = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut b, "scene.release", "{}")?)?
+		// The files did not change, so nothing was loaded again. Play and Stop raised the number to 3.
+		assert(!last.held && last.world_seq == 3u64)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+		assert(ask(mut inst, mut srv, mut b, "scene.redo", "{}")?.ok && ask(mut inst, mut srv, mut b, "play.start", "{}")?.ok)
+	}
+}
+
+test "files that change during a hold are loaded when it ends" {
+	let watcher = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(watcher)
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Mock(watcher) } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+
+		// The first change comes just before the hold.
+		move_rock(watcher, "5.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini))
+		assert(ask(mut inst, mut srv, mut b, "scene.hold", "{}")?.ok)
+		assert(!inst.poll(mut srv, 9.0f32, draw_mini))
+		move_rock(watcher, "6.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && !inst.poll(mut srv, 9.0f32, draw_mini))
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 4.0, hp: 5i64 }))
+		let status = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut b, "scene.release", "{}")?)?
+		assert(!status.held && status.world_seq == 2u64 && status.problems.is_empty())
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 6.0, hp: 5i64 }))
+		assert(!inst.poll(mut srv, 9.0f32, draw_mini))
+
+		// A client that closes its connection ends its hold. The files do not load this time.
+		if true {
+			let a = agent_native.RpcClient.connect_loopback(srv.port)?
+			defer agent_native.RpcClient.close(move a)
+			assert(ask(mut inst, mut srv, mut a, "scene.hold", "{}")?.ok)
+			move_rock(watcher, "'far'")?
+			assert(!inst.poll(mut srv, 9.0f32, draw_mini) && inst.problems.is_empty())
+		}
+		for _ in 0u32..200000u32 {
+			if inst.poll(mut srv, 0.0f32, draw_mini) { break }
+		}
+		assert(!inst.is_held && inst.problems.len() == 1u64)
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+
+		// A release returns the problems.
+		assert(ask(mut inst, mut srv, mut b, "scene.hold", "{}")?.ok)
+		write_entity(CREW, "{'child_of':[{'$$ref':'gone-00000009'}]}")?
+		let broken = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut b, "scene.release", "{}")?)?
+		assert(!broken.held && broken.problems.len() == 2u64 && broken.world_seq == 2u64)
+	}
+}
+
+test "panels, media and the viewport show one app at a time" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		assert(panels(mut inst, mut srv, mut a)? == ["still: steps 0", "at-start"])
+		// Without a change the same frame is served again.
+		let first = done<agent.ViewportFrameResult>(ask(mut inst, mut srv, mut a, "studio.viewport_frame", "{}")?)?
+		assert(first.width == 5u32 && first.height == 1u32 && first.seq == 1u64)
+		assert(done<agent.ViewportFrameResult>(ask(mut inst, mut srv, mut a, "studio.viewport_frame", "{'since_seq':1}")?)?.unchanged)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?.ok)
+		let edited = done<agent.ViewportFrameResult>(ask(mut inst, mut srv, mut a, "studio.viewport_frame", "{'since_seq':1}")?)?
+		assert(edited.width == 6u32 && edited.seq == 2u64)
+
+		assert(ask(mut inst, mut srv, mut a, "play.start", "{}")?.ok)
+		run_ticks(mut inst, mut srv, 2u64)
+		assert(panels(mut inst, mut srv, mut a)? == ["moving: steps 2", "at-start", "in-play"])
+		assert(done<agent.ViewportFrameResult>(ask(mut inst, mut srv, mut a, "studio.viewport_frame", "{}")?)?.height == 3u32)
+
+		assert(ask(mut inst, mut srv, mut a, "play.stop", "{}")?.ok)
+		assert(panels(mut inst, mut srv, mut a)? == ["still: steps 0", "at-start"])
+		let last = done<agent.ViewportFrameResult>(ask(mut inst, mut srv, mut a, "studio.viewport_frame", "{}")?)?
+		assert(last.width == 6u32 && last.height == 1u32 && last.seq == 4u64)
+	}
+}
+
+/// The contributions, and then the IDs of the media entries.
+priv fn panels(mut inst: agent_native.Instance<MiniApp, MiniWorld>, mut srv: agent_native.RpcServer, mut cli: agent_native.RpcClient) -> Vec<str> needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+	let out: Vec<str> = []
+	for c in done<Vec<agent.StudioContribution>>(ask(mut inst, mut srv, mut cli, "studio.contributions", "{}")?)? {
+		out.push("${c.id}: ${c.name}")
+	}
+	for entry in done<assets.MediaCatalog>(ask(mut inst, mut srv, mut cli, "studio.media_catalog", "{}")?)?.entries {
+		out.push(entry.id.clone())
+	}
+	out
+}
+
+test "an HTTP request cannot reach the line in its body" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let edit = std.json.encode(agent.RpcRequest { id: 7u64, method: "scene.edit", params_json: set_body(ROCK, ROCK_4, ROCK_5) })
+		std.sys.Net.send(a.fd, "POST / HTTP/1.1\r\nHost: 127.0.0.1:${srv.port}\r\nContent-Type: text/plain\r\nContent-Length: ${edit.len() + 1u64}\r\n\r\n${edit}\n")?
+		assert(std.json.decode<agent.RpcResponse>(next_line(mut inst, mut srv, mut a)?)?.error == "invalid_rpc_json")
+		assert(next_line(mut inst, mut srv, mut a)? == "")
+		assert(srv.peers.is_empty() && srv.requests_served == 1u64)
+		assert(read_entity(ROCK)?.contains("\"x\":4.0") && body(inst, 0u64, ROCK) == .Some(MiniBody { x: 4.0, hp: 5i64 }))
+
+		// The same line on its own is a valid edit.
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		std.sys.Net.send(b.fd, "${edit}\n")?
+		assert(std.json.decode<agent.RpcResponse>(next_line(mut inst, mut srv, mut b)?)?.ok)
+	}
+}
+
+test "a client that closes its sending side still gets its answers" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		// This response does not fit in the socket buffers.
+		let png = Vec.zeroed_u8(8_000_000u64)
+		srv.publish_preview_png("big", 1u32, 1u32, png)
+		let edit = std.json.encode(agent.RpcRequest { id: 1u64, method: "scene.edit", params_json: set_body(ROCK, ROCK_4, ROCK_5) })
+		let preview = std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.plugin_preview", params_json: "{\"image_key\":\"big\"}" })
+		let list = std.json.encode(agent.RpcRequest { id: 3u64, method: "scene.list" })
+		std.sys.Net.send(a.fd, "${edit}\n${preview}\n${list}\n{\"id\":4,")?
+		std.sys.Net.shutdown_write(a.fd)?
+		for id in 1u64..=3u64 {
+			let resp = std.json.decode<agent.RpcResponse>(next_line(mut inst, mut srv, mut a)?)?
+			assert(resp.ok && resp.id == id)
+		}
+		// The incomplete line gets no answer.
+		assert(next_line(mut inst, mut srv, mut a)? == "")
+		assert(srv.peers.is_empty() && read_entity(ROCK)?.contains("\"x\":5.0"))
+	}
+}
+
+test "a client that is gone before its answer does not disturb the others" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		let png = Vec.zeroed_u8(8_000_000u64)
+		srv.publish_preview_png("big", 1u32, 1u32, png)
+		if true {
+			let a = agent_native.RpcClient.connect_loopback(srv.port)?
+			defer agent_native.RpcClient.close(move a)
+			let preview = std.json.encode(agent.RpcRequest { method: "studio.plugin_preview", params_json: "{\"image_key\":\"big\"}" })
+			std.sys.Net.send(a.fd, "${preview}\n${preview}\n")?
+		}
+		for _ in 0u32..200000u32 {
+			let _ = inst.poll(mut srv, 0.0f32, draw_mini)
+			if srv.peers.len() == 1u64 && srv.requests_served > 0u64 {
+				break
+			}
+		}
+		assert(srv.peers.len() == 1u64)
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?.ok)
+	}
+}
+
+test "a line that is too long closes its connection" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		assert(ask(mut inst, mut srv, mut a, "studio.status", "{}")?.ok)
+		// Fill the buffer directly, because the test sends and receives on one thread.
+		srv.peers[0].inbox.push_str(" ".repeat(RPC_MAX_INBOX_LINE + 1u64))
+		assert(std.json.decode<agent.RpcResponse>(next_line(mut inst, mut srv, mut a)?)?.error == "request_too_large")
+		assert(next_line(mut inst, mut srv, mut a)? == "" && srv.peers.is_empty())
+	}
+}
+
+test "a host without scenes answers scene requests as unknown methods" {
+	let w = mini_world()
+	for method in ["scene.list", "scene.edit", "play.start"] {
+		let out = agent.dispatch_request(mut w, agent.RpcRequest { method: method.clone() }, 1u64)
+		assert(std.json.decode<agent.RpcResponse>(out.response_json)?.error.starts_with("unknown_method"))
+	}
+}
+
+/// Another plugin with the ID `lift`.
+@derive(plugin.App)
+priv struct TwinApp {
+	@plugin.App(kind: "world")
+	pub world: MiniWorld
+	@plugin.App(order: "10")
+	pub lift: LiftPlugin
+	@plugin.App(order: "20")
+	pub twin: LiftPlugin
+}
+
+impl agent_native.Game<MiniWorld> for TwinApp {
+	fn with_world(mut app: TwinApp, use_world: (mut MiniWorld) -> ()) {
+		use_world(mut app.world)
+	}
+}
+
+priv fn twin_app() -> TwinApp {
+	TwinApp { world: mini_world(), lift: LiftPlugin {}, twin: LiftPlugin {} }
+}
+
+test "serve refuses bad arguments, broken scenes and broken plugins" {
+	assert(parse_port(["serve"]) == .Some(0u16) && parse_port(["serve", "--port", "65535"]) == .Some(65535u16))
+	for line in ["serve --port", "serve --port 65536", "serve --port x", "serve --host 1", "serve --port 1 2"] {
+		assert(parse_port([a.clone() for a in line.split(" ")]).is_none())
+	}
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+		write_yard()?
+		assert(agent_native.serve<MiniApp, MiniWorld>(["serve", "now"], "Mini", mini_app, ROOT, draw_mini)? == 2u8)
+		assert(std.sys.Stdio.Capture.stdout_text()? == "")
+		write_entity(ROCK, "{'bodies':{'hp':'many'}}")?
+		write_entity(CREW, "{'child_of':[{'$$ref':'gone-00000009'}]}")?
+		assert(agent_native.serve<MiniApp, MiniWorld>(["serve"], "Mini", mini_app, ROOT, draw_mini)? == 1u8)
+		let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+		assert(lines.len() == 2u64 && lines[0].starts_with("${ROOT}/yard/${CREW}.json: ") && lines[1].starts_with("${ROOT}/yard/${ROCK}.json: "))
+		std.sys.Stdio.Capture.clear_stdout()
+		write_yard()?
+		assert(agent_native.serve<TwinApp, MiniWorld>(["serve"], "Twin", twin_app, ROOT) { _, _ => .None }? == 1u8)
+		assert(std.sys.Stdio.Capture.stdout_text()?.contains("plugins cannot start: "))
+	}
+}
