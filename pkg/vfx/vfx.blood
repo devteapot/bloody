@@ -97,6 +97,9 @@ pub struct vfx.ParticleEmitter {
 	pub active: bool = true
 	pub drag: f32 = 0.0f32
 	pub curve_id: u32 = 0u32
+	pub curl_strength: f32 = 0.0f32
+	pub curl_freq: f32 = 1.0f32
+	pub curl_seed: u32 = 0u32
 }
 
 /// Columnar particle simulation component in camera-relative `f32` space.
@@ -124,6 +127,12 @@ pub struct vfx.Particle {
 	pub additive: bool = true
 	pub drag: f32 = 0.0f32
 	pub curve_id: u32 = 0u32
+	pub origin_x: f32 = 0.0f32
+	pub origin_y: f32 = 0.0f32
+	pub origin_z: f32 = 0.0f32
+	pub curl_strength: f32 = 0.0f32
+	pub curl_freq: f32 = 1.0f32
+	pub curl_seed: u32 = 0u32
 }
 
 /// Deterministic xorshift64 step (nonzero state guarantee).
@@ -142,8 +151,37 @@ priv fn rand_unit_f32(mut state: u64) -> f32 {
 	bits / 16777216.0f32
 }
 
+/// Evaluates divergence-free 3D curl-noise acceleration at `pos` relative to `local_origin`.
+/// Allocation-free and independent of ECS row order; returns zero when `strength == 0` or inputs are invalid.
+@budget(max_heap_allocs: 0)
+pub fn vfx.sample_curl_accel(
+	pos: spatial.Vec3,
+	local_origin: spatial.Vec3,
+	seed: u32,
+	freq: f32,
+	strength: f32,
+) -> spatial.Vec3 {
+	if !std.f32.is_finite(strength) || strength == 0.0f32 || !std.f32.is_finite(freq) || !(freq > 0.0f32) {
+		return spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	let lx = (pos.x - local_origin.x) * freq
+	let ly = (pos.y - local_origin.y) * freq
+	let lz = (pos.z - local_origin.z) * freq
+	if !std.f32.is_finite(lx) || !std.f32.is_finite(ly) || !std.f32.is_finite(lz) {
+		return spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	let c = noise.Noise { seed: seed }.curl3(lx, ly, lz)
+	spatial.Vec3.new(c.x * strength, c.y * strength, c.z * strength)
+}
+
 pub service VfxKern {
 	fn step_vel_y(mut vy: [f32], gravity_y: [f32], dt: f32)
+	fn sample_curl(
+		mut out_curl: [spatial.Vec3],
+		px: [f32], py: [f32], pz: [f32],
+		ox: [f32], oy: [f32], oz: [f32],
+		curl_strength: [f32], curl_freq: [f32], curl_seed: [u32],
+	)
 	fn step_pos(mut pos: [f32], vel: [f32], dt: f32)
 	fn step_age(mut age: [f32], dt: f32)
 }
@@ -151,6 +189,30 @@ pub service VfxKern {
 pub fn vfx.step_vel_y_chunk(mut vy: [f32], gravity_y: [f32], base: u64, dt: f32) {
 	for i in 0..vy.len() {
 		vy[i] = vy[i] + gravity_y[base + i] * dt
+	}
+}
+
+pub fn vfx.sample_curl_chunk(
+	mut out_curl: [spatial.Vec3],
+	px: [f32], py: [f32], pz: [f32],
+	ox: [f32], oy: [f32], oz: [f32],
+	curl_strength: [f32], curl_freq: [f32], curl_seed: [u32],
+	base: u64,
+) {
+	for i in 0..out_curl.len() {
+		let idx = base + i
+		let strength = curl_strength[idx]
+		if strength != 0.0f32 && std.f32.is_finite(strength) {
+			out_curl[i] = vfx.sample_curl_accel(
+				spatial.Vec3.new(px[idx], py[idx], pz[idx]),
+				spatial.Vec3.new(ox[idx], oy[idx], oz[idx]),
+				curl_seed[idx],
+				curl_freq[idx],
+				strength,
+			)
+		} else {
+			out_curl[i] = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		}
 	}
 }
 
@@ -170,6 +232,14 @@ pub layer VfxKern.Serial: VfxKern {
 	fn step_vel_y(mut vy: [f32], gravity_y: [f32], dt: f32) {
 		vfx.step_vel_y_chunk(mut vy, gravity_y, 0u64, dt)
 	}
+	fn sample_curl(
+		mut out_curl: [spatial.Vec3],
+		px: [f32], py: [f32], pz: [f32],
+		ox: [f32], oy: [f32], oz: [f32],
+		curl_strength: [f32], curl_freq: [f32], curl_seed: [u32],
+	) {
+		vfx.sample_curl_chunk(mut out_curl, px, py, pz, ox, oy, oz, curl_strength, curl_freq, curl_seed, 0u64)
+	}
 	fn step_pos(mut pos: [f32], vel: [f32], dt: f32) {
 		vfx.step_pos_chunk(mut pos, vel, 0u64, dt)
 	}
@@ -182,6 +252,16 @@ pub layer VfxKern.Pool: VfxKern needs { std.tasks.Tasks } {
 	fn step_vel_y(mut vy: [f32], gravity_y: [f32], dt: f32) {
 		std.tasks.par_for_chunks_mut(mut vy, 64u64) { idx, mut chunk =>
 			vfx.step_vel_y_chunk(mut chunk, gravity_y, idx * 64u64, dt)
+		}
+	}
+	fn sample_curl(
+		mut out_curl: [spatial.Vec3],
+		px: [f32], py: [f32], pz: [f32],
+		ox: [f32], oy: [f32], oz: [f32],
+		curl_strength: [f32], curl_freq: [f32], curl_seed: [u32],
+	) {
+		std.tasks.par_for_chunks_mut(mut out_curl, 64u64) { idx, mut chunk =>
+			vfx.sample_curl_chunk(mut chunk, px, py, pz, ox, oy, oz, curl_strength, curl_freq, curl_seed, idx * 64u64)
 		}
 	}
 	fn step_pos(mut pos: [f32], vel: [f32], dt: f32) {
@@ -208,6 +288,38 @@ pub fn vfx.step_particles(
 	let n = particles.len()
 	if n == 0u64 || !(dt > 0.0f32) || !std.f32.is_finite(dt) {
 		return ()
+	}
+	let has_curl = for i in 0..n {
+		let cs = particles.curl_strength[i]
+		if cs != 0.0f32 && std.f32.is_finite(cs) {
+			break true
+		}
+	} else {
+		false
+	}
+	if has_curl {
+		let curl_buf: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(n)
+		for _ in 0..n {
+			curl_buf.push(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+		}
+		vfx.VfxKern.sample_curl(
+			mut curl_buf.items.slice_mut(0u64, n),
+			particles.x.view_of(),
+			particles.y.view_of(),
+			particles.z.view_of(),
+			particles.origin_x.view_of(),
+			particles.origin_y.view_of(),
+			particles.origin_z.view_of(),
+			particles.curl_strength.view_of(),
+			particles.curl_freq.view_of(),
+			particles.curl_seed.view_of(),
+		)
+		for i in 0..n {
+			let c = curl_buf[i]
+			particles.vx[i] = particles.vx[i] + c.x * dt
+			particles.vy[i] = particles.vy[i] + c.y * dt
+			particles.vz[i] = particles.vz[i] + c.z * dt
+		}
 	}
 	let grav = particles.gravity_y.view_of()
 	vfx.VfxKern.step_vel_y(mut particles.vy.items.slice_mut(0u64, n), grav, dt)
@@ -288,6 +400,9 @@ pub fn vfx.spawn_from_emitters(
 				let add = emitters.additive[i]
 				let drag = emitters.drag[i]
 				let curve_id = emitters.curve_id[i]
+				let curl_strength = emitters.curl_strength[i]
+				let curl_freq = emitters.curl_freq[i]
+				let curl_seed = emitters.curl_seed[i]
 
 				for _ in 0..count {
 					let u_spd = rand_unit_f32(mut seed)
@@ -330,6 +445,12 @@ pub fn vfx.spawn_from_emitters(
 							additive: add,
 							drag: drag,
 							curve_id: curve_id,
+							origin_x: rx,
+							origin_y: ry,
+							origin_z: rz,
+							curl_strength: curl_strength,
+							curl_freq: curl_freq,
+							curl_seed: curl_seed,
 						},
 						tick,
 					)
@@ -450,6 +571,7 @@ pub fn vfx.extract_particles_2d_with_curves(
 pub const vfx.FORCE_DRAG: u32 = 0u32
 pub const vfx.FORCE_VORTEX: u32 = 1u32
 pub const vfx.FORCE_ATTRACT: u32 = 2u32
+pub const vfx.FORCE_CURL_NOISE: u32 = 3u32
 
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct vfx.ForceField {
@@ -463,6 +585,8 @@ pub struct vfx.ForceField {
 	pub strength: f32 = 1.0f32
 	pub radius: f32 = 10.0f32
 	pub inward_pull: f32 = 0.0f32
+	pub freq: f32 = 1.0f32
+	pub seed: u32 = 0u32
 }
 
 pub fn vfx.apply_force_fields(
@@ -529,6 +653,17 @@ pub fn vfx.apply_force_fields(
 						vy = vy - dy * accel
 						vz = vz - dz * accel
 					}
+				} else if f.kind == vfx.FORCE_CURL_NOISE {
+					let curl_acc = vfx.sample_curl_accel(
+						spatial.Vec3.new(px, py, pz),
+						spatial.Vec3.new(f.cx, f.cy, f.cz),
+						f.seed,
+						f.freq,
+						f.strength * falloff,
+					)
+					vx = vx + curl_acc.x * dt
+					vy = vy + curl_acc.y * dt
+					vz = vz + curl_acc.z * dt
 				}
 			}
 		}

@@ -3,6 +3,67 @@ namespace camera;
 pub const camera.PROJ_PERSPECTIVE: u8 = 0u8
 pub const camera.PROJ_ORTHOGRAPHIC: u8 = 1u8
 
+/// Serializable camera blend easing curve, converted to upstream `motion.Ease` at evaluation time.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum camera.BlendEase {
+	Linear
+	Smoothstep
+	QuadOut
+	QuadInOut
+	CubicIn
+	CubicOut
+	CubicInOut
+	QuartOut
+	QuartInOut
+	QuintOut
+	QuintInOut
+	ExpoIn
+	ExpoOut
+	ExpoInOut
+	CircOut
+	CircInOut
+	BackOut
+	Snap
+	Whip
+	Glide
+	Crisp
+	Exit
+}
+
+@inline
+pub fn camera.BlendEase.to_motion(e: camera.BlendEase) -> motion.Ease {
+	match e {
+		.Linear => motion.Ease.Linear
+		.Smoothstep => motion.Ease.Smoothstep
+		.QuadOut => motion.Ease.QuadOut
+		.QuadInOut => motion.Ease.QuadInOut
+		.CubicIn => motion.Ease.CubicIn
+		.CubicOut => motion.Ease.CubicOut
+		.CubicInOut => motion.Ease.CubicInOut
+		.QuartOut => motion.Ease.QuartOut
+		.QuartInOut => motion.Ease.QuartInOut
+		.QuintOut => motion.Ease.QuintOut
+		.QuintInOut => motion.Ease.QuintInOut
+		.ExpoIn => motion.Ease.ExpoIn
+		.ExpoOut => motion.Ease.ExpoOut
+		.ExpoInOut => motion.Ease.ExpoInOut
+		.CircOut => motion.Ease.CircOut
+		.CircInOut => motion.Ease.CircInOut
+		.BackOut => motion.Ease.BackOut
+		.Snap => motion.Ease.snap()
+		.Whip => motion.Ease.whip()
+		.Glide => motion.Ease.glide()
+		.Crisp => motion.Ease.crisp()
+		.Exit => motion.Ease.exit()
+	}
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+pub fn camera.BlendEase.eval(e: camera.BlendEase, t: f32) -> f32 {
+	motion.ease_at(e.to_motion(), t)
+}
+
 /// Normalized `[0, 1]` split-screen or picture-in-picture viewport rectangle.
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct camera.ViewportRect {
@@ -41,6 +102,7 @@ pub struct camera.VirtualCamera {
 	pub far_z: f32 = 500.0f32
 	pub shake_amp: f32 = 0.0f32
 	pub shake_freq: f32 = 18.0f32
+	pub shake_seed: u32 = 0u32
 	pub proj_mode: u8 = 0u8
 	pub ortho_scale: f32 = 10.0f32
 	pub vp_x: f32 = 0.0f32
@@ -68,8 +130,10 @@ pub struct camera.ActiveCamera {
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
 pub struct camera.CameraImpulse {
 	pub strength: f32 = 0.0f32
+	pub velocity: f32 = 0.0f32
 	pub decay: f32 = 4.0f32
-	pub phase: f32 = 0.0f32
+	pub bounce: f32 = 0.7f32
+	pub id: u32 = 0u32
 	pub dir_x: f32 = 1.0f32
 	pub dir_y: f32 = 0.5f32
 	pub dir_z: f32 = 0.0f32
@@ -82,11 +146,19 @@ pub struct camera.CameraBrain {
 	pub initialized: bool = false
 	pub blend_duration: f32 = 0.5f32
 	pub blend_progress: f32 = 1.0f32
+	pub blend_ease: camera.BlendEase = .Smoothstep
 	pub prev_pos: spatial.WorldPos
 	pub prev_target: spatial.WorldPos
 	pub prev_fov_y: f32 = 0.9f32
 	pub prev_near_z: f32 = 0.1f32
 	pub prev_far_z: f32 = 500.0f32
+	pub prev_shake_amp: f32 = 0.0f32
+	pub prev_shake_freq: f32 = 18.0f32
+	pub prev_shake_seed: u32 = 0u32
+	pub cur_shake_amp: f32 = 0.0f32
+	pub cur_shake_freq: f32 = 18.0f32
+	pub cur_shake_seed: u32 = 0u32
+	pub next_impulse_id: u32 = 1u32
 	pub damped_pos: spatial.WorldPos
 	pub damped_target: spatial.WorldPos
 	pub damped_fov_y: f32 = 0.9f32
@@ -396,7 +468,7 @@ priv fn resolve_rendered_up(
 		let u_a = dir3_ortho_up(u_unshaken, f_shaken) ?? parallel_transport_up(f_unshaken, u_unshaken, f_shaken)
 		let u_b = parallel_transport_up(f_unshaken, u_unshaken, f_shaken)
 		let t_raw = std.f64.clamp((0.98 - c) / (0.98 - 0.5), 0.0, 1.0)
-		let t = t_raw * t_raw * (3.0 - 2.0 * t_raw)
+		let t = motion.ease_at(motion.Ease.Smoothstep, t_raw.to_f32()).to_f64()
 		let ang = signed_roll_angle(u_a, u_b, f_shaken)
 		rotate_up_around_fwd(u_a, f_shaken, t * ang)
 	} else {
@@ -485,15 +557,51 @@ priv fn rotate_up_around_fwd(
 	dir3_ortho_up(rot, fwd) ?? u
 }
 
+priv fn impulse_spring(decay: f32, bounce: f32) -> motion.Spring {
+	let b = if std.f32.is_finite(bounce) { std.f32.clamp(bounce, -0.95f32, 0.95f32) } else { 0.7f32 }
+	let z = if b >= 0.0f32 { 1.0f32 - b } else { 1.0f32 / (1.0f32 + b) }
+	let dur = (motion.TAU.to_f64() * z.to_f64() / decay.to_f64()).to_f32()
+	motion.Spring { duration: dur, bounce: b }
+}
+
 priv fn impulse_is_valid(imp: camera.CameraImpulse) -> bool {
 	std.f32.is_finite(imp.strength)
+		&& std.f32.is_finite(imp.velocity)
 		&& std.f32.is_finite(imp.decay)
-		&& std.f32.is_finite(imp.phase)
+		&& std.f32.is_finite(imp.bounce)
 		&& std.f32.is_finite(imp.dir_x)
 		&& std.f32.is_finite(imp.dir_y)
 		&& std.f32.is_finite(imp.dir_z)
-		&& imp.strength > 0.0005f32
 		&& imp.decay > 0.0f32
+		&& (std.f32.abs(imp.strength) > 0.0005f32 || std.f32.abs(imp.velocity) > 0.0005f32)
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn derive_camera_shake_seed(entity: ecs.Entity, explicit_seed: u32) -> u32 {
+	if explicit_seed != 0u32 {
+		explicit_seed
+	} else {
+		noise.Noise { seed: 0x517C_C1B7u32 }.hash(entity.index.to_i32(), entity.gen.to_i32(), 0i32, 0i32)
+	}
+}
+
+/// Deterministic, seeded 3-axis camera shake sampled from fixed simulation time (`time_s`).
+/// Allocation-free; each axis is bounded in `[-amp, +amp]` (`[-0.5*amp, +0.5*amp]` on Z).
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+pub fn camera.sample_camera_shake(seed: u32, amp: f32, freq: f32, time_s: f64) -> (f64, f64, f64) {
+	if !std.f32.is_finite(amp) || !(amp > 0.000001f32) || !std.f32.is_finite(freq) || !std.f64.is_finite(time_s) {
+		return (0.0, 0.0, 0.0)
+	}
+	let hz = (std.f32.abs(freq).to_f64() / motion.TAU.to_f64()).to_f32()
+	let amp64 = amp.to_f64()
+	// 3 octaves with amp_mult = 0.5 have max magnitude 1 + 0.5 + 0.25 = 1.75.
+	let inv_gain = 1.0 / 1.75
+	let nx = noise.Noise { seed: seed ^ 0x9E37_79B1u32 }.wiggle(hz, 1.0f32, 3u32, 0.5f32, time_s).to_f64() * inv_gain
+	let ny = noise.Noise { seed: seed ^ 0x85EB_CA77u32 }.wiggle(hz, 1.0f32, 3u32, 0.5f32, time_s).to_f64() * inv_gain
+	let nz = noise.Noise { seed: seed ^ 0xC2B2_AE3Du32 }.wiggle(hz, 1.0f32, 3u32, 0.5f32, time_s).to_f64() * inv_gain
+	(amp64 * nx, amp64 * ny, amp64 * nz * 0.5)
 }
 
 pub fn camera.CameraBrain.new(blend_duration: f32) -> camera.CameraBrain {
@@ -505,8 +613,16 @@ pub fn camera.CameraBrain.new(blend_duration: f32) -> camera.CameraBrain {
 		initialized: false,
 		blend_duration: dur,
 		blend_progress: 1.0f32,
+		blend_ease: .Smoothstep,
 		prev_pos: zero,
 		prev_target: zero,
+		prev_shake_amp: 0.0f32,
+		prev_shake_freq: 18.0f32,
+		prev_shake_seed: 0u32,
+		cur_shake_amp: 0.0f32,
+		cur_shake_freq: 18.0f32,
+		cur_shake_seed: 0u32,
+		next_impulse_id: 1u32,
 		damped_pos: zero,
 		damped_target: zero,
 		dest_heading_x: 0.0,
@@ -536,30 +652,35 @@ pub fn camera.CameraBrain.new(blend_duration: f32) -> camera.CameraBrain {
 	}
 }
 
+@overflow(wrap)
 pub fn camera.CameraBrain.add_impulse(mut brain: camera.CameraBrain, imp: camera.CameraImpulse) {
 	if !impulse_is_valid(imp) {
 		return ()
 	}
+	let assigned_id = if imp.id != 0u32 {
+		imp.id
+	} else {
+		let id = brain.next_impulse_id
+		brain.next_impulse_id = if id == 0xFFFF_FFFFu32 { 1u32 } else { id + 1u32 }
+		id
+	}
+	let entry = camera.CameraImpulse { id: assigned_id, ..imp }
 	if brain.impulses.len() >= MAX_CAMERA_IMPULSES {
 		let min_idx: u64 = 0u64
-		let min_str = brain.impulses[0].strength
+		let min_str = std.f32.abs(brain.impulses[0].strength)
 		for i in 1..brain.impulses.len() {
-			if brain.impulses[i].strength < min_str {
-				min_str = brain.impulses[i].strength
+			let mag = std.f32.abs(brain.impulses[i].strength)
+			if mag < min_str {
+				min_str = mag
 				min_idx = i
 			}
 		}
-		if imp.strength > min_str {
-			brain.impulses[min_idx] = imp
+		if std.f32.abs(entry.strength) > min_str {
+			brain.impulses[min_idx] = entry
 		}
 		return ()
 	}
-	brain.impulses.push(imp)
-}
-
-priv fn smoothstep01(t: f32) -> f32 {
-	let u = std.f32.clamp(t, 0.0f32, 1.0f32)
-	u * u * (3.0f32 - 2.0f32 * u)
+	brain.impulses.push(entry)
 }
 
 priv fn lerp_world_pos(a: spatial.WorldPos, b: spatial.WorldPos, t: f64) -> spatial.WorldPos {
@@ -683,7 +804,7 @@ pub fn camera.step_brain(
 	brain.dest_heading_x = shx
 	brain.dest_heading_z = shz
 	if !std.f32.is_finite(brain.blend_prev_w) || brain.blend_prev_w < 0.0f32 || brain.blend_prev_w > 1.0f32 {
-		brain.blend_prev_w = smoothstep01(brain.blend_progress)
+		brain.blend_prev_w = brain.blend_ease.eval(brain.blend_progress)
 	}
 	if !std.f64.is_finite(brain.blend_roll_rem) {
 		brain.blend_roll_rem = 0.0
@@ -767,6 +888,10 @@ pub fn camera.step_brain(
 		500.0f32
 	}
 
+	let cur_shake_amp = vcams.shake_amp[row]
+	let cur_shake_freq = vcams.shake_freq[row]
+	let cur_shake_seed = derive_camera_shake_seed(active_ent, vcams.shake_seed[row])
+
 	if !brain.initialized {
 		brain.current_entity = active_ent
 		brain.prev_entity = active_ent
@@ -775,6 +900,12 @@ pub fn camera.step_brain(
 		brain.prev_fov_y = desired_fov
 		brain.prev_near_z = desired_near
 		brain.prev_far_z = desired_far
+		brain.prev_shake_amp = cur_shake_amp
+		brain.prev_shake_freq = cur_shake_freq
+		brain.prev_shake_seed = cur_shake_seed
+		brain.cur_shake_amp = cur_shake_amp
+		brain.cur_shake_freq = cur_shake_freq
+		brain.cur_shake_seed = cur_shake_seed
 		brain.damped_pos = desired_pos
 		brain.damped_target = desired_target
 		brain.damped_fov_y = desired_fov
@@ -791,7 +922,7 @@ pub fn camera.step_brain(
 		brain.render_valid = false
 		brain.initialized = true
 	} else if active_ent != brain.current_entity {
-		let cur_w = smoothstep01(brain.blend_progress)
+		let cur_w = brain.blend_ease.eval(brain.blend_progress)
 		let start_pos = lerp_world_pos(brain.prev_pos, brain.damped_pos, cur_w.to_f64())
 		let start_target = lerp_world_pos(brain.prev_target, brain.damped_target, cur_w.to_f64())
 		brain.prev_pos = start_pos
@@ -799,6 +930,12 @@ pub fn camera.step_brain(
 		brain.prev_fov_y = std.f32.lerp(brain.prev_fov_y, brain.damped_fov_y, cur_w)
 		brain.prev_near_z = std.f32.lerp(brain.prev_near_z, brain.damped_near_z, cur_w)
 		brain.prev_far_z = std.f32.lerp(brain.prev_far_z, brain.damped_far_z, cur_w)
+		brain.prev_shake_amp = brain.cur_shake_amp
+		brain.prev_shake_freq = brain.cur_shake_freq
+		brain.prev_shake_seed = brain.cur_shake_seed
+		brain.cur_shake_amp = cur_shake_amp
+		brain.cur_shake_freq = cur_shake_freq
+		brain.cur_shake_seed = cur_shake_seed
 		brain.prev_entity = brain.current_entity
 		brain.current_entity = active_ent
 		brain.damped_pos = desired_pos
@@ -863,6 +1000,9 @@ pub fn camera.step_brain(
 		brain.damped_fov_y = std.f32.lerp(brain.damped_fov_y, desired_fov, alpha)
 		brain.damped_near_z = std.f32.lerp(brain.damped_near_z, desired_near, alpha)
 		brain.damped_far_z = std.f32.lerp(brain.damped_far_z, desired_far, alpha)
+		brain.cur_shake_amp = cur_shake_amp
+		brain.cur_shake_freq = cur_shake_freq
+		brain.cur_shake_seed = cur_shake_seed
 	}
 
 	if brain.blend_progress < 1.0f32 {
@@ -873,26 +1013,34 @@ pub fn camera.step_brain(
 		}
 	}
 
-	let w = smoothstep01(brain.blend_progress)
+	let w = brain.blend_ease.eval(brain.blend_progress)
 	let final_pos = lerp_world_pos(brain.prev_pos, brain.damped_pos, w.to_f64())
 	let final_target = lerp_world_pos(brain.prev_target, brain.damped_target, w.to_f64())
 	let final_fov = std.f32.lerp(brain.prev_fov_y, brain.damped_fov_y, w)
 	let final_near = std.f32.lerp(brain.prev_near_z, brain.damped_near_z, w)
 	let final_far = std.f32.lerp(brain.prev_far_z, brain.damped_far_z, w)
 
-	let sx = 0.0
-	let sy = 0.0
-	let sz = 0.0
-	let amp = vcams.shake_amp[row]
-	let freq = vcams.shake_freq[row]
-	if std.f32.is_finite(amp) && amp > 0.000001f32 && std.f32.is_finite(freq) {
-		let amp64 = amp.to_f64()
-		let angle = clk.to_f64() * freq.to_f64()
-		if std.f64.is_finite(angle) {
-			sx = sx + amp64 * std.f64.sin(angle)
-			sy = sy + amp64 * std.f64.cos(angle * 1.37)
-			sz = sz + amp64 * std.f64.sin(angle * 0.73) * 0.5
-		}
+	let clk64 = clk.to_f64()
+	let (sx, sy, sz) = if w <= 0.0f32 {
+		camera.sample_camera_shake(brain.prev_shake_seed, brain.prev_shake_amp, brain.prev_shake_freq, clk64)
+	} else if w >= 1.0f32 {
+		camera.sample_camera_shake(brain.cur_shake_seed, brain.cur_shake_amp, brain.cur_shake_freq, clk64)
+	} else {
+		let (px_s, py_s, pz_s) = camera.sample_camera_shake(
+			brain.prev_shake_seed,
+			brain.prev_shake_amp,
+			brain.prev_shake_freq,
+			clk64,
+		)
+		let (cx_s, cy_s, cz_s) = camera.sample_camera_shake(
+			brain.cur_shake_seed,
+			brain.cur_shake_amp,
+			brain.cur_shake_freq,
+			clk64,
+		)
+		let wf = w.to_f64()
+		let omw = 1.0 - wf
+		(px_s * omw + cx_s * wf, py_s * omw + cy_s * wf, pz_s * omw + cz_s * wf)
 	}
 
 	let i: u64 = 0u64
@@ -902,24 +1050,28 @@ pub fn camera.step_brain(
 			ecs.vec_swap_remove_drop(mut brain.impulses, i)
 			continue
 		}
-		let osc = std.f32.cos(imp.phase).to_f64()
 		let str64 = imp.strength.to_f64()
-		sx = sx + imp.dir_x.to_f64() * str64 * osc
-		sy = sy + imp.dir_y.to_f64() * str64 * osc
-		sz = sz + imp.dir_z.to_f64() * str64 * osc
-		let next_str = if step > 0.0f32 {
-			imp.strength * std.f32.exp(-imp.decay * step)
+		sx = sx + imp.dir_x.to_f64() * str64
+		sy = sy + imp.dir_y.to_f64() * str64
+		sz = sz + imp.dir_z.to_f64() * str64
+		let sp = impulse_spring(imp.decay, imp.bounce)
+		let next_pose = if step > 0.0f32 {
+			motion.sample(sp, imp.strength, imp.velocity, 0.0f32, step)
 		} else {
-			imp.strength
+			motion.Pose { x: imp.strength, v: imp.velocity }
 		}
-		let next_phase = imp.phase + step * 35.0f32
-		if !std.f32.is_finite(next_str) || !std.f32.is_finite(next_phase) || next_str <= 0.0005f32 {
+		let settle_eps = 0.0005f32
+		let settled = std.f32.abs(next_pose.x) <= settle_eps
+			&& std.f32.abs(next_pose.v) <= settle_eps * motion.omega(sp)
+		if !std.f32.is_finite(next_pose.x) || !std.f32.is_finite(next_pose.v) || settled {
 			ecs.vec_swap_remove_drop(mut brain.impulses, i)
 		} else {
 			brain.impulses[i] = camera.CameraImpulse {
-				strength: next_str,
+				strength: next_pose.x,
+				velocity: next_pose.v,
 				decay: imp.decay,
-				phase: next_phase,
+				bounce: imp.bounce,
+				id: imp.id,
 				dir_x: imp.dir_x,
 				dir_y: imp.dir_y,
 				dir_z: imp.dir_z,
