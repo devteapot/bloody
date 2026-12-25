@@ -803,10 +803,12 @@ def damped_spring_chain(
 ) -> list[list[tuple[float, float]]] | tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
     """Forward-integrates a damped spring chain across non-looping frames.
 
-    Starts frame 0 from `initial_pose` if provided, or from the gravity-aligned rest pose
-    hanging from `anchors[0]` (clamped by `max_bend_deg` and `floor_y` when set). For each
-    subsequent frame, interpolates the anchor across `substeps` substeps and steps the spring
-    chain forward. Pass `return_vel=True` to return `(poses, velocities)`.
+    Starts frame 0 from `initial_pose` if provided, projecting each segment from `anchors[0]`
+    through the exact segment-length, `max_bend_deg`, and `floor_y` clamps, or from the
+    gravity-aligned rest pose hanging from `anchors[0]` (clamped by `max_bend_deg` and
+    `floor_y` when set). For each subsequent frame, interpolates the anchor across `substeps`
+    substeps and steps the spring chain forward. Pass `return_vel=True` to return
+    `(poses, velocities)`.
     """
     max_bend_rad, floor_y_f = _validate_spring_clamps(max_bend_deg, floor_y)
     n_frames = len(anchors)
@@ -821,8 +823,16 @@ def damped_spring_chain(
     if initial_pose is not None:
         if len(initial_pose) != m + 1:
             raise ValueError(f"initial_pose must have {m + 1} points, got {len(initial_pose)}")
-        pos = [(float(p[0]), float(p[1])) for p in initial_pose]
-        pos[0] = (ax0, ay0)
+        raw_pos = [(float(p[0]), float(p[1])) for p in initial_pose]
+        pos = [(ax0, ay0)]
+        for idx, length in enumerate(lengths, start=1):
+            vx = raw_pos[idx][0] - pos[idx - 1][0]
+            vy = raw_pos[idx][1] - pos[idx - 1][1]
+            seg_len = float(length)
+            nx, ny = _clamp_chain_segment(
+                pos, idx, vx, vy, seg_len, dx0, dy0, max_bend_rad, floor_y_f
+            )
+            pos.append((nx, ny))
     else:
         pos = [(ax0, ay0)]
         for idx, length in enumerate(lengths, start=1):
@@ -908,6 +918,8 @@ def scalar_spring(
     substeps: int = 6,
     min_value: float | Sequence[float] | None = None,
     max_value: float | Sequence[float] | None = None,
+    tol: float = 1e-4,
+    max_warmup_cycles: int = 128,
     return_vel: Literal[False] = False,
 ) -> list[float]: ...
 
@@ -926,6 +938,8 @@ def scalar_spring(
     substeps: int = 6,
     min_value: float | Sequence[float] | None = None,
     max_value: float | Sequence[float] | None = None,
+    tol: float = 1e-4,
+    max_warmup_cycles: int = 128,
     *,
     return_vel: Literal[True],
 ) -> tuple[list[float], list[float]]: ...
@@ -944,14 +958,19 @@ def scalar_spring(
     substeps: int = 6,
     min_value: float | Sequence[float] | None = None,
     max_value: float | Sequence[float] | None = None,
+    tol: float = 1e-4,
+    max_warmup_cycles: int = 128,
     return_vel: bool = False,
 ) -> list[float] | tuple[list[float], list[float]]:
     """Integrates a 1D damped spring following `targets` for secondary motion (bobs, squash lag).
 
     Uses unconditionally A-stable 2nd-order Crank-Nicolson (trapezoidal) integration.
     `targets` may be a sequence of per-frame target values or a callable `fn(phase)` taking
-    normalized phase in `[0, 1)` (requiring `n_frames`). Set `loop=True` to warm up over
-    `warmup_cycles` periods so frame `n_frames - 1` wraps smoothly back to frame `0`.
+    normalized phase in `[0, 1)` (requiring `n_frames`). Set `loop=True` to warm up over at
+    least `warmup_cycles` periods so frame `n_frames - 1` wraps smoothly back to frame `0`;
+    when `max_warmup_cycles > warmup_cycles` and `tol > 0.0`, continues warming up up to
+    `max_warmup_cycles` periods until both position drift and period-scaled velocity drift
+    across a full period are `<= tol`.
 
     `dt` may be a positive float or a sequence of per-frame positive floats. When `dt` is a
     sequence, its length must equal `n_frames` when `loop=True`, or equal `n_frames` or
@@ -973,6 +992,15 @@ def scalar_spring(
         raise ValueError(f"stiffness must be finite and >= 0, got {stiffness}")
     if not math.isfinite(damping_f) or damping_f < 0.0:
         raise ValueError(f"damping must be finite and >= 0, got {damping}")
+    warmup_i = int(warmup_cycles)
+    if warmup_i < 0:
+        raise ValueError(f"warmup_cycles must be >= 0, got {warmup_cycles}")
+    max_warmup_i = int(max_warmup_cycles)
+    if max_warmup_i < 0:
+        raise ValueError(f"max_warmup_cycles must be >= 0, got {max_warmup_cycles}")
+    tol_f = float(tol)
+    if not math.isfinite(tol_f) or tol_f < 0.0:
+        raise ValueError(f"tol must be finite and >= 0, got {tol}")
 
     is_callable = callable(targets)
     if is_callable:
@@ -1120,7 +1148,7 @@ def scalar_spring(
             _bound_at(max_seq, max_scalar, max_is_seq, 0, 0.0),
         )
         v = float(initial_vel)
-        warmup_i = max(0, int(warmup_cycles))
+        period_dur = sum(dt_seq) if dt_is_seq else dt_scalar * count
 
         def _run_scalar_period(record: bool) -> tuple[list[float], list[float]]:
             nonlocal x, v
@@ -1149,8 +1177,13 @@ def scalar_spring(
                     x, v = _step(x, v, cached_targets[s_cur], cached_targets[s_next], h, lo, hi)
             return rec, rec_vel
 
-        for _ in range(warmup_i):
+        cycle_limit = max(warmup_i, max_warmup_i) if tol_f > 0.0 else warmup_i
+        for cycle in range(cycle_limit):
+            start_x, start_v = x, v
             _run_scalar_period(record=False)
+            if cycle + 1 >= warmup_i and max_warmup_i > warmup_i and tol_f > 0.0:
+                if abs(x - start_x) <= tol_f and abs(v - start_v) * period_dur <= tol_f:
+                    break
         recorded, recorded_vel = _run_scalar_period(record=True)
         if return_vel:
             return recorded, recorded_vel

@@ -1203,6 +1203,178 @@ class TestSpriteSdkHelpers(unittest.TestCase):
         self.assertLess(err_with_vel, 0.25)
         self.assertLess(err_with_vel * 5.0, err_zero_vel)
 
+    def test_scalar_spring_loop_auto_convergence_and_validation(self) -> None:
+        targets = [0.0, -4.0, 0.0, 4.0]
+        dt = 0.15
+        stiffness = 120.0
+        damping = 0.5
+        period_dur = dt * len(targets)
+
+        vals, vels = bs.scalar_spring(
+            targets,
+            dt=dt,
+            stiffness=stiffness,
+            damping=damping,
+            loop=True,
+            return_vel=True,
+        )
+        next_vals, next_vels = bs.scalar_spring(
+            [*targets, targets[0]],
+            dt=dt,
+            stiffness=stiffness,
+            damping=damping,
+            loop=False,
+            initial_value=vals[0],
+            initial_vel=vels[0],
+            return_vel=True,
+        )
+        self.assertLessEqual(abs(next_vals[-1] - vals[0]), 1e-4)
+        self.assertLessEqual(abs(next_vels[-1] - vels[0]) * period_dur, 1e-4)
+
+        # Fixed 8 warmup cycles without auto-convergence fails to settle this lightly damped spring.
+        fixed_vals, fixed_vels = bs.scalar_spring(
+            targets,
+            dt=dt,
+            stiffness=stiffness,
+            damping=damping,
+            loop=True,
+            warmup_cycles=8,
+            max_warmup_cycles=8,
+            tol=0.0,
+            return_vel=True,
+        )
+        fixed_next, _ = bs.scalar_spring(
+            [*targets, targets[0]],
+            dt=dt,
+            stiffness=stiffness,
+            damping=damping,
+            loop=False,
+            initial_value=fixed_vals[0],
+            initial_vel=fixed_vels[0],
+            return_vel=True,
+        )
+        self.assertGreater(abs(fixed_next[-1] - fixed_vals[0]), 0.05)
+
+        # Sequence dt also auto-converges across one extra period.
+        dt_seq = [0.12, 0.18, 0.12, 0.18]
+        seq_vals, seq_vels = bs.scalar_spring(
+            targets,
+            dt=dt_seq,
+            stiffness=stiffness,
+            damping=damping,
+            loop=True,
+            return_vel=True,
+        )
+        seq_next_vals, seq_next_vels = bs.scalar_spring(
+            [*targets, targets[0]],
+            dt=dt_seq,
+            stiffness=stiffness,
+            damping=damping,
+            loop=False,
+            initial_value=seq_vals[0],
+            initial_vel=seq_vels[0],
+            return_vel=True,
+        )
+        self.assertLessEqual(abs(seq_next_vals[-1] - seq_vals[0]), 1e-3)
+        self.assertLessEqual(abs(seq_next_vels[-1] - seq_vels[0]) * sum(dt_seq), 1e-3)
+
+        # Parameter validation for warmup_cycles, max_warmup_cycles, and tol.
+        with self.assertRaises(ValueError):
+            bs.scalar_spring(targets, loop=True, warmup_cycles=-1)
+        with self.assertRaises(ValueError):
+            bs.scalar_spring(targets, loop=True, max_warmup_cycles=-1)
+        for bad_tol in (-1e-4, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                bs.scalar_spring(targets, loop=True, tol=bad_tol)
+
+    def test_damped_spring_chain_initial_pose_frame0_lengths_and_clamps(self) -> None:
+        lengths = [10.0, 12.0, 14.0]
+        gravity = (0.0, 220.0)
+        dx0, dy0 = 0.0, 1.0
+
+        def _assert_segment_lengths(pose: list[tuple[float, float]]) -> None:
+            for i in range(1, len(pose)):
+                seg_len = math.hypot(pose[i][0] - pose[i - 1][0], pose[i][1] - pose[i - 1][1])
+                self.assertAlmostEqual(seg_len, lengths[i - 1], delta=1e-6)
+
+        def _max_bend(pose: list[tuple[float, float]]) -> float:
+            worst = 0.0
+            for i in range(1, len(pose)):
+                sx = pose[i][0] - pose[i - 1][0]
+                sy = pose[i][1] - pose[i - 1][1]
+                slen = math.hypot(sx, sy)
+                dir_x, dir_y = sx / slen, sy / slen
+                if i == 1:
+                    ref_x, ref_y = dx0, dy0
+                else:
+                    px = pose[i - 1][0] - pose[i - 2][0]
+                    py = pose[i - 1][1] - pose[i - 2][1]
+                    plen = math.hypot(px, py)
+                    ref_x, ref_y = px / plen, py / plen
+                delta = abs(
+                    math.degrees(
+                        math.atan2(ref_x * dir_y - ref_y * dir_x, ref_x * dir_x + ref_y * dir_y)
+                    )
+                )
+                worst = max(worst, delta)
+            return worst
+
+        # Shifted initial_pose far from anchors[0] with sharp bends and floor violation.
+        shifted_pose = [(0.0, 0.0), (15.0, -20.0), (-30.0, 90.0), (120.0, 150.0)]
+
+        # Check exact segment lengths and max_bend_deg on frame 0 when floor is below chain.
+        bend_chain = bs.damped_spring_chain(
+            anchors=[(50.0, 20.0), (54.0, 20.0)],
+            lengths=lengths,
+            dt=0.08,
+            gravity=gravity,
+            initial_pose=shifted_pose,
+            max_bend_deg=25.0,
+            floor_y=100.0,
+        )
+        self.assertEqual(bend_chain[0][0], (50.0, 20.0))
+        _assert_segment_lengths(bend_chain[0])
+        self.assertLessEqual(_max_bend(bend_chain[0]), 25.0 + 1e-6)
+        self.assertTrue(all(pt[1] <= 100.0 + 1e-6 for pt in bend_chain[0]))
+
+        # Check exact segment lengths and floor_y clamp on frame 0 when anchor is close to floor.
+        floor_y = 58.0
+        floor_chain = bs.damped_spring_chain(
+            anchors=[(50.0, 42.0), (54.0, 42.0)],
+            lengths=lengths,
+            dt=0.08,
+            gravity=gravity,
+            initial_pose=shifted_pose,
+            max_bend_deg=25.0,
+            floor_y=floor_y,
+        )
+        self.assertEqual(floor_chain[0][0], (50.0, 42.0))
+        _assert_segment_lengths(floor_chain[0])
+        self.assertTrue(all(pt[1] <= floor_y + 1e-6 for pt in floor_chain[0]))
+
+        # An already-valid initial_pose starting at anchors[0] is preserved unchanged on frame 0.
+        a0 = (50.0, 20.0)
+        ang1 = math.radians(90.0 - 10.0)  # 10 deg from +Y
+        ang2 = math.radians(90.0 + 5.0)   # 15 deg bend from seg 1
+        ang3 = math.radians(90.0 - 5.0)   # 10 deg bend from seg 2
+        p1 = (a0[0] + math.cos(ang1) * lengths[0], a0[1] + math.sin(ang1) * lengths[0])
+        p2 = (p1[0] + math.cos(ang2) * lengths[1], p1[1] + math.sin(ang2) * lengths[1])
+        p3 = (p2[0] + math.cos(ang3) * lengths[2], p2[1] + math.sin(ang3) * lengths[2])
+        valid_pose = [a0, p1, p2, p3]
+
+        preserved = bs.damped_spring_chain(
+            anchors=[a0, (55.0, 20.0)],
+            lengths=lengths,
+            dt=0.08,
+            gravity=gravity,
+            initial_pose=valid_pose,
+            max_bend_deg=25.0,
+            floor_y=100.0,
+        )
+        for got, exp in zip(preserved[0], valid_pose):
+            self.assertAlmostEqual(got[0], exp[0], places=12)
+            self.assertAlmostEqual(got[1], exp[1], places=12)
+
     def test_validate_and_build_forward_v8_cli_flags(self) -> None:
         sp = bs.Sprite("cli_flags", 32, 32, (16.0, 28.0))
         sp.clip("idle").frame(100)
