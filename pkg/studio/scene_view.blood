@@ -1,0 +1,405 @@
+namespace studio;
+
+// ---------------------------------------------------------------------------
+// What Studio shows of the scenes: the outliner tree, the selection, the rows with their drafts, and a gizmo drag.
+// Nothing here talks to the server or needs a window. `studio.Session` fills these values.
+// ---------------------------------------------------------------------------
+
+/// The selected entity. It is never a position in a list, so it stays the same when the lists change.
+@derive(std.Eq, std.Show)
+pub enum studio.Selection {
+	None
+	InScene { scene: str, id: str }
+	/// An entity of the shown world that has no scene ID. The handle is valid only in that world.
+	Live { entity: ecs.Entity }
+}
+
+/// Returns the name that messages use for the entity.
+pub fn studio.Selection.label(sel: studio.Selection) -> str {
+	match sel {
+		.None => "No selection",
+		.InScene { scene, id } => "${scene}/${id}",
+		.Live { entity } => "Entity ${entity.index}",
+	}
+}
+
+/// One line of the outliner. A heading has the selection `None`.
+@derive(std.Eq, std.Show)
+pub struct studio.TreeRow {
+	pub selection: studio.Selection
+	/// The scene of the entity or the heading. It is empty for entities without a scene ID.
+	pub scene: str
+	pub label: str
+	pub depth: u32
+}
+
+/// Text that the user has typed for one row and not applied yet.
+@derive(std.Eq, std.Show)
+pub struct studio.Draft {
+	pub of: studio.Selection
+	pub table: str
+	/// The row from which the draft started, or `.None` if the entity had no such row.
+	pub before: Option<str>
+	pub text: str
+}
+
+/// A gizmo drag. Studio shows the moved row itself and sends one request when the pointer is released.
+@derive(std.Eq, std.Show)
+pub struct studio.Drag {
+	pub of: studio.Selection
+	pub table: str
+	/// The row that Studio showed when the drag started.
+	pub before: str
+	/// `translate`, `rotate` or `scale`.
+	pub mode: str
+	pub axis: u32
+	pub start_x: f32
+	pub start_y: f32
+	pub dx: f64 = 0.0
+	pub dy: f64 = 0.0
+	pub dz: f64 = 0.0
+	/// The request is on its way, so the moved row stays on screen until the answer arrives.
+	pub is_sent: bool = false
+}
+
+/// The row as the drag has moved it.
+pub fn studio.Drag.moved(drag: studio.Drag) -> str {
+	agent.moved_row(drag.before, drag.mode, drag.dx, drag.dy, drag.dz) ?? drag.before
+}
+
+/// How far one pixel of a drag moves an entity.
+priv const GIZMO_UNITS_PER_PX: f64 = 0.02
+
+/// The server has scenes. A host that serves one world without scenes reports a `world_seq` of 0.
+pub fn studio.has_scenes(st: studio.State) -> bool {
+	st.status.world_seq > 0u64
+}
+
+/// Reports whether a request that changes the selected entity can succeed.
+pub fn studio.can_edit(st: studio.State) -> bool {
+	st.connected && match st.selection {
+		.None => false,
+		.InScene { .. } => !st.status.held,
+		.Live { .. } => st.status.playing || !studio.has_scenes(st),
+	}
+}
+
+/// Finds the handle of `sel` in the world that is shown now.
+pub fn studio.handle_of(st: studio.State, sel: studio.Selection) -> Option<ecs.Entity> {
+	match sel {
+		.None => .None,
+		.Live { entity } => .Some(entity),
+		.InScene { scene, id } => {
+			if st.listing.world_seq != st.status.world_seq { return .None }
+			find_listed(st.listing, scene, id)?.entity
+		}
+	}
+}
+
+priv fn find_listed(listing: agent_native.SceneListing, name: str, id: str) -> Option<agent_native.ListedEntity> {
+	for listed in listing.scenes {
+		if listed.name != name { continue }
+		for item in listed.entities {
+			if item.id == id { return .Some(item.clone()) }
+		}
+	}
+	.None
+}
+
+/// The scene that a new entity goes to: the picked one, or the only one.
+pub fn studio.spawn_scene(st: studio.State) -> Option<str> {
+	for listed in st.listing.scenes {
+		if listed.name == st.target_scene { return .Some(listed.name.clone()) }
+	}
+	if st.listing.scenes.len() == 1u64 { .Some(st.listing.scenes[0].name.clone()) } else { .None }
+}
+
+/// Reports whether the inspector shows rows of the running world.
+pub fn studio.shows_world_rows(st: studio.State) -> bool {
+	st.active_workspace == studio.WS_SCENE && match st.selection {
+		.None => false,
+		.InScene { .. } => st.status.playing,
+		.Live { .. } => true,
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Outliner
+// ---------------------------------------------------------------------------
+
+priv struct TreeNode {
+	selection: studio.Selection
+	scene: str
+	label: str
+	children: Vec<u64>
+	is_child: bool
+	is_placed: bool
+}
+
+/// Orders the scenes with their entities, and then the entities of the shown world that have no scene ID.
+/// A child is below its parent if both belong to the same scene, or if neither belongs to one.
+pub fn studio.build_tree(
+	listing: agent_native.SceneListing,
+	entities: Vec<ecs.Entity>,
+	links: Vec<agent.HierarchyLink>,
+) -> Vec<studio.TreeRow> {
+	let nodes: Vec<TreeNode> = []
+	let by_handle = Map.new<ecs.Entity, u64>()
+	for listed in listing.scenes {
+		for item in listed.entities {
+			if item.entity is .Some(e) { by_handle.insert(e, nodes.len()) }
+			nodes.push(TreeNode {
+				selection: studio.Selection.InScene { scene: listed.name.clone(), id: item.id.clone() },
+				scene: listed.name.clone(),
+				label: item.id.clone(),
+				children: [],
+				is_child: false,
+				is_placed: false,
+			})
+		}
+	}
+	let first_live = nodes.len()
+	for e in entities {
+		if by_handle.contains(e) { continue }
+		by_handle.insert(e, nodes.len())
+		nodes.push(TreeNode {
+			selection: studio.Selection.Live { entity: e },
+			scene: "",
+			label: "Entity ${e.index}",
+			children: [],
+			is_child: false,
+			is_placed: false,
+		})
+	}
+	for link in links {
+		if by_handle.lookup(link.child) is .Some(child) && by_handle.lookup(link.parent) is .Some(parent) {
+			if nodes[child].scene == nodes[parent].scene && !nodes[child].is_child {
+				nodes[child].is_child = true
+				nodes[parent].children.push(child)
+			}
+		}
+	}
+	let out: Vec<studio.TreeRow> = []
+	let at: u64 = 0u64
+	for listed in listing.scenes {
+		out.push(studio.TreeRow { selection: .None, scene: listed.name.clone(), label: listed.name.clone(), depth: 0u32 })
+		place_nodes(mut nodes, at, at + listed.entities.len(), mut out)
+		at += listed.entities.len()
+	}
+	if first_live < nodes.len() && !listing.scenes.is_empty() {
+		out.push(studio.TreeRow { selection: .None, scene: "", label: "Not in a scene", depth: 0u32 })
+	}
+	place_nodes(mut nodes, first_live, nodes.len(), mut out)
+	out
+}
+
+priv fn place_nodes(mut nodes: Vec<TreeNode>, from: u64, to: u64, mut out: Vec<studio.TreeRow>) {
+	for i in from..to {
+		if !nodes[i].is_child { place_node(mut nodes, i, 0u32, mut out) }
+	}
+	// Entities that are only children of each other have no root.
+	for i in from..to {
+		place_node(mut nodes, i, 0u32, mut out)
+	}
+}
+
+priv fn place_node(mut nodes: Vec<TreeNode>, at: u64, depth: u32, mut out: Vec<studio.TreeRow>) {
+	if nodes[at].is_placed { return () }
+	nodes[at].is_placed = true
+	out.push(studio.TreeRow { selection: nodes[at].selection.clone(), scene: nodes[at].scene.clone(), label: nodes[at].label.clone(), depth: depth })
+	for child in nodes[at].children.clone() {
+		place_node(mut nodes, child, depth + 1u32, mut out)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Rows and drafts
+// ---------------------------------------------------------------------------
+
+priv fn find_row(rows: Vec<scene.Row>, table: str) -> Option<str> {
+	for row in rows {
+		if row.table == table { return .Some(row.json.clone()) }
+	}
+	.None
+}
+
+/// The row of `table` that Studio shows for the selected entity, with the movement of a drag.
+pub fn studio.shown_row(st: studio.State, table: str) -> Option<str> {
+	if st.drag is .Some(drag) {
+		if drag.table == table { return .Some(drag.moved()) }
+	}
+	find_row(st.rows, table)
+}
+
+priv fn draft_index(st: studio.State, of: studio.Selection, table: str) -> Option<u64> {
+	for i in 0..st.drafts.len() {
+		if st.drafts[i].table == table && st.drafts[i].of == of { return .Some(i) }
+	}
+	.None
+}
+
+/// The draft for the row that the text field edits.
+pub fn studio.current_draft(st: studio.State) -> Option<studio.Draft> {
+	.Some(st.drafts[draft_index(st, st.selection, st.selected_table)?].clone())
+}
+
+/// The row changed after the user started to type.
+pub fn studio.is_draft_stale(st: studio.State, draft: studio.Draft) -> bool {
+	st.rows_of == draft.of && find_row(st.rows, draft.table) != draft.before
+}
+
+/// The text field holds the draft, or the row while there is no draft.
+pub fn studio.field_text(st: studio.State) -> str {
+	if studio.current_draft(st) is .Some(draft) { return draft.text }
+	studio.shown_row(st, st.selected_table) ?? ""
+}
+
+/// Takes the text that the user typed. A text that equals the row is no draft.
+pub fn studio.type_text(mut st: studio.State, text: str) {
+	if st.selection == studio.Selection.None || st.selected_table.is_empty() { return () }
+	let row = find_row(st.rows, st.selected_table)
+	let is_same = row is .Some(json) && json == text
+	if draft_index(st, st.selection, st.selected_table) is .Some(at) {
+		st.drafts[at].text = text.clone()
+		if is_same { studio.discard_draft(mut st) }
+	} else if !is_same {
+		st.drafts.push(studio.Draft { of: st.selection.clone(), table: st.selected_table.clone(), before: row, text: text.clone() })
+	}
+}
+
+pub fn studio.discard_draft(mut st: studio.State) {
+	st.drafts = [d.clone() for d in st.drafts if d.of != st.selection || d.table != st.selected_table]
+	pick_table(mut st)
+}
+
+/// Keeps the chosen table while it has a row or a draft, and otherwise takes the first row.
+priv fn pick_table(mut st: studio.State) {
+	if find_row(st.rows, st.selected_table).is_some() || studio.current_draft(st).is_some() { return () }
+	st.selected_table = if st.rows.is_empty() { "" } else { st.rows[0].table.clone() }
+}
+
+/// The tables of the schema in which the selected entity has no row.
+pub fn studio.addable_tables(st: studio.State) -> Vec<str> {
+	[t.name.clone() for t in st.schema.tables if find_row(st.rows, t.name).is_none()]
+}
+
+/// Shows `json` as the row of `table` until the rows are loaded again.
+priv fn put_row(mut st: studio.State, table: str, json: str) {
+	for i in 0..st.rows.len() {
+		if st.rows[i].table == table {
+			st.rows[i].json = json.clone()
+			return ()
+		}
+	}
+	st.rows.push(scene.Row { table: table.clone(), json: json.clone() })
+}
+
+/// Shows the accepted changes of an edit at once, so that no row jumps back until the rows are loaded again.
+priv fn show_deltas(mut st: studio.State, deltas: Vec<scene.Delta>) {
+	for delta in deltas {
+		let .Some(table) = delta.table else { continue }
+		if st.rows_of != (studio.Selection.InScene { scene: delta.scene.clone(), id: delta.id.clone() }) { continue }
+		if delta.after is .Some(after) {
+			put_row(mut st, table, after)
+		} else {
+			st.rows = [r.clone() for r in st.rows if r.table != table]
+		}
+	}
+	pick_table(mut st)
+}
+
+// ---------------------------------------------------------------------------
+// Gizmo
+// ---------------------------------------------------------------------------
+
+/// Starts a drag of the selected entity along `axis`.
+pub fn studio.start_drag(mut st: studio.State, axis: u32, x: f32, y: f32) {
+	if st.drag.is_some() || st.gizmo.mode == editor.GizmoMode.Select { return () }
+	if !studio.can_edit(st) {
+		if st.selection != studio.Selection.None { note(mut st, "${st.selection.label()} cannot be moved now.") }
+		return ()
+	}
+	for row in st.rows {
+		if !agent.is_transform_row(row.table, row.json) { continue }
+		st.drag = .Some(studio.Drag {
+			of: st.selection.clone(),
+			table: row.table.clone(),
+			before: row.json.clone(),
+			mode: match st.gizmo.mode { .Rotate => "rotate", .Scale => "scale", _ => "translate" },
+			axis: axis,
+			start_x: x,
+			start_y: y,
+		})
+		st.gizmo.active_axis = axis
+		st.gizmo.hovered_axis = axis
+		return ()
+	}
+	note(mut st, "${st.selection.label()} has no position.")
+}
+
+/// Moves the drag to the pointer. The distance counts from the start of the drag, so no rounding adds up.
+pub fn studio.move_drag(mut st: studio.State, x: f32, y: f32) {
+	if st.drag is .Some(drag) {
+		if drag.is_sent { return () }
+		let (dx, dy, dz) = editor.gizmo_drag_delta(drag.axis, x.to_f64() - drag.start_x.to_f64(), y.to_f64() - drag.start_y.to_f64(), GIZMO_UNITS_PER_PX)
+		st.drag = .Some(studio.Drag { dx: dx, dy: dy, dz: dz, ..drag.clone() })
+	}
+}
+
+/// The gizmo at the place to which the drag has moved it.
+pub fn studio.shown_gizmo(st: studio.State) -> editor.ViewportGizmo {
+	let g = st.gizmo
+	if st.drag is .Some(drag) {
+		if drag.mode != "translate" { return g }
+		// The Z axis runs diagonally on the screen, as in `editor.gizmo_drag_delta`.
+		g.origin_x += ((drag.dx - drag.dz * 0.82) / GIZMO_UNITS_PER_PX).to_f32()
+		g.origin_y += ((drag.dz * 0.57 - drag.dy) / GIZMO_UNITS_PER_PX).to_f32()
+	}
+	g
+}
+
+/// Ends the drag without a change.
+pub fn studio.cancel_drag(mut st: studio.State) {
+	st.drag = .None
+	st.gizmo.active_axis = editor.GIZMO_AXIS_NONE
+}
+
+// ---------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------
+
+/// Tells the user something. It stays on screen until the user dismisses it or does the next thing.
+priv fn note(mut st: studio.State, text: str) {
+	if !st.notices.contains(text) { st.notices.push(text.clone()) }
+	st.console_lines.push(text.clone())
+}
+
+/// What the user must know about the state of the server. These lines stay until the state changes.
+pub fn studio.warnings(st: studio.State) -> Vec<str> {
+	let out: Vec<str> = []
+	if !st.connected {
+		out.push("Studio has no connection to ${st.endpoint} and tries to open one.")
+		return out
+	}
+	if st.status.held {
+		out.push("Editing is off while another program changes the scene files.")
+	}
+	if st.status.files_newer {
+		out.push("The scene files have changed since Play started.")
+	}
+	if !st.status.problems.is_empty() {
+		out.push("The scene files do not load. The scenes show what they held before.")
+		for p in st.status.problems {
+			out.push(p.line(st.status.scenes_dir))
+		}
+	}
+	out
+}
+
+/// `Stopped`, `Playing`, `Playing live` or `Paused`. A host without scenes always plays.
+pub fn studio.play_label(st: studio.State) -> str {
+	if studio.has_scenes(st) && !st.status.playing { "Stopped" }
+	else if st.status.paused { "Paused" }
+	else if st.status.live { "Playing live" }
+	else { "Playing" }
+}

@@ -103,12 +103,14 @@ blood build wasm_smoke --release --target wasm32-unknown-unknown --emit cdylib -
 node pkg/platform_wasm/web/verify_webgpu_abi.mjs /tmp/wasm_smoke.wasm
 ```
 
-4. Launch Bloody Studio standalone or attach it over live TCP JSON-RPC:
+4. Build Bloody Studio and write a picture of it with a demo world:
 
 ```sh
 blood build studio.main -o /tmp/bloody_studio
 /tmp/bloody_studio demo /tmp/studio_pbr.png
 ```
+
+[Studio](#studio) describes how to edit the scenes of a game with it.
 
 ## Scene files
 
@@ -200,6 +202,30 @@ blood build inspect_cli.main -o /tmp/inspect_cli
 `wait` blocks until one of the listed keys changes, prints the result of `events.next`, and exits with 0. If the connection ends first, it exits with 1. It waits for changes from the moment it starts. To miss nothing between two calls, pass the numbers from the last result, for example `wait scenes play --since 14 --instance 9f86d081884c7d65`.
 
 A game gets the `serve` command from `agent_native.serve`, which needs an `agent_native.Game` implementation that hands out the app's world. See `games/arena3d/main.blood`. The caller also provides a `hot_reload.FileWatcher`: `hot_reload_native.FileWatcher.Native` to watch the scene files, or `hot_reload.FileWatcher.Null` to load changes only when a client runs into them.
+
+### Studio
+
+Start `serve`, and attach Studio to its port:
+
+```sh
+/tmp/arena3d serve --port 7777
+/tmp/bloody_studio attach 7777
+```
+
+To work together, run the `attach` command once for each person. Studio connects to 127.0.0.1. Agents can use `inspect_cli` on the same server at the same time. Each Studio shows the edits of the others, and its own selection and typed text stay. Each Studio has its own undo history. With `--out <file.png>`, `attach` opens no window. It writes a picture of Studio with the first entity selected, and exits.
+
+The outliner lists the scenes with their entities, and below them the entities of the game that belong to no scene.
+
+- **Edit.** An entity in a scene is always changed in its file, also while the game plays. The inspector shows the rows of the file and, while the game plays, the rows of the running game below them. The rows of the running game are read only. An entity without a scene can be changed only while the game plays, and Stop discards the change.
+- **Apply and Discard.** Text that you type into a row is a draft until you click Apply. If somebody else changes the row, the draft stays and Studio tells you. The server then refuses the draft, because it started from an older row. Click Discard to see the new row.
+- **Gizmo.** Q, W, E, and R choose Select, Move, Rotate, and Scale. A drag is one edit, which Studio sends when you release the button. Escape cancels the drag.
+- **Spawn and Delete.** A new entity goes to the scene of the selected entity. Click the name of a scene to pick another one. Deleting an entity also deletes its children.
+- **Undo and Redo.** They take back your own edits. If somebody has changed the entity since then, the server refuses and Studio names the entity.
+- **Play, Play live, Stop, Pause, and Step.** All Studios share one game, and the status bar shows its state. With Play live, scene edits also reach the running game.
+
+Below the top bar, Studio shows why the server refused a request, that the scene files have changed since Play started, that another program holds the scenes, and the problems of files that do not load. If the connection ends, Studio opens it again and loads everything. The undo history of the old connection is gone then.
+
+A host that serves one world without scenes, such as the modeler, has no Play, Stop, Undo, or Redo. Studio changes its entities directly in the running world.
 
 ## Documentation
 

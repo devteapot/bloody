@@ -6,6 +6,7 @@ namespace studio;
 // Modes:
 //   demo <out.png> [--workspace scene|animation|models|textures|assets|plugin:<id>] [--assets-dir <dir>]
 //   attach <port> [--viewport <png>] [--out <png>] [--2d] [--workspace ...] [--assets-dir <dir>]
+// `studio.Session` talks to the server. Several Studios can attach to one server.
 // ---------------------------------------------------------------------------
 
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
@@ -320,22 +321,18 @@ priv fn media_kind_to_asset_cat(kind: assets.MediaKind) -> u32 {
 	}
 }
 
+/// Shows the media of the server next to the local files. Items that the server no longer has go away.
 priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalog) {
-	for ci in 0u64..cat.entries.len() {
-		let entry = cat.entries[ci]
-		let exists = for ei in 0u64..st.assets_ws.items.len() {
-			if st.assets_ws.items[ei].path == entry.path && !entry.path.is_empty() {
-				break true
-			}
-			if st.assets_ws.items[ei].name == entry.name {
-				break true
-			}
-		} else {
-			false
-		}
-		if exists { continue }
-		let cat_id = media_kind_to_asset_cat(entry.kind)
-		let metric = if entry.width > 0u32 && entry.height > 0u32 {
+	let selected = match st.assets_ws.items.get_cloned(st.assets_ws.selected_item) {
+		.Some(item) => (item.name, item.path)
+		.None => ("", "")
+	}
+	let old_items = std.mem.take(mut st.assets_ws.items)
+	st.assets_ws.items = [item.clone() for item in old_items if !item.is_remote]
+	for entry in cat.entries {
+		if st.assets_ws.items.any({ item => item.name == entry.name || (!entry.path.is_empty() && item.path == entry.path) }) { continue }
+		let category = media_kind_to_asset_cat(entry.kind)
+		let metrics = if entry.width > 0u32 && entry.height > 0u32 {
 			"${entry.width}x${entry.height}"
 		} else if entry.sample_rate > 0u32 {
 			"${entry.sample_rate / 1000u32}kHz"
@@ -347,143 +344,91 @@ priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalo
 			"${entry.byte_size}B"
 		}
 		let ref_idx: u64 = 0u64
-		if cat_id == studio.ASSET_CAT_AUDIO && !entry.waveform_peaks.is_empty() {
-			ref_idx = st.assets_ws.audio_clips.len()
-			let sr = if entry.sample_rate > 0u32 { entry.sample_rate } else { 48000u32 }
-			let ch = if entry.channels > 0u16 { entry.channels } else { 1u16 }
-			let max_p = 0.0f32
-			for pi in 0u64..entry.waveform_peaks.len() {
-				if entry.waveform_peaks[pi] > max_p { max_p = entry.waveform_peaks[pi] }
-			}
-			st.assets_ws.audio_clips.push(studio.AudioAssetData {
+		if category == studio.ASSET_CAT_AUDIO && !entry.waveform_peaks.is_empty() {
+			let peak = 0.0f32
+			for p in entry.waveform_peaks { peak = std.f32.max(peak, p) }
+			let audio = studio.AudioAssetData {
 				name: entry.name.clone(),
-				clip: assets.AudioClipData { sample_rate: sr, channels: ch, samples: [] },
+				clip: assets.AudioClipData {
+					sample_rate: if entry.sample_rate > 0u32 { entry.sample_rate } else { 48000u32 },
+					channels: if entry.channels > 0u16 { entry.channels } else { 1u16 },
+					samples: [],
+				},
 				peaks: entry.waveform_peaks.clone(),
 				duration_sec: if entry.duration_s > 0.0f32 { entry.duration_s } else { 1.0f32 },
-				peak_amp: max_p,
-			})
+				peak_amp: peak,
+			}
+			// The other items hold positions in this list, so a clip keeps its place.
+			ref_idx = st.assets_ws.audio_clips.len()
+			for item in old_items {
+				if item.is_remote && item.category == category && item.name == entry.name { ref_idx = item.ref_idx }
+			}
+			if ref_idx < st.assets_ws.audio_clips.len() { st.assets_ws.audio_clips[ref_idx] = move audio } else { st.assets_ws.audio_clips.push(move audio) }
 		}
 		st.assets_ws.items.push(studio.AssetItem {
 			name: entry.name.clone(),
 			path: entry.path.clone(),
-			category: cat_id,
+			category: category,
 			format: entry.format.clone(),
-			metrics: metric,
+			metrics: metrics,
 			status: if entry.load_state.is_empty() { "rpc" } else { entry.load_state.clone() },
 			ref_idx: ref_idx,
+			is_remote: true,
 		})
 	}
+	st.assets_ws.selected_item = 0u64
+	for i in 0..st.assets_ws.items.len() {
+		if st.assets_ws.items[i].name == selected.0 && st.assets_ws.items[i].path == selected.1 { st.assets_ws.selected_item = i }
+	}
+	st.assets_ws.preview_dirty = true
 }
 
-/// Describes the answer to a request for the console, with the error if there is one.
-priv fn answer_line(answer: Option<agent.RpcResponse>) -> str {
-	match answer {
-		.Some(r) => if r.ok { "<- ok" } else if r.result_json.is_empty() { "<- error: ${r.error}" } else { "<- error: ${r.error} ${r.result_json}" },
-		.None => "<- error: no response",
-	}
+/// Decodes a picture that came from the server.
+priv fn decode_picture(format: str, width: u32, height: u32, data_b64: str) -> Option<assets.TextureData> needs { platform_native.WindowShim } {
+	let raw = try { std.enc.base64_decode_vec(data_b64, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => return .None }
+	if format == "png" { return platform_native.decode_image_rgba8(raw.view_of()) }
+	if format != "rgba" || width == 0u32 || height == 0u32 || raw.len() < width.to_u64() * height.to_u64() * 4u64 { return .None }
+	.Some(assets.TextureData { width: width, height: height, rgba: move raw })
 }
 
-priv fn sync_from_remote(mut cli: agent_native.RpcClient, mut st: studio.State) needs { std.sys.Net } {
-	if cli.fetch_status() is .Some(s) {
-		st.attached_live = true
-		st.app_title = s.title
-		st.tick = s.tick
-		st.paused = s.paused
-		st.tx_count = s.tx_count
-		st.undo_depth = s.undo_depth
-		st.redo_depth = s.redo_depth
-		st.frame_us = s.frame_us
-		st.profiler_us.push(s.frame_us)
-		if st.profiler_us.len() > 20u64 {
-			let trimmed: Vec<u64> = []
-			for k in 1..st.profiler_us.len() { trimmed.push(st.profiler_us[k]) }
-			st.profiler_us = trimmed
+/// Puts the pictures that have arrived into the window. It returns true if there was one.
+priv fn show_pictures(mut st: studio.State, mut win: ui.Window) -> bool needs { ui.WindowHost, platform_native.WindowShim } {
+	let any = false
+	if std.mem.take(mut st.new_picture) is .Some(p) {
+		if decode_picture(p.format, p.width, p.height, p.data_b64) is .Some(td) {
+			st.viewport_image = win.replace_image(st.viewport_image, td.rgba.view_of(), td.width.to_u64(), td.height.to_u64())
+			st.viewport_label = if p.seq > 0u64 { "Picture ${p.seq}, ${td.width}x${td.height}" } else { "Static frame ${td.width}x${td.height}" }
+			any = true
 		}
 	}
-	if cli.fetch_schema() is .Some(sc) {
-		st.schema = sc
-	}
-	st.entities = cli.fetch_entities()
-	st.hierarchy = cli.fetch_hierarchy()
-	if st.selected_idx >= st.entities.len() && !st.entities.is_empty() {
-		st.selected_idx = 0u64
-	}
-	if st.selected_idx < st.entities.len() {
-		st.inspector_rows = cli.inspect_entity(st.entities[st.selected_idx])
-		if st.selected_comp_idx >= st.inspector_rows.len() {
-			st.selected_comp_idx = 0u64
-		}
-		if !st.inspector_rows.is_empty() {
-			st.edit_json_draft = st.inspector_rows[st.selected_comp_idx].json_value.clone()
-		} else {
-			st.edit_json_draft = ""
-		}
-	} else {
-		st.inspector_rows = []
-		st.selected_comp_idx = 0u64
-		st.edit_json_draft = ""
-	}
-	st.extensions = cli.fetch_extensions()
-	st.contributions = cli.fetch_contributions()
-	if st.contributions.is_empty() && !st.extensions.is_empty() {
-		for ei in 0u64..st.extensions.len() {
-			st.contributions.push(st.extensions[ei].into_contribution())
+	for p in std.mem.take(mut st.new_previews) {
+		if decode_picture(p.format, p.width, p.height, p.data_b64) is .Some(td) {
+			let old = st.plugin_previews.lookup(p.image_key) ?? ui.ImageId.none()
+			st.plugin_previews.insert(p.image_key.clone(), win.replace_image(old, td.rgba.view_of(), td.width.to_u64(), td.height.to_u64()))
+			any = true
 		}
 	}
-	let dock_len = studio.dock_contributions(st).len()
-	if st.selected_ext_idx >= dock_len && dock_len > 0u64 {
-		st.selected_ext_idx = 0u64
-	}
-	if cli.fetch_media_catalog() is .Some(cat) {
-		merge_remote_media_catalog(mut st, cat)
-	}
+	any
 }
 
-priv fn sync_plugin_previews(
-	mut cli: agent_native.RpcClient,
-	mut st: studio.State,
-	mut win: ui.Window,
-) needs { std.sys.Net, ui.WindowHost, platform_native.WindowShim } {
-	for ci in 0u64..st.contributions.len() {
-		let c = st.contributions[ci]
-		for wi in 0u64..c.widgets.len() {
-			match c.widgets[wi] {
-				agent.StudioWidget.PreviewImage { image_key, .. } => {
-					if image_key.is_empty() { continue }
-					let prev_seq = match st.plugin_preview_seqs.lookup(image_key) {
-						.Some(s) => s,
-						.None => 0u64,
-					}
-					let .Some(pr) = cli.fetch_plugin_preview(image_key, prev_seq) else { continue }
-					if !pr.has_image || pr.unchanged || pr.data_b64.is_empty() { continue }
-					if pr.seq == prev_seq && prev_seq > 0u64 { continue }
-					let raw = try {
-						std.enc.base64_decode_vec(pr.data_b64, std.enc.Base64.Standard)?
-					} catch {
-						std.Malformed { .. } => continue,
-					}
-					let old_id = match st.plugin_previews.lookup(image_key) {
-						.Some(id) => id,
-						.None => ui.ImageId.none(),
-					}
-					if pr.format == "png" {
-						if platform_native.decode_image_rgba8(raw.view_of()) is .Some(td) {
-							let new_id = win.replace_image(old_id, td.rgba.view_of(), td.width.to_u64(), td.height.to_u64())
-							let _ = st.plugin_previews.insert(image_key.clone(), new_id)
-							let _ = st.plugin_preview_seqs.insert(image_key.clone(), pr.seq)
-						}
-					} else if pr.format == "rgba" && pr.width > 0u32 && pr.height > 0u32 {
-						let w = pr.width.to_u64()
-						let h = pr.height.to_u64()
-						if raw.len() >= w * h * 4u64 {
-							let new_id = win.replace_image(old_id, raw.view_of(), w, h)
-							let _ = st.plugin_previews.insert(image_key.clone(), new_id)
-							let _ = st.plugin_preview_seqs.insert(image_key.clone(), pr.seq)
-						}
-					}
-				}
-				_ => {}
-			}
+/// Steps the session until it has loaded everything. `serve` runs in between, for a server in this process.
+priv fn load_all(mut s: studio.Session, mut st: studio.State, serve: () -> ()) -> bool needs { std.sys.Net, std.sys.Clock } {
+	let clock = std.time.Timer.start()
+	while clock.elapsed_ms() < 20000u64 {
+		serve()
+		let _ = s.step(mut st, clock.elapsed_ms())
+		if s.is_loaded() { return true }
+		std.time.sleep(std.time.millis(1i64))
+	}
+	false
+}
+
+/// A picture of Studio shows the first entity, because nobody can select one.
+priv fn select_first(mut s: studio.Session, mut st: studio.State) {
+	for row in st.tree {
+		if row.selection != studio.Selection.None {
+			s.select(mut st, row.selection)
+			return ()
 		}
 	}
 }
@@ -496,285 +441,12 @@ priv fn parse_ws_arg(arg: str) -> (u32, str) {
 	}
 }
 
-priv fn fetch_live_viewport_rgba(
-	mut cli: agent_native.RpcClient,
-	mut st: studio.State,
-) -> Option<(Vec<u8>, u64, u64)> needs { std.sys.Net, platform_native.WindowShim } {
-	let .Some(vf) = cli.fetch_viewport_frame(st.viewport_seq) else { return .None }
-	if !vf.has_frame || vf.unchanged || vf.data_b64.is_empty() || vf.seq == st.viewport_seq {
-		return .None
-	}
-	let raw = try {
-		std.enc.base64_decode_vec(vf.data_b64, std.enc.Base64.Standard)?
-	} catch {
-		std.Malformed { .. } => return .None,
-	}
-	if vf.format == "png" {
-		if platform_native.decode_image_rgba8(raw.view_of()) is .Some(td) {
-			let w = td.width.to_u64()
-			let h = td.height.to_u64()
-			st.viewport_seq = vf.seq
-			st.viewport_label = "Live RPC ${w}x${h} #${vf.seq}"
-			return .Some((move td.rgba, w, h))
-		}
-		return .None
-	}
-	if vf.format == "rgba" && vf.width > 0u32 && vf.height > 0u32 {
-		let w = vf.width.to_u64()
-		let h = vf.height.to_u64()
-		if raw.len() >= w * h * 4u64 {
-			st.viewport_seq = vf.seq
-			st.viewport_label = "Live RPC ${w}x${h} #${vf.seq}"
-			return .Some((move raw, w, h))
-		}
-	}
-	.None
-}
-
-priv fn handle_remote_msg(mut cli: agent_native.RpcClient, mut st: studio.State, move msg: studio.Msg) needs { std.sys.Net } {
-	if studio.handle_workspace_msg(mut st, msg.clone()) {
-		if st.active_workspace != studio.WS_PLUGIN {
-			st.active_plugin_ws = ""
-		}
-		return ()
-	}
-	match move msg {
-		studio.Msg.TogglePause => {
-			let m = if st.paused { "studio.resume" } else { "studio.pause" }
-			st.console_lines.push("-> ${m}")
-			if cli.call(m, "{}") is .Some(r) {
-				st.console_lines.push("<- ok=${r.ok} ${r.result_json}")
-			}
-			sync_from_remote(mut cli, mut st)
-			let _ = cli.send_plugin_event("*", agent.StudioEvent.PlayStateChanged { paused: st.paused, tick: st.tick })
-		}
-		studio.Msg.StepOne => {
-			st.console_lines.push("-> sim.step {ticks:1}")
-			let ok = cli.step(1u64)
-			st.console_lines.push("<- ok=${ok}")
-			sync_from_remote(mut cli, mut st)
-		}
-		studio.Msg.SetGizmoSelect => { st.gizmo.mode = .Select }
-		studio.Msg.SetGizmoTranslate => { st.gizmo.mode = .Translate }
-		studio.Msg.SetGizmoRotate => { st.gizmo.mode = .Rotate }
-		studio.Msg.SetGizmoScale => { st.gizmo.mode = .Scale }
-		studio.Msg.SpawnEntity => {
-			st.console_lines.push("-> world.spawn")
-			if cli.spawn() is .Some(e) {
-				st.console_lines.push("<- spawned Entity #${e.index} (gen ${e.gen})")
-			}
-			sync_from_remote(mut cli, mut st)
-		}
-		studio.Msg.DespawnSelected => {
-			if st.selected_idx < st.entities.len() {
-				let e = st.entities[st.selected_idx]
-				let p = std.json.encode(agent.EntityParam { entity: e })
-				st.console_lines.push("-> world.despawn #${e.index}")
-				let _ = cli.call("world.despawn", p)
-				sync_from_remote(mut cli, mut st)
-			}
-		}
-		studio.Msg.Undo => {
-			st.console_lines.push("-> scene.undo")
-			st.console_lines.push(answer_line(cli.call("scene.undo", "{}")))
-			sync_from_remote(mut cli, mut st)
-		}
-		studio.Msg.Redo => {
-			st.console_lines.push("-> scene.redo")
-			st.console_lines.push(answer_line(cli.call("scene.redo", "{}")))
-			sync_from_remote(mut cli, mut st)
-		}
-		studio.Msg.SelectEntity { idx } => {
-			st.selected_idx = idx
-			st.selected_comp_idx = 0u64
-			sync_from_remote(mut cli, mut st)
-			if st.selected_idx < st.entities.len() {
-				let tables: Vec<str> = []
-				for ri in 0u64..st.inspector_rows.len() {
-					tables.push(st.inspector_rows[ri].table_name.clone())
-				}
-				let _ = cli.send_plugin_event("*", agent.StudioEvent.EntitySelected {
-					entity: st.entities[st.selected_idx],
-					table_names: tables,
-				})
-			}
-		}
-		studio.Msg.SelectComponent { idx } => {
-			if idx < st.inspector_rows.len() {
-				st.selected_comp_idx = idx
-				st.edit_json_draft = st.inspector_rows[idx].json_value.clone()
-			}
-		}
-		studio.Msg.RemoveComponent { idx } => {
-			if st.selected_idx < st.entities.len() && idx < st.inspector_rows.len() {
-				let e = st.entities[st.selected_idx]
-				let tname = st.inspector_rows[idx].table_name.clone()
-				st.console_lines.push("-> studio.remove_component ${tname} #${e.index}")
-				let ok = cli.remove_component(tname, e)
-				st.console_lines.push("<- ok=${ok}")
-				sync_from_remote(mut cli, mut st)
-			}
-		}
-		studio.Msg.SelectExtension { idx } => {
-			st.selected_ext_idx = idx
-			if idx < st.extensions.len() {
-				st.console_lines.push("-> studio.ext_select ${st.extensions[idx].id}")
-			}
-		}
-		studio.Msg.InvokeExtCommand { ext_idx, cmd_idx } => {
-			if ext_idx < st.extensions.len() && cmd_idx < st.extensions[ext_idx].commands.len() {
-				let ext_id = st.extensions[ext_idx].id.clone()
-				let cmd_id = st.extensions[ext_idx].commands[cmd_idx].id.clone()
-				let p_json = st.extensions[ext_idx].commands[cmd_idx].params_json.clone()
-				st.console_lines.push("-> studio.ext_invoke ${ext_id}.${cmd_id}")
-				let ok = cli.invoke_extension(ext_id, cmd_id, p_json)
-				st.console_lines.push("<- ext_invoke ok=${ok}")
-				sync_from_remote(mut cli, mut st)
-			}
-		}
-		studio.Msg.EditInspectorJson { value } => {
-			st.edit_json_draft = move value
-		}
-		studio.Msg.ApplyInspectorPatch => {
-			if st.selected_idx < st.entities.len() && !st.inspector_rows.is_empty() {
-				let ci = if st.selected_comp_idx < st.inspector_rows.len() { st.selected_comp_idx } else { 0u64 }
-				let e = st.entities[st.selected_idx]
-				let tname = st.inspector_rows[ci].table_name.clone()
-				let p = std.json.encode(agent.SetByNameParams {
-					table_name: tname.clone(),
-					entity: e,
-					json: st.edit_json_draft.clone(),
-				})
-				st.console_lines.push("-> world.set_by_name ${tname} #${e.index}")
-				if cli.call("world.set_by_name", p) is .Some(r) {
-					st.console_lines.push("<- ok=${r.ok}")
-				}
-				sync_from_remote(mut cli, mut st)
-			}
-		}
-		studio.Msg.GizmoPick { axis, x, y } => {
-			st.gizmo.active_axis = axis
-			st.gizmo.hovered_axis = axis
-			st.gizmo_dragging = true
-			st.gizmo_last_x = x
-			st.gizmo_last_y = y
-			let aname = if axis == editor.GIZMO_AXIS_X { "X" } else if axis == editor.GIZMO_AXIS_Y { "Y" } else if axis == editor.GIZMO_AXIS_Z { "Z" } else { "CENTER" }
-			st.console_lines.push("-> gizmo.pick axis=${aname}")
-		}
-		studio.Msg.GizmoDrag { x, y } => {
-			if st.gizmo_dragging && st.gizmo.active_axis != editor.GIZMO_AXIS_NONE {
-				let dx_px = x - st.gizmo_last_x
-				let dy_px = y - st.gizmo_last_y
-				st.gizmo_last_x = x
-				st.gizmo_last_y = y
-				if std.f32.abs(dx_px) > 0.25f32 || std.f32.abs(dy_px) > 0.25f32 {
-					let (dx, dy, dz) = editor.gizmo_drag_delta(st.gizmo.active_axis, dx_px, dy_px, 0.02f32)
-					if st.selected_idx < st.entities.len() {
-						let e = st.entities[st.selected_idx]
-						let mode_str = match st.gizmo.mode {
-							editor.GizmoMode.Scale => "scale",
-							editor.GizmoMode.Rotate => "rotate",
-							_ => "translate",
-						}
-						let ok = cli.apply_transform(agent.ApplyTransformParams {
-							entity: e,
-							mode: mode_str,
-							dx: dx.to_f64(),
-							dy: dy.to_f64(),
-							dz: dz.to_f64(),
-						})
-						if ok {
-							sync_from_remote(mut cli, mut st)
-						}
-					}
-				}
-			}
-		}
-		studio.Msg.GizmoRelease => {
-			st.gizmo_dragging = false
-			st.gizmo.active_axis = editor.GIZMO_AXIS_NONE
-		}
-		studio.Msg.SelectBottomTab { tab } => {
-			st.bottom_tab = tab
-		}
-		studio.Msg.SelectPluginWorkspace { id } => {
-			let _ = studio.apply_plugin_msg(mut st, studio.Msg.SelectPluginWorkspace { id: id })
-		}
-		studio.Msg.PluginCommand { plugin_id, command_id } => {
-			if studio.apply_plugin_msg(mut st, studio.Msg.PluginCommand { plugin_id: plugin_id, command_id: command_id }) is .Some((pid, ev)) {
-				let ok = cli.send_plugin_event(pid, ev)
-				st.console_lines.push("<- plugin_event ok=${ok}")
-				sync_from_remote(mut cli, mut st)
-			}
-		}
-		studio.Msg.PluginWidgetChanged { plugin_id, widget_id, value_json } => {
-			if studio.apply_plugin_msg(mut st, studio.Msg.PluginWidgetChanged { plugin_id: plugin_id, widget_id: widget_id, value_json: value_json }) is .Some((pid, ev)) {
-				let ok = cli.send_plugin_event(pid, ev)
-				st.console_lines.push("<- plugin_event ok=${ok}")
-				sync_from_remote(mut cli, mut st)
-			}
-		}
-		studio.Msg.PluginHandlePick { plugin_id, handle_id, nx, ny } => {
-			let _ = studio.apply_plugin_msg(mut st, studio.Msg.PluginHandlePick { plugin_id: plugin_id, handle_id: handle_id, nx: nx, ny: ny })
-		}
-		studio.Msg.PluginHandleDrag { nx, ny } => {
-			if studio.apply_plugin_msg(mut st, studio.Msg.PluginHandleDrag { nx: nx, ny: ny }) is .Some((pid, ev)) {
-				let ok = cli.send_plugin_event(pid, ev)
-				if ok {
-					sync_from_remote(mut cli, mut st)
-				}
-			}
-		}
-		studio.Msg.PluginHandleRelease => {
-			let _ = studio.apply_plugin_msg(mut st, studio.Msg.PluginHandleRelease)
-		}
-		studio.Msg.SyncTick => {
-			sync_from_remote(mut cli, mut st)
-		}
-		_ => {}
-	}
-}
-
-/// Renders one headless frame of Blood's native `ui.Window` (via real native Vulkan/Metal host)
-/// including GPU workspace previews, and writes it to `out_path` as a PNG.
-priv fn render_native_ui_png(
-	mut st: studio.State,
-	mut cache: render.GpuCache,
-	vp_rgba: [u8],
-	vp_w: u64,
-	vp_h: u64,
-	out_path: str,
-) -> bool needs { ui.WindowHost, gpu_api.Gpu } fails { gpu_api.Error } {
+/// Renders one frame of Studio with its previews without showing a window, and writes it to `out_path` as a PNG.
+priv fn render_native_ui_png(mut st: studio.State, mut cache: render.GpuCache, out_path: str) -> bool needs { ui.WindowHost, gpu_api.Gpu, platform_native.WindowShim } fails { gpu_api.Error } {
 	let sh = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
 	defer sh.close()
 	if !sh.is_open() { return false }
-	if vp_w > 0u64 && vp_h > 0u64 && vp_rgba.len >= vp_w * vp_h * 4u64 {
-		st.viewport_image = sh.upload_image(vp_rgba, vp_w, vp_h)
-	}
-	sync_workspace_gpu_previews(mut st, mut sh, mut cache)?
-	let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
-	let kind = sc.step_host_text_with(st, mut sh, sh.host_text(), studio.draw)
-	let _ = sh.flush_offscreen(sc.slab.v.decl.bytes.view_of(), kind, false)
-	sh.screenshot(out_path)
-}
-
-/// Renders one headless attached frame, syncing both live RPC plugin `PreviewImage`s and GPU workspace previews.
-priv fn render_native_ui_png_attached(
-	mut cli: agent_native.RpcClient,
-	mut st: studio.State,
-	mut cache: render.GpuCache,
-	vp_rgba: [u8],
-	vp_w: u64,
-	vp_h: u64,
-	out_path: str,
-) -> bool needs { std.sys.Net, ui.WindowHost, gpu_api.Gpu, platform_native.WindowShim } fails { gpu_api.Error } {
-	let sh = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
-	defer sh.close()
-	if !sh.is_open() { return false }
-	if vp_w > 0u64 && vp_h > 0u64 && vp_rgba.len >= vp_w * vp_h * 4u64 {
-		st.viewport_image = sh.upload_image(vp_rgba, vp_w, vp_h)
-	}
-	sync_plugin_previews(mut cli, mut st, mut sh)
+	let _ = show_pictures(mut st, mut sh)
 	sync_workspace_gpu_previews(mut st, mut sh, mut cache)?
 	let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
 	let kind = sc.step_host_text_with(st, mut sh, sh.host_text(), studio.draw)
@@ -818,37 +490,19 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									else { i += 1u64 }
 								}
 
-								let cli = agent_native.RpcClient.connect_loopback(port)?
-								defer agent_native.RpcClient.close(move cli)
+								let s = studio.Session.open(port)?
+								defer s.close()
 
-								let st = studio.State.new("127.0.0.1:${port}", "Attached Game")
+								let st = studio.State.new("127.0.0.1:${port}", "Bloody game")
 								st.active_workspace = ws_id
 								st.active_plugin_ws = plugin_ws_id
 								st.assets_dir = assets_dir
 								st.gizmo.is_3d = is_3d
 								scan_assets_dir(mut st)
-								st.console_lines.push("-> connect 127.0.0.1:${port}")
-								st.console_lines.push("<- attached via TCP JSON-RPC 2.0 (Blood Native UI)")
-								sync_from_remote(mut cli, mut st)
-								st.console_lines.push("-> world.schema & studio.inspect_entity")
-								st.console_lines.push("<- ${st.entities.len()} entities, ${st.schema.tables.len()} tables (${st.app_title})")
-								if !st.extensions.is_empty() {
-									st.console_lines.push("<- discovered ${st.extensions.len()} module extensions")
-								}
-
-								let vp_bytes: Vec<u8> = []
-								let vp_w: u64 = 0u64
-								let vp_h: u64 = 0u64
-								if fetch_live_viewport_rgba(mut cli, mut st) is .Some((live_rgba, lw, lh)) {
-									vp_bytes = move live_rgba
-									vp_w = lw
-									vp_h = lh
-								} else if !vp_path.is_empty() {
+								if !vp_path.is_empty() {
+									// The first picture of the server replaces it.
 									if platform_native.load_image_file(vp_path) is .Some(td) {
-										vp_w = td.width.to_u64()
-										vp_h = td.height.to_u64()
-										vp_bytes = move td.rgba
-										st.viewport_label = "Static frame ${vp_w}x${vp_h}"
+										st.new_picture = .Some(agent.ViewportFrameResult { has_frame: true, format: "rgba", width: td.width, height: td.height, data_b64: std.enc.base64_str(td.rgba, std.enc.Base64.Standard) })
 									}
 								}
 
@@ -857,7 +511,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 
 								if out_path.is_empty() {
 									// Interactive Blood native desktop window
-									let win = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio - ${st.app_title}", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+									let win = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio 127.0.0.1:${port}", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
 									defer win.close()
 									if win.is_open() {
 										let adev = audio_native.device_init(true)
@@ -867,30 +521,25 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 										provide { gpu_native.Gpu.Native(dev), audio_native.Audio.Native(adev) } {
 											let cache = render.GpuCache.init()?
 											defer render.GpuCache.destroy(move cache)
-											if vp_w > 0u64 && vp_h > 0u64 {
-												st.viewport_image = win.upload_image(vp_bytes.view_of(), vp_w, vp_h)
-											}
-											sync_plugin_previews(mut cli, mut st, mut win)
-											sync_workspace_gpu_previews(mut st, mut win, mut cache)?
 											let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
 											let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
 											let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
-											let frame_i: u64 = 0u64
+											let clock = std.time.Timer.start()
 											while !sc.quit {
 												sync_workspace_gpu_previews(mut st, mut win, mut cache)?
 												let kind = sc.step_host_text_with(st, mut win, win.host_text(), studio.draw)
 												let _ = win.present(mut sc, kind, sc.wants_frame())
 												let alive = {
 													let ev_slice: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev_buf, 0u64, 32u64)
-													win.poll_inputs_with(16u64, mut ev_slice, mut sc, mut st, ui.OutlineText {}, studio.draw, |mut s, move m, move cmds| {
-														s.pending_msgs.push(move m)
+													win.poll_inputs_with(16u64, mut ev_slice, mut sc, mut st, ui.OutlineText {}, studio.draw, |mut shown, move m, move cmds| {
+														shown.pending_msgs.push(move m)
 														cmds
 													})
 												}
 												if !alive { break }
 												let queued = std.mem.take(mut st.pending_msgs)
-												for qi in 0..queued.len() {
-													handle_remote_msg(mut cli, mut st, queued[qi].clone())
+												for msg in queued {
+													s.handle(mut st, msg.clone())
 												}
 												if st.assets_ws.rescan_requested {
 													scan_assets_dir(mut st)
@@ -926,29 +575,8 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 													st.assets_ws.audio_needs_trigger = false
 												}
 												studio.step_workspaces_tick(mut st, 0.016f32)
-												frame_i += 1u64
-												if cli.broken && (frame_i % 30u64) == 0u64 {
-													let reconnected = try {
-														let next_cli = agent_native.RpcClient.connect_loopback(port)?
-														let old_cli = std.mem.replace(mut cli, move next_cli)
-														agent_native.RpcClient.close(move old_cli)
-														true
-													} catch {
-														std.sys.IoError { .. } => false,
-													}
-													if reconnected {
-														st.console_lines.push("<- reconnected to 127.0.0.1:${port}")
-													}
-												}
-												if st.active_workspace == studio.WS_SCENE && (frame_i % 6u64) == 0u64 {
-													if fetch_live_viewport_rgba(mut cli, mut st) is .Some((live_rgba, lw, lh)) {
-														st.viewport_image = win.replace_image(st.viewport_image, live_rgba.view_of(), lw, lh)
-													}
-												}
-												if (frame_i % 30u64) == 0u64 {
-													sync_from_remote(mut cli, mut st)
-													sync_plugin_previews(mut cli, mut st, mut win)
-												}
+												let has_news = s.step(mut st, clock.elapsed_ms())
+												if show_pictures(mut st, mut win) || has_news { sc.invalidate() }
 											}
 										}
 										return 0u8
@@ -956,10 +584,16 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									out_path = "/tmp/bloody-proofs/studio_native_ui_attached.png"
 								}
 
+								let is_loaded = load_all(mut s, mut st, || {})
+								if is_loaded { select_first(mut s, mut st) }
+								if !is_loaded || !load_all(mut s, mut st, || {}) {
+									std.sys.Stdio.write_out("Studio could not load everything from 127.0.0.1:${port}.\n")?
+									return 1u8
+								}
 								let ok = provide { gpu_native.Gpu.Native(dev) } {
 									let cache = render.GpuCache.init()?
 									defer render.GpuCache.destroy(move cache)
-									render_native_ui_png_attached(mut cli, mut st, mut cache, vp_bytes.view_of(), vp_w, vp_h, out_path)?
+									render_native_ui_png(mut st, mut cache, out_path)?
 								}
 								let errs = gpu_native.device_error_count(dev)
 								let ws_disp = if ws_id == studio.WS_PLUGIN && !st.active_plugin_ws.is_empty() {
@@ -967,7 +601,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								} else {
 									studio.workspace_name(ws_id)
 								}
-								std.sys.Stdio.write_out("bloody_studio_native_ui: mode=attach workspace=${ws_disp} port=${port} title=${st.app_title} entities=${st.entities.len()} tables=${st.schema.tables.len()} extensions=${st.extensions.len()} contributions=${st.contributions.len()} tick=${st.tick} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
+								std.sys.Stdio.write_out("bloody_studio_native_ui: mode=attach workspace=${ws_disp} port=${port} title=${st.status.title} state=${studio.play_label(st)} entities=${st.status.entity_count} tables=${st.schema.tables.len()} extensions=${st.extensions.len()} contributions=${st.contributions.len()} tick=${st.status.tick} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
 								if errs == 0u32 && ok { return 0u8 } else { return 1u8 }
 							}
 
@@ -1012,49 +646,14 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							let srv = agent_native.RpcServer.bind_loopback(0u16, "PBR Sandbox 3D")?
 							defer agent_native.RpcServer.close(move srv)
 							let port = srv.port
-							let cli = agent_native.RpcClient.connect_loopback(port)?
-							defer agent_native.RpcClient.close(move cli)
 							let tick: u64 = 42u64
-
-							let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} }
-							let q_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "world.set_by_name", params_json: std.json.encode(agent.SetByNameParams { table_name: "transforms", entity: e0, json: "{\"px\":0.25,\"py\":0.65,\"pz\":0.0,\"scale\":1.1}" }) })}\n"
-							std.sys.Net.send(cli.fd, q_req)?
-							for _ in 0u32..4096u32 {
-								let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} }
-								if srv.requests_served > 0u64 { break }
-							}
-							if srv.requests_served == 0u64 {
-								std.sys.Stdio.write_out("Studio demo timed out waiting for loopback delivery.\n")?
-								return 1u8
-							}
-							let sink = std.bytes.Bytes.new()
-							let _ = std.sys.Net.recv(cli.fd, mut sink)?
 
 							let st = studio.State.new("127.0.0.1:${port}", "PBR Sandbox 3D")
 							st.active_workspace = ws_id
 							st.active_plugin_ws = plugin_ws_id
 							st.assets_dir = assets_dir
+							st.profiler_us = [15800u64, 16100u64, 15900u64, 16400u64, 15500u64, 16200u64, 15700u64, 16050u64, 16600u64, 15950u64, 15800u64, 16120u64]
 							scan_assets_dir(mut st)
-							st.attached_live = true
-							st.tick = tick
-							st.tx_count = srv.tx_count
-							st.frame_us = 14850u64
-							st.schema = ecs.Reflect.world_schema(w)
-							st.entities = ecs.Reflect.live_entities(w)
-							let row0 = ecs.Reflect.get_json(w, 0u64, e0) ?? "{}"
-							st.inspector_rows = [
-								agent_native.EntityRowJson { table_idx: 0u64, table_name: "transforms", json_value: row0.clone() },
-								agent_native.EntityRowJson { table_idx: 1u64, table_name: "materials", json_value: ecs.Reflect.get_json(w, 1u64, e0) ?? "{}" },
-							]
-							st.edit_json_draft = row0
-							st.console_lines = [
-								"-> tcp.attach 127.0.0.1:${port}",
-								"<- attached: PBR Sandbox 3D (Blood Native UI)",
-								"-> world.set_by_name transforms #0 {\"px\":0.25,\"scale\":1.1}",
-								"<- ok: updated",
-								"-> gizmo.translate axis=X delta=+0.25",
-							]
-							st.viewport_label = "GGX PBR, PCF shadows, ACES HDR"
 							let demo_prof = diagnostics.Profiler.new(32u64)
 							demo_prof.record_frame(diagnostics.FrameMetrics {
 								tick: tick,
@@ -1068,7 +667,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							})
 							let demo_bus_gains: Vec<f32> = [0.85f32, 0.65f32, 0.90f32, 0.50f32]
 							let demo_cat = assets.MediaCatalog.default_engine_catalog()
-							merge_remote_media_catalog(mut st, demo_cat.clone())
+							srv.set_media_catalog(demo_cat)
 							let demo_rt = scripting.ScriptRuntime.new(10000u64, 32u64)
 							let loaded_script = try {
 								demo_rt.load_source("orbit_mod", "fn on_tick(dt, tick) { return tick + 1 }")?
@@ -1080,7 +679,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								}
 							}
 							let _ = loaded_script
-							st.extensions = [
+							let extensions: Vec<agent.StudioExtension> = [
 								anim.studio_extension(
 									st.anim_ws.skeleton,
 									st.anim_ws.clips.view_of(),
@@ -1095,22 +694,25 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								scripting.studio_extension(demo_rt, false),
 								diagnostics.studio_extension(demo_prof, 3u64, 2u64, false),
 							]
-							st.contributions = studio.demo_contributions()
+							for ext in extensions { srv.register_extension(ext.clone()) }
+							for contribution in studio.demo_contributions() { srv.register_contribution(contribution.clone()) }
 
 							let dev = gpu_native.device_init(false)?
 							defer gpu_native.device_shutdown(dev)
 							let ok = provide { gpu_native.Gpu.Native(dev) } {
 								let cache = render.GpuCache.init()?
 								defer render.GpuCache.destroy(move cache)
-								let vp_rgba: Vec<u8> = if ws_id == studio.WS_SCENE {
-									let pbr_scene = render.build_pbr_showcase_scene()
-									render.render_pbr_offscreen_cached(mut cache, pbr_scene, 800u32, 450u32)?
-								} else {
-									[]
+								if ws_id == studio.WS_SCENE {
+									let rgba = render.render_pbr_offscreen_cached(mut cache, render.build_pbr_showcase_scene(), 800u32, 450u32)?
+									srv.set_viewport_rgba(rgba.view_of(), 800u32, 450u32)
 								}
-								let vp_w = if vp_rgba.is_empty() { 0u64 } else { 800u64 }
-								let vp_h = if vp_rgba.is_empty() { 0u64 } else { 450u64 }
-								render_native_ui_png(mut st, mut cache, vp_rgba.view_of(), vp_w, vp_h, out_path)?
+								let s = studio.Session.open(port)?
+								defer s.close()
+								let is_loaded = load_all(mut s, mut st) { let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} } }
+								select_first(mut s, mut st)
+								is_loaded
+									&& load_all(mut s, mut st) { let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} } }
+									&& render_native_ui_png(mut st, mut cache, out_path)?
 							}
 							let errs = gpu_native.device_error_count(dev)
 							let ws_disp = if ws_id == studio.WS_PLUGIN && !st.active_plugin_ws.is_empty() {
@@ -1187,11 +789,4 @@ test "glTF clip duration falls back only when no channel has a usable end time" 
 	}
 	ga.samplers[1].input_times = [0.5f32]
 	assert(gltf_clip_duration(ga, 2u64) == 0.5f32)
-}
-
-test "the console shows why a request failed" {
-	assert(answer_line(.Some(agent.RpcResponse { id: 1u64, ok: true, result_json: "[]" })) == "<- ok")
-	assert(answer_line(.Some(agent.RpcResponse { id: 1u64, ok: false, result_json: "", error: "nothing_to_undo" })) == "<- error: nothing_to_undo")
-	assert(answer_line(.Some(agent.RpcResponse { id: 1u64, ok: false, result_json: "{\"problems\":[]}", error: "refused" })) == "<- error: refused {\"problems\":[]}")
-	assert(answer_line(.None) == "<- error: no response")
 }
