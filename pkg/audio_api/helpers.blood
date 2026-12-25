@@ -1,0 +1,325 @@
+namespace audio_api;
+
+// ---------------------------------------------------------------------------
+// VoiceQueue and BusDucker: helpers written only against `service Audio`, so they
+// behave the same over Audio.Sim, Audio.Native, and Audio.Wasm.
+// ---------------------------------------------------------------------------
+
+/// Plays clips one after another, such as narration lines.
+///
+/// `tick` starts the next clip when the active voice ends. A clip whose readiness is `Loading`
+/// holds the queue until the host reports `Ready` or `Failed`. A clip that cannot play is dropped.
+/// Stop the active clip with `skip` or `clear`, because `Audio.stop` does not report an ended voice.
+pub struct audio_api.VoiceQueue {
+	pub pending: Vec<audio_api.PlayClipDesc>
+	/// Voice id of the clip that is playing, or 0.
+	pub active_voice: u32 = 0u32
+}
+
+pub fn audio_api.VoiceQueue.new() -> audio_api.VoiceQueue {
+	audio_api.VoiceQueue { pending: [] }
+}
+
+/// Appends a clip. Playback starts on the next `tick`. A looping clip plays until `skip` or `clear`.
+pub fn audio_api.VoiceQueue.enqueue(mut q: audio_api.VoiceQueue, desc: audio_api.PlayClipDesc) {
+	q.pending.push(desc)
+}
+
+/// Appends a whole clip at default gain on `BUS_VOICE`.
+pub fn audio_api.VoiceQueue.enqueue_clip(mut q: audio_api.VoiceQueue, clip_id: u32) {
+	q.pending.push(audio_api.PlayClipDesc { clip_id: clip_id, bus: audio_api.BUS_VOICE })
+}
+
+/// Drains the ended voices of the `Audio` service and advances the queue. Returns the drained ids
+/// that do not belong to this queue, so the caller can handle its other voices. When two consumers
+/// share one `Audio` service, call `drain_ended_voices` once and pass the ids to `advance`.
+pub fn audio_api.VoiceQueue.tick(mut q: audio_api.VoiceQueue) -> Vec<u32> needs { audio_api.Audio } {
+	let ended = audio_api.Audio.drain_ended_voices()
+	let active = q.active_voice
+	q.advance(ended.view_of())
+	let others: Vec<u32> = []
+	for i in 0..ended.len() {
+		if ended[i] != active {
+			others.push(ended[i])
+		}
+	}
+	others
+}
+
+/// Advances the queue from ended voice ids that the caller already drained.
+pub fn audio_api.VoiceQueue.advance(mut q: audio_api.VoiceQueue, ended: [u32]) needs { audio_api.Audio } {
+	for i in 0..ended.len() {
+		if ended[i] == q.active_voice {
+			q.active_voice = 0u32
+		}
+	}
+	if q.active_voice == 0u32 {
+		voice_queue_start_next(mut q)
+	}
+}
+
+/// Drops the current item and starts the next one. The current item is the active clip, or the
+/// first pending clip when none is active.
+pub fn audio_api.VoiceQueue.skip(mut q: audio_api.VoiceQueue) needs { audio_api.Audio } {
+	if q.active_voice != 0u32 {
+		audio_api.Audio.stop(audio_api.VoiceId { id: q.active_voice })
+		q.active_voice = 0u32
+	} else if !q.pending.is_empty() {
+		voice_queue_pop_front(mut q)
+	}
+	voice_queue_start_next(mut q)
+}
+
+/// Stops the active clip and drops every pending clip.
+pub fn audio_api.VoiceQueue.clear(mut q: audio_api.VoiceQueue) needs { audio_api.Audio } {
+	if q.active_voice != 0u32 {
+		audio_api.Audio.stop(audio_api.VoiceId { id: q.active_voice })
+		q.active_voice = 0u32
+	}
+	q.pending.clear()
+}
+
+/// Returns true from the tick that starts a clip until the tick that sees its voice end.
+pub fn audio_api.VoiceQueue.is_playing(q: audio_api.VoiceQueue) -> bool {
+	q.active_voice != 0u32
+}
+
+/// Returns the number of clips waiting behind the active one.
+pub fn audio_api.VoiceQueue.pending_count(q: audio_api.VoiceQueue) -> u64 {
+	q.pending.len()
+}
+
+priv fn voice_queue_pop_front(mut q: audio_api.VoiceQueue) {
+	q.pending = q.pending.slice(1u64, q.pending.len())
+}
+
+priv fn voice_queue_start_next(mut q: audio_api.VoiceQueue) needs { audio_api.Audio } {
+	while !q.pending.is_empty() {
+		let desc = q.pending[0]
+		let readiness = audio_api.Audio.clip_readiness(desc.clip_id)
+		if readiness == audio_api.ClipReadiness.Loading {
+			return ()
+		}
+		voice_queue_pop_front(mut q)
+		if readiness != audio_api.ClipReadiness.Failed {
+			// 0 means the layer has no such clip
+			q.active_voice = audio_api.Audio.play_clip(desc)
+			if q.active_voice != 0u32 {
+				return ()
+			}
+		}
+	}
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct audio_api.DuckTarget {
+	pub bus: u32
+	/// Bus gain while no priority audio plays.
+	pub base_gain: f32
+	/// Bus gain while priority audio plays.
+	pub ducked_gain: f32
+}
+
+/// Lowers the gain of target buses while audio plays on a priority bus, then restores it.
+/// Between ramps it makes no `set_bus_gain` calls.
+pub struct audio_api.BusDucker {
+	pub priority_bus: u32
+	pub targets: Vec<audio_api.DuckTarget>
+	/// Seconds to ramp from the base gain to the ducked gain. 0 or less jumps.
+	pub attack_sec: f32
+	/// Seconds to ramp from the ducked gain back to the base gain. 0 or less jumps.
+	pub release_sec: f32
+	/// Ramp position: 0.0 is the base gain and 1.0 is the ducked gain.
+	pub level: f32 = 0.0f32
+	pub gains_changed: bool = false
+}
+
+pub fn audio_api.BusDucker.new(priority_bus: u32, attack_sec: f32, release_sec: f32) -> audio_api.BusDucker {
+	audio_api.BusDucker {
+		priority_bus: priority_bus,
+		targets: [],
+		attack_sec: attack_sec,
+		release_sec: release_sec,
+	}
+}
+
+/// Adds a target bus, or replaces its gains when it is already a target. The next `tick` applies
+/// the gains. Returns false for the priority bus, which cannot duck itself.
+pub fn audio_api.BusDucker.set_target(mut d: audio_api.BusDucker, bus: u32, base_gain: f32, ducked_gain: f32) -> bool {
+	if bus == d.priority_bus {
+		return false
+	}
+	let target = audio_api.DuckTarget { bus: bus, base_gain: base_gain, ducked_gain: ducked_gain }
+	d.gains_changed = true
+	for i in 0..d.targets.len() {
+		if d.targets[i].bus == bus {
+			d.targets[i] = target
+			return true
+		}
+	}
+	d.targets.push(target)
+	true
+}
+
+/// Moves the target buses toward the ducked gain while `priority_active` is true, and toward the
+/// base gain otherwise.
+pub fn audio_api.BusDucker.tick(mut d: audio_api.BusDucker, dt_sec: f32, priority_active: bool) needs { audio_api.Audio } {
+	let goal = if priority_active { 1.0f32 } else { 0.0f32 }
+	let ramp_sec = if priority_active { d.attack_sec } else { d.release_sec }
+	let dt = if dt_sec > 0.0f32 { dt_sec } else { 0.0f32 }
+	let step = if ramp_sec > 0.0f32 { dt / ramp_sec } else { 1.0f32 }
+	let next = if d.level < goal {
+		if d.level + step >= goal { goal } else { d.level + step }
+	} else if d.level - step <= goal {
+		goal
+	} else {
+		d.level - step
+	}
+	if next == d.level && !d.gains_changed {
+		return ()
+	}
+	d.level = next
+	d.gains_changed = false
+	for i in 0..d.targets.len() {
+		let t = d.targets[i]
+		let gain = if next >= 1.0f32 { t.ducked_gain } else { t.base_gain + (t.ducked_gain - t.base_gain) * next }
+		audio_api.Audio.set_bus_gain(t.bus, gain)
+	}
+}
+
+priv fn test_mix(frames: u64) needs { audio_api.Audio } {
+	let pcm: Vec<f32> = Vec.with_capacity<f32>(frames * 2u64)
+	for _ in 0..frames * 2u64 { pcm.push(0.0f32) }
+	let _ = audio_api.Audio.mix_block(1000u32, mut pcm.items.slice_mut(0u64, frames * 2u64))
+}
+
+priv fn test_bus_gain(box_id: u64, bus: u64) -> f32 {
+	std.hot.with_box<audio_api.AudioSimState, f32>(box_id) { st => st.buses[bus].gain }
+}
+
+test "voice queue plays clips in order, drops unplayable clips, and returns foreign ended voices" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+	provide { audio_api.Audio.Sim(box_id) } {
+		let samples: Vec<f32> = []
+		for _ in 0..100u32 { samples.push(0.5f32) }
+		let cid = audio_api.Audio.upload_clip(samples.view_of(), 1000u32, 1u16)
+
+		let q = audio_api.VoiceQueue.new()
+		q.enqueue_clip(cid)
+		q.enqueue_clip(777u32)
+		q.enqueue(audio_api.PlayClipDesc { clip_id: cid, duration_sec: 0.02f32 })
+		assert(q.pending_count() == 3u64 && !q.is_playing())
+		assert(q.tick().is_empty())
+		let first = q.active_voice
+		assert(q.is_playing() && q.pending_count() == 2u64)
+
+		// The active clip lasts 100 ms. The tone ends first and does not advance the queue
+		let tone = audio_api.Audio.play(audio_api.PlayDesc { sound: audio_api.SoundId { id: 1u32 }, duration_sec: 0.01f32 })
+		test_mix(50u64)
+		assert(q.tick() == [tone.id])
+		assert(q.active_voice == first)
+
+		// Clip 777 does not exist, so the queue drops it and starts the third clip
+		test_mix(60u64)
+		assert(q.tick().is_empty())
+		assert(q.is_playing() && q.active_voice != first && q.pending_count() == 0u64)
+		test_mix(30u64)
+		let _ = q.tick()
+		assert(!q.is_playing())
+
+		// skip starts the next clip at once, and clear silences the queue
+		q.enqueue_clip(cid)
+		q.enqueue_clip(cid)
+		q.enqueue_clip(cid)
+		let _ = q.tick()
+		let before = q.active_voice
+		q.skip()
+		assert(q.is_playing() && q.active_voice != before && q.pending_count() == 1u64)
+		assert(audio_api.Audio.active_voices() == 1u64)
+		q.clear()
+		assert(!q.is_playing() && q.pending_count() == 0u64 && audio_api.Audio.active_voices() == 0u64)
+
+		// Unloading the active clip advances the queue
+		let other = audio_api.Audio.upload_clip(samples.view_of(), 1000u32, 1u16)
+		q.enqueue_clip(cid)
+		q.enqueue_clip(other)
+		let _ = q.tick()
+		audio_api.Audio.unload_clip(cid)
+		let _ = q.tick()
+		assert(q.is_playing() && q.pending_count() == 0u64)
+	}
+}
+
+test "voice queue over Audio.Wasm waits for host decode and advances on host reports" {
+	let box_id = audio_api.wasm_audio_state_new()
+	defer audio_api.wasm_audio_state_drop(box_id)
+	provide { audio_api.Audio.Wasm(box_id) } {
+		audio_api.Audio.register_host_clip(10u32, audio_api.ClipReadiness.Loading)
+		audio_api.Audio.register_host_clip(11u32, audio_api.ClipReadiness.Failed)
+		audio_api.Audio.register_host_clip(12u32, audio_api.ClipReadiness.Ready)
+		let q = audio_api.VoiceQueue.new()
+		q.enqueue_clip(10u32)
+		q.enqueue_clip(11u32)
+		q.enqueue_clip(12u32)
+		let _ = q.tick()
+		assert(!q.is_playing() && q.pending_count() == 3u64)
+
+		audio_api.wasm_audio_set_clip_readiness(box_id, 10u32, 2u32)
+		let _ = q.tick()
+		let first = q.active_voice
+		assert(q.is_playing() && q.pending_count() == 2u64)
+
+		// The failed clip 11 is dropped when clip 10 ends
+		audio_api.wasm_audio_mark_voice_ended(box_id, first)
+		let _ = q.tick()
+		assert(q.is_playing() && q.active_voice != first && q.pending_count() == 0u64)
+		audio_api.wasm_audio_mark_voice_ended(box_id, q.active_voice)
+		let _ = q.tick()
+		assert(!q.is_playing() && audio_api.Audio.active_voices() == 0u64)
+
+		// skip drops a clip that is still loading
+		audio_api.Audio.register_host_clip(13u32, audio_api.ClipReadiness.Loading)
+		q.enqueue_clip(13u32)
+		q.enqueue_clip(12u32)
+		q.skip()
+		assert(q.is_playing() && q.pending_count() == 0u64)
+	}
+}
+
+test "bus ducker ramps target buses, restores the base gain exactly, and is idle between ramps" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+	provide { audio_api.Audio.Sim(box_id) } {
+		let d = audio_api.BusDucker.new(audio_api.BUS_VOICE, 0.1f32, 0.2f32)
+		assert(!d.set_target(audio_api.BUS_VOICE, 1.0f32, 0.5f32))
+		assert(d.set_target(audio_api.BUS_MUSIC, 0.8f32, 0.2f32))
+		assert(d.set_target(audio_api.BUS_AMBIENT, 1.0f32, 0.5f32))
+		d.tick(0.016f32, false)
+		assert(test_bus_gain(box_id, 1u64) == 0.8f32 && test_bus_gain(box_id, 3u64) == 1.0f32)
+
+		// Attack: halfway after 50 ms, fully ducked after 100 ms
+		d.tick(0.05f32, true)
+		assert(std.f32.abs(test_bus_gain(box_id, 1u64) - 0.5f32) < 0.001f32)
+		assert(std.f32.abs(test_bus_gain(box_id, 3u64) - 0.75f32) < 0.001f32)
+		d.tick(0.06f32, true)
+		assert(test_bus_gain(box_id, 1u64) == 0.2f32 && test_bus_gain(box_id, 3u64) == 0.5f32)
+		assert(test_bus_gain(box_id, 2u64) == 1.0f32)
+
+		// A held duck sends nothing, so a manual change survives
+		audio_api.Audio.set_bus_gain(audio_api.BUS_MUSIC, 0.9f32)
+		d.tick(0.016f32, true)
+		assert(test_bus_gain(box_id, 1u64) == 0.9f32)
+
+		// Release: halfway after 100 ms, then exactly the base gain
+		d.tick(0.1f32, false)
+		assert(std.f32.abs(test_bus_gain(box_id, 1u64) - 0.5f32) < 0.001f32)
+		d.tick(1.0f32, false)
+		assert(test_bus_gain(box_id, 1u64) == 0.8f32 && test_bus_gain(box_id, 3u64) == 1.0f32)
+
+		// A new base gain takes effect on the next tick
+		assert(d.set_target(audio_api.BUS_MUSIC, 0.4f32, 0.1f32))
+		d.tick(0.016f32, false)
+		assert(test_bus_gain(box_id, 1u64) == 0.4f32 && d.targets.len() == 2u64)
+	}
+}

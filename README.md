@@ -29,8 +29,8 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 | `pkg/assets` | Blake3 `AssetId`, `Handle<T>`, `AssetStore<T>`, `AssetServerState`, `AssetGraph` DAG (`verify.spec` proved), pure-Blood glTF 2.0, GLB, WAV, FLAC, OGG, DDS, KTX2, and JPEG codecs, `DataAssetStore<T>`, `MediaCatalog`, and procedural meshes and textures. |
 | `pkg/scene` | Scene files with one entity per file, strict loading of several scenes into one world, `SceneSet`, unloading, edits by entity ID with undo and redo, and the `check` command for games. |
 | `pkg/gpu_api` | Linear-handle `service Gpu` across 15 handle types and 18 texture formats (including BC, ETC2, ASTC, sRGB, `Rgba16Float`, and `Depth32Float`), MSAA, MRT, indirect draw, timestamps, `Gpu.Sim`, and `Gpu.Wasm` (49 opcodes). |
-| `pkg/audio_api` | `service Audio` (`play`, `set_bus_gain`, `set_track`, `upload_clip`, `unload_clip`, `play_clip`, `set_bus_effect`), `Audio.Sim`, `Audio.Wasm`, 3D spatial attenuation, and `AudioPlugin`. |
-| `pkg/render` | `RenderGraph.plan`, persistent `linear struct GpuCache`, `Batch2DCache`, `TransientPool`, 2D SDF, sprite, 9-slice, and BiDi TrueType text (`text.blood`, `shaping.blood`), 3-pass GGX PBR with 3x3 PCF shadows, up to 32 dynamic point and spot lights, 256-light Clustered Forward+, SSAO, SSR, ACES and AgX HDR bloom (`pbr_cache.blood`, `pbr_advanced.blood`), DEFLATE PNG encoder, and 2D and 3D TUI renderer. |
+| `pkg/audio_api` | `service Audio` (`play`, `set_bus_gain`, `set_track`, `upload_clip`, `unload_clip`, `play_clip` with `start_sec` and `duration_sec` regions, `set_bus_effect`, `drain_ended_voices`, `clip_readiness`, `register_host_clip`), `Audio.Sim`, `Audio.Wasm`, `VoiceQueue`, and `BusDucker`. |
+| `pkg/render` | `RenderGraph.plan`, persistent `linear struct GpuCache`, `Batch2DCache`, `TransientPool`, immediate-mode `Draw2D` with transform and clip stacks (`draw2d.blood`), 2D SDF shapes, rounded rects, linear and radial gradients, five blend modes, sprite, 9-slice, and BiDi TrueType text (`text.blood`, `shaping.blood`), 3-pass GGX PBR with 3x3 PCF shadows, up to 32 dynamic point and spot lights, 256-light Clustered Forward+, SSAO, SSR, ACES and AgX HDR bloom (`pbr_cache.blood`, `pbr_advanced.blood`), DEFLATE PNG encoder, and 2D and 3D TUI renderer. |
 | `pkg/plugin` | Non-generic `plugin.Plugin` trait, `@derive(plugin.App)`, `WorldView`, execution-order validation, `AppLoop` (`step_frame_with`, `step_fixed_n_with`), and Studio contribution routing. |
 
 ### Pluggable domain modules (`caps: []`)
@@ -44,6 +44,7 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 | `pkg/camera` | `VirtualCamera`, `CameraImpulse`, `CameraBrain` priority blending with 64-bit origin recentering, and `CameraPlugin`. |
 | `pkg/vfx` | SoA `ParticleEmitter` and `Particle`, `VfxKern` (`Serial` and `Pool`), billboard and ribbon extraction, `GpuVfxCache` compute particles, and `VfxPlugin`. |
 | `pkg/ui_layout` | Flexbox and 2D Grid layout solver over `ChildOf`, scissor clipping, hit-testing, focus navigation, `A11yTree`, and `UiLayoutPlugin`. |
+| `pkg/audio_plugin` | `AudioSource3D` and `AudioListener3D` columns, `step_spatial_audio` with inverse, linear, and exponential rolloff and Doppler, the Studio mixer extension, and `AudioPlugin`. |
 | `pkg/tilemap` | `Camera2D`, 16x16 chunk `tilemap.Layer`, `ChunkMeshCache`, 4-bit autotiling, run-length AABB collider baking, and `TilemapPlugin`. |
 | `pkg/gas` | Hierarchical `TagSet` bitsets, `Attribute`, `ActiveEffect` stacks, `AbilitySlot`, `PredictionKey` rollback, and `GasPlugin`. |
 | `pkg/world_stream` | 64-bit `CellCoord` World Partition streaming (`verify.spec` proved), nested `PrefabDef` instantiation with `EntityMapper` overrides, and `WorldStreamPlugin`. |
@@ -56,7 +57,7 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 ### Platform backends and tooling
 
 - **Native backends.** `pkg/gpu_native` (`wgpu-native` v29 with Wayland, X11, Metal, and Win32 surface attachment, swapchains, compute, readback), `pkg/platform_native` (Linux Wayland and X11, macOS Cocoa and `CAMetalLayer`, Windows Win32, mobile bridges, cross-platform gamepads with rumble, PNG and WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice synth, PCM clip mixer, per-bus DSP, and `set_track` music playback over PipeWire, PulseAudio, ALSA, CoreAudio, and WASAPI), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer`, `Transport.UdpPeer`, and `Transport.UdpReliablePeer` over `std.sys.Net`), `pkg/hot_reload_native` (`FileWatcher.Native` over Linux `inotify`, macOS `kqueue`, Windows `ReadDirectoryChangesW`, and polling fallback), and `pkg/plugin_native` (optional C-ABI dynamic plugin loader over `dlopen` and `LoadLibraryA`).
-- **WebAssembly.** `pkg/platform_wasm` (zero-import pull-ABI bridge, unified 2D, 3D, PBR, and compute WebGPU executor in `bloody_webgpu.js`, browser gamepads, touch, IME, and `fetch` plus IndexedDB storage), `pkg/wasm_smoke`.
+- **WebAssembly.** `pkg/platform_wasm` (zero-import pull-ABI bridge, unified 2D, 3D, PBR, and compute WebGPU executor in `bloody_webgpu.js`, browser gamepads, touch, IME, and `fetch` plus IndexedDB asset caching, saves up to 16 MiB in localStorage or IndexedDB, and `bloody_webhost.js`, which connects a module to its canvas, input, audio, saves, and frame loop), `pkg/wasm_smoke`.
 - **Agent and editor tooling.** `pkg/agent` (JSON-RPC 2.0 protocol, typed row transactions, `StudioContribution` and `StudioEvent` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server with `poll_app_with` and client, and the `serve` command for games), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D and 3D viewport transform gizmos), `pkg/studio` (standalone desktop Studio built on Blood's native `ui` and `ui.kit` packages with five workspaces, live plugin contributions, GPU viewport, and TCP attach), `pkg/test_runner`.
 
 ## Example games
@@ -93,7 +94,7 @@ blood build pong_native.main -o /tmp/pong_native
 /tmp/pong_native tui
 ```
 
-3. Build and verify both WebAssembly modules in Node.js. The smoke test compares serial and pooled ECS integration across 513 rows before it checks the WebGPU commands. Blood runs the pool on one thread in WebAssembly. Both modules require zero host imports.
+3. Build and verify both WebAssembly modules in Node.js. The smoke test compares serial and pooled ECS integration across 513 rows before it checks the WebGPU commands. The last command checks the WebAudio host against a mock `AudioContext`. Blood runs the pool on one thread in WebAssembly. Both modules require zero host imports.
 
 ```sh
 blood build pong_wasm --release --target wasm32-unknown-unknown --emit cdylib -o /tmp/pong.wasm
@@ -101,6 +102,8 @@ node games/pong_wasm/web/host.mjs /tmp/pong.wasm
 
 blood build wasm_smoke --release --target wasm32-unknown-unknown --emit cdylib -o /tmp/wasm_smoke.wasm
 node pkg/platform_wasm/web/verify_webgpu_abi.mjs /tmp/wasm_smoke.wasm
+node pkg/platform_wasm/web/verify_webaudio.mjs
+node pkg/platform_wasm/web/verify_webhost.mjs
 ```
 
 4. Build Bloody Studio and write a picture of it with a demo world:

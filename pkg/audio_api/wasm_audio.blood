@@ -20,14 +20,23 @@ pub const audio_api.WASM_AUDIO_OP_SEEK_VOICE: u32 = 13u32
 pub const audio_api.WASM_AUDIO_OP_FADE_VOICE: u32 = 14u32
 pub const audio_api.WASM_AUDIO_OP_PUSH_STREAM_PCM: u32 = 15u32
 
+@derive(Copy, std.Eq, std.Show)
+pub struct audio_api.WasmLiveVoice {
+	pub voice_id: u32
+	/// Clip the voice plays, or 0 for a tone.
+	pub clip_id: u32
+}
+
 pub struct audio_api.WasmAudioState {
 	pub events: std.bytes.Bytes
 	pub next_voice: u32
 	pub next_clip: u32
 	pub total_played: u64
 	pub master_gain: f32
-	pub live_voices: Vec<u32>
+	pub live_voices: Vec<audio_api.WasmLiveVoice>
 	pub paused_voices: Vec<u32>
+	pub ended_voices: Vec<u32>
+	pub clip_states: Vec<audio_api.ClipStatus>
 }
 
 pub fn audio_api.wasm_audio_state_new() -> u64 {
@@ -39,6 +48,8 @@ pub fn audio_api.wasm_audio_state_new() -> u64 {
 		master_gain: 1.0f32,
 		live_voices: [],
 		paused_voices: [],
+		ended_voices: [],
+		clip_states: [],
 	}
 	std.hot.box_new<audio_api.WasmAudioState>(move st)
 }
@@ -56,6 +67,23 @@ pub fn audio_api.wasm_audio_event_len(box_id: u64) -> u32 {
 
 pub fn audio_api.wasm_audio_total_played(box_id: u64) -> u64 {
 	std.hot.with_box<audio_api.WasmAudioState, u64>(box_id) { st => st.total_played }
+}
+
+/// Records that the browser host ended `voice_id`: natural end, voice steal, or failed playback.
+/// Does nothing when the voice is no longer live, so a host report that arrives after `stop` or
+/// `unload_clip` is not counted twice.
+pub fn audio_api.wasm_audio_mark_voice_ended(box_id: u64, voice_id: u32) {
+	let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+		if remove_live_voice(mut st, voice_id) {
+			push_ended_voice(mut st.ended_voices, voice_id)
+		}
+		0u64
+	}
+}
+
+/// Records the host decode state of `clip_id` (0=Missing, 1=Loading, 2=Ready, 3=Failed).
+pub fn audio_api.wasm_audio_set_clip_readiness(box_id: u64, clip_id: u32, status_code: u32) {
+	set_host_clip(box_id, clip_id, audio_api.ClipReadiness.from_u32(status_code))
 }
 
 pub fn audio_api.wasm_audio_state_drop(box_id: u64) {
@@ -77,6 +105,38 @@ priv fn vec_remove_u32(mut items: Vec<u32>, target: u32) {
 	}
 }
 
+/// Removes `voice_id` from the live and paused lists. Returns false when it was not live.
+priv fn remove_live_voice(mut st: audio_api.WasmAudioState, voice_id: u32) -> bool {
+	vec_remove_u32(mut st.paused_voices, voice_id)
+	for i in 0..st.live_voices.len() {
+		if st.live_voices[i].voice_id == voice_id {
+			ecs.vec_swap_remove_drop(mut st.live_voices, i)
+			return true
+		}
+	}
+	false
+}
+
+priv fn is_live_voice(st: audio_api.WasmAudioState, voice_id: u32) -> bool {
+	for i in 0..st.live_voices.len() {
+		if st.live_voices[i].voice_id == voice_id {
+			return true
+		}
+	}
+	false
+}
+
+priv fn set_host_clip(box_id: u64, clip_id: u32, readiness: audio_api.ClipReadiness) {
+	if clip_id == 0u32 {
+		return ()
+	}
+	let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+		clip_status_set(mut st.clip_states, clip_id, readiness)
+		st.next_clip = next_clip_after(st.next_clip, clip_id)
+		0u64
+	}
+}
+
 /// Pull-ABI audio layer: encodes all `Audio` service calls as binary events into a ring
 /// buffer that the browser host drains and executes via WebAudio. No mixing happens here.
 pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
@@ -85,7 +145,7 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			let vid = st.next_voice
 			st.next_voice += 1u32
 			st.total_played += 1u64
-			st.live_voices.push(vid)
+			st.live_voices.push(audio_api.WasmLiveVoice { voice_id: vid, clip_id: 0u32 })
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_PLAY_TONE)
 			st.events.push_u32_le(32u32)
 			st.events.push_u32_le(desc.sound.id)
@@ -101,8 +161,7 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 	}
 	fn stop(voice: audio_api.VoiceId) {
 		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
-			vec_remove_u32(mut st.live_voices, voice.id)
-			vec_remove_u32(mut st.paused_voices, voice.id)
+			let _ = remove_live_voice(mut st, voice.id)
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_STOP_VOICE)
 			st.events.push_u32_le(4u32)
 			st.events.push_u32_le(voice.id)
@@ -154,11 +213,23 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			for i in 0..samples.len() {
 				push_f32_le(mut st.events, samples[i])
 			}
+			clip_status_set(mut st.clip_states, cid, audio_api.ClipReadiness.Ready)
 			cid
 		}
 	}
 	fn unload_clip(clip_id: u32) {
 		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
+			let i: u64 = 0u64
+			while i < st.live_voices.len() {
+				let v = st.live_voices[i]
+				if clip_id != 0u32 && v.clip_id == clip_id {
+					let _ = remove_live_voice(mut st, v.voice_id)
+					push_ended_voice(mut st.ended_voices, v.voice_id)
+				} else {
+					i += 1u64
+				}
+			}
+			clip_status_set(mut st.clip_states, clip_id, audio_api.ClipReadiness.Missing)
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_UNLOAD_CLIP)
 			st.events.push_u32_le(4u32)
 			st.events.push_u32_le(clip_id)
@@ -170,9 +241,9 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			let vid = st.next_voice
 			st.next_voice += 1u32
 			st.total_played += 1u64
-			st.live_voices.push(vid)
+			st.live_voices.push(audio_api.WasmLiveVoice { voice_id: vid, clip_id: desc.clip_id })
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_PLAY_CLIP)
-			st.events.push_u32_le(28u32)
+			st.events.push_u32_le(36u32)
 			st.events.push_u32_le(desc.clip_id)
 			push_f32_le(mut st.events, desc.gain)
 			push_f32_le(mut st.events, desc.pan)
@@ -180,12 +251,14 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			st.events.push_u32_le(desc.bus)
 			st.events.push_u32_le(if desc.looping { 1u32 } else { 0u32 })
 			st.events.push_u32_le(vid)
+			push_f32_le(mut st.events, desc.start_sec)
+			push_f32_le(mut st.events, desc.duration_sec)
 			vid
 		}
 	}
 	fn pause_voice(voice_id: u32) {
 		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
-			if !st.paused_voices.contains(voice_id) {
+			if is_live_voice(st, voice_id) && !st.paused_voices.contains(voice_id) {
 				st.paused_voices.push(voice_id)
 			}
 			st.events.push_u32_le(audio_api.WASM_AUDIO_OP_PAUSE_VOICE)
@@ -238,7 +311,7 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 	}
 	fn voice_is_playing(voice_id: u32) -> bool {
 		std.hot.with_box<audio_api.WasmAudioState, bool>(box_id) { st =>
-			st.live_voices.contains(voice_id) && !st.paused_voices.contains(voice_id)
+			is_live_voice(st, voice_id) && !st.paused_voices.contains(voice_id)
 		}
 	}
 	fn push_stream_pcm(stream_id: u32, samples: [f32], channels: u16, sample_rate: u32) {
@@ -254,6 +327,20 @@ pub layer Audio.Wasm(box_id: u64): audio_api.Audio {
 			}
 			0u64
 		}
+	}
+	fn drain_ended_voices() -> Vec<u32> {
+		std.hot.with_box_mut<audio_api.WasmAudioState, Vec<u32>>(box_id) { mut st =>
+			let empty: Vec<u32> = []
+			std.mem.replace(mut st.ended_voices, move empty)
+		}
+	}
+	fn clip_readiness(clip_id: u32) -> audio_api.ClipReadiness {
+		std.hot.with_box<audio_api.WasmAudioState, audio_api.ClipReadiness>(box_id) { st =>
+			clip_status_get(st.clip_states, clip_id)
+		}
+	}
+	fn register_host_clip(clip_id: u32, readiness: audio_api.ClipReadiness) {
+		set_host_clip(box_id, clip_id, readiness)
 	}
 	fn set_bus_effect(bus: u32, fx: audio_api.DspEffect) {
 		let _ = std.hot.with_box_mut<audio_api.WasmAudioState, u64>(box_id) { mut st =>
@@ -320,6 +407,8 @@ test "audio wasm encodes all opcodes cleanly and begin_frame clears ring without
 			pitch: 1.2f32,
 			bus: 1u32,
 			looping: true,
+			start_sec: 0.5f32,
+			duration_sec: 1.25f32,
 		})
 		assert(v2 == 2u32)
 
@@ -360,7 +449,10 @@ test "audio wasm encodes all opcodes cleanly and begin_frame clears ring without
 				assert(read_u32_le_at(bytes, off) == 5u32)
 			} else if op == audio_api.WASM_AUDIO_OP_PLAY_CLIP {
 				found_play_clip = true
-				assert(plen == 28u64)
+				assert(plen == 36u64)
+				assert(read_u32_le_at(bytes, off + 24u64) == 2u32)
+				assert(std.f32.from_bits(read_u32_le_at(bytes, off + 28u64)) == 0.5f32)
+				assert(std.f32.from_bits(read_u32_le_at(bytes, off + 32u64)) == 1.25f32)
 			} else if op == audio_api.WASM_AUDIO_OP_STOP_VOICE {
 				found_stop_voice = true
 				assert(plen == 4u64)
@@ -492,4 +584,65 @@ test "audio wasm encodes voice controls, unload_clip, and push_stream_pcm opcode
 		0u64
 	}
 	assert(mask == 0x7Fu32)
+}
+
+test "audio wasm retires voices on host reports and unload_clip exactly once" {
+	let box_id = audio_api.wasm_audio_state_new()
+	defer audio_api.wasm_audio_state_drop(box_id)
+	provide { audio_api.Audio.Wasm(box_id) } {
+		let samples: Vec<f32> = [0.25f32, -0.25f32]
+		let a = audio_api.Audio.upload_clip(samples.view_of(), 48000u32, 1u16)
+		let b = audio_api.Audio.upload_clip(samples.view_of(), 48000u32, 1u16)
+		let va = audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: a })
+		let vb = audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: b })
+		let va2 = audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: a })
+		let tone = audio_api.Audio.play(audio_api.PlayDesc { sound: audio_api.SoundId { id: 1u32 } })
+		audio_api.Audio.pause_voice(vb)
+		assert(audio_api.Audio.active_voices() == 4u64)
+
+		// Host reports the paused voice as stolen
+		audio_api.wasm_audio_mark_voice_ended(box_id, vb)
+		audio_api.wasm_audio_mark_voice_ended(box_id, vb)
+		assert(audio_api.Audio.active_voices() == 3u64)
+		assert(audio_api.Audio.drain_ended_voices() == [vb])
+		// Pausing a retired voice does not track it again
+		audio_api.Audio.pause_voice(vb)
+		std.hot.with_box<audio_api.WasmAudioState, u64>(box_id) { st =>
+			assert(st.paused_voices.is_empty())
+			0u64
+		}
+
+		// unload_clip retires only voices of that clip, and the later host report adds nothing
+		audio_api.Audio.unload_clip(a)
+		audio_api.wasm_audio_mark_voice_ended(box_id, va)
+		let ended = audio_api.Audio.drain_ended_voices()
+		assert(ended.len() == 2u64 && ended.contains(va) && ended.contains(va2))
+		assert(!audio_api.Audio.voice_is_playing(va) && audio_api.Audio.voice_is_playing(tone.id))
+
+		// An explicit stop is not an ended voice, even when the host reports it afterwards
+		audio_api.Audio.stop(tone)
+		audio_api.wasm_audio_mark_voice_ended(box_id, tone.id)
+		assert(audio_api.Audio.drain_ended_voices().is_empty())
+		assert(audio_api.Audio.active_voices() == 0u64)
+	}
+}
+
+test "audio wasm follows host decode readiness" {
+	let box_id = audio_api.wasm_audio_state_new()
+	defer audio_api.wasm_audio_state_drop(box_id)
+	provide { audio_api.Audio.Wasm(box_id) } {
+		audio_api.Audio.register_host_clip(40u32, audio_api.ClipReadiness.Loading)
+		assert(audio_api.Audio.clip_readiness(40u32) == audio_api.ClipReadiness.Loading)
+		assert(audio_api.wasm_audio_event_len(box_id) == 0u32)
+		audio_api.wasm_audio_set_clip_readiness(box_id, 40u32, 2u32)
+		assert(audio_api.Audio.clip_readiness(40u32) == audio_api.ClipReadiness.Ready)
+		audio_api.wasm_audio_set_clip_readiness(box_id, 41u32, 3u32)
+		assert(audio_api.Audio.clip_readiness(41u32) == audio_api.ClipReadiness.Failed)
+
+		let samples: Vec<f32> = [0.25f32]
+		let cid = audio_api.Audio.upload_clip(samples.view_of(), 48000u32, 1u16)
+		assert(cid == 42u32 && audio_api.Audio.clip_readiness(cid) == audio_api.ClipReadiness.Ready)
+		audio_api.Audio.unload_clip(40u32)
+		assert(audio_api.Audio.clip_readiness(40u32) == audio_api.ClipReadiness.Missing)
+	}
 }

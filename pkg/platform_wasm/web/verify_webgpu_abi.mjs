@@ -5,6 +5,21 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createBloodyWebGpuExecutor, WASM_OP } from "./bloody_webgpu.js";
+import {
+  BLEND_ADDITIVE,
+  BLEND_ALPHA,
+  BLEND_CODES,
+  BLEND_MULTIPLY,
+  BLEND_OPAQUE,
+  BLEND_PREMULTIPLIED,
+  QUAD2D_WGSL,
+  VERT_ATTRIBUTES,
+  VERT_STRIDE,
+  applyGlBlendState,
+  blendStateFromCode,
+  premultipliedOutputBlendState,
+  quadFragmentEntry,
+} from "./bloody_web2d.js";
 
 function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm") {
   let nextHandle = 1;
@@ -389,27 +404,128 @@ assert.equal(log.destroyedTextures, 4, "all 4 textures must be destroyed cleanly
 // 5. Verify legacy 2D opcodes (CLEAR + WRITE_BUF + DRAW + SUBMIT) also run cleanly on the same executor
 const legacyMock = createStrictMockGpuDevice("bgra8unorm");
 const legacyExec = createBloodyWebGpuExecutor(legacyMock.device, legacyMock.ctx, "bgra8unorm");
-const legacyBuf = new ArrayBuffer(8 + 16 + 8 + 12 + 40 + 8 + 16 + 8);
-const ldv = new DataView(legacyBuf);
-let loff = 0;
-// OP_CLEAR
-ldv.setUint32(loff, WASM_OP.CLEAR_PASS, true); ldv.setUint32(loff + 4, 16, true); loff += 8;
-ldv.setFloat32(loff, 0.1, true); ldv.setFloat32(loff + 4, 0.2, true); ldv.setFloat32(loff + 8, 0.3, true); ldv.setFloat32(loff + 12, 1.0, true); loff += 16;
-// OP_WRITE_BUF (1 vertex = 40 bytes)
-ldv.setUint32(loff, WASM_OP.WRITE_BUF, true); ldv.setUint32(loff + 4, 52, true); loff += 8;
-ldv.setUint32(loff, 99, true); ldv.setUint32(loff + 4, 0, true); ldv.setUint32(loff + 8, 40, true); loff += 52;
-// OP_DRAW
-ldv.setUint32(loff, WASM_OP.DRAW, true); ldv.setUint32(loff + 4, 16, true); loff += 8;
-ldv.setUint32(loff, 6, true); ldv.setUint32(loff + 4, 1, true); ldv.setUint32(loff + 8, 0, true); ldv.setUint32(loff + 12, 0, true); loff += 16;
-// OP_SUBMIT
-ldv.setUint32(loff, WASM_OP.SUBMIT, true); ldv.setUint32(loff + 4, 0, true); loff += 8;
+// One draw per blend code, plus a leading draw before any SET_BLEND that must use BLEND_ALPHA.
+const legacyWords = [];
+const f32Word = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
+const emit = (op, words) => legacyWords.push(op, words.length * 4, ...words);
+emit(WASM_OP.CLEAR_PASS, [0.1, 0.2, 0.3, 1.0].map(f32Word));
+emit(WASM_OP.WRITE_BUF, [99, 0, VERT_STRIDE * 6, ...new Array((VERT_STRIDE / 4) * 6).fill(0)]);
+emit(WASM_OP.DRAW, [6, 1, 0, 0]);
+for (const code of BLEND_CODES) {
+  emit(WASM_OP.SET_BLEND, [code]);
+  emit(WASM_OP.DRAW, [6, 1, 0, 0]);
+}
+emit(WASM_OP.SUBMIT, []);
 
-legacyExec.executeBytes(new Uint8Array(legacyBuf, 0, loff));
+legacyExec.executeBytes(new Uint8Array(new Uint32Array(legacyWords).buffer));
 assert.equal(legacyMock.log.renderPasses.length, 1, "legacy 2D path must execute 1 swapchain render pass");
-assert.equal(legacyMock.log.renderPasses[0].draws.length, 1, "legacy 2D path must execute 1 draw");
+assert.equal(legacyMock.log.renderPasses[0].draws.length, 1 + BLEND_CODES.length, "legacy 2D path must execute every draw");
 assert.equal(legacyMock.log.submits, 1, "legacy 2D path must submit once");
+assert.deepEqual(
+  legacyMock.log.renderPasses[0].pipelines.map((p) => p.desc.fragment.targets[0].blend),
+  [BLEND_ALPHA, ...BLEND_CODES].map(blendStateFromCode),
+  "SET_BLEND must select the pipeline with the matching blend state",
+);
+assert.deepEqual(
+  legacyMock.log.renderPasses[0].pipelines.map((p) => p.desc.fragment.entryPoint),
+  [BLEND_ALPHA, ...BLEND_CODES].map(quadFragmentEntry),
+  "SET_BLEND must select the fragment entry point that matches the blend state",
+);
+for (const p of legacyMock.log.renderPipelines) {
+  assert.equal(p.desc.vertex.buffers[0].arrayStride, VERT_STRIDE, "2D pipelines must use the 68-byte vertex");
+}
 legacyExec.destroy();
 executor.destroy();
+
+// 6. The simple, EX, and MRT pipeline opcodes must decode every blend code.
+const pipeMock = createStrictMockGpuDevice("bgra8unorm");
+const pipeExec = createBloodyWebGpuExecutor(pipeMock.device, pipeMock.ctx, "bgra8unorm");
+{
+  const words = [];
+  const cmd = (op, payload) => words.push(op, payload.length * 4, ...payload);
+  const entry = [4, 0x6e69616d]; // length-prefixed "main"
+  const attr = [0, 0, 1]; // location 0, offset 0, float32x3
+  cmd(WASM_OP.COMPILE_SHADER, [1, 4, 0x6e69616d]);
+  let id = 10;
+  for (const code of BLEND_CODES) {
+    cmd(WASM_OP.CREATE_RENDER_PIPELINE, [id++, 1, 0, 0, 2, 0, code, 12, 1, ...attr, ...entry, ...entry]);
+    // depth_compare = 4 (GreaterEqual) sits between depth_only and the vertex stride
+    cmd(WASM_OP.CREATE_RENDER_PIPELINE_EX, [id++, 1, 0, 1, 2, code, 0, 0, 0, 1, 1, 0, 4, 12, 1, ...attr, ...entry, ...entry]);
+    cmd(WASM_OP.CREATE_RENDER_PIPELINE_MRT, [id++, 1, 2, 0, 3, 0, 2, code, 0, 0, 1, 0, 12, 1, ...attr, ...entry, ...entry]);
+  }
+  pipeExec.executeBytes(new Uint8Array(new Uint32Array(words).buffer));
+}
+assert.equal(pipeMock.log.renderPipelines.length, BLEND_CODES.length * 3);
+pipeMock.log.renderPipelines.forEach((p, i) => {
+  const want = blendStateFromCode(BLEND_CODES[Math.floor(i / 3)]);
+  assert.equal(p.desc.fragment.targets.length, i % 3 === 2 ? 2 : 1);
+  for (const t of p.desc.fragment.targets) assert.deepEqual(t.blend, want, `pipeline ${i} has the wrong blend state`);
+  assert.equal(p.desc.vertex.buffers[0].arrayStride, 12, `pipeline ${i} has the wrong vertex stride`);
+  if (i % 3 === 1) assert.equal(p.desc.depthStencil.depthCompare, "greater-equal", "EX pipelines must decode depth_compare");
+});
+pipeExec.destroy();
+
+// 7. The 2D shader, vertex layout, and blend tables must match the Blood and C sources.
+const repo = path.resolve(import.meta.dirname, "../../..");
+const readSource = (rel) => fs.readFileSync(path.join(repo, rel), "utf8");
+const section = (src, start, end) => {
+  const from = src.indexOf(start);
+  assert.ok(from >= 0, `source section not found: ${start}`);
+  return src.slice(from, src.indexOf(end, from));
+};
+const renderSrc = readSource("pkg/render/render.blood");
+const wgslMarker = 'pub const render.SHADER_2D_WGSL: str = r#"';
+assert.equal(QUAD2D_WGSL, section(renderSrc, wgslMarker, '"#').slice(wgslMarker.length),
+  "QUAD2D_WGSL in bloody_web2d.js must be a verbatim copy of render.SHADER_2D_WGSL");
+
+const batchSrc = readSource("pkg/render/batch.blood");
+assert.equal(Number(batchSrc.match(/QUAD2D_VERT_STRIDE: u32 = (\d+)u32/)[1]), VERT_STRIDE);
+assert.deepEqual(
+  [...section(batchSrc, "pub fn render.quad2d_vertex_layout", "\n}\n")
+    .matchAll(/location: (\d+)u32, offset: (\d+)u32, format: \.(\w+)/g)]
+    .map((m) => ({ shaderLocation: Number(m[1]), offset: Number(m[2]), format: m[3].toLowerCase() })),
+  VERT_ATTRIBUTES.map((a) => ({ ...a })),
+  "VERT_ATTRIBUTES must match render.quad2d_vertex_layout",
+);
+
+const blendNames = {
+  Opaque: BLEND_OPAQUE, Alpha: BLEND_ALPHA, Additive: BLEND_ADDITIVE, Premultiplied: BLEND_PREMULTIPLIED, Multiply: BLEND_MULTIPLY,
+};
+for (const [file, fn] of [
+  ["pkg/gpu_api/sim_wasm.blood", "pub fn gpu_api.wasm_blend_code"],
+  ["pkg/gpu_native/gpu_native.blood", "priv fn blend_code"],
+]) {
+  const codes = Object.fromEntries(
+    [...section(readSource(file), fn, "\n}\n").matchAll(/\.(\w+) => (\d+)u32/g)].map((m) => [m[1], Number(m[2])]));
+  assert.deepEqual(codes, blendNames, `${fn} must match the BLEND_* constants`);
+}
+assert.deepEqual(
+  Object.fromEntries([...section(batchSrc, "pub fn render.quad_fragment_entry", "\n}\n").matchAll(/\.(\w+) => "(\w+)"/g)]
+    .map((m) => [blendNames[m[1]], m[2]])),
+  Object.fromEntries(BLEND_CODES.map((c) => [c, quadFragmentEntry(c)])),
+  "quadFragmentEntry must match render.quad_fragment_entry",
+);
+
+// WebGL2 blend calls must use the same factors as the WebGPU blend states.
+const glFactor = { "one": "ONE", "dst": "DST_COLOR", "src-alpha": "SRC_ALPHA", "one-minus-src-alpha": "ONE_MINUS_SRC_ALPHA" };
+const glNames = new Proxy({}, { get: (_, k) => k });
+for (const code of BLEND_CODES) {
+  for (const blend of [blendStateFromCode(code), premultipliedOutputBlendState(code)]) {
+    const calls = [];
+    const gl = new Proxy({
+      enable: (c) => calls.push(["enable", c]),
+      disable: (c) => calls.push(["disable", c]),
+      blendFuncSeparate: (...f) => calls.push(["blendFuncSeparate", ...f]),
+    }, { get: (t, k) => t[k] ?? glNames[k] });
+    applyGlBlendState(gl, blend);
+    assert.deepEqual(calls, blend === undefined
+      ? [["disable", "BLEND"]]
+      : [["enable", "BLEND"], ["blendFuncSeparate",
+          glFactor[blend.color.srcFactor], glFactor[blend.color.dstFactor],
+          glFactor[blend.alpha.srcFactor], glFactor[blend.alpha.dstFactor]]]);
+  }
+}
+assert.deepEqual(blendStateFromCode(BLEND_MULTIPLY).color, { srcFactor: "dst", dstFactor: "one-minus-src-alpha", operation: "add" });
 
 console.log(JSON.stringify({
   wasmPath,
@@ -428,4 +544,6 @@ console.log(JSON.stringify({
   bufferCopies: log.bufferCopies.length,
   submits: log.submits,
   legacy2dVerified: true,
+  blendModesVerified: BLEND_CODES.length,
+  shader2dParityVerified: true,
 }, null, 2));

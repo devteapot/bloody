@@ -129,6 +129,13 @@ typedef struct BanPulseApi {
 } BanPulseApi;
 #endif
 
+/* Clip readiness codes. They match audio_api.ClipReadiness.to_u32. */
+#define BAN_CLIP_MISSING 0u
+#define BAN_CLIP_READY 2u
+
+/* Ended voice ids kept between ban_drain_ended_voices calls. Matches audio_api.MAX_ENDED_VOICES. */
+#define BAN_MAX_ENDED 1024u
+
 typedef struct BanClip {
     uint32_t id;
     uint32_t in_use;
@@ -137,6 +144,12 @@ typedef struct BanClip {
     size_t num_frames;
     float *samples;
 } BanClip;
+
+/* Readiness reported through ban_register_host_clip. It overrides the uploaded clip table. */
+typedef struct BanHostClip {
+    uint32_t id;
+    uint32_t readiness;
+} BanHostClip;
 
 typedef struct BanVoice {
     uint32_t id;
@@ -154,6 +167,8 @@ typedef struct BanVoice {
     float duration_sec;
     float elapsed_sec;
     double playhead_frames;
+    size_t region_start; /* clip voices play frames [region_start, region_end) */
+    size_t region_end;
     uint32_t looping;
     uint32_t wave_kind; /* 0 = tri, 1 = sine, 2 = saw, 3 = square */
     uint32_t fade_active;
@@ -238,6 +253,12 @@ typedef struct BanDevice {
     BanStream streams[BAN_MAX_STREAMS];
     BanVoice voices[BAN_MAX_VOICES];
     BanClip clips[BAN_MAX_CLIPS];
+    BanHostClip *host_clips;
+    size_t host_clip_count;
+    size_t host_clip_cap;
+    uint32_t ended[BAN_MAX_ENDED]; /* ring of voices that ended without ban_stop */
+    uint32_t ended_head;
+    uint32_t ended_count;
 } BanDevice;
 
 static float ban_osc(uint32_t kind, float phase) {
@@ -257,6 +278,33 @@ static BanClip *ban_find_clip(BanDevice *d, uint32_t clip_id) {
         }
     }
     return NULL;
+}
+
+/* Deactivates a voice and queues its id. The oldest id is dropped when the ring is full. */
+static void ban_end_voice_locked(BanDevice *d, BanVoice *v) {
+    v->active = 0u;
+    d->ended[(d->ended_head + d->ended_count) % BAN_MAX_ENDED] = v->id;
+    if (d->ended_count < BAN_MAX_ENDED) {
+        d->ended_count += 1u;
+    } else {
+        d->ended_head = (d->ended_head + 1u) % BAN_MAX_ENDED;
+    }
+}
+
+static void ban_remove_host_clip_locked(BanDevice *d, uint32_t clip_id) {
+    for (size_t i = 0; i < d->host_clip_count; ++i) {
+        if (d->host_clips[i].id == clip_id) {
+            d->host_clips[i] = d->host_clips[--d->host_clip_count];
+            return;
+        }
+    }
+}
+
+/* Converts clip seconds to the nearest frame, clamped to [0, num_frames]. */
+static size_t ban_sec_to_frame(float sec, const BanClip *clip) {
+    if (!(sec > 0.0f)) return 0u;
+    double f = (double)sec * (double)clip->sample_rate + 0.5;
+    return f >= (double)clip->num_frames ? clip->num_frames : (size_t)f;
 }
 
 /*
@@ -289,14 +337,16 @@ static int ban_alloc_voice_slot_locked(BanDevice *d) {
             best = i;
         }
     }
+    ban_end_voice_locked(d, &d->voices[best]);
     return best;
 }
 
-static void ban_sample_clip_frame(const BanClip *clip, double ph, uint32_t looping, float *out_l, float *out_r) {
+/* Samples inside [start, end). The caller guarantees start < end <= num_frames. */
+static void ban_sample_clip_frame(const BanClip *clip, double ph, size_t start, size_t end, uint32_t looping, float *out_l, float *out_r) {
     size_t i0 = (size_t)ph;
-    if (i0 >= clip->num_frames) i0 = clip->num_frames - 1u;
+    if (i0 >= end) i0 = end - 1u;
     float frac = (float)(ph - (double)i0);
-    size_t i1 = (i0 + 1u < clip->num_frames) ? (i0 + 1u) : (looping ? 0u : i0);
+    size_t i1 = (i0 + 1u < end) ? (i0 + 1u) : (looping ? start : i0);
     uint32_t ch = clip->channels > 0u ? clip->channels : 1u;
     if (ch == 1u) {
         float a = clip->samples[i0];
@@ -379,18 +429,19 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
                 v->fade_active = fade_on;
                 v->fade_elapsed_sec = fade_t;
                 if (!v->looping && t >= v->duration_sec) {
-                    v->active = 0;
+                    ban_end_voice_locked(d, v);
                 }
             } else {
                 BanClip *clip = ban_find_clip(d, v->clip_id);
-                if (!clip || clip->num_frames == 0 || !clip->samples) {
-                    v->active = 0;
+                if (!clip || !clip->samples || v->region_end <= v->region_start) {
+                    ban_end_voice_locked(d, v);
                     continue;
                 }
                 float pitch = v->pitch < 0.05f ? 0.05f : v->pitch;
                 double step = ((double)clip->sample_rate / (double)sr) * (double)pitch;
                 double ph = v->playhead_frames;
-                double cf = (double)clip->num_frames;
+                double end = (double)v->region_end;
+                double len = (double)(v->region_end - v->region_start);
                 int finished = 0;
 
                 for (uint64_t f = 0; f < chunk; ++f) {
@@ -404,16 +455,16 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
                             cur_gain = v->fade_start_gain + (v->fade_target_gain - v->fade_start_gain) * frac;
                         }
                     }
-                    if (ph >= cf) {
+                    if (ph >= end) {
                         if (v->looping) {
-                            while (ph >= cf) ph -= cf;
+                            while (ph >= end) ph -= len;
                         } else {
                             finished = 1;
                             break;
                         }
                     }
                     float sl, sr_s;
-                    ban_sample_clip_frame(clip, ph, v->looping, &sl, &sr_s);
+                    ban_sample_clip_frame(clip, ph, v->region_start, v->region_end, v->looping, &sl, &sr_s);
                     bus_l[bi][f] += sl * cur_gain * pan_l;
                     bus_r[bi][f] += sr_s * cur_gain * pan_r;
                     ph += step;
@@ -422,8 +473,8 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
                 v->gain = cur_gain;
                 v->fade_active = fade_on;
                 v->fade_elapsed_sec = fade_t;
-                if (!v->looping && (finished || ph >= cf)) {
-                    v->active = 0;
+                if (!v->looping && (finished || ph >= end)) {
+                    ban_end_voice_locked(d, v);
                 }
             }
         }
@@ -441,7 +492,7 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
                 for (uint64_t f = 0; f < chunk; ++f) {
                     while (ph >= cf) ph -= cf;
                     float sl, sr_s;
-                    ban_sample_clip_frame(clip, ph, 1u, &sl, &sr_s);
+                    ban_sample_clip_frame(clip, ph, 0u, clip->num_frames, 1u, &sl, &sr_s);
                     bus_l[b][f] += sl * tr->gain;
                     bus_r[b][f] += sr_s * tr->gain;
                     ph += step;
@@ -1110,6 +1161,7 @@ void ban_shutdown(uint64_t dev_h) {
         d->bus_fx[b].delay_l = NULL;
         d->bus_fx[b].delay_r = NULL;
     }
+    free(d->host_clips);
     ban_mutex_destroy(&d->mu);
     free(d);
 }
@@ -1199,9 +1251,10 @@ void ban_unload_clip(uint64_t dev_h, uint32_t clip_id) {
     ban_mutex_lock(&d->mu);
     for (int i = 0; i < BAN_MAX_VOICES; ++i) {
         if (d->voices[i].active && d->voices[i].is_clip && d->voices[i].clip_id == clip_id) {
-            d->voices[i].active = 0u;
+            ban_end_voice_locked(d, &d->voices[i]);
         }
     }
+    ban_remove_host_clip_locked(d, clip_id);
     for (int b = 0; b < BAN_MAX_BUSES; ++b) {
         if (d->tracks[b].active && d->tracks[b].track_id == clip_id) {
             memset(&d->tracks[b], 0, sizeof(d->tracks[b]));
@@ -1218,11 +1271,73 @@ void ban_unload_clip(uint64_t dev_h, uint32_t clip_id) {
     free(old_samples);
 }
 
-uint32_t ban_play_clip(uint64_t dev_h, uint32_t clip_id, float gain, float pan, float pitch, uint32_t bus, uint32_t looping) {
+/* Moves up to out_len ended voice ids, oldest first, into out. Returns the number written. */
+uint64_t ban_drain_ended_voices(uint64_t dev_h, uint32_t *out, size_t out_len) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || !out) return 0u;
+    ban_mutex_lock(&d->mu);
+    uint64_t n = 0u;
+    while (n < out_len && d->ended_count > 0u) {
+        out[n++] = d->ended[d->ended_head];
+        d->ended_head = (d->ended_head + 1u) % BAN_MAX_ENDED;
+        d->ended_count -= 1u;
+    }
+    ban_mutex_unlock(&d->mu);
+    return n;
+}
+
+uint32_t ban_clip_readiness(uint64_t dev_h, uint32_t clip_id) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d) return BAN_CLIP_MISSING;
+    ban_mutex_lock(&d->mu);
+    uint32_t readiness = ban_find_clip(d, clip_id) ? BAN_CLIP_READY : BAN_CLIP_MISSING;
+    for (size_t i = 0; i < d->host_clip_count; ++i) {
+        if (d->host_clips[i].id == clip_id) {
+            readiness = d->host_clips[i].readiness;
+            break;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+    return readiness;
+}
+
+/* Returns 1 when stored, or 0 for clip id 0 or a failed allocation. */
+uint32_t ban_register_host_clip(uint64_t dev_h, uint32_t clip_id, uint32_t readiness) {
+    BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
+    if (!d || clip_id == 0u) return 0u;
+    uint32_t ok = 1u;
+    ban_mutex_lock(&d->mu);
+    /* Later uploads must not reuse an id the host picked. */
+    if (clip_id >= d->next_clip && clip_id < UINT32_MAX) d->next_clip = clip_id + 1u;
+    ban_remove_host_clip_locked(d, clip_id);
+    /* An uploaded clip keeps an explicit MISSING entry, because its default is READY. */
+    if (readiness != BAN_CLIP_MISSING || ban_find_clip(d, clip_id)) {
+        if (d->host_clip_count == d->host_clip_cap) {
+            size_t cap = d->host_clip_cap ? d->host_clip_cap * 2u : 16u;
+            BanHostClip *grown = (BanHostClip *)realloc(d->host_clips, cap * sizeof(*grown));
+            if (grown) {
+                d->host_clips = grown;
+                d->host_clip_cap = cap;
+            } else {
+                ok = 0u;
+            }
+        }
+        if (ok) {
+            d->host_clips[d->host_clip_count].id = clip_id;
+            d->host_clips[d->host_clip_count].readiness = readiness;
+            d->host_clip_count += 1u;
+        }
+    }
+    ban_mutex_unlock(&d->mu);
+    return ok;
+}
+
+uint32_t ban_play_clip(uint64_t dev_h, uint32_t clip_id, float gain, float pan, float pitch, uint32_t bus, uint32_t looping, float start_sec, float duration_sec) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d) return 0u;
     ban_mutex_lock(&d->mu);
-    if (!ban_find_clip(d, clip_id)) {
+    const BanClip *clip = ban_find_clip(d, clip_id);
+    if (!clip) {
         ban_mutex_unlock(&d->mu);
         return 0u;
     }
@@ -1241,7 +1356,14 @@ uint32_t ban_play_clip(uint64_t dev_h, uint32_t clip_id, float gain, float pan, 
     v->gain = gain;
     v->pan = pan;
     v->pitch = pitch > 0.05f ? pitch : 0.05f;
-    v->playhead_frames = 0.0;
+    v->region_start = ban_sec_to_frame(start_sec, clip);
+    v->region_end = clip->num_frames;
+    if (duration_sec > 0.0f) {
+        size_t len = ban_sec_to_frame(duration_sec, clip);
+        if (len == 0u) len = 1u;
+        if (len < clip->num_frames - v->region_start) v->region_end = v->region_start + len;
+    }
+    v->playhead_frames = (double)v->region_start;
     v->looping = looping;
     ban_mutex_unlock(&d->mu);
     return id;
@@ -1302,13 +1424,16 @@ void ban_seek_voice(uint64_t dev_h, uint32_t voice_id, uint64_t frame_pos) {
         if (!v->is_clip) {
             v->elapsed_sec = (float)frame_pos / (float)(d->sample_rate > 0u ? d->sample_rate : BAN_SAMPLE_RATE);
         } else {
-            BanClip *clip = ban_find_clip(d, v->clip_id);
-            if (clip && clip->num_frames > 0u) {
+            uint64_t start = (uint64_t)v->region_start;
+            uint64_t end = (uint64_t)v->region_end;
+            if (end > start) {
                 uint64_t pos = frame_pos;
-                if (v->looping) {
-                    pos = pos % (uint64_t)clip->num_frames;
-                } else if (pos > (uint64_t)clip->num_frames) {
-                    pos = (uint64_t)clip->num_frames;
+                if (pos < start) {
+                    pos = start;
+                } else if (v->looping) {
+                    pos = start + (pos - start) % (end - start);
+                } else if (pos > end) {
+                    pos = end;
                 }
                 v->playhead_frames = (double)pos;
             }

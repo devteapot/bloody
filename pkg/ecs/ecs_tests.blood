@@ -961,3 +961,222 @@ test "every way to replace a resource through Reflect moves its write counter" {
 	assert(ecs.Reflect.restore_json(mut w, snap, 1u64))
 	assert(ecs.Reflect.table_write_seq(w, 3u64) == seq + 3u64)
 }
+
+priv fn test_paddle(y: f32) -> ecs.TestPaddle {
+	ecs.TestPaddle { side: 0u8, y: y, speed: 1.0f32 }
+}
+
+priv fn test_entity(index: u32) -> ecs.Entity {
+	ecs.Entity { index: index, gen: 1u32 }
+}
+
+/// Not `Copy`, so the tests below also cover rows that own heap memory.
+pub struct ecs.TestInventory {
+	pub items: Vec<u32>
+}
+
+test "Dense.update and Dense.for_each_mut mutate in place and stamp change ticks" {
+	let d = ecs.Dense.new<ecs.TestPaddle>()
+	let a = test_entity(0u32)
+	let b = test_entity(1u32)
+	d.insert(a, test_paddle(1.0f32), 1u64)
+	d.insert(b, test_paddle(2.0f32), 1u64)
+	let seq = d.write_seq
+
+	assert(d.update(b, 5u64) { mut p => p.y += 10.0f32 })
+	assert(d.data[1].y == 12.0f32 && d.data[0].y == 1.0f32)
+	assert(d.changed_since(1u64) == [b])
+	assert(d.added_since(1u64).is_empty())
+	assert(d.epoch == 5u64 && d.write_seq == seq + 1u64)
+
+	// A missing entity and a stale generation both leave the table untouched
+	let calls: u64 = 0u64
+	assert(!d.update(test_entity(9u32), 6u64) { mut _p => calls += 1u64 })
+	assert(!d.update(ecs.Entity { index: 1u32, gen: 2u32 }, 6u64) { mut _p => calls += 1u64 })
+	assert(calls == 0u64)
+	assert(d.epoch == 5u64 && d.write_seq == seq + 1u64)
+
+	// An older tick stamps the row but never lowers the table epoch
+	assert(d.update(a, 3u64) { mut p => p.speed = 4.0f32 })
+	assert(d.changed_ticks[0] == 3u64 && d.epoch == 5u64)
+
+	let seen: Vec<ecs.Entity> = []
+	d.for_each_mut(8u64) { move e, mut p =>
+		seen.push(e)
+		p.y = e.index.to_f32() * 100.0f32
+	}
+	assert(seen == [a, b])
+	assert(d.data[0].y == 0.0f32 && d.data[1].y == 100.0f32)
+	assert(d.changed_since(7u64) == [a, b])
+	assert(d.epoch == 8u64 && d.write_seq == seq + 3u64)
+
+	let empty = ecs.Dense.new<ecs.TestPaddle>()
+	empty.for_each_mut(9u64) { move _e, mut _p => {} }
+	assert(empty.epoch == 0u64 && empty.write_seq == 0u64)
+}
+
+test "Dense.update edits rows that are not Copy" {
+	let d = ecs.Dense.new<ecs.TestInventory>()
+	let a = test_entity(0u32)
+	d.insert(a, ecs.TestInventory { items: [1u32] }, 1u64)
+	assert(d.update(a, 2u64) { mut inv => inv.items.push(7u32) })
+	d.for_each_mut(3u64) { move _e, mut inv => inv.items.push(8u32) }
+	assert(d.data[0].items == [1u32, 7u32, 8u32])
+	assert(d.changed_since(2u64) == [a])
+}
+
+test "Dense.update keeps the change stamp when the callback fails" {
+	let d = ecs.Dense.new<ecs.TestPaddle>()
+	let a = test_entity(0u32)
+	d.insert(a, test_paddle(1.0f32), 1u64)
+	let failed = try {
+		let _ = d.update(a, 4u64) { mut p =>
+			p.y = 9.0f32
+			fail std.NotFound {}
+		}?
+		false
+	} catch {
+		std.NotFound { .. } => true,
+	}
+	assert(failed && d.data[0].y == 9.0f32)
+	assert(d.changed_since(3u64) == [a] && d.epoch == 4u64)
+}
+
+test "Sparse.update and Sparse.for_each_mut mutate in place and stamp change ticks" {
+	let s = ecs.Sparse.new<ecs.TestPaddle>()
+	let a = test_entity(4u32)
+	let b = test_entity(2u32)
+	s.insert(a, test_paddle(1.0f32), 1u64)
+	s.insert(b, test_paddle(2.0f32), 1u64)
+	let seq = s.write_seq
+
+	assert(s.update(a, 5u64) { mut p => p.y = 7.0f32 })
+	assert(s.data[0].y == 7.0f32 && s.data[1].y == 2.0f32)
+	assert(s.changed_since(1u64) == [a])
+	assert(s.epoch == 5u64 && s.write_seq == seq + 1u64)
+	assert(!s.update(test_entity(3u32), 6u64) { mut p => p.y = 0.0f32 })
+	assert(s.epoch == 5u64 && s.write_seq == seq + 1u64)
+
+	s.for_each_mut(6u64) { move e, mut p => p.speed = e.index.to_f32() }
+	assert(s.data[0].speed == 4.0f32 && s.data[1].speed == 2.0f32)
+	assert(s.changed_since(5u64) == [a, b])
+	assert(s.epoch == 6u64 && s.write_seq == seq + 2u64)
+
+	let empty = ecs.Sparse.new<ecs.TestPaddle>()
+	empty.for_each_mut(9u64) { move _e, mut _p => {} }
+	assert(empty.epoch == 0u64 && empty.write_seq == 0u64)
+}
+
+test "Resource.update mutates in place and stamps the changed tick" {
+	let r = ecs.Resource.new(ecs.TestInventory { items: [1u32] }, 1u64)
+	let seq = ecs.resource_write_seq(r)
+	r.update(4u64) { mut inv => inv.items.push(2u32) }
+	assert(r.value.items == [1u32, 2u32])
+	assert(r.is_changed_since(3u64) && !r.is_added_since(1u64))
+	assert(ecs.resource_epoch(r) == 4u64 && ecs.resource_write_seq(r) == seq + 1u64)
+
+	// An older tick still raises write_seq but never lowers the changed tick
+	r.update(2u64) { mut inv => inv.items.clear() }
+	assert(r.value.items.is_empty())
+	assert(r.changed_tick == 4u64 && r.write_seq == seq + 2u64)
+}
+
+test "KeyMap binds, rebinds, and removes without stale entries" {
+	let m = ecs.KeyMap.new<u64>()
+	let a = test_entity(0u32)
+	let b = test_entity(1u32)
+	assert(m.is_empty())
+	assert(m.bind(10u64, a) && m.bind(20u64, b))
+	assert(m.len() == 2u64 && !m.is_empty())
+	assert(m.entity_of(10u64) == .Some(a) && m.key_of(b) == .Some(20u64))
+
+	// Binding the same pair again changes nothing
+	assert(m.bind(10u64, a) && m.len() == 2u64)
+
+	// Entity a moves to a new key: key 10 disappears
+	assert(m.bind(30u64, a))
+	assert(m.entity_of(10u64).is_none() && m.key_of(a) == .Some(30u64) && m.len() == 2u64)
+
+	// Key 20 moves to a new entity: b loses its key
+	let c = test_entity(2u32)
+	assert(m.bind(20u64, c))
+	assert(m.key_of(b).is_none() && m.entity_of(20u64) == .Some(c) && m.len() == 2u64)
+
+	// Binding a bound key to a bound entity collapses two bindings into one
+	assert(m.bind(30u64, c))
+	assert(m.len() == 1u64 && m.entity_to_key.len() == 1u64)
+	assert(m.entity_of(20u64).is_none() && m.key_of(a).is_none() && m.key_of(c) == .Some(30u64))
+
+	// A newer generation of the same index is a different entity
+	let c2 = ecs.Entity { index: 2u32, gen: 2u32 }
+	assert(m.key_of(c2).is_none() && m.remove_entity(c2).is_none())
+
+	assert(!m.bind(30u64, ecs.ENTITY_INVALID) && m.entity_of(30u64) == .Some(c))
+
+	assert(m.remove_key(30u64) == .Some(c))
+	assert(m.key_of(c).is_none() && m.remove_key(30u64).is_none())
+	assert(m.bind(40u64, a))
+	assert(m.remove_entity(a) == .Some(40u64))
+	assert(m.entity_of(40u64).is_none() && m.remove_entity(a).is_none())
+
+	assert(m.bind(50u64, b))
+	m.clear()
+	assert(m.is_empty() && m.entity_of(50u64).is_none() && m.key_of(b).is_none())
+}
+
+test "KeyMap accepts str keys and returns sorted snapshots" {
+	let m = ecs.KeyMap.new<str>()
+	assert(m.bind("delta", test_entity(1u32)))
+	assert(m.bind("alpha", test_entity(3u32)))
+	assert(m.bind("gone", test_entity(0u32)))
+	assert(m.bind("bravo", test_entity(2u32)))
+	assert(m.remove_key("gone") == .Some(test_entity(0u32)))
+
+	let by_key = m.sorted_by_key()
+	assert(by_key.len() == 3u64)
+	assert(by_key[0].key == "alpha" && by_key[1].key == "bravo" && by_key[2].key == "delta")
+	assert(by_key[0].entity == test_entity(3u32))
+
+	let by_entity = m.sorted_by_entity()
+	assert(by_entity.len() == 3u64)
+	assert(by_entity[0].key == "delta" && by_entity[1].key == "bravo" && by_entity[2].key == "alpha")
+}
+
+test "sorted traversal is stable after swap_remove reorders storage" {
+	let d = ecs.Dense.new<ecs.TestPaddle>()
+	let s = ecs.Sparse.new<ecs.TestPaddle>()
+	let keys = ecs.KeyMap.new<u64>()
+	for i in 0u32..5u32 {
+		let e = test_entity(i)
+		d.insert(e, test_paddle(i.to_f32()), 1u64)
+		s.insert(e, test_paddle(i.to_f32()), 1u64)
+		// Descending keys, with entity 2 left unbound
+		if i != 2u32 {
+			assert(keys.bind(100u64 - i.to_u64(), e))
+		}
+	}
+	assert(d.remove(test_entity(0u32), 2u64) && s.remove(test_entity(0u32), 2u64))
+
+	// swap_remove moved the last row into slot 0
+	assert(d.entities[0] == test_entity(4u32) && s.entities[0] == test_entity(4u32))
+	let expected = [test_entity(1u32), test_entity(2u32), test_entity(3u32), test_entity(4u32)]
+	assert(d.sorted_entities() == expected && s.sorted_entities() == expected)
+	// Sorting returns a copy, storage order is unchanged
+	assert(d.entities[0] == test_entity(4u32))
+
+	let ys: Vec<f32> = []
+	d.for_each_sorted { e, p =>
+		assert(p.y == e.index.to_f32())
+		ys.push(p.y)
+	}
+	s.for_each_sorted { _e, p => ys.push(p.y) }
+	assert(ys == [1.0f32, 2.0f32, 3.0f32, 4.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32])
+
+	let ks: Vec<u64> = []
+	d.for_each_by_key(keys) { k, e, p =>
+		assert(k == 100u64 - e.index.to_u64() && p.y == e.index.to_f32())
+		ks.push(k)
+	}
+	s.for_each_by_key(keys) { k, _e, _p => ks.push(k) }
+	assert(ks == [96u64, 97u64, 99u64, 96u64, 97u64, 99u64])
+}
