@@ -268,6 +268,9 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
     uint32_t imeCommitLen;
     uint32_t imeCommitCap;
     BpnTouchPoint touches[BPN_MAX_TOUCHES];
+    BpnTouchPoint committedTouches[BPN_MAX_TOUCHES];
+    BpnTouchEvent pendingTouchEvents[BPN_MAX_TOUCH_EVENTS];
+    uint32_t pendingTouchEventCount;
     BpnTouchEvent touchEvents[BPN_MAX_TOUCH_EVENTS];
     uint32_t touchEventCount;
     BOOL closed, resized, pendingResized, focused, grabbed, wantsGrab, cursorVisible, cursorHiddenByUs;
@@ -566,55 +569,94 @@ static NSString *bpnExtractString(id stringObj) {
 }
 - (void)upsertTouchId:(uint64_t)tid x:(float)x y:(float)y pressure:(float)p phase:(uint32_t)phase {
     if (phase > 3u) phase = 3u;
-    int coalesced = 0;
-    if (phase == 1u) {
-        for (uint32_t i = touchEventCount; i > 0u; --i) {
-            if (touchEvents[i - 1u].id == tid) {
-                if (touchEvents[i - 1u].phase == 1u) {
-                    touchEvents[i - 1u].x = x;
-                    touchEvents[i - 1u].y = y;
-                    touchEvents[i - 1u].pressure = p;
+
+    int slot = -1;
+    uint32_t activeCount = 0u;
+    for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
+        if (touches[i].active) {
+            activeCount++;
+            if (touches[i].id == tid) {
+                slot = (int)i;
+            }
+        }
+    }
+
+    if (phase >= 2u) {
+        if (slot < 0) return;
+        touches[slot].active = 0u;
+        if (pendingTouchEventCount >= BPN_MAX_TOUCH_EVENTS) {
+            for (uint32_t i = pendingTouchEventCount; i > 0u; --i) {
+                if (pendingTouchEvents[i - 1u].phase == 1u) {
+                    memmove(&pendingTouchEvents[i - 1u], &pendingTouchEvents[i],
+                            (size_t)(pendingTouchEventCount - i) * sizeof(BpnTouchEvent));
+                    pendingTouchEventCount--;
+                    break;
+                }
+            }
+        }
+        if (pendingTouchEventCount < BPN_MAX_TOUCH_EVENTS) {
+            BpnTouchEvent *ev = &pendingTouchEvents[pendingTouchEventCount++];
+            ev->id = tid;
+            ev->x = x;
+            ev->y = y;
+            ev->pressure = p;
+            ev->phase = phase;
+        }
+        return;
+    }
+
+    int freeSlot = slot;
+    if (freeSlot < 0) {
+        for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
+            if (!touches[i].active) {
+                freeSlot = (int)i;
+                break;
+            }
+        }
+    }
+
+    if (phase == 0u) {
+        if (freeSlot < 0) return;
+        uint32_t nextActive = (slot >= 0) ? activeCount : (activeCount + 1u);
+        if (pendingTouchEventCount + 1u + nextActive > BPN_MAX_TOUCH_EVENTS) {
+            return;
+        }
+        BpnTouchEvent *ev = &pendingTouchEvents[pendingTouchEventCount++];
+        ev->id = tid;
+        ev->x = x;
+        ev->y = y;
+        ev->pressure = p;
+        ev->phase = 0u;
+    } else {
+        if (slot < 0) return;
+        int coalesced = 0;
+        for (uint32_t i = pendingTouchEventCount; i > 0u; --i) {
+            if (pendingTouchEvents[i - 1u].id == tid) {
+                if (pendingTouchEvents[i - 1u].phase == 1u) {
+                    pendingTouchEvents[i - 1u].x = x;
+                    pendingTouchEvents[i - 1u].y = y;
+                    pendingTouchEvents[i - 1u].pressure = p;
                     coalesced = 1;
                 }
                 break;
             }
         }
-    }
-    if (!coalesced && touchEventCount < BPN_MAX_TOUCH_EVENTS) {
-        BpnTouchEvent *ev = &touchEvents[touchEventCount++];
-        ev->id = tid;
-        ev->x = x;
-        ev->y = y;
-        ev->pressure = p;
-        ev->phase = phase;
+        if (!coalesced && pendingTouchEventCount + 1u + activeCount <= BPN_MAX_TOUCH_EVENTS) {
+            BpnTouchEvent *ev = &pendingTouchEvents[pendingTouchEventCount++];
+            ev->id = tid;
+            ev->x = x;
+            ev->y = y;
+            ev->pressure = p;
+            ev->phase = 1u;
+        }
     }
 
-    int slot = -1;
-    for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
-        if (touches[i].active && touches[i].id == tid) {
-            slot = (int)i;
-            break;
-        }
-    }
-    if (phase >= 2u) {
-        if (slot >= 0) touches[slot].active = 0u;
-        return;
-    }
-    if (slot < 0) {
-        for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
-            if (!touches[i].active) {
-                slot = (int)i;
-                break;
-            }
-        }
-    }
-    if (slot < 0) return;
-    touches[slot].active = 1u;
-    touches[slot].id = tid;
-    touches[slot].x = x;
-    touches[slot].y = y;
-    touches[slot].pressure = p;
-    touches[slot].phase = 1u;
+    touches[freeSlot].active = 1u;
+    touches[freeSlot].id = tid;
+    touches[freeSlot].x = x;
+    touches[freeSlot].y = y;
+    touches[freeSlot].pressure = p;
+    touches[freeSlot].phase = 1u;
 }
 - (void)commitPendingFrame {
     pressed = pendingPressed;
@@ -633,6 +675,12 @@ static NSString *bpnExtractString(id stringObj) {
     pendingPinchDelta = pendingRotateDelta = 0;
     resized = pendingResized;
     pendingResized = NO;
+    if (pendingTouchEventCount > 0u) {
+        memcpy(touchEvents, pendingTouchEvents, (size_t)pendingTouchEventCount * sizeof(BpnTouchEvent));
+    }
+    touchEventCount = pendingTouchEventCount;
+    pendingTouchEventCount = 0u;
+    memcpy(committedTouches, touches, sizeof(committedTouches));
 }
 - (void)appendText:(NSString *)chars {
     if (!chars || chars.length == 0) return;
@@ -866,12 +914,6 @@ uint32_t bpn_window_poll(uint64_t handle) {
     BpnWindow *win = (BpnWindow *)handle;
     if (!win) return 0;
     @autoreleasepool {
-        win->touchEventCount = 0u;
-        for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
-            if (win->touches[i].active && win->touches[i].phase >= 2u) {
-                win->touches[i].active = 0u;
-            }
-        }
         bpnDrainEventsForRegistry(win);
         if (!win->closed) {
             [NSApp updateWindows];
@@ -1026,7 +1068,7 @@ uint32_t bpn_window_touch_count(uint64_t h) {
     if (!win) return 0u;
     uint32_t c = win->touchEventCount;
     for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
-        if (win->touches[i].active && !bpnMacTouchIdInEvents(win, win->touches[i].id)) c++;
+        if (win->committedTouches[i].active && !bpnMacTouchIdInEvents(win, win->committedTouches[i].id)) c++;
     }
     return c;
 }
@@ -1046,16 +1088,16 @@ uint64_t bpn_window_touch_get(uint64_t h, uint32_t idx, float *out_data, size_t 
     }
     uint32_t seen = win->touchEventCount;
     for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
-        if (!win->touches[i].active) continue;
-        if (bpnMacTouchIdInEvents(win, win->touches[i].id)) continue;
+        if (!win->committedTouches[i].active) continue;
+        if (bpnMacTouchIdInEvents(win, win->committedTouches[i].id)) continue;
         if (seen == idx) {
             if (out_data && out_len >= 4u) {
-                out_data[0] = win->touches[i].x;
-                out_data[1] = win->touches[i].y;
-                out_data[2] = win->touches[i].pressure;
+                out_data[0] = win->committedTouches[i].x;
+                out_data[1] = win->committedTouches[i].y;
+                out_data[2] = win->committedTouches[i].pressure;
                 out_data[3] = 1.0f;
             }
-            return win->touches[i].id;
+            return win->committedTouches[i].id;
         }
         seen++;
     }

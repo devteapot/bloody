@@ -229,15 +229,27 @@ static uint64_t bpn_font_load_internal(const uint8_t *path_bytes, size_t path_le
         if (g_ft_load_char(face, cp, FT_LOAD_RENDER) == 0) {
             FT_GlyphSlot g = face->glyph;
             font->advances[slot] = ((float)g->advance.x / 64.0f) * inv_px;
-            font->bearing_x[slot] = (float)g->bitmap_left * inv_px;
 
-            int gx = BPN_FONT_ORIGIN_X + g->bitmap_left;
+            int desired_gx = BPN_FONT_ORIGIN_X + g->bitmap_left;
+            int gx = desired_gx;
             int gy = BPN_FONT_BASELINE_Y - g->bitmap_top;
             int bw = (int)g->bitmap.width;
             int bh = (int)g->bitmap.rows;
             int pitch = g->bitmap.pitch;
             int abs_pitch = pitch >= 0 ? pitch : -pitch;
             unsigned char pmode = g->bitmap.pixel_mode;
+
+            /* Bake bitmap_left into the cell position so bearing_x stays 0.0 for normal glyphs;
+             * only export a residual bearing_x if clamping was needed to avoid clipping overhangs. */
+            if (bw > 0) {
+                int max_gx = BPN_FONT_CELL_W - 2 - bw;
+                if (max_gx < 2) max_gx = 2;
+                if (gx > max_gx) gx = max_gx;
+                if (gx < 2) gx = 2;
+                font->bearing_x[slot] = (float)(desired_gx - gx) * inv_px;
+            } else {
+                font->bearing_x[slot] = 0.0f;
+            }
 
             if (g->bitmap.buffer && bw > 0 && bh > 0 && abs_pitch > 0) {
                 for (int by = 0; by < bh; ++by) {

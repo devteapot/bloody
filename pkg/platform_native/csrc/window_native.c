@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
@@ -108,6 +109,53 @@ static int bpn_buf_set(uint8_t **buf, uint32_t *len, uint32_t *cap, const uint8_
     if (!src || src_len == 0u) return 1;
     return bpn_buf_append(buf, len, cap, src, src_len, max_bytes);
 }
+
+#ifdef __linux__
+static int bpn_buf_append_latin1_as_utf8(uint8_t **buf, uint32_t *len, uint32_t *cap, const uint8_t *src, size_t src_len, size_t max_bytes) {
+    if (!buf || !len || !cap || !src) return 0;
+    if (src_len == 0u) return 1;
+    if ((size_t)(*len) > max_bytes) return 0;
+    size_t rem_cap = max_bytes - (size_t)(*len);
+    size_t out_len = 0u;
+    for (size_t i = 0u; i < src_len; ++i) {
+        size_t add = (src[i] < 0x80u) ? 1u : 2u;
+        if (add > rem_cap - out_len) return 0;
+        out_len += add;
+    }
+    size_t need = (size_t)(*len) + out_len;
+    if (need > (size_t)(*cap)) {
+        size_t new_cap = (*cap == 0u) ? 256u : (size_t)(*cap);
+        while (new_cap < need) {
+            if (new_cap >= max_bytes / 2u) {
+                new_cap = max_bytes;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        uint8_t *nb = (uint8_t *)realloc(*buf, new_cap);
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = (uint32_t)new_cap;
+    }
+    uint8_t *dst = (*buf) + (*len);
+    for (size_t i = 0u; i < src_len; ++i) {
+        uint8_t b = src[i];
+        if (b < 0x80u) {
+            *dst++ = b;
+        } else {
+            *dst++ = (uint8_t)(0xC0u | (b >> 6));
+            *dst++ = (uint8_t)(0x80u | (b & 0x3Fu));
+        }
+    }
+    *len += (uint32_t)out_len;
+    return 1;
+}
+
+static long bpn_elapsed_ms(struct timespec start_ts, struct timespec now_ts) {
+    return (now_ts.tv_sec - start_ts.tv_sec) * 1000l +
+           (now_ts.tv_nsec - start_ts.tv_nsec) / 1000000l;
+}
+#endif
 
 static uint64_t g_bpn_next_window_id = 1ULL;
 
@@ -537,6 +585,33 @@ static int bpn_wl_load_api(BpnWlApi *api) {
     return 1;
 }
 
+#define BPN_MAX_X11_INCR_SENDS 8u
+#define BPN_MAX_WL_CLIP_SENDS  8u
+#define BPN_CLIP_INCR_IDLE_MS  10000l
+#define BPN_CLIP_READ_IDLE_MS  200l
+#define BPN_CLIP_READ_TOTAL_MS 10000l
+
+typedef struct BpnX11IncrSend {
+    int active;
+    Window requestor;
+    Atom property;
+    Atom target;
+    uint8_t *data;
+    size_t len;
+    size_t offset;
+    size_t chunk_size;
+    struct timespec last_activity;
+} BpnX11IncrSend;
+
+typedef struct BpnWlClipSend {
+    int active;
+    int fd;
+    uint8_t *data;
+    size_t len;
+    size_t offset;
+    struct timespec last_activity;
+} BpnWlClipSend;
+
 #endif
 
 typedef struct BpnWindow {
@@ -544,6 +619,7 @@ typedef struct BpnWindow {
     uint32_t backend_kind;
     uint32_t focused;
 #ifdef __linux__
+    struct BpnWindow *linux_next;
     Display *dpy;
     Window win;
     Atom wm_delete;
@@ -552,6 +628,9 @@ typedef struct BpnWindow {
     Atom atom_targets;
     Atom atom_prop;
     Atom atom_incr;
+    Atom atom_net_wm_name;
+    BpnX11IncrSend x11_incr_sends[BPN_MAX_X11_INCR_SENDS];
+    BpnWlClipSend wl_clip_sends[BPN_MAX_WL_CLIP_SENDS];
     Cursor blank_cursor;
     XIM xim;
     XIC xic;
@@ -609,6 +688,7 @@ typedef struct BpnWindow {
     DWORD saved_style;
     int raw_input_registered;
     int cursor_hidden_by_us;
+    uint32_t wants_cursor_grab;
     wchar_t high_surrogate;
 #endif
     uint32_t width;
@@ -649,7 +729,41 @@ typedef struct BpnWindow {
 } BpnWindow;
 
 #ifdef __linux__
+static BpnWindow *g_linux_windows = NULL;
 static BpnWindow *g_active_linux_win = NULL;
+
+static void bpn_linux_register_win(BpnWindow *w) {
+    if (!w) return;
+    w->linux_next = g_linux_windows;
+    g_linux_windows = w;
+    g_active_linux_win = w;
+}
+
+static void bpn_linux_unregister_win(BpnWindow *w) {
+    if (!w) return;
+    BpnWindow **pp = &g_linux_windows;
+    while (*pp) {
+        if (*pp == w) {
+            *pp = w->linux_next;
+            break;
+        }
+        pp = &(*pp)->linux_next;
+    }
+    w->linux_next = NULL;
+    if (g_active_linux_win == w) {
+        g_active_linux_win = g_linux_windows;
+    }
+}
+
+static void bpn_linux_set_active_if_registered(BpnWindow *w) {
+    if (!w) return;
+    for (BpnWindow *cur = g_linux_windows; cur; cur = cur->linux_next) {
+        if (cur == w) {
+            g_active_linux_win = w;
+            return;
+        }
+    }
+}
 #endif
 
 #ifndef _WIN32
@@ -693,9 +807,68 @@ static void bpn_touch_upsert(BpnWindow *w, uint64_t id, float x, float y, float 
     if (!w) return;
     if (phase > 3u) phase = 3u;
 
-    /* Coalesce consecutive Moved events for the same touch without overwriting Started/Ended/Cancelled. */
-    int coalesced = 0;
-    if (phase == 1u) {
+    int slot = -1;
+    uint32_t active_count = 0u;
+    for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
+        if (w->touches[i].active) {
+            active_count++;
+            if (w->touches[i].id == id) {
+                slot = (int)i;
+            }
+        }
+    }
+
+    if (phase >= 2u) {
+        if (slot < 0) return;
+        w->touches[slot].active = 0u;
+        if (w->touch_event_count >= BPN_MAX_TOUCH_EVENTS) {
+            for (uint32_t i = w->touch_event_count; i > 0u; --i) {
+                if (w->touch_events[i - 1u].phase == 1u) {
+                    memmove(&w->touch_events[i - 1u], &w->touch_events[i],
+                            (size_t)(w->touch_event_count - i) * sizeof(BpnTouchEvent));
+                    w->touch_event_count--;
+                    break;
+                }
+            }
+        }
+        if (w->touch_event_count < BPN_MAX_TOUCH_EVENTS) {
+            BpnTouchEvent *ev = &w->touch_events[w->touch_event_count++];
+            ev->id = id;
+            ev->x = x;
+            ev->y = y;
+            ev->pressure = pressure;
+            ev->phase = phase;
+        }
+        return;
+    }
+
+    int free_slot = slot;
+    if (free_slot < 0) {
+        for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
+            if (!w->touches[i].active) {
+                free_slot = (int)i;
+                break;
+            }
+        }
+    }
+
+    if (phase == 0u) {
+        if (free_slot < 0) return;
+        /* Reserve one queue slot per active touch so Ended/Cancelled is never dropped. */
+        uint32_t next_active = (slot >= 0) ? active_count : (active_count + 1u);
+        if (w->touch_event_count + 1u + next_active > BPN_MAX_TOUCH_EVENTS) {
+            return;
+        }
+        BpnTouchEvent *ev = &w->touch_events[w->touch_event_count++];
+        ev->id = id;
+        ev->x = x;
+        ev->y = y;
+        ev->pressure = pressure;
+        ev->phase = 0u;
+    } else {
+        if (slot < 0) return;
+        /* Coalesce consecutive Moved events for the same touch without overwriting Started/Ended/Cancelled. */
+        int coalesced = 0;
         for (uint32_t i = w->touch_event_count; i > 0u; --i) {
             if (w->touch_events[i - 1u].id == id) {
                 if (w->touch_events[i - 1u].phase == 1u) {
@@ -707,44 +880,22 @@ static void bpn_touch_upsert(BpnWindow *w, uint64_t id, float x, float y, float 
                 break;
             }
         }
-    }
-    if (!coalesced && w->touch_event_count < BPN_MAX_TOUCH_EVENTS) {
-        BpnTouchEvent *ev = &w->touch_events[w->touch_event_count++];
-        ev->id = id;
-        ev->x = x;
-        ev->y = y;
-        ev->pressure = pressure;
-        ev->phase = phase;
+        if (!coalesced && w->touch_event_count + 1u + active_count <= BPN_MAX_TOUCH_EVENTS) {
+            BpnTouchEvent *ev = &w->touch_events[w->touch_event_count++];
+            ev->id = id;
+            ev->x = x;
+            ev->y = y;
+            ev->pressure = pressure;
+            ev->phase = 1u;
+        }
     }
 
-    int slot = -1;
-    for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
-        if (w->touches[i].active && w->touches[i].id == id) {
-            slot = (int)i;
-            break;
-        }
-    }
-    if (phase >= 2u) {
-        if (slot >= 0) {
-            w->touches[slot].active = 0u;
-        }
-        return;
-    }
-    if (slot < 0) {
-        for (uint32_t i = 0u; i < BPN_MAX_TOUCHES; ++i) {
-            if (!w->touches[i].active) {
-                slot = (int)i;
-                break;
-            }
-        }
-    }
-    if (slot < 0) return;
-    w->touches[slot].active = 1u;
-    w->touches[slot].id = id;
-    w->touches[slot].x = x;
-    w->touches[slot].y = y;
-    w->touches[slot].pressure = pressure;
-    w->touches[slot].phase = 1u;
+    w->touches[free_slot].active = 1u;
+    w->touches[free_slot].id = id;
+    w->touches[free_slot].x = x;
+    w->touches[free_slot].y = y;
+    w->touches[free_slot].pressure = pressure;
+    w->touches[free_slot].phase = 1u;
 }
 #endif
 
@@ -1030,6 +1181,7 @@ static void bpn_wl_kbd_enter(void *data, struct bpn_wl_proxy *kbd, uint32_t seri
     if (!w) return;
     w->wl_last_input_serial = serial;
     w->focused = 1u;
+    bpn_linux_set_active_if_registered(w);
     w->keys_mask = 0ULL;
     memset(w->hid_words, 0, sizeof(w->hid_words));
     if (keys && keys->data && keys->size >= sizeof(uint32_t)) {
@@ -1456,21 +1608,140 @@ static void bpn_wl_data_source_target(void *data, struct bpn_wl_proxy *src, cons
     (void)data; (void)src; (void)mime;
 }
 
-static void bpn_wl_data_source_send(void *data, struct bpn_wl_proxy *src, const char *mime, int32_t fd) {
-    (void)data; (void)src; (void)mime;
-    if (fd < 0) return;
-    if (g_clip_owned_buf && g_clip_owned_len > 0u) {
-        size_t off = 0u;
-        while (off < (size_t)g_clip_owned_len) {
-            ssize_t wr = write(fd, g_clip_owned_buf + off, (size_t)g_clip_owned_len - off);
-            if (wr <= 0) {
-                if (wr < 0 && errno == EINTR) continue;
-                break;
+static ssize_t bpn_write_pipe_nosigpipe(int fd, const uint8_t *buf, size_t len) {
+    sigset_t pipe_set, old_set, pending_set;
+    sigemptyset(&pipe_set);
+    sigaddset(&pipe_set, SIGPIPE);
+    int had_pending = 0;
+    if (sigpending(&pending_set) == 0 && sigismember(&pending_set, SIGPIPE) == 1) {
+        had_pending = 1;
+    }
+    int blocked = (sigprocmask(SIG_BLOCK, &pipe_set, &old_set) == 0);
+    ssize_t wr = write(fd, buf, len);
+    int saved_errno = errno;
+    if (blocked) {
+        if (!had_pending && wr < 0 && saved_errno == EPIPE) {
+            struct timespec zero_ts = { 0, 0 };
+            while (sigtimedwait(&pipe_set, NULL, &zero_ts) < 0 && errno == EINTR) {}
+        }
+        (void)sigprocmask(SIG_SETMASK, &old_set, NULL);
+    }
+    errno = saved_errno;
+    return wr;
+}
+
+static void bpn_wl_free_clip_send(BpnWlClipSend *s) {
+    if (!s || !s->active) return;
+    if (s->fd >= 0) close(s->fd);
+    free(s->data);
+    memset(s, 0, sizeof(*s));
+    s->fd = -1;
+}
+
+static void bpn_wl_pump_clip_sends(BpnWindow *w) {
+    if (!w) return;
+    struct timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    for (uint32_t i = 0u; i < BPN_MAX_WL_CLIP_SENDS; ++i) {
+        BpnWlClipSend *s = &w->wl_clip_sends[i];
+        if (!s->active) continue;
+        if (bpn_elapsed_ms(s->last_activity, now_ts) >= BPN_CLIP_INCR_IDLE_MS) {
+            bpn_wl_free_clip_send(s);
+            continue;
+        }
+        struct pollfd pfd;
+        pfd.fd = s->fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 0);
+        if (pr < 0) {
+            if (errno != EINTR) bpn_wl_free_clip_send(s);
+            continue;
+        }
+        if (pr == 0) continue;
+        if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+            bpn_wl_free_clip_send(s);
+            continue;
+        }
+        while (s->offset < s->len) {
+            ssize_t wr = bpn_write_pipe_nosigpipe(s->fd, s->data + s->offset, s->len - s->offset);
+            if (wr > 0) {
+                s->offset += (size_t)wr;
+                clock_gettime(CLOCK_MONOTONIC, &s->last_activity);
+                continue;
             }
-            off += (size_t)wr;
+            if (wr < 0 && errno == EINTR) continue;
+            if (wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            bpn_wl_free_clip_send(s);
+            break;
+        }
+        if (s->active && s->offset >= s->len) {
+            bpn_wl_free_clip_send(s);
         }
     }
-    close(fd);
+}
+
+static void bpn_wl_data_source_send(void *data, struct bpn_wl_proxy *src, const char *mime, int32_t fd) {
+    (void)src; (void)mime;
+    if (fd < 0) return;
+    if (!g_clip_owned_buf || g_clip_owned_len == 0u) {
+        close(fd);
+        return;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+    size_t total = (size_t)g_clip_owned_len;
+    size_t off = 0u;
+    while (off < total) {
+        ssize_t wr = bpn_write_pipe_nosigpipe(fd, g_clip_owned_buf + off, total - off);
+        if (wr > 0) {
+            off += (size_t)wr;
+            continue;
+        }
+        if (wr < 0 && errno == EINTR) continue;
+        if (wr < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            break;
+        }
+        close(fd);
+        return;
+    }
+    if (off >= total) {
+        close(fd);
+        return;
+    }
+
+    BpnWindow *w = (BpnWindow *)data;
+    if (!w) {
+        close(fd);
+        return;
+    }
+    bpn_wl_pump_clip_sends(w);
+    int slot = -1;
+    for (uint32_t i = 0u; i < BPN_MAX_WL_CLIP_SENDS; ++i) {
+        if (!w->wl_clip_sends[i].active) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        slot = 0;
+        bpn_wl_free_clip_send(&w->wl_clip_sends[0]);
+    }
+    size_t rem = total - off;
+    uint8_t *copy = (uint8_t *)malloc(rem);
+    if (!copy) {
+        close(fd);
+        return;
+    }
+    memcpy(copy, g_clip_owned_buf + off, rem);
+    BpnWlClipSend *s = &w->wl_clip_sends[slot];
+    s->active = 1;
+    s->fd = fd;
+    s->data = copy;
+    s->len = rem;
+    s->offset = 0u;
+    clock_gettime(CLOCK_MONOTONIC, &s->last_activity);
 }
 
 static void bpn_wl_data_source_cancelled(void *data, struct bpn_wl_proxy *src) {
@@ -1781,6 +2052,9 @@ static const struct bpn_wl_registry_listener bpn_wl_reg_listener = {
 
 static void bpn_close_wayland(BpnWindow *w) {
     if (!w) return;
+    for (uint32_t i = 0u; i < BPN_MAX_WL_CLIP_SENDS; ++i) {
+        bpn_wl_free_clip_send(&w->wl_clip_sends[i]);
+    }
     if (w->xkb_state && g_xkb_api.state_unref) { g_xkb_api.state_unref(w->xkb_state); w->xkb_state = NULL; }
     if (w->xkb_keymap && g_xkb_api.keymap_unref) { g_xkb_api.keymap_unref(w->xkb_keymap); w->xkb_keymap = NULL; }
     if (w->xkb_ctx && g_xkb_api.context_unref) { g_xkb_api.context_unref(w->xkb_ctx); w->xkb_ctx = NULL; }
@@ -2064,6 +2338,98 @@ static int bpn_x11_try_grab_pointer(BpnWindow *w) {
     return 1;
 }
 
+static int g_x11_last_error = 0;
+
+static int bpn_x11_nonfatal_error_handler(Display *dpy, XErrorEvent *ev) {
+    (void)dpy;
+    if (ev) g_x11_last_error = ev->error_code;
+    return 0;
+}
+
+static size_t bpn_x11_max_prop_bytes(Display *dpy) {
+    long max_req = XExtendedMaxRequestSize(dpy);
+    if (max_req <= 0) max_req = XMaxRequestSize(dpy);
+    if (max_req <= 64) return 16384u;
+    size_t max_bytes = (size_t)max_req * 4u - 256u;
+    if (max_bytes > 262144u) max_bytes = 262144u;
+    return max_bytes;
+}
+
+static void bpn_x11_set_title(Display *dpy, Window win, Atom atom_utf8, Atom atom_net_wm_name, const char *utf8, size_t len) {
+    if (!dpy || !win || !utf8) return;
+    XStoreName(dpy, win, utf8);
+    if (atom_net_wm_name != None && atom_utf8 != None) {
+        XChangeProperty(dpy, win, atom_net_wm_name, atom_utf8, 8, PropModeReplace,
+                        (const unsigned char *)utf8, (int)len);
+    }
+}
+
+static void bpn_x11_free_incr_send(BpnWindow *w, BpnX11IncrSend *s, int deselect) {
+    if (!s || !s->active) return;
+    Window req_win = s->requestor;
+    free(s->data);
+    memset(s, 0, sizeof(*s));
+    if (deselect && w && w->dpy && req_win != None && req_win != w->win) {
+        int still_used = 0;
+        for (uint32_t i = 0u; i < BPN_MAX_X11_INCR_SENDS; ++i) {
+            if (w->x11_incr_sends[i].active && w->x11_incr_sends[i].requestor == req_win) {
+                still_used = 1;
+                break;
+            }
+        }
+        if (!still_used) {
+            g_x11_last_error = 0;
+            XErrorHandler prev = XSetErrorHandler(bpn_x11_nonfatal_error_handler);
+            XSelectInput(w->dpy, req_win, 0);
+            XSync(w->dpy, False);
+            (void)XSetErrorHandler(prev);
+        }
+    }
+}
+
+static void bpn_x11_prune_incr_sends(BpnWindow *w) {
+    if (!w) return;
+    struct timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    for (uint32_t i = 0u; i < BPN_MAX_X11_INCR_SENDS; ++i) {
+        BpnX11IncrSend *s = &w->x11_incr_sends[i];
+        if (s->active && bpn_elapsed_ms(s->last_activity, now_ts) >= BPN_CLIP_INCR_IDLE_MS) {
+            bpn_x11_free_incr_send(w, s, 1);
+        }
+    }
+}
+
+static void bpn_x11_handle_property_delete(BpnWindow *w, const XPropertyEvent *pev) {
+    if (!w || !w->dpy || !pev || pev->state != PropertyDelete) return;
+    for (uint32_t i = 0u; i < BPN_MAX_X11_INCR_SENDS; ++i) {
+        BpnX11IncrSend *s = &w->x11_incr_sends[i];
+        if (!s->active || s->requestor != pev->window || s->property != pev->atom) continue;
+        g_x11_last_error = 0;
+        XErrorHandler prev = XSetErrorHandler(bpn_x11_nonfatal_error_handler);
+        if (s->offset < s->len) {
+            size_t rem = s->len - s->offset;
+            size_t n = rem < s->chunk_size ? rem : s->chunk_size;
+            XChangeProperty(w->dpy, s->requestor, s->property, s->target, 8, PropModeReplace,
+                            s->data + s->offset, (int)n);
+            XSync(w->dpy, False);
+            (void)XSetErrorHandler(prev);
+            if (g_x11_last_error != 0) {
+                bpn_x11_free_incr_send(w, s, 0);
+            } else {
+                s->offset += n;
+                clock_gettime(CLOCK_MONOTONIC, &s->last_activity);
+            }
+        } else {
+            XChangeProperty(w->dpy, s->requestor, s->property, s->target, 8, PropModeReplace,
+                            (const unsigned char *)"", 0);
+            XSync(w->dpy, False);
+            (void)XSetErrorHandler(prev);
+            bpn_x11_free_incr_send(w, s, 1);
+        }
+        return;
+    }
+}
+
 static void bpn_x11_handle_selection_request(BpnWindow *w, const XSelectionRequestEvent *req) {
     if (!w || !w->dpy || !req) return;
     XEvent resp;
@@ -2077,25 +2443,119 @@ static void bpn_x11_handle_selection_request(BpnWindow *w, const XSelectionReque
     resp.xselection.property = None;
 
     Atom prop = (req->property != None) ? req->property : req->target;
+    bpn_x11_prune_incr_sends(w);
+
     if (req->selection == w->atom_clipboard) {
         if (req->target == w->atom_targets) {
             Atom targets[3] = { w->atom_targets, w->atom_utf8, XA_STRING };
+            g_x11_last_error = 0;
+            XErrorHandler prev = XSetErrorHandler(bpn_x11_nonfatal_error_handler);
             XChangeProperty(w->dpy, req->requestor, prop, XA_ATOM, 32, PropModeReplace,
                             (const unsigned char *)targets, 3);
-            resp.xselection.property = prop;
-        } else if (req->target == w->atom_utf8 || req->target == XA_STRING) {
+            XSync(w->dpy, False);
+            if (g_x11_last_error == 0) {
+                resp.xselection.property = prop;
+                XSendEvent(w->dpy, req->requestor, False, 0, &resp);
+                XSync(w->dpy, False);
+            }
+            (void)XSetErrorHandler(prev);
+            return;
+        }
+        if (req->target == w->atom_utf8 || req->target == XA_STRING) {
+            size_t total_len = (size_t)g_clip_owned_len;
             const unsigned char *data = g_clip_owned_buf ? (const unsigned char *)g_clip_owned_buf : (const unsigned char *)"";
-            XChangeProperty(w->dpy, req->requestor, prop, req->target, 8, PropModeReplace,
-                            data, (int)g_clip_owned_len);
-            resp.xselection.property = prop;
+            size_t chunk_limit = bpn_x11_max_prop_bytes(w->dpy);
+
+            if (total_len > chunk_limit) {
+                /* Cancel any previous INCR transfer targeting the same (requestor, prop). */
+                int slot = -1;
+                for (uint32_t i = 0u; i < BPN_MAX_X11_INCR_SENDS; ++i) {
+                    if (w->x11_incr_sends[i].active &&
+                        w->x11_incr_sends[i].requestor == req->requestor &&
+                        w->x11_incr_sends[i].property == prop) {
+                        bpn_x11_free_incr_send(w, &w->x11_incr_sends[i], 0);
+                        slot = (int)i;
+                        break;
+                    }
+                    if (!w->x11_incr_sends[i].active && slot < 0) {
+                        slot = (int)i;
+                    }
+                }
+                if (slot < 0) {
+                    slot = 0;
+                    bpn_x11_free_incr_send(w, &w->x11_incr_sends[0], 1);
+                }
+                uint8_t *copy = (uint8_t *)malloc(total_len);
+                if (copy) {
+                    memcpy(copy, data, total_len);
+                    unsigned long lower_bound = (unsigned long)total_len;
+                    g_x11_last_error = 0;
+                    XErrorHandler prev = XSetErrorHandler(bpn_x11_nonfatal_error_handler);
+                    if (req->requestor != w->win) {
+                        XSelectInput(w->dpy, req->requestor, PropertyChangeMask);
+                    }
+                    XChangeProperty(w->dpy, req->requestor, prop, w->atom_incr, 32, PropModeReplace,
+                                    (const unsigned char *)&lower_bound, 1);
+                    XSync(w->dpy, False);
+                    if (g_x11_last_error == 0) {
+                        resp.xselection.property = prop;
+                        XSendEvent(w->dpy, req->requestor, False, 0, &resp);
+                        XSync(w->dpy, False);
+                    }
+                    (void)XSetErrorHandler(prev);
+                    if (g_x11_last_error == 0) {
+                        BpnX11IncrSend *s = &w->x11_incr_sends[slot];
+                        s->active = 1;
+                        s->requestor = req->requestor;
+                        s->property = prop;
+                        s->target = req->target;
+                        s->data = copy;
+                        s->len = total_len;
+                        s->offset = 0u;
+                        s->chunk_size = chunk_limit;
+                        clock_gettime(CLOCK_MONOTONIC, &s->last_activity);
+                    } else {
+                        free(copy);
+                    }
+                    return;
+                }
+            } else {
+                g_x11_last_error = 0;
+                XErrorHandler prev = XSetErrorHandler(bpn_x11_nonfatal_error_handler);
+                XChangeProperty(w->dpy, req->requestor, prop, req->target, 8, PropModeReplace,
+                                data, (int)total_len);
+                XSync(w->dpy, False);
+                if (g_x11_last_error == 0) {
+                    resp.xselection.property = prop;
+                    XSendEvent(w->dpy, req->requestor, False, 0, &resp);
+                    XSync(w->dpy, False);
+                }
+                (void)XSetErrorHandler(prev);
+                return;
+            }
         }
     }
+
+    g_x11_last_error = 0;
+    XErrorHandler prev = XSetErrorHandler(bpn_x11_nonfatal_error_handler);
     XSendEvent(w->dpy, req->requestor, False, 0, &resp);
-    XFlush(w->dpy);
+    XSync(w->dpy, False);
+    (void)XSetErrorHandler(prev);
 }
 
+static int bpn_x11_append_prop_bytes(Atom actual_type, const unsigned char *prop_data, size_t nitems) {
+    if (nitems == 0u || !prop_data) return 1;
+    if (actual_type == XA_STRING) {
+        return bpn_buf_append_latin1_as_utf8(&g_clip_read_buf, &g_clip_read_len, &g_clip_read_cap,
+                                             prop_data, nitems, BPN_MAX_CLIPBOARD_BYTES);
+    }
+    return bpn_buf_append(&g_clip_read_buf, &g_clip_read_len, &g_clip_read_cap,
+                          prop_data, nitems, BPN_MAX_CLIPBOARD_BYTES);
+}
+
+/* Returns 1 on complete success, 0 if target is unsupported, -1 on transfer error/timeout. */
 static int bpn_x11_read_selection(BpnWindow *w, Atom target) {
-    if (!w || !w->dpy || !w->win) return 0;
+    if (!w || !w->dpy || !w->win) return -1;
     XDeleteProperty(w->dpy, w->win, w->atom_prop);
     XConvertSelection(w->dpy, w->atom_clipboard, target, w->atom_prop, w->win, CurrentTime);
     XFlush(w->dpy);
@@ -2115,6 +2575,7 @@ static int bpn_x11_read_selection(BpnWindow *w, Atom target) {
             g_clip_read_len = 0u;
             unsigned long offset = 0ul;
             int is_incr = 0;
+            int read_ok = 1;
             for (;;) {
                 Atom actual_type = None;
                 int actual_fmt = 0;
@@ -2126,6 +2587,7 @@ static int bpn_x11_read_selection(BpnWindow *w, Atom target) {
                                             &nitems, &bytes_after, &prop_data);
                 if (st != Success) {
                     if (prop_data) XFree(prop_data);
+                    read_ok = 0;
                     break;
                 }
                 if (actual_type == w->atom_incr) {
@@ -2134,65 +2596,140 @@ static int bpn_x11_read_selection(BpnWindow *w, Atom target) {
                     break;
                 }
                 if (actual_fmt == 8 && nitems > 0ul && prop_data) {
-                    (void)bpn_buf_append(&g_clip_read_buf, &g_clip_read_len, &g_clip_read_cap,
-                                         prop_data, (size_t)nitems, BPN_MAX_CLIPBOARD_BYTES);
+                    if (!bpn_x11_append_prop_bytes(actual_type, prop_data, (size_t)nitems)) {
+                        XFree(prop_data);
+                        read_ok = 0;
+                        break;
+                    }
                     offset += (nitems + 3ul) / 4ul;
                 }
                 if (prop_data) XFree(prop_data);
                 if (bytes_after == 0ul) break;
             }
+            if (!read_ok) {
+                XDeleteProperty(w->dpy, w->win, w->atom_prop);
+                XFlush(w->dpy);
+                g_clip_read_len = 0u;
+                return -1;
+            }
+            if (!is_incr) {
+                XDeleteProperty(w->dpy, w->win, w->atom_prop);
+                XFlush(w->dpy);
+                return 1;
+            }
+
+            /* Drain stale PropertyNotify events from before we acknowledge INCR by deleting the property. */
+            while (XCheckTypedWindowEvent(w->dpy, w->win, PropertyNotify, &ev)) {
+                if (ev.xproperty.atom != w->atom_prop) {
+                    bpn_x11_handle_property_delete(w, &ev.xproperty);
+                }
+            }
             XDeleteProperty(w->dpy, w->win, w->atom_prop);
             XFlush(w->dpy);
-            if (!is_incr) return 1;
-            /* INCR transfer: read chunks on PropertyNotify until zero-length chunk or timeout. */
-            XSelectInput(w->dpy, w->win,
-                ExposureMask | StructureNotifyMask | FocusChangeMask | PropertyChangeMask |
-                KeyPressMask | KeyReleaseMask |
-                ButtonPressMask | ButtonReleaseMask | PointerMotionMask);
+
+            /* INCR transfer: read chunks on PropertyNotify, restarting the idle timer on every chunk. */
+            struct timespec incr_start_ts, last_chunk_ts;
+            clock_gettime(CLOCK_MONOTONIC, &incr_start_ts);
+            last_chunk_ts = incr_start_ts;
             for (;;) {
+                if (XCheckTypedWindowEvent(w->dpy, w->win, SelectionRequest, &ev)) {
+                    bpn_x11_handle_selection_request(w, &ev.xselectionrequest);
+                    continue;
+                }
                 if (XCheckTypedWindowEvent(w->dpy, w->win, PropertyNotify, &ev)) {
                     if (ev.xproperty.atom == w->atom_prop && ev.xproperty.state == PropertyNewValue) {
-                        Atom actual_type = None;
-                        int actual_fmt = 0;
-                        unsigned long nitems = 0ul, bytes_after = 0ul;
-                        unsigned char *prop_data = NULL;
-                        int st = XGetWindowProperty(w->dpy, w->win, w->atom_prop, 0l, 1048576l,
-                                                    True, AnyPropertyType, &actual_type, &actual_fmt,
-                                                    &nitems, &bytes_after, &prop_data);
-                        if (st != Success) {
+                        unsigned long chunk_off = 0ul;
+                        int chunk_ok = 1;
+                        int got_eof = 0;
+                        int missing_prop = 0;
+                        for (;;) {
+                            Atom actual_type = None;
+                            int actual_fmt = 0;
+                            unsigned long nitems = 0ul, bytes_after = 0ul;
+                            unsigned char *prop_data = NULL;
+                            int st = XGetWindowProperty(w->dpy, w->win, w->atom_prop, (long)chunk_off, 65536l,
+                                                        False, AnyPropertyType, &actual_type, &actual_fmt,
+                                                        &nitems, &bytes_after, &prop_data);
+                            if (st != Success) {
+                                if (prop_data) XFree(prop_data);
+                                chunk_ok = 0;
+                                break;
+                            }
+                            if (actual_type == None) {
+                                if (prop_data) XFree(prop_data);
+                                if (chunk_off == 0ul) missing_prop = 1;
+                                break;
+                            }
+                            if (chunk_off == 0ul && nitems == 0ul && bytes_after == 0ul) {
+                                if (prop_data) XFree(prop_data);
+                                got_eof = 1;
+                                break;
+                            }
+                            if (actual_fmt == 8 && nitems > 0ul && prop_data) {
+                                if (!bpn_x11_append_prop_bytes(actual_type, prop_data, (size_t)nitems)) {
+                                    XFree(prop_data);
+                                    chunk_ok = 0;
+                                    break;
+                                }
+                                chunk_off += (nitems + 3ul) / 4ul;
+                            }
                             if (prop_data) XFree(prop_data);
-                            break;
+                            if (bytes_after == 0ul) break;
                         }
-                        if (nitems == 0ul) {
-                            if (prop_data) XFree(prop_data);
+                        if (missing_prop) {
+                            continue;
+                        }
+                        XDeleteProperty(w->dpy, w->win, w->atom_prop);
+                        XFlush(w->dpy);
+                        if (!chunk_ok) {
+                            g_clip_read_len = 0u;
+                            return -1;
+                        }
+                        if (got_eof) {
                             return 1;
                         }
-                        if (actual_fmt == 8 && prop_data) {
-                            (void)bpn_buf_append(&g_clip_read_buf, &g_clip_read_len, &g_clip_read_cap,
-                                                 prop_data, (size_t)nitems, BPN_MAX_CLIPBOARD_BYTES);
-                        }
-                        if (prop_data) XFree(prop_data);
+                        clock_gettime(CLOCK_MONOTONIC, &last_chunk_ts);
                         continue;
                     }
                 }
                 struct timespec now_ts;
                 clock_gettime(CLOCK_MONOTONIC, &now_ts);
-                long elapsed_ms = (now_ts.tv_sec - start_ts.tv_sec) * 1000l +
-                                  (now_ts.tv_nsec - start_ts.tv_nsec) / 1000000l;
-                if (elapsed_ms >= 200l) break;
+                long idle_ms = bpn_elapsed_ms(last_chunk_ts, now_ts);
+                long total_ms = bpn_elapsed_ms(incr_start_ts, now_ts);
+                if (idle_ms >= BPN_CLIP_READ_IDLE_MS || total_ms >= BPN_CLIP_READ_TOTAL_MS) {
+                    XDeleteProperty(w->dpy, w->win, w->atom_prop);
+                    XFlush(w->dpy);
+                    g_clip_read_len = 0u;
+                    return -1;
+                }
+                long wait_idle = BPN_CLIP_READ_IDLE_MS - idle_ms;
+                long wait_total = BPN_CLIP_READ_TOTAL_MS - total_ms;
+                int wait_ms = (int)(wait_idle < wait_total ? wait_idle : wait_total);
+                if (wait_ms < 1) wait_ms = 1;
                 struct pollfd pfd = { xfd, POLLIN, 0 };
-                (void)poll(&pfd, 1, (int)(200l - elapsed_ms));
+                int pr = poll(&pfd, 1, wait_ms);
+                if (pr < 0 && errno != EINTR) {
+                    XDeleteProperty(w->dpy, w->win, w->atom_prop);
+                    XFlush(w->dpy);
+                    g_clip_read_len = 0u;
+                    return -1;
+                }
+                if (pr > 0) (void)XPending(w->dpy);
             }
-            return g_clip_read_len > 0u ? 1 : 0;
         }
         struct timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
-        long elapsed_ms = (now_ts.tv_sec - start_ts.tv_sec) * 1000l +
-                          (now_ts.tv_nsec - start_ts.tv_nsec) / 1000000l;
-        if (elapsed_ms >= 150l) return 0;
+        long elapsed_ms = bpn_elapsed_ms(start_ts, now_ts);
+        if (elapsed_ms >= 150l) {
+            g_clip_read_len = 0u;
+            return -1;
+        }
         struct pollfd pfd = { xfd, POLLIN, 0 };
         int pr = poll(&pfd, 1, (int)(150l - elapsed_ms));
-        if (pr < 0 && errno != EINTR) return 0;
+        if (pr < 0 && errno != EINTR) {
+            g_clip_read_len = 0u;
+            return -1;
+        }
         if (pr > 0) (void)XPending(w->dpy);
     }
 }
@@ -2212,30 +2749,64 @@ static int bpn_wl_read_selection(BpnWindow *w) {
     if (w->wl.display_flush) w->wl.display_flush(w->wl_display);
 
     g_clip_read_len = 0u;
-    struct timespec start_ts;
+    struct timespec start_ts, last_chunk_ts;
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
+    last_chunk_ts = start_ts;
     uint8_t chunk[4096];
+    int ok = 0;
     for (;;) {
         ssize_t n = read(fds[0], chunk, sizeof(chunk));
         if (n > 0) {
             if (!bpn_buf_append(&g_clip_read_buf, &g_clip_read_len, &g_clip_read_cap,
                                 chunk, (size_t)n, BPN_MAX_CLIPBOARD_BYTES)) {
+                ok = 0;
                 break;
             }
+            clock_gettime(CLOCK_MONOTONIC, &last_chunk_ts);
             continue;
         }
-        if (n == 0) break;
+        if (n == 0) {
+            ok = 1;
+            break;
+        }
         if (errno == EINTR) continue;
-        if (errno != EAGAIN && errno != EWOULDBLOCK) break;
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            ok = 0;
+            break;
+        }
         struct timespec now_ts;
         clock_gettime(CLOCK_MONOTONIC, &now_ts);
-        long elapsed_ms = (now_ts.tv_sec - start_ts.tv_sec) * 1000l +
-                          (now_ts.tv_nsec - start_ts.tv_nsec) / 1000000l;
-        if (elapsed_ms >= 150l) break;
+        long idle_ms = bpn_elapsed_ms(last_chunk_ts, now_ts);
+        long total_ms = bpn_elapsed_ms(start_ts, now_ts);
+        if (idle_ms >= BPN_CLIP_READ_IDLE_MS || total_ms >= BPN_CLIP_READ_TOTAL_MS) {
+            ok = 0;
+            break;
+        }
+        long wait_idle = BPN_CLIP_READ_IDLE_MS - idle_ms;
+        long wait_total = BPN_CLIP_READ_TOTAL_MS - total_ms;
+        int wait_ms = (int)(wait_idle < wait_total ? wait_idle : wait_total);
+        if (wait_ms < 1) wait_ms = 1;
         struct pollfd pfd = { fds[0], POLLIN, 0 };
-        if (poll(&pfd, 1, (int)(150l - elapsed_ms)) <= 0) break;
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            ok = 0;
+            break;
+        }
+        if (pr == 0) {
+            ok = 0;
+            break;
+        }
+        if ((pfd.revents & (POLLERR | POLLNVAL)) && !(pfd.revents & POLLIN)) {
+            ok = 0;
+            break;
+        }
     }
     close(fds[0]);
+    if (!ok) {
+        g_clip_read_len = 0u;
+        return 0;
+    }
     return 1;
 }
 
@@ -2469,6 +3040,39 @@ static void bpn_win32_sync_cursor(BpnWindow *w) {
     }
 }
 
+static void bpn_win32_apply_cursor_grab(BpnWindow *w) {
+    if (!w || !w->hwnd || !w->wants_cursor_grab || !w->focused) return;
+    RECT cr;
+    if (!GetClientRect(w->hwnd, &cr)) return;
+    if (cr.right <= cr.left || cr.bottom <= cr.top) return;
+    POINT tl = { cr.left, cr.top };
+    POINT br = { cr.right, cr.bottom };
+    ClientToScreen(w->hwnd, &tl);
+    ClientToScreen(w->hwnd, &br);
+    RECT clip = { tl.x, tl.y, br.x, br.y };
+    if (!ClipCursor(&clip)) return;
+    int was_grabbed = (w->cursor_grabbed != 0u);
+    w->cursor_grabbed = 1u;
+    bpn_win32_sync_cursor(w);
+    if (!was_grabbed) {
+        w->has_last_raw = 0u;
+        POINT center = { (tl.x + br.x) / 2, (tl.y + br.y) / 2 };
+        SetCursorPos(center.x, center.y);
+        w->ignore_next_warp = 1u;
+    }
+}
+
+static void bpn_win32_release_cursor_grab(BpnWindow *w) {
+    if (!w) return;
+    if (w->cursor_grabbed) {
+        ClipCursor(NULL);
+        w->cursor_grabbed = 0u;
+    }
+    bpn_win32_sync_cursor(w);
+    w->ignore_next_warp = 0u;
+    w->has_last_raw = 0u;
+}
+
 static uint64_t map_win32_vk(WPARAM vk) {
     switch (vk) {
         case 'W': return BPN_BIT_W;
@@ -2567,6 +3171,9 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         case WM_SETFOCUS:
             w->focused = 1u;
+            if (w->wants_cursor_grab) {
+                bpn_win32_apply_cursor_grab(w);
+            }
             return 0;
         case WM_KILLFOCUS:
             w->focused = 0u;
@@ -2577,6 +3184,7 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             if (GetCapture() == hwnd) {
                 ReleaseCapture();
             }
+            bpn_win32_release_cursor_grab(w);
             return 0;
         case WM_CAPTURECHANGED:
             if ((HWND)lp != hwnd) {
@@ -2587,12 +3195,15 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             w->ime_preedit_len = 0u;
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_IME_COMPOSITION:
+            if (lp & GCS_RESULTSTR) {
+                bpn_win32_read_ime_string(w, hwnd, GCS_RESULTSTR, 1);
+                w->ime_preedit_len = 0u;
+            }
             if (lp & GCS_COMPSTR) {
                 bpn_win32_read_ime_string(w, hwnd, GCS_COMPSTR, 0);
             }
             if (lp & GCS_RESULTSTR) {
-                bpn_win32_read_ime_string(w, hwnd, GCS_RESULTSTR, 1);
-                w->ime_preedit_len = 0u;
+                return 0;
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_IME_ENDCOMPOSITION:
@@ -2637,6 +3248,9 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 w->width = nw;
                 w->height = nh;
                 w->resized = 1u;
+            }
+            if (w->cursor_grabbed && nw > 0u && nh > 0u) {
+                bpn_win32_apply_cursor_grab(w);
             }
             return 0;
         }
@@ -2803,15 +3417,19 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 #endif
 
 uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u) return 0;
     char title_buf[256];
     size_t n = title_len < 255u ? title_len : 255u;
-    if (title && n > 0u) memcpy(title_buf, title, n);
+    if (title && n > 0u) {
+        if (title_len > 255u) n = bpn_utf8_trim_len(title, n);
+        memcpy(title_buf, title, n);
+    }
     title_buf[n] = '\0';
 
 #ifdef __linux__
     BpnWindow *wl_win = bpn_try_open_wayland(title_buf, width, height);
     if (wl_win) {
-        g_active_linux_win = wl_win;
+        bpn_linux_register_win(wl_win);
         return (uint64_t)(uintptr_t)wl_win;
     }
 
@@ -2828,12 +3446,14 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
         return 0;
     }
 
-    XStoreName(dpy, win, title_buf);
+    Atom atom_utf8 = XInternAtom(dpy, "UTF8_STRING", False);
+    Atom atom_net_wm_name = XInternAtom(dpy, "_NET_WM_NAME", False);
+    bpn_x11_set_title(dpy, win, atom_utf8, atom_net_wm_name, title_buf, n);
 
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
     XSelectInput(dpy, win,
-        ExposureMask | StructureNotifyMask | FocusChangeMask |
+        ExposureMask | StructureNotifyMask | FocusChangeMask | PropertyChangeMask |
         KeyPressMask | KeyReleaseMask |
         ButtonPressMask | ButtonReleaseMask | PointerMotionMask);
     XMapWindow(dpy, win);
@@ -2852,10 +3472,11 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     w->win = win;
     w->wm_delete = wm_delete;
     w->atom_clipboard = XInternAtom(dpy, "CLIPBOARD", False);
-    w->atom_utf8 = XInternAtom(dpy, "UTF8_STRING", False);
+    w->atom_utf8 = atom_utf8;
     w->atom_targets = XInternAtom(dpy, "TARGETS", False);
     w->atom_prop = XInternAtom(dpy, "BLOODY_CLIPBOARD", False);
     w->atom_incr = XInternAtom(dpy, "INCR", False);
+    w->atom_net_wm_name = atom_net_wm_name;
     w->xim = XOpenIM(dpy, NULL, NULL, NULL);
     if (w->xim) {
         w->xic = XCreateIC(w->xim,
@@ -2868,7 +3489,7 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     w->height = height;
     w->scale_factor = 1.0f;
     w->cursor_visible = 1u;
-    g_active_linux_win = w;
+    bpn_linux_register_win(w);
     return (uint64_t)(uintptr_t)w;
 
 #elif defined(__APPLE__)
@@ -3009,10 +3630,24 @@ void bpn_window_close(uint64_t win_h) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
     if (!w) return;
 #ifdef __linux__
-    if (g_active_linux_win == w) g_active_linux_win = NULL;
+    int was_x11_clip_owner = 0;
+    if (w->backend_kind == BPN_BACKEND_X11 && w->dpy && w->win) {
+        was_x11_clip_owner = (XGetSelectionOwner(w->dpy, w->atom_clipboard) == w->win) ? 1 : 0;
+    }
+    bpn_linux_unregister_win(w);
+    if (was_x11_clip_owner && g_active_linux_win &&
+        g_active_linux_win->backend_kind == BPN_BACKEND_X11 &&
+        g_active_linux_win->dpy && g_active_linux_win->win) {
+        XSetSelectionOwner(g_active_linux_win->dpy, g_active_linux_win->atom_clipboard,
+                           g_active_linux_win->win, CurrentTime);
+        XFlush(g_active_linux_win->dpy);
+    }
     if (w->backend_kind == BPN_BACKEND_WAYLAND) {
         bpn_close_wayland(w);
     } else if (w->backend_kind == BPN_BACKEND_X11 && w->dpy) {
+        for (uint32_t i = 0u; i < BPN_MAX_X11_INCR_SENDS; ++i) {
+            bpn_x11_free_incr_send(w, &w->x11_incr_sends[i], 0);
+        }
         if (w->cursor_grabbed) XUngrabPointer(w->dpy, CurrentTime);
         if (w->xic) { XDestroyIC(w->xic); w->xic = NULL; }
         if (w->xim) { XCloseIM(w->xim); w->xim = NULL; }
@@ -3030,7 +3665,8 @@ void bpn_window_close(uint64_t win_h) {
         bpn_msg_void(w->ns_window, "release");
     }
 #elif defined(_WIN32)
-    w->cursor_grabbed = 0u;
+    w->wants_cursor_grab = 0u;
+    bpn_win32_release_cursor_grab(w);
     w->cursor_visible = 1u;
     bpn_win32_sync_cursor(w);
     ClipCursor(NULL);
@@ -3100,8 +3736,10 @@ uint32_t bpn_window_poll(uint64_t win_h) {
         if (!w->should_close && w->wl.display_dispatch_pending(w->wl_display) < 0) {
             w->should_close = 1u;
         }
+        bpn_wl_pump_clip_sends(w);
     } else if (w->backend_kind == BPN_BACKEND_X11 && w->dpy) {
         int need_recenter = 0;
+        bpn_x11_prune_incr_sends(w);
         while (XPending(w->dpy) > 0) {
             XEvent ev;
             XNextEvent(w->dpy, &ev);
@@ -3111,6 +3749,8 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 }
             } else if (ev.type == SelectionRequest) {
                 bpn_x11_handle_selection_request(w, &ev.xselectionrequest);
+            } else if (ev.type == PropertyNotify) {
+                bpn_x11_handle_property_delete(w, &ev.xproperty);
             } else if (ev.type == MapNotify) {
                 if (w->wants_cursor_grab && !w->cursor_grabbed) {
                     (void)bpn_x11_try_grab_pointer(w);
@@ -3124,6 +3764,7 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 }
             } else if (ev.type == FocusIn) {
                 w->focused = 1u;
+                bpn_linux_set_active_if_registered(w);
                 if (w->wants_cursor_grab && !w->cursor_grabbed) {
                     (void)bpn_x11_try_grab_pointer(w);
                 }
@@ -3616,14 +4257,17 @@ void bpn_window_set_title(uint64_t win_h, const uint8_t *title, size_t len) {
     if (!w || !title) return;
     char buf[256];
     size_t n = len < 255u ? len : 255u;
-    if (n > 0u) memcpy(buf, title, n);
+    if (n > 0u) {
+        if (len > 255u) n = bpn_utf8_trim_len(title, n);
+        memcpy(buf, title, n);
+    }
     buf[n] = '\0';
 #ifdef __linux__
     if (w->backend_kind == BPN_BACKEND_WAYLAND && w->xdg_toplevel) {
         w->wl.proxy_marshal(w->xdg_toplevel, 2u, buf);
         w->wl.display_flush(w->wl_display);
     } else if (w->backend_kind == BPN_BACKEND_X11 && w->dpy && w->win) {
-        XStoreName(w->dpy, w->win, buf);
+        bpn_x11_set_title(w->dpy, w->win, w->atom_utf8, w->atom_net_wm_name, buf, n);
         XFlush(w->dpy);
     }
 #elif defined(__APPLE__)
@@ -3771,27 +4415,14 @@ void bpn_window_set_cursor_grab(uint64_t win_h, uint32_t grabbed) {
     }
 #elif defined(_WIN32)
     if (!w->hwnd) return;
-    if (grabbed && !w->cursor_grabbed) {
-        RECT cr;
-        GetClientRect(w->hwnd, &cr);
-        POINT tl = { cr.left, cr.top };
-        POINT br = { cr.right, cr.bottom };
-        ClientToScreen(w->hwnd, &tl);
-        ClientToScreen(w->hwnd, &br);
-        RECT clip = { tl.x, tl.y, br.x, br.y };
-        ClipCursor(&clip);
-        w->cursor_grabbed = 1u;
-        bpn_win32_sync_cursor(w);
-        w->has_last_raw = 0u;
-        POINT center = { (tl.x + br.x) / 2, (tl.y + br.y) / 2 };
-        SetCursorPos(center.x, center.y);
-        w->ignore_next_warp = 1u;
-    } else if (!grabbed && w->cursor_grabbed) {
-        ClipCursor(NULL);
-        w->cursor_grabbed = 0u;
-        bpn_win32_sync_cursor(w);
-        w->ignore_next_warp = 0u;
-        w->has_last_raw = 0u;
+    if (grabbed) {
+        w->wants_cursor_grab = 1u;
+        if (w->focused) {
+            bpn_win32_apply_cursor_grab(w);
+        }
+    } else {
+        w->wants_cursor_grab = 0u;
+        bpn_win32_release_cursor_grab(w);
     }
 #else
     (void)grabbed;
@@ -3832,9 +4463,11 @@ static void bpn_clipboard_refresh_read_buf(void) {
             return;
         }
         if (owner != None) {
-            if (bpn_x11_read_selection(w, w->atom_utf8) || bpn_x11_read_selection(w, XA_STRING)) {
-                return;
-            }
+            int st = bpn_x11_read_selection(w, w->atom_utf8);
+            if (st == 1) return;
+            if (st == 0 && bpn_x11_read_selection(w, XA_STRING) == 1) return;
+            g_clip_read_len = 0u;
+            return;
         }
     } else if (w && w->backend_kind == BPN_BACKEND_WAYLAND && w->wl_display) {
         if (w->wl_data_source != NULL) {
@@ -3842,7 +4475,10 @@ static void bpn_clipboard_refresh_read_buf(void) {
                               g_clip_owned_buf, (size_t)g_clip_owned_len, BPN_MAX_CLIPBOARD_BYTES);
             return;
         }
-        if (w->wl_selection_offer != NULL && bpn_wl_read_selection(w)) {
+        if (w->wl_selection_offer != NULL) {
+            if (!bpn_wl_read_selection(w)) {
+                g_clip_read_len = 0u;
+            }
             return;
         }
     }
