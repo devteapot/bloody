@@ -1,0 +1,248 @@
+name: check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 5 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.22"
+  BLOOD_LINUX_X86_64_SHA256: "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+  BLOOD_MACOS_ARM64_SHA256: "c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4"
+  WGPU_NATIVE_VERSION: "v29.0.1.1"
+
+jobs:
+  linux:
+    name: Linux (policy, check, lint, tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install build tools and native libraries
+        run: |
+          set -euo pipefail
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y -qq --no-install-recommends \
+            clang lld pkg-config curl unzip \
+            libx11-dev libwayland-dev libxcb1-dev libxkbcommon-dev \
+            libfreetype-dev libharfbuzz-dev libfontconfig-dev \
+            libpng-dev libasound2-dev vulkan-tools
+
+      - id: blood-cache
+        name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/blood-${{ env.BLOOD_VERSION }}
+          key: blood-${{ env.BLOOD_VERSION }}-linux-x86_64-${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          tc_dir="$GITHUB_WORKSPACE/target/blood-${BLOOD_VERSION}"
+          if [[ ! -x "$tc_dir/blood" ]]; then
+            mkdir -p "$tc_dir"
+            archive="$RUNNER_TEMP/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+              "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+              -o "$archive"
+            printf '%s  %s\n' "$BLOOD_LINUX_X86_64_SHA256" "$archive" | sha256sum -c -
+            tar -xzf "$archive" -C "$tc_dir"
+            rm -f "$archive"
+          fi
+          echo "$tc_dir" >> "$GITHUB_PATH"
+          "$tc_dir/blood" --version
+
+      - id: wgpu-cache
+        name: Cache wgpu-native ${{ env.WGPU_NATIVE_VERSION }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/wgpu-linux-x86_64
+          key: wgpu-native-${{ env.WGPU_NATIVE_VERSION }}-linux-x86_64
+
+      - name: Install wgpu-native ${{ env.WGPU_NATIVE_VERSION }}
+        run: |
+          set -euo pipefail
+          wgpu_dir="$GITHUB_WORKSPACE/target/wgpu-linux-x86_64"
+          if [[ ! -f "$wgpu_dir/include/webgpu/wgpu.h" ]]; then
+            mkdir -p "$wgpu_dir"
+            zip="$RUNNER_TEMP/wgpu.zip"
+            curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+              "https://github.com/gfx-rs/wgpu-native/releases/download/${WGPU_NATIVE_VERSION}/wgpu-linux-x86_64-release.zip" \
+              -o "$zip"
+            unzip -q "$zip" 'include/webgpu/*' 'lib/*' -d "$wgpu_dir"
+            rm -f "$zip"
+          fi
+          sudo cp -a "$wgpu_dir/include/." /usr/local/include/
+          sudo cp -a "$wgpu_dir"/lib/libwgpu_native.* /usr/local/lib/
+          sudo ldconfig
+
+      - name: Cache locked Blood packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .blood/pkgs
+          key: blood-pkgs-${{ hashFiles('package.lock') }}
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Run policy self-test and static checks
+        run: |
+          set -euo pipefail
+          node scripts/check_policy.mjs --self-test
+          ./scripts/check --static-only --offline
+
+      - name: Run tests (explicit GPU skip when no Vulkan device exists)
+        run: |
+          set -euo pipefail
+          has_vulkan=0
+          if command -v vulkaninfo >/dev/null 2>&1; then
+            if vulkaninfo --summary 2>/dev/null | grep -q 'deviceName'; then
+              has_vulkan=1
+            fi
+          fi
+          if [[ $has_vulkan -eq 1 ]]; then
+            echo "Vulkan device detected; running full blood test --all-reaching"
+            blood test --all-reaching
+          else
+            skipped=(pkg/gpu_native pkg/modeler_native games/arena3d games/dungeon_crawl)
+            echo "::warning::No Vulkan device detected; skipping GPU test packages: ${skipped[*]}"
+            targets=()
+            for manifest in pkg/*/package.blood games/*/package.blood; do
+              dir="$(dirname "$manifest")"
+              skip=0
+              for s in "${skipped[@]}"; do
+                if [[ "$dir" == "$s" ]]; then
+                  skip=1
+                  break
+                fi
+              done
+              if [[ $skip -eq 0 ]]; then
+                targets+=("$dir")
+              fi
+            done
+            blood test --all-reaching "${targets[@]}"
+          fi
+
+  wasm:
+    name: Wasm (pong_wasm, wasm_smoke, Node verifiers)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install wasm linker tools
+        run: |
+          set -euo pipefail
+          APT_OPTS="-o Acquire::ForceIPv4=true -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get $APT_OPTS install -y -qq --no-install-recommends \
+            clang lld curl
+
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/blood-${{ env.BLOOD_VERSION }}
+          key: blood-${{ env.BLOOD_VERSION }}-linux-x86_64-${{ env.BLOOD_LINUX_X86_64_SHA256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          tc_dir="$GITHUB_WORKSPACE/target/blood-${BLOOD_VERSION}"
+          if [[ ! -x "$tc_dir/blood" ]]; then
+            mkdir -p "$tc_dir"
+            archive="$RUNNER_TEMP/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+              "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+              -o "$archive"
+            printf '%s  %s\n' "$BLOOD_LINUX_X86_64_SHA256" "$archive" | sha256sum -c -
+            tar -xzf "$archive" -C "$tc_dir"
+            rm -f "$archive"
+          fi
+          echo "$tc_dir" >> "$GITHUB_PATH"
+          "$tc_dir/blood" --version
+          node --version
+
+      - name: Cache locked Blood packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .blood/pkgs
+          key: blood-pkgs-${{ hashFiles('package.lock') }}
+
+      - name: Fetch locked packages
+        run: blood pkg fetch
+
+      - name: Build wasm modules and run 4 Node verifiers
+        run: |
+          set -euo pipefail
+          mkdir -p target/wasm
+          blood build pong_wasm --release --target wasm32-unknown-unknown --emit cdylib -o target/wasm/pong.wasm
+          node games/pong_wasm/web/host.mjs target/wasm/pong.wasm
+
+          blood build wasm_smoke --release --target wasm32-unknown-unknown --emit cdylib -o target/wasm/wasm_smoke.wasm
+          node pkg/platform_wasm/web/verify_webgpu_abi.mjs target/wasm/wasm_smoke.wasm
+          node pkg/platform_wasm/web/verify_webaudio.mjs
+          node pkg/platform_wasm/web/verify_webhost.mjs
+
+  macos:
+    name: macOS Apple Silicon (setup and test-macos)
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install native macOS libraries
+        run: brew install libpng freetype webp
+
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/blood-${{ env.BLOOD_VERSION }}
+          key: blood-${{ env.BLOOD_VERSION }}-macos-arm64-${{ env.BLOOD_MACOS_ARM64_SHA256 }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          tc_dir="$GITHUB_WORKSPACE/target/blood-${BLOOD_VERSION}"
+          if [[ ! -x "$tc_dir/blood" ]]; then
+            mkdir -p "$tc_dir"
+            archive="$RUNNER_TEMP/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+            curl -fsSL --retry 3 --proto '=https' --tlsv1.2 \
+              "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" \
+              -o "$archive"
+            printf '%s  %s\n' "$BLOOD_MACOS_ARM64_SHA256" "$archive" | shasum -a 256 -c -
+            tar -xzf "$archive" -C "$tc_dir"
+            rm -f "$archive"
+          fi
+          echo "$tc_dir" >> "$GITHUB_PATH"
+          "$tc_dir/blood" --version
+
+      - name: Set up wgpu-native for macOS
+        run: bash scripts/setup-macos.sh
+
+      - name: Fetch locked packages and check workspace
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+
+      - name: Run macOS verification suite
+        run: bash scripts/test-macos.sh
