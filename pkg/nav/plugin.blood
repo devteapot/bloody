@@ -14,6 +14,10 @@ pub struct nav.NavPlugin {
 	/// plugin-only agents from `app.world.entities` rather than a separate `ecs.Entities` allocator.
 	pub sync_world_table: str = ""
 	pub synced_world_entities: Set<u64> = Set.new<u64>()
+	pub corridors: Map<u64, nav.NavAgentCorridor> = Map.new<u64, nav.NavAgentCorridor>()
+	pub corridor_goals: Map<u64, spatial.Vec2> = Map.new<u64, spatial.Vec2>()
+	pub last_obstacles_hash: u64 = 0u64
+	pub obstacles_synced: bool = false
 }
 
 pub fn nav.NavPlugin.new(move mesh: nav.NavMesh) -> nav.NavPlugin {
@@ -28,19 +32,115 @@ pub fn nav.NavPlugin.new(move mesh: nav.NavMesh) -> nav.NavPlugin {
 		time_horizon: 1.5f32,
 		sync_world_table: "",
 		synced_world_entities: Set.new<u64>(),
+		corridors: Map.new<u64, nav.NavAgentCorridor>(),
+		corridor_goals: Map.new<u64, spatial.Vec2>(),
+		last_obstacles_hash: 0u64,
+		obstacles_synced: false,
 	}
 }
 
-/// Steps goal steering and ORCA crowd avoidance using the caller-provided `nav.CrowdAvoidKern` layer (`Serial` or `Pool`).
+priv fn hash_dynamic_obstacles(obstacles: [nav.DynamicObstacle]) -> u64 {
+	let h = std.hash.FNV_BASIS
+	h = std.u64.wrapping_mul(h ^ obstacles.len(), std.hash.FNV_PRIME)
+	for i in 0u64..obstacles.len() {
+		let o = obstacles[i]
+		let shape_tag: u64 = match o.shape { .Circle => 1u64, .Box => 2u64 }
+		let active_tag: u64 = if o.active { 1u64 } else { 0u64 }
+		h = std.u64.wrapping_mul(h ^ (shape_tag | (active_tag << 2u64)), std.hash.FNV_PRIME)
+		h = std.u64.wrapping_mul(h ^ std.f32.to_bits(o.x).to_u64(), std.hash.FNV_PRIME)
+		h = std.u64.wrapping_mul(h ^ std.f32.to_bits(o.z).to_u64(), std.hash.FNV_PRIME)
+		h = std.u64.wrapping_mul(h ^ std.f32.to_bits(o.radius).to_u64(), std.hash.FNV_PRIME)
+		h = std.u64.wrapping_mul(h ^ std.f32.to_bits(o.half_x).to_u64(), std.hash.FNV_PRIME)
+		h = std.u64.wrapping_mul(h ^ std.f32.to_bits(o.half_z).to_u64(), std.hash.FNV_PRIME)
+	}
+	h
+}
+
+priv fn clear_nav_corridors(mut p: nav.NavPlugin) {
+	p.corridors = Map.new<u64, nav.NavAgentCorridor>()
+	p.corridor_goals = Map.new<u64, spatial.Vec2>()
+}
+
+priv fn sync_obstacles_if_changed(mut p: nav.NavPlugin) {
+	let h = hash_dynamic_obstacles(p.obstacles.view_of())
+	if !p.obstacles_synced || h != p.last_obstacles_hash {
+		if !p.obstacles.is_empty() || p.obstacles_synced {
+			p.mesh.apply_dynamic_obstacles(p.obstacles.view_of())
+		}
+		p.last_obstacles_hash = h
+		p.obstacles_synced = true
+		clear_nav_corridors(mut p)
+	}
+}
+
+priv fn plan_agent_corridor(mesh: nav.NavMesh, px: f32, pz: f32, gx: f32, gz: f32, radius: f32) -> nav.NavAgentCorridor {
+	let path = nav.find_path(mesh, px, pz, gx, gz)
+	if path.is_empty() {
+		let sp = nav.clamp_point_to_navmesh(mesh, px, pz)
+		let gp = nav.clamp_point_to_navmesh(mesh, gx, gz)
+		path = nav.find_path(mesh, sp.x, sp.y, gp.x, gp.y)
+	}
+	let arr_r = std.f32.clamp(radius * 0.5f32, 0.15f32, 0.5f32)
+	nav.NavAgentCorridor.from_path(move path, arr_r)
+}
+
+/// Steps navmesh corridor following and ORCA crowd avoidance using the caller-provided `nav.CrowdAvoidKern` layer (`Serial` or `Pool`).
 /// Set `p.auto_serial_step = false` when driving `NavPlugin` through `CrowdAvoidKern.Pool`.
 /// When `p.sync_world_table` is non-empty, call `step_with_kern_synced(mut app.world, dt, tick)` or
 /// `write_back_to_world(mut app.world, tick)` so stepped agent positions reach `app.world`.
 pub fn nav.NavPlugin.step_with_kern(mut p: nav.NavPlugin, dt: f32, tick: u64) needs { nav.CrowdAvoidKern } {
-	if dt <= 0.0f32 || p.agents.len() == 0u64 {
+	let n = p.agents.len()
+	if dt <= 0.0f32 || n == 0u64 {
 		return ()
 	}
-	nav.update_preferred_velocities(mut p.agents, dt, tick)
-	nav.step_crowd(mut p.agents, p.time_horizon, dt, tick)
+	if p.mesh.polys.is_empty() {
+		nav.update_preferred_velocities(mut p.agents, dt, tick)
+		nav.step_crowd(mut p.agents, p.time_horizon, dt, tick)
+		return ()
+	}
+	sync_obstacles_if_changed(mut p)
+
+	let corridors_vec: Vec<nav.NavAgentCorridor> = Vec.with_capacity<nav.NavAgentCorridor>(n)
+	let next_goals = Map.new<u64, spatial.Vec2>()
+	for i in 0u64..n {
+		let eid = p.agents.entities[i].to_u64()
+		let gx = p.agents.goal_x[i]
+		let gz = p.agents.goal_z[i]
+		let reused = false
+		if p.corridor_goals.lookup(eid) is .Some(prev_goal) {
+			if prev_goal.x == gx && prev_goal.y == gz {
+				if p.corridors.lookup(eid) is .Some(existing) {
+					if !existing.waypoints.is_empty() {
+						corridors_vec.push(existing)
+						reused = true
+					}
+				}
+			}
+		}
+		if !reused {
+			let corr = plan_agent_corridor(p.mesh, p.agents.px[i], p.agents.pz[i], gx, gz, p.agents.radius[i])
+			corridors_vec.push(move corr)
+		}
+		next_goals.insert(eid, spatial.Vec2.new(gx, gz))
+	}
+
+	nav.step_crowd_on_navmesh_with_kern(
+		mut p.agents,
+		mut corridors_vec,
+		p.mesh,
+		p.obstacles.view_of(),
+		p.time_horizon,
+		dt,
+		tick,
+	)
+
+	let next_corridors = Map.new<u64, nav.NavAgentCorridor>()
+	for i in 0u64..n {
+		let eid = p.agents.entities[i].to_u64()
+		next_corridors.insert(eid, corridors_vec[i].clone())
+	}
+	p.corridors = next_corridors
+	p.corridor_goals = next_goals
 }
 
 /// Writes live, world-owned agents back into `w` when `p.sync_world_table` is configured.
@@ -177,37 +277,11 @@ priv fn parse_bool_nav(raw: str) -> Option<bool> {
 }
 
 priv fn nav_handle_to_world(mesh: nav.NavMesh, nx: f32, ny: f32) -> (f32, f32) {
-	if mesh.polys.is_empty() {
+	if mesh.polys.is_empty() && mesh.links.is_empty() {
 		return ((nx - 0.5f32) * 20.0f32, (ny - 0.5f32) * 20.0f32)
 	}
-	let has_pt = false
-	let min_x = 0.0f32
-	let max_x = 0.0f32
-	let min_z = 0.0f32
-	let max_z = 0.0f32
-	for pi in 0u64..mesh.polys.len() {
-		let verts = mesh.polys[pi].verts
-		for vi in 0u64..verts.len() {
-			let vx = verts[vi].x
-			let vz = verts[vi].y
-			if !has_pt {
-				min_x = vx
-				max_x = vx
-				min_z = vz
-				max_z = vz
-				has_pt = true
-			} else {
-				if vx < min_x { min_x = vx }
-				if vx > max_x { max_x = vx }
-				if vz < min_z { min_z = vz }
-				if vz > max_z { max_z = vz }
-			}
-		}
-	}
-	let span = std.f32.max(max_x - min_x, max_z - min_z)
-	let cx = (min_x + max_x) * 0.5f32
-	let cz = (min_z + max_z) * 0.5f32
-	let scale = if span > 0.001f32 { span / 0.72f32 } else { 20.0f32 }
+	let (cx, cz, inv_scale) = nav_project_bounds(mesh)
+	let scale = if inv_scale > 0.0f32 { 1.0f32 / inv_scale } else { 20.0f32 }
 	(cx + (nx - 0.50f32) * scale, cz + (ny - 0.50f32) * scale)
 }
 
@@ -218,6 +292,7 @@ priv fn sync_agent_goals_nav(mut p: nav.NavPlugin, tick: u64) {
 		p.agents.goal_x[i] = gx
 		p.agents.goal_z[i] = gz
 	}
+	clear_nav_corridors(mut p)
 	if n > 0u64 {
 		p.agents.mark_changed(tick)
 	}
@@ -235,6 +310,9 @@ impl plugin.Plugin for nav.NavPlugin {
 
 	fn init(mut p: nav.NavPlugin, mut ctx: plugin.PluginCtx) {
 		p.mesh.apply_dynamic_obstacles(p.obstacles.view_of())
+		p.last_obstacles_hash = hash_dynamic_obstacles(p.obstacles.view_of())
+		p.obstacles_synced = true
+		clear_nav_corridors(mut p)
 		ctx.log("nav:init:${p.mesh.polys.len()}")
 	}
 
@@ -334,12 +412,25 @@ impl plugin.Plugin for nav.NavPlugin {
 				if command_id == "clear_obstacles" {
 					p.obstacles.clear()
 					p.mesh.apply_dynamic_obstacles(p.obstacles.view_of())
+					p.last_obstacles_hash = hash_dynamic_obstacles(p.obstacles.view_of())
+					p.obstacles_synced = true
+					clear_nav_corridors(mut p)
 					ctx.log("nav:clear_obstacles")
 					true
 				} else if command_id == "recompute_paths" {
 					import_synced_agents_nav(mut p, ctx)
 					p.mesh.apply_dynamic_obstacles(p.obstacles.view_of())
-					sync_agent_goals_nav(mut p, ctx.tick)
+					p.last_obstacles_hash = hash_dynamic_obstacles(p.obstacles.view_of())
+					p.obstacles_synced = true
+					clear_nav_corridors(mut p)
+					for i in 0u64..p.agents.len() {
+						let eid = p.agents.entities[i].to_u64()
+						let gx = p.agents.goal_x[i]
+						let gz = p.agents.goal_z[i]
+						let corr = plan_agent_corridor(p.mesh, p.agents.px[i], p.agents.pz[i], gx, gz, p.agents.radius[i])
+						p.corridors.insert(eid, move corr)
+						p.corridor_goals.insert(eid, spatial.Vec2.new(gx, gz))
+					}
 					nav.update_preferred_velocities(mut p.agents, ctx.fixed_dt, ctx.tick)
 					write_back_ctx_nav(p, mut ctx)
 					ctx.log("nav:recompute_paths")
@@ -380,7 +471,7 @@ test "NavPlugin lifecycle, Serial ORCA step, nav_goal handle drag, obstacles, an
 		goal_x: 7.0f32,
 		goal_z: 7.0f32,
 	}, 0u64)
-	p.obstacles.push(nav.DynamicObstacle { shape: .Circle, x: 4.0f32, z: 4.0f32, radius: 1.0f32, active: true })
+	p.obstacles.push(nav.DynamicObstacle { shape: .Circle, x: 6.0f32, z: 2.0f32, radius: 0.5f32, active: true })
 
 	assert(plugin.Plugin.meta(p).id == "bloody.nav")
 	let ctx = plugin.PluginCtx.new(0.1f32)
@@ -450,8 +541,8 @@ impl plugin.Plugin for GoalFlipPlugin {
 			for i in 0u64..rows.len() {
 				let (e, _js) = rows[i]
 				let .Some(ag) = ctx.world_get<nav.NavAgent>("nav_agents", e) else { continue }
-				ag.goal_x = -10.0f32
-				ag.goal_z = 0.0f32
+				ag.goal_x = 1.0f32
+				ag.goal_z = 4.0f32
 				ctx.world_set<nav.NavAgent>("nav_agents", e, ag)
 			}
 			p.flipped = true
@@ -486,8 +577,8 @@ test "NavPlugin step_with_kern_synced preserves edits from plugins running after
 	}
 	let e = w.entities.spawn()
 	w.nav_agents.insert(e, nav.NavAgent {
-		px: 0.0f32, pz: 0.0f32, vx: 0.0f32, vz: 0.0f32,
-		max_speed: 4.0f32, goal_x: 10.0f32, goal_z: 0.0f32,
+		px: 4.0f32, pz: 4.0f32, vx: 0.0f32, vz: 0.0f32,
+		max_speed: 4.0f32, goal_x: 7.0f32, goal_z: 4.0f32,
 	}, 0u64)
 
 	let np = nav.NavPlugin.new(move mesh)
@@ -509,6 +600,6 @@ test "NavPlugin step_with_kern_synced preserves edits from plugins running after
 			assert(s == 1u32)
 		}
 	}
-	assert(app.world.nav_agents.goal_x[0] == -10.0f32)
-	assert(app.world.nav_agents.px[0] < 0.0f32)
+	assert(app.world.nav_agents.goal_x[0] == 1.0f32)
+	assert(app.world.nav_agents.px[0] < 4.0f32)
 }

@@ -44,11 +44,25 @@ pub struct physics3d.ContactManifold3D {
 	pub points: Vec<physics3d.ManifoldPoint3D>
 }
 
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct physics3d.StaticPose3D {
+	pub px: f64
+	pub py: f64
+	pub pz: f64
+	pub rx: f32
+	pub ry: f32
+	pub rz: f32
+	pub rw: f32
+}
+
 pub struct physics3d.ManifoldCache3D {
 	pub manifolds: Map<physics3d.PairId3D, physics3d.ContactManifold3D> = Map.new<physics3d.PairId3D, physics3d.ContactManifold3D>()
 	pub active_keys: Vec<physics3d.PairId3D> = []
 	pub persistence_threshold: f32 = 0.04f32
 	pub warm_start_factor: f32 = 0.85f32
+	pub static_poses: Map<u64, physics3d.StaticPose3D> = Map.new<u64, physics3d.StaticPose3D>()
+	pub prev_joint_a: Vec<ecs.Entity> = []
+	pub prev_joint_b: Vec<ecs.Entity> = []
 }
 
 pub fn physics3d.ManifoldCache3D.new() -> physics3d.ManifoldCache3D {
@@ -626,7 +640,101 @@ pub fn physics3d.solve_manifolds_warm_3d(
 	if n == 0u64 {
 		cache.active_keys = []
 		cache.manifolds = Map.new<physics3d.PairId3D, physics3d.ContactManifold3D>()
+		cache.static_poses = Map.new<u64, physics3d.StaticPose3D>()
+		cache.prev_joint_a = []
+		cache.prev_joint_b = []
 		return contacts
+	}
+
+	// Detect static/kinematic bodies whose transform or velocity changed since last step
+	let static_active = Vec.with_capacity<bool>(n)
+	let next_static_poses = Map.new<u64, physics3d.StaticPose3D>()
+	for idx in 0..n {
+		if bodies.is_static[idx] || bodies.inv_mass[idx] <= 0.0f32 {
+			let ek = physics3d.entity_key_3d(bodies.entities[idx])
+			let cur_pose = physics3d.StaticPose3D {
+				px: bodies.px[idx], py: bodies.py[idx], pz: bodies.pz[idx],
+				rx: bodies.rx[idx], ry: bodies.ry[idx], rz: bodies.rz[idx], rw: bodies.rw[idx],
+			}
+			let has_vel = bodies.vx[idx] * bodies.vx[idx] + bodies.vy[idx] * bodies.vy[idx] + bodies.vz[idx] * bodies.vz[idx] > 1e-8f32
+				|| bodies.wx[idx] * bodies.wx[idx] + bodies.wy[idx] * bodies.wy[idx] + bodies.wz[idx] * bodies.wz[idx] > 1e-8f32
+			let moved = if cache.static_poses.lookup(ek) is .Some(prev_pose) {
+				std.f64.abs(cur_pose.px - prev_pose.px) > 1e-6
+					|| std.f64.abs(cur_pose.py - prev_pose.py) > 1e-6
+					|| std.f64.abs(cur_pose.pz - prev_pose.pz) > 1e-6
+					|| std.f32.abs(cur_pose.rx - prev_pose.rx) > 1e-6f32
+					|| std.f32.abs(cur_pose.ry - prev_pose.ry) > 1e-6f32
+					|| std.f32.abs(cur_pose.rz - prev_pose.rz) > 1e-6f32
+					|| std.f32.abs(cur_pose.rw - prev_pose.rw) > 1e-6f32
+			} else {
+				false
+			}
+			static_active.push(has_vel || moved)
+			next_static_poses.insert(ek, cur_pose)
+		} else {
+			static_active.push(false)
+		}
+	}
+	cache.static_poses = next_static_poses
+
+	// Wake bodies whose joint disappeared since last step, or whose joint partner is active/moving
+	let cur_joint_counts = Map.new<physics3d.PairId3D, u32>()
+	let next_ja: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(joints.len())
+	let next_jb: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(joints.len())
+	for ji in 0..joints.len() {
+		let jt = joints[ji]
+		let pk = physics3d.PairId3D.from_entities(jt.a, jt.b)
+		let cnt = match cur_joint_counts.lookup(pk) { .Some(c) => c + 1u32, .None => 1u32 }
+		cur_joint_counts.insert(pk, cnt)
+		next_ja.push(jt.a)
+		next_jb.push(jt.b)
+	}
+	let prev_joint_counts = Map.new<physics3d.PairId3D, u32>()
+	for ji in 0..cache.prev_joint_a.len() {
+		let pk = physics3d.PairId3D.from_entities(cache.prev_joint_a[ji], cache.prev_joint_b[ji])
+		let cnt = match prev_joint_counts.lookup(pk) { .Some(c) => c + 1u32, .None => 1u32 }
+		prev_joint_counts.insert(pk, cnt)
+	}
+	for ji in 0..cache.prev_joint_a.len() {
+		let pa = cache.prev_joint_a[ji]
+		let pb = cache.prev_joint_b[ji]
+		let pk = physics3d.PairId3D.from_entities(pa, pb)
+		let prev_c = match prev_joint_counts.lookup(pk) { .Some(c) => c, .None => 0u32 }
+		let cur_c = match cur_joint_counts.lookup(pk) { .Some(c) => c, .None => 0u32 }
+		if cur_c < prev_c {
+			if bodies.row_of(pa) is .Some(ra) {
+				if !bodies.is_static[ra] && bodies.inv_mass[ra] > 0.0f32 && bodies.sleeping[ra] {
+					bodies.sleeping[ra] = false
+					bodies.sleep_timer[ra] = 0.0f32
+				}
+			}
+			if bodies.row_of(pb) is .Some(rb) {
+				if !bodies.is_static[rb] && bodies.inv_mass[rb] > 0.0f32 && bodies.sleeping[rb] {
+					bodies.sleeping[rb] = false
+					bodies.sleep_timer[rb] = 0.0f32
+				}
+			}
+		}
+	}
+	cache.prev_joint_a = next_ja
+	cache.prev_joint_b = next_jb
+
+	for ji in 0..joints.len() {
+		let jt = joints[ji]
+		if bodies.row_of(jt.a) is .Some(ra) {
+			if bodies.row_of(jt.b) is .Some(rb) {
+				let a_awake = (!bodies.is_static[ra] && bodies.inv_mass[ra] > 0.0f32 && !bodies.sleeping[ra]) || static_active[ra]
+				let b_awake = (!bodies.is_static[rb] && bodies.inv_mass[rb] > 0.0f32 && !bodies.sleeping[rb]) || static_active[rb]
+				if a_awake && !bodies.is_static[rb] && bodies.inv_mass[rb] > 0.0f32 && bodies.sleeping[rb] {
+					bodies.sleeping[rb] = false
+					bodies.sleep_timer[rb] = 0.0f32
+				}
+				if b_awake && !bodies.is_static[ra] && bodies.inv_mass[ra] > 0.0f32 && bodies.sleeping[ra] {
+					bodies.sleeping[ra] = false
+					bodies.sleep_timer[ra] = 0.0f32
+				}
+			}
+		}
 	}
 
 	let entries = Vec.with_capacity<spatial.BvhEntry3D>(n)
@@ -665,71 +773,76 @@ pub fn physics3d.solve_manifolds_warm_3d(
 			let ea = bodies.entities[i]
 			let eb = bodies.entities[j]
 			let pkey = physics3d.PairId3D.from_entities(ea, eb)
-			let a_sleeping = bodies.is_static[i] || bodies.sleeping[i]
-			let b_sleeping = bodies.is_static[j] || bodies.sleeping[j]
+			let is_trig = bodies.is_trigger[i] || bodies.is_trigger[j]
+			let a_sleeping = (im_a <= 0.0f32 && !static_active[i]) || bodies.sleeping[i]
+			let b_sleeping = (im_b <= 0.0f32 && !static_active[j]) || bodies.sleeping[j]
 
-			if a_sleeping && b_sleeping {
-				if !(bodies.is_trigger[i] || bodies.is_trigger[j]) {
-					if cache.manifolds.lookup(pkey) is .Some(prev) {
-						if bodies.row_of(prev.entity_a) is .Some(ra) {
-							if bodies.row_of(prev.entity_b) is .Some(rb) {
-								let min_ext = std.f32.min(wm3d_body_min_extent(bodies, ra, hulls), wm3d_body_min_extent(bodies, rb, hulls))
-								let pair_thresh = std.f32.max(1e-4f32, std.f32.min(cache.persistence_threshold, min_ext * 0.25f32))
-								let t_sq = pair_thresh * pair_thresh
-								let cpa = spatial.WorldPos.new(bodies.px[ra], bodies.py[ra], bodies.pz[ra])
-								let cpb = spatial.WorldPos.new(bodies.px[rb], bodies.py[rb], bodies.pz[rb])
-								let cqa = body3d_quat(bodies, ra)
-								let cqb = body3d_quat(bodies, rb)
-								let still_valid = false
-								let rep_pos = cpa
-								let rep_depth = 0.0f32
-								for p in 0..prev.points.len() {
-									let pt = prev.points[p]
-									let wa_off = cqa.rotate_vec3(pt.local_a)
-									let wb_off = cqb.rotate_vec3(pt.local_b)
-									let wa = spatial.WorldPos.new(cpa.x + wa_off.x.to_f64(), cpa.y + wa_off.y.to_f64(), cpa.z + wa_off.z.to_f64())
-									let wb = spatial.WorldPos.new(cpb.x + wb_off.x.to_f64(), cpb.y + wb_off.y.to_f64(), cpb.z + wb_off.z.to_f64())
-									let diff = spatial.Vec3.new((wb.x - wa.x).to_f32(), (wb.y - wa.y).to_f32(), (wb.z - wa.z).to_f32())
-									let sep = diff.dot(prev.normal)
-									let tang = diff.sub(prev.normal.scale(sep))
-									if sep <= pair_thresh && tang.len_sq() <= t_sq {
-										if !still_valid {
-											still_valid = true
-											rep_pos = spatial.WorldPos.new(0.5 * (wa.x + wb.x), 0.5 * (wa.y + wb.y), 0.5 * (wa.z + wb.z))
-											rep_depth = std.f32.max(0.0f32, -sep)
-										}
+			if a_sleeping && b_sleeping && !is_trig {
+				let keep_asleep = true
+				if cache.manifolds.lookup(pkey) is .Some(prev) {
+					if bodies.row_of(prev.entity_a) is .Some(ra) {
+						if bodies.row_of(prev.entity_b) is .Some(rb) {
+							let min_ext = std.f32.min(wm3d_body_min_extent(bodies, ra, hulls), wm3d_body_min_extent(bodies, rb, hulls))
+							let pair_thresh = std.f32.max(1e-4f32, std.f32.min(cache.persistence_threshold, min_ext * 0.25f32))
+							let pair_spec = std.f32.max(1e-4f32, std.f32.min(0.004f32, min_ext * 0.05f32))
+							let t_sq = pair_thresh * pair_thresh
+							let cpa = spatial.WorldPos.new(bodies.px[ra], bodies.py[ra], bodies.pz[ra])
+							let cpb = spatial.WorldPos.new(bodies.px[rb], bodies.py[rb], bodies.pz[rb])
+							let cqa = body3d_quat(bodies, ra)
+							let cqb = body3d_quat(bodies, rb)
+							let still_valid = false
+							let rep_pos = cpa
+							let rep_depth = 0.0f32
+							for p in 0..prev.points.len() {
+								let pt = prev.points[p]
+								let wa_off = cqa.rotate_vec3(pt.local_a)
+								let wb_off = cqb.rotate_vec3(pt.local_b)
+								let wa = spatial.WorldPos.new(cpa.x + wa_off.x.to_f64(), cpa.y + wa_off.y.to_f64(), cpa.z + wa_off.z.to_f64())
+								let wb = spatial.WorldPos.new(cpb.x + wb_off.x.to_f64(), cpb.y + wb_off.y.to_f64(), cpb.z + wb_off.z.to_f64())
+								let diff = spatial.Vec3.new((wb.x - wa.x).to_f32(), (wb.y - wa.y).to_f32(), (wb.z - wa.z).to_f32())
+								let sep = diff.dot(prev.normal)
+								let tang = diff.sub(prev.normal.scale(sep))
+								let depth_grew = -sep > pt.depth + pair_spec
+								if sep <= pair_thresh && !depth_grew && tang.len_sq() <= t_sq {
+									if !still_valid {
+										still_valid = true
+										rep_pos = spatial.WorldPos.new(0.5 * (wa.x + wb.x), 0.5 * (wa.y + wb.y), 0.5 * (wa.z + wb.z))
+										rep_depth = std.f32.max(0.0f32, -sep)
 									}
 								}
-								if still_valid {
-									if seen_set.insert(pkey) {
-										next_keys.push(pkey)
-									}
-									contacts.push(physics3d.Contact3D {
-										a: prev.entity_a,
-										b: prev.entity_b,
-										nx: prev.normal.x,
-										ny: prev.normal.y,
-										nz: prev.normal.z,
-										penetration: rep_depth,
-										contact_pos: rep_pos,
-										is_trigger: false,
-									})
-								} else {
-									// Support moved away: wake sleeping dynamic body
-									if im_a > 0.0f32 && bodies.sleeping[i] {
-										bodies.sleeping[i] = false
-										bodies.sleep_timer[i] = 0.0f32
-									}
-									if im_b > 0.0f32 && bodies.sleeping[j] {
-										bodies.sleeping[j] = false
-										bodies.sleep_timer[j] = 0.0f32
-									}
+							}
+							if still_valid {
+								if seen_set.insert(pkey) {
+									next_keys.push(pkey)
 								}
+								contacts.push(physics3d.Contact3D {
+									a: prev.entity_a,
+									b: prev.entity_b,
+									nx: prev.normal.x,
+									ny: prev.normal.y,
+									nz: prev.normal.z,
+									penetration: rep_depth,
+									contact_pos: rep_pos,
+									is_trigger: false,
+								})
+							} else {
+								// Support moved away or penetrated deeper: wake sleeping dynamic body and run narrowphase
+								if im_a > 0.0f32 && bodies.sleeping[i] {
+									bodies.sleeping[i] = false
+									bodies.sleep_timer[i] = 0.0f32
+								}
+								if im_b > 0.0f32 && bodies.sleeping[j] {
+									bodies.sleeping[j] = false
+									bodies.sleep_timer[j] = 0.0f32
+								}
+								keep_asleep = false
 							}
 						}
 					}
 				}
-				continue
+				if keep_asleep {
+					continue
+				}
 			}
 
 			let pos_a = spatial.WorldPos.new(bodies.px[i], bodies.py[i], bodies.pz[i])
@@ -762,11 +875,11 @@ pub fn physics3d.solve_manifolds_warm_3d(
 				})
 
 				if !trig {
-					if im_a > 0.0f32 && bodies.sleeping[i] && im_b > 0.0f32 && !bodies.sleeping[j] {
+					if im_a > 0.0f32 && bodies.sleeping[i] && ((im_b > 0.0f32 && !bodies.sleeping[j]) || static_active[j]) {
 						bodies.sleeping[i] = false
 						bodies.sleep_timer[i] = 0.0f32
 					}
-					if im_b > 0.0f32 && bodies.sleeping[j] && im_a > 0.0f32 && !bodies.sleeping[i] {
+					if im_b > 0.0f32 && bodies.sleeping[j] && ((im_a > 0.0f32 && !bodies.sleeping[i]) || static_active[i]) {
 						bodies.sleeping[j] = false
 						bodies.sleep_timer[j] = 0.0f32
 					}
@@ -1079,8 +1192,16 @@ pub fn physics3d.solve_manifolds_warm_3d(
 		}
 
 		let apply_springs = it == 0u32
-		for ji in 0..joints.len() {
+		let j_len = joints.len()
+		for ji in 0..j_len {
 			solve_joint_3d(mut bodies, joints[ji], dt, apply_springs)
+		}
+		if j_len > 1u64 {
+			let ji = j_len
+			while ji > 0u64 {
+				ji -= 1u64
+				solve_joint_3d(mut bodies, joints[ji], dt, false)
+			}
 		}
 	}
 
@@ -1116,6 +1237,21 @@ pub fn physics3d.solve_manifolds_warm_3d(
 					bodies.px[ib] = bodies.px[ib] + nvec.x.to_f64() * corr * im_b
 					bodies.py[ib] = bodies.py[ib] + nvec.y.to_f64() * corr * im_b
 					bodies.pz[ib] = bodies.pz[ib] + nvec.z.to_f64() * corr * im_b
+				}
+			}
+		}
+	}
+	let j_len_pos = joints.len()
+	if j_len_pos > 0u64 {
+		for _ in 0u32..12u32 {
+			for ji in 0..j_len_pos {
+				solve_joint_position_3d(mut bodies, joints[ji])
+			}
+			if j_len_pos > 1u64 {
+				let ji = j_len_pos
+				while ji > 0u64 {
+					ji -= 1u64
+					solve_joint_position_3d(mut bodies, joints[ji])
 				}
 			}
 		}
@@ -1348,6 +1484,97 @@ pub struct physics3d.RaycastVehicle3D {
 	pub max_suspension_force: f32 = 50000.0f32
 }
 
+priv fn vehicle_bvh_raycast_3d(
+	tree: physics3d.BvhTree3D,
+	bodies: physics3d.RigidBody3D.Columns,
+	origin: spatial.WorldPos,
+	dir: spatial.Vec3,
+	max_dist: f64,
+	chassis: ecs.Entity,
+	ch_layer: u32,
+	ch_mask: u32,
+) -> Option<physics3d.RayHit3D> {
+	if tree.empty || max_dist < 0.0 {
+		return .None
+	}
+	let raw_x = dir.x.to_f64()
+	let raw_y = dir.y.to_f64()
+	let raw_z = dir.z.to_f64()
+	let len = std.f64.sqrt(raw_x * raw_x + raw_y * raw_y + raw_z * raw_z)
+	if len <= 1e-12 {
+		return .None
+	}
+	let dx = raw_x / len
+	let dy = raw_y / len
+	let dz = raw_z / len
+
+	let best_t = max_dist
+	let best_hit: Option<physics3d.RayHit3D> = .None
+	let stack: Vec<u64> = [tree.root]
+
+	while !stack.is_empty() {
+		let idx = stack.pop() catch { NotFound {} => 0u64 }
+		let node = tree.nodes[idx]
+		if ray_aabb_tmin(origin, dx, dy, dz, node.bounds, best_t) is .Some(_) {
+			if node.is_leaf {
+				let base = node.left.to_u64()
+				let cnt = node.right.to_u64()
+				for k in 0..cnt {
+					let entry = tree.entries[base + k]
+					if entry.entity == chassis {
+						continue
+					}
+					if bodies.row_of(entry.entity) is .Some(hit_row) {
+						if bodies.is_trigger[hit_row] {
+							continue
+						}
+						if !physics3d.layers_match(ch_layer, ch_mask, bodies.layer_bits[hit_row], bodies.mask_bits[hit_row]) {
+							continue
+						}
+					}
+					if physics3d.ray_aabb_intersect(origin, dx, dy, dz, entry.bounds, best_t) is .Some(h) {
+						let take = match best_hit {
+							.None => true,
+							.Some(prev) => (h.t < prev.dist) || (h.t == prev.dist && entry.entity.index < prev.entity.index),
+						}
+						if take {
+							best_t = h.t
+							best_hit = .Some(physics3d.RayHit3D {
+								entity: entry.entity,
+								dist: h.t,
+								hit_pos: h.hit_pos,
+								normal: h.normal,
+							})
+						}
+					}
+				}
+			} else {
+				let li = node.left.to_u64()
+				let ri = node.right.to_u64()
+				let l_node = tree.nodes[li]
+				let r_node = tree.nodes[ri]
+				let lt = ray_aabb_tmin(origin, dx, dy, dz, l_node.bounds, best_t)
+				let rt = ray_aabb_tmin(origin, dx, dy, dz, r_node.bounds, best_t)
+				match (lt, rt) {
+					(.Some(tl), .Some(tr)) => {
+						if tl <= tr {
+							stack.push(ri)
+							stack.push(li)
+						} else {
+							stack.push(li)
+							stack.push(ri)
+						}
+					}
+					(.Some(_), .None) => stack.push(li),
+					(.None, .Some(_)) => stack.push(ri),
+					(.None, .None) => (),
+				}
+			}
+		}
+	}
+	best_hit
+}
+
 /// Steps all raycast wheels for `vehicle`, casting rays along chassis local `-Y` against `world_bvh`
 /// (and optional analytical ground plane), applying Hooke spring-damper suspension force, lateral
 /// tire anti-slip impulse, longitudinal drive/brake impulse, and angular torque directly onto the chassis.
@@ -1373,6 +1600,8 @@ pub fn physics3d.step_raycast_vehicle_3d(
 		bodies.sleep_timer[row] = 0.0f32
 	}
 
+	let ch_layer = bodies.layer_bits[row]
+	let ch_mask = bodies.mask_bits[row]
 	let pos = spatial.WorldPos.new(bodies.px[row], bodies.py[row], bodies.pz[row])
 	let q = body3d_quat(bodies, row)
 	let chassis_up = q.rotate_vec3(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)).normalize()
@@ -1405,7 +1634,7 @@ pub fn physics3d.step_raycast_vehicle_3d(
 		let hit_pos = mount_world
 		let hit_normal = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
 
-		if world_bvh.raycast_excluding(mount_world, chassis_down, max_ray64, vehicle.chassis) is .Some(h) {
+		if vehicle_bvh_raycast_3d(world_bvh, bodies, mount_world, chassis_down, max_ray64, vehicle.chassis, ch_layer, ch_mask) is .Some(h) {
 			has_hit = true
 			hit_dist = h.dist
 			hit_pos = h.hit_pos
