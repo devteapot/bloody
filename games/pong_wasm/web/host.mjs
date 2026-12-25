@@ -16,6 +16,7 @@ if (typeof exp.__wasm_call_ctors === "function") exp.__wasm_call_ctors();
 assert.equal(exp.init() >>> 0, 1, "init() must return 1");
 
 const OP_CLEAR = 1, OP_WRITE_BUF = 2, OP_DRAW = 3, OP_DRAW_INDEXED = 4, OP_SUBMIT = 5;
+const OP_SET_BLEND = 6, OP_SET_TEX = 7, OP_SET_SCISSOR = 8, OP_DEFINE_TEX = 9, OP_WRITE_TEX = 10, OP_BEGIN_RT = 11, OP_END_RT = 12;
 
 function decodeFrameCommands() {
   const ptr = exp.cmd_ptr() >>> 0;
@@ -38,6 +39,20 @@ function decodeFrameCommands() {
       ops.push({ op: "DRAW_INDEXED", indices: dv.getUint32(off, true) });
     } else if (op === OP_SUBMIT) {
       ops.push({ op: "SUBMIT" });
+    } else if (op === OP_SET_BLEND) {
+      ops.push({ op: "SET_BLEND", mode: dv.getUint32(off, true) });
+    } else if (op === OP_SET_TEX) {
+      ops.push({ op: "SET_TEX", tex: dv.getUint32(off, true) });
+    } else if (op === OP_SET_SCISSOR) {
+      ops.push({ op: "SET_SCISSOR" });
+    } else if (op === OP_DEFINE_TEX) {
+      ops.push({ op: "DEFINE_TEX", tex: dv.getUint32(off, true), width: dv.getUint32(off + 4, true), height: dv.getUint32(off + 8, true) });
+    } else if (op === OP_WRITE_TEX) {
+      ops.push({ op: "WRITE_TEX", tex: dv.getUint32(off, true), byteLen: plen >= 20 ? plen - 20 : 0 });
+    } else if (op === OP_BEGIN_RT) {
+      ops.push({ op: "BEGIN_RT" });
+    } else if (op === OP_END_RT) {
+      ops.push({ op: "END_RT" });
     } else {
       throw new Error(`unknown opcode ${op}`);
     }
