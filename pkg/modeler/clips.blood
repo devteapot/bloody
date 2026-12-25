@@ -5,6 +5,7 @@ priv struct Dof {
 	pub angle: f32 = 0.0f32
 	pub offset: spatial.Vec3 = spatial.Vec3 {}
 	pub rot: spatial.Quat = spatial.Quat {}
+	pub rot_deg: spatial.Vec3 = spatial.Vec3 {}
 	pub keyed: bool = false
 	pub reset: bool = false
 	pub mode: KeyMode = .Spline
@@ -13,6 +14,32 @@ priv struct Dof {
 priv struct SparsePose {
 	pub name: str
 	pub values: Vec<Dof> = []
+}
+
+@derive(Copy)
+priv struct JointKey {
+	pub t: f32
+	pub value: Dof
+}
+
+priv struct JointTrack {
+	pub keys: Vec<JointKey> = []
+}
+
+@derive(Copy)
+priv struct ResolvedOscillation {
+	pub bone: u64
+	pub deg: f32 = 0.0f32
+	pub rot_deg: spatial.Vec3 = spatial.Vec3 {}
+	pub offset: spatial.Vec3 = spatial.Vec3 {}
+	pub bias_deg: f32 = 0.0f32
+	pub bias_rot_deg: spatial.Vec3 = spatial.Vec3 {}
+	pub bias_offset: spatial.Vec3 = spatial.Vec3 {}
+	pub cycles: f32 = 1.0f32
+	pub phase: f32 = 0.0f32
+	pub has_window: bool = false
+	pub win_from: f32 = 0.0f32
+	pub win_to: f32 = 0.0f32
 }
 
 priv fn empty_pose(rig: modeler.EvaluatedRig, name: str) -> SparsePose {
@@ -115,10 +142,28 @@ priv fn dof_rotation(value: Dof, limit: anim.JointLimit) -> spatial.Quat {
 	value.rot
 }
 
+priv fn hinge_mirror_sign(rig: modeler.EvaluatedRig, src: u64, dst: u64) -> f32 {
+	let q = spatial.Quat.from_axis_angle(rig.limits[src].axis, 1.0f32)
+	let mq = spatial.Quat.new(q.x, -q.y, -q.z, q.w)
+	if anim.hinge_angle(mq, rig.limits[dst].axis) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+}
+
+priv fn slide_mirror_sign(rig: modeler.EvaluatedRig, src: u64, dst: u64) -> f32 {
+	let src_dir = rig.skeleton.rest_poses[src].rot.rotate_vec3(rig.limits[src].axis)
+	let m_dir = spatial.Vec3.new(-src_dir.x, src_dir.y, src_dir.z)
+	let dst_dir = rig.skeleton.rest_poses[dst].rot.rotate_vec3(rig.limits[dst].axis)
+	if m_dir.dot(dst_dir) < 0.0f32 { -1.0f32 } else { 1.0f32 }
+}
+
 priv fn mirror_value(rig: modeler.EvaluatedRig, src: u64, dst: u64, value: Dof) -> Dof {
 	let src_limit = rig.limits[src]
 	let q = dof_rotation(value, src_limit)
-	let v = Dof { keyed: true, rot: spatial.Quat.new(q.x, -q.y, -q.z, q.w), offset: value.offset }
+	let v = Dof {
+		keyed: true,
+		rot: spatial.Quat.new(q.x, -q.y, -q.z, q.w),
+		rot_deg: spatial.Vec3.new(value.rot_deg.x, -value.rot_deg.y, -value.rot_deg.z),
+		offset: value.offset,
+	}
 	v.offset.x = -v.offset.x
 	let limit = rig.limits[dst]
 	if limit.kind == 1u32 {
@@ -193,6 +238,28 @@ priv fn record_samples(samples: [Sample], mut rig: modeler.EvaluatedRig) {
 	}
 }
 
+priv fn joint_kind_name(kind: u32) -> str {
+	match kind {
+		0u32 => "fixed",
+		1u32 => "hinge",
+		2u32 => "ball",
+		3u32 => "slide",
+		4u32 => "free",
+		_ => "unknown",
+	}
+}
+
+priv fn value_kind_mismatch(kind: u32, has_deg: bool, has_rot: bool, has_offset: bool) -> bool {
+	match kind {
+		0u32 => has_deg || has_rot || has_offset,
+		1u32 => has_rot || has_offset,
+		2u32 => has_deg || has_offset,
+		3u32 => has_deg || has_rot,
+		4u32 => has_deg,
+		_ => false,
+	}
+}
+
 priv fn overlay(mut rig: modeler.EvaluatedRig, mut pose: SparsePose, joints: [modeler.JointValueSpec], scale: f32, place: str) {
 	for joint in joints {
 		let index = rig.bone(joint.joint)
@@ -201,15 +268,45 @@ priv fn overlay(mut rig: modeler.EvaluatedRig, mut pose: SparsePose, joints: [mo
 			continue
 		}
 		let b = index.to_u64()
+		if rig.driven_bones.contains(b) {
+			rig.issues.push(modeler.rig_error("driver_conflict", "Joint ${joint.joint} is driven by a joint driver and cannot be keyed in ${place}"))
+			continue
+		}
 		let limit = rig.limits[b]
+		let has_deg = joint.deg != 0.0f32
+		let has_rot = joint.rot_deg.len_sq() > 0.0f32
+		let has_offset = joint.offset.len_sq() > 0.0f32
+		if value_kind_mismatch(limit.kind, has_deg, has_rot, has_offset) {
+			rig.issues.push(modeler.rig_error("pose_value_kind", "Value fields do not match ${joint_kind_name(limit.kind)} joint ${joint.joint} in ${place}"))
+			continue
+		}
 		let v = Dof { keyed: true }
 		if limit.kind == 1u32 { v.angle = modeler.deg_to_rad(joint.deg) }
-		if limit.kind == 2u32 || limit.kind == 4u32 { v.rot = modeler.quat_from_deg_xyz(joint.rot_deg) }
+		if limit.kind == 2u32 || limit.kind == 4u32 {
+			v.rot = modeler.quat_from_deg_xyz(joint.rot_deg)
+			v.rot_deg = joint.rot_deg
+		}
 		if limit.kind == 3u32 { v.offset = rig.skeleton.rest_poses[b].rot.rotate_vec3(limit.axis).scale(joint.offset.x * scale) }
 		if limit.kind == 4u32 { v.offset = joint.offset.scale(scale) }
 		validate_dof(mut rig, b, v, place)
 		pose.values[b] = v
 	}
+}
+
+priv fn unwrapped_scalars(rig: modeler.EvaluatedRig, values: [Dof]) -> Vec<f32> {
+	let scalars = Vec.with_capacity<f32>(rig.limits.len())
+	for b in 0..rig.limits.len() {
+		let limit = rig.limits[b]
+		if limit.kind == 1u32 {
+			scalars.push(values[b].angle)
+		} else if limit.kind == 3u32 {
+			let dir = rig.skeleton.rest_poses[b].rot.rotate_vec3(limit.axis)
+			scalars.push(values[b].offset.dot(dir))
+		} else {
+			scalars.push(0.0f32)
+		}
+	}
+	scalars
 }
 
 priv fn local_pose(rig: modeler.EvaluatedRig, values: [Dof]) -> Vec<anim.BoneTransform> {
@@ -221,6 +318,10 @@ priv fn local_pose(rig: modeler.EvaluatedRig, values: [Dof]) -> Vec<anim.BoneTra
 		local[b].rot = rest.rot.mul(dof_rotation(v, rig.limits[b]))
 	}
 	anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
+	if !rig.joint_drivers.is_empty() {
+		let scalars = unwrapped_scalars(rig, values)
+		modeler.apply_joint_drivers_unwrapped(rig, mut scalars, mut local)
+	}
 	local
 }
 
@@ -238,6 +339,10 @@ priv fn resolve_poses(doc: modeler.ModelDocument, scale: f32, pairs: [u64], mut 
 				for i in 0..pairs.len() {
 					let j = pairs[i]
 					if !pose.values[i].keyed || pose.values[i].reset || (pose.values[j].keyed && !pose.values[j].reset) { continue }
+					if rig.driven_bones.contains(j) {
+						rig.issues.push(modeler.rig_error("driver_conflict", "Joint ${rig.skeleton.names[j]} is driven by a joint driver and cannot be keyed in pose ${spec.name}"))
+						continue
+					}
 					let v = mirror_value(rig, i, j, pose.values[i])
 					validate_dof(mut rig, j, v, "pose ${spec.name}")
 					pose.values[j] = v
@@ -332,33 +437,163 @@ priv struct StepChannels {
 	pub rotation: bool = false
 }
 
-priv struct PoseKey {
-	pub t: f32
-	pub values: Vec<Dof>
+priv fn insert_joint_key(mut track: JointTrack, t: f32, eps: f32, v: Dof) {
+	let i = track.keys.len()
+	while i > 0u64 && track.keys[i - 1u64].t > t + eps { i -= 1u64 }
+	if i > 0u64 && std.f32.abs(track.keys[i - 1u64].t - t) <= eps {
+		track.keys[i - 1u64].value = v
+		return ()
+	}
+	track.keys.push(JointKey { t: t, value: v })
+	let j = track.keys.len() - 1u64
+	while j > i { track.keys.swap(j, j - 1u64); j -= 1u64 }
 }
 
-priv fn row_at(mut keys: Vec<PoseKey>, t: f32, eps: f32, rig: modeler.EvaluatedRig) -> u64 {
-	let i = keys.len()
-	while i > 0u64 && keys[i - 1u64].t > t + eps { i -= 1u64 }
-	if i > 0u64 && std.f32.abs(keys[i - 1u64].t - t) <= eps { return i - 1u64 }
-	let row = empty_pose(rig, "")
-	keys.push(PoseKey { t: t, values: move row.values })
-	let j = keys.len() - 1u64
-	while j > i { keys.swap(j, j - 1u64); j -= 1u64 }
-	i
+priv fn find_joint_key(track: JointTrack, t: f32, eps: f32) -> i32 {
+	for i in 0..track.keys.len() {
+		if std.f32.abs(track.keys[i].t - t) <= eps { return i.to_i32() }
+	}
+	-1i32
 }
 
-priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pairs: [u64], mut rig: modeler.EvaluatedRig, mut steps: Vec<StepChannels>) -> Vec<PoseKey> {
+priv fn drop_joint_key_at(mut track: JointTrack, idx: u64) {
+	let n = track.keys.len()
+	if idx >= n { return () }
+	let i = idx
+	while i + 1u64 < n { track.keys.swap(i, i + 1u64); i += 1u64 }
+	let _ = track.keys.pop() catch { std.NotFound { .. } => JointKey { t: 0.0f32, value: Dof {} } }
+}
+
+priv fn match_loop_seam(limit: anim.JointLimit, first: Dof, end: Dof) -> Option<Dof> {
+	if limit.kind == 0u32 {
+		let snapped = first
+		snapped.mode = end.mode
+		return .Some(snapped)
+	}
+	if limit.kind == 1u32 {
+		let diff = end.angle - first.angle
+		let turns = std.f32.round(diff / std.f32.TAU)
+		let residual = std.f32.abs(diff - turns * std.f32.TAU)
+		if residual <= 0.001f32 {
+			let snapped = first
+			snapped.angle = first.angle + turns * std.f32.TAU
+			snapped.mode = end.mode
+			return .Some(snapped)
+		}
+		return .None
+	}
+	if limit.kind == 3u32 {
+		if end.offset.sub(first.offset).len() <= 0.0001f32 {
+			let snapped = first
+			snapped.mode = end.mode
+			return .Some(snapped)
+		}
+		return .None
+	}
+	let ang = 2.0f32 * quat_log_at(first.rot, end.rot).len()
+	let dist = end.offset.sub(first.offset).len()
+	if ang <= 0.001f32 && dist <= 0.0001f32 {
+		let snapped = first
+		snapped.mode = end.mode
+		return .Some(snapped)
+	}
+	.None
+}
+
+priv fn parse_interp(mode: str, clip_name: str, mut rig: modeler.EvaluatedRig) -> KeyMode {
+	match mode {
+		"linear" => .Linear,
+		"ease" => .Ease,
+		"spline" => .Spline,
+		"step" => .Step,
+		_ => {
+			rig.issues.push(modeler.rig_error("clip_interp", "Unknown interpolation ${mode} on ${clip_name}"))
+			.Linear
+		},
+	}
+}
+
+priv fn check_large_rotation_steps(spec: modeler.ClipSpec, direct: bool, rig: modeler.EvaluatedRig, tracks: [JointTrack], mut issues: Vec<modeler.AuditCheck>) {
+	for b in 0..tracks.len() {
+		let kind = rig.limits[b].kind
+		if kind != 2u32 && kind != 4u32 { continue }
+		let ks = tracks[b].keys
+		if ks.is_empty() { continue }
+		if !direct && !spec.looping && ks[0].t > 0.0000001f32 && ks[0].value.mode != .Step {
+			let mag = ks[0].value.rot_deg.len()
+			if mag >= 180.0f32 - 0.001f32 {
+				issues.push(modeler.rig_error(
+					"large_rotation_step",
+					"Joint ${rig.skeleton.names[b]} on ${spec.name} rotates by ${mag} deg between 0 s and ${ks[0].t} s (>= 180 deg). Add intermediate keys < 180 deg apart or use a hinge joint for multi-turn spins.",
+				))
+			}
+		}
+		if ks.len() < 2u64 { continue }
+		for k in 0..(ks.len() - 1u64) {
+			if ks[k].value.mode == .Step { continue }
+			let delta = ks[k + 1u64].value.rot_deg.sub(ks[k].value.rot_deg)
+			let mag = delta.len()
+			if mag >= 180.0f32 - 0.001f32 {
+				issues.push(modeler.rig_error(
+					"large_rotation_step",
+					"Joint ${rig.skeleton.names[b]} on ${spec.name} rotates by ${mag} deg between ${ks[k].t} s and ${ks[k + 1u64].t} s (>= 180 deg). Add intermediate keys < 180 deg apart or use a hinge joint for multi-turn spins.",
+				))
+			}
+		}
+		if spec.looping && !direct {
+			let last = ks.len() - 1u64
+			let has_end = std.f32.abs(ks[last].t - spec.duration) < 0.0000001f32
+			if !has_end && ks[last].value.mode != .Step {
+				let delta = ks[0].value.rot_deg.sub(ks[last].value.rot_deg)
+				let mag = delta.len()
+				if mag >= 180.0f32 - 0.001f32 {
+					issues.push(modeler.rig_error(
+						"large_rotation_step",
+						"Joint ${rig.skeleton.names[b]} on ${spec.name} rotates by ${mag} deg across loop seam from ${ks[last].t} s to ${ks[0].t} s (>= 180 deg). Add intermediate keys < 180 deg apart or use a hinge joint for multi-turn spins.",
+					))
+				}
+			}
+		}
+	}
+}
+
+priv fn expand_keys(
+	spec: modeler.ClipSpec,
+	scale: f32,
+	poses: [SparsePose],
+	pairs: [u64],
+	mut rig: modeler.EvaluatedRig,
+	mut steps: Vec<StepChannels>,
+	mut bone_is_step: Vec<bool>,
+) -> Vec<JointTrack> {
 	let direct = !spec.baked_frames.is_empty()
 	let source = if direct { spec.baked_frames.view_of() } else { spec.keys.view_of() }
 	let eps = std.f32.max(1.0e-6f32, spec.duration * 2.0e-6f32)
-	let keys: Vec<PoseKey> = []
+	let bone_count = pairs.len()
+	let tracks: Vec<JointTrack> = []
+	let held: Vec<Dof> = []
+	let explicit_end: Vec<bool> = []
+	for _ in 0..bone_count {
+		tracks.push(JointTrack {})
+		held.push(Dof { keyed: true, mode: .Linear })
+		explicit_end.push(false)
+	}
+	let max_t = -1.0f32
+	for key in source {
+		if std.f32.is_finite(key.t) && key.t >= 0.0f32 && key.t <= spec.duration && key.t > max_t {
+			max_t = key.t
+		}
+	}
+	let default_mode: KeyMode = if direct { .Linear } else { parse_interp(spec.interp, spec.name, mut rig) }
+	let t0_empty_mode: Option<KeyMode> = .None
 	let previous = -1.0f32
+	let first_time = -1.0f32
 	for key in source {
 		if !std.f32.is_finite(key.t) || key.t < 0.0f32 || key.t > spec.duration || (direct && key.t <= previous) {
 			rig.issues.push(modeler.rig_error("clip_time", "Invalid frame time ${key.t} on ${spec.name}"))
 			continue
 		}
+		if first_time < 0.0f32 { first_time = key.t }
 		previous = key.t
 		let base = pose_index(poses, key.pose)
 		if base < 0i32 {
@@ -367,104 +602,136 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 		}
 		let pose = SparsePose { name: key.pose.clone(), values: poses[base.to_u64()].values.clone() }
 		overlay(mut rig, mut pose, key.joints.view_of(), scale, "${spec.name} at ${key.t} s")
-		let mode = if direct { "linear" } else if key.ease.is_empty() { spec.interp } else { key.ease }
-		let interp: KeyMode = match mode {
-			"linear" => .Linear, "ease" => .Ease, "spline" => .Spline, "step" => .Step,
-			_ => {
-				rig.issues.push(modeler.rig_error("clip_interp", "Unknown interpolation ${mode} on ${spec.name}"))
-				.Linear
-			},
+		let interp: KeyMode = if direct {
+			.Linear
+		} else if key.ease.is_empty() {
+			default_mode
+		} else {
+			parse_interp(key.ease, spec.name, mut rig)
 		}
-		let k = row_at(mut keys, key.t, eps, rig)
-		for b in 0..pairs.len() {
-			if !pose.values[b].keyed { continue }
-			pose.values[b].mode = interp
-			keys[k].values[b] = pose.values[b]
+		if !direct && !spec.looping && max_t >= 0.0f32 && std.f32.abs(key.t - max_t) <= eps && !key.ease.is_empty() && key.ease != "step" {
+			rig.issues.push(modeler.AuditCheck {
+				name: "unused_ease", passed: false, severity: "warning",
+				detail: "Unused ease '${key.ease}' on final key at ${key.t} s of non-looping clip ${spec.name}",
+			})
+		}
+		if !direct && key.pose.is_empty() && key.joints.is_empty() && std.f32.abs(key.t) <= eps && !key.ease.is_empty() {
+			t0_empty_mode = .Some(interp)
+		}
+		let at_end = std.f32.abs(key.t - spec.duration) <= eps
+		for b in 0..bone_count {
+			if pose.values[b].keyed {
+				pose.values[b].mode = interp
+				if at_end { explicit_end[b] = true }
+				if direct {
+					held[b] = pose.values[b]
+					insert_joint_key(mut tracks[b], key.t, eps, held[b])
+				} else {
+					insert_joint_key(mut tracks[b], key.t, eps, pose.values[b])
+				}
+			} else if direct {
+				insert_joint_key(mut tracks[b], key.t, eps, held[b])
+			}
 		}
 	}
-	if direct && (keys.is_empty() || keys[0].t != 0.0f32 || previous != spec.duration) {
+	if direct && (first_time != 0.0f32 || previous != spec.duration) {
 		rig.issues.push(modeler.rig_error("clip_time", "Baked frames of ${spec.name} must span 0 to ${spec.duration} s"))
 	}
+	check_large_rotation_steps(spec, direct, rig, tracks.view_of(), mut rig.issues)
 	if spec.mirror_cycle && !direct {
-		let original = keys.clone()
-		let dur64 = spec.duration.to_f64()
-		let has_zero = !original.is_empty() && original[0].t <= eps
-		for key in original {
-			if spec.looping && has_zero && std.f32.abs(key.t - spec.duration) <= eps {
+		for b in 0..bone_count {
+			let end_idx = find_joint_key(tracks[b], spec.duration, eps)
+			if end_idx < 0i32 { continue }
+			let first_idx = find_joint_key(tracks[b], 0.0f32, eps)
+			if first_idx < 0i32 { continue }
+			let first_v = tracks[b].keys[first_idx.to_u64()].value
+			let end_v = tracks[b].keys[end_idx.to_u64()].value
+			let limit = rig.limits[b]
+			let .Some(snapped) = match_loop_seam(limit, first_v, end_v) else {
+				rig.issues.push(modeler.rig_error("loop_mismatch", "Looping clip ${spec.name} end key on ${rig.skeleton.names[b]} at ${spec.duration} s does not match start at 0 s"))
 				continue
 			}
-			let shifted = key.t.to_f64() + dur64 * 0.5
-			let t = (shifted - std.f64.floor(shifted / dur64) * dur64).to_f32()
-			if std.f32.abs(t - spec.duration) <= eps { t = 0.0f32 }
-			let k = row_at(mut keys, t, eps, rig)
-			for i in 0..pairs.len() {
-				if !key.values[i].keyed { continue }
-				let j = pairs[i]
-				if keys[k].values[j].keyed {
+			if limit.kind == 1u32 && std.f32.abs(snapped.angle - first_v.angle) > 0.001f32 {
+				rig.issues.push(modeler.rig_error("mirror_cycle_turn", "mirror_cycle on ${spec.name} cannot combine with a net hinge turn on ${rig.skeleton.names[b]}"))
+				continue
+			}
+			drop_joint_key_at(mut tracks[b], end_idx.to_u64())
+			explicit_end[b] = false
+		}
+		let original = tracks.clone()
+		let dur64 = spec.duration.to_f64()
+		for i in 0..bone_count {
+			let j = pairs[i]
+			for entry in original[i].keys {
+				let shifted = entry.t.to_f64() + dur64 * 0.5
+				let t = (shifted - std.f64.floor(shifted / dur64) * dur64).to_f32()
+				if std.f32.abs(t - spec.duration) <= eps { t = 0.0f32 }
+				if find_joint_key(tracks[j], t, eps) >= 0i32 {
 					rig.issues.push(modeler.AuditCheck { name: "mirror_conflict", passed: false, severity: "warning",
 						detail: "Explicit ${rig.skeleton.names[j]} key wins at ${t} s on ${spec.name}" })
 					continue
 				}
-				let v = mirror_value(rig, i, j, key.values[i])
-				v.mode = key.values[i].mode
-				validate_dof(mut rig, j, v, "${spec.name} at ${t} s")
-				keys[k].values[j] = v
-			}
-		}
-	}
-	if keys.is_empty() || keys[0].t > 0.0f32 {
-		let _ = row_at(mut keys, 0.0f32, eps, rig)
-		if spec.mirror_cycle && !direct {
-			let _ = row_at(mut keys, (spec.duration.to_f64() * 0.5).to_f32(), eps, rig)
-		}
-	}
-	let authored_end: Vec<bool> = []
-	for _ in 0..pairs.len() { authored_end.push(false) }
-	if spec.looping && !direct && !keys.is_empty() {
-		let last = keys.len() - 1u64
-		if std.f32.abs(keys[last].t - spec.duration) <= eps {
-			for b in 0..pairs.len() { authored_end[b] = keys[last].values[b].keyed }
-		}
-	}
-	let clip_mode: KeyMode = match spec.interp {
-		"linear" => .Linear,
-		"ease" => .Ease,
-		"spline" => .Spline,
-		"step" => .Step,
-		_ => .Linear,
-	}
-	for b in 0..pairs.len() {
-		let first_mode = if direct { KeyMode.Linear } else { clip_mode }
-		for key in keys {
-			if key.values[b].keyed { first_mode = key.values[b].mode; break }
-		}
-		let held = Dof { mode: first_mode }
-		if spec.looping && !direct {
-			for key in keys {
-				if key.values[b].keyed {
-					held = key.values[b]
-					held.keyed = false
+				if rig.driven_bones.contains(j) {
+					rig.issues.push(modeler.rig_error("driver_conflict", "Joint ${rig.skeleton.names[j]} is driven by a joint driver and cannot be keyed on ${spec.name}"))
+					continue
 				}
+				let v = mirror_value(rig, i, j, entry.value)
+				v.mode = entry.value.mode
+				validate_dof(mut rig, j, v, "${spec.name} at ${t} s")
+				insert_joint_key(mut tracks[j], t, eps, v)
 			}
 		}
+	}
+	if spec.looping {
+		for b in 0..bone_count {
+			if tracks[b].keys.is_empty() { continue }
+			let first_idx = find_joint_key(tracks[b], 0.0f32, eps)
+			let end_idx = find_joint_key(tracks[b], spec.duration, eps)
+			if explicit_end[b] && end_idx >= 0i32 {
+				let end_v = tracks[b].keys[end_idx.to_u64()].value
+				let first_v = if first_idx >= 0i32 { tracks[b].keys[first_idx.to_u64()].value } else { Dof { keyed: true, mode: default_mode } }
+				let .Some(snapped) = match_loop_seam(rig.limits[b], first_v, end_v) else {
+					rig.issues.push(modeler.rig_error("loop_mismatch", "Looping clip ${spec.name} end key on ${rig.skeleton.names[b]} at ${spec.duration} s does not match start at 0 s"))
+					continue
+				}
+				if spec.mirror_cycle && rig.limits[b].kind == 1u32 && std.f32.abs(snapped.angle - first_v.angle) > 0.001f32 {
+					rig.issues.push(modeler.rig_error("mirror_cycle_turn", "mirror_cycle on ${spec.name} cannot combine with a net hinge turn on ${rig.skeleton.names[b]}"))
+					continue
+				}
+				tracks[b].keys[end_idx.to_u64()].value = snapped
+				if first_idx < 0i32 {
+					insert_joint_key(mut tracks[b], 0.0f32, eps, first_v)
+				}
+			} else if first_idx >= 0i32 {
+				let first_v = tracks[b].keys[first_idx.to_u64()].value
+				insert_joint_key(mut tracks[b], spec.duration, eps, first_v)
+			}
+		}
+	}
+	for b in 0..bone_count {
 		let step = false
 		let continuous = false
 		let channels = StepChannels {}
-		for key in mut keys {
-			let v = key.values[b]
-			if v.keyed {
-				if v.mode == .Step {
-					step = true
-					if v.offset.len_sq() > 0.0f32 { channels.translation = true }
-					if v.angle != 0.0f32 || rotation_differs(v.rot, spatial.Quat.identity()) { channels.rotation = true }
-				} else { continuous = true }
-				held = v
-			} else if !direct { key.values[b] = held } else { key.values[b].mode = .Linear }
+		for entry in tracks[b].keys {
+			let v = entry.value
+			if v.mode == .Step {
+				step = true
+				if v.offset.len_sq() > 0.0f32 { channels.translation = true }
+				if v.angle != 0.0f32 || rotation_differs(v.rot, spatial.Quat.identity()) { channels.rotation = true }
+			} else {
+				continuous = true
+			}
 		}
 		if step && continuous {
 			rig.issues.push(modeler.rig_error("clip_interp", "Mixed STEP and continuous interpolation for ${rig.skeleton.names[b]} on ${spec.name}"))
 		}
-		if step { for key in mut keys { key.values[b].mode = .Step } }
+		if !direct && !spec.looping && !tracks[b].keys.is_empty() && tracks[b].keys[0].t > eps {
+			let rest_mode: KeyMode = if step && !continuous { .Step } else { t0_empty_mode ?? default_mode }
+			insert_joint_key(mut tracks[b], 0.0f32, eps, Dof { keyed: true, mode: rest_mode })
+		}
+		if step {
+			for entry in mut tracks[b].keys { entry.value.mode = .Step }
+		}
 		if spec.bake_root_motion && rig.skeleton.parents[b] < 0i32 {
 			let turns = spec.root_yaw_deg != 0.0f32
 			if (channels.translation && (turns || spec.root_motion.len_sq() > 0.0f32)) || (channels.rotation && turns) {
@@ -472,28 +739,112 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 			}
 		}
 		steps.push(channels)
+		bone_is_step.push(step)
 	}
-	if spec.looping && !direct {
-		let k = row_at(mut keys, spec.duration, eps, rig)
-		for b in 0..pairs.len() {
-			let start_v = keys[0].values[b]
-			let end_v = keys[k].values[b]
-			if authored_end[b] {
-				let limit = rig.limits[b]
-				let q0 = dof_rotation(start_v, limit).normalize()
-				let q1 = dof_rotation(end_v, limit).normalize()
-				let pos_diff = end_v.offset.sub(start_v.offset).len()
-				let rot_same = std.f32.abs(q0.dot(q1)) >= 0.99999f32
-				if pos_diff > 0.0001f32 || !rot_same {
-					rig.issues.push(modeler.rig_error("clip_loop",
-						"Looping clip ${spec.name} end key on ${rig.skeleton.names[b]} does not match start pose"))
-				}
-			} else {
-				keys[k].values[b] = start_v
+	tracks
+}
+
+priv fn resolve_oscillations(
+	spec: modeler.ClipSpec,
+	scale: f32,
+	pairs: [u64],
+	bone_is_step: [bool],
+	mut rig: modeler.EvaluatedRig,
+) -> Vec<ResolvedOscillation> {
+	let result: Vec<ResolvedOscillation> = []
+	let explicit_bones = Set.new<u64>()
+	for osc in spec.oscillations {
+		let index = rig.bone(osc.joint)
+		if index < 0i32 {
+			rig.issues.push(modeler.rig_error("oscillate_joint", "Unknown joint ${osc.joint} in oscillation on ${spec.name}"))
+			continue
+		}
+		let b = index.to_u64()
+		let _ = explicit_bones.insert(b)
+		if rig.driven_bones.contains(b) {
+			rig.issues.push(modeler.rig_error("driver_conflict", "Joint ${osc.joint} is driven by a joint driver and cannot oscillate on ${spec.name}"))
+			continue
+		}
+		if bone_is_step[b] {
+			rig.issues.push(modeler.rig_error("oscillate_step", "Cannot oscillate STEP-keyed joint ${osc.joint} on ${spec.name}"))
+			continue
+		}
+		let limit = rig.limits[b]
+		let has_deg = osc.deg != 0.0f32 || osc.bias_deg != 0.0f32
+		let has_rot = osc.rot_deg.len_sq() > 0.0f32 || osc.bias_rot_deg.len_sq() > 0.0f32
+		let has_offset = osc.offset.len_sq() > 0.0f32 || osc.bias_offset.len_sq() > 0.0f32
+		if value_kind_mismatch(limit.kind, has_deg, has_rot, has_offset) {
+			rig.issues.push(modeler.rig_error("pose_value_kind", "Oscillation fields do not match ${joint_kind_name(limit.kind)} joint ${osc.joint} on ${spec.name}"))
+			continue
+		}
+		if !std.f32.is_finite(osc.cycles) || osc.cycles <= 0.0f32 || !std.f32.is_finite(osc.phase) {
+			rig.issues.push(modeler.rig_error("oscillate_cycles", "Oscillation on ${osc.joint} in ${spec.name} requires positive finite cycles"))
+			continue
+		}
+		let has_win = false
+		let w_from = 0.0f32
+		let w_to = spec.duration
+		if osc.window is .Some(w) {
+			if !std.f32.is_finite(w.from) || !std.f32.is_finite(w.to) || w.from < 0.0f32 || w.from > spec.duration ||
+				w.to < 0.0f32 || w.to > spec.duration || w.from >= w.to {
+				rig.issues.push(modeler.rig_error("oscillate_window", "Invalid oscillation window on ${osc.joint} in ${spec.name}"))
+				continue
 			}
+			has_win = true
+			w_from = w.from
+			w_to = w.to
+		}
+		result.push(ResolvedOscillation {
+			bone: b,
+			deg: osc.deg,
+			rot_deg: osc.rot_deg,
+			offset: osc.offset.scale(scale),
+			bias_deg: osc.bias_deg,
+			bias_rot_deg: osc.bias_rot_deg,
+			bias_offset: osc.bias_offset.scale(scale),
+			cycles: osc.cycles,
+			phase: osc.phase,
+			has_window: has_win,
+			win_from: w_from,
+			win_to: w_to,
+		})
+	}
+	if spec.mirror_cycle {
+		let original = result.clone()
+		for osc in original {
+			let b = osc.bone
+			let j = pairs[b]
+			if j == b || explicit_bones.contains(j) { continue }
+			if rig.driven_bones.contains(j) {
+				rig.issues.push(modeler.rig_error("driver_conflict", "Joint ${rig.skeleton.names[j]} is driven by a joint driver and cannot oscillate on ${spec.name}"))
+				continue
+			}
+			if bone_is_step[j] {
+				rig.issues.push(modeler.rig_error("oscillate_step", "Cannot oscillate STEP-keyed joint ${rig.skeleton.names[j]} on ${spec.name}"))
+				continue
+			}
+			let m = osc
+			m.bone = j
+			m.phase = osc.phase + 0.5f32
+			let limit = rig.limits[j]
+			if limit.kind == 1u32 {
+				let sign = hinge_mirror_sign(rig, b, j)
+				m.deg = osc.deg * sign
+				m.bias_deg = osc.bias_deg * sign
+			} else if limit.kind == 3u32 {
+				let sign = slide_mirror_sign(rig, b, j)
+				m.offset.x = osc.offset.x * sign
+				m.bias_offset.x = osc.bias_offset.x * sign
+			} else if limit.kind == 2u32 || limit.kind == 4u32 {
+				m.rot_deg = spatial.Vec3.new(osc.rot_deg.x, -osc.rot_deg.y, -osc.rot_deg.z)
+				m.bias_rot_deg = spatial.Vec3.new(osc.bias_rot_deg.x, -osc.bias_rot_deg.y, -osc.bias_rot_deg.z)
+				m.offset = spatial.Vec3.new(-osc.offset.x, osc.offset.y, osc.offset.z)
+				m.bias_offset = spatial.Vec3.new(-osc.bias_offset.x, osc.bias_offset.y, osc.bias_offset.z)
+			}
+			result.push(m)
 		}
 	}
-	keys
+	result
 }
 
 priv fn align_quat(a: spatial.Quat, b: spatial.Quat) -> spatial.Quat {
@@ -508,24 +859,52 @@ priv fn quat_log_at(a: spatial.Quat, b: spatial.Quat) -> spatial.Vec3 {
 	v.scale(std.f32.atan2(d, q.w) / d)
 }
 
-priv fn squad_control(prev: spatial.Quat, q: spatial.Quat, next: spatial.Quat, left: f32, right: f32) -> spatial.Quat {
-	if left <= 0.0f32 || right <= 0.0f32 { return q }
-	let offset = quat_log_at(q, prev).scale(right).add(quat_log_at(q, next).scale(left)).scale(-0.5f32 / (left + right))
-	q.mul(spatial.Quat.from_axis_angle(offset, 2.0f32 * offset.len())).normalize()
+priv fn quat_exp(v: spatial.Vec3) -> spatial.Quat {
+	let len = v.len()
+	if len < 0.000001f32 { return spatial.Quat.identity() }
+	spatial.Quat.from_axis_angle(v.scale(1.0f32 / len), 2.0f32 * len)
 }
 
-priv fn tangent(a: Dof, b: Dof, c: Dof, left: f32, right: f32) -> Dof {
-	let x = if left <= 0.0f32 { 0.0f32 } else if right <= 0.0f32 { 1.0f32 / left } else { right / (left * (left + right)) }
-	let y = if right <= 0.0f32 { 0.0f32 } else if left <= 0.0f32 { 1.0f32 / right } else { left / (right * (left + right)) }
-	Dof {
-		angle: (b.angle - a.angle) * x + (c.angle - b.angle) * y,
-		offset: b.offset.sub(a.offset).scale(x).add(c.offset.sub(b.offset).scale(y)),
-		rot: squad_control(a.rot, b.rot, c.rot, left, right),
-	}
+priv fn pchip_from_slopes(d0: f32, d1: f32, left: f32, right: f32) -> f32 {
+	if d0 * d1 <= 0.0f32 { return 0.0f32 }
+	let w1 = 2.0f32 * right + left
+	let w2 = right + 2.0f32 * left
+	let m = (w1 + w2) / (w1 / d0 + w2 / d1)
+	let cap = 3.0f32 * std.f32.min(std.f32.abs(d0), std.f32.abs(d1))
+	std.f32.clamp(m, -cap, cap)
+}
+
+priv fn pchip_slope(a: f32, b: f32, c: f32, left: f32, right: f32) -> f32 {
+	if left <= 0.0f32 && right <= 0.0f32 { return 0.0f32 }
+	if left <= 0.0f32 { return (c - b) / right }
+	if right <= 0.0f32 { return (b - a) / left }
+	pchip_from_slopes((b - a) / left, (c - b) / right, left, right)
+}
+
+priv fn pchip_vec3(a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3, left: f32, right: f32) -> spatial.Vec3 {
+	spatial.Vec3.new(
+		pchip_slope(a.x, b.x, c.x, left, right),
+		pchip_slope(a.y, b.y, c.y, left, right),
+		pchip_slope(a.z, b.z, c.z, left, right),
+	)
+}
+
+priv fn squad_omega(prev: spatial.Quat, q: spatial.Quat, next: spatial.Quat, left: f32, right: f32) -> spatial.Vec3 {
+	if left <= 0.0f32 && right <= 0.0f32 { return spatial.Vec3 {} }
+	if left <= 0.0f32 { return quat_log_at(q, next).scale(1.0f32 / right) }
+	if right <= 0.0f32 { return quat_log_at(q, prev).scale(-1.0f32 / left) }
+	let v0 = quat_log_at(q, prev).scale(-1.0f32 / left)
+	let v1 = quat_log_at(q, next).scale(1.0f32 / right)
+	spatial.Vec3.new(
+		pchip_from_slopes(v0.x, v1.x, left, right),
+		pchip_from_slopes(v0.y, v1.y, left, right),
+		pchip_from_slopes(v0.z, v1.z, left, right),
+	)
 }
 
 priv fn interpolate_dof(p: Dof, a: Dof, b: Dof, n: Dof, left: f32, dt: f32, right: f32, u: f32) -> Dof {
 	if a.mode == .Step || u <= 0.0f32 { return a }
+	if u >= 1.0f32 { return b }
 	let s = u * u * (3.0f32 - 2.0f32 * u)
 	let w = if a.mode == .Linear { u } else { s }
 	let v = Dof {
@@ -534,39 +913,131 @@ priv fn interpolate_dof(p: Dof, a: Dof, b: Dof, n: Dof, left: f32, dt: f32, righ
 		rot: a.rot.slerp(b.rot, w),
 	}
 	if a.mode == .Spline {
-		let m0 = tangent(p, a, b, left, dt)
-		let m1 = tangent(a, b, n, dt, right)
+		let ma = pchip_slope(p.angle, a.angle, b.angle, left, dt)
+		let mb = pchip_slope(a.angle, b.angle, n.angle, dt, right)
+		let m0_off = pchip_vec3(p.offset, a.offset, b.offset, left, dt)
+		let m1_off = pchip_vec3(a.offset, b.offset, n.offset, dt, right)
 		let h0 = dt * u * (1.0f32 - u) * (1.0f32 - u)
 		let h1 = dt * u * u * (u - 1.0f32)
-		v.angle += h0 * m0.angle + h1 * m1.angle
-		v.offset = v.offset.add(m0.offset.scale(h0)).add(m1.offset.scale(h1))
-		v.rot = a.rot.slerp(b.rot, u).slerp(m0.rot.slerp(m1.rot, u), 2.0f32 * u * (1.0f32 - u))
+		v.angle += h0 * ma + h1 * mb
+		v.offset = v.offset.add(m0_off.scale(h0)).add(m1_off.scale(h1))
+		let w0 = squad_omega(p.rot, a.rot, b.rot, left, dt)
+		let w1 = squad_omega(a.rot, b.rot, n.rot, dt, right)
+		let v_ab = quat_log_at(a.rot, b.rot)
+		let v_ba = quat_log_at(b.rot, a.rot)
+		let s0 = a.rot.mul(quat_exp(w0.scale(dt).sub(v_ab).scale(0.5f32))).normalize()
+		let s1 = b.rot.mul(quat_exp(w1.scale(dt).add(v_ba).scale(-0.5f32))).normalize()
+		v.rot = a.rot.slerp(b.rot, u).slerp(s0.slerp(s1, u), 2.0f32 * u * (1.0f32 - u))
 	}
 	v
 }
 
-priv fn sample_keys(rig: modeler.EvaluatedRig, keys: [PoseKey], looping: bool, t: f32) -> Vec<anim.BoneTransform> {
-	let last = keys.len() - 1u64
-	let i = 0u64
-	while i < last && keys[i+1u64].t <= t { i += 1u64 }
-	if i == last || t <= keys[i].t { return local_pose(rig, keys[i].values.view_of()) }
-	let j = i + 1u64
-	let p = if i > 0u64 { i - 1u64 } else if looping { last - 1u64 } else { i }
-	let n = if j < last { j + 1u64 } else if looping { 1u64 } else { j }
-	let left = (if p > i { keys[last].t } else { keys[i].t }) - keys[p].t
-	let right = keys[n].t - (if n < j { 0.0f32 } else { keys[j].t })
-	let dt = keys[j].t - keys[i].t
-	let values: Vec<Dof> = []
-	for b in 0..rig.limits.len() {
-		let vp = keys[p].values[b]
-		let vn = keys[n].values[b]
-		if looping && rig.limits[b].kind == 1u32 {
-			let wrap_delta = keys[last].values[b].angle - keys[0].values[b].angle
-			if p > i { vp.angle -= wrap_delta }
-			if n < j { vn.angle += wrap_delta }
-		}
-		values.push(interpolate_dof(vp, keys[i].values[b], keys[j].values[b], vn, left, dt, right, (t - keys[i].t) / dt))
+priv fn periodic_key(ks: [JointKey], period: i64, duration: f32, net_angle: f32, idx: i64) -> JointKey {
+	let base = ((idx % period) + period) % period
+	let cycle = (idx - base) / period
+	let entry = ks[base.to_u64()]
+	entry.t += cycle.to_f32() * duration
+	entry.value.angle += cycle.to_f32() * net_angle
+	entry
+}
+
+priv fn sample_track(track: JointTrack, duration: f32, looping: bool, t: f32) -> Dof {
+	let ks = track.keys.view_of()
+	let m = ks.len()
+	if m == 0u64 { return Dof {} }
+	if m == 1u64 { return ks[0].value }
+	let last = m - 1u64
+	if !looping {
+		if t <= ks[0].t { return ks[0].value }
+		if t >= ks[last].t { return ks[last].value }
+		let i = 0u64
+		while i + 1u64 < m && ks[i + 1u64].t <= t { i += 1u64 }
+		if i == last || t <= ks[i].t { return ks[i].value }
+		let j = i + 1u64
+		let p = if i > 0u64 { i - 1u64 } else { i }
+		let n = if j < last { j + 1u64 } else { j }
+		let left = ks[i].t - ks[p].t
+		let dt = ks[j].t - ks[i].t
+		let right = ks[n].t - ks[j].t
+		return interpolate_dof(ks[p].value, ks[i].value, ks[j].value, ks[n].value, left, dt, right, (t - ks[i].t) / dt)
 	}
+	let has_seam = std.f32.abs(ks[0].t) < 0.0000001f32 && std.f32.abs(ks[last].t - duration) < 0.0000001f32
+	if has_seam && t >= ks[last].t { return ks[last].value }
+	if has_seam && t <= ks[0].t { return ks[0].value }
+	let period: i64 = if has_seam { last.to_i64() } else { m.to_i64() }
+	let net_angle = if has_seam { ks[last].value.angle - ks[0].value.angle } else { 0.0f32 }
+	let idx_i: i64 = 0i64
+	if t < ks[0].t {
+		idx_i = -1i64
+	} else if t >= ks[last].t {
+		idx_i = last.to_i64()
+	} else {
+		let i = 0u64
+		while i + 1u64 < m && ks[i + 1u64].t <= t { i += 1u64 }
+		idx_i = i.to_i64()
+	}
+	let p = periodic_key(ks, period, duration, net_angle, idx_i - 1i64)
+	let a = periodic_key(ks, period, duration, net_angle, idx_i)
+	let b = periodic_key(ks, period, duration, net_angle, idx_i + 1i64)
+	let n = periodic_key(ks, period, duration, net_angle, idx_i + 2i64)
+	let dt = b.t - a.t
+	if dt <= 0.0f32 { return a.value }
+	interpolate_dof(p.value, a.value, b.value, n.value, a.t - p.t, dt, n.t - b.t, (t - a.t) / dt)
+}
+
+priv fn apply_oscillations(rig: modeler.EvaluatedRig, oscillations: [ResolvedOscillation], duration: f32, t: f32, mut values: Vec<Dof>) {
+	if oscillations.is_empty() { return () }
+	let rot_accum: Vec<spatial.Vec3> = []
+	let has_rot_accum: Vec<bool> = []
+	for _ in 0..values.len() {
+		rot_accum.push(spatial.Vec3 {})
+		has_rot_accum.push(false)
+	}
+	for osc in oscillations {
+		let u = 0.0f32
+		if osc.has_window {
+			if t < osc.win_from || t > osc.win_to { continue }
+			u = (t - osc.win_from) / (osc.win_to - osc.win_from)
+		} else {
+			u = if duration > 0.0f32 { t / duration } else { 0.0f32 }
+		}
+		let s = std.f32.sin(std.f32.TAU * (osc.cycles * u + osc.phase))
+		let b = osc.bone
+		let limit = rig.limits[b]
+		if limit.kind == 1u32 {
+			values[b].angle += modeler.deg_to_rad(osc.bias_deg + osc.deg * s)
+		} else if limit.kind == 3u32 {
+			let dir = rig.skeleton.rest_poses[b].rot.rotate_vec3(limit.axis)
+			values[b].offset = values[b].offset.add(dir.scale(osc.bias_offset.x + osc.offset.x * s))
+		} else if limit.kind == 2u32 || limit.kind == 4u32 {
+			let dr = osc.bias_rot_deg.add(osc.rot_deg.scale(s))
+			if dr.len_sq() > 0.0f32 {
+				rot_accum[b] = rot_accum[b].add(dr)
+				has_rot_accum[b] = true
+			}
+			if limit.kind == 4u32 {
+				values[b].offset = values[b].offset.add(osc.bias_offset.add(osc.offset.scale(s)))
+			}
+		}
+	}
+	for b in 0..values.len() {
+		if has_rot_accum[b] {
+			values[b].rot = values[b].rot.mul(modeler.quat_from_deg_xyz(rot_accum[b])).normalize()
+		}
+	}
+}
+
+priv fn sample_dofs(rig: modeler.EvaluatedRig, tracks: [JointTrack], oscillations: [ResolvedOscillation], duration: f32, looping: bool, t: f32) -> Vec<Dof> {
+	let values = Vec.with_capacity<Dof>(rig.limits.len())
+	for b in 0..rig.limits.len() {
+		values.push(sample_track(tracks[b], duration, looping, t))
+	}
+	apply_oscillations(rig, oscillations, duration, t, mut values)
+	values
+}
+
+priv fn sample_keys(rig: modeler.EvaluatedRig, tracks: [JointTrack], oscillations: [ResolvedOscillation], duration: f32, looping: bool, t: f32) -> Vec<anim.BoneTransform> {
+	let values = sample_dofs(rig, tracks, oscillations, duration, looping, t)
 	local_pose(rig, values.view_of())
 }
 
@@ -581,7 +1052,8 @@ priv fn travel(motion: anim.AnimClip, t: f32) -> anim.BoneTransform {
 priv struct Bake {
 	pub motion: anim.AnimClip
 	pub meta: modeler.EvaluatedClipMeta
-	pub keys: Vec<PoseKey>
+	pub tracks: Vec<JointTrack>
+	pub oscillations: Vec<ResolvedOscillation> = []
 	pub steps: Vec<StepChannels>
 	pub chains: Vec<IkChain> = []
 	pub plants: Vec<Plant> = []
@@ -592,7 +1064,7 @@ priv struct Bake {
 }
 
 priv fn authored_pose(rig: modeler.EvaluatedRig, bake: Bake, t: f32) -> Vec<anim.BoneTransform> {
-	let local = sample_keys(rig, bake.keys.view_of(), bake.motion.looping, t)
+	let local = sample_keys(rig, bake.tracks.view_of(), bake.oscillations.view_of(), bake.motion.duration, bake.motion.looping, t)
 	solve_tasks(rig, bake.meta.ik.view_of(), bake.chains.view_of(), t, mut local)
 	local
 }
@@ -603,9 +1075,27 @@ priv struct Sample {
 }
 
 priv fn sample_in_place(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, bake: Bake, t: f32) -> Vec<anim.BoneTransform> {
-	let local = authored_pose(rig, bake, t)
+	let values = sample_dofs(rig, bake.tracks.view_of(), bake.oscillations.view_of(), bake.motion.duration, bake.motion.looping, t)
+	let local = local_pose(rig, values.view_of())
+	solve_tasks(rig, bake.meta.ik.view_of(), bake.chains.view_of(), t, mut local)
 	for plant in bake.plants {
-		solve_plant(rig, plant, bake.motion, t, 2.0f32 / bake.meta.source_fps.to_f32(), mut local)
+		let ramp = (plant.ramp_frames ?? 2.0f32) / bake.meta.source_fps.to_f32()
+		solve_plant(rig, plant, bake.motion, t, ramp, mut local)
+	}
+	if !rig.joint_drivers.is_empty() && (!bake.chains.is_empty() || !bake.plants.is_empty()) {
+		let scalars = unwrapped_scalars(rig, values.view_of())
+		for b in 0..rig.limits.len() {
+			let limit = rig.limits[b]
+			let rest = rig.skeleton.rest_poses[b]
+			if limit.kind == 1u32 {
+				let angle = anim.hinge_angle(rest.rot.inverse().mul(local[b].rot), limit.axis)
+				scalars[b] = angle + std.f32.round((scalars[b] - angle) / std.f32.TAU) * std.f32.TAU
+			} else if limit.kind == 3u32 {
+				let dir = rest.rot.rotate_vec3(limit.axis)
+				scalars[b] = local[b].pos.sub(rest.pos).dot(dir)
+			}
+		}
+		modeler.apply_joint_drivers_unwrapped(rig, mut scalars, mut local)
 	}
 	if !rig.hose_drivers.is_empty() || !rig.piston_drivers.is_empty() {
 		let frame = modeler.pose_frame(sc, rig, local.view_of())
@@ -632,23 +1122,144 @@ priv fn with_travel(rig: modeler.EvaluatedRig, bake: Bake, t: f32, move local: V
 
 pub const modeler.MAX_CLIP_SAMPLES: u64 = 60_000u64
 
-priv fn sample_times(bake: Bake) -> Vec<f32> {
-	let times: Vec<f32> = []
+@derive(Copy)
+priv struct TimeMark {
+	pub t: f32
+	pub prio: u32
+}
+
+priv fn max_driver_gains(rig: modeler.EvaluatedRig) -> Vec<f32> {
+	let n = rig.limits.len()
+	let gains: Vec<f32> = []
+	for _ in 0..n { gains.push(1.0f32) }
+	if rig.joint_drivers.is_empty() { return gains }
+	let rev = rig.joint_drivers.len()
+	while rev > 0u64 {
+		rev -= 1u64
+		let d = rig.joint_drivers[rev]
+		let dst = d.joint_bone.to_u64()
+		let dst_gain = if dst < n { gains[dst] } else { 1.0f32 }
+		for term in d.terms {
+			let src = term.source_bone.to_u64()
+			if src < n {
+				let g = std.f32.abs(term.ratio) * dst_gain
+				if g > gains[src] { gains[src] = g }
+			}
+		}
+	}
+	gains
+}
+
+priv fn push_hinge_subdivisions(mut marks: Vec<TimeMark>, t0: f32, t1: f32, delta_rad: f32, d: f32) {
+	let step_rad = modeler.deg_to_rad(45.0f32)
+	if delta_rad <= step_rad || t1 <= t0 { return () }
+	let segs = std.f32.ceil(delta_rad / step_rad).to_u64()
+	if segs < 2u64 { return () }
+	for m in 1..segs {
+		let raw = std.f32.lerp(t0, t1, m.to_f32() / segs.to_f32())
+		let wrapped = if raw < 0.0f32 || raw > d { std.f32.rem_euclid(raw, d) } else { raw }
+		marks.push(TimeMark { t: std.f32.clamp(wrapped, 0.0f32, d), prio: 2u32 })
+	}
+}
+
+priv fn sample_times(rig: modeler.EvaluatedRig, bake: Bake) -> Vec<f32> {
+	let marks: Vec<TimeMark> = []
 	let d = bake.motion.duration
+	marks.push(TimeMark { t: 0.0f32, prio: 0u32 })
+	marks.push(TimeMark { t: d, prio: 0u32 })
+	let gains = max_driver_gains(rig)
+	for b in 0..bake.tracks.len() {
+		let ks = bake.tracks[b].keys
+		for entry in ks { marks.push(TimeMark { t: entry.t, prio: 1u32 }) }
+		if rig.limits[b].kind == 1u32 && ks.len() >= 2u64 {
+			let gain = gains[b]
+			for k in 0..(ks.len() - 1u64) {
+				if ks[k].value.mode == .Step { continue }
+				let delta = std.f32.abs(ks[k + 1u64].value.angle - ks[k].value.angle) * gain
+				push_hinge_subdivisions(mut marks, ks[k].t, ks[k + 1u64].t, delta, d)
+			}
+			let has_seam = std.f32.abs(ks[0].t) < 0.0000001f32 && std.f32.abs(ks[ks.len() - 1u64].t - d) < 0.0000001f32
+			if bake.motion.looping && !has_seam && ks[ks.len() - 1u64].value.mode != .Step {
+				let last = ks.len() - 1u64
+				let delta = std.f32.abs(ks[0].value.angle - ks[last].value.angle) * gain
+				push_hinge_subdivisions(mut marks, ks[last].t, ks[0].t + d, delta, d)
+			}
+		}
+	}
 	if !bake.direct {
 		let frames = if bake.frames > modeler.MAX_CLIP_SAMPLES { modeler.MAX_CLIP_SAMPLES } else { bake.frames }
-		for i in 0..(frames + 1u64) { times.push(d * (i.to_f32() / frames.to_f32())) }
-		for c in bake.meta.contacts {
-			for w in c.windows { times.push(w.from); times.push(w.to) }
+		for i in 0..(frames + 1u64) {
+			marks.push(TimeMark { t: d * (i.to_f32() / frames.to_f32()), prio: 2u32 })
 		}
-		for task in bake.meta.ik { for target in task.targets { times.push(target.t) } }
+		for c in bake.meta.contacts {
+			let ramp = (c.ramp_frames ?? 2.0f32) / bake.meta.source_fps.to_f32()
+			for w in c.windows {
+				marks.push(TimeMark { t: w.from, prio: 1u32 })
+				marks.push(TimeMark { t: w.to, prio: 1u32 })
+				if ramp > 0.0f32 {
+					marks.push(TimeMark { t: std.f32.clamp(w.from - ramp, 0.0f32, d), prio: 2u32 })
+					marks.push(TimeMark { t: std.f32.clamp(w.to + ramp, 0.0f32, d), prio: 2u32 })
+					if bake.motion.looping && w.from - ramp < 0.0f32 {
+						marks.push(TimeMark { t: std.f32.clamp(w.from - ramp + d, 0.0f32, d), prio: 2u32 })
+					}
+					if bake.motion.looping && w.to + ramp > d {
+						marks.push(TimeMark { t: std.f32.clamp(w.to + ramp - d, 0.0f32, d), prio: 2u32 })
+					}
+				}
+			}
+		}
+		for task in bake.meta.ik {
+			for target in task.targets { marks.push(TimeMark { t: target.t, prio: 1u32 }) }
+		}
 	}
-	for key in bake.keys { times.push(key.t) }
-	times.sort()
-	let result: Vec<f32> = []
-	for t in times {
-		if result.is_empty() || t > result[result.len()-1u64] { result.push(t) }
+	for osc in bake.oscillations {
+		let w_from = if osc.has_window { osc.win_from } else { 0.0f32 }
+		let w_to = if osc.has_window { osc.win_to } else { d }
+		if osc.has_window {
+			marks.push(TimeMark { t: w_from, prio: 1u32 })
+			marks.push(TimeMark { t: w_to, prio: 1u32 })
+		}
+		let min_samples = 8u64 * std.f32.max(1.0f32, std.f32.ceil(osc.cycles)).to_u64()
+		let extra = if rig.limits[osc.bone].kind == 1u32 {
+			std.f32.ceil(8.0f32 * osc.cycles * std.f32.abs(osc.deg) * gains[osc.bone] / 180.0f32).to_u64()
+		} else { 0u64 }
+		let n = if extra > min_samples { extra } else { min_samples }
+		for i in 1..n {
+			marks.push(TimeMark { t: std.f32.lerp(w_from, w_to, i.to_f32() / n.to_f32()), prio: 2u32 })
+		}
 	}
+	// Insertion sort marks by (t, prio) ascending.
+	for i in 1..marks.len() {
+		let j = i
+		while j > 0u64 {
+			let a = marks[j - 1u64]
+			let b = marks[j]
+			if a.t > b.t || (a.t == b.t && a.prio > b.prio) {
+				marks.swap(j - 1u64, j)
+				j -= 1u64
+			} else {
+				break
+			}
+		}
+	}
+	let kept: Vec<TimeMark> = []
+	for mark in marks {
+		if kept.is_empty() {
+			kept.push(mark)
+			continue
+		}
+		let last = kept.len() - 1u64
+		let diff = mark.t - kept[last].t
+		if diff > 0.00001f32 {
+			kept.push(mark)
+		} else if mark.prio < kept[last].prio {
+			kept[last] = mark
+		} else if kept.len() == 1u64 && mark.prio == 0u32 && mark.t > kept[last].t {
+			kept.push(mark)
+		}
+	}
+	let result = Vec.with_capacity<f32>(kept.len())
+	for mark in kept { result.push(mark.t) }
 	result
 }
 
@@ -722,6 +1333,42 @@ priv fn within_bound(rig: modeler.EvaluatedRig, bake: Bake, a: Sample, b: Sample
 	true
 }
 
+priv fn worst_interval_error(
+	rig: modeler.EvaluatedRig,
+	bake: Bake,
+	a: Sample,
+	b: Sample,
+	t: f32,
+	reference: [anim.BoneTransform],
+) -> (u64, f32, bool) {
+	let expected = anim.compute_world_matrices(rig.skeleton.parents.view_of(), reference)
+	let worst_bone = 0u64
+	let worst_err = 0.0f32
+	let plant_failed = false
+	for mode in 0..2u64 {
+		let local = between_samples(a, b, bake.steps.view_of(), t, mode == 1u64)
+		let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+		for p in bake.probes {
+			let err = probe_pos(p, expected.view_of()).sub(probe_pos(p, world.view_of())).len()
+			if err > worst_err {
+				worst_err = err
+				worst_bone = p.bone
+			}
+		}
+		for plant in bake.plants {
+			let perr = plant_error(plant, bake, world.view_of(), t)
+			if perr > 0.00049f32 {
+				plant_failed = true
+				if perr > worst_err {
+					worst_err = perr
+					worst_bone = plant.chain.end.bone
+				}
+			}
+		}
+	}
+	(worst_bone, worst_err, plant_failed)
+}
+
 priv fn fits_interval(rig: modeler.EvaluatedRig, bake: Bake, samples: [Sample], lo: u64, hi: u64) -> bool {
 	let a = samples[lo]
 	let b = samples[hi]
@@ -738,25 +1385,61 @@ priv fn fits_interval(rig: modeler.EvaluatedRig, bake: Bake, samples: [Sample], 
 	true
 }
 
+priv fn check_sample_limits(mut rig: modeler.EvaluatedRig, bake: Bake, t: f32) {
+	let dofs = sample_dofs(rig, bake.tracks.view_of(), bake.oscillations.view_of(), bake.motion.duration, bake.motion.looping, t)
+	let place = "${bake.motion.name} at ${t} s"
+	for b in 0..rig.limits.len() {
+		if rig.driven_bones.contains(b) { continue }
+		let limit = rig.limits[b]
+		if limit.kind == 0u32 || limit.kind == 4u32 { continue }
+		let s = joint_sample(rig, b, dofs[b])
+		if !in_limits(limit, s) {
+			validate_dof(mut rig, b, dofs[b], place)
+		}
+	}
+}
+
 priv fn refine_samples(sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig, bake: Bake, mut samples: Vec<Sample>, mut warned: Vec<bool>) -> bool {
 	let i = 0u64
 	while i + 1u64 < samples.len() {
 		let j = i + 1u64
-		if fits_interval(rig, bake, samples.view_of(), i, j) { i = j; continue }
 		let t = (samples[i].t + samples[j].t) * 0.5f32
-		if t <= samples[i].t || t >= samples[j].t || samples[j].t - samples[i].t < 0.000001f32 || samples.len() >= modeler.MAX_CLIP_SAMPLES {
-			rig.issues.push(modeler.rig_error("clip_residual", "Cannot bound interpolation on ${bake.motion.name} at ${t} s"))
+		let quarter_ok = fits_interval(rig, bake, samples.view_of(), i, j)
+		let mid = if !bake.direct {
+			let local = sample_in_place(sc, rig, bake, t)
+			with_travel(rig, bake, t, move local)
+		} else {
+			Sample { t: t, local: between_samples(samples[i], samples[j], bake.steps.view_of(), t, false) }
+		}
+		let mid_ok = bake.direct || within_bound(rig, bake, samples[i], samples[j], t, mid.local.view_of())
+		if quarter_ok && mid_ok { i = j; continue }
+		if t <= samples[i].t || t >= samples[j].t || samples[j].t - samples[i].t < 0.00001f32 || samples.len() >= modeler.MAX_CLIP_SAMPLES {
+			let (worst_bone, worst_err, plant_failed) = worst_interval_error(rig, bake, samples[i], samples[j], t, mid.local.view_of())
+			let bone_name = if worst_bone < rig.skeleton.names.len() { rig.skeleton.names[worst_bone] } else { "unknown" }
+			let err_mm = worst_err * 1000.0f32
+			if !plant_failed && !bake.chains.is_empty() && samples.len() < modeler.MAX_CLIP_SAMPLES {
+				rig.issues.push(modeler.AuditCheck {
+					name: "clip_residual", passed: false, severity: "warning",
+					detail: "Cannot bound interpolation on ${bake.motion.name} at ${t} s for ${bone_name} (${err_mm} mm; possible IK branch flip)",
+				})
+				i = j
+				continue
+			}
+			rig.issues.push(modeler.rig_error(
+				"clip_residual",
+				"Cannot bound interpolation on ${bake.motion.name} at ${t} s for ${bone_name} (${err_mm} mm)",
+			))
 			return false
 		}
-		let mid = Sample { t: t, local: between_samples(samples[i], samples[j], bake.steps.view_of(), t, false) }
-		if !bake.plants.is_empty() {
-			let local = sample_in_place(sc, rig, bake, t)
-			mid = with_travel(rig, bake, t, move local)
+		if !bake.direct {
+			let outside_before = keys_outside(rig)
+			check_sample_limits(mut rig, bake, t)
+			if keys_outside(rig) > outside_before { return false }
 			if !validate_sample(mut rig, bake, mid, mut warned) { return false }
 		}
 		samples.push(move mid)
-		let k = samples.len()-1u64
-		while k > j { samples.swap(k, k-1u64); k -= 1u64 }
+		let k = samples.len() - 1u64
+		while k > j { samples.swap(k, k - 1u64); k -= 1u64 }
 	}
 	true
 }
@@ -770,6 +1453,15 @@ priv fn step_change(a: Sample, b: Sample, steps: [StepChannels]) -> bool {
 	for i in 0..steps.len() {
 		if steps[i].translation && a.local[i].pos.sub(b.local[i].pos).len_sq() > 0.0f32 { return true }
 		if steps[i].rotation && rotation_differs(a.local[i].rot, b.local[i].rot) { return true }
+	}
+	false
+}
+
+priv fn is_contact_boundary(bake: Bake, t: f32) -> bool {
+	for c in bake.meta.contacts {
+		for w in c.windows {
+			if std.f32.abs(t - w.from) <= 0.00001f32 || std.f32.abs(t - w.to) <= 0.00001f32 { return true }
+		}
 	}
 	false
 }
@@ -790,7 +1482,9 @@ priv fn emit_clip(rig: modeler.EvaluatedRig, bake: Bake, samples: [Sample]) -> a
 	let retained: Vec<u64> = [0u64]
 	let start = 0u64
 	for i in 1..samples.len() {
-		if bake.direct || i + 1u64 == samples.len() || step_change(samples[i-1u64], samples[i], bake.steps.view_of()) {
+		if bake.direct || i + 1u64 == samples.len() ||
+			step_change(samples[i-1u64], samples[i], bake.steps.view_of()) ||
+			is_contact_boundary(bake, samples[i].t) {
 			retain_interval(rig, bake, samples, start, i, mut retained)
 			start = i
 		}
@@ -825,6 +1519,18 @@ priv fn emit_clip(rig: modeler.EvaluatedRig, bake: Bake, samples: [Sample]) -> a
 	clip
 }
 
+priv fn has_net_hinge_turn(rig: modeler.EvaluatedRig, tracks: [JointTrack]) -> bool {
+	for b in 0..tracks.len() {
+		if rig.limits[b].kind != 1u32 { continue }
+		let ks = tracks[b].keys
+		if ks.len() < 2u64 { continue }
+		if std.f32.abs(ks[ks.len() - 1u64].value.angle - ks[0].value.angle) > 0.001f32 {
+			return true
+		}
+	}
+	false
+}
+
 priv fn bake_one(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, poses: [SparsePose], pairs: [u64], mut rig: modeler.EvaluatedRig) {
 	if !std.f32.is_finite(spec.duration) || spec.duration <= 0.0f32 || spec.fps == 0u32 || rig.limits.is_empty() {
 		rig.issues.push(modeler.rig_error("clip_frames", "Clip ${spec.name} requires joints, positive duration and fps"))
@@ -839,13 +1545,15 @@ priv fn bake_one(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, poses: [Spa
 	let before = rig.issues.len()
 	let outside = keys_outside(rig)
 	let steps: Vec<StepChannels> = []
-	let keys = expand_keys(spec, sc.unit_scale, poses, pairs, mut rig, mut steps)
+	let bone_is_step: Vec<bool> = []
+	let tracks = expand_keys(spec, sc.unit_scale, poses, pairs, mut rig, mut steps, mut bone_is_step)
+	let oscillations = resolve_oscillations(spec, sc.unit_scale, pairs, bone_is_step.view_of(), mut rig)
 	let bake = Bake {
 		motion: anim.AnimClip {
 			name: spec.name.clone(), tracks: [], duration: spec.duration, looping: spec.looping,
 			root_motion: spec.root_motion.scale(sc.unit_scale), root_yaw_rad: modeler.deg_to_rad(spec.root_yaw_deg),
 		},
-		meta: resolve_contacts(sc, spec, mut rig), keys: move keys, steps: move steps,
+		meta: resolve_contacts(sc, spec, mut rig), tracks: move tracks, oscillations: move oscillations, steps: move steps,
 		direct: !spec.baked_frames.is_empty(), bake_root: spec.bake_root_motion,
 		frames: raw_frames.to_u64(),
 	}
@@ -857,21 +1565,24 @@ priv fn bake_one(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, poses: [Spa
 		prepare_plants(sc, mut rig, mut bake)
 		if rig.issues.len() > first_issue { return () }
 	}
-	let times = sample_times(bake)
+	let times = sample_times(rig, bake)
 	if times.len() > modeler.MAX_CLIP_SAMPLES + 1u64 {
 		rig.issues.push(modeler.rig_error("clip_time", "Clip ${spec.name} sample count (${times.len()}) exceeds limit ${modeler.MAX_CLIP_SAMPLES}"))
 		return ()
 	}
+	let net_turn = has_net_hinge_turn(rig, bake.tracks.view_of())
 	let first = sample_in_place(sc, rig, bake, 0.0f32)
 	let samples: Vec<Sample> = []
 	let warned: Vec<bool> = []
 	for _ in bake.chains { warned.push(false) }
 	for t in times {
-		let local = if t == 0.0f32 || (spec.looping && t == spec.duration) { first.clone() } else { sample_in_place(sc, rig, bake, t) }
+		check_sample_limits(mut rig, bake, t)
+		let local = if t == 0.0f32 || (spec.looping && t == spec.duration && !net_turn) { first.clone() } else { sample_in_place(sc, rig, bake, t) }
 		let sample = with_travel(rig, bake, t, move local)
 		if !validate_sample(mut rig, bake, sample, mut warned) { return () }
 		samples.push(move sample)
 	}
+	if keys_outside(rig) > outside { return () }
 	bake.probes = reduction_probes(sc, rig)
 	if !refine_samples(sc, mut rig, bake, mut samples, mut warned) { return () }
 	record_samples(samples.view_of(), mut rig)
