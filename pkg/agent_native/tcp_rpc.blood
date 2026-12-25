@@ -74,21 +74,25 @@ pub linear struct agent_native.RpcServer {
 	priv events: EventLog
 }
 
-priv fn parse_rpc_ipv4(host: str) -> std.sys.Ipv4Addr {
+priv fn parse_rpc_ipv4(host: str, allow_wildcard: bool) -> std.sys.Ipv4Addr fails { std.sys.IoError } {
 	let h = host.trim()
-	if h.is_empty() || h == "localhost" || h == "127.0.0.1" {
+	if h == "localhost" {
 		return std.sys.Ipv4Addr.LOCALHOST
 	}
-	if h == "0.0.0.0" || h == "*" {
+	if allow_wildcard && h == "*" {
 		return std.sys.Ipv4Addr.UNSPECIFIED
 	}
-	try { std.sys.Ipv4Addr.parse(h)? } catch { std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST }
+	try {
+		std.sys.Ipv4Addr.parse(h)?
+	} catch {
+		std.Malformed { .. } => fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: host.clone() }
+	}
 }
 
 /// Binds a non-blocking TCP JSON-RPC listener on `listen_addr:port` (e.g. `"127.0.0.1"` or `"0.0.0.0"`, `0` = ephemeral port).
 pub fn agent_native.RpcServer.bind(listen_addr: str, port: u16, app_title: str) -> agent_native.RpcServer needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
 	let events = new_event_log()?
-	let ip = parse_rpc_ipv4(listen_addr)
+	let ip = parse_rpc_ipv4(listen_addr, true)?
 	let addr = std.sys.SocketAddr.V4 { ip: ip, port: port }
 	let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 })?
 	errdefer std.sys.Net.close_quiet(move listener)
@@ -570,7 +574,10 @@ priv fn poll_app_prefix<A: plugin.AppRunner + ecs.Reflect>(
 	let tick_counter = before_tick
 	let (handled, pending_out_bytes) = srv.poll_once(mut app, mut tick_counter, frame_us) { mut _app, move ctrl, mut t =>
 		match ctrl {
-			agent.ControlAction.Step { ticks } => { t = t + ticks }
+			agent.ControlAction.Step { ticks } => {
+				let room = std.u64.MAX - t
+				t = if ticks > room { std.u64.MAX } else { t + ticks }
+			}
 			agent.ControlAction.InjectInput { .. } => {}
 		}
 	}
@@ -664,7 +671,7 @@ pub linear struct agent_native.RpcClient {
 }
 
 pub fn agent_native.RpcClient.connect(host: str, port: u16) -> agent_native.RpcClient needs { std.sys.Net } fails { std.sys.IoError } {
-	let addr = std.sys.SocketAddr.V4 { ip: parse_rpc_ipv4(host), port: port }
+	let addr = std.sys.SocketAddr.V4 { ip: parse_rpc_ipv4(host, false)?, port: port }
 	let fd = std.sys.Net.connect(addr, .None)?
 	agent_native.RpcClient {
 		fd: move fd,
@@ -1496,5 +1503,66 @@ test "RpcClient enforces response cap before decoding regardless of chunking" {
 			assert((r6 ?? agent.RpcResponse { id: 0u64, ok: false }).id == 6u64)
 			assert((r7 ?? agent.RpcResponse { id: 0u64, ok: false }).id == 7u64)
 		}
+	}
+}
+
+test "poll_with_app refuses oversized sim.step without integer overflow" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "OverflowGuard")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let app = RpcBridgeApp {
+			world: w,
+			demo: RpcBridgePlugin { gain: 1.0f32, enabled: true, commands_seen: 0u64, fixed_steps: 0u64, last_item_x: 0 },
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+		lp.step_fixed_n(mut app, 1u64)
+		assert(lp.ctx.tick == 1u64)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+		let bad_step = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "sim.step", params_json: "{\"ticks\":18446744073709551615}" })}\n"
+		std.sys.Net.send(cli.fd, bad_step)?
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 1u64 && pend == 0u64 { break }
+		}
+		assert(srv.requests_served == 1u64 && lp.ctx.tick == 1u64)
+		let rx = std.bytes.Bytes.with_capacity(512u64)
+		let resp = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(!resp.ok && resp.error == "bad_params")
+	}
+}
+
+test "RpcClient.connect and RpcServer.bind reject unresolvable or invalid hosts" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "HostCheck")?
+		defer agent_native.RpcServer.close(move srv)
+
+		for bad in ["prod-server.example.com", "10.0.0.300", "::1", "192.168.1", "localhostt", "[::1]", "", "*"] {
+			let connected = try {
+				let c = agent_native.RpcClient.connect(bad, srv.port)?
+				agent_native.RpcClient.close(move c)
+				true
+			} catch {
+				std.sys.IoError { .. } => false,
+			}
+			assert(!connected)
+		}
+
+		for good in ["localhost", "127.0.0.1"] {
+			let c = agent_native.RpcClient.connect(good, srv.port)?
+			agent_native.RpcClient.close(move c)
+		}
+
+		let bound_bad = try {
+			let s = agent_native.RpcServer.bind("not-an-ip.example", 0u16, "BadBind")?
+			agent_native.RpcServer.close(move s)
+			true
+		} catch {
+			std.sys.IoError { .. } => false,
+		}
+		assert(!bound_bad)
 	}
 }

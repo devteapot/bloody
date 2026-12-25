@@ -195,6 +195,17 @@ pub struct agent.EntityParam {
 
 pub const agent.MAX_SIM_STEP_TICKS: u64 = 10_000u64
 
+/// Maximum width or height accepted for an uncompressed RGBA8 image over RPC.
+pub const agent.MAX_IMAGE_DIM: u32 = 16384u32
+
+/// Returns `width * height * 4` if both dimensions are non-zero and at most `agent.MAX_IMAGE_DIM`.
+pub fn agent.checked_rgba_bytes(width: u32, height: u32) -> Option<u64> {
+	if width == 0u32 || height == 0u32 || width > agent.MAX_IMAGE_DIM || height > agent.MAX_IMAGE_DIM {
+		return .None
+	}
+	.Some(width.to_u64() * height.to_u64() * 4u64)
+}
+
 @derive(Copy, std.Eq, std.Show, std.Json)
 pub struct agent.StepParams {
 	pub ticks: u64 = 1u64
@@ -300,10 +311,55 @@ priv fn json_get_f32(raw: str, key: str) -> Option<f32> {
 	try { .Some(std.json.decode<f32>(slice)?) } catch { std.json.Bad { .. } => .None }
 }
 
+priv fn json_has_number(raw: str, key: str) -> bool {
+	let .Some((s, e)) = json_find_top_value_span(raw, key) else { return false }
+	let slice = raw[s..e].clone()
+	try { let _ = std.json.decode<f64>(slice)?; true } catch { std.json.Bad { .. } => false }
+}
+
+priv fn is_json_integer_token(tok: str) -> bool {
+	let n = tok.len()
+	if n == 0u64 { return false }
+	let i: u64 = if tok.byte(0u64) == 45u8 { 1u64 } else { 0u64 }
+	if i >= n { return false }
+	while i < n {
+		let b = tok.byte(i)
+		if b < 48u8 || b > 57u8 { return false }
+		i += 1u64
+	}
+	true
+}
+
+priv fn is_exact_safe_int(x: f64) -> bool {
+	std.f64.is_finite(x) && x >= -9007199254740992.0 && x <= 9007199254740992.0 && x.to_i64().to_f64() == x
+}
+
 priv fn json_add_from(raw: str, key: str, delta: f64, lowest: f64) -> Option<str> {
+	if !std.f64.is_finite(delta) { return .None }
 	let .Some((s, e)) = json_find_top_value_span(raw, key) else { return .None }
-	let cur = try { std.json.decode<f64>(raw[s..e].clone())? } catch { std.json.Bad { .. } => return .None }
-	.Some("${raw[0u64..s]}${std.json.encode(std.f64.max(lowest, cur + delta))}${raw[e..raw.len()]}")
+	let tok = raw[s..e].clone()
+	let is_int_tok = is_json_integer_token(tok)
+	if is_int_tok && is_exact_safe_int(delta) {
+		let di = delta.to_i64()
+		let cur_i_opt: Option<i64> = try { .Some(std.json.decode<i64>(tok)?) } catch { std.json.Bad { .. } => .None }
+		if cur_i_opt is .Some(cur_i) {
+			let fits = (di >= 0i64 && cur_i <= std.i64.MAX - di) || (di < 0i64 && cur_i >= std.i64.MIN - di)
+			if fits {
+				let next_i = cur_i + di
+				if !std.f64.is_finite(lowest) || next_i.to_f64() >= lowest {
+					return .Some("${raw[0u64..s]}${std.json.encode(next_i)}${raw[e..raw.len()]}")
+				}
+			}
+		}
+	}
+	let cur = try { std.json.decode<f64>(tok)? } catch { std.json.Bad { .. } => return .None }
+	let next = std.f64.max(lowest, cur + delta)
+	let encoded = if is_int_tok && is_exact_safe_int(next) {
+		std.json.encode(next.to_i64())
+	} else {
+		std.json.encode(next)
+	}
+	.Some("${raw[0u64..s]}${encoded}${raw[e..raw.len()]}")
 }
 
 /// Lists the parent of each entity, from the tables whose relation is `ecs.ChildOf`.
@@ -329,8 +385,8 @@ pub fn agent.extract_hierarchy<W: ecs.Reflect>(w: W) -> Vec<agent.HierarchyLink>
 	out
 }
 
-pub fn agent.is_transform_row(table: str, json: str) -> bool {
-	json_get_f32(json, "px").is_some() || json_get_f32(json, "x").is_some() || table.contains("transform") || table.contains("pos")
+pub fn agent.is_transform_row(_table: str, json: str) -> bool {
+	json_has_number(json, "px") || json_has_number(json, "x")
 }
 
 /// Adds a translate, rotate or scale delta to a transform row. Returns `.None` if the row has no matching field.
@@ -349,11 +405,19 @@ pub fn agent.moved_row(json: str, mode: str, dx: f64, dy: f64, dz: f64) -> Optio
 }
 
 priv fn add_fields(json: str, deltas: [(str, f64)], lowest: f64) -> Option<str> {
-	let out: Option<str> = .None
+	let matched = false
+	let cur = json.clone()
 	for (key, delta) in deltas {
-		if json_add_from(out ?? json, key, delta, lowest) is .Some(next) { out = .Some(next) }
+		if delta == 0.0 {
+			if json_has_number(cur, key) { matched = true }
+			continue
+		}
+		if json_add_from(cur, key, delta, lowest) is .Some(next) {
+			cur = next
+			matched = true
+		}
 	}
-	out
+	if matched { .Some(cur) } else { .None }
 }
 
 pub fn agent.apply_transform_delta<W: ecs.Reflect>(
@@ -819,6 +883,8 @@ test "sim.step validates JSON and bounds tick counts" {
 		"{\"ticks\":\"five\"}",
 		"{\"ticks\":0}",
 		"{\"ticks\":${agent.MAX_SIM_STEP_TICKS + 1u64}}",
+		"{\"ticks\":1000000}",
+		"{\"ticks\":${std.u64.MAX}}",
 	]
 	for i in 0u64..bad_cases.len() {
 		let id = 10u64 + i
@@ -831,4 +897,70 @@ test "sim.step validates JSON and bounds tick counts" {
 		assert(!resp.ok && resp.id == id && resp.error == "bad_params" && resp.result_json == "")
 		assert(out.control.is_none())
 	}
+}
+
+test "checked_rgba_bytes rejects zero and oversized dimensions" {
+	assert(agent.checked_rgba_bytes(0u32, 16u32).is_none())
+	assert(agent.checked_rgba_bytes(16u32, 0u32).is_none())
+	assert(agent.checked_rgba_bytes(4294967295u32, 4294967295u32).is_none())
+	assert(agent.checked_rgba_bytes(agent.MAX_IMAGE_DIM + 1u32, 1u32).is_none())
+	assert(agent.checked_rgba_bytes(1u32, agent.MAX_IMAGE_DIM + 1u32).is_none())
+	assert(agent.checked_rgba_bytes(16u32, 8u32) == .Some(512u64))
+	assert(agent.checked_rgba_bytes(agent.MAX_IMAGE_DIM, agent.MAX_IMAGE_DIM) == .Some(agent.MAX_IMAGE_DIM.to_u64() * agent.MAX_IMAGE_DIM.to_u64() * 4u64))
+}
+
+test "moved_row skips zero-delta axes and preserves thin or negative scales" {
+	let moved = agent.moved_row("{\"sx\":1.0,\"sy\":0.01,\"sz\":-1.0}", "scale", 0.5, 0.0, 0.0)
+	assert(moved == .Some("{\"sx\":1.5,\"sy\":0.01,\"sz\":-1.0}"))
+	let zero = agent.moved_row("{\"sx\":1.0,\"sy\":0.01,\"sz\":-1.0}", "scale", 0.0, 0.0, 0.0)
+	assert(zero == .Some("{\"sx\":1.0,\"sy\":0.01,\"sz\":-1.0}"))
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct IntCell {
+	pub x: i32
+	pub y: i32
+}
+
+@derive(ecs.World)
+priv struct CompositeAndCellWorld {
+	pub entities: ecs.Entities
+	pub composites: ecs.Sparse<AgentTag>
+	pub cells: ecs.Sparse<IntCell>
+}
+
+test "moved_row and apply_transform_delta handle integer positions and large integers" {
+	let row = agent.moved_row("{\"x\":5,\"y\":9007199254740993}", "translate", 1.0, 0.0, 0.0)
+	assert(row == .Some("{\"x\":6,\"y\":9007199254740993}"))
+	let big = agent.moved_row("{\"x\":9007199254740993,\"y\":2}", "translate", 1.0, 0.0, 0.0)
+	assert(big == .Some("{\"x\":9007199254740994,\"y\":2}"))
+
+	let w = CompositeAndCellWorld {
+		entities: ecs.Entities.new(),
+		composites: ecs.Sparse.new<AgentTag>(),
+		cells: ecs.Sparse.new<IntCell>(),
+	}
+	let e = w.entities.spawn()
+	w.cells.insert(e, IntCell { x: 5i32, y: 2i32 }, 1u64)
+	let res = agent.apply_transform_delta(mut w, agent.ApplyTransformParams { entity: e, table_name: "cells", mode: "translate", dx: 1.0, dy: 0.0, dz: 0.0 }, 2u64)
+	assert(res.ok && res.message == "updated")
+	assert(w.cells.get_cloned(e) == .Some(IntCell { x: 6i32, y: 2i32 }))
+}
+
+test "is_transform_row and apply_transform_delta decide by row fields, not table name" {
+	assert(!agent.is_transform_row("composites", "{\"hp\":10}"))
+	assert(!agent.is_transform_row("transform_meta", "{\"hp\":10}"))
+	assert(agent.is_transform_row("cells", "{\"x\":5,\"y\":2}"))
+
+	let w = CompositeAndCellWorld {
+		entities: ecs.Entities.new(),
+		composites: ecs.Sparse.new<AgentTag>(),
+		cells: ecs.Sparse.new<IntCell>(),
+	}
+	let e = w.entities.spawn()
+	w.composites.insert(e, AgentTag { hp: 10i32 }, 1u64)
+	w.cells.insert(e, IntCell { x: 5i32, y: 2i32 }, 1u64)
+	let res = agent.apply_transform_delta(mut w, agent.ApplyTransformParams { entity: e, mode: "translate", dx: 1.0, dy: 0.0, dz: 0.0 }, 2u64)
+	assert(res.ok && res.message == "updated")
+	assert(w.cells.get_cloned(e) == .Some(IntCell { x: 6i32, y: 2i32 }))
 }
