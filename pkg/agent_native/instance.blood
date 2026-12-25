@@ -24,6 +24,12 @@ pub struct agent_native.Frame {
 	pub png: Vec<u8>
 }
 
+/// A recent file write by the server, kept briefly so delayed watcher events are ignored.
+priv struct agent_native.OwnWrite {
+	path: str
+	age_s: f32
+}
+
 pub struct agent_native.Instance<A, W> {
 	priv create: fn() -> A
 	/// The directory that holds the scene directories.
@@ -44,14 +50,12 @@ pub struct agent_native.Instance<A, W> {
 	priv is_recheck_due: bool
 	/// How long the files have been left alone, in seconds. It counts only while `is_recheck_due` is set.
 	priv quiet_s: f32
-	/// What the server wrote since it last asked the watcher, as `<scene>/<file>`.
-	priv own_writes: Vec<str>
+	/// What the server wrote recently, as `<scene>/<file>` with age in seconds.
+	priv own_writes: Vec<OwnWrite>
 	/// The server registry shows an older state than the last app in `apps`.
 	priv are_panels_old: bool
 	/// Increases when the picture may have changed.
 	priv picture_seq: u64
-	/// How many pictures `poll` has drawn because a client asked for one.
-	priv drawn: u64
 	/// Increases when `scene.list`, `scene.get`, `held` or `problems` may have changed.
 	priv scenes_seq: u64
 	/// Which scene entities the world that is shown still has, in the order of its scenes.
@@ -109,7 +113,6 @@ pub fn agent_native.Instance.open<A: plugin.AppRunner + agent_native.Game<W>, W:
 		is_frame_old: true,
 		are_panels_old: true,
 		picture_seq: 0u64,
-		drawn: 0u64,
 		scenes_seq: 0u64,
 		alive: [],
 		alive_at: .None,
@@ -134,12 +137,18 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 ) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher } {
 	let checked = check_files(mut inst, mut srv, dt)
 	let steps: u32 = 0u32
-	if is_playing(inst) && !srv.paused {
-		let frame_input = inst.apps[1].lp.ctx.input.clone()
-		let hid = inst.apps[1].lp.ctx.hid
-		steps = inst.apps[1].lp.step_frame(mut inst.apps[1].app, dt, frame_input, hid)
-		if steps > 0u32 {
-			mark_changed(mut inst)
+	if is_playing(inst) {
+		inst.apps[1].lp.ctx.paused = srv.paused
+		if !srv.paused {
+			let frame_input = inst.apps[1].lp.ctx.input.clone()
+			let hid = inst.apps[1].lp.ctx.hid
+			steps = inst.apps[1].lp.step_frame(mut inst.apps[1].app, dt, frame_input, hid)
+			if steps > 0u32 {
+				mark_changed(mut inst)
+			} else {
+				inst.is_frame_old = true
+				inst.are_panels_old = true
+			}
 		}
 	}
 	start_poll(mut srv)
@@ -157,8 +166,7 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 			if req.method == "studio.viewport_frame" && inst.is_frame_old {
 				let shown = inst.apps.len() - 1u64
 				if draw(inst.apps[shown].app, inst.apps[shown].lp) is .Some(frame) {
-					srv.publish_preview_png("", frame.width, frame.height, frame.png)
-					inst.drawn += 1u64
+					let _ = set_viewport_png(mut srv, frame.width, frame.height, frame.png, false)
 				} else {
 					srv.viewport_data_b64 = ""
 				}
@@ -172,7 +180,13 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 	}
 	let _ = finish_poll(mut srv)
 	// A holder may have closed its connection.
-	checked = end_hold(mut inst, mut srv) || checked
+	if end_hold(mut inst, mut srv) {
+		checked = true
+		note_events(mut inst, mut srv)
+		if answer_events(mut srv) {
+			let _ = finish_poll(mut srv)
+		}
+	}
 	checked || steps > 0u32 || srv.requests_served > served
 }
 
@@ -198,16 +212,10 @@ priv fn note_events<A: plugin.AppRunner + ecs.Reflect, W>(mut inst: agent_native
 				note_alive(mut inst)
 				EventState { a: inst.world_seq, b: inst.scenes_seq }
 			}
-			EventKey.Play => {
-				let bits: u64 = 0u64
-				for is_set in [is_playing(inst), inst.live, inst.files_newer, srv.paused] {
-					bits = bits * 2u64 + if is_set { 1u64 } else { 0u64 }
-				}
-				EventState { a: inst.world_seq, b: bits }
-			}
+			EventKey.Play => EventState { a: inst.world_seq, b: srv.events.play_seq },
 			// A picture that a client asked for is not news.
-			EventKey.Viewport => EventState { a: inst.picture_seq, b: srv.viewport_seq - inst.drawn },
-			_ => host_state(mut srv, inst.apps[shown].app, inst.world_seq, key),
+			EventKey.Viewport => EventState { a: inst.picture_seq, b: srv.events.host_viewport_seq },
+			_ => host_state(srv, inst.apps[shown].app, inst.world_seq, key),
 		}
 		note_state(mut srv.events, i, state)
 	}
@@ -245,14 +253,7 @@ priv fn set_problems<A, W>(mut inst: agent_native.Instance<A, W>, problems: Vec<
 priv fn sync_panels<A: plugin.AppRunner, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
 	let shown = inst.apps.len() - 1u64
 	let query = agent.StudioQuery { tick: inst.apps[shown].lp.ctx.tick, paused: srv.paused }
-	plugin.AppRunner.sync_studio_all(inst.apps[shown].app, query, mut srv.extensions, mut srv.media_catalog)
-	for entry in inst.apps[shown].lp.media_catalog.entries {
-		srv.media_catalog.upsert(entry)
-	}
-	// `step_frame` moves these into the catalog, but the edit app takes no steps.
-	for entry in inst.apps[shown].lp.ctx.media_entries {
-		srv.media_catalog.upsert(entry)
-	}
+	sync_app_studio(mut srv, inst.apps[shown].app, inst.apps[shown].lp, query)
 	inst.are_panels_old = false
 }
 
@@ -260,7 +261,10 @@ priv fn sync_panels<A: plugin.AppRunner, W>(mut inst: agent_native.Instance<A, W
 priv fn show_other_app<A, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
 	inst.world_seq += 1u64
 	srv.tx_count = 0u64
-	srv.paused = false
+	if srv.paused {
+		srv.paused = false
+		srv.events.play_seq += 1u64
+	}
 	srv.extensions.clear()
 	srv.media_catalog = assets.MediaCatalog.new()
 	mark_changed(mut inst)
@@ -353,6 +357,7 @@ priv fn answer_from_world<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<
 	}
 	let shown = inst.apps.len() - 1u64
 	let tick = inst.apps[shown].lp.ctx.tick
+	let before_paused = srv.paused
 	let out = dispatch_studio_or_agent(mut srv, mut inst.apps[shown].app, req, tick, inst.frame_us)
 	match out.control {
 		.Some(agent.ControlAction.Step { ticks }) => inst.apps[shown].lp.step_fixed_n(mut inst.apps[shown].app, ticks),
@@ -360,8 +365,13 @@ priv fn answer_from_world<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<
 		.Some(agent.ControlAction.InjectInput { frame }) => inst.apps[shown].lp.ctx.input = frame.clone(),
 		.None => {}
 	}
-	if writes {
+	if is_playing(inst) {
+		inst.apps[1].lp.ctx.paused = srv.paused
+	}
+	if out.is_write || out.control.is_some() {
 		mark_changed(mut inst)
+	} else if srv.paused != before_paused {
+		inst.are_panels_old = true
 	}
 	send_panel_events(mut inst, mut srv)
 	out.response_json
@@ -527,7 +537,7 @@ priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, 
 		}
 	}
 	for delta in done {
-		inst.own_writes.push(delta.path())
+		inst.own_writes.push(OwnWrite { path: delta.path(), age_s: 0.0f32 })
 	}
 	if !inst.problems.is_empty() {
 		// The edit may have removed the cause.
@@ -537,7 +547,7 @@ priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, 
 		let play_tick = inst.apps[1].lp.ctx.tick
 		scene.apply_live(mut inst.apps[1].set, mut inst.apps[1].app, done, play_tick)
 	}
-	files_changed(mut inst)
+	files_changed(mut inst, mut srv)
 	inst.scenes_seq += 1u64
 	if inst.live || !is_playing(inst) {
 		mark_changed(mut inst)
@@ -589,8 +599,12 @@ priv fn run_scene_step<A: agent_native.Game<W>, W: ecs.Reflect + std.Clone + std
 }
 
 /// Compares the files with what the Play app was built from. Call it after the edit app or its scenes changed.
-priv fn files_changed<A, W>(mut inst: agent_native.Instance<A, W>) {
-	inst.files_newer = is_playing(inst) && !inst.apps[0].set.same_files(inst.apps[1].set)
+priv fn files_changed<A, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
+	let next = is_playing(inst) && !inst.apps[0].set.same_files(inst.apps[1].set)
+	if next != inst.files_newer {
+		inst.files_newer = next
+		srv.events.play_seq += 1u64
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -599,6 +613,9 @@ priv fn files_changed<A, W>(mut inst: agent_native.Instance<A, W>) {
 
 /// How long the files must be left alone before they are loaded, so a `git checkout` is loaded once and as a whole.
 priv const QUIET_S: f32 = 0.1f32
+
+/// How long a server write stays ignored by the watcher, so delayed OS events do not count as outside changes.
+priv const OWN_WRITE_EXPIRY_S: f32 = 1.0f32
 
 priv fn request_recheck<A, W>(mut inst: agent_native.Instance<A, W>) {
 	if !inst.is_recheck_due {
@@ -629,6 +646,22 @@ priv fn end_hold<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + st
 	true
 }
 
+priv fn take_own_write<A, W>(mut inst: agent_native.Instance<A, W>, rel: str) -> bool {
+	let found = false
+	let kept: Vec<OwnWrite> = []
+	for w in inst.own_writes {
+		if !found && w.path == rel {
+			found = true
+		} else {
+			kept.push(OwnWrite { path: w.path.clone(), age_s: w.age_s })
+		}
+	}
+	if found {
+		inst.own_writes = move kept
+	}
+	found
+}
+
 /// Asks the watcher what changed, and loads the files again once they have been quiet for `QUIET_S`.
 /// It returns true if it compared all files.
 priv fn check_files<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
@@ -637,18 +670,27 @@ priv fn check_files<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect +
 	dt: f32,
 ) -> bool needs { std.sys.Fs, hot_reload.FileWatcher } {
 	let changed = hot_reload.FileWatcher.poll_changed()
+	let kept: Vec<OwnWrite> = []
+	for w in inst.own_writes {
+		let age = w.age_s + dt
+		if age < OWN_WRITE_EXPIRY_S {
+			kept.push(OwnWrite { path: w.path.clone(), age_s: age })
+		}
+	}
+	inst.own_writes = move kept
 	if inst.is_held {
 		// `end_hold` compares all files.
 		return false
 	}
-	inst.quiet_s += dt
+	if inst.is_recheck_due {
+		inst.quiet_s += dt
+	}
 	for path in changed {
-		if is_outside_change(inst, path) {
+		if is_outside_change(mut inst, path) {
 			inst.is_recheck_due = true
 			inst.quiet_s = 0.0f32
 		}
 	}
-	inst.own_writes.clear()
 	if !inst.is_recheck_due || inst.quiet_s < QUIET_S {
 		return false
 	}
@@ -658,9 +700,11 @@ priv fn check_files<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect +
 
 /// Tells whether the files under `path` may differ from what the edit app holds.
 /// For one file it compares the bytes, so a write by the server itself does not count.
-priv fn is_outside_change<A, W>(inst: agent_native.Instance<A, W>, path: str) -> bool needs { std.sys.Fs } {
-	let rest = path.strip_prefix(inst.root) catch { std.NotFound { .. } => return false }
-	if !rest.is_empty() && !rest.starts_with("/") && !inst.root.ends_with("/") {
+priv fn is_outside_change<A, W>(mut inst: agent_native.Instance<A, W>, path: str) -> bool needs { std.sys.Fs } {
+	let norm_root = inst.root.replace("\\", "/")
+	let norm_path = path.replace("\\", "/")
+	let rest = norm_path.strip_prefix(norm_root) catch { std.NotFound { .. } => return false }
+	if !rest.is_empty() && !rest.starts_with("/") && !norm_root.ends_with("/") {
 		return false
 	}
 	let parts = [part.clone() for part in rest.split("/") if !part.is_empty()]
@@ -668,13 +712,14 @@ priv fn is_outside_change<A, W>(inst: agent_native.Instance<A, W>, path: str) ->
 		// `scene.read_dir` skips these names.
 		return false
 	}
-	if parts.len() < 2u64 {
-		// A scene directory came or went, or the watcher lost events.
+	if parts.len() != 2u64 {
+		// A scene directory came or went, a nested path changed, or the watcher lost events.
 		return true
 	}
+	let is_own = take_own_write(mut inst, "${parts[0]}/${parts[1]}")
 	// While other files differ, an equal file can be a part of the same change from outside.
 	// This comes first, because a checkout can change thousands of files and reading each one takes long.
-	if (inst.is_recheck_due || !inst.problems.is_empty()) && !inst.own_writes.contains("${parts[0]}/${parts[1]}") {
+	if (inst.is_recheck_due || !inst.problems.is_empty()) && !is_own {
 		return true
 	}
 	!inst.apps[0].set.same_file(inst.root, parts[0], parts[1])
@@ -686,6 +731,7 @@ priv fn recheck<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std
 	mut srv: agent_native.RpcServer,
 ) needs { std.sys.Fs } {
 	inst.is_recheck_due = false
+	inst.quiet_s = 0.0f32
 	if inst.apps[0].set.same_dir(inst.root) {
 		set_problems(mut inst, [])
 	} else {
@@ -710,7 +756,7 @@ priv fn reload<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.
 		}
 	}
 	set_problems(mut inst, [])
-	files_changed(mut inst)
+	files_changed(mut inst, mut srv)
 	if !is_playing(inst) {
 		show_other_app(mut inst, mut srv)
 	}
@@ -741,7 +787,8 @@ priv fn start_play<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + 
 	set_problems(mut inst, [])
 	inst.apps.push(move play)
 	inst.live = live
-	files_changed(mut inst)
+	srv.events.play_seq += 1u64
+	files_changed(mut inst, mut srv)
 	if inst.files_newer {
 		// The files changed on disk since the edit app loaded them, so bring the edit app up to date as well.
 		let _ = reload(mut inst, mut srv)
@@ -758,5 +805,6 @@ priv fn stop_play<A: plugin.AppRunner, W>(mut inst: agent_native.Instance<A, W>,
 	inst.apps.truncate(1u64)
 	inst.live = false
 	inst.files_newer = false
+	srv.events.play_seq += 1u64
 	show_other_app(mut inst, mut srv)
 }

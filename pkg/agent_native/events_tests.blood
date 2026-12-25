@@ -164,7 +164,7 @@ test "each key of events.next changes with its own things only" {
 		assert(news(mut inst, mut srv, mut at)? == ["plugins"])
 		srv.register_contribution(agent.StudioContribution { id: "host", name: "Host" })
 		assert(news(mut inst, mut srv, mut at)? == ["plugins"])
-		srv.media_catalog.upsert(assets.MediaAssetEntry { id: "host" })
+		srv.upsert_media(assets.MediaAssetEntry { id: "host" })
 		assert(news(mut inst, mut srv, mut at)? == ["media"])
 		assert(news(mut inst, mut srv, mut at)? == [])
 	}
@@ -201,7 +201,7 @@ test "Play, Stop and a reload count as a change of the whole world, also with eq
 
 		// During Play, a reload changes the scenes, but not the world that is shown.
 		assert(ask(mut inst, mut srv, mut a, "play.start", "{}")?.ok && news(mut inst, mut srv, mut at)? == world)
-		assert(ask(mut inst, mut srv, mut a, "studio.pause", "{}")?.ok && news(mut inst, mut srv, mut at)? == ["play", "viewport"])
+		assert(ask(mut inst, mut srv, mut a, "studio.pause", "{}")?.ok && news(mut inst, mut srv, mut at)? == ["play"])
 		move_rock(watcher, "5.0")?
 		assert(inst.poll(mut srv, 0.2f32, draw_mini) || inst.poll(mut srv, 0.2f32, draw_mini))
 		assert(news(mut inst, mut srv, mut at)? == ["scenes", "play"])
@@ -227,7 +227,7 @@ test "events.next follows the running game" {
 		// No tick has run since.
 		assert(news(mut inst, mut srv, mut at)? == [])
 		assert(ask(mut inst, mut srv, mut a, "studio.pause", "{}")?.ok)
-		assert(news(mut inst, mut srv, mut at)? == ["play", "viewport"])
+		assert(news(mut inst, mut srv, mut at)? == ["play"])
 
 		// An edit is not in the game without `live`. The files are newer only once.
 		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?.ok)
@@ -460,5 +460,79 @@ test "a host without scenes answers events.next for the keys that it has" {
 		send_line(b, 2u64, "events.next", "{'keys':['media']}")?
 		std.sys.Net.shutdown_write(b.fd)?
 		assert(host_line(mut srv, mut w, mut b)?.id == 1u64 && host_line(mut srv, mut w, mut b)?.id == 2u64)
+	}
+}
+
+test "events.next detects ABA play transitions while no client is waiting" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+
+		assert(ask(mut inst, mut srv, mut a, "play.start", "{}")?.ok)
+		let baseline = starting_point(mut inst, mut srv, mut a)?
+		// Client b pauses, client a reads status while paused, then client b resumes before a sends events.next.
+		assert(ask(mut inst, mut srv, mut b, "studio.pause", "{}")?.ok)
+		let mid = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "studio.status", "{}")?)?
+		assert(mid.playing && mid.paused)
+		assert(ask(mut inst, mut srv, mut b, "studio.resume", "{}")?.ok)
+
+		// Even though paused is back to false, play_seq advanced so events.next returns immediately.
+		assert(!start_waiting(mut inst, mut srv, a, after("['play']", baseline))?)
+		let res = held_answer(mut inst, mut srv, mut a)?
+		assert(res.seq > baseline.seq && res.changed == ["play"])
+	}
+
+	// The same ABA transition on a plain host without scenes.
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Plain")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = mini_world()
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+
+		let baseline = done<agent_native.EventsNextResult>(host_ask(mut srv, mut w, mut a, "events.next", "{'keys':['play']}")?)?
+		assert(host_ask(mut srv, mut w, mut b, "studio.pause", "{}")?.ok)
+		let mid = done<agent_native.StudioStatus>(host_ask(mut srv, mut w, mut a, "studio.status", "{}")?)?
+		assert(mid.paused)
+		assert(host_ask(mut srv, mut w, mut b, "studio.resume", "{}")?.ok)
+
+		let res = done<agent_native.EventsNextResult>(host_ask(mut srv, mut w, mut a, "events.next", after("['play']", baseline))?)?
+		assert(res.seq > baseline.seq && res.changed == ["play"])
+	}
+}
+
+test "end_hold on disconnect wakes waiting events.next clients in the same poll" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		if true {
+			let b = agent_native.RpcClient.connect_loopback(srv.port)?
+			defer agent_native.RpcClient.close(move b)
+			assert(ask(mut inst, mut srv, mut b, "scene.hold", "{}")?.ok)
+			let held = starting_point(mut inst, mut srv, mut a)?
+			assert(start_waiting(mut inst, mut srv, a, after("['scenes']", held))?)
+			assert(waiting(srv) == 1u64 && srv.peers.len() == 2u64)
+		}
+		// Poll until the closed holder is removed; the waiting peer must wake in that exact poll.
+		for _ in 0u32..200000u32 {
+			let _ = inst.poll(mut srv, 0.0f32, draw_mini)
+			if srv.peers.len() == 1u64 {
+				assert(!inst.is_held && waiting(srv) == 0u64)
+				break
+			}
+		}
+		assert(srv.peers.len() == 1u64 && waiting(srv) == 0u64)
+		let res = held_answer(mut inst, mut srv, mut a)?
+		assert(res.changed == ["scenes"])
 	}
 }
