@@ -2125,6 +2125,40 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
   }
 }
 
+const reuploadOk = exp.run_unified_2d_reupload_frame() >>> 0;
+assert.equal(reuploadOk, 1, "run_unified_2d_reupload_frame must return 1");
+const reuploadPtr = exp.cmd_ptr() >>> 0;
+const reuploadLen = exp.cmd_len() >>> 0;
+assert.ok(reuploadLen > 0, "run_unified_2d_reupload_frame must emit commands");
+const reuploadMock = createStrictMockGpuDevice("bgra8unorm");
+const reuploadExec = createBloodyWebGpuExecutor(reuploadMock.device, reuploadMock.ctx, "bgra8unorm");
+reuploadExec.execute(exp.memory, reuploadPtr, reuploadLen);
+assert.equal(reuploadMock.log.renderPasses.length, 1, "reupload 2D frame must render 1 pass");
+assert.equal(reuploadMock.log.renderPasses[0].draws.length, 1, "reupload 2D frame must draw 1 quad");
+assert.ok(reuploadMock.log.writeTextures.length >= 3, "reupload 2D frame must execute 3 texture writes to slot 512");
+reuploadExec.destroy();
+
+const samplerLegacyMock = createStrictMockGpuDevice("bgra8unorm");
+const samplerLegacyExec = createBloodyWebGpuExecutor(samplerLegacyMock.device, samplerLegacyMock.ctx, "bgra8unorm");
+{
+  const words = [];
+  const cmd = (op, payload) => words.push(op, payload.length * 4, ...payload);
+  cmd(WASM_OP.DEFINE_TEX, [512, 2, 2]);
+  cmd(WASM_OP.CLEAR_PASS, [0, 0, 0, 0x3f800000]);
+  cmd(WASM_OP.SET_TEX_SAMPLER, [512, 3]);
+  cmd(WASM_OP.DRAW, [6, 1, 0, 0]);
+  cmd(WASM_OP.SET_TEX_SAMPLER, [512, 2]);
+  cmd(WASM_OP.DRAW, [6, 1, 6, 0]);
+  cmd(WASM_OP.SUBMIT, []);
+  samplerLegacyExec.executeBytes(new Uint8Array(new Uint32Array(words).buffer));
+}
+assert.equal(samplerLegacyMock.log.renderPasses[0].draws.length, 2, "SET_TEX_SAMPLER must record both draws");
+assert.ok(
+  samplerLegacyMock.log.samplers.some((s) => s.desc.magFilter === "nearest" && s.desc.addressModeU === "clamp-to-edge"),
+  "SET_TEX_SAMPLER(3) must create a nearest clamp-to-edge sampler",
+);
+samplerLegacyExec.destroy();
+
 console.log(JSON.stringify({
   wasmPath,
   wasmBytes: wasmBytes.length,

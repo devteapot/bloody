@@ -10,6 +10,12 @@ const OP_DEFINE_TEX = 9;
 const OP_WRITE_TEX = 10;
 const OP_BEGIN_RT = 11;
 const OP_END_RT = 12;
+const OP_SET_TEX_SAMPLER = 50;
+
+export const SAMPLER_NEAREST_REPEAT = 0;
+export const SAMPLER_LINEAR_REPEAT = 1;
+export const SAMPLER_LINEAR_CLAMP = 2;
+export const SAMPLER_NEAREST_CLAMP = 3;
 
 export const BLEND_OPAQUE = 0;
 export const BLEND_ALPHA = 1;
@@ -465,6 +471,7 @@ function createWebGL2Backend(canvas, textureMap) {
   const glTextures = new Map();
   const glRawTextures = new Map();
   const glTexDims = new Map();
+  const glTexSamplers = new Map();
   const glFbos = new Map();
   let activeRtEntry = null;
   let copyReadFbo = null;
@@ -477,32 +484,28 @@ function createWebGL2Backend(canvas, textureMap) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   glTextures.set(0, whiteTex);
   glTexDims.set(0, { w: 2, h: 2, hasMips: false });
+  glTexSamplers.set(whiteTex, SAMPLER_LINEAR_CLAMP);
 
-  const anisoExt =
-    gl.getExtension("EXT_texture_filter_anisotropic") ||
-    gl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
-  const maxAniso = (!isSoftware && anisoExt)
-    ? Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1)
-    : 1;
+  function applyGlSamplerParams(mode) {
+    const isNearest = mode === SAMPLER_NEAREST_REPEAT || mode === SAMPLER_NEAREST_CLAMP;
+    const isRepeat = mode === SAMPLER_NEAREST_REPEAT || mode === SAMPLER_LINEAR_REPEAT;
+    const filter = isNearest ? gl.NEAREST : gl.LINEAR;
+    const wrap = isRepeat ? gl.REPEAT : gl.CLAMP_TO_EDGE;
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
+  }
 
   let curBlend = -1;
   let curTex = 0;
+  let curSampler = SAMPLER_LINEAR_CLAMP;
   let curBoundTex = null;
   let scissorEnabled = false;
 
-  function configureGlTexParams(useMips) {
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    if (useMips) {
-      gl.generateMipmap(gl.TEXTURE_2D);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
-      if (anisoExt && maxAniso > 1) {
-        gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
-      }
-    } else {
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    }
+  function configureGlTexParams(tex, mode = SAMPLER_LINEAR_CLAMP) {
+    applyGlSamplerParams(mode);
+    glTexSamplers.set(tex, mode);
   }
 
   function ensureRawFbo(entry, rawTex) {
@@ -539,7 +542,7 @@ function createWebGL2Backend(canvas, textureMap) {
     gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
     gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, activeRtEntry ? activeRtEntry.fbo : null);
-    configureGlTexParams(useMips);
+    configureGlTexParams(rawTex, glTexSamplers.get(srcTex) ?? SAMPLER_LINEAR_CLAMP);
     glRawTextures.set(id, rawTex);
     const fboEntry = glFbos.get(id);
     if (fboEntry) ensureRawFbo(fboEntry, rawTex);
@@ -593,9 +596,9 @@ function createWebGL2Backend(canvas, textureMap) {
     }
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
 
-    const useMips = opts.mipmaps !== undefined ? !!opts.mipmaps : (!isCanvas && w >= 256 && h >= 256);
-    glTexDims.set(id, { w, h, hasMips: useMips });
-    configureGlTexParams(useMips);
+    const mode = opts.samplerMode !== undefined ? opts.samplerMode : (glTexSamplers.get(tex) ?? SAMPLER_LINEAR_CLAMP);
+    glTexDims.set(id, { w, h, hasMips: false });
+    configureGlTexParams(tex, mode);
 
     if ((source.data && hasDiffFromPremul(source.data)) || isExternal) {
       let rawTex = glRawTextures.get(id);
@@ -610,7 +613,7 @@ function createWebGL2Backend(canvas, textureMap) {
       } else {
         gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSrc);
       }
-      configureGlTexParams(useMips);
+      configureGlTexParams(rawTex, mode);
       if (fboEntry) ensureRawFbo(fboEntry, rawTex);
     } else {
       deleteRawTexture(id);
@@ -633,8 +636,14 @@ function createWebGL2Backend(canvas, textureMap) {
     applyGlBlendState(gl, blendStates[mode]);
   }
 
+  function applyTextureSampler(id, mode) {
+    curTex = id;
+    curSampler = mode;
+  }
+
   function applyTexture(id) {
     curTex = id;
+    curSampler = SAMPLER_LINEAR_CLAMP;
   }
 
   return {
@@ -662,7 +671,7 @@ function createWebGL2Backend(canvas, textureMap) {
           gl.bindTexture(gl.TEXTURE_2D, rawTex);
           gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, existingDim.w, existingDim.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
-          configureGlTexParams(existingDim.hasMips);
+          configureGlTexParams(rawTex, glTexSamplers.get(existingTex) ?? SAMPLER_LINEAR_CLAMP);
           glRawTextures.set(id, rawTex);
           const fboEntry = glFbos.get(id);
           if (fboEntry) ensureRawFbo(fboEntry, rawTex);
@@ -767,13 +776,11 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       if (activeRtEntry && activeRtEntry.tex) {
         gl.bindTexture(gl.TEXTURE_2D, activeRtEntry.tex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        configureGlTexParams(activeRtEntry.tex, SAMPLER_LINEAR_CLAMP);
       }
       if (activeRtEntry && activeRtEntry.rawTex) {
         gl.bindTexture(gl.TEXTURE_2D, activeRtEntry.rawTex);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        configureGlTexParams(activeRtEntry.rawTex, SAMPLER_LINEAR_CLAMP);
       }
       activeRtEntry = null;
       if (scissorEnabled) {
@@ -785,6 +792,7 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.uniform1f(uFlipYLoc, 1.0);
       curBlend = -1;
       curTex = 0;
+      curSampler = SAMPLER_LINEAR_CLAMP;
       curBoundTex = null;
       applyBlend(BLEND_ALPHA);
     },
@@ -803,6 +811,7 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.activeTexture(gl.TEXTURE0);
       curBlend = -1;
       curTex = 0;
+      curSampler = SAMPLER_LINEAR_CLAMP;
       curBoundTex = null;
       applyBlend(BLEND_ALPHA);
     },
@@ -840,6 +849,7 @@ function createWebGL2Backend(canvas, textureMap) {
     },
     setBlend(mode) { applyBlend(mode); },
     bindTexture(id) { applyTexture(id); },
+    bindTextureSampler(id, mode) { applyTextureSampler(id, mode); },
     setScissor(x, y, w, h) {
       gl.enable(gl.SCISSOR_TEST);
       scissorEnabled = true;
@@ -851,6 +861,9 @@ function createWebGL2Backend(canvas, textureMap) {
       if (targetTex !== curBoundTex) {
         gl.bindTexture(gl.TEXTURE_2D, targetTex);
         curBoundTex = targetTex;
+      }
+      if (glTexSamplers.get(targetTex) !== curSampler) {
+        configureGlTexParams(targetTex, curSampler);
       }
       const fill = curBlend === BLEND_PREMULTIPLIED ? FILL_PREMULTIPLIED : FILL_STRAIGHT;
       if (fill !== curFill) {
@@ -920,7 +933,18 @@ async function createWebGPUBackend(canvas, textureMap) {
     }
     return set;
   }
-  const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
+  const samplers = new Map();
+  function getSampler(mode) {
+    let s = samplers.get(mode);
+    if (s) return s;
+    const isNearest = mode === SAMPLER_NEAREST_REPEAT || mode === SAMPLER_NEAREST_CLAMP;
+    const isRepeat = mode === SAMPLER_NEAREST_REPEAT || mode === SAMPLER_LINEAR_REPEAT;
+    const filter = isNearest ? "nearest" : "linear";
+    const addr = isRepeat ? "repeat" : "clamp-to-edge";
+    s = device.createSampler({ magFilter: filter, minFilter: filter, addressModeU: addr, addressModeV: addr });
+    samplers.set(mode, s);
+    return s;
+  }
 
   const TEX_USAGE = (GPUTextureUsage.COPY_SRC ?? 0x0001) |
     GPUTextureUsage.TEXTURE_BINDING |
@@ -943,13 +967,7 @@ async function createWebGPUBackend(canvas, textureMap) {
       usage: TEX_USAGE,
     });
     texMap.set(id, tex);
-    bgMap.set(id, device.createBindGroup({
-      layout: bgLayout,
-      entries: [
-        { binding: 0, resource: tex.createView() },
-        { binding: 1, resource: sampler },
-      ],
-    }));
+    bgMap.delete(id);
     return tex;
   }
 
@@ -988,6 +1006,29 @@ async function createWebGPUBackend(canvas, textureMap) {
       rawTex = allocGpuTexture(width, height, id, true);
     }
     return rawTex;
+  }
+
+  function getOrCreateBindGroup(id, mode, isRaw) {
+    const texMap = isRaw ? rawGpuTextures : gpuTextures;
+    const bgMap = isRaw ? rawBindGroups : bindGroups;
+    const targetId = texMap.has(id) ? id : 0;
+    const tex = texMap.get(targetId) || gpuTextures.get(0);
+    let byMode = bgMap.get(targetId);
+    if (!byMode) {
+      byMode = new Map();
+      bgMap.set(targetId, byMode);
+    }
+    let bg = byMode.get(mode);
+    if (bg) return bg;
+    bg = device.createBindGroup({
+      layout: bgLayout,
+      entries: [
+        { binding: 0, resource: tex.createView() },
+        { binding: 1, resource: getSampler(mode) },
+      ],
+    });
+    byMode.set(mode, bg);
+    return bg;
   }
 
   function uploadTexture(id, source) {
@@ -1068,6 +1109,7 @@ async function createWebGPUBackend(canvas, textureMap) {
   let drawCap = 256;
   let drawBlend = new Uint8Array(drawCap);
   let drawTex = new Uint32Array(drawCap);
+  let drawSampler = new Uint8Array(drawCap);
   let drawFirst = new Uint32Array(drawCap);
   let drawCount = new Uint32Array(drawCap);
   let drawHasScissor = new Uint8Array(drawCap);
@@ -1078,6 +1120,7 @@ async function createWebGPUBackend(canvas, textureMap) {
 
   let curBlend = BLEND_ALPHA;
   let curTex = 0;
+  let curSampler = SAMPLER_LINEAR_CLAMP;
   let hasScissor = false;
   let scX = 0, scY = 0, scW = 0, scH = 0;
 
@@ -1086,6 +1129,7 @@ async function createWebGPUBackend(canvas, textureMap) {
     const grow = (arr, Ctor) => { const n = new Ctor(next); n.set(arr); return n; };
     drawBlend = grow(drawBlend, Uint8Array);
     drawTex = grow(drawTex, Uint32Array);
+    drawSampler = grow(drawSampler, Uint8Array);
     drawFirst = grow(drawFirst, Uint32Array);
     drawCount = grow(drawCount, Uint32Array);
     drawHasScissor = grow(drawHasScissor, Uint8Array);
@@ -1145,13 +1189,15 @@ async function createWebGPUBackend(canvas, textureMap) {
         lastVbOff = vbOff;
       }
       const t = drawTex[i];
+      const sm = drawSampler[i];
       const b = drawBlend[i];
       const pipe = pipelines[b];
       if (pipe !== lastPipe) {
         pass.setPipeline(pipe);
         lastPipe = pipe;
       }
-      const bg = (b === BLEND_PREMULTIPLIED && rawBindGroups.get(t)) || bindGroups.get(t) || bindGroups.get(0);
+      const useRaw = b === BLEND_PREMULTIPLIED && rawGpuTextures.has(t);
+      const bg = getOrCreateBindGroup(t, sm, useRaw);
       if (bg !== lastBg) {
         pass.setBindGroup(0, bg);
         lastBg = bg;
@@ -1295,6 +1341,7 @@ async function createWebGPUBackend(canvas, textureMap) {
       numDraws = 0;
       curBlend = BLEND_ALPHA;
       curTex = 0;
+      curSampler = SAMPLER_LINEAR_CLAMP;
       hasScissor = false;
     },
     endRenderTarget() {
@@ -1321,6 +1368,7 @@ async function createWebGPUBackend(canvas, textureMap) {
       numDraws = 0;
       curBlend = BLEND_ALPHA;
       curTex = 0;
+      curSampler = SAMPLER_LINEAR_CLAMP;
       hasScissor = false;
     },
     writeVertices(bytes, byteLen, bufOffset = 0) {
@@ -1370,7 +1418,8 @@ async function createWebGPUBackend(canvas, textureMap) {
       }
     },
     setBlend(mode) { curBlend = mode; },
-    bindTexture(id) { curTex = id; },
+    bindTexture(id) { curTex = id; curSampler = SAMPLER_LINEAR_CLAMP; },
+    bindTextureSampler(id, mode) { curTex = id; curSampler = mode; },
     setScissor(x, y, w, h) {
       hasScissor = true;
       scX = x; scY = y; scW = w; scH = h;
@@ -1380,6 +1429,7 @@ async function createWebGPUBackend(canvas, textureMap) {
       const idx = numDraws++;
       drawBlend[idx] = curBlend;
       drawTex[idx] = curTex;
+      drawSampler[idx] = curSampler;
       drawFirst[idx] = firstVert;
       drawCount[idx] = vertCount;
       drawVbuf[idx] = curVbuf;
@@ -1503,6 +1553,10 @@ export async function createBloodyWeb2D(canvas, textureMap) {
           }
           case OP_SET_TEX: {
             backend.bindTexture(dv.getUint32(off, true));
+            break;
+          }
+          case OP_SET_TEX_SAMPLER: {
+            backend.bindTextureSampler(dv.getUint32(off, true), dv.getUint32(off + 4, true));
             break;
           }
           case OP_SET_SCISSOR: {

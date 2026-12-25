@@ -45,7 +45,9 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 | `pkg/ui_layout` | Flexbox and 2D Grid layout solver over `ChildOf`, scissor clipping, hit-testing, focus navigation, `A11yTree`, and `UiLayoutPlugin`. |
 | `pkg/audio_plugin` | `AudioSource3D` and `AudioListener3D` columns, `step_spatial_audio` with inverse, linear, and exponential rolloff and Doppler, the Studio mixer contribution, and `AudioPlugin`. |
 | `pkg/scene` | Scene files with one entity per file, strict loading of several scenes into one world, `SceneSet`, unloading, and edits by entity ID with undo and redo. |
-| `pkg/tilemap` | `Camera2D`, 16x16 chunk `tilemap.Layer`, `ChunkMeshCache`, 4-bit autotiling, run-length AABB collider baking, and `TilemapPlugin`. |
+| `pkg/tilemap` | 16x16 chunk `tilemap.Layer`, `ChunkMeshCache`, 4-bit autotiling, run-length AABB collider baking, and `TilemapPlugin`. |
+| `pkg/sprite` | Strict `bloody.spritesheet/1` manifests, Aseprite JSON importer, `SpritePlayer`, `step_players`, `extract_sprites` with `pixel_snap`, world-space hit/hurt box and socket queries, reserved-slot `upload_sheet`, and `SpritePlugin`. |
+| `pkg/sprite_author` | CPU-only `bloody.sprite/1` 2D sprite authoring core, dual pixel and supersampled vector 1-bit mask compositor, `PoolTasks` baking, atlas packer, APNG and filmstrip encoders, six-check `audit`, `SpriteAuthorPlugin`, and Python SDK (`pkg/sprite_author/sdk/bloody_sprite.py`). |
 | `pkg/gas` | Hierarchical `TagSet` bitsets, `Attribute`, `ActiveEffect` stacks, `AbilitySlot`, `PredictionKey` rollback, and `GasPlugin`. |
 | `pkg/world_stream` | 64-bit `CellCoord` World Partition streaming (`verify.spec` proved), nested `PrefabDef` instantiation with `EntityMapper` overrides, and `WorldStreamPlugin`. |
 | `pkg/net` | Policy-driven `WorldDelta` and `InterestDelta`, `NetEntityMap`, `PredictionBuffer` (`verify.spec` proved), `SnapshotInterpolator`, `LagCompensationHistory`, RFC 6455 binary framing, `Transport.Sim`, and `NetPlugin`. |
@@ -58,7 +60,7 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 
 - **Native backends.** `pkg/gpu_native` (`wgpu-native` v29 with Wayland, X11, Metal, and Win32 surface attachment, swapchains, compute, readback), `pkg/platform_native` (Linux Wayland and X11, macOS Cocoa and `CAMetalLayer`, Windows Win32, mobile bridges, cross-platform gamepads with rumble, PNG and WebP decoding, FreeType TrueType font atlas rasterizer), `pkg/audio_native` (64-voice synth, PCM clip mixer, per-bus DSP, and `set_track` music playback over PipeWire, PulseAudio, ALSA, CoreAudio, and WASAPI), `pkg/server_native` (`MultiZoneServer<W>`, `Transport.TcpPeer`, `Transport.UdpPeer`, and `Transport.UdpReliablePeer` over `std.sys.Net`), `pkg/hot_reload_native` (`hot_reload_native.NativeWatcher` over Blood's pure-Blood `watch` package using Linux `inotify`, macOS `FSEvents`, and Windows `ReadDirectoryChangesExW`), and `pkg/plugin_native` (optional C-ABI dynamic plugin loader over `dlopen` and `LoadLibraryA`).
 - **WebAssembly.** `pkg/platform_wasm` (zero-import pull-ABI bridge, unified 2D, 3D, PBR, and compute WebGPU executor in `bloody_webgpu.js`, browser gamepads, touch, IME, and `fetch` plus IndexedDB asset caching, saves up to 16 MiB in localStorage or IndexedDB, and `bloody_webhost.js`, which connects a module to its canvas, input, audio, saves, and frame loop), `pkg/wasm_smoke`.
-- **Agent and editor tooling.** `pkg/agent` (JSON-RPC 2.0 protocol, typed row transactions, `StudioContribution` and `StudioEvent` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server with `poll_app_with` and client), `pkg/scene_native` (multi-client scene server `Instance`, `serve` command with per-fixed-step callbacks, and `check` CLI validator), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D and 3D viewport transform gizmos), `pkg/studio` (standalone desktop Studio built on Blood's native `ui` and `ui.kit` packages with five workspaces, live plugin contributions, GPU viewport, and TCP attach), `pkg/test_runner`.
+- **Agent and editor tooling.** `pkg/agent` (JSON-RPC 2.0 protocol, typed row transactions, `StudioContribution` and `StudioEvent` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server with `poll_app_with` and client), `pkg/scene_native` (multi-client scene server `Instance`, `serve` command with per-fixed-step callbacks, and `check` CLI validator), `pkg/sprite_author_native` (CPU-only 2D sprite authoring CLI `validate`, `render`, `audit`, `pack`, `build`, and `serve` for Bloody Studio), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D and 3D viewport transform gizmos), `pkg/studio` (standalone desktop Studio built on Blood's native `ui` and `ui.kit` packages with five workspaces, live plugin contributions, GPU viewport, and TCP attach), `pkg/test_runner`.
 
 ## Example games
 
@@ -191,6 +193,7 @@ In the Studio window, select a scene entity in the outliner and edit its rows in
 
 - [Architecture RFC](docs/rfc-0001-architecture.md)
 - [Plugin architecture RFC](docs/rfc-0002-plugins.md)
+- [2D sprite runtime and authoring RFC](docs/rfc-0003-2d-sprites.md)
 - [Scene and RPC reference](docs/scenes-and-rpc.md)
 - [Apple Silicon macOS setup](docs/macos.md)
 - [Bevy parity audit](docs/bevy-parity-gaps.md)

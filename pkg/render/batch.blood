@@ -181,7 +181,9 @@ pub linear struct render.Batch2DCache {
 	pub tex_ids: Vec<u32>
 	pub textures: Vec<gpu_api.Texture>
 	pub bind_groups: Vec<gpu_api.BindGroup>
+	priv tex_samplers: Vec<gpu_api.SamplerMode>
 	priv owned_tex_ids: Vec<u32>
+	priv owned_tex_dims: Vec<(u32, u32)>
 	priv tex_hashes: Vec<u64>
 	priv tex_has_hash: Vec<bool>
 }
@@ -214,7 +216,9 @@ pub fn render.Batch2DCache.init() -> render.Batch2DCache needs { gpu_api.Gpu } f
 		tex_ids: [],
 		textures: Vec.new_linear<gpu_api.Texture>(),
 		bind_groups: Vec.new_linear<gpu_api.BindGroup>(),
+		tex_samplers: [],
 		owned_tex_ids: [],
+		owned_tex_dims: [],
 		tex_hashes: [],
 		tex_has_hash: [],
 	}
@@ -230,7 +234,9 @@ pub fn render.Batch2DCache.destroy(move cache: render.Batch2DCache) needs { gpu_
 		tex_ids: _,
 		textures,
 		bind_groups,
+		tex_samplers: _,
 		owned_tex_ids: _,
+		owned_tex_dims: _,
 		tex_hashes: _,
 		tex_has_hash: _,
 	} = move cache
@@ -268,12 +274,14 @@ priv fn batch_hash_rgba(width: u32, height: u32, rgba: [u8]) -> u64 {
 priv fn batch_cache_store_bind_group(
 	mut cache: render.Batch2DCache,
 	slot_id: u32,
+	sampler: gpu_api.SamplerMode,
 	move bg: gpu_api.BindGroup,
 	has_hash: bool,
 	content_hash: u64,
 ) -> u64 needs { gpu_api.Gpu } {
 	match find_u32_slot(cache.tex_ids, slot_id) {
 		.Some(idx) => {
+			cache.tex_samplers[idx] = sampler
 			cache.bind_groups.push_linear(move bg)
 			let last = cache.bind_groups.len_linear() - 1u64
 			cache.bind_groups.swap(idx, last)
@@ -287,31 +295,11 @@ priv fn batch_cache_store_bind_group(
 		.None => {
 			let idx = cache.tex_ids.len()
 			cache.tex_ids.push(slot_id)
+			cache.tex_samplers.push(sampler)
 			cache.bind_groups.push_linear(move bg)
 			cache.tex_hashes.push(content_hash)
 			cache.tex_has_hash.push(has_hash)
 			idx
-		}
-	}
-}
-
-priv fn batch_cache_store_owned_texture(
-	mut cache: render.Batch2DCache,
-	slot_id: u32,
-	move tex: gpu_api.Texture,
-) needs { gpu_api.Gpu } {
-	match find_u32_slot(cache.owned_tex_ids, slot_id) {
-		.Some(t_idx) => {
-			cache.textures.push_linear(move tex)
-			let last = cache.textures.len_linear() - 1u64
-			cache.textures.swap(t_idx, last)
-			if cache.textures.try_pop() is .Some(old_tex) {
-				gpu_api.Gpu.destroy_texture(move old_tex)
-			}
-		}
-		.None => {
-			cache.owned_tex_ids.push(slot_id)
-			cache.textures.push_linear(move tex)
 		}
 	}
 }
@@ -325,8 +313,10 @@ priv fn batch_cache_drop_owned_texture(
 		if t_idx != last {
 			cache.textures.swap(t_idx, last)
 			cache.owned_tex_ids[t_idx] = cache.owned_tex_ids[last]
+			cache.owned_tex_dims[t_idx] = cache.owned_tex_dims[last]
 		}
 		let _ = cache.owned_tex_ids.try_pop()
+		let _ = cache.owned_tex_dims.try_pop()
 		if cache.textures.try_pop() is .Some(old_tex) {
 			gpu_api.Gpu.destroy_texture(move old_tex)
 		}
@@ -342,10 +332,12 @@ priv fn batch_cache_drop_slot(
 		if idx != last {
 			cache.bind_groups.swap(idx, last)
 			cache.tex_ids[idx] = cache.tex_ids[last]
+			cache.tex_samplers[idx] = cache.tex_samplers[last]
 			cache.tex_hashes[idx] = cache.tex_hashes[last]
 			cache.tex_has_hash[idx] = cache.tex_has_hash[last]
 		}
 		let _ = cache.tex_ids.try_pop()
+		let _ = cache.tex_samplers.try_pop()
 		let _ = cache.tex_hashes.try_pop()
 		let _ = cache.tex_has_hash.try_pop()
 		if cache.bind_groups.try_pop() is .Some(old_bg) {
@@ -355,17 +347,40 @@ priv fn batch_cache_drop_slot(
 	batch_cache_drop_owned_texture(mut cache, slot_id)
 }
 
-/// Uploads an RGBA8 texture to the GPU and caches both the owned `gpu_api.Texture` and its
-/// `gpu_api.BindGroup` (binding 0 = texture, binding 1 = linear sampler) under `slot_id`.
-pub fn render.Batch2DCache.register_texture(
+/// Uploads an RGBA8 texture to the GPU under `slot_id` with an explicit `gpu_api.SamplerMode`.
+/// Reuses the existing GPU texture in place when dimensions match, or destroys the old slot and
+/// texture before creating the replacement so `slot_id` is never deleted after re-creation.
+pub fn render.Batch2DCache.register_texture_with_sampler(
 	mut cache: render.Batch2DCache,
 	slot_id: u32,
 	width: u32,
 	height: u32,
 	rgba: [u8],
+	sampler: gpu_api.SamplerMode,
 ) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	// Destroy any previous bind group and owned texture for this slot before creating the replacement,
-	// so unified Wasm hosts that reuse `slot_hint` do not destroy the newly created texture.
+	let thash = batch_hash_rgba(width, height, rgba)
+	if find_u32_slot(cache.owned_tex_ids, slot_id) is .Some(t_idx) {
+		let (cur_w, cur_h) = cache.owned_tex_dims[t_idx]
+		if cur_w == width && cur_h == height {
+			gpu_api.Gpu.write_texture_rgba8(mut cache.textures[t_idx], width, height, rgba)
+			let need_bg = match find_u32_slot(cache.tex_ids, slot_id) {
+				.Some(bg_idx) => {
+					cache.tex_hashes[bg_idx] = thash
+					cache.tex_has_hash[bg_idx] = true
+					cache.tex_samplers[bg_idx] != sampler
+				}
+				.None => true,
+			}
+			if need_bg {
+				let bgb = gpu_api.Gpu.begin_bind_group()
+				gpu_api.Gpu.bind_texture(mut bgb, 0u32, cache.textures[t_idx])
+				gpu_api.Gpu.bind_sampler_mode(mut bgb, 1u32, sampler)
+				let bg = gpu_api.Gpu.build_bind_group(move bgb)
+				let _ = batch_cache_store_bind_group(mut cache, slot_id, sampler, move bg, true, thash)
+			}
+			return ()
+		}
+	}
 	batch_cache_drop_slot(mut cache, slot_id)
 	let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 		width: width,
@@ -377,26 +392,47 @@ pub fn render.Batch2DCache.register_texture(
 	gpu_api.Gpu.write_texture_rgba8(mut tex, width, height, rgba)
 	let bgb = gpu_api.Gpu.begin_bind_group()
 	gpu_api.Gpu.bind_texture(mut bgb, 0u32, tex)
-	gpu_api.Gpu.bind_sampler(mut bgb, 1u32, true)
+	gpu_api.Gpu.bind_sampler_mode(mut bgb, 1u32, sampler)
 	let bg = gpu_api.Gpu.build_bind_group(move bgb)
-	let thash = batch_hash_rgba(width, height, rgba)
-	let _ = batch_cache_store_bind_group(mut cache, slot_id, move bg, true, thash)
-	batch_cache_store_owned_texture(mut cache, slot_id, move tex)
+	let _ = batch_cache_store_bind_group(mut cache, slot_id, sampler, move bg, true, thash)
+	cache.owned_tex_ids.push(slot_id)
+	cache.owned_tex_dims.push((width, height))
+	cache.textures.push_linear(move tex)
 }
 
-/// Borrows an externally owned `gpu_api.Texture` (such as an offscreen render target) and
-/// caches a `gpu_api.BindGroup` (binding 0 = `tex`, binding 1 = linear sampler) under `slot_id`.
+/// Uploads an RGBA8 texture to the GPU under `slot_id` using `gpu_api.SamplerMode.LinearClamp`.
+pub fn render.Batch2DCache.register_texture(
+	mut cache: render.Batch2DCache,
+	slot_id: u32,
+	width: u32,
+	height: u32,
+	rgba: [u8],
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	cache.register_texture_with_sampler(slot_id, width, height, rgba, .LinearClamp)?
+}
+
+/// Borrows an externally owned `gpu_api.Texture` under `slot_id` with an explicit `SamplerMode`.
+pub fn render.Batch2DCache.bind_texture_slot_with_sampler(
+	mut cache: render.Batch2DCache,
+	slot_id: u32,
+	tex: gpu_api.Texture,
+	sampler: gpu_api.SamplerMode,
+) -> () needs { gpu_api.Gpu } {
+	let bgb = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_texture(mut bgb, 0u32, tex)
+	gpu_api.Gpu.bind_sampler_mode(mut bgb, 1u32, sampler)
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)
+	let _ = batch_cache_store_bind_group(mut cache, slot_id, sampler, move bg, false, 0u64)
+	batch_cache_drop_owned_texture(mut cache, slot_id)
+}
+
+/// Borrows an externally owned `gpu_api.Texture` under `slot_id` using `SamplerMode.LinearClamp`.
 pub fn render.Batch2DCache.bind_texture_slot(
 	mut cache: render.Batch2DCache,
 	slot_id: u32,
 	tex: gpu_api.Texture,
 ) -> () needs { gpu_api.Gpu } {
-	let bgb = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_texture(mut bgb, 0u32, tex)
-	gpu_api.Gpu.bind_sampler(mut bgb, 1u32, true)
-	let bg = gpu_api.Gpu.build_bind_group(move bgb)
-	let _ = batch_cache_store_bind_group(mut cache, slot_id, move bg, false, 0u64)
-	batch_cache_drop_owned_texture(mut cache, slot_id)
+	cache.bind_texture_slot_with_sampler(slot_id, tex, .LinearClamp)
 }
 
 priv fn batch_cache_ensure_texture(
@@ -408,24 +444,26 @@ priv fn batch_cache_ensure_texture(
 		let cidx = (tid - 100u32).to_u64()
 		if cidx < rw.custom_textures.len() {
 			let td = rw.custom_textures[cidx]
+			let sampler = render.resolve_texture_sampler(rw, tid)
 			let thash = batch_hash_rgba(td.width, td.height, td.rgba.view_of())
 			if find_u32_slot(cache.tex_ids, tid) is .Some(idx) {
-				if cache.tex_has_hash[idx] && cache.tex_hashes[idx] == thash {
+				if cache.tex_has_hash[idx] && cache.tex_hashes[idx] == thash && cache.tex_samplers[idx] == sampler {
 					return idx
 				}
-				cache.register_texture(tid, td.width, td.height, td.rgba.view_of())?
-				return cache.tex_ids.len() - 1u64
+				cache.register_texture_with_sampler(tid, td.width, td.height, td.rgba.view_of(), sampler)?
+				return find_u32_slot(cache.tex_ids, tid) ?? (cache.tex_ids.len() - 1u64)
 			}
-			cache.register_texture(tid, td.width, td.height, td.rgba.view_of())?
-			return cache.tex_ids.len() - 1u64
+			cache.register_texture_with_sampler(tid, td.width, td.height, td.rgba.view_of(), sampler)?
+			return find_u32_slot(cache.tex_ids, tid) ?? (cache.tex_ids.len() - 1u64)
 		}
 	}
 	if find_u32_slot(cache.tex_ids, tid) is .Some(idx) {
 		return idx
 	}
 	let td = render.resolve_texture_data(rw, tid)
-	cache.register_texture(tid, td.width, td.height, td.rgba.view_of())?
-	cache.tex_ids.len() - 1u64
+	let sampler = render.resolve_texture_sampler(rw, tid)
+	cache.register_texture_with_sampler(tid, td.width, td.height, td.rgba.view_of(), sampler)?
+	find_u32_slot(cache.tex_ids, tid) ?? (cache.tex_ids.len() - 1u64)
 }
 
 priv fn batch_cache_ensure_vbuf(mut cache: render.Batch2DCache, needed: u64) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
@@ -823,4 +861,92 @@ test "render batch: persistent Batch2DCache and offscreen RT under Gpu.Sim and G
 		assert(runs == 3u32)
 	}
 	assert(gpu_api.wasm_state_cmd_len(wasm_box) > 0u32)
+}
+
+test "render batch: unified WASM slot re-upload keeps texture live and per-texture SamplerMode works" {
+	let rgba_2x2: Vec<u8> = [
+		255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
+		0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+	]
+	let rgba_4x4: Vec<u8> = Vec.with_capacity<u8>(64u64)
+	for _ in 0..64 { rgba_4x4.push(180u8) }
+
+	let wasm_box = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(wasm_box)
+	gpu_api.wasm_state_begin_frame(wasm_box)
+	provide { gpu_api.Gpu.Wasm(wasm_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		cache.register_texture_with_sampler(512u32, 2u32, 2u32, rgba_2x2.view_of(), .NearestClamp)?
+		cache.register_texture_with_sampler(512u32, 2u32, 2u32, rgba_2x2.view_of(), .NearestClamp)?
+		cache.register_texture_with_sampler(512u32, 4u32, 4u32, rgba_4x4.view_of(), .LinearClamp)?
+	}
+
+	let ops_for_512: Vec<u32> = []
+	std.hot.with_box<gpu_api.WasmGpuState, u64>(wasm_box) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let off: u64 = 0u64
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if (op == gpu_api.WASM_OP_CREATE_TEXTURE_FULL || op == gpu_api.WASM_OP_DESTROY_TEXTURE || op == gpu_api.WASM_OP_WRITE_TEX)
+				&& plen >= 4u64
+			{
+				let tid = std.bytes.load_u32_le(bytes, off + 8u64)
+				if tid == 512u32 {
+					ops_for_512.push(op)
+				}
+			}
+			off += 8u64 + plen
+		}
+		0u64
+	}
+	assert(ops_for_512 == [
+		gpu_api.WASM_OP_CREATE_TEXTURE_FULL,
+		gpu_api.WASM_OP_WRITE_TEX,
+		gpu_api.WASM_OP_WRITE_TEX,
+		gpu_api.WASM_OP_DESTROY_TEXTURE,
+		gpu_api.WASM_OP_CREATE_TEXTURE_FULL,
+		gpu_api.WASM_OP_WRITE_TEX,
+		gpu_api.WASM_OP_DESTROY_TEXTURE,
+	])
+
+	let legacy_box = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(legacy_box)
+	gpu_api.wasm_state_begin_frame(legacy_box)
+	provide { gpu_api.Gpu.Wasm(legacy_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		cache.register_texture_with_sampler(512u32, 2u32, 2u32, rgba_2x2.view_of(), .NearestClamp)?
+		cache.register_texture_with_sampler(513u32, 2u32, 2u32, rgba_2x2.view_of(), .LinearClamp)?
+		let rw = render.RenderWorld.new()
+		rw.push_sprite_2d(-0.5f32, 0.0f32, 0.2f32, 0.2f32, 512u32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		rw.push_sprite_2d(0.5f32, 0.0f32, 0.2f32, 0.2f32, 513u32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		let scratch = render.FrameScratch2D.new()
+		let _ = render.render_2d_swapchain_cached(mut cache, rw, mut scratch)?
+	}
+	let bound_pairs: Vec<(u32, u32)> = []
+	std.hot.with_box<gpu_api.WasmGpuState, u64>(legacy_box) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let off: u64 = 0u64
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if op == gpu_api.WASM_OP_SET_TEX_SAMPLER && plen == 8u64 {
+				bound_pairs.push((
+					std.bytes.load_u32_le(bytes, off + 8u64),
+					std.bytes.load_u32_le(bytes, off + 12u64),
+				))
+			}
+			off += 8u64 + plen
+		}
+		0u64
+	}
+	assert(bound_pairs == [(512u32, 3u32), (513u32, 2u32)])
+
+	let odd_cam = render.Camera2D.new(0.0f32, 0.0f32, 2.0f32, 0.0f32, 321.0f32, 241.0f32).with_pixel_snap(true)
+	let (sx, sy) = odd_cam.world_to_screen_px(0.0f32, 0.0f32)
+	assert(sx == std.f32.round(sx) && sy == std.f32.round(sy))
+	let (sx2, sy2) = odd_cam.world_to_screen_px(10.0f32, -5.0f32)
+	assert(sx2 == sx + 20.0f32 && sy2 == sy + 10.0f32)
 }

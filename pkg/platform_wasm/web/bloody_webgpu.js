@@ -59,6 +59,7 @@ export const WASM_OP = Object.freeze({
   WRITE_TIMESTAMP: 47,
   RESOLVE_TIMESTAMPS: 48,
   DESTROY_TIMESTAMP_QUERY_SET: 49,
+  SET_TEX_SAMPLER: 50,
 });
 
 const PIPE_FLAG_CULL_BACK = 1;
@@ -340,9 +341,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
       [2, 2, 1],
     );
 
-    const samp = getSampler(true);
+    const samp = getSamplerByMode(2);
     const texBindGroups = new Map();
-    texBindGroups.set(0, device.createBindGroup({
+    texBindGroups.set("0:2", device.createBindGroup({
       layout: bgLayout,
       entries: [
         { binding: 0, resource: whiteTex.createView() },
@@ -379,22 +380,32 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     return legacy2d;
   }
 
-  function getLegacyTexBindGroup(l2d, texId) {
-    let bg = l2d.texBindGroups.get(texId);
+  function getLegacyTexBindGroup(l2d, texId, samplerMode) {
+    const targetId = textures.has(texId) ? texId : 0;
+    const mode = samplerMode !== undefined ? samplerMode : 2;
+    const key = `${targetId}:${mode}`;
+    let bg = l2d.texBindGroups.get(key);
     if (bg) return bg;
-    const rec = textures.get(texId);
-    if (rec) {
-      bg = device.createBindGroup({
-        layout: l2d.bgLayout,
-        entries: [
-          { binding: 0, resource: rec.texture.createView() },
-          { binding: 1, resource: getSampler(true) },
-        ],
-      });
-      l2d.texBindGroups.set(texId, bg);
-      return bg;
+    const tex = targetId === 0 ? l2d.whiteTex : textures.get(targetId).texture;
+    bg = device.createBindGroup({
+      layout: l2d.bgLayout,
+      entries: [
+        { binding: 0, resource: tex.createView() },
+        { binding: 1, resource: getSamplerByMode(mode) },
+      ],
+    });
+    l2d.texBindGroups.set(key, bg);
+    return bg;
+  }
+
+  function invalidateLegacyTexBindGroups(texId) {
+    if (!legacy2d) return;
+    const prefix = `${texId}:`;
+    for (const key of Array.from(legacy2d.texBindGroups.keys())) {
+      if (String(key).startsWith(prefix)) {
+        legacy2d.texBindGroups.delete(key);
+      }
     }
-    return l2d.texBindGroups.get(0);
   }
 
   function ensureLegacyStage(l2d, minLen) {
@@ -680,6 +691,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     let legacyRtClear = { r: 0, g: 0, b: 0, a: 1 };
     let legacyBlend = BLEND_ALPHA;
     let legacyTex = 0;
+    let legacySampler = 2;
     let legacyScissor = null;
     let legacyDraws = [];
     if (legacy2d) {
@@ -785,6 +797,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         let lastVbOff = -1;
         let lastBlend = -1;
         let lastTex = -1;
+        let lastSampler = -1;
         let scissorApplied = false;
         for (const d of legacyDraws) {
           const vb = d.vbuf || l2d.vbuf;
@@ -799,9 +812,10 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             pass.setPipeline(pipelines[d.blend]);
             lastBlend = d.blend;
           }
-          if (d.tex !== lastTex) {
-            pass.setBindGroup(0, getLegacyTexBindGroup(l2d, d.tex));
+          if (d.tex !== lastTex || d.sampler !== lastSampler) {
+            pass.setBindGroup(0, getLegacyTexBindGroup(l2d, d.tex, d.sampler));
             lastTex = d.tex;
+            lastSampler = d.sampler;
           }
           if (d.scissor) {
             const sc = clampScissorRect(d.scissor.x, d.scissor.y, d.scissor.w, d.scissor.h, tw, th);
@@ -849,6 +863,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           };
           legacyBlend = BLEND_ALPHA;
           legacyTex = 0;
+          legacySampler = 2;
           legacyScissor = null;
           legacyDraws = [];
           break;
@@ -940,6 +955,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             legacyDraws.push({
               blend: legacyBlend,
               tex: legacyTex,
+              sampler: legacySampler,
               scissor: legacyScissor ? { ...legacyScissor } : null,
               vbuf: l2d.lastWriteVbuf,
               vbOffset: l2d.lastWriteOffset,
@@ -967,6 +983,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             legacyDraws.push({
               blend: legacyBlend,
               tex: legacyTex,
+              sampler: legacySampler,
               scissor: legacyScissor ? { ...legacyScissor } : null,
               vbuf: l2d.lastWriteVbuf,
               vbOffset: l2d.lastWriteOffset,
@@ -1020,6 +1037,12 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         }
         case WASM_OP.SET_TEX: {
           legacyTex = dv.getUint32(off, true);
+          legacySampler = 2;
+          break;
+        }
+        case WASM_OP.SET_TEX_SAMPLER: {
+          legacyTex = dv.getUint32(off, true);
+          legacySampler = dv.getUint32(off + 4, true);
           break;
         }
         case WASM_OP.SET_SCISSOR: {
@@ -1045,7 +1068,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             if (prev.canvasResolveTexture) scheduleDestroy(prev.canvasResolveTexture);
             invalidateBindGroupsForResource(BG_KIND_TEXTURE, texId);
           }
-          if (legacy2d) legacy2d.texBindGroups.delete(texId);
+          invalidateLegacyTexBindGroups(texId);
           const usage = TEX_USAGE_TEXTURE_BINDING | TEX_USAGE_COPY_DST | TEX_USAGE_RENDER_ATTACHMENT;
           const texture = device.createTexture({
             size: [w, h, 1],
@@ -1078,7 +1101,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
               if (rec.canvasResolveTexture) scheduleDestroy(rec.canvasResolveTexture);
               invalidateBindGroupsForResource(BG_KIND_TEXTURE, texId);
             }
-            if (legacy2d) legacy2d.texBindGroups.delete(texId);
+            invalidateLegacyTexBindGroups(texId);
             const usage = TEX_USAGE_TEXTURE_BINDING | TEX_USAGE_COPY_DST | TEX_USAGE_RENDER_ATTACHMENT;
             const texture = device.createTexture({
               size: [w, h, 1],
@@ -1123,7 +1146,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
               if (rec.canvasResolveTexture) scheduleDestroy(rec.canvasResolveTexture);
               invalidateBindGroupsForResource(BG_KIND_TEXTURE, rtId);
             }
-            if (legacy2d) legacy2d.texBindGroups.delete(rtId);
+            invalidateLegacyTexBindGroups(rtId);
             const usage = TEX_USAGE_TEXTURE_BINDING | TEX_USAGE_COPY_DST | TEX_USAGE_RENDER_ATTACHMENT;
             const texture = device.createTexture({
               size: [w, h, 1],
@@ -1157,6 +1180,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           };
           legacyBlend = BLEND_ALPHA;
           legacyTex = 0;
+          legacySampler = 2;
           legacyScissor = null;
           legacyDraws = [];
           break;
@@ -1218,7 +1242,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             if (prev.canvasResolveTexture) scheduleDestroy(prev.canvasResolveTexture);
             invalidateBindGroupsForResource(BG_KIND_TEXTURE, id);
           }
-          if (legacy2d) legacy2d.texBindGroups.delete(id);
+          invalidateLegacyTexBindGroups(id);
           const texture = device.createTexture({
             size: [width, height, 1],
             format: texFormat,
@@ -1247,7 +1271,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             if (rec.canvasResolveTexture) scheduleDestroy(rec.canvasResolveTexture);
             textures.delete(id);
           }
-          if (legacy2d) legacy2d.texBindGroups.delete(id);
+          if (legacy2d) invalidateLegacyTexBindGroups(id);
           invalidateBindGroupsForResource(BG_KIND_TEXTURE, id);
           break;
         }
@@ -1687,7 +1711,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             if (prev.canvasResolveTexture) scheduleDestroy(prev.canvasResolveTexture);
             invalidateBindGroupsForResource(BG_KIND_TEXTURE, id);
           }
-          if (legacy2d) legacy2d.texBindGroups.delete(id);
+          invalidateLegacyTexBindGroups(id);
           const tex = device.createTexture({
             size: [w, h, layers],
             format: texFmt,
