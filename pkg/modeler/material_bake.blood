@@ -1,0 +1,494 @@
+namespace modeler;
+
+/// Format version mixed into every material bake Blake3 cache key.
+/// Bump whenever recipe evaluation, normal derivation, or channel packing changes.
+pub const modeler.MATERIAL_BAKE_VERSION: u32 = 1u32
+
+priv const MATERIAL_BAKE_MAX_DIM: u32 = 4096u32
+priv const MATERIAL_BAKE_MAX_TEXELS: u64 = 16_777_216u64
+
+@derive(std.Eq, std.Show)
+pub enum modeler.MaterialBakeError {
+	UnknownRecipe(str)
+	InvalidConfig(str)
+	InvalidSpec(str)
+	UnsupportedLobe { slug: str, lobe: str, detail: str }
+	NonFiniteSample { slug: str, x: u32, y: u32 }
+}
+
+pub fn modeler.MaterialBakeError.message(err: modeler.MaterialBakeError) -> str {
+	match err {
+		.UnknownRecipe(slug) => "material_bake: unknown upstream recipe '${slug}'",
+		.InvalidConfig(msg) => "material_bake: invalid config: ${msg}",
+		.InvalidSpec(msg) => "material_bake: invalid spec: ${msg}",
+		.UnsupportedLobe { slug, lobe, detail } => "material_bake: recipe '${slug}' uses unsupported OpenPBR lobe '${lobe}': ${detail}",
+		.NonFiniteSample { slug, x, y } => "material_bake: recipe '${slug}' produced a non-finite sample at (${x}, ${y})",
+	}
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct modeler.MaterialBakeConfig {
+	pub width: u32 = 256u32
+	pub height: u32 = 256u32
+	pub meters_per_tile: f32 = 1.0f32
+	pub seed: u32 = 0u32
+}
+
+/// Offline-baked PBR material parameters and RGBA8 texture maps for one
+/// upstream `materials` recipe at a fixed physical scale and seed.
+///
+/// Channel layouts match `pkg/render/pbr_cache.blood`:
+/// - `albedo_map`: sRGB RGBA8 (`A = 255`).
+/// - `normal_map`: linear OpenGL/glTF tangent-space RGBA8 (`(128, 128, 255, 255)` is flat `+Z`).
+/// - `metallic_roughness_map`: glTF ORM-packed linear RGBA8 (`R = ao`, `G = roughness`, `B = metallic`, `A = 255`).
+/// - `ao_map`: linear grayscale RGBA8 (`R = G = B = ao`, `A = 255`).
+pub struct modeler.BakedMaterial {
+	pub slug: str
+	pub recipe: materials.RecipeId
+	pub seed: u32
+	pub meters_per_tile: f32
+	pub width: u32
+	pub height: u32
+	pub bake_version: u32
+	pub cache_key: assets.AssetId
+	pub material: render.PbrMaterial
+	pub albedo_map: assets.TextureData
+	pub normal_map: assets.TextureData
+	pub metallic_roughness_map: assets.TextureData
+	pub ao_map: assets.TextureData
+}
+
+/// Returns a `render.PbrMaterial` bound to the given texture IDs, resetting
+/// texture-multiplied scalar factors (`albedo`, `metallic`, `roughness`) to
+/// unity when their corresponding baked map is bound so values are not squared.
+pub fn modeler.BakedMaterial.bind_maps(
+	baked: modeler.BakedMaterial,
+	tex_id: u32,
+	normal_tex_id: u32,
+	metallic_roughness_tex_id: u32,
+	ao_tex_id: u32,
+) -> render.PbrMaterial {
+	let base = baked.material
+	render.PbrMaterial {
+		albedo: if tex_id > 0u32 { render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32) } else { base.albedo },
+		metallic: if metallic_roughness_tex_id > 0u32 { 1.0f32 } else { base.metallic },
+		roughness: if metallic_roughness_tex_id > 0u32 { 1.0f32 } else { base.roughness },
+		emissive: base.emissive,
+		tex_id: tex_id,
+		normal_tex_id: normal_tex_id,
+		metallic_roughness_tex_id: metallic_roughness_tex_id,
+		ao_tex_id: ao_tex_id,
+		emissive_tex_id: base.emissive_tex_id,
+		alpha_mode: base.alpha_mode,
+		double_sided: base.double_sided,
+		clearcoat: base.clearcoat,
+		clearcoat_roughness: base.clearcoat_roughness,
+	}
+}
+
+/// Registers all four baked RGBA8 maps on `scene` and returns the bound `render.PbrMaterial`.
+pub fn modeler.BakedMaterial.register_in_scene(
+	baked: modeler.BakedMaterial,
+	mut scene: render.PbrScene,
+) -> render.PbrMaterial {
+	let tex_id = scene.register_texture(baked.albedo_map.clone())
+	let normal_tex_id = scene.register_texture(baked.normal_map.clone())
+	let mr_tex_id = scene.register_texture(baked.metallic_roughness_map.clone())
+	let ao_tex_id = scene.register_texture(baked.ao_map.clone())
+	baked.bind_maps(tex_id, normal_tex_id, mr_tex_id, ao_tex_id)
+}
+
+priv fn recipe_id_tag(recipe: materials.RecipeId) -> u32 {
+	match recipe {
+		.Flat => 0u32,
+		.WoolKilim => 1u32,
+		.TweedHerringbone => 2u32,
+		.VelvetCrimson => 3u32,
+		.LinenNatural => 4u32,
+		.EnamelRolledCrimson => 5u32,
+		.ClearcoatPianoBlack => 6u32,
+		.CastIronPainted => 7u32,
+		.BrassBrushed => 8u32,
+		.SteelBrushed => 9u32,
+		.OakQuartersawn => 10u32,
+		.WalnutDark => 11u32,
+		.TimberWeathered => 12u32,
+		.TerrazzoWaxed => 13u32,
+		.PlasterLime => 14u32,
+		.StonewareUrn => 15u32,
+		.MarbleCarrara => 16u32,
+		.LeatherOxblood => 17u32,
+		.SnowPowder => 18u32,
+		.RubberMatte => 19u32,
+	}
+}
+
+/// True for upstream recipes whose evaluator authors spatially varying
+/// `coat_roughness` and `coat_height_m` maps (not representable by Bloody's
+/// scalar `PbrMaterial.clearcoat` / `clearcoat_roughness`).
+priv fn recipe_authors_coat_maps(recipe: materials.RecipeId) -> bool {
+	match recipe {
+		.EnamelRolledCrimson
+		| .ClearcoatPianoBlack
+		| .CastIronPainted
+		| .OakQuartersawn
+		| .WalnutDark
+		| .TerrazzoWaxed
+		| .MarbleCarrara
+		| .LeatherOxblood => true,
+		_ => false,
+	}
+}
+
+priv fn push_u32_le(mut out: Vec<u8>, v: u32) {
+	out.push((v & 0xFFu32).to_u8())
+	out.push(((v >> 8u32) & 0xFFu32).to_u8())
+	out.push(((v >> 16u32) & 0xFFu32).to_u8())
+	out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn canonical_f32_bits(v: f32) -> u32 {
+	if v == 0.0f32 {
+		0u32
+	} else {
+		v.to_bits()
+	}
+}
+
+/// Computes a stable Blake3 cache key from `(recipe, seed, meters_per_tile, width, height, bake_version)`.
+pub fn modeler.material_bake_cache_key(
+	recipe: materials.RecipeId,
+	seed: u32,
+	meters_per_tile: f32,
+	width: u32,
+	height: u32,
+	bake_version: u32,
+) -> assets.AssetId {
+	let prefix = std.bytes.of_str("bloody.modeler.material_bake.key\0")
+	let buf: Vec<u8> = Vec.with_capacity<u8>(prefix.len() + 24u64)
+	for i in 0u64..prefix.len() {
+		buf.push(prefix[i])
+	}
+	push_u32_le(mut buf, recipe_id_tag(recipe))
+	push_u32_le(mut buf, seed)
+	push_u32_le(mut buf, canonical_f32_bits(meters_per_tile))
+	push_u32_le(mut buf, width)
+	push_u32_le(mut buf, height)
+	push_u32_le(mut buf, bake_version)
+	assets.AssetId.from_bytes(buf.view_of())
+}
+
+/// Validates that `spec` is physically valid and only uses OpenPBR lobes
+/// supported by Bloody's `render.PbrMaterial`.
+pub fn modeler.validate_material_spec(spec: materials.MatSpec) fails { modeler.MaterialBakeError } {
+	if !spec.is_physical() {
+		fail modeler.MaterialBakeError.InvalidSpec("spec '${spec.slug}' failed physical range validation")
+	}
+	if spec.transmission > 1.0e-5f32
+		|| spec.sigma_a_inv_m.r > 1.0e-5f32
+		|| spec.sigma_a_inv_m.g > 1.0e-5f32
+		|| spec.sigma_a_inv_m.b > 1.0e-5f32
+	{
+		fail modeler.MaterialBakeError.UnsupportedLobe {
+			slug: spec.slug.clone(),
+			lobe: "transmission",
+			detail: "PbrMaterial does not support refractive transmission or Beer-Lambert absorption",
+		}
+	}
+	if spec.fuzz_weight > 1.0e-5f32 {
+		fail modeler.MaterialBakeError.UnsupportedLobe {
+			slug: spec.slug.clone(),
+			lobe: "fuzz/sheen",
+			detail: "PbrMaterial does not support OpenPBR fuzz/sheen",
+		}
+	}
+	if spec.subsurface > 1.0e-5f32
+		|| spec.subsurface_radius_m.r > 1.0e-7f32
+		|| spec.subsurface_radius_m.g > 1.0e-7f32
+		|| spec.subsurface_radius_m.b > 1.0e-7f32
+	{
+		fail modeler.MaterialBakeError.UnsupportedLobe {
+			slug: spec.slug.clone(),
+			lobe: "subsurface",
+			detail: "PbrMaterial does not support subsurface scattering",
+		}
+	}
+	if std.f32.abs(spec.anisotropy) > 1.0e-5f32 {
+		fail modeler.MaterialBakeError.UnsupportedLobe {
+			slug: spec.slug.clone(),
+			lobe: "anisotropy",
+			detail: "PbrMaterial does not support anisotropic specular",
+		}
+	}
+	if spec.coat_weight > 1.0e-5f32 && recipe_authors_coat_maps(spec.recipe) {
+		fail modeler.MaterialBakeError.UnsupportedLobe {
+			slug: spec.slug.clone(),
+			lobe: "coat_roughness_normal_maps",
+			detail: "PbrMaterial supports scalar clearcoat only, not coat roughness or coat normal texture maps",
+		}
+	}
+}
+
+/// Returns every upstream `materials` catalog slug whose OpenPBR lobes are
+/// supported by Bloody's `render.PbrMaterial`.
+pub fn modeler.supported_material_slugs() -> Vec<str> {
+	let cat = materials.catalog()
+	let out: Vec<str> = []
+	for i in 0u64..cat.len() {
+		let ok = try {
+			modeler.validate_material_spec(cat[i])?
+			true
+		} catch {
+			modeler.MaterialBakeError.UnknownRecipe(_) => false,
+			modeler.MaterialBakeError.InvalidConfig(_) => false,
+			modeler.MaterialBakeError.InvalidSpec(_) => false,
+			modeler.MaterialBakeError.UnsupportedLobe { .. } => false,
+			modeler.MaterialBakeError.NonFiniteSample { .. } => false,
+		}
+		if ok {
+			out.push(cat[i].slug.clone())
+		}
+	}
+	out
+}
+
+priv fn validate_bake_config(config: modeler.MaterialBakeConfig) fails { modeler.MaterialBakeError } {
+	if config.width < 2u32 || config.height < 2u32 || config.width > MATERIAL_BAKE_MAX_DIM || config.height > MATERIAL_BAKE_MAX_DIM {
+		fail modeler.MaterialBakeError.InvalidConfig("bake dimensions ${config.width}x${config.height} must be in 2..=${MATERIAL_BAKE_MAX_DIM}")
+	}
+	let texels = config.width.to_u64() * config.height.to_u64()
+	if texels > MATERIAL_BAKE_MAX_TEXELS {
+		fail modeler.MaterialBakeError.InvalidConfig("bake texel count ${texels} exceeds ${MATERIAL_BAKE_MAX_TEXELS}")
+	}
+	if !std.f32.is_finite(config.meters_per_tile) || config.meters_per_tile <= 0.0f32 {
+		fail modeler.MaterialBakeError.InvalidConfig("meters_per_tile must be finite and > 0")
+	}
+	let sx = (0.5f32 * config.width.to_f32()) / config.meters_per_tile
+	let sy = (0.5f32 * config.height.to_f32()) / config.meters_per_tile
+	if !std.f32.is_finite(sx) || !std.f32.is_finite(sy) {
+		fail modeler.MaterialBakeError.InvalidConfig("meters_per_tile produces non-finite normal slope scale")
+	}
+}
+
+priv fn norm_to_u8(v: f32) -> u8 {
+	if !std.f32.is_finite(v) || v <= 0.0f32 {
+		return 0u8
+	}
+	if v >= 1.0f32 {
+		return 255u8
+	}
+	std.f32.floor(v * 255.0f32 + 0.5f32).to_u8()
+}
+
+priv fn linear_to_srgb_u8(v: f32) -> u8 {
+	let c = std.f32.clamp(v, 0.0f32, 1.0f32)
+	let s = if c <= 0.0031308f32 {
+		12.92f32 * c
+	} else {
+		1.055f32 * std.f32.pow(c, 1.0f32 / 2.4f32) - 0.055f32
+	}
+	norm_to_u8(s)
+}
+
+priv fn sample_for_spec(spec: materials.MatSpec, x_m: f32, y_m: f32, seed: u32) -> materials.MatSample {
+	if spec.recipe is .Flat {
+		materials.MatSample {
+			color: spec.albedo,
+			height_m: 0.0f32,
+			roughness: spec.roughness,
+			metallic: spec.metallic,
+			ao: 1.0f32,
+			coat_roughness: spec.coat_roughness,
+			coat_height_m: 0.0f32,
+			fuzz: 0.0f32,
+		}
+	} else {
+		materials.eval_recipe(spec.recipe, x_m, y_m, seed)
+	}
+}
+
+priv fn bake_normal_map(
+	heights: [f32],
+	width: u32,
+	height: u32,
+	meters_per_tile: f32,
+) -> assets.TextureData {
+	let w = width.to_u64()
+	let h = height.to_u64()
+	let sx = (0.5f32 * w.to_f32()) / meters_per_tile
+	let sy = (0.5f32 * h.to_f32()) / meters_per_tile
+	let rgba: Vec<u8> = Vec.with_capacity<u8>(w * h * 4u64)
+	for j in 0u64..h {
+		let row = j * w
+		let row_up = (if j == 0u64 { h - 1u64 } else { j - 1u64 }) * w
+		let row_dn = (if j + 1u64 == h { 0u64 } else { j + 1u64 }) * w
+		for i in 0u64..w {
+			let im = if i == 0u64 { w - 1u64 } else { i - 1u64 }
+			let ip = if i + 1u64 == w { 0u64 } else { i + 1u64 }
+			let left = heights[row + im]
+			let right = heights[row + ip]
+			let up = heights[row_up + i]
+			let down = heights[row_dn + i]
+			let dx = (right - left) * sx
+			let dy = (down - up) * sy
+			let len_sq = dx * dx + dy * dy + 1.0f32
+			let (nx, ny, nz) = if std.f32.is_finite(len_sq) {
+				let inv = 1.0f32 / std.f32.sqrt(len_sq)
+				(-dx * inv, dy * inv, inv)
+			} else {
+				let dxh = (right.to_f64() - left.to_f64()) * sx.to_f64()
+				let dyh = (down.to_f64() - up.to_f64()) * sy.to_f64()
+				let inv64 = 1.0 / std.f64.sqrt(dxh * dxh + dyh * dyh + 1.0)
+				((-dxh * inv64).to_f32(), (dyh * inv64).to_f32(), inv64.to_f32())
+			}
+			let nz_u8 = std.num.max<u8>(128u8, norm_to_u8(nz * 0.5f32 + 0.5f32))
+			rgba.push(norm_to_u8(nx * 0.5f32 + 0.5f32))
+			rgba.push(norm_to_u8(ny * 0.5f32 + 0.5f32))
+			rgba.push(nz_u8)
+			rgba.push(255u8)
+		}
+	}
+	assets.TextureData { width: width, height: height, rgba: rgba }
+}
+
+/// Deterministically bakes `spec` into Bloody PBR material parameters and
+/// RGBA8 texture maps at the requested resolution, physical tile size, and seed.
+/// Explicitly fails if `spec` or its evaluated samples use unsupported OpenPBR lobes.
+pub fn modeler.bake_material_spec(
+	spec: materials.MatSpec,
+	config: modeler.MaterialBakeConfig,
+) -> modeler.BakedMaterial fails { modeler.MaterialBakeError } {
+	validate_bake_config(config)?
+	modeler.validate_material_spec(spec)?
+
+	let w = config.width.to_u64()
+	let h = config.height.to_u64()
+	let n = w * h
+	let albedo_rgba: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+	let mr_rgba: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+	let ao_rgba: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+	let heights: Vec<f32> = Vec.with_capacity<f32>(n)
+
+	let max_fuzz = 0.0f32
+	let min_coat_r = 1.0f32
+	let max_coat_r = 0.0f32
+	let min_coat_h = std.f32.INFINITY
+	let max_coat_h = -std.f32.INFINITY
+
+	for j in 0u64..h {
+		let v = (j.to_f32() + 0.5f32) / h.to_f32()
+		let y_m = v * config.meters_per_tile
+		for i in 0u64..w {
+			let u = (i.to_f32() + 0.5f32) / w.to_f32()
+			let x_m = u * config.meters_per_tile
+			let s = sample_for_spec(spec, x_m, y_m, config.seed)
+			let finite_sum = s.color.r + s.color.g + s.color.b
+				+ s.height_m + s.roughness + s.metallic + s.ao
+				+ s.coat_roughness + s.coat_height_m + s.fuzz
+			if !std.f32.is_finite(finite_sum) {
+				fail modeler.MaterialBakeError.NonFiniteSample {
+					slug: spec.slug.clone(),
+					x: i.to_u32(),
+					y: j.to_u32(),
+				}
+			}
+			if s.fuzz > max_fuzz { max_fuzz = s.fuzz }
+			if s.coat_roughness < min_coat_r { min_coat_r = s.coat_roughness }
+			if s.coat_roughness > max_coat_r { max_coat_r = s.coat_roughness }
+			if s.coat_height_m < min_coat_h { min_coat_h = s.coat_height_m }
+			if s.coat_height_m > max_coat_h { max_coat_h = s.coat_height_m }
+
+			heights.push(s.height_m)
+
+			albedo_rgba.push(linear_to_srgb_u8(s.color.r))
+			albedo_rgba.push(linear_to_srgb_u8(s.color.g))
+			albedo_rgba.push(linear_to_srgb_u8(s.color.b))
+			albedo_rgba.push(255u8)
+
+			let ao_u8 = norm_to_u8(s.ao)
+			let rough_u8 = norm_to_u8(s.roughness)
+			let met_u8 = norm_to_u8(s.metallic)
+			mr_rgba.push(ao_u8)
+			mr_rgba.push(rough_u8)
+			mr_rgba.push(met_u8)
+			mr_rgba.push(255u8)
+
+			ao_rgba.push(ao_u8)
+			ao_rgba.push(ao_u8)
+			ao_rgba.push(ao_u8)
+			ao_rgba.push(255u8)
+		}
+	}
+
+	if max_fuzz > 1.0e-4f32 {
+		fail modeler.MaterialBakeError.UnsupportedLobe {
+			slug: spec.slug.clone(),
+			lobe: "fuzz/sheen",
+			detail: "recipe produced non-zero per-texel fuzz",
+		}
+	}
+	if spec.coat_weight > 1.0e-5f32 {
+		if (max_coat_h - min_coat_h) > 1.0e-7f32 {
+			fail modeler.MaterialBakeError.UnsupportedLobe {
+				slug: spec.slug.clone(),
+				lobe: "coat_normal_map",
+				detail: "recipe produced spatially varying coat_height_m requiring a coat normal texture map",
+			}
+		}
+		if (max_coat_r - min_coat_r) > 1.0e-4f32 {
+			fail modeler.MaterialBakeError.UnsupportedLobe {
+				slug: spec.slug.clone(),
+				lobe: "coat_roughness_map",
+				detail: "recipe produced spatially varying coat_roughness requiring a coat roughness texture map",
+			}
+		}
+	}
+
+	let normal_map = bake_normal_map(heights.view_of(), config.width, config.height, config.meters_per_tile)
+	let cache_key = modeler.material_bake_cache_key(
+		spec.recipe,
+		config.seed,
+		config.meters_per_tile,
+		config.width,
+		config.height,
+		modeler.MATERIAL_BAKE_VERSION,
+	)
+	let has_coat = spec.coat_weight > 1.0e-5f32
+	let pbr = render.PbrMaterial {
+		albedo: render.Color.rgba(spec.albedo.r, spec.albedo.g, spec.albedo.b, 1.0f32),
+		metallic: std.f32.clamp(spec.metallic, 0.0f32, 1.0f32),
+		roughness: std.f32.clamp(spec.roughness, 0.045f32, 1.0f32),
+		emissive: render.Color.rgba(0.0f32, 0.0f32, 0.0f32, 1.0f32),
+		alpha_mode: render.AlphaMode.Opaque,
+		double_sided: false,
+		clearcoat: if has_coat { std.f32.clamp(spec.coat_weight, 0.0f32, 1.0f32) } else { 0.0f32 },
+		clearcoat_roughness: if has_coat { std.f32.clamp(spec.coat_roughness, 0.045f32, 1.0f32) } else { 0.2f32 },
+	}
+
+	modeler.BakedMaterial {
+		slug: spec.slug.clone(),
+		recipe: spec.recipe,
+		seed: config.seed,
+		meters_per_tile: config.meters_per_tile,
+		width: config.width,
+		height: config.height,
+		bake_version: modeler.MATERIAL_BAKE_VERSION,
+		cache_key: cache_key,
+		material: pbr,
+		albedo_map: assets.TextureData { width: config.width, height: config.height, rgba: albedo_rgba },
+		normal_map: normal_map,
+		metallic_roughness_map: assets.TextureData { width: config.width, height: config.height, rgba: mr_rgba },
+		ao_map: assets.TextureData { width: config.width, height: config.height, rgba: ao_rgba },
+	}
+}
+
+/// Looks up an upstream `materials` catalog preset by `slug` and bakes it.
+pub fn modeler.bake_material_preset(
+	slug: str,
+	config: modeler.MaterialBakeConfig,
+) -> modeler.BakedMaterial fails { modeler.MaterialBakeError } {
+	let .Some(spec) = materials.find(slug) else {
+		fail modeler.MaterialBakeError.UnknownRecipe(slug.clone())
+	}
+	modeler.bake_material_spec(spec, config)?
+}
