@@ -12,6 +12,7 @@
 #endif
 
 #define BPN_MOBILE_MAX_TOUCHES 10u
+#define BPN_MOBILE_MAX_TOUCH_EVENTS 64u
 
 #define BPN_MOBILE_PLATFORM_DESKTOP_SIM 0u
 #define BPN_MOBILE_PLATFORM_IOS         1u
@@ -32,6 +33,14 @@ typedef struct BpnMobileTouch {
     uint32_t phase;
 } BpnMobileTouch;
 
+typedef struct BpnMobileTouchEvent {
+    uint64_t id;
+    float x;
+    float y;
+    float pressure;
+    uint32_t phase;
+} BpnMobileTouchEvent;
+
 typedef struct BpnMobileState {
     uint64_t surface_handle;
     uint32_t surface_width;
@@ -40,6 +49,8 @@ typedef struct BpnMobileState {
     uint32_t lifecycle;
     uint32_t lifecycle_changed;
     BpnMobileTouch touches[BPN_MOBILE_MAX_TOUCHES];
+    BpnMobileTouchEvent events[BPN_MOBILE_MAX_TOUCH_EVENTS];
+    uint32_t event_count;
 } BpnMobileState;
 
 static BpnMobileState g_mobile = {
@@ -49,7 +60,9 @@ static BpnMobileState g_mobile = {
     1.0f,
     BPN_MOBILE_LIFECYCLE_ACTIVE,
     0u,
-    {{0u, 0ULL, 0.0f, 0.0f, 0.0f, 0u}}
+    {{0u, 0ULL, 0.0f, 0.0f, 0.0f, 0u}},
+    {{0ULL, 0.0f, 0.0f, 0.0f, 0u}},
+    0u
 };
 
 uint32_t bpn_mobile_platform_kind(void) {
@@ -111,15 +124,52 @@ uint32_t bpn_mobile_poll_lifecycle_changed(void) {
     return changed;
 }
 
+static int bpn_mobile_id_in_events(uint64_t id) {
+    for (uint32_t i = 0u; i < g_mobile.event_count; ++i) {
+        if (g_mobile.events[i].id == id) return 1;
+    }
+    return 0;
+}
+
 void bpn_mobile_inject_touch(uint64_t id, float x, float y, float pressure, uint32_t phase) {
-    if (id == 0ULL) id = 1ULL;
     if (phase > 3u) phase = 3u;
+
+    /* Coalesce consecutive Moved events for the same touch id without overwriting phase transitions. */
+    int coalesced = 0;
+    if (phase == 1u) {
+        for (uint32_t i = g_mobile.event_count; i > 0u; --i) {
+            if (g_mobile.events[i - 1u].id == id) {
+                if (g_mobile.events[i - 1u].phase == 1u) {
+                    g_mobile.events[i - 1u].x = x;
+                    g_mobile.events[i - 1u].y = y;
+                    g_mobile.events[i - 1u].pressure = pressure;
+                    coalesced = 1;
+                }
+                break;
+            }
+        }
+    }
+    if (!coalesced && g_mobile.event_count < BPN_MOBILE_MAX_TOUCH_EVENTS) {
+        BpnMobileTouchEvent *ev = &g_mobile.events[g_mobile.event_count++];
+        ev->id = id;
+        ev->x = x;
+        ev->y = y;
+        ev->pressure = pressure;
+        ev->phase = phase;
+    }
+
     int slot = -1;
     for (uint32_t i = 0u; i < BPN_MOBILE_MAX_TOUCHES; ++i) {
         if (g_mobile.touches[i].active && g_mobile.touches[i].id == id) {
             slot = (int)i;
             break;
         }
+    }
+    if (phase >= 2u) {
+        if (slot >= 0) {
+            g_mobile.touches[slot].active = 0u;
+        }
+        return;
     }
     if (slot < 0) {
         for (uint32_t i = 0u; i < BPN_MOBILE_MAX_TOUCHES; ++i) {
@@ -135,27 +185,40 @@ void bpn_mobile_inject_touch(uint64_t id, float x, float y, float pressure, uint
     g_mobile.touches[slot].x = x;
     g_mobile.touches[slot].y = y;
     g_mobile.touches[slot].pressure = pressure;
-    g_mobile.touches[slot].phase = phase;
+    g_mobile.touches[slot].phase = 1u;
 }
 
 uint32_t bpn_mobile_touch_count(void) {
-    uint32_t c = 0u;
+    uint32_t c = g_mobile.event_count;
     for (uint32_t i = 0u; i < BPN_MOBILE_MAX_TOUCHES; ++i) {
-        if (g_mobile.touches[i].active) c++;
+        if (g_mobile.touches[i].active && !bpn_mobile_id_in_events(g_mobile.touches[i].id)) {
+            c++;
+        }
     }
     return c;
 }
 
 uint64_t bpn_mobile_touch_get(uint32_t idx, float *out_data, size_t out_len) {
-    uint32_t seen = 0u;
+    if (idx < g_mobile.event_count) {
+        const BpnMobileTouchEvent *ev = &g_mobile.events[idx];
+        if (out_data && out_len >= 4u) {
+            out_data[0] = ev->x;
+            out_data[1] = ev->y;
+            out_data[2] = ev->pressure;
+            out_data[3] = (float)ev->phase;
+        }
+        return ev->id;
+    }
+    uint32_t seen = g_mobile.event_count;
     for (uint32_t i = 0u; i < BPN_MOBILE_MAX_TOUCHES; ++i) {
         if (!g_mobile.touches[i].active) continue;
+        if (bpn_mobile_id_in_events(g_mobile.touches[i].id)) continue;
         if (seen == idx) {
             if (out_data && out_len >= 4u) {
                 out_data[0] = g_mobile.touches[i].x;
                 out_data[1] = g_mobile.touches[i].y;
                 out_data[2] = g_mobile.touches[i].pressure;
-                out_data[3] = (float)g_mobile.touches[i].phase;
+                out_data[3] = 1.0f; /* Active stationary touch reports Moved */
             }
             return g_mobile.touches[i].id;
         }
@@ -165,6 +228,7 @@ uint64_t bpn_mobile_touch_get(uint32_t idx, float *out_data, size_t out_len) {
 }
 
 void bpn_mobile_clear_ended_touches(void) {
+    g_mobile.event_count = 0u;
     for (uint32_t i = 0u; i < BPN_MOBILE_MAX_TOUCHES; ++i) {
         if (g_mobile.touches[i].active && g_mobile.touches[i].phase >= 2u) {
             g_mobile.touches[i].active = 0u;
@@ -212,12 +276,21 @@ int32_t bpn_mobile_android_handle_input(const AInputEvent *ev) {
     }
     int32_t action = AMotionEvent_getAction(ev);
     int32_t masked = action & AMOTION_EVENT_ACTION_MASK;
+    if (masked != AMOTION_EVENT_ACTION_DOWN &&
+        masked != AMOTION_EVENT_ACTION_POINTER_DOWN &&
+        masked != AMOTION_EVENT_ACTION_MOVE &&
+        masked != AMOTION_EVENT_ACTION_UP &&
+        masked != AMOTION_EVENT_ACTION_POINTER_UP &&
+        masked != AMOTION_EVENT_ACTION_CANCEL) {
+        return 0;
+    }
     int32_t action_idx = (action & AMOTION_EVENT_ACTION_POINTER_INDEX_MASK) >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT;
     size_t count = AMotionEvent_getPointerCount(ev);
     if (count > BPN_MOBILE_MAX_TOUCHES) count = BPN_MOBILE_MAX_TOUCHES;
 
     for (size_t i = 0u; i < count; ++i) {
-        uint64_t pid = (uint64_t)(AMotionEvent_getPointerId(ev, i) + 1);
+        int32_t raw_id = AMotionEvent_getPointerId(ev, i);
+        uint64_t pid = raw_id >= 0 ? (uint64_t)raw_id : 0ULL;
         float x = AMotionEvent_getX(ev, i);
         float y = AMotionEvent_getY(ev, i);
         float pressure = AMotionEvent_getPressure(ev, i);

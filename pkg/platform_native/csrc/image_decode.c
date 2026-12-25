@@ -36,7 +36,7 @@ typedef struct PngMemReader {
 
 static void png_mem_read_cb(png_structp png_ptr, png_bytep out, size_t count) {
     PngMemReader *r = (PngMemReader *)png_get_io_ptr(png_ptr);
-    if (!r || r->pos + count > r->len) {
+    if (!r || r->pos > r->len || count > r->len - r->pos) {
         png_error(png_ptr, "unexpected EOF in PNG memory buffer");
         return;
     }
@@ -53,7 +53,11 @@ static uint64_t decode_png(const uint8_t *bytes, size_t len) {
         png_destroy_read_struct(&png, NULL, NULL);
         return 0;
     }
+    uint8_t * volatile rgba = NULL;
+    png_bytep * volatile rows = NULL;
     if (setjmp(png_jmpbuf(png))) {
+        free(rows);
+        free(rgba);
         png_destroy_read_struct(&png, &info, NULL);
         return 0;
     }
@@ -67,6 +71,11 @@ static uint64_t decode_png(const uint8_t *bytes, size_t len) {
     png_byte color_type = png_get_color_type(png, info);
     png_byte bit_depth = png_get_bit_depth(png, info);
 
+    if (w == 0u || h == 0u || (size_t)w > (SIZE_MAX / 4u) / (size_t)h) {
+        png_destroy_read_struct(&png, &info, NULL);
+        return 0;
+    }
+
     if (bit_depth == 16) png_set_strip_16(png);
     if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png);
     if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png);
@@ -78,10 +87,11 @@ static uint64_t decode_png(const uint8_t *bytes, size_t len) {
 
     png_read_update_info(png, info);
 
-    uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
-    png_bytep *rows = (png_bytep *)malloc((size_t)h * sizeof(png_bytep));
+    rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
+    rows = (png_bytep *)malloc((size_t)h * sizeof(png_bytep));
     if (!rgba || !rows) {
-        free(rgba); free(rows);
+        free(rows);
+        free(rgba);
         png_destroy_read_struct(&png, &info, NULL);
         return 0;
     }
@@ -90,6 +100,7 @@ static uint64_t decode_png(const uint8_t *bytes, size_t len) {
     }
     png_read_image(png, rows);
     free(rows);
+    rows = NULL;
     png_destroy_read_struct(&png, &info, NULL);
 
     BpnImage *img = (BpnImage *)calloc(1, sizeof(BpnImage));

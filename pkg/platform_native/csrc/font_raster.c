@@ -236,17 +236,50 @@ static uint64_t bpn_font_load_internal(const uint8_t *path_bytes, size_t path_le
             int bw = (int)g->bitmap.width;
             int bh = (int)g->bitmap.rows;
             int pitch = g->bitmap.pitch;
+            int abs_pitch = pitch >= 0 ? pitch : -pitch;
+            unsigned char pmode = g->bitmap.pixel_mode;
 
-            for (int by = 0; by < bh; ++by) {
-                int dy = gy + by;
-                if (dy < 2 || dy >= BPN_FONT_CELL_H - 2) continue;
-                const uint8_t *row_ptr = (pitch >= 0)
-                    ? (g->bitmap.buffer + by * pitch)
-                    : (g->bitmap.buffer + (bh - 1 - by) * (-pitch));
-                for (int bx = 0; bx < bw; ++bx) {
-                    int dx = gx + bx;
-                    if (dx < 2 || dx >= BPN_FONT_CELL_W - 2) continue;
-                    fg[dy][dx] = (float)row_ptr[bx] / 255.0f;
+            if (g->bitmap.buffer && bw > 0 && bh > 0 && abs_pitch > 0) {
+                for (int by = 0; by < bh; ++by) {
+                    int dy = gy + by;
+                    if (dy < 2 || dy >= BPN_FONT_CELL_H - 2) continue;
+                    const uint8_t *row_ptr = (pitch >= 0)
+                        ? (g->bitmap.buffer + (size_t)by * (size_t)abs_pitch)
+                        : (g->bitmap.buffer + (size_t)(bh - 1 - by) * (size_t)abs_pitch);
+                    for (int bx = 0; bx < bw; ++bx) {
+                        int dx = gx + bx;
+                        if (dx < 2 || dx >= BPN_FONT_CELL_W - 2) continue;
+                        float cov = 0.0f;
+                        if (pmode == FT_PIXEL_MODE_GRAY) {
+                            if (bx < abs_pitch) {
+                                float denom = (g->bitmap.num_grays > 1) ? (float)(g->bitmap.num_grays - 1) : 255.0f;
+                                cov = (float)row_ptr[bx] / denom;
+                            }
+                        } else if (pmode == FT_PIXEL_MODE_MONO) {
+                            int byte_idx = bx >> 3;
+                            if (byte_idx < abs_pitch) {
+                                cov = (row_ptr[byte_idx] & (uint8_t)(0x80u >> (bx & 7))) ? 1.0f : 0.0f;
+                            }
+                        } else if (pmode == FT_PIXEL_MODE_GRAY2) {
+                            int byte_idx = bx >> 2;
+                            if (byte_idx < abs_pitch) {
+                                uint8_t shift = (uint8_t)(6 - 2 * (bx & 3));
+                                cov = (float)((row_ptr[byte_idx] >> shift) & 3u) / 3.0f;
+                            }
+                        } else if (pmode == FT_PIXEL_MODE_GRAY4) {
+                            int byte_idx = bx >> 1;
+                            if (byte_idx < abs_pitch) {
+                                uint8_t shift = (uint8_t)(4 - 4 * (bx & 1));
+                                cov = (float)((row_ptr[byte_idx] >> shift) & 0xFu) / 15.0f;
+                            }
+                        } else if (pmode == FT_PIXEL_MODE_BGRA) {
+                            int byte_idx = bx * 4 + 3;
+                            if (byte_idx < abs_pitch) {
+                                cov = (float)row_ptr[byte_idx] / 255.0f;
+                            }
+                        }
+                        fg[dy][dx] = cov;
+                    }
                 }
             }
         }
@@ -416,6 +449,11 @@ uint32_t bpn_font_cols(uint64_t h) {
 uint32_t bpn_font_rows(uint64_t h) {
     BpnFont *f = (BpnFont *)(uintptr_t)h;
     return f ? f->rows : 0u;
+}
+
+uint32_t bpn_font_pixel_size(uint64_t h) {
+    BpnFont *f = (BpnFont *)(uintptr_t)h;
+    return f ? f->pixel_size : 0u;
 }
 
 float bpn_font_baseline_ratio(uint64_t h) {

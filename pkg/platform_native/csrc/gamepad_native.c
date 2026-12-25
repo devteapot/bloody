@@ -10,11 +10,15 @@
 #include <math.h>
 
 #ifdef __linux__
+#include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <errno.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
+#ifndef SYN_DROPPED
+#define SYN_DROPPED 3
+#endif
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -57,6 +61,10 @@ typedef struct BpnPadSlot {
     int has_rumble;
     int ff_id;
     int synthetic;
+    int has_analog_lt;
+    int has_analog_rt;
+    int use_cardinal_xy;
+    int sync_dropped;
     uint32_t buttons;
     float lx;
     float ly;
@@ -110,18 +118,32 @@ static float norm_trigger(int32_t raw, const BpnAxisCal *cal) {
     return v;
 }
 
+static float clamp_unit_finite(float v) {
+    if (!isfinite(v) || v <= 0.0f) return 0.0f;
+    if (v >= 1.0f) return 1.0f;
+    return v;
+}
+
 static void apply_evdev_event(BpnPadSlot *s, uint16_t type, uint16_t code, int32_t value) {
     if (type == 1u) {
         uint32_t bit = 0u;
         switch (code) {
             case 304: bit = BPN_PAD_SOUTH; break;
             case 305: bit = BPN_PAD_EAST; break;
-            case 307: bit = BPN_PAD_NORTH; break;
-            case 308: bit = BPN_PAD_WEST; break;
+            case 307:
+                bit = s->use_cardinal_xy ? BPN_PAD_NORTH : BPN_PAD_WEST;
+                break;
+            case 308:
+                bit = s->use_cardinal_xy ? BPN_PAD_WEST : BPN_PAD_NORTH;
+                break;
             case 310: bit = BPN_PAD_LB; break;
             case 311: bit = BPN_PAD_RB; break;
-            case 312: s->lt = value ? 1.0f : 0.0f; return;
-            case 313: s->rt = value ? 1.0f : 0.0f; return;
+            case 312:
+                if (!s->has_analog_lt) s->lt = value ? 1.0f : 0.0f;
+                return;
+            case 313:
+                if (!s->has_analog_rt) s->rt = value ? 1.0f : 0.0f;
+                return;
             case 314: bit = BPN_PAD_SELECT; break;
             case 315: bit = BPN_PAD_START; break;
             case 317: bit = BPN_PAD_LSTICK; break;
@@ -140,10 +162,10 @@ static void apply_evdev_event(BpnPadSlot *s, uint16_t type, uint16_t code, int32
         switch (code) {
             case 0: s->lx = norm_stick(value, &s->ax_lx); break;
             case 1: s->ly = norm_stick(value, &s->ax_ly); break;
-            case 2: s->lt = norm_trigger(value, &s->ax_lt); break;
+            case 2: s->has_analog_lt = 1; s->lt = norm_trigger(value, &s->ax_lt); break;
             case 3: s->rx = norm_stick(value, &s->ax_rx); break;
             case 4: s->ry = norm_stick(value, &s->ax_ry); break;
-            case 5: s->rt = norm_trigger(value, &s->ax_rt); break;
+            case 5: s->has_analog_rt = 1; s->rt = norm_trigger(value, &s->ax_rt); break;
             case 16:
                 s->buttons &= ~(BPN_PAD_DPAD_LEFT | BPN_PAD_DPAD_RIGHT);
                 if (value < 0) s->buttons |= BPN_PAD_DPAD_LEFT;
@@ -164,15 +186,81 @@ static int test_bit_u8(const uint8_t *arr, int bit) {
     return (arr[bit / 8] >> (bit % 8)) & 1;
 }
 
-static void query_axis(int fd, int abs_code, BpnAxisCal *out) {
+static int query_axis(int fd, int abs_code, BpnAxisCal *out) {
     struct input_absinfo info;
-    if (ioctl(fd, EVIOCGABS(abs_code), &info) == 0) {
+    memset(&info, 0, sizeof(info));
+    if (ioctl(fd, EVIOCGABS(abs_code), &info) == 0 && info.maximum > info.minimum) {
         out->min_v = info.minimum;
         out->max_v = info.maximum;
         out->flat = info.flat;
         out->valid = 1;
-    } else {
-        out->valid = 0;
+        return 1;
+    }
+    out->valid = 0;
+    return 0;
+}
+
+static int detect_cardinal_xy(int fd) {
+    struct input_id id;
+    memset(&id, 0, sizeof(id));
+    if (ioctl(fd, EVIOCGID, &id) == 0) {
+        /* Sony (hid-sony/hid-playstation), Nintendo (hid-nintendo), Google Stadia follow cardinal BTN_NORTH/BTN_WEST. */
+        if (id.vendor == 0x054cu || id.vendor == 0x057eu || id.vendor == 0x18d1u) {
+            return 1;
+        }
+    }
+    char name[128];
+    memset(name, 0, sizeof(name));
+    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1u), name) >= 0) {
+        if (strstr(name, "DualSense") || strstr(name, "DualShock") ||
+            strstr(name, "PLAYSTATION") || strstr(name, "Nintendo") ||
+            strstr(name, "Pro Controller") || strstr(name, "Joy-Con")) {
+            return 1;
+        }
+    }
+    /* Default to XInput/xpad convention: BTN_X (307) = WEST, BTN_Y (308) = NORTH. */
+    return 0;
+}
+
+static void resync_evdev_slot(BpnPadSlot *s) {
+    if (!s || s->fd < 0) return;
+    s->buttons = 0u;
+    if (!s->has_analog_lt) s->lt = 0.0f;
+    if (!s->has_analog_rt) s->rt = 0.0f;
+
+    uint8_t key_state[(KEY_MAX / 8) + 1];
+    memset(key_state, 0, sizeof(key_state));
+    if (ioctl(s->fd, EVIOCGKEY(sizeof(key_state)), key_state) >= 0) {
+        static const uint16_t k_codes[] = {
+            304u, 305u, 307u, 308u, 310u, 311u, 312u, 313u,
+            314u, 315u, 317u, 318u, 544u, 545u, 546u, 547u
+        };
+        for (size_t i = 0; i < sizeof(k_codes) / sizeof(k_codes[0]); ++i) {
+            uint16_t code = k_codes[i];
+            if (code <= KEY_MAX && test_bit_u8(key_state, code)) {
+                apply_evdev_event(s, EV_KEY, code, 1);
+            }
+        }
+    }
+
+    static const uint16_t a_codes[] = {
+        ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y
+    };
+    for (size_t i = 0; i < sizeof(a_codes) / sizeof(a_codes[0]); ++i) {
+        uint16_t code = a_codes[i];
+        if ((code == ABS_X && !s->ax_lx.valid) ||
+            (code == ABS_Y && !s->ax_ly.valid) ||
+            (code == ABS_Z && !s->ax_lt.valid) ||
+            (code == ABS_RX && !s->ax_rx.valid) ||
+            (code == ABS_RY && !s->ax_ry.valid) ||
+            (code == ABS_RZ && !s->ax_rt.valid)) {
+            continue;
+        }
+        struct input_absinfo info;
+        memset(&info, 0, sizeof(info));
+        if (ioctl(s->fd, EVIOCGABS(code), &info) == 0) {
+            apply_evdev_event(s, EV_ABS, code, info.value);
+        }
     }
 }
 
@@ -212,60 +300,78 @@ static void close_slot(BpnPadSlot *s) {
     s->ff_id = -1;
 }
 
-static void scan_evdev_devices(BpnGamepadMgr *m) {
-    for (int ev = 0; ev < 64; ev++) {
-        int already = 0;
-        int free_slot = -1;
-        for (int i = 0; i < BPN_MAX_PADS; i++) {
-            if (m->slots[i].fd >= 0 && m->slots[i].event_num == ev) {
-                already = 1;
-                break;
-            }
-            if (free_slot < 0 && !m->slots[i].connected && m->slots[i].fd < 0) {
-                free_slot = i;
-            }
+static void try_open_evdev_node(BpnGamepadMgr *m, int ev) {
+    int already = 0;
+    int free_slot = -1;
+    for (int i = 0; i < BPN_MAX_PADS; i++) {
+        if (m->slots[i].fd >= 0 && m->slots[i].event_num == ev) {
+            already = 1;
+            break;
         }
-        if (already || free_slot < 0) continue;
-
-        char path[64];
-        snprintf(path, sizeof(path), "/dev/input/event%d", ev);
-        int can_write = 1;
-        int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) {
-            can_write = 0;
-            fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (free_slot < 0 && !m->slots[i].connected && m->slots[i].fd < 0) {
+            free_slot = i;
         }
-        if (fd < 0) continue;
+    }
+    if (already || free_slot < 0) return;
 
-        if (!is_evdev_gamepad(fd)) {
-            close(fd);
-            continue;
-        }
+    char path[64];
+    snprintf(path, sizeof(path), "/dev/input/event%d", ev);
+    int can_write = 1;
+    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        can_write = 0;
+        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    }
+    if (fd < 0) return;
 
-        BpnPadSlot *s = &m->slots[free_slot];
-        memset(s, 0, sizeof(*s));
-        s->fd = fd;
-        s->event_num = ev;
-        s->connected = 1;
-        s->ff_id = -1;
+    if (!is_evdev_gamepad(fd)) {
+        close(fd);
+        return;
+    }
 
-        query_axis(fd, ABS_X, &s->ax_lx);
-        query_axis(fd, ABS_Y, &s->ax_ly);
-        query_axis(fd, ABS_RX, &s->ax_rx);
-        query_axis(fd, ABS_RY, &s->ax_ry);
-        query_axis(fd, ABS_Z, &s->ax_lt);
-        query_axis(fd, ABS_RZ, &s->ax_rt);
+    BpnPadSlot *s = &m->slots[free_slot];
+    memset(s, 0, sizeof(*s));
+    s->fd = fd;
+    s->event_num = ev;
+    s->connected = 1;
+    s->ff_id = -1;
+    s->use_cardinal_xy = detect_cardinal_xy(fd);
 
-        if (can_write) {
-            uint8_t ff_bits[(FF_MAX / 8) + 1];
-            memset(ff_bits, 0, sizeof(ff_bits));
-            if (ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ff_bits)), ff_bits) >= 0) {
-                if (test_bit_u8(ff_bits, FF_RUMBLE)) {
-                    s->has_rumble = 1;
-                }
+    query_axis(fd, ABS_X, &s->ax_lx);
+    query_axis(fd, ABS_Y, &s->ax_ly);
+    query_axis(fd, ABS_RX, &s->ax_rx);
+    query_axis(fd, ABS_RY, &s->ax_ry);
+    s->has_analog_lt = query_axis(fd, ABS_Z, &s->ax_lt);
+    s->has_analog_rt = query_axis(fd, ABS_RZ, &s->ax_rt);
+
+    if (can_write) {
+        uint8_t ff_bits[(FF_MAX / 8) + 1];
+        memset(ff_bits, 0, sizeof(ff_bits));
+        if (ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ff_bits)), ff_bits) >= 0) {
+            if (test_bit_u8(ff_bits, FF_RUMBLE)) {
+                s->has_rumble = 1;
             }
         }
     }
+
+    /* Populate initial axis/button state for already-held inputs at connect time. */
+    resync_evdev_slot(s);
+}
+
+static void scan_evdev_devices(BpnGamepadMgr *m) {
+    DIR *dir = opendir("/dev/input");
+    if (!dir) return;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "event", 5) != 0) continue;
+        const char *num_str = ent->d_name + 5;
+        if (num_str[0] < '0' || num_str[0] > '9') continue;
+        char *endp = NULL;
+        long ev = strtol(num_str, &endp, 10);
+        if (!endp || *endp != '\0' || ev < 0 || ev > 65535) continue;
+        try_open_evdev_node(m, (int)ev);
+    }
+    closedir(dir);
 }
 #endif
 
@@ -620,8 +726,23 @@ void bpn_pad_poll(uint64_t mgr_h) {
             if (n == 0) break;
             size_t count = (size_t)n / sizeof(struct input_event);
             for (size_t k = 0; k < count; k++) {
-                apply_evdev_event(s, evs[k].type, evs[k].code, evs[k].value);
+                if (evs[k].type == EV_SYN) {
+                    if (evs[k].code == SYN_DROPPED) {
+                        s->sync_dropped = 1;
+                    } else if (evs[k].code == SYN_REPORT && s->sync_dropped) {
+                        s->sync_dropped = 0;
+                        resync_evdev_slot(s);
+                    }
+                    continue;
+                }
+                if (!s->sync_dropped) {
+                    apply_evdev_event(s, evs[k].type, evs[k].code, evs[k].value);
+                }
             }
+        }
+        if (s->fd >= 0 && s->sync_dropped) {
+            s->sync_dropped = 0;
+            resync_evdev_slot(s);
         }
     }
 #elif defined(_WIN32)
@@ -666,10 +787,20 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
 #ifdef __linux__
     BpnPadSlot *s = &m->slots[slot];
     if (s->fd < 0 || !s->connected || !s->has_rumble) return 0u;
-    if (low_freq < 0.0f) low_freq = 0.0f;
-    if (low_freq > 1.0f) low_freq = 1.0f;
-    if (high_freq < 0.0f) high_freq = 0.0f;
-    if (high_freq > 1.0f) high_freq = 1.0f;
+    low_freq = clamp_unit_finite(low_freq);
+    high_freq = clamp_unit_finite(high_freq);
+
+    if (duration_ms == 0u || (low_freq <= 0.0f && high_freq <= 0.0f)) {
+        if (s->ff_id >= 0) {
+            struct input_event stop_ev;
+            memset(&stop_ev, 0, sizeof(stop_ev));
+            stop_ev.type = EV_FF;
+            stop_ev.code = (uint16_t)s->ff_id;
+            stop_ev.value = 0;
+            if (write(s->fd, &stop_ev, sizeof(stop_ev)) < 0) return 0u;
+        }
+        return 1u;
+    }
 
     struct ff_effect eff;
     memset(&eff, 0, sizeof(eff));
@@ -677,7 +808,7 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
     eff.id = (int16_t)s->ff_id;
     eff.u.rumble.strong_magnitude = (uint16_t)(low_freq * 65535.0f);
     eff.u.rumble.weak_magnitude = (uint16_t)(high_freq * 65535.0f);
-    eff.replay.length = (uint16_t)(duration_ms > 60000u ? 60000u : duration_ms);
+    eff.replay.length = (uint16_t)(duration_ms > 32767u ? 32767u : duration_ms);
     eff.replay.delay = 0;
 
     if (ioctl(s->fd, EVIOCSFF, &eff) < 0) return 0u;
@@ -693,10 +824,8 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
 #elif defined(_WIN32)
     BpnPadSlot *s = &m->slots[slot];
     if (!s->connected || s->synthetic) return 0u;
-    if (low_freq < 0.0f) low_freq = 0.0f;
-    if (low_freq > 1.0f) low_freq = 1.0f;
-    if (high_freq < 0.0f) high_freq = 0.0f;
-    if (high_freq > 1.0f) high_freq = 1.0f;
+    low_freq = clamp_unit_finite(low_freq);
+    high_freq = clamp_unit_finite(high_freq);
     XINPUT_VIBRATION vib;
     if (duration_ms == 0u || (low_freq <= 0.0f && high_freq <= 0.0f)) {
         vib.wLeftMotorSpeed = 0;
@@ -708,7 +837,7 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
     vib.wRightMotorSpeed = (WORD)(high_freq * 65535.0f);
     if (XInputSetState((DWORD)slot, &vib) == ERROR_SUCCESS) {
         s->rumble_active = 1;
-        s->rumble_end_tick = GetTickCount64() + (ULONGLONG)(duration_ms > 60000u ? 60000u : duration_ms);
+        s->rumble_end_tick = GetTickCount64() + (ULONGLONG)(duration_ms > 32767u ? 32767u : duration_ms);
         return 1u;
     }
     return 0u;
@@ -725,6 +854,10 @@ void bpn_pad_inject_evdev(uint64_t mgr_h, uint32_t slot, uint32_t connected, uin
     if (!connected) {
         s->connected = 0;
         s->synthetic = 0;
+        s->has_analog_lt = 0;
+        s->has_analog_rt = 0;
+        s->use_cardinal_xy = 0;
+        s->sync_dropped = 0;
         s->buttons = 0u;
         s->lx = s->ly = s->rx = s->ry = s->lt = s->rt = 0.0f;
         return;

@@ -3,12 +3,14 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define BPN_MAX_WINDOWS 8u
-#define BPN_TEXT_BUF_CAP 256u
-#define BPN_IME_BUF_CAP 256u
 #define BPN_MAX_TOUCHES 10u
+#define BPN_MAX_TOUCH_EVENTS 64u
+#define BPN_MAX_TEXT_BYTES (1024u * 1024u)
+#define BPN_MAX_CLIPBOARD_BYTES (64u * 1024u * 1024u)
 
 typedef struct BpnTouchPoint {
     uint32_t active;
@@ -18,6 +20,75 @@ typedef struct BpnTouchPoint {
     float pressure;
     uint32_t phase;
 } BpnTouchPoint;
+
+typedef struct BpnTouchEvent {
+    uint64_t id;
+    float x;
+    float y;
+    float pressure;
+    uint32_t phase;
+} BpnTouchEvent;
+
+static size_t bpnMacUtf8TrimLen(const uint8_t *buf, size_t len) {
+    if (!buf || len == 0u) return 0u;
+    size_t i = len;
+    size_t cont = 0u;
+    while (i > 0u && cont < 3u && (buf[i - 1u] & 0xC0u) == 0x80u) {
+        i--;
+        cont++;
+    }
+    if (i == 0u) return 0u;
+    uint8_t lead = buf[i - 1u];
+    size_t need = 1u;
+    if ((lead & 0x80u) == 0x00u) need = 1u;
+    else if ((lead & 0xE0u) == 0xC0u) need = 2u;
+    else if ((lead & 0xF0u) == 0xE0u) need = 3u;
+    else if ((lead & 0xF8u) == 0xF0u) need = 4u;
+    else return i - 1u;
+    if (len - (i - 1u) < need) return i - 1u;
+    return len;
+}
+
+static int bpnMacBufAppend(uint8_t **buf, uint32_t *len, uint32_t *cap, const uint8_t *src, size_t src_len, size_t max_bytes) {
+    if (!buf || !len || !cap || !src || src_len == 0u) return 0;
+    if ((size_t)(*len) > max_bytes || src_len > max_bytes - (size_t)(*len)) return 0;
+    size_t need = (size_t)(*len) + src_len;
+    if (need > (size_t)(*cap)) {
+        size_t new_cap = (*cap == 0u) ? 256u : (size_t)(*cap);
+        while (new_cap < need) {
+            if (new_cap >= max_bytes / 2u) {
+                new_cap = max_bytes;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        uint8_t *nb = (uint8_t *)realloc(*buf, new_cap);
+        if (!nb) return 0;
+        *buf = nb;
+        *cap = (uint32_t)new_cap;
+    }
+    memcpy((*buf) + (*len), src, src_len);
+    *len += (uint32_t)src_len;
+    return 1;
+}
+
+static int bpnMacBufSet(uint8_t **buf, uint32_t *len, uint32_t *cap, const uint8_t *src, size_t src_len, size_t max_bytes) {
+    if (!buf || !len || !cap) return 0;
+    *len = 0u;
+    if (!src || src_len == 0u) return 1;
+    return bpnMacBufAppend(buf, len, cap, src, src_len, max_bytes);
+}
+
+static uint32_t bpnMapNsTouchPhase(NSTouchPhase p) {
+    switch (p) {
+        case NSTouchPhaseBegan: return 0u;
+        case NSTouchPhaseMoved:
+        case NSTouchPhaseStationary: return 1u;
+        case NSTouchPhaseEnded: return 2u;
+        case NSTouchPhaseCancelled: return 3u;
+        default: return 1u;
+    }
+}
 
 @class BpnWindow;
 
@@ -187,18 +258,24 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
     float mouseX, mouseY, dx, dy, scroll, scrollX, scaleFactor;
     float pendingDx, pendingDy, pendingScroll, pendingScrollX;
     float pinchDelta, rotateDelta, pendingPinchDelta, pendingRotateDelta;
-    uint8_t textBuf[BPN_TEXT_BUF_CAP];
+    uint8_t *textBuf;
     uint32_t textLen;
-    uint8_t imePreeditBuf[BPN_IME_BUF_CAP];
+    uint32_t textCap;
+    uint8_t *imePreeditBuf;
     uint32_t imePreeditLen;
-    uint8_t imeCommitBuf[BPN_IME_BUF_CAP];
+    uint32_t imePreeditCap;
+    uint8_t *imeCommitBuf;
     uint32_t imeCommitLen;
+    uint32_t imeCommitCap;
     BpnTouchPoint touches[BPN_MAX_TOUCHES];
+    BpnTouchEvent touchEvents[BPN_MAX_TOUCH_EVENTS];
+    uint32_t touchEventCount;
     BOOL closed, resized, pendingResized, focused, grabbed, wantsGrab, cursorVisible, cursorHiddenByUs;
 }
 - (void)syncSize;
 - (void)syncCursorVisibility;
 - (void)grab:(BOOL)enable;
+- (void)appendText:(NSString *)chars;
 - (void)setImePreedit:(NSString *)str;
 - (void)appendImeCommit:(NSString *)str;
 - (void)upsertTouchId:(uint64_t)tid x:(float)x y:(float)y pressure:(float)p phase:(uint32_t)phase;
@@ -287,14 +364,25 @@ static NSString *bpnExtractString(id stringObj) {
 
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
     (void)replacementRange;
+    BOOL wasMarked = [self hasMarkedText];
     NSString *s = bpnExtractString(string);
     _markedRange = NSMakeRange(NSNotFound, 0);
     _selectedRange = NSMakeRange(0, 0);
     BpnWindow *win = bpnFindRegisteredWindow(self.window);
     if (win) {
         [win setImePreedit:nil];
-        if (s && s.length > 0) [win appendImeCommit:s];
+        if (s && s.length > 0) {
+            if (wasMarked) {
+                [win appendImeCommit:s];
+            } else {
+                [win appendText:s];
+            }
+        }
     }
+}
+
+- (void)doCommandBySelector:(SEL)selector {
+    (void)selector;
 }
 
 - (BOOL)hasMarkedText {
@@ -345,7 +433,7 @@ static NSString *bpnExtractString(id stringObj) {
     }
 }
 
-- (void)ingestTouchesFromEvent:(NSEvent *)event phase:(uint32_t)phase {
+- (void)ingestTouchesFromEvent:(NSEvent *)event {
     BpnWindow *win = bpnFindRegisteredWindow(self.window);
     if (!win) return;
     NSSet<NSTouch *> *touches = [event touchesMatchingPhase:NSTouchPhaseAny inView:self];
@@ -353,24 +441,25 @@ static NSString *bpnExtractString(id stringObj) {
         uint64_t tid = (uint64_t)[t.identity hash];
         if (tid == 0) tid = 1;
         NSPoint np = t.normalizedPosition;
+        uint32_t phase = bpnMapNsTouchPhase(t.phase);
         [win upsertTouchId:tid x:(float)np.x y:(float)np.y pressure:1.0f phase:phase];
     }
 }
 
 - (void)touchesBeganWithEvent:(NSEvent *)event {
-    [self ingestTouchesFromEvent:event phase:0u];
+    [self ingestTouchesFromEvent:event];
 }
 
 - (void)touchesMovedWithEvent:(NSEvent *)event {
-    [self ingestTouchesFromEvent:event phase:1u];
+    [self ingestTouchesFromEvent:event];
 }
 
 - (void)touchesEndedWithEvent:(NSEvent *)event {
-    [self ingestTouchesFromEvent:event phase:2u];
+    [self ingestTouchesFromEvent:event];
 }
 
 - (void)touchesCancelledWithEvent:(NSEvent *)event {
-    [self ingestTouchesFromEvent:event phase:3u];
+    [self ingestTouchesFromEvent:event];
 }
 @end
 
@@ -439,6 +528,18 @@ static NSString *bpnExtractString(id stringObj) {
     memset(pendingHidPressed, 0, sizeof(pendingHidPressed));
     [super resignKeyWindow];
 }
+- (void)dealloc {
+    free(textBuf);
+    free(imePreeditBuf);
+    free(imeCommitBuf);
+    textBuf = NULL;
+    imePreeditBuf = NULL;
+    imeCommitBuf = NULL;
+    textLen = textCap = 0u;
+    imePreeditLen = imePreeditCap = 0u;
+    imeCommitLen = imeCommitCap = 0u;
+    [super dealloc];
+}
 - (void)setImePreedit:(NSString *)str {
     if (!str || str.length == 0) {
         imePreeditLen = 0u;
@@ -450,27 +551,54 @@ static NSString *bpnExtractString(id stringObj) {
         return;
     }
     size_t ulen = strlen(utf8);
-    if (ulen > BPN_IME_BUF_CAP) ulen = BPN_IME_BUF_CAP;
-    memcpy(imePreeditBuf, utf8, ulen);
-    imePreeditLen = (uint32_t)ulen;
+    (void)bpnMacBufSet(&imePreeditBuf, &imePreeditLen, &imePreeditCap,
+                       (const uint8_t *)utf8, ulen, BPN_MAX_TEXT_BYTES);
 }
 - (void)appendImeCommit:(NSString *)str {
     if (!str || str.length == 0) return;
     const char *utf8 = str.UTF8String;
     if (!utf8) return;
     size_t ulen = strlen(utf8);
-    if (ulen > 0 && imeCommitLen + (uint32_t)ulen <= BPN_IME_BUF_CAP) {
-        memcpy(imeCommitBuf + imeCommitLen, utf8, ulen);
-        imeCommitLen += (uint32_t)ulen;
+    if (ulen > 0u) {
+        (void)bpnMacBufAppend(&imeCommitBuf, &imeCommitLen, &imeCommitCap,
+                              (const uint8_t *)utf8, ulen, BPN_MAX_TEXT_BYTES);
     }
 }
 - (void)upsertTouchId:(uint64_t)tid x:(float)x y:(float)y pressure:(float)p phase:(uint32_t)phase {
+    if (phase > 3u) phase = 3u;
+    int coalesced = 0;
+    if (phase == 1u) {
+        for (uint32_t i = touchEventCount; i > 0u; --i) {
+            if (touchEvents[i - 1u].id == tid) {
+                if (touchEvents[i - 1u].phase == 1u) {
+                    touchEvents[i - 1u].x = x;
+                    touchEvents[i - 1u].y = y;
+                    touchEvents[i - 1u].pressure = p;
+                    coalesced = 1;
+                }
+                break;
+            }
+        }
+    }
+    if (!coalesced && touchEventCount < BPN_MAX_TOUCH_EVENTS) {
+        BpnTouchEvent *ev = &touchEvents[touchEventCount++];
+        ev->id = tid;
+        ev->x = x;
+        ev->y = y;
+        ev->pressure = p;
+        ev->phase = phase;
+    }
+
     int slot = -1;
     for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
         if (touches[i].active && touches[i].id == tid) {
             slot = (int)i;
             break;
         }
+    }
+    if (phase >= 2u) {
+        if (slot >= 0) touches[slot].active = 0u;
+        return;
     }
     if (slot < 0) {
         for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
@@ -486,7 +614,7 @@ static NSString *bpnExtractString(id stringObj) {
     touches[slot].x = x;
     touches[slot].y = y;
     touches[slot].pressure = p;
-    touches[slot].phase = phase;
+    touches[slot].phase = 1u;
 }
 - (void)commitPendingFrame {
     pressed = pendingPressed;
@@ -508,19 +636,35 @@ static NSString *bpnExtractString(id stringObj) {
 }
 - (void)appendText:(NSString *)chars {
     if (!chars || chars.length == 0) return;
-    NSUInteger n = chars.length;
-    for (NSUInteger i = 0; i < n; i++) {
-        unichar ch = [chars characterAtIndex:i];
-        // Filter ASCII control characters and Apple private-use function keys (0xF700..0xF8FF).
-        if (ch < 0x20 || ch == 0x7F || (ch >= 0xF700 && ch <= 0xF8FF)) continue;
-        NSString *sub = [chars substringWithRange:NSMakeRange(i, 1)];
-        const char *utf8 = sub.UTF8String;
-        if (!utf8) continue;
-        size_t ulen = strlen(utf8);
-        if (ulen > 0 && textLen + (uint32_t)ulen <= BPN_TEXT_BUF_CAP) {
-            memcpy(textBuf + textLen, utf8, ulen);
-            textLen += (uint32_t)ulen;
+    const char *utf8 = chars.UTF8String;
+    if (!utf8) return;
+    const uint8_t *p = (const uint8_t *)utf8;
+    size_t len = strlen(utf8);
+    size_t i = 0u;
+    while (i < len) {
+        uint8_t c = p[i];
+        size_t clen = 1u;
+        uint32_t cp = c;
+        if ((c & 0x80u) == 0u) {
+            clen = 1u;
+            cp = c;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1u < len) {
+            clen = 2u;
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(p[i + 1u] & 0x3Fu);
+        } else if ((c & 0xF0u) == 0xE0u && i + 2u < len) {
+            clen = 3u;
+            cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(p[i + 1u] & 0x3Fu) << 6) |
+                 (uint32_t)(p[i + 2u] & 0x3Fu);
+        } else if ((c & 0xF8u) == 0xF0u && i + 3u < len) {
+            clen = 4u;
+            cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(p[i + 1u] & 0x3Fu) << 12) |
+                 ((uint32_t)(p[i + 2u] & 0x3Fu) << 6) | (uint32_t)(p[i + 3u] & 0x3Fu);
         }
+        // Filter ASCII control characters and Apple private-use function keys (U+F700..U+F8FF).
+        if (!(cp < 0x20u || cp == 0x7Fu || (cp >= 0xF700u && cp <= 0xF8FFu))) {
+            (void)bpnMacBufAppend(&textBuf, &textLen, &textCap, p + i, clen, BPN_MAX_TEXT_BYTES);
+        }
+        i += clen;
     }
 }
 - (void)sendEvent:(NSEvent *)event {
@@ -539,7 +683,6 @@ static NSString *bpnExtractString(id stringObj) {
             hidSetBit(hidKeys, hid);
             hidSetBit(pendingHidPressed, hid);
             if (!(event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand))) {
-                [self appendText:event.characters];
                 if ([self.contentView isKindOfClass:[BpnMetalView class]]) {
                     [(BpnMetalView *)self.contentView interpretKeyEvents:@[event]];
                 }
@@ -723,6 +866,7 @@ uint32_t bpn_window_poll(uint64_t handle) {
     BpnWindow *win = (BpnWindow *)handle;
     if (!win) return 0;
     @autoreleasepool {
+        win->touchEventCount = 0u;
         for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
             if (win->touches[i].active && win->touches[i].phase >= 2u) {
                 win->touches[i].active = 0u;
@@ -812,53 +956,77 @@ uint64_t bpn_window_hid_word(uint64_t h, uint32_t word_idx) {
     return win->hidKeys[word_idx] | win->hidPressed[word_idx];
 }
 
+uint32_t bpn_window_text_len(uint64_t h) {
+    BpnWindow *win = (BpnWindow *)h;
+    return win ? win->textLen : 0u;
+}
+
 uint32_t bpn_window_poll_text(uint64_t h, uint8_t *dst, size_t dst_len) {
     BpnWindow *win = (BpnWindow *)h;
-    if (!win || win->textLen == 0u) return 0u;
-    uint32_t n = win->textLen;
-    if (dst && dst_len > 0u) {
-        if ((size_t)n > dst_len) n = (uint32_t)dst_len;
-        memcpy(dst, win->textBuf, n);
-    } else {
-        n = 0u;
+    if (!win || !win->textBuf || win->textLen == 0u || !dst || dst_len == 0u) return 0u;
+    size_t n = (size_t)win->textLen;
+    if (n > dst_len) {
+        n = bpnMacUtf8TrimLen(win->textBuf, dst_len);
     }
-    win->textLen = 0u;
-    return n;
+    if (n > 0u) {
+        memcpy(dst, win->textBuf, n);
+        size_t rem = (size_t)win->textLen - n;
+        if (rem > 0u) memmove(win->textBuf, win->textBuf + n, rem);
+        win->textLen = (uint32_t)rem;
+    }
+    return (uint32_t)n;
+}
+
+uint32_t bpn_window_ime_preedit_len(uint64_t h) {
+    BpnWindow *win = (BpnWindow *)h;
+    return win ? win->imePreeditLen : 0u;
 }
 
 uint32_t bpn_window_poll_ime_preedit(uint64_t h, uint8_t *dst, size_t dst_len) {
     BpnWindow *win = (BpnWindow *)h;
-    if (!win || win->imePreeditLen == 0u) return 0u;
-    uint32_t n = win->imePreeditLen;
-    if (dst && dst_len > 0u) {
-        if ((size_t)n > dst_len) n = (uint32_t)dst_len;
-        memcpy(dst, win->imePreeditBuf, n);
-    } else {
-        n = 0u;
+    if (!win || !win->imePreeditBuf || win->imePreeditLen == 0u || !dst || dst_len == 0u) return 0u;
+    size_t n = (size_t)win->imePreeditLen;
+    if (n > dst_len) {
+        n = bpnMacUtf8TrimLen(win->imePreeditBuf, dst_len);
     }
-    return n;
+    if (n > 0u) memcpy(dst, win->imePreeditBuf, n);
+    return (uint32_t)n;
+}
+
+uint32_t bpn_window_ime_commit_len(uint64_t h) {
+    BpnWindow *win = (BpnWindow *)h;
+    return win ? win->imeCommitLen : 0u;
 }
 
 uint32_t bpn_window_poll_ime_commit(uint64_t h, uint8_t *dst, size_t dst_len) {
     BpnWindow *win = (BpnWindow *)h;
-    if (!win || win->imeCommitLen == 0u) return 0u;
-    uint32_t n = win->imeCommitLen;
-    if (dst && dst_len > 0u) {
-        if ((size_t)n > dst_len) n = (uint32_t)dst_len;
-        memcpy(dst, win->imeCommitBuf, n);
-    } else {
-        n = 0u;
+    if (!win || !win->imeCommitBuf || win->imeCommitLen == 0u || !dst || dst_len == 0u) return 0u;
+    size_t n = (size_t)win->imeCommitLen;
+    if (n > dst_len) {
+        n = bpnMacUtf8TrimLen(win->imeCommitBuf, dst_len);
     }
-    win->imeCommitLen = 0u;
-    return n;
+    if (n > 0u) {
+        memcpy(dst, win->imeCommitBuf, n);
+        size_t rem = (size_t)win->imeCommitLen - n;
+        if (rem > 0u) memmove(win->imeCommitBuf, win->imeCommitBuf + n, rem);
+        win->imeCommitLen = (uint32_t)rem;
+    }
+    return (uint32_t)n;
+}
+
+static int bpnMacTouchIdInEvents(const BpnWindow *win, uint64_t tid) {
+    for (uint32_t i = 0; i < win->touchEventCount; i++) {
+        if (win->touchEvents[i].id == tid) return 1;
+    }
+    return 0;
 }
 
 uint32_t bpn_window_touch_count(uint64_t h) {
     BpnWindow *win = (BpnWindow *)h;
     if (!win) return 0u;
-    uint32_t c = 0u;
+    uint32_t c = win->touchEventCount;
     for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
-        if (win->touches[i].active) c++;
+        if (win->touches[i].active && !bpnMacTouchIdInEvents(win, win->touches[i].id)) c++;
     }
     return c;
 }
@@ -866,15 +1034,26 @@ uint32_t bpn_window_touch_count(uint64_t h) {
 uint64_t bpn_window_touch_get(uint64_t h, uint32_t idx, float *out_data, size_t out_len) {
     BpnWindow *win = (BpnWindow *)h;
     if (!win) return 0ull;
-    uint32_t seen = 0u;
+    if (idx < win->touchEventCount) {
+        const BpnTouchEvent *ev = &win->touchEvents[idx];
+        if (out_data && out_len >= 4u) {
+            out_data[0] = ev->x;
+            out_data[1] = ev->y;
+            out_data[2] = ev->pressure;
+            out_data[3] = (float)ev->phase;
+        }
+        return ev->id;
+    }
+    uint32_t seen = win->touchEventCount;
     for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
         if (!win->touches[i].active) continue;
+        if (bpnMacTouchIdInEvents(win, win->touches[i].id)) continue;
         if (seen == idx) {
             if (out_data && out_len >= 4u) {
                 out_data[0] = win->touches[i].x;
                 out_data[1] = win->touches[i].y;
                 out_data[2] = win->touches[i].pressure;
-                out_data[3] = (float)win->touches[i].phase;
+                out_data[3] = 1.0f;
             }
             return win->touches[i].id;
         }
@@ -890,25 +1069,52 @@ uint32_t bpn_window_mouse_buttons(uint64_t h) {
     return win ? win->buttons | win->clicks : 0;
 }
 
-uint32_t bpn_clipboard_get(uint8_t *dst, size_t dst_len) {
-    if (!dst || dst_len == 0u) return 0u;
+static uint8_t *g_mac_clip_buf = NULL;
+static uint32_t g_mac_clip_len = 0u;
+static uint32_t g_mac_clip_cap = 0u;
+static int g_mac_clip_valid = 0;
+
+static void bpnMacClipboardRefresh(void) {
+    g_mac_clip_len = 0u;
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSString *s = [pb stringForType:NSPasteboardTypeString];
-        if (!s) return 0u;
+        if (!s) return;
         const char *utf8 = s.UTF8String;
-        if (!utf8) return 0u;
-        size_t len = strlen(utf8);
-        if (len > dst_len) len = dst_len;
-        memcpy(dst, utf8, len);
-        return (uint32_t)len;
+        if (!utf8) return;
+        (void)bpnMacBufSet(&g_mac_clip_buf, &g_mac_clip_len, &g_mac_clip_cap,
+                           (const uint8_t *)utf8, strlen(utf8), BPN_MAX_CLIPBOARD_BYTES);
     }
 }
 
+uint32_t bpn_clipboard_len(void) {
+    bpnMacClipboardRefresh();
+    g_mac_clip_valid = 1;
+    return g_mac_clip_len;
+}
+
+uint32_t bpn_clipboard_get(uint8_t *dst, size_t dst_len) {
+    if (!dst || dst_len == 0u) return 0u;
+    if (!g_mac_clip_valid) {
+        bpnMacClipboardRefresh();
+    }
+    g_mac_clip_valid = 0;
+    if (!g_mac_clip_buf || g_mac_clip_len == 0u) return 0u;
+    size_t len = (size_t)g_mac_clip_len;
+    if (len > dst_len) {
+        len = bpnMacUtf8TrimLen(g_mac_clip_buf, dst_len);
+    }
+    if (len > 0u) memcpy(dst, g_mac_clip_buf, len);
+    return (uint32_t)len;
+}
+
 uint32_t bpn_clipboard_set(const uint8_t *src, size_t src_len) {
-    if (!src) return 0u;
+    if (!src && src_len > 0u) return 0u;
+    g_mac_clip_valid = 0;
     @autoreleasepool {
-        NSString *s = [[[NSString alloc] initWithBytes:src length:src_len encoding:NSUTF8StringEncoding] autorelease];
+        NSString *s = [[[NSString alloc] initWithBytes:(src ? src : (const uint8_t *)"")
+                                                length:src_len
+                                              encoding:NSUTF8StringEncoding] autorelease];
         if (!s) return 0u;
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
