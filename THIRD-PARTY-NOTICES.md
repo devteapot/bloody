@@ -19,7 +19,13 @@ This repository incorporates adapted code from the following third-party project
   - `src/stage/shape/merge.blood`
   - `src/verify/picture/golden.blood` (tile-statistics fingerprint algorithm)
   - `src/verify/picture/flicker_qa.blood` (`check_pops_rgba8` 3-frame pop detector)
-- Destination in this repository: `pkg/path2d/`, `pkg/image_verify/`
+  - `src/sim/fracture/cleave3d.blood` (`Cleave3D.box`, `prism`, `clip` convex clipping)
+  - `src/scene/camera/crane3d.blood` (camera framing and constant-magnification `ride` math)
+  - `src/scene/ies.blood` (IES LM-63 photometric light profile parser and sampler)
+  - `src/character/mesh/bvh.blood` (BVH motion-capture hierarchy and motion parser)
+  - `src/geometry/mesh/surface_pin.blood` (nearest-triangle barycentric surface projection)
+  - `src/geometry/io/obj3d.blood` (bounded geometry-only Wavefront OBJ parser)
+- Destination in this repository: `pkg/path2d/`, `pkg/image_verify/`, `pkg/modeler/fracture.blood`, `pkg/camera/framing.blood`, `pkg/assets/ies.blood`, `pkg/assets/obj.blood`, `pkg/anim/bvh.blood`, `pkg/anim/surface_attach.blood`
 
 ```text
 MIT License
