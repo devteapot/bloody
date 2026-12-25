@@ -14,8 +14,11 @@ pub struct modeler.ResolvedContact {
 	pub anchors: Vec<spatial.Vec3> = []
 	pub floor_y_m: f32
 	pub flat_foot: bool
+	pub lock_yaw: bool = true
 	pub lock: bool
 	pub ik_tip_bone: i32
+	pub pole: Option<spatial.Vec3> = .None
+	pub ramp_frames: Option<f32> = .None
 }
 
 pub struct modeler.EvaluatedClipMeta {
@@ -30,6 +33,8 @@ pub struct modeler.EvaluatedRig {
 	pub consolidate_rigid: bool = false
 	pub skin_voxel: f32 = 0.0f32
 	pub piston_drivers: Vec<modeler.ResolvedPistonDriver> = []
+	pub joint_drivers: Vec<modeler.ResolvedJointDriver> = []
+	pub driven_bones: Set<u64> = Set.new<u64>()
 	pub bone_to_node: Vec<u32> = []
 	pub node_to_bone: Vec<i32> = []
 	pub skin_joint_to_bone: Vec<u32> = []
@@ -62,6 +67,8 @@ pub struct modeler.SkinnedPart {
 	pub material_idx: u32
 	pub joints: Vec<assets.JointIndices4> = []
 	pub weights: Vec<spatial.Vec4> = []
+	/// Index in EvaluatedMesh.source_positions for each vertex in `mesh.vertices`.
+	pub source_vertex_ids: Vec<u32> = []
 }
 
 pub struct modeler.PoseFrame {
@@ -81,16 +88,17 @@ pub struct modeler.Fitting {
 	pub local: spatial.Mat4
 }
 
-pub struct modeler.ResolvedHoseDriver {
-	pub start: modeler.Fitting
-	pub end: modeler.Fitting
-	pub start_tangent: spatial.Vec3
-	pub end_tangent: spatial.Vec3
-	pub helpers: Vec<u32> = []
-	pub helper_anchors: Vec<f32>
-	pub rest_frames: Vec<anim.BoneTransform> = []
-	/// Length that the hose keeps in every pose. Zero gives the default curve.
-	pub length: f32 = 0.0f32
+@derive(Copy)
+pub struct modeler.ResolvedDriverTerm {
+	pub source_bone: u32
+	pub ratio: f32
+}
+
+pub struct modeler.ResolvedJointDriver {
+	pub joint_bone: u32
+	pub terms: Vec<modeler.ResolvedDriverTerm> = []
+	/// Offset in radians (hinge) or meters (slide).
+	pub offset: f32 = 0.0f32
 }
 
 pub struct modeler.ResolvedPistonDriver {
@@ -222,36 +230,6 @@ priv fn collect_bones(sc: modeler.EvaluatedScene, root: str, mut rig: modeler.Ev
 	}
 }
 
-priv fn resolve_hose(sc: modeler.EvaluatedScene, h: modeler.HoseDriverSpec, mut rig: modeler.EvaluatedRig) {
-	let .Some(a) = modeler.resolve_fitting(sc, h.start_node) else {
-		rig.issues.push(modeler.rig_error("hose_driver", "Missing fitting ${h.start_node}"))
-		return ()
-	}
-	let .Some(b) = modeler.resolve_fitting(sc, h.end_node) else {
-		rig.issues.push(modeler.rig_error("hose_driver", "Missing fitting ${h.end_node}"))
-		return ()
-	}
-	if h.helpers.len() != h.helper_anchors.len() || h.helpers.is_empty() || h.start_tangent.len_sq() == 0.0f32 || h.end_tangent.len_sq() == 0.0f32 {
-		rig.issues.push(modeler.rig_error("hose_driver", "Supply two tangents and one anchor per helper on ${h.start_node}"))
-		return ()
-	}
-	let driver = modeler.ResolvedHoseDriver { start: a, end: b, start_tangent: h.start_tangent, end_tangent: h.end_tangent, helper_anchors: h.helper_anchors.clone() }
-	for i in 0..h.helpers.len() {
-		let bone = rig.bone(h.helpers[i])
-		let t = h.helper_anchors[i]
-		if bone < 0i32 || t < 0.0f32 || t > 1.0f32 || (i > 0u64 && t <= h.helper_anchors[i - 1u64]) {
-			rig.issues.push(modeler.rig_error("hose_driver", "Invalid helper ${h.helpers[i]} or anchor ${t}"))
-			return ()
-		}
-		driver.helpers.push(bone.to_u32())
-	}
-	let start = rig.rest_world[a.node_idx.to_u64()].mul(a.local)
-	let end = rig.rest_world[b.node_idx.to_u64()].mul(b.local)
-	driver.length = curve_length(hose_curve(driver, start, end, 1.0f32)) * (1.0f32 + std.f32.max(h.slack, 0.0f32))
-	driver.rest_frames = modeler.hose_frames(driver, start, end)
-	rig.hose_drivers.push(move driver)
-}
-
 priv fn resolve_piston(sc: modeler.EvaluatedScene, p: modeler.PistonDriverSpec, mut rig: modeler.EvaluatedRig) {
 	let sleeve = rig.bone(p.sleeve_bone)
 	let rod = rig.bone(p.rod_bone)
@@ -284,88 +262,50 @@ priv fn origin(m: spatial.Mat4) -> spatial.Vec3 {
 	spatial.Vec3.new(m.m[12], m.m[13], m.m[14])
 }
 
-@derive(Copy)
-priv struct Centerline {
-	pub a: spatial.Vec3
-	pub delta: spatial.Vec3
-	pub m0: spatial.Vec3
-	pub m1: spatial.Vec3
-}
-
-priv fn hermite(c: Centerline, t: f32) -> (spatial.Vec3, spatial.Vec3) {
-	let u = 1.0f32 - t
-	let point = c.a.add(c.delta.scale(t*t*(3.0f32 - 2.0f32*t))).add(c.m0.scale(t*u*u)).sub(c.m1.scale(t*t*u))
-	let tangent = c.delta.scale(6.0f32*t*u).add(c.m0.scale(u*(1.0f32 - 3.0f32*t))).add(c.m1.scale(t*(3.0f32*t - 2.0f32)))
-	(point, tangent.normalize())
-}
-
-priv fn hose_curve(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4, pull: f32) -> Centerline {
-	let delta = origin(end).sub(origin(start))
-	let d = delta.len()*pull
-	Centerline {
-		a: origin(start), delta: delta,
-		m0: modeler.xform_dir(start, h.start_tangent).normalize().scale(d),
-		m1: modeler.xform_dir(end, h.end_tangent).normalize().scale(d),
-	}
-}
-
-priv fn curve_length(c: Centerline) -> f32 {
-	let sum = 0.0f32
-	let prev = c.a
-	for k in 1..65u64 {
-		let (point, _) = hermite(c, k.to_f32() / 64.0f32)
-		sum += point.sub(prev).len()
-		prev = point
-	}
-	sum
-}
-
-priv fn fitted_curve(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Centerline {
-	if h.length <= 0.0f32 { return hose_curve(h, start, end, 1.0f32) }
-	let lo = 0.4f32
-	let c = hose_curve(h, start, end, 1.0f32)
-	let along = std.f32.max(c.m0.dot(c.delta), c.m1.dot(c.delta)) / std.f32.max(c.delta.len_sq(), 0.000000001f32)
-	let hi = 2.5f32 / std.f32.max(along, 0.4f32)
-	if curve_length(hose_curve(h, start, end, lo)) >= h.length { return hose_curve(h, start, end, lo) }
-	for _ in 0..16u64 {
-		let mid = (lo+hi)*0.5f32
-		if curve_length(hose_curve(h, start, end, mid)) < h.length { lo = mid } else { hi = mid }
-	}
-	hose_curve(h, start, end, hi)
-}
-
-/// Invert normalized arc length on a sampled polyline, then evaluate the cubic
-/// and its derivative at each anchor. Transport the fitting frame without roll.
-pub fn modeler.hose_frames(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Vec<anim.BoneTransform> {
-	let c = fitted_curve(h, start, end)
-	let lengths: Vec<f32> = [0.0f32]
-	let prev = c.a
-	for k in 1..65u64 {
-		let (point, _) = hermite(c, k.to_f32() / 64.0f32)
-		lengths.push(lengths[k - 1u64] + point.sub(prev).len())
-		prev = point
-	}
-	let result: Vec<anim.BoneTransform> = []
-	let rot = spatial.Quat.from_mat4(start)
-	let tangent = c.m0.normalize()
-	let k = 1u64
-	for anchor in h.helper_anchors {
-		let distance = anchor * lengths[64]
-		while k < 64u64 && lengths[k] < distance {
-			let (_, next) = hermite(c, k.to_f32() / 64.0f32)
-			rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
-			tangent = next
-			k += 1u64
+/// Evaluates linear joint coupling drivers in topological order using unwrapped scalar values
+/// (radians for hinges, meters for slides) and writes the resulting local bone transforms.
+pub fn modeler.apply_joint_drivers_unwrapped(
+	rig: modeler.EvaluatedRig,
+	mut scalars: Vec<f32>,
+	mut local: Vec<anim.BoneTransform>,
+) {
+	if rig.joint_drivers.is_empty() { return () }
+	for d in rig.joint_drivers {
+		let dst = d.joint_bone.to_u64()
+		let val = d.offset
+		for term in d.terms {
+			let src = term.source_bone.to_u64()
+			if src < scalars.len() { val += term.ratio * scalars[src] }
 		}
-		let lo = lengths[k - 1u64]
-		let fraction = (distance - lo) / std.f32.max(lengths[k] - lo, 0.000000001f32)
-		let (point, next) = hermite(c, (k.to_f32() - 1.0f32 + fraction) / 64.0f32)
-		let frame = anim.BoneTransform.identity()
-		frame.pos = point
-		frame.rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
-		result.push(frame)
+		if dst < scalars.len() { scalars[dst] = val }
+		let limit = rig.limits[dst]
+		let rest = rig.skeleton.rest_poses[dst]
+		if limit.kind == 1u32 {
+			local[dst].rot = rest.rot.mul(spatial.Quat.from_axis_angle(limit.axis, val)).normalize()
+		} else if limit.kind == 3u32 {
+			let dir = rest.rot.rotate_vec3(limit.axis)
+			local[dst].pos = rest.pos.add(dir.scale(val))
+		}
 	}
-	result
+}
+
+/// Evaluates linear joint coupling drivers from local bone transforms (for poses and sweeps).
+pub fn modeler.apply_joint_drivers(rig: modeler.EvaluatedRig, mut local: Vec<anim.BoneTransform>) {
+	if rig.joint_drivers.is_empty() { return () }
+	let scalars: Vec<f32> = []
+	for b in 0..rig.limits.len() {
+		let limit = rig.limits[b]
+		let rest = rig.skeleton.rest_poses[b]
+		if limit.kind == 1u32 {
+			scalars.push(anim.hinge_angle(rest.rot.inverse().mul(local[b].rot), limit.axis))
+		} else if limit.kind == 3u32 {
+			let dir = rest.rot.rotate_vec3(limit.axis)
+			scalars.push(local[b].pos.sub(rest.pos).dot(dir))
+		} else {
+			scalars.push(0.0f32)
+		}
+	}
+	modeler.apply_joint_drivers_unwrapped(rig, mut scalars, mut local)
 }
 
 priv fn aim_at(m: spatial.Mat4, axis: spatial.Vec3, target: spatial.Vec3) -> spatial.Mat4 {
@@ -511,8 +451,10 @@ priv fn drive_bones(rig: modeler.EvaluatedRig, local: [anim.BoneTransform], mut 
 }
 
 pub fn modeler.pose_frame(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, local: [anim.BoneTransform]) -> modeler.PoseFrame {
-	let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local)
-	if !rig.hose_drivers.is_empty() || !rig.piston_drivers.is_empty() { drive_bones(rig, local, mut world) }
+	let posed = local.to_vec()
+	if !rig.joint_drivers.is_empty() { modeler.apply_joint_drivers(rig, mut posed) }
+	let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), posed.view_of())
+	if !rig.hose_drivers.is_empty() || !rig.piston_drivers.is_empty() { drive_bones(rig, posed.view_of(), mut world) }
 	modeler.frame_from_world(sc, rig, move world)
 }
 

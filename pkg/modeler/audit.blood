@@ -25,7 +25,41 @@ pub struct modeler.MeshHealthIssue {
 	pub non_finite_verts: u32
 	pub degenerate_tris: u32
 	pub open_boundary_edges: u32
+	pub non_manifold_edges: u32 = 0u32
+	pub inconsistent_winding_edges: u32 = 0u32
+	pub inverted_volume: bool = false
+	pub island_count: u32 = 1u32
 	pub empty_mesh: bool
+}
+
+/// Returns the model bounding-box diagonal in meters (0 if scene has no bounds).
+pub fn modeler.scene_diagonal_m(sc: modeler.EvaluatedScene) -> f32 {
+	if !sc.has_bounds { return 0.0f32 }
+	let dx = (sc.scene_bounds.max_x - sc.scene_bounds.min_x).to_f32()
+	let dy = (sc.scene_bounds.max_y - sc.scene_bounds.min_y).to_f32()
+	let dz = (sc.scene_bounds.max_z - sc.scene_bounds.min_z).to_f32()
+	std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+}
+
+/// Effective rest penetration limit in meters: explicit `audit.max_penetration` (scaled),
+/// or `min(5 mm, 1% of model diagonal)` when omitted.
+pub fn modeler.effective_max_penetration_m(sc: modeler.EvaluatedScene) -> f32 {
+	if sc.audit_expectation.max_penetration is .Some(v) {
+		return std.f32.max(v * sc.unit_scale, 0.00001f32)
+	}
+	let diag = modeler.scene_diagonal_m(sc)
+	let auto_m = if diag > 0.0f32 { std.f32.min(0.005f32, diag * 0.01f32) } else { 0.005f32 }
+	std.f32.max(auto_m, 0.00001f32)
+}
+
+/// Effective pose sweep delta penetration limit in mm: explicit `sweep.max_delta_penetration_mm`,
+/// or `min(5 mm, 1% of model diagonal)` when omitted.
+pub fn modeler.effective_sweep_delta_mm(sc: modeler.EvaluatedScene) -> f32 {
+	if sc.audit_expectation.sweep.max_delta_penetration_mm is .Some(v) {
+		return std.f32.max(v, 0.0f32)
+	}
+	let diag_mm = modeler.scene_diagonal_m(sc) * 1000.0f32
+	if diag_mm > 0.0f32 { std.f32.min(5.0f32, diag_mm * 0.01f32) } else { 5.0f32 }
 }
 
 @derive(ecs.CanonicalEq, std.Show, std.Json)
@@ -1271,7 +1305,7 @@ priv fn query_node_pair(
 	slot_a: u64,
 	slot_b: u64,
 	cutoff: f32,
-	stop_below: f32,
+	pierce_only: bool,
 	need_depth: bool,
 	mesh_indices: Vec<MeshTriIndex>,
 	node_mesh_ids: Vec<u64>,
@@ -1352,7 +1386,7 @@ priv fn query_node_pair(
 			if pierce {
 				any_pierce = true
 				min_dist = 0.0f32
-				if stop_below > 0.0f32 {
+				if pierce_only {
 					return PairMeasure {
 						min_distance: 0.0f32,
 						kind: MEASURE_UPPER_BOUND,
@@ -1372,18 +1406,6 @@ priv fn query_node_pair(
 			}
 			if dist < min_dist {
 				min_dist = dist
-				if stop_below > 0.0f32 && min_dist < stop_below {
-					return PairMeasure {
-						min_distance: min_dist,
-						kind: MEASURE_UPPER_BOUND,
-						pierce: false,
-						depth: 0.0f32,
-						depth_known: true,
-						axis: zero_v,
-						coplanar_count: coplanar_count,
-						coplanar_area_m2: coplanar_area_m2,
-					}
-				}
 			}
 		}
 	}
@@ -1427,7 +1449,7 @@ priv fn pair_query(
 	set_a: Vec<u64>,
 	set_b: Vec<u64>,
 	cutoff: f32,
-	stop_below: f32,
+	pierce_only: bool,
 	need_depth: bool,
 	mesh_indices: Vec<MeshTriIndex>,
 	node_mesh_ids: Vec<u64>,
@@ -1457,7 +1479,7 @@ priv fn pair_query(
 				continue
 			}
 			let m = query_node_pair(
-				sa, sb, cutoff, stop_below, need_depth,
+				sa, sb, cutoff, pierce_only, need_depth,
 				mesh_indices, node_mesh_ids, node_world_mats, node_inv_mats, node_singular, node_bounds,
 			)
 			if m.kind == MEASURE_EXACT {
@@ -1482,12 +1504,11 @@ priv fn pair_query(
 			}
 			cop_total += m.coplanar_count
 			cop_area_total = cop_area_total + m.coplanar_area_m2
-			if stop_below > 0.0f32 && (any_pierce || m.min_distance < stop_below) {
-				let ret_dist = if any_pierce { 0.0f32 } else { m.min_distance }
+			if pierce_only && any_pierce {
 				return PairMeasure {
-					min_distance: ret_dist,
+					min_distance: 0.0f32,
 					kind: MEASURE_UPPER_BOUND,
-					pierce: any_pierce,
+					pierce: true,
 					depth: max_depth,
 					depth_known: depth_known,
 					axis: max_axis,
@@ -1762,7 +1783,7 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 	}
 	let floor_tol = std.f32.max(exp.floor_tol * scale, 0.0001f32)
 	let contact_tol = std.f32.max(exp.contact_tolerance * scale, 0.00001f32)
-	let max_pen = std.f32.max(exp.max_penetration * scale, 0.00001f32)
+	let max_pen = modeler.effective_max_penetration_m(sc)
 	let coplanar_min_area = std.f32.max(exp.coplanar_min_area, 0.0f32)
 	let target_h = exp.target_height * scale
 	let height_tol = std.f32.max(exp.height_tol * scale, 0.001f32)
@@ -1863,7 +1884,7 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 				continue
 			}
 			let res = query_node_pair(
-				a, b, contact_tol, 0.0f32, true,
+				a, b, contact_tol, false, true,
 				mesh_indices, node_mesh_ids, node_world_mats, node_inv_mats, node_singular, node_bounds,
 			)
 			let cop_area_mm2 = res.coplanar_area_m2 * 1_000_000.0f32
@@ -2030,7 +2051,7 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 			let pa = modeler.xform_point(node_world_mats[a], idx_a.tris[0u64].a)
 			let pb = modeler.xform_point(node_world_mats[b], idx_b.tris[0u64].a)
 			let res = query_node_pair(
-				a, b, std.f32.min(gap, pa.sub(pb).len()), 0.0f32, false,
+				a, b, std.f32.min(gap, pa.sub(pb).len()), false, false,
 				mesh_indices, node_mesh_ids, node_world_mats, node_inv_mats, node_singular, node_bounds,
 			)
 			if res.kind == MEASURE_EXACT && res.min_distance < gap {
@@ -2107,7 +2128,7 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 		if pe.kind == "contact" {
 			let max_gap = if pe.distance > 0.0f32 { pe.distance * scale } else { contact_tol }
 			let m = pair_query(
-				set_a, set_b, max_gap, 0.0f32, false,
+				set_a, set_b, max_gap, false, false,
 				mesh_indices, node_mesh_ids, node_world_mats, node_inv_mats, node_singular, node_bounds,
 			)
 			let ok = m.pierce || (m.kind == MEASURE_EXACT && m.min_distance <= max_gap)
@@ -2129,7 +2150,7 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 		} else if pe.kind == "clearance" {
 			let min_gap = std.f32.max(pe.distance * scale, 0.0f32)
 			let m = pair_query(
-				set_a, set_b, min_gap, 0.0f32, false,
+				set_a, set_b, min_gap, false, false,
 				mesh_indices, node_mesh_ids, node_world_mats, node_inv_mats, node_singular, node_bounds,
 			)
 			let buried = pair_is_enclosed(
@@ -2164,7 +2185,7 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 			}
 			let max_d = pe.distance * scale
 			let m = pair_query(
-				set_a, set_b, contact_tol, 0.0f32, true,
+				set_a, set_b, contact_tol, false, true,
 				mesh_indices, node_mesh_ids, node_world_mats, node_inv_mats, node_singular, node_bounds,
 			)
 			let ok = max_d > 0.0f32 && (!m.depth_known || m.depth <= max_d)

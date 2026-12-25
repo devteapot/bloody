@@ -1,0 +1,141 @@
+namespace modeler;
+
+pub struct modeler.ResolvedHoseDriver {
+	pub start: modeler.Fitting
+	pub end: modeler.Fitting
+	pub start_tangent: spatial.Vec3
+	pub end_tangent: spatial.Vec3
+	pub helpers: Vec<u32> = []
+	pub helper_anchors: Vec<f32>
+	pub rest_frames: Vec<anim.BoneTransform> = []
+	/// Length that the hose keeps in every pose. Zero gives the default curve.
+	pub length: f32 = 0.0f32
+	pub bow: Option<spatial.Vec3> = .None
+	/// Bow direction stored in start fitting local frame at rest.
+	pub rest_bow: spatial.Vec3 = spatial.Vec3 {}
+	/// Rest chord direction stored in start fitting local frame for coincident-end fallback.
+	pub rest_chord: spatial.Vec3 = spatial.Vec3 {}
+	/// Signed twist angle at t = 1 in rest pose so rest twist delta is zero.
+	pub rest_twist: f32 = 0.0f32
+}
+
+priv fn resolve_hose(sc: modeler.EvaluatedScene, h: modeler.HoseDriverSpec, mut rig: modeler.EvaluatedRig) {
+	let .Some(a) = modeler.resolve_fitting(sc, h.start_node) else {
+		rig.issues.push(modeler.rig_error("hose_driver", "Missing fitting ${h.start_node}"))
+		return ()
+	}
+	let .Some(b) = modeler.resolve_fitting(sc, h.end_node) else {
+		rig.issues.push(modeler.rig_error("hose_driver", "Missing fitting ${h.end_node}"))
+		return ()
+	}
+	if h.helpers.len() != h.helper_anchors.len() || h.helpers.is_empty() || h.start_tangent.len_sq() == 0.0f32 || h.end_tangent.len_sq() == 0.0f32 {
+		rig.issues.push(modeler.rig_error("hose_driver", "Supply two tangents and one anchor per helper on ${h.start_node}"))
+		return ()
+	}
+	let driver = modeler.ResolvedHoseDriver {
+		start: a,
+		end: b,
+		start_tangent: h.start_tangent,
+		end_tangent: h.end_tangent,
+		helper_anchors: h.helper_anchors.clone(),
+		bow: h.bow,
+	}
+	for i in 0..h.helpers.len() {
+		let bone = rig.bone(h.helpers[i])
+		let t = h.helper_anchors[i]
+		if bone < 0i32 || t < 0.0f32 || t > 1.0f32 || (i > 0u64 && t <= h.helper_anchors[i - 1u64]) {
+			rig.issues.push(modeler.rig_error("hose_driver", "Invalid helper ${h.helpers[i]} or anchor ${t}"))
+			return ()
+		}
+		driver.helpers.push(bone.to_u32())
+	}
+	let start = rig.rest_world[a.node_idx.to_u64()].mul(a.local)
+	let end = rig.rest_world[b.node_idx.to_u64()].mul(b.local)
+	driver.length = curve_length(hose_curve(driver, start, end, 1.0f32)) * (1.0f32 + std.f32.max(h.slack, 0.0f32))
+	driver.rest_frames = modeler.hose_frames(driver, start, end)
+	rig.hose_drivers.push(move driver)
+}
+
+@derive(Copy)
+priv struct Centerline {
+	pub a: spatial.Vec3
+	pub delta: spatial.Vec3
+	pub m0: spatial.Vec3
+	pub m1: spatial.Vec3
+}
+
+priv fn hermite(c: Centerline, t: f32) -> (spatial.Vec3, spatial.Vec3) {
+	let u = 1.0f32 - t
+	let point = c.a.add(c.delta.scale(t*t*(3.0f32 - 2.0f32*t))).add(c.m0.scale(t*u*u)).sub(c.m1.scale(t*t*u))
+	let tangent = c.delta.scale(6.0f32*t*u).add(c.m0.scale(u*(1.0f32 - 3.0f32*t))).add(c.m1.scale(t*(3.0f32*t - 2.0f32)))
+	(point, tangent.unit())
+}
+
+priv fn hose_curve(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4, pull: f32) -> Centerline {
+	let delta = origin(end).sub(origin(start))
+	let d = delta.len()*pull
+	Centerline {
+		a: origin(start), delta: delta,
+		m0: modeler.xform_dir(start, h.start_tangent).unit().scale(d),
+		m1: modeler.xform_dir(end, h.end_tangent).unit().scale(d),
+	}
+}
+
+priv fn curve_length(c: Centerline) -> f32 {
+	let sum = 0.0f32
+	let prev = c.a
+	for k in 1..65u64 {
+		let (point, _) = hermite(c, k.to_f32() / 64.0f32)
+		sum += point.sub(prev).len()
+		prev = point
+	}
+	sum
+}
+
+priv fn fitted_curve(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Centerline {
+	if h.length <= 0.0f32 { return hose_curve(h, start, end, 1.0f32) }
+	let lo = 0.4f32
+	let c = hose_curve(h, start, end, 1.0f32)
+	let along = std.f32.max(c.m0.dot(c.delta), c.m1.dot(c.delta)) / std.f32.max(c.delta.len_sq(), 0.000000001f32)
+	let hi = 2.5f32 / std.f32.max(along, 0.4f32)
+	if curve_length(hose_curve(h, start, end, lo)) >= h.length { return hose_curve(h, start, end, lo) }
+	for _ in 0..16u64 {
+		let mid = (lo+hi)*0.5f32
+		if curve_length(hose_curve(h, start, end, mid)) < h.length { lo = mid } else { hi = mid }
+	}
+	hose_curve(h, start, end, hi)
+}
+
+/// Invert normalized arc length on a sampled polyline, then evaluate the curve
+/// and its derivative at each anchor. Transport the fitting frame without roll.
+pub fn modeler.hose_frames(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Vec<anim.BoneTransform> {
+	let c = fitted_curve(h, start, end)
+	let lengths: Vec<f32> = [0.0f32]
+	let prev = c.a
+	for k in 1..65u64 {
+		let (point, _) = hermite(c, k.to_f32() / 64.0f32)
+		lengths.push(lengths[k - 1u64] + point.sub(prev).len())
+		prev = point
+	}
+	let result: Vec<anim.BoneTransform> = []
+	let rot = spatial.Quat.from_mat4(start)
+	let tangent = c.m0.unit()
+	let k = 1u64
+	for anchor in h.helper_anchors {
+		let distance = anchor * lengths[64]
+		while k < 64u64 && lengths[k] < distance {
+			let (_, next) = hermite(c, k.to_f32() / 64.0f32)
+			rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
+			tangent = next
+			k += 1u64
+		}
+		let lo = lengths[k - 1u64]
+		let fraction = (distance - lo) / std.f32.max(lengths[k] - lo, 0.000000001f32)
+		let (point, next) = hermite(c, (k.to_f32() - 1.0f32 + fraction) / 64.0f32)
+		let frame = anim.BoneTransform.identity()
+		frame.pos = point
+		frame.rot = spatial.Quat.from_rotation_arc(tangent, next).mul(rot).normalize()
+		result.push(frame)
+	}
+	result
+}

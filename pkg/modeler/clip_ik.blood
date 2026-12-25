@@ -1,0 +1,442 @@
+namespace modeler;
+
+@derive(Copy)
+priv struct Probe {
+	pub bone: u64
+	pub point: spatial.Vec3
+}
+
+priv fn probe_at(rig: modeler.EvaluatedRig, b: u64, world: spatial.Vec3) -> Probe {
+	Probe { bone: b, point: modeler.xform_point(rig.skeleton.inv_bind[b], world) }
+}
+
+priv fn probe_pos(probe: Probe, world: [spatial.Mat4]) -> spatial.Vec3 {
+	modeler.xform_point(world[probe.bone], probe.point)
+}
+
+priv struct IkChain {
+	pub end: Probe
+	pub bones: Vec<u32> = []
+}
+
+priv fn chain_for(rig: modeler.EvaluatedRig, end: Probe, count: u32, aim: bool) -> IkChain {
+	let chain = IkChain { end: end }
+	let b = if aim || end.point.len_sq() > 0.0000000001f32 { end.bone.to_i32() } else { rig.skeleton.parents[end.bone] }
+	while b >= 0i32 && chain.bones.len() < count.to_u64() {
+		chain.bones.push(b.to_u32())
+		b = rig.skeleton.parents[b.to_u64()]
+	}
+	let n = chain.bones.len()
+	for i in 0..(n / 2u64) { chain.bones.swap(i, n - 1u64 - i) }
+	chain
+}
+
+priv fn resolve_chains(sc: modeler.EvaluatedScene, meta: modeler.EvaluatedClipMeta, duration: f32, mut rig: modeler.EvaluatedRig) -> Vec<IkChain> {
+	let chains: Vec<IkChain> = []
+	for task in meta.ik {
+		let .Some(f) = modeler.resolve_fitting(sc, task.tip) else { continue }
+		let i = f.node_idx.to_u64()
+		let b = rig.node_to_bone[i]
+		let count = match task.chain {
+			.Some(c) => c,
+			.None => if task.kind == "aim" { 1u32 } else if task.kind == "two_bone" { 2u32 } else { 0u32 },
+		}
+		if b < 0i32 || count == 0u32 || (task.kind == "two_bone" && count != 2u32) ||
+			(task.kind != "two_bone" && task.kind != "fabrik" && task.kind != "aim") || task.targets.is_empty() {
+			rig.issues.push(modeler.rig_error("ik_chain", "Invalid ${task.kind} chain or missing targets on ${task.tip}"))
+			continue
+		}
+		let end = probe_at(rig, b.to_u64(), origin(rig.rest_world[i].mul(f.local)))
+		let chain = chain_for(rig, end, count, task.kind == "aim")
+		if chain.bones.len() != count.to_u64() { rig.issues.push(modeler.rig_error("ik_chain", "Too few joints above ${task.tip}")) }
+		if task.targets[0].rot_deg.is_some() && (task.kind == "aim" || end.point.len_sq() > 0.0000000001f32) {
+			rig.issues.push(modeler.rig_error("ik_turn", "Only a joint can hold a target rotation. ${task.tip} is a socket or aims at its target."))
+		}
+		let previous = -1.0f32
+		for target in task.targets {
+			if !std.f32.is_finite(target.t) || target.t <= previous || target.t < 0.0f32 || target.t > duration {
+				rig.issues.push(modeler.rig_error("ik_time", "Invalid IK time ${target.t} on ${task.tip}"))
+			}
+			previous = target.t
+			if target.rot_deg.is_some() != task.targets[0].rot_deg.is_some() {
+				rig.issues.push(modeler.rig_error("ik_turn", "Give every target of ${task.tip} a rotation, or none"))
+				break
+			}
+		}
+		chains.push(move chain)
+	}
+	chains
+}
+
+pub fn modeler.ik_target(targets: [modeler.TargetKeySpec], t: f32) -> spatial.Vec3 {
+	if t <= targets[0].t { return targets[0].pos }
+	for i in 1..targets.len() {
+		let a = targets[i-1u64]
+		let b = targets[i]
+		if t <= b.t { return a.pos.add(b.pos.sub(a.pos).scale((t - a.t) / (b.t - a.t))) }
+	}
+	targets[targets.len()-1u64].pos
+}
+
+/// Resolves an IK target position at `t`, evaluating `target_node` against posed world matrices when set.
+pub fn modeler.ik_target_world(
+	sc: modeler.EvaluatedScene,
+	rig: modeler.EvaluatedRig,
+	world: [spatial.Mat4],
+	targets: [modeler.TargetKeySpec],
+	t: f32,
+) -> spatial.Vec3 {
+	let pos_of = |key: modeler.TargetKeySpec| -> spatial.Vec3 {
+		if !key.target_node.is_empty() {
+			if modeler.resolve_fitting(sc, key.target_node) is .Some(f) {
+				return origin(fitting_world(rig, world, f))
+			}
+		}
+		key.pos
+	}
+	if t <= targets[0].t { return pos_of(targets[0]) }
+	for i in 1..targets.len() {
+		let a = targets[i-1u64]
+		let b = targets[i]
+		if t <= b.t {
+			let pa = pos_of(a)
+			let pb = pos_of(b)
+			return pa.add(pb.sub(pa).scale((t - a.t) / (b.t - a.t)))
+		}
+	}
+	pos_of(targets[targets.len()-1u64])
+}
+
+priv fn ik_turn(rig: modeler.EvaluatedRig, chain: IkChain, targets: [modeler.TargetKeySpec], t: f32) -> Option<spatial.Quat> {
+	let turn = modeler.quat_from_deg_xyz(targets[0].rot_deg?)
+	for i in 1..targets.len() {
+		let a = targets[i-1u64]
+		let b = targets[i]
+		if t <= a.t { break }
+		let start = modeler.quat_from_deg_xyz(a.rot_deg?)
+		turn = start.slerp(modeler.quat_from_deg_xyz(b.rot_deg?), std.f32.min((t - a.t) / (b.t - a.t), 1.0f32))
+	}
+	.Some(turn.mul(spatial.Quat.from_mat4(rig.rest_world[rig.bone_to_node[chain.end.bone].to_u64()])))
+}
+
+priv fn solve_hinged(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.Mat4], target: spatial.Vec3, pole: Option<spatial.Vec3>, mut local: Vec<anim.BoneTransform>) -> bool {
+	let a = chain.bones[0].to_u64()
+	let b = chain.bones[1].to_u64()
+	let limit = rig.limits[b]
+	if limit.kind != 1u32 || (rig.limits[a].kind != 2u32 && rig.limits[a].kind != 4u32) { return false }
+	let axis = modeler.xform_dir(world[b], limit.axis).unit()
+	let root = origin(world[a])
+	let upper = root.sub(origin(world[b]))
+	let lower = probe_pos(chain.end, world).sub(origin(world[b]))
+	let before = lower.sub(upper).unit()
+	let shift = lower.dot(axis) - upper.dot(axis)
+	upper = upper.sub(axis.scale(upper.dot(axis)))
+	lower = lower.sub(axis.scale(lower.dot(axis)))
+	let size = 2.0f32 * upper.len() * lower.len()
+	let span = target.sub(root)
+	if size < 0.0000000001f32 || span.len_sq() < 0.0000000001f32 { return false }
+	let ratio = (upper.len_sq() + lower.len_sq() + shift * shift - span.len_sq()) / size
+	let open = std.f32.acos(std.f32.max(-1.0f32, std.f32.min(ratio, 1.0f32)))
+	let rest = rig.skeleton.rest_poses[b].rot
+	let now = anim.hinge_angle(rest.inverse().mul(local[b].rot), limit.axis) - std.f32.atan2(upper.cross(lower).dot(axis), upper.dot(lower))
+	let center = (limit.min + limit.max) * 0.5f32
+	let side = 1.0f32
+	let angle = 0.0f32
+	let best = 1.0e9f32
+	for s in [1.0f32, -1.0f32] {
+		let q = now + s * open
+		q += std.f32.round((center - q) / std.f32.TAU) * std.f32.TAU
+		let cost = std.f32.max(std.f32.max(limit.min - q, q - limit.max), 0.0f32) * 1000.0f32 + std.f32.abs(q - center)
+		if cost < best { best = cost; side = s; angle = q }
+	}
+	local[b].rot = rest.mul(spatial.Quat.from_axis_angle(limit.axis, std.f32.max(limit.min, std.f32.min(angle, limit.max))))
+	let bent = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+	let line = span.unit()
+	let turn = spatial.Quat.from_rotation_arc(probe_pos(chain.end, bent.view_of()).sub(root).unit(), line)
+	let hint = pole ?? axis.cross(before).scale(side)
+	hint = hint.sub(line.scale(hint.dot(line)))
+	let knee = turn.rotate_vec3(axis).cross(line).scale(side)
+	if hint.len_sq() > 0.000001f32 && knee.len_sq() > 0.000001f32 {
+		turn = spatial.Quat.from_axis_angle(line, std.f32.atan2(knee.cross(hint).dot(line), knee.dot(hint))).mul(turn)
+	}
+	local[a].rot = spatial.Quat.from_mat4(parent_mat(rig, world, a)).inverse().mul(turn).mul(spatial.Quat.from_mat4(world[a])).normalize()
+	true
+}
+
+priv fn solve_pair(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.Mat4], target: spatial.Vec3, pole: Option<spatial.Vec3>, mut local: Vec<anim.BoneTransform>) {
+	if solve_hinged(rig, chain, world, target, pole, mut local) { return () }
+	let a = chain.bones[0].to_u64()
+	let b = chain.bones[1].to_u64()
+	let root = origin(world[a])
+	let mid = origin(world[b])
+	let tip = probe_pos(chain.end, world)
+	let goal = target
+	let hint = pole ?? spatial.Vec3 { z: 1.0f32 }
+	if rig.limits[a].kind == 1u32 && rig.limits[b].kind == 1u32 {
+		let axis = modeler.xform_dir(world[a], rig.limits[a].axis).unit()
+		let knee = modeler.xform_dir(world[b], rig.limits[b].axis).unit()
+		if std.f32.abs(axis.dot(knee)) > 0.99999f32 {
+			root = root.add(axis.scale(tip.sub(root).dot(axis)))
+			mid = mid.add(axis.scale(tip.sub(mid).dot(axis)))
+			goal = goal.add(axis.scale(tip.sub(goal).dot(axis)))
+			hint = hint.sub(axis.scale(hint.dot(axis)))
+		}
+	}
+	let length = mid.sub(root).len() + tip.sub(mid).len()
+	let solve = anim.solve_two_bone_ik(root, mid, tip, goal, mid.add(hint.unit().scale(length)))
+	let deltas: Vec<spatial.Quat> = [solve.root_delta_rot, solve.mid_delta_rot]
+	anim.apply_ik_to_pose(rig.skeleton, mut local, chain.bones.view_of(), deltas.view_of(), 1.0f32)
+}
+
+priv fn aim_axis(chain: IkChain, world: [spatial.Mat4]) -> spatial.Vec3 {
+	let axis = if chain.end.point.len_sq() > 0.0000000001f32 { chain.end.point } else { spatial.Vec3 { z: 1.0f32 } }
+	modeler.xform_dir(world[chain.end.bone], axis).unit()
+}
+
+priv fn ik_error(chain: IkChain, world: [spatial.Mat4], target: spatial.Vec3, aim: bool) -> f32 {
+	if aim {
+		let delta = target.sub(origin(world[chain.end.bone]))
+		return delta.sub(aim_axis(chain, world).scale(delta.len())).len()
+	}
+	target.sub(probe_pos(chain.end, world)).len()
+}
+
+priv fn solve_tasks(rig: modeler.EvaluatedRig, tasks: [modeler.IkSpec], chains: [IkChain], t: f32, mut local: Vec<anim.BoneTransform>) {
+	for i in 0..chains.len() {
+		let task = tasks[i]
+		let chain = chains[i]
+		let target = modeler.ik_target(task.targets.view_of(), t)
+		let start = local.clone()
+		for _ in 0..8u64 {
+			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+			if ik_error(chain, world.view_of(), target, task.kind == "aim") < 0.00002f32 { break }
+			if task.kind == "two_bone" {
+				solve_pair(rig, chain, world.view_of(), target, task.pole, mut local)
+			} else if task.kind == "fabrik" {
+				let positions: Vec<spatial.Vec3> = []
+				for b in chain.bones { positions.push(origin(world[b.to_u64()])) }
+				positions.push(probe_pos(chain.end, world.view_of()))
+				let solve = anim.solve_fabrik_ik(positions.view_of(), target, 32u32, 0.00002f32)
+				anim.apply_ik_to_pose(rig.skeleton, mut local, chain.bones.view_of(), solve.delta_rotations.view_of(), 1.0f32)
+			} else {
+				let m = world[chain.end.bone]
+				let up = spatial.Vec3 { y: 1.0f32 }
+				let delta = anim.solve_aim_ik(origin(m), aim_axis(chain, world.view_of()), modeler.xform_dir(m, up), target, up, std.f32.PI)
+				let deltas: Vec<spatial.Quat> = [delta]
+				anim.apply_ik_to_pose(rig.skeleton, mut local, chain.bones.view_of(), deltas.view_of(), 1.0f32)
+			}
+			anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
+		}
+		if ik_turn(rig, chain, task.targets.view_of(), t) is .Some(turn) {
+			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+			local[chain.end.bone].rot = spatial.Quat.from_mat4(parent_mat(rig, world.view_of(), chain.end.bone)).inverse().mul(turn)
+			anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
+		}
+		if task.weight < 1.0f32 { local = anim.blend_poses(start.view_of(), local.view_of(), task.weight) }
+	}
+}
+
+priv struct Plant {
+	pub chain: IkChain
+	pub socket: Probe
+	pub tip_to_socket: spatial.Vec3
+	pub tip_to_foot: spatial.Mat4
+	pub independent: bool
+	pub start: f32
+	pub end: f32
+	pub anchor: spatial.Vec3
+	pub orientation: spatial.Quat
+	pub flat: bool
+	pub lock_yaw: bool = true
+	pub pole: Option<spatial.Vec3> = .None
+	pub ramp_frames: Option<f32> = .None
+}
+
+priv fn window_time(plant: Plant, motion: anim.AnimClip, t: f32) -> f32 {
+	if !motion.looping || (t >= plant.start && t <= plant.end) { return t }
+	let center = (plant.start + plant.end) * 0.5f32
+	t + motion.duration * std.f32.round((center - t) / motion.duration)
+}
+
+priv fn lock_target(plant: Plant, motion: anim.AnimClip, t: f32) -> spatial.Vec3 {
+	let m = travel(motion, t)
+	m.rot.inverse().rotate_vec3(plant.anchor.sub(m.pos))
+}
+
+priv fn parent_mat(rig: modeler.EvaluatedRig, world: [spatial.Mat4], b: u64) -> spatial.Mat4 {
+	let p = rig.skeleton.parents[b]
+	if p < 0i32 { spatial.Mat4.identity() } else { world[p.to_u64()] }
+}
+
+priv fn solve_plant(rig: modeler.EvaluatedRig, plant: Plant, motion: anim.AnimClip, t: f32, ramp: f32, mut local: Vec<anim.BoneTransform>) {
+	let time = window_time(plant, motion, t)
+	let outside = std.f32.max(plant.start - time, time - plant.end)
+	if ramp <= 0.0f32 {
+		if outside > 0.0f32 { return () }
+	} else if outside >= ramp {
+		return ()
+	}
+	let blend = if ramp <= 0.0f32 { 1.0f32 } else { 1.0f32 - std.f32.max(outside, 0.0f32) / ramp }
+	let start = local.clone()
+	let tip = plant.chain.end.bone
+	let socket = lock_target(plant, motion, time)
+	let q = travel(motion, time).rot.inverse().mul(plant.orientation)
+	for _ in 0..8u64 {
+		let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+		if !plant.flat { q = spatial.Quat.from_mat4(world[tip]) }
+		let ankle = socket.sub(q.rotate_vec3(plant.tip_to_socket))
+		solve_pair(rig, plant.chain, world.view_of(), ankle, plant.pole, mut local)
+		anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
+		let solved = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+		if plant.flat {
+			local[tip].rot = spatial.Quat.from_mat4(parent_mat(rig, solved.view_of(), tip)).inverse().mul(q)
+		}
+		if plant.independent {
+			let foot = plant.socket.bone
+			let desired = anim.matrix_trs(solved[tip])
+			desired.pos = ankle
+			desired.rot = q
+			let inv = parent_mat(rig, solved.view_of(), foot).inverse() ?? spatial.Mat4.identity()
+			local[foot] = anim.matrix_trs(inv.mul(desired.to_mat4()).mul(plant.tip_to_foot))
+		}
+		anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
+		let check = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+		if origin(check[tip]).sub(ankle).len() < 0.00002f32 && probe_pos(plant.socket, check.view_of()).sub(socket).len() < 0.00002f32 { break }
+	}
+	if blend < 1.0f32 { local = anim.blend_poses(start.view_of(), local.view_of(), blend) }
+}
+
+priv fn detect_windows(rig: modeler.EvaluatedRig, bake: Bake, socket: Probe, floor: f32) -> Vec<modeler.TimeWindow> {
+	let windows: Vec<modeler.TimeWindow> = []
+	let start = -1.0f32
+	let previous = 0.0f32
+	for i in 0..(bake.frames + 1u64) {
+		let t = bake.motion.duration * i.to_f32() / bake.frames.to_f32()
+		let local = authored_pose(rig, bake, t)
+		let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+		let height = probe_pos(socket, world.view_of()).y + travel(bake.motion, t).pos.y
+		if height <= floor + 0.002f32 {
+			if start < 0.0f32 { start = t }
+		} else if start >= 0.0f32 {
+			windows.push(modeler.TimeWindow { from: start, to: previous })
+			start = -1.0f32
+		}
+		previous = t
+	}
+	if start >= 0.0f32 {
+		if bake.motion.looping && !windows.is_empty() && windows[0].from == 0.0f32 {
+			windows[0].from = start
+		} else { windows.push(modeler.TimeWindow { from: start, to: bake.motion.duration }) }
+	}
+	windows
+}
+
+priv fn prepare_plants(sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig, mut bake: Bake) {
+	for index in 0..bake.meta.contacts.len() {
+		let c = bake.meta.contacts[index].clone()
+		if !c.lock { continue }
+		let i = c.node_idx.to_u64()
+		let id = sc.nodes[i].id
+		let .Some(f) = modeler.resolve_fitting(sc, "${id}/${c.socket_name}") else { continue }
+		let owner = rig.node_to_bone[i]
+		if owner < 0i32 {
+			rig.issues.push(modeler.rig_error("contact_tip", "No joint owns ${id}"))
+			continue
+		}
+		let foot = owner.to_u64()
+		let tip = if c.ik_tip_bone < 0i32 { foot } else { c.ik_tip_bone.to_u64() }
+		let rest_socket = rig.rest_world[i].mul(f.local)
+		let socket = probe_at(rig, foot, origin(rest_socket))
+		let windows = if c.windows.is_empty() { detect_windows(rig, bake, socket, c.floor_y_m) } else { c.windows.clone() }
+		bake.meta.contacts[index].windows = windows.clone()
+		bake.meta.contacts[index].ik_tip_bone = tip.to_i32()
+		let rest_tip = rig.rest_world[rig.bone_to_node[tip].to_u64()]
+		let relative = rig.skeleton.inv_bind[tip].mul(rest_socket)
+		let offset = origin(relative).scale(anim.matrix_trs(rest_tip).scale.x)
+		let ancestor = owner
+		while ancestor >= 0i32 && ancestor != tip.to_i32() { ancestor = rig.skeleton.parents[ancestor.to_u64()] }
+		for w in windows {
+			let d = bake.motion.duration
+			let chain = chain_for(rig, Probe { bone: tip, point: spatial.Vec3 {} }, 2u32, false)
+			if chain.bones.len() != 2u64 {
+				rig.issues.push(modeler.rig_error("contact_tip", "Plant on ${id} requires two joints above ${rig.skeleton.names[tip]}"))
+				continue
+			}
+			let local = authored_pose(rig, bake, w.from)
+			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+			let m = travel(bake.motion, w.from)
+			let anchor = m.pos.add(m.rot.rotate_vec3(probe_pos(socket, world.view_of())))
+			anchor.y = c.floor_y_m
+			bake.meta.contacts[index].anchors.push(anchor)
+			let up = spatial.Vec3 { y: 1.0f32 }
+			let q = m.rot.mul(spatial.Quat.from_mat4(world[tip]))
+			let sole = q.mul(spatial.Quat.from_mat4(rig.skeleton.inv_bind[tip].mul(rig.rest_world[i])))
+			let flat = spatial.Quat.from_rotation_arc(sole.rotate_vec3(up), up).mul(q).normalize()
+			bake.plants.push(Plant {
+				chain: move chain, socket: socket, tip_to_socket: offset, independent: ancestor < 0i32,
+				tip_to_foot: rig.skeleton.inv_bind[tip].mul(rig.rest_world[rig.bone_to_node[foot].to_u64()]),
+				start: w.from, end: if w.from > w.to { w.to + d } else { w.to },
+				anchor: anchor, orientation: flat, flat: c.flat_foot, lock_yaw: c.lock_yaw,
+				pole: c.pole, ramp_frames: c.ramp_frames,
+			})
+		}
+	}
+}
+
+priv fn plant_error(plant: Plant, bake: Bake, world: [spatial.Mat4], t: f32) -> f32 {
+	let time = window_time(plant, bake.motion, t)
+	if time < plant.start - 0.0000001f32 || time > plant.end + 0.0000001f32 { return 0.0f32 }
+	let target = lock_target(plant, bake.motion, time)
+	let q = travel(bake.motion, time).rot.inverse().mul(plant.orientation)
+	if bake.bake_root {
+		let m = travel(bake.motion, t)
+		target = m.pos.add(m.rot.rotate_vec3(target))
+		q = m.rot.mul(q)
+	}
+	let tip = world[plant.chain.end.bone]
+	let error = probe_pos(plant.socket, world).sub(target).len()
+	if plant.flat || plant.independent {
+		if !plant.flat { q = spatial.Quat.from_mat4(tip) }
+		let ankle = target.sub(q.rotate_vec3(plant.tip_to_socket))
+		error = std.f32.max(error, origin(tip).sub(ankle).len())
+		let up = spatial.Vec3 { y: 1.0f32 }
+		error = std.f32.max(error, spatial.Quat.from_mat4(tip).rotate_vec3(up).sub(q.rotate_vec3(up)).len() * 0.1f32)
+	}
+	error
+}
+
+priv fn validate_sample(mut rig: modeler.EvaluatedRig, bake: Bake, sample: Sample, mut warned: Vec<bool>) -> bool {
+	if bake.plants.is_empty() && bake.chains.is_empty() { return true }
+	let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), sample.local.view_of())
+	for plant in bake.plants {
+		let error = plant_error(plant, bake, world.view_of(), sample.t)
+		if !std.f32.is_finite(error) || error > 0.0005f32 {
+			let id = rig.skeleton.names[plant.chain.end.bone]
+			rig.issues.push(modeler.rig_error("contact_residual", "${id} plant misses by ${error * 1000.0f32} mm at ${sample.t} s on ${bake.motion.name}"))
+			return false
+		}
+	}
+	for i in 0..bake.chains.len() {
+		if warned[i] { continue }
+		let task = bake.meta.ik[i]
+		let target = modeler.ik_target(task.targets.view_of(), sample.t)
+		if bake.bake_root { target = modeler.xform_point(travel(bake.motion, sample.t).to_mat4(), target) }
+		let error = ik_error(bake.chains[i], world.view_of(), target, task.kind == "aim")
+		if error > 0.002f32 {
+			warned[i] = true
+			rig.issues.push(modeler.AuditCheck { name: "ik_residual", severity: "warning", passed: false,
+				detail: "${task.tip} misses by ${error * 1000.0f32} mm at ${sample.t} s on ${bake.motion.name}. It is out of reach or a joint limit stops it." })
+			continue
+		}
+		let .Some(turn) = ik_turn(rig, bake.chains[i], task.targets.view_of(), sample.t) else { continue }
+		if bake.bake_root { turn = travel(bake.motion, sample.t).rot.mul(turn) }
+		let off = spatial.Quat.from_mat4(world[bake.chains[i].end.bone]).inverse().mul(turn)
+		let angle = 2.0f32 * std.f32.acos(std.f32.min(std.f32.abs(off.w), 1.0f32)) * 180.0f32 / std.f32.PI
+		if angle > 1.0f32 && task.weight >= 1.0f32 {
+			warned[i] = true
+			rig.issues.push(modeler.AuditCheck { name: "ik_turn", severity: "warning", passed: false,
+				detail: "The limits of ${task.tip} stop it ${angle} degrees short of its target rotation at ${sample.t} s on ${bake.motion.name}" })
+		}
+	}
+	true
+}
