@@ -1138,7 +1138,7 @@ pub fn assets.ogg_crc32(data: [u8]) -> u32 {
 	crc
 }
 
-priv fn ogg_page_crc_verify(bytes: [u8], page_start: u64, page_len: u64, expected: u32, tbl: Vec<u32>) -> bool {
+priv fn ogg_page_crc_verify(bytes: [u8], page_start: u64, page_len: u64, expected: u32, tbl: [u32]) -> bool {
 	let crc: u32 = 0u32
 	for i in 0..page_len {
 		let b: u8 = if i >= 22u64 && i < 26u64 { 0u8 } else { bytes[page_start + i] }
@@ -1148,10 +1148,145 @@ priv fn ogg_page_crc_verify(bytes: [u8], page_start: u64, page_len: u64, expecte
 	crc == expected
 }
 
+priv const OGG_PREFIX_WIN_SIZE: u64 = 262144u64
+priv const OGG_PREFIX_ACTIVATE_BYTES: u64 = 4096u64
+
+priv fn ogg_gf2_mul_mod(a: u32, b: u32) -> u32 {
+	let res: u32 = 0u32
+	let cur = b
+	for _ in 0..32u32 {
+		if (res & 0x80000000u32) != 0u32 {
+			res = (res << 1u32) ^ 0x04C11DB7u32
+		} else {
+			res = res << 1u32
+		}
+		if (cur & 0x80000000u32) != 0u32 {
+			res = res ^ a
+		}
+		cur = cur << 1u32
+	}
+	res
+}
+
+priv struct OggPrefixWindow {
+	pub active: bool
+	pub win_start: u64
+	pub win_end: u64
+	pub crc_pref: Vec<u32>
+	pub sum_pref: Vec<u32>
+	pub pow_lo: Vec<u32>
+	pub pow_hi: Vec<u32>
+}
+
+priv fn ogg_prefix_window_new() -> OggPrefixWindow {
+	OggPrefixWindow {
+		active: false,
+		win_start: 0u64,
+		win_end: 0u64,
+		crc_pref: [],
+		sum_pref: [],
+		pow_lo: [],
+		pow_hi: [],
+	}
+}
+
+priv fn ogg_prefix_window_init_powers(mut win: OggPrefixWindow, tbl: [u32]) {
+	let plo = Vec.with_capacity<u32>(256u64)
+	let cur: u32 = 1u32
+	for _ in 0..256u32 {
+		plo.push(cur)
+		cur = (cur << 8u32) ^ tbl[(cur >> 24u32).to_u64()]
+	}
+	let step256 = cur
+	let phi = Vec.with_capacity<u32>(256u64)
+	let cur_hi: u32 = 1u32
+	for _ in 0..256u32 {
+		phi.push(cur_hi)
+		cur_hi = ogg_gf2_mul_mod(cur_hi, step256)
+	}
+	win.pow_lo = plo
+	win.pow_hi = phi
+	win.active = true
+}
+
+priv fn ogg_prefix_window_ensure(mut win: OggPrefixWindow, bytes: [u8], anchor: u64, q_end: u64, tbl: [u32]) {
+	if win.win_end > win.win_start && anchor >= win.win_start && q_end <= win.win_end {
+		return ()
+	}
+	let end = if bytes.len() - anchor > OGG_PREFIX_WIN_SIZE {
+		anchor + OGG_PREFIX_WIN_SIZE
+	} else {
+		bytes.len()
+	}
+	let len = end - anchor
+	let cp = Vec.with_capacity<u32>(len + 1u64)
+	let sp = Vec.with_capacity<u32>(len + 1u64)
+	let crc: u32 = 0u32
+	let sum: u32 = 0u32
+	cp.push(0u32)
+	sp.push(0u32)
+	for i in 0..len {
+		let b = bytes[anchor + i]
+		let idx = ((crc >> 24u32) ^ b.to_u32()) & 0xFFu32
+		crc = (crc << 8u32) ^ tbl[idx.to_u64()]
+		sum += b.to_u32()
+		cp.push(crc)
+		sp.push(sum)
+	}
+	win.win_start = anchor
+	win.win_end = end
+	win.crc_pref = cp
+	win.sum_pref = sp
+}
+
+priv fn ogg_window_seg_sum(mut win: OggPrefixWindow, bytes: [u8], anchor: u64, seg_start: u64, nsegs: u64, tbl: [u32]) -> u64 {
+	if nsegs == 0u64 {
+		return 0u64
+	}
+	let seg_end = seg_start + nsegs
+	ogg_prefix_window_ensure(mut win, bytes, anchor, seg_end, tbl)
+	(win.sum_pref[seg_end - win.win_start] - win.sum_pref[seg_start - win.win_start]).to_u64()
+}
+
+priv fn ogg_window_crc_verify(mut win: OggPrefixWindow, bytes: [u8], anchor: u64, page_start: u64, page_len: u64, expected: u32, tbl: [u32]) -> bool {
+	let page_end = page_start + page_len
+	ogg_prefix_window_ensure(mut win, bytes, anchor, page_end, tbl)
+	let s = page_start - win.win_start
+	let e = page_end - win.win_start
+	let pref_s = win.crc_pref[s]
+	let pref_e = win.crc_pref[e]
+	let crc_f: u32 = 0u32
+	for j in 0..4u64 {
+		let b = bytes[page_start + 22u64 + j]
+		let idx = ((crc_f >> 24u32) ^ b.to_u32()) & 0xFFu32
+		crc_f = (crc_f << 8u32) ^ tbl[idx.to_u64()]
+	}
+	let v = if pref_s != 0u32 {
+		ogg_gf2_mul_mod(pref_s, win.pow_lo[26u64]) ^ crc_f
+	} else {
+		crc_f
+	}
+	if v != 0u32 {
+		let rem = page_len - 26u64
+		let lo = rem & 255u64
+		if lo != 0u64 {
+			v = ogg_gf2_mul_mod(v, win.pow_lo[lo])
+		}
+		let hi = rem >> 8u64
+		if hi != 0u64 {
+			v = ogg_gf2_mul_mod(v, win.pow_hi[hi])
+		}
+	}
+	(pref_e ^ v) == expected
+}
+
 /// Parses all valid `"OggS"` pages from a byte buffer, checking each page's CRC-32.
 pub fn assets.parse_ogg_pages(bytes: [u8]) -> Vec<assets.OggPage> {
 	let pages: Vec<assets.OggPage> = []
-	let crc_tbl = ogg_crc32_table()
+	let crc_tbl_vec = ogg_crc32_table()
+	let crc_tbl = crc_tbl_vec.view_of()
+	let win = ogg_prefix_window_new()
+	let failed_crc_bytes: u64 = 0u64
 	let scanned_from: u64 = 0u64
 	let scanned_to: u64 = 0u64
 	let has_valid = false
@@ -1167,32 +1302,39 @@ pub fn assets.parse_ogg_pages(bytes: [u8]) -> Vec<assets.OggPage> {
 			pos += 1u64
 			continue
 		}
-		let header_type = bytes[pos + 5u64]
-		let granule = aud_read_u64_le(bytes, pos + 6u64)
-		let serial = aud_read_u32_le(bytes, pos + 14u64)
-		let seq = aud_read_u32_le(bytes, pos + 18u64)
-		let crc = aud_read_u32_le(bytes, pos + 22u64)
 		let num_segs = bytes[pos + 26u64].to_u64()
 		if 27u64 + num_segs > bytes.len() - pos {
 			pos += 1u64
 			continue
 		}
-		let seg_tbl = Vec.with_capacity<u8>(num_segs)
-		let payload_len: u64 = 0u64
-		for i in 0..num_segs {
-			let s = bytes[pos + 27u64 + i]
-			seg_tbl.push(s)
-			payload_len += s.to_u64()
+		let payload_len: u64 = if win.active {
+			ogg_window_seg_sum(mut win, bytes, pos, pos + 27u64, num_segs, crc_tbl)
+		} else {
+			let s: u64 = 0u64
+			for i in 0..num_segs {
+				s += bytes[pos + 27u64 + i].to_u64()
+			}
+			s
 		}
 		let total_len = 27u64 + num_segs + payload_len
 		if total_len > bytes.len() - pos {
 			pos += 1u64
 			continue
 		}
+		let crc = aud_read_u32_le(bytes, pos + 22u64)
 		let crc_ok = if pos >= scanned_from && pos < scanned_to {
 			has_valid && valid_pos == pos
+		} else if win.active {
+			ogg_window_crc_verify(mut win, bytes, pos, pos, total_len, crc, crc_tbl)
 		} else {
-			ogg_page_crc_verify(bytes, pos, total_len, crc, crc_tbl)
+			let ok = ogg_page_crc_verify(bytes, pos, total_len, crc, crc_tbl)
+			if !ok {
+				failed_crc_bytes += total_len
+				if failed_crc_bytes >= OGG_PREFIX_ACTIVATE_BYTES {
+					ogg_prefix_window_init_powers(mut win, crc_tbl)
+				}
+			}
+			ok
 		}
 		if !crc_ok {
 			let start = pos + 1u64
@@ -1212,15 +1354,28 @@ pub fn assets.parse_ogg_pages(bytes: [u8]) -> Vec<assets.OggPage> {
 					if bytes[p] == 79u8 && bytes[p + 1u64] == 103u8 && bytes[p + 2u64] == 103u8 && bytes[p + 3u64] == 83u8 && bytes[p + 4u64] == 0u8 {
 						let nsegs = bytes[p + 26u64].to_u64()
 						if p + 27u64 + nsegs <= bytes.len() {
-							let plen: u64 = 0u64
-							for i in 0..nsegs {
-								plen += bytes[p + 27u64 + i].to_u64()
+							let plen: u64 = if win.active {
+								ogg_window_seg_sum(mut win, bytes, pos, p + 27u64, nsegs, crc_tbl)
+							} else {
+								let s: u64 = 0u64
+								for i in 0..nsegs {
+									s += bytes[p + 27u64 + i].to_u64()
+								}
+								s
 							}
 							let tlen = 27u64 + nsegs + plen
 							if p + tlen <= bytes.len() {
 								let pcrc = aud_read_u32_le(bytes, p + 22u64)
-								if ogg_page_crc_verify(bytes, p, tlen, pcrc, crc_tbl) {
-									is_ok = true
+								if win.active {
+									is_ok = ogg_window_crc_verify(mut win, bytes, pos, p, tlen, pcrc, crc_tbl)
+								} else {
+									is_ok = ogg_page_crc_verify(bytes, p, tlen, pcrc, crc_tbl)
+									if !is_ok {
+										failed_crc_bytes += tlen
+										if failed_crc_bytes >= OGG_PREFIX_ACTIVATE_BYTES {
+											ogg_prefix_window_init_powers(mut win, crc_tbl)
+										}
+									}
 								}
 							}
 						}
@@ -1239,6 +1394,14 @@ pub fn assets.parse_ogg_pages(bytes: [u8]) -> Vec<assets.OggPage> {
 				pos += 1u64
 				continue
 			}
+		}
+		let header_type = bytes[pos + 5u64]
+		let granule = aud_read_u64_le(bytes, pos + 6u64)
+		let serial = aud_read_u32_le(bytes, pos + 14u64)
+		let seq = aud_read_u32_le(bytes, pos + 18u64)
+		let seg_tbl = Vec.with_capacity<u8>(num_segs)
+		for i in 0..num_segs {
+			seg_tbl.push(bytes[pos + 27u64 + i])
 		}
 		let payload = Vec.with_capacity<u8>(payload_len)
 		let pstart = pos + 27u64 + num_segs
