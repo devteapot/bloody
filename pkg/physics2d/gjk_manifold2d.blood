@@ -1429,7 +1429,7 @@ pub fn physics2d.solve_manifolds_warm_2d(
 									let crb = bodies.angle[rb]
 									let still_valid = false
 									let rep_mid = cpa
-									let rep_depth = 0.0f32
+									let rep_signed_depth = std.f32.NEG_INFINITY
 									for p in 0..prev.points.len() {
 										let pt = prev.points[p]
 										let wa = cpa.add(rot2d(pt.local_a, cra))
@@ -1439,10 +1439,11 @@ pub fn physics2d.solve_manifolds_warm_2d(
 										let tang = diff.sub(prev.normal.scale(sep))
 										let depth_grew = -sep > pt.depth + pair_spec
 										if sep <= pair_spec && !depth_grew && tang.len_sq() <= t_sq {
-											if !still_valid {
+											let signed_depth = -sep
+											if !still_valid || signed_depth > rep_signed_depth {
 												still_valid = true
 												rep_mid = wa.add(wb).scale(0.5f32)
-												rep_depth = std.f32.max(0.0f32, -sep)
+												rep_signed_depth = signed_depth
 											}
 										}
 									}
@@ -1455,7 +1456,7 @@ pub fn physics2d.solve_manifolds_warm_2d(
 											b: prev.entity_b,
 											nx: prev.normal.x,
 											ny: prev.normal.y,
-											penetration: rep_depth,
+											penetration: std.f32.max(0.0f32, rep_signed_depth),
 											contact_x: rep_mid.x,
 											contact_y: rep_mid.y,
 											is_trigger: false,
@@ -1695,6 +1696,11 @@ pub fn physics2d.solve_manifolds_warm_2d(
 							if !kept_pts.is_empty() {
 								keep = true
 								let rep = kept_pts[0]
+								for p_i in 1u64..kept_pts.len() {
+									if kept_pts[p_i].depth > rep.depth {
+										rep = kept_pts[p_i]
+									}
+								}
 								let mid = rep.world_a.add(rep.world_b).scale(0.5f32)
 								events.push(physics2d.ContactEvent2D {
 									a: prev.entity_a,
@@ -1750,8 +1756,10 @@ pub fn physics2d.solve_manifolds_warm_2d(
 	let mf_row_a: Vec<u64> = []
 	let mf_row_b: Vec<u64> = []
 	let mf_pos_slop: Vec<f32> = []
-	let mf_biases: Vec<Vec<f32>> = []
+	let mf_spec_biases: Vec<Vec<f32>> = []
+	let mf_rest_biases: Vec<Vec<f32>> = []
 	let mf_warm: Vec<f32> = []
+	let any_rest = false
 
 	let warm = cache.warm_start_factor
 	let rigid_joint_pairs = Set.new<physics2d.PairId2D>()
@@ -1775,7 +1783,8 @@ pub fn physics2d.solve_manifolds_warm_2d(
 						let ny = mf.normal.y
 						let e_rest = std.f32.max(0.0f32, std.f32.min(bodies.restitution[ia], bodies.restitution[ib]))
 						let pair_warm = if rigid_joint_pairs.contains(key) { 0.0f32 } else { warm }
-						let biases = Vec.with_capacity<f32>(mf.points.len())
+						let spec_biases = Vec.with_capacity<f32>(mf.points.len())
+						let rest_biases = Vec.with_capacity<f32>(mf.points.len())
 
 						for p in 0..mf.points.len() {
 							let pt = mf.points[p]
@@ -1790,13 +1799,13 @@ pub fn physics2d.solve_manifolds_warm_2d(
 							let vby = bodies.vy[ib] + bodies.ang_vel[ib] * rbx
 							let init_vn = (vbx - vax) * nx + (vby - vay) * ny
 
-							let rest_bias = if init_vn < -1.0f32 { -e_rest * init_vn } else { 0.0f32 }
-							let bias_val = if pt.depth < 0.0f32 && dt > 1e-5f32 {
-								pt.depth / dt
-							} else {
-								rest_bias
+							let spec_val = if pt.depth < 0.0f32 && dt > 1e-5f32 { pt.depth / dt } else { 0.0f32 }
+							let rest_val = if pt.depth >= 0.0f32 && init_vn < -1.0f32 { -e_rest * init_vn } else { 0.0f32 }
+							if rest_val > 0.0f32 {
+								any_rest = true
 							}
-							biases.push(bias_val)
+							spec_biases.push(spec_val)
+							rest_biases.push(rest_val)
 						}
 
 						active_mfs.push(move mf)
@@ -1804,7 +1813,8 @@ pub fn physics2d.solve_manifolds_warm_2d(
 						mf_row_a.push(ia)
 						mf_row_b.push(ib)
 						mf_pos_slop.push(p_slop)
-						mf_biases.push(move biases)
+						mf_spec_biases.push(move spec_biases)
+						mf_rest_biases.push(move rest_biases)
 						mf_warm.push(pair_warm)
 					}
 				}
@@ -1813,6 +1823,169 @@ pub fn physics2d.solve_manifolds_warm_2d(
 	}
 
 	let m_count = active_mfs.len()
+
+	// Build dynamic-body connected islands across active contacts and joints for warm-start scaling and restitution KE conservation.
+	let uf_parent = Vec.with_capacity<u64>(n)
+	let uf_rank = Vec.with_capacity<u64>(n)
+	for i in 0..n {
+		uf_parent.push(i)
+		uf_rank.push(0u64)
+	}
+	for m in 0..m_count {
+		let ia = mf_row_a[m]
+		let ib = mf_row_b[m]
+		if bodies.inv_mass[ia] > 0.0f32 && bodies.inv_mass[ib] > 0.0f32 {
+			uf2d_union(mut uf_parent, mut uf_rank, ia, ib)
+		}
+	}
+	for ji in 0..joints.len() {
+		let jt = joints[ji]
+		if bodies.row_of(jt.a) is .Some(ia) {
+			if bodies.row_of(jt.b) is .Some(ib) {
+				if bodies.inv_mass[ia] > 0.0f32 && bodies.inv_mass[ib] > 0.0f32 {
+					uf2d_union(mut uf_parent, mut uf_rank, ia, ib)
+				}
+			}
+		}
+	}
+	let body_root = Vec.with_capacity<u64>(n)
+	let island_has_rest = Vec.with_capacity<bool>(n)
+	let island_has_energy_src = Vec.with_capacity<bool>(n)
+	let ke_init = Vec.with_capacity<f64>(n)
+	let ws_px = Vec.with_capacity<f64>(n)
+	let ws_py = Vec.with_capacity<f64>(n)
+	let ws_l = Vec.with_capacity<f64>(n)
+	let ws_a = Vec.with_capacity<f64>(n)
+	let ws_b = Vec.with_capacity<f64>(n)
+	let ws_scale = Vec.with_capacity<f32>(n)
+	for i in 0..n {
+		body_root.push(uf2d_find(mut uf_parent, i))
+		island_has_rest.push(false)
+		island_has_energy_src.push(false)
+		ke_init.push(0.0f64)
+		ws_px.push(0.0f64)
+		ws_py.push(0.0f64)
+		ws_l.push(0.0f64)
+		ws_a.push(0.0f64)
+		ws_b.push(0.0f64)
+		ws_scale.push(1.0f32)
+	}
+	for i in 0..n {
+		if bodies.inv_mass[i] > 0.0f32 {
+			let r = body_root[i]
+			let m_i = 1.0f64 / bodies.inv_mass[i].to_f64()
+			let i_i = if bodies.inv_inertia[i] > 0.0f32 { 1.0f64 / bodies.inv_inertia[i].to_f64() } else { 0.0f64 }
+			let vx = bodies.vx[i].to_f64()
+			let vy = bodies.vy[i].to_f64()
+			let w = bodies.ang_vel[i].to_f64()
+			ke_init[r] = ke_init[r] + 0.5f64 * (m_i * (vx * vx + vy * vy) + i_i * w * w)
+		}
+	}
+	let mf_island = Vec.with_capacity<u64>(m_count)
+	for m in 0..m_count {
+		let ia = mf_row_a[m]
+		let ib = mf_row_b[m]
+		let r = if bodies.inv_mass[ia] > 0.0f32 { body_root[ia] } else { body_root[ib] }
+		mf_island.push(r)
+		if bodies.inv_mass[ia] <= 0.0f32 {
+			if bodies.vx[ia] * bodies.vx[ia] + bodies.vy[ia] * bodies.vy[ia] > 1e-12f32 || bodies.ang_vel[ia] * bodies.ang_vel[ia] > 1e-12f32 {
+				island_has_energy_src[r] = true
+			}
+		}
+		if bodies.inv_mass[ib] <= 0.0f32 {
+			if bodies.vx[ib] * bodies.vx[ib] + bodies.vy[ib] * bodies.vy[ib] > 1e-12f32 || bodies.ang_vel[ib] * bodies.ang_vel[ib] > 1e-12f32 {
+				island_has_energy_src[r] = true
+			}
+		}
+		for p in 0..mf_rest_biases[m].len() {
+			if mf_rest_biases[m][p] > 0.0f32 {
+				island_has_rest[r] = true
+			}
+		}
+	}
+	for ji in 0..joints.len() {
+		let jt = joints[ji]
+		if bodies.row_of(jt.a) is .Some(ia) {
+			if bodies.row_of(jt.b) is .Some(ib) {
+				let r_opt: Option<u64> = if bodies.inv_mass[ia] > 0.0f32 {
+					.Some(body_root[ia])
+				} else if bodies.inv_mass[ib] > 0.0f32 {
+					.Some(body_root[ib])
+				} else {
+					.None
+				}
+				if r_opt is .Some(r) {
+					let a_stat_mov = bodies.inv_mass[ia] <= 0.0f32 && (bodies.vx[ia] * bodies.vx[ia] + bodies.vy[ia] * bodies.vy[ia] > 1e-12f32 || bodies.ang_vel[ia] * bodies.ang_vel[ia] > 1e-12f32)
+					let b_stat_mov = bodies.inv_mass[ib] <= 0.0f32 && (bodies.vx[ib] * bodies.vx[ib] + bodies.vy[ib] * bodies.vy[ib] > 1e-12f32 || bodies.ang_vel[ib] * bodies.ang_vel[ib] > 1e-12f32)
+					if jt.kind == physics2d.JOINT2D_SPRING || a_stat_mov || b_stat_mov {
+						island_has_energy_src[r] = true
+					}
+				}
+			}
+		}
+	}
+
+	// Compute per-island energy-minimizing warm-start scale so cached transient impact impulses cannot launch resting bodies.
+	for m in 0..m_count {
+		let ia = mf_row_a[m]
+		let ib = mf_row_b[m]
+		let r = mf_island[m]
+		let nx = active_mfs[m].normal.x
+		let ny = active_mfs[m].normal.y
+		let tx = -ny
+		let ty = nx
+		let pair_warm = mf_warm[m]
+		for p in 0..active_mfs[m].points.len() {
+			let pt = active_mfs[m].points[p]
+			let rax = (pt.world_a.x - bodies.x[ia]).to_f64()
+			let ray = (pt.world_a.y - bodies.y[ia]).to_f64()
+			let rbx = (pt.world_b.x - bodies.x[ib]).to_f64()
+			let rby = (pt.world_b.y - bodies.y[ib]).to_f64()
+
+			let jn = (pt.normal_impulse * pair_warm).to_f64()
+			let jt = (pt.tangent_impulse * pair_warm).to_f64()
+			let px = nx.to_f64() * jn + tx.to_f64() * jt
+			let py = ny.to_f64() * jn + ty.to_f64() * jt
+			if px != 0.0f64 || py != 0.0f64 {
+				if bodies.inv_mass[ia] > 0.0f32 {
+					ws_px[ia] = ws_px[ia] - px
+					ws_py[ia] = ws_py[ia] - py
+					ws_l[ia] = ws_l[ia] - (rax * py - ray * px)
+				} else {
+					let vax = bodies.vx[ia].to_f64() - bodies.ang_vel[ia].to_f64() * ray
+					let vay = bodies.vy[ia].to_f64() + bodies.ang_vel[ia].to_f64() * rax
+					ws_b[r] = ws_b[r] - (vax * px + vay * py)
+				}
+				if bodies.inv_mass[ib] > 0.0f32 {
+					ws_px[ib] = ws_px[ib] + px
+					ws_py[ib] = ws_py[ib] + py
+					ws_l[ib] = ws_l[ib] + (rbx * py - rby * px)
+				} else {
+					let vbx = bodies.vx[ib].to_f64() - bodies.ang_vel[ib].to_f64() * rby
+					let vby = bodies.vy[ib].to_f64() + bodies.ang_vel[ib].to_f64() * rbx
+					ws_b[r] = ws_b[r] + (vbx * px + vby * py)
+				}
+			}
+		}
+	}
+	for i in 0..n {
+		let im = bodies.inv_mass[i]
+		if im > 0.0f32 {
+			let r = body_root[i]
+			let px = ws_px[i]
+			let py = ws_py[i]
+			let ii = bodies.inv_inertia[i]
+			let l = if ii > 0.0f32 { ws_l[i] } else { 0.0f64 }
+			ws_b[r] = ws_b[r] + bodies.vx[i].to_f64() * px + bodies.vy[i].to_f64() * py + bodies.ang_vel[i].to_f64() * l
+			ws_a[r] = ws_a[r] + (px * px + py * py) * im.to_f64() + l * l * ii.to_f64()
+		}
+	}
+	for i in 0..n {
+		if body_root[i] == i && ws_a[i] > 1e-12f64 {
+			ws_scale[i] = std.f64.clamp(-ws_b[i] / ws_a[i], 0.0f64, 1.0f64).to_f32()
+		}
+	}
+
 	for m in 0..m_count {
 		let ia = mf_row_a[m]
 		let ib = mf_row_b[m]
@@ -1820,7 +1993,7 @@ pub fn physics2d.solve_manifolds_warm_2d(
 		let ny = active_mfs[m].normal.y
 		let tx = -ny
 		let ty = nx
-		let pair_warm = mf_warm[m]
+		let pair_warm = mf_warm[m] * ws_scale[mf_island[m]]
 		for pt in mut active_mfs[m].points {
 			let rax = pt.world_a.x - bodies.x[ia]
 			let ray = pt.world_a.y - bodies.y[ia]
@@ -1841,6 +2014,7 @@ pub fn physics2d.solve_manifolds_warm_2d(
 		}
 	}
 
+	// Pass 1: Inelastic compression + Coulomb friction + joints (impulses cached here exclude transient restitution).
 	let iters = if iterations == 0u32 { 1u32 } else { iterations }
 	for it in 0u32..iters {
 		for m in 0..m_count {
@@ -1875,7 +2049,7 @@ pub fn physics2d.solve_manifolds_warm_2d(
 				let rb_x_n = rbx * ny - rby * nx
 				let kn = im_a + im_b + ra_x_n * ra_x_n * ii_a + rb_x_n * rb_x_n * ii_b
 				if kn > 1e-6f32 {
-					let bias = mf_biases[m][p]
+					let bias = mf_spec_biases[m][p]
 					let djn = (-vn + bias) / kn
 					let old_jn = pt.normal_impulse
 					let new_jn = std.f32.max(0.0f32, old_jn + djn)
@@ -1915,6 +2089,143 @@ pub fn physics2d.solve_manifolds_warm_2d(
 		let apply_springs = it == 0u32
 		for ji in 0..joints.len() {
 			solve_joint_2d(mut bodies, joints[ji], dt, apply_springs)
+		}
+	}
+
+	// Pass 2: Normal-only restitution decoupled from friction, with per-island kinetic-energy conservation.
+	if any_rest {
+		let v1x = Vec.with_capacity<f32>(n)
+		let v1y = Vec.with_capacity<f32>(n)
+		let w1 = Vec.with_capacity<f32>(n)
+		let ke_p1 = Vec.with_capacity<f64>(n)
+		let ke_p2 = Vec.with_capacity<f64>(n)
+		let rest_a = Vec.with_capacity<f64>(n)
+		let rest_b = Vec.with_capacity<f64>(n)
+		let rest_scale = Vec.with_capacity<f64>(n)
+		for i in 0..n {
+			v1x.push(bodies.vx[i])
+			v1y.push(bodies.vy[i])
+			w1.push(bodies.ang_vel[i])
+			ke_p1.push(0.0f64)
+			ke_p2.push(0.0f64)
+			rest_a.push(0.0f64)
+			rest_b.push(0.0f64)
+			rest_scale.push(1.0f64)
+		}
+		for i in 0..n {
+			let r = body_root[i]
+			if bodies.inv_mass[i] > 0.0f32 && island_has_rest[r] {
+				let m_i = 1.0f64 / bodies.inv_mass[i].to_f64()
+				let i_i = if bodies.inv_inertia[i] > 0.0f32 { 1.0f64 / bodies.inv_inertia[i].to_f64() } else { 0.0f64 }
+				let vx = v1x[i].to_f64()
+				let vy = v1y[i].to_f64()
+				let w = w1[i].to_f64()
+				ke_p1[r] = ke_p1[r] + 0.5f64 * (m_i * (vx * vx + vy * vy) + i_i * w * w)
+			}
+		}
+
+		let rest_jn: Vec<Vec<f32>> = Vec.with_capacity<Vec<f32>>(m_count)
+		for m in 0..m_count {
+			let rj = Vec.with_capacity<f32>(active_mfs[m].points.len())
+			for _ in 0..active_mfs[m].points.len() {
+				rj.push(0.0f32)
+			}
+			rest_jn.push(move rj)
+		}
+
+		for it in 0u32..iters {
+			for m in 0..m_count {
+				if !island_has_rest[mf_island[m]] {
+					continue
+				}
+				let ia = mf_row_a[m]
+				let ib = mf_row_b[m]
+				let im_a = bodies.inv_mass[ia]
+				let im_b = bodies.inv_mass[ib]
+				let ii_a = if im_a > 0.0f32 { bodies.inv_inertia[ia] } else { 0.0f32 }
+				let ii_b = if im_b > 0.0f32 { bodies.inv_inertia[ib] } else { 0.0f32 }
+				let nx = active_mfs[m].normal.x
+				let ny = active_mfs[m].normal.y
+				let p_len = active_mfs[m].points.len()
+				for pi in 0..p_len {
+					let p = if (it & 1u32) == 0u32 { pi } else { p_len - 1u64 - pi }
+					let pt = active_mfs[m].points[p]
+					let rax = pt.world_a.x - bodies.x[ia]
+					let ray = pt.world_a.y - bodies.y[ia]
+					let rbx = pt.world_b.x - bodies.x[ib]
+					let rby = pt.world_b.y - bodies.y[ib]
+
+					let vax = bodies.vx[ia] - bodies.ang_vel[ia] * ray
+					let vay = bodies.vy[ia] + bodies.ang_vel[ia] * rax
+					let vbx = bodies.vx[ib] - bodies.ang_vel[ib] * rby
+					let vby = bodies.vy[ib] + bodies.ang_vel[ib] * rbx
+					let vn = (vbx - vax) * nx + (vby - vay) * ny
+
+					let ra_x_n = rax * ny - ray * nx
+					let rb_x_n = rbx * ny - rby * nx
+					let kn = im_a + im_b + ra_x_n * ra_x_n * ii_a + rb_x_n * rb_x_n * ii_b
+					if kn > 1e-6f32 {
+						let rb_val = mf_rest_biases[m][p]
+						let bias = if rb_val > 0.0f32 { rb_val } else { mf_spec_biases[m][p] }
+						let djn = (-vn + bias) / kn
+						let old_jn = rest_jn[m][p]
+						let new_jn = std.f32.max(0.0f32, old_jn + djn)
+						let apply_jn = new_jn - old_jn
+						rest_jn[m][p] = new_jn
+						if apply_jn != 0.0f32 {
+							wm2d_apply_impulse(mut bodies, ia, nx * apply_jn, ny * apply_jn, rax, ray, -1.0f32)
+							wm2d_apply_impulse(mut bodies, ib, nx * apply_jn, ny * apply_jn, rbx, rby, 1.0f32)
+						}
+					}
+				}
+			}
+			for ji in 0..joints.len() {
+				let jt = joints[ji]
+				if jt.kind != physics2d.JOINT2D_SPRING {
+					if bodies.row_of(jt.a) is .Some(ia) {
+						if bodies.row_of(jt.b) is .Some(ib) {
+							let r_active = (bodies.inv_mass[ia] > 0.0f32 && island_has_rest[body_root[ia]])
+								|| (bodies.inv_mass[ib] > 0.0f32 && island_has_rest[body_root[ib]])
+							if r_active {
+								solve_joint_2d(mut bodies, jt, dt, false)
+							}
+						}
+					}
+				}
+			}
+		}
+
+		for i in 0..n {
+			let r = body_root[i]
+			if bodies.inv_mass[i] > 0.0f32 && island_has_rest[r] && !island_has_energy_src[r] {
+				let m_i = 1.0f64 / bodies.inv_mass[i].to_f64()
+				let i_i = if bodies.inv_inertia[i] > 0.0f32 { 1.0f64 / bodies.inv_inertia[i].to_f64() } else { 0.0f64 }
+				let vx1 = v1x[i].to_f64(); let vy1 = v1y[i].to_f64(); let ww1 = w1[i].to_f64()
+				let vx2 = bodies.vx[i].to_f64(); let vy2 = bodies.vy[i].to_f64(); let ww2 = bodies.ang_vel[i].to_f64()
+				let dvx = vx2 - vx1; let dvy = vy2 - vy1; let dw = ww2 - ww1
+				ke_p2[r] = ke_p2[r] + 0.5f64 * (m_i * (vx2 * vx2 + vy2 * vy2) + i_i * ww2 * ww2)
+				rest_a[r] = rest_a[r] + m_i * (dvx * dvx + dvy * dvy) + i_i * dw * dw
+				rest_b[r] = rest_b[r] + m_i * (vx1 * dvx + vy1 * dvy) + i_i * ww1 * dw
+			}
+		}
+		for i in 0..n {
+			if body_root[i] == i && island_has_rest[i] && !island_has_energy_src[i] && ke_p2[i] > ke_init[i] {
+				if ke_p1[i] >= ke_init[i] || rest_a[i] <= 1e-18f64 {
+					rest_scale[i] = 0.0f64
+				} else {
+					let disc = std.f64.max(0.0f64, rest_b[i] * rest_b[i] - 2.0f64 * rest_a[i] * (ke_p1[i] - ke_init[i]))
+					rest_scale[i] = std.f64.clamp((-rest_b[i] + std.f64.sqrt(disc)) / rest_a[i], 0.0f64, 1.0f64)
+				}
+			}
+		}
+		for i in 0..n {
+			let r = body_root[i]
+			if bodies.inv_mass[i] > 0.0f32 && rest_scale[r] < 1.0f64 {
+				let s = rest_scale[r]
+				bodies.vx[i] = (v1x[i].to_f64() + s * (bodies.vx[i].to_f64() - v1x[i].to_f64())).to_f32()
+				bodies.vy[i] = (v1y[i].to_f64() + s * (bodies.vy[i].to_f64() - v1y[i].to_f64())).to_f32()
+				bodies.ang_vel[i] = (w1[i].to_f64() + s * (bodies.ang_vel[i].to_f64() - w1[i].to_f64())).to_f32()
+			}
 		}
 	}
 
