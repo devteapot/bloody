@@ -592,26 +592,26 @@ pub fn render.Camera3D.default() -> render.Camera3D {
 }
 
 priv fn safe_look_at_up(eye: spatial.Vec3, target: spatial.Vec3, up: spatial.Vec3) -> spatial.Vec3 {
-	let fwd = target.sub(eye)
-	let flen = fwd.len()
-	let ulen = up.len()
-	let u = if ulen > 1e-6f32 && std.f32.is_finite(ulen) {
-		up.scale(1.0f32 / ulen)
-	} else {
+	let f = target.sub(eye).normalize()
+	if f.len_sq() <= 0.000001f32 {
+		f = spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+	}
+	let u = up.normalize()
+	if u.len_sq() > 0.000001f32 && std.f32.abs(f.dot(u)) < 0.999999f32 {
+		return u
+	}
+	if std.f32.abs(f.y) < 0.9f32 {
 		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
-	}
-	if !(flen > 1e-6f32) || !std.f32.is_finite(flen) {
-		return u
-	}
-	let f = fwd.scale(1.0f32 / flen)
-	if f.cross(u).len() > 1e-4f32 {
-		return u
-	}
-	if std.f32.abs(f.z) < 0.9f32 {
-		spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)
 	} else {
-		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)
 	}
+}
+
+/// Computes the orthonormal `(forward, right, up)` camera basis matching `Camera3D.view_matrix`.
+pub fn render.Camera3D.basis(cam: render.Camera3D) -> (spatial.Vec3, spatial.Vec3, spatial.Vec3) {
+	let safe_up = safe_look_at_up(cam.eye, cam.target, cam.up)
+	let (right, up, fwd) = spatial.camera_basis_rh(cam.eye, cam.target, safe_up)
+	(fwd, right, up)
 }
 
 pub fn render.Camera3D.view_matrix(cam: render.Camera3D) -> spatial.Mat4 {
@@ -1249,6 +1249,7 @@ struct FrameUniforms {
 	light_dir_amb: vec4<f32>,
 	camera_eye_fog: vec4<f32>,
 	fog_color: vec4<f32>,
+	cam_ortho_dir: vec4<f32>, // xyz = normalize(eye - target), w = is_ortho (1.0 if ortho_height > 0)
 }
 struct InstanceData {
 	model: mat4x4<f32>,
@@ -1310,7 +1311,12 @@ fn fs_3d(in: VsOut) -> @location(0) vec4<f32> {
 	let base = in.color.rgb * texel.rgb;
 	let n = normalize(in.normal);
 	let l = normalize(frame.light_dir_amb.xyz);
-	let v = normalize(frame.camera_eye_fog.xyz - in.world_pos);
+	let to_eye = frame.camera_eye_fog.xyz - in.world_pos;
+	let persp_dist = length(to_eye);
+	let persp_v = to_eye / max(persp_dist, 0.0001);
+	let is_ortho = frame.cam_ortho_dir.w > 0.5;
+	let ortho_v = normalize(frame.cam_ortho_dir.xyz);
+	let v = select(persp_v, ortho_v, is_ortho);
 	let h = normalize(l + v);
 
 	let amb = frame.light_dir_amb.w;
@@ -1320,7 +1326,7 @@ fn fs_3d(in: VsOut) -> @location(0) vec4<f32> {
 	let fresnel = pow(1.0 - max(dot(n, v), 0.0), 3.0) * 0.18;
 
 	let lit = base * (amb * hemi + diff * 0.80) + vec3<f32>(spec + fresnel);
-	let dist = length(frame.camera_eye_fog.xyz - in.world_pos);
+	let dist = select(persp_dist, max(dot(to_eye, ortho_v), 0.0), is_ortho);
 	let fog_t = clamp((dist - 28.0) / 110.0, 0.0, 0.65);
 	let final_rgb = mix(min(lit, vec3<f32>(1.0)), frame.fog_color.rgb, fog_t);
 	return vec4<f32>(final_rgb, in.color.a * texel.a);
@@ -1669,6 +1675,20 @@ priv struct render.BatchKey3D {
 	pub texture_id: u32
 }
 
+priv fn pack_3d_frame_uniforms(rw: render.RenderWorld, aspect: f32) -> Vec<u8> {
+	let vp = rw.camera_3d.view_proj(aspect)
+	let (fwd, _, _) = rw.camera_3d.basis()
+	let ortho_dir = fwd.scale(-1.0f32)
+	let is_ortho: f32 = if rw.camera_3d.ortho_height > 0.0f32 { 1.0f32 } else { 0.0f32 }
+	let ubytes = std.bytes.Bytes.with_capacity(128u64)
+	vp.push_bytes_le(mut ubytes)
+	push_f32_le(mut ubytes, rw.light_dir.x); push_f32_le(mut ubytes, rw.light_dir.y); push_f32_le(mut ubytes, rw.light_dir.z); push_f32_le(mut ubytes, rw.ambient)
+	push_f32_le(mut ubytes, rw.camera_3d.eye.x); push_f32_le(mut ubytes, rw.camera_3d.eye.y); push_f32_le(mut ubytes, rw.camera_3d.eye.z); push_f32_le(mut ubytes, 1.0f32)
+	push_f32_le(mut ubytes, rw.clear_color.r); push_f32_le(mut ubytes, rw.clear_color.g); push_f32_le(mut ubytes, rw.clear_color.b); push_f32_le(mut ubytes, 1.0f32)
+	push_f32_le(mut ubytes, ortho_dir.x); push_f32_le(mut ubytes, ortho_dir.y); push_f32_le(mut ubytes, ortho_dir.z); push_f32_le(mut ubytes, is_ortho)
+	std.bytes.Bytes.into_vec(move ubytes)
+}
+
 pub fn render.render_3d_offscreen(rw: render.RenderWorld, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let bpr = render.checked_align_bpr(width)?
 	let buf_size = bpr.to_u64() * height.to_u64()
@@ -1712,15 +1732,10 @@ pub fn render.render_3d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 	defer gpu_api.Gpu.destroy_render_pipeline(move pipe)
 
 	let aspect = width.to_f32() / (if height == 0u32 { 1.0f32 } else { height.to_f32() })
-	let vp = rw.camera_3d.view_proj(aspect)
-	let ubytes = std.bytes.Bytes.with_capacity(112u64)
-	vp.push_bytes_le(mut ubytes)
-	push_f32_le(mut ubytes, rw.light_dir.x); push_f32_le(mut ubytes, rw.light_dir.y); push_f32_le(mut ubytes, rw.light_dir.z); push_f32_le(mut ubytes, rw.ambient)
-	push_f32_le(mut ubytes, rw.camera_3d.eye.x); push_f32_le(mut ubytes, rw.camera_3d.eye.y); push_f32_le(mut ubytes, rw.camera_3d.eye.z); push_f32_le(mut ubytes, 1.0f32)
-	push_f32_le(mut ubytes, rw.clear_color.r); push_f32_le(mut ubytes, rw.clear_color.g); push_f32_le(mut ubytes, rw.clear_color.b); push_f32_le(mut ubytes, 1.0f32)
+	let ubytes = pack_3d_frame_uniforms(rw, aspect)
 
 	let ubuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
-		size: 112u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+		size: 128u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
 	})?
 	defer gpu_api.Gpu.destroy_buffer(move ubuf)
 	gpu_api.Gpu.write_buffer(mut ubuf, 0u64, ubytes.view_of())
@@ -1799,7 +1814,7 @@ pub fn render.render_3d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 			gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
 
 			let bgb = gpu_api.Gpu.begin_bind_group()
-			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubuf, 0u64, 112u64)
+			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubuf, 0u64, 128u64)
 			gpu_api.Gpu.bind_buffer(mut bgb, 1u32, sbuf, 0u64, inst_bytes.len())
 			gpu_api.Gpu.bind_texture(mut bgb, 2u32, gtex)
 			gpu_api.Gpu.bind_sampler(mut bgb, 3u32, true)

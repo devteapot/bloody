@@ -594,10 +594,10 @@ struct Scene3DUniforms {
 	view_proj: mat4x4<f32>,
 	cam_eye_fog_start: vec4<f32>,
 	sun_dir_fog_end: vec4<f32>,
-	sun_light_pad: vec4<f32>,
-	amb_sky_pad: vec4<f32>,
-	amb_gnd_pad: vec4<f32>,
-	fog_color_pad: vec4<f32>,
+	sun_light_pad: vec4<f32>, // w = ortho_dir.x
+	amb_sky_pad: vec4<f32>,   // w = ortho_dir.y
+	amb_gnd_pad: vec4<f32>,   // w = ortho_dir.z
+	fog_color_pad: vec4<f32>, // w = is_ortho (1.0 if ortho_height > 0)
 	horizon_clock: vec4<f32>,
 }
 @group(0) @binding(0) var<uniform> scene: Scene3DUniforms;
@@ -637,8 +637,14 @@ fn fs_color3d(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec
 	let l_len = length(l_raw);
 	let l = select(normalize(vec3<f32>(0.36, 0.28, -0.89)), l_raw / max(l_len, 1e-6), l_len > 1e-6);
 	let to_eye = scene.cam_eye_fog_start.xyz - in.world_pos;
-	let dist = length(to_eye);
-	let v = to_eye / max(dist, 0.0001);
+	let persp_dist = length(to_eye);
+	let persp_v = to_eye / max(persp_dist, 0.0001);
+	let is_ortho = scene.fog_color_pad.w > 0.5;
+	let ortho_raw = vec3<f32>(scene.sun_light_pad.w, scene.amb_sky_pad.w, scene.amb_gnd_pad.w);
+	let ortho_len = length(ortho_raw);
+	let ortho_v = select(vec3<f32>(0.0, 0.0, 1.0), ortho_raw / max(ortho_len, 1e-6), ortho_len > 1e-6);
+	let v = select(persp_v, ortho_v, is_ortho);
+	let dist = select(persp_dist, max(dot(to_eye, ortho_v), 0.0), is_ortho);
 
 	let hemi = mix(scene.amb_gnd_pad.rgb, scene.amb_sky_pad.rgb, n.y * 0.5 + 0.5);
 	let ndotl = max(dot(n, l), 0.0);
@@ -739,12 +745,25 @@ pub fn render_sky.sky_pack_verts(verts: Vec<render_sky.ColorVert3D>) -> Vec<u8> 
 @derive(Copy, std.Eq, std.Show)
 priv struct SkyTriKey {
 	pub tri_idx: u64
-	pub dist_sq_bits: u32
+	pub depth_key: u32
 }
 
-/// Sorts triangles back-to-front relative to `eye` so overlapping translucent and additive
-/// surfaces blend in exact painter's order even when depth writes are enabled.
-pub fn render_sky.sky_pack_verts_sorted(verts: Vec<render_sky.ColorVert3D>, eye: spatial.Vec3) -> Vec<u8> {
+priv fn sky_f32_to_sortable_u32(v: f32) -> u32 {
+	if std.f32.is_nan(v) {
+		return 0u32
+	}
+	let bits = std.f32.to_bits(v)
+	if (bits & 0x8000_0000u32) != 0u32 {
+		bits ^ 0xFFFF_FFFFu32
+	} else {
+		bits ^ 0x8000_0000u32
+	}
+}
+
+/// Sorts triangles back-to-front by view-axis depth `(centroid - cam.eye).dot(fwd)` so
+/// overlapping translucent and additive surfaces blend in exact painter's order for both
+/// perspective and orthographic cameras even when depth writes are enabled.
+pub fn render_sky.sky_pack_verts_sorted(verts: Vec<render_sky.ColorVert3D>, cam: render.Camera3D) -> Vec<u8> {
 	let n_tris = verts.len() / 3u64
 	if n_tris == 0u64 {
 		return []
@@ -752,6 +771,8 @@ pub fn render_sky.sky_pack_verts_sorted(verts: Vec<render_sky.ColorVert3D>, eye:
 	if n_tris == 1u64 {
 		return render_sky.sky_pack_verts(verts)
 	}
+	let (fwd, _, _) = sky_camera_basis(cam)
+	let eye = cam.eye
 	let keys: Vec<SkyTriKey> = Vec.with_capacity<SkyTriKey>(n_tris)
 	for ti in 0..n_tris {
 		let b = ti * 3u64
@@ -759,14 +780,13 @@ pub fn render_sky.sky_pack_verts_sorted(verts: Vec<render_sky.ColorVert3D>, eye:
 		let cx = (v0.px + v1.px + v2.px) * 0.3333333f32 - eye.x
 		let cy = (v0.py + v1.py + v2.py) * 0.3333333f32 - eye.y
 		let cz = (v0.pz + v1.pz + v2.pz) * 0.3333333f32 - eye.z
-		let d2 = cx * cx + cy * cy + cz * cz
-		let bits = if std.f32.is_nan(d2) || d2 < 0.0f32 { 0u32 } else { std.f32.to_bits(d2) }
-		keys.push(SkyTriKey { tri_idx: ti, dist_sq_bits: bits })
+		let view_depth = cx * fwd.x + cy * fwd.y + cz * fwd.z
+		keys.push(SkyTriKey { tri_idx: ti, depth_key: sky_f32_to_sortable_u32(view_depth) })
 	}
 	keys.sort_by { a, b =>
-		if a.dist_sq_bits > b.dist_sq_bits {
+		if a.depth_key > b.depth_key {
 			Ordering.Less
-		} else if a.dist_sq_bits < b.dist_sq_bits {
+		} else if a.depth_key < b.depth_key {
 			Ordering.Greater
 		} else {
 			Ordering.Equal
@@ -787,30 +807,7 @@ pub fn render_sky.sky_pack_verts_sorted(verts: Vec<render_sky.ColorVert3D>, eye:
 }
 
 priv fn sky_camera_basis(cam: render.Camera3D) -> (spatial.Vec3, spatial.Vec3, spatial.Vec3) {
-	let diff = cam.target.sub(cam.eye)
-	let fwd = if diff.len_sq() > 1e-12f32 {
-		diff.normalize()
-	} else {
-		spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)
-	}
-	let up_in = if cam.up.len_sq() > 1e-12f32 {
-		cam.up.normalize()
-	} else {
-		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
-	}
-	let raw_right = fwd.cross(up_in)
-	let right = if raw_right.len_sq() > 1e-8f32 {
-		raw_right.normalize()
-	} else {
-		let alt_up = if std.f32.abs(fwd.z) < 0.9f32 {
-			spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
-		} else {
-			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
-		}
-		fwd.cross(alt_up).normalize()
-	}
-	let up = right.cross(fwd).normalize()
-	(fwd, right, up)
+	cam.basis()
 }
 
 priv fn sky_safe_sun_dir(sky: render_sky.SkyConfig) -> spatial.Vec3 {
@@ -856,14 +853,17 @@ pub fn render_sky.sky_pack_dome_uniforms(sky: render_sky.SkyConfig, cam: render.
 pub fn render_sky.sky_pack_3d_uniforms(sky: render_sky.SkyConfig, cam: render.Camera3D, aspect: f32) -> Vec<u8> {
 	let vp = cam.view_proj(aspect)
 	let sun_d = sky_safe_sun_dir(sky)
+	let (fwd, _, _) = sky_camera_basis(cam)
+	let ortho_dir = fwd.scale(-1.0f32)
+	let is_ortho: f32 = if cam.ortho_height > 0.0f32 { 1.0f32 } else { 0.0f32 }
 	let u = std.bytes.Bytes.with_capacity(176u64)
 	vp.push_bytes_le(mut u)
 	render.sky_push_f32_le(mut u, cam.eye.x); render.sky_push_f32_le(mut u, cam.eye.y); render.sky_push_f32_le(mut u, cam.eye.z); render.sky_push_f32_le(mut u, sky.fog_start)
 	render.sky_push_f32_le(mut u, sun_d.x); render.sky_push_f32_le(mut u, sun_d.y); render.sky_push_f32_le(mut u, sun_d.z); render.sky_push_f32_le(mut u, sky.fog_end)
-	render.sky_push_f32_le(mut u, sky.sun_light_r); render.sky_push_f32_le(mut u, sky.sun_light_g); render.sky_push_f32_le(mut u, sky.sun_light_b); render.sky_push_f32_le(mut u, 0.0f32)
-	render.sky_push_f32_le(mut u, sky.ambient_sky_r); render.sky_push_f32_le(mut u, sky.ambient_sky_g); render.sky_push_f32_le(mut u, sky.ambient_sky_b); render.sky_push_f32_le(mut u, 0.0f32)
-	render.sky_push_f32_le(mut u, sky.ambient_ground_r); render.sky_push_f32_le(mut u, sky.ambient_ground_g); render.sky_push_f32_le(mut u, sky.ambient_ground_b); render.sky_push_f32_le(mut u, 0.0f32)
-	render.sky_push_f32_le(mut u, sky.fog_r); render.sky_push_f32_le(mut u, sky.fog_g); render.sky_push_f32_le(mut u, sky.fog_b); render.sky_push_f32_le(mut u, 0.0f32)
+	render.sky_push_f32_le(mut u, sky.sun_light_r); render.sky_push_f32_le(mut u, sky.sun_light_g); render.sky_push_f32_le(mut u, sky.sun_light_b); render.sky_push_f32_le(mut u, ortho_dir.x)
+	render.sky_push_f32_le(mut u, sky.ambient_sky_r); render.sky_push_f32_le(mut u, sky.ambient_sky_g); render.sky_push_f32_le(mut u, sky.ambient_sky_b); render.sky_push_f32_le(mut u, ortho_dir.y)
+	render.sky_push_f32_le(mut u, sky.ambient_ground_r); render.sky_push_f32_le(mut u, sky.ambient_ground_g); render.sky_push_f32_le(mut u, sky.ambient_ground_b); render.sky_push_f32_le(mut u, ortho_dir.z)
+	render.sky_push_f32_le(mut u, sky.fog_r); render.sky_push_f32_le(mut u, sky.fog_g); render.sky_push_f32_le(mut u, sky.fog_b); render.sky_push_f32_le(mut u, is_ortho)
 	render.sky_push_f32_le(mut u, sky.horizon_r); render.sky_push_f32_le(mut u, sky.horizon_g); render.sky_push_f32_le(mut u, sky.horizon_b); render.sky_push_f32_le(mut u, sky.clock)
 	std.bytes.Bytes.into_vec(move u)
 }
@@ -951,8 +951,8 @@ priv fn sky_encode_scene_into(
 	defer gpu_api.Gpu.destroy_bind_group(move bg_3d)
 
 	let op_bytes = render_sky.sky_pack_verts(scene.opaque.verts)
-	let tr_bytes = render_sky.sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
-	let ad_bytes = render_sky.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
+	let tr_bytes = render_sky.sky_pack_verts_sorted(scene.translucent.verts, scene.camera)
+	let ad_bytes = render_sky.sky_pack_verts_sorted(scene.additive.verts, scene.camera)
 	let op_vcount = (op_bytes.len() / 48u64).to_u32()
 	let tr_vcount = (tr_bytes.len() / 48u64).to_u32()
 	let ad_vcount = (ad_bytes.len() / 48u64).to_u32()
