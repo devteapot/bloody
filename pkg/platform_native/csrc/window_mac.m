@@ -16,7 +16,7 @@ typedef struct BpnTouchPoint {
     float x;
     float y;
     float pressure;
-    uint32_t phase; /* 0 = Started, 1 = Moved, 2 = Ended, 3 = Cancelled */
+    uint32_t phase;
 } BpnTouchPoint;
 
 @class BpnWindow;
@@ -28,144 +28,142 @@ typedef struct BpnTouchPoint {
 }
 @end
 
-// Physical key codes match the X11 input bits, independent of keyboard layout.
 static uint64_t keyMask(unsigned short code) {
     switch (code) {
-        case 13: return 1ull << 0;  // W
-        case 1:  return 1ull << 1;  // S
-        case 0:  return 1ull << 2;  // A
-        case 2:  return 1ull << 3;  // D
-        case 126:return 1ull << 4;  // Up
-        case 125:return 1ull << 5;  // Down
-        case 123:return 1ull << 6;  // Left
-        case 124:return 1ull << 7;  // Right
-        case 49: return 1ull << 8;  // Space
-        case 36: return 1ull << 9;  // Return
-        case 53: return 1ull << 10; // Escape
-        case 38: return 1ull << 11; // J
-        case 40: return 1ull << 12; // K
-        case 3:  return 1ull << 11; // F
-        case 14: return 1ull << 13; // E
-        case 35: return 1ull << 14; // P
-        case 18: return 1ull << 15; // 1
-        case 19: return 1ull << 16; // 2
-        case 20: return 1ull << 17; // 3
-        case 12: return 1ull << 18; // Q
-        case 15: return 1ull << 19; // R
-        case 8:  return 1ull << 22; // C
-        case 11: return 1ull << 23; // B
-        case 5:  return 1ull << 24; // G
-        case 21: return 1ull << 25; // 4
-        case 23: return 1ull << 26; // 5
-        case 48: return 1ull << 27; // Tab
-        case 46: return 1ull << 28; // M
+        case 13: return 1ull << 0;
+        case 1:  return 1ull << 1;
+        case 0:  return 1ull << 2;
+        case 2:  return 1ull << 3;
+        case 126:return 1ull << 4;
+        case 125:return 1ull << 5;
+        case 123:return 1ull << 6;
+        case 124:return 1ull << 7;
+        case 49: return 1ull << 8;
+        case 36: return 1ull << 9;
+        case 53: return 1ull << 10;
+        case 38: return 1ull << 11;
+        case 40: return 1ull << 12;
+        case 3:  return 1ull << 11;
+        case 14: return 1ull << 13;
+        case 35: return 1ull << 14;
+        case 18: return 1ull << 15;
+        case 19: return 1ull << 16;
+        case 20: return 1ull << 17;
+        case 12: return 1ull << 18;
+        case 15: return 1ull << 19;
+        case 8:  return 1ull << 22;
+        case 11: return 1ull << 23;
+        case 5:  return 1ull << 24;
+        case 21: return 1ull << 25;
+        case 23: return 1ull << 26;
+        case 48: return 1ull << 27;
+        case 46: return 1ull << 28;
         default: return 0;
     }
 }
 
-// Maps macOS virtual keycodes (HIToolbox/Events.h) to USB HID Usage Page 0x07 scancodes.
 static uint8_t macKeyToHid(unsigned short code) {
     switch (code) {
-        case 0x00: return 4;   // A
-        case 0x0B: return 5;   // B
-        case 0x08: return 6;   // C
-        case 0x02: return 7;   // D
-        case 0x0E: return 8;   // E
-        case 0x03: return 9;   // F
-        case 0x05: return 10;  // G
-        case 0x04: return 11;  // H
-        case 0x22: return 12;  // I
-        case 0x26: return 13;  // J
-        case 0x28: return 14;  // K
-        case 0x25: return 15;  // L
-        case 0x2E: return 16;  // M
-        case 0x2D: return 17;  // N
-        case 0x1F: return 18;  // O
-        case 0x23: return 19;  // P
-        case 0x0C: return 20;  // Q
-        case 0x0F: return 21;  // R
-        case 0x01: return 22;  // S
-        case 0x11: return 23;  // T
-        case 0x20: return 24;  // U
-        case 0x09: return 25;  // V
-        case 0x0D: return 26;  // W
-        case 0x07: return 27;  // X
-        case 0x10: return 28;  // Y
-        case 0x06: return 29;  // Z
-        case 0x12: return 30;  // 1
-        case 0x13: return 31;  // 2
-        case 0x14: return 32;  // 3
-        case 0x15: return 33;  // 4
-        case 0x17: return 34;  // 5
-        case 0x16: return 35;  // 6
-        case 0x1A: return 36;  // 7
-        case 0x1C: return 37;  // 8
-        case 0x19: return 38;  // 9
-        case 0x1D: return 39;  // 0
-        case 0x24: return 40;  // Return
-        case 0x35: return 41;  // Escape
-        case 0x33: return 42;  // Backspace
-        case 0x30: return 43;  // Tab
-        case 0x31: return 44;  // Space
-        case 0x1B: return 45;  // -
-        case 0x18: return 46;  // =
-        case 0x21: return 47;  // [
-        case 0x1E: return 48;  // ]
-        case 0x2A: return 49;  // backslash
-        case 0x29: return 51;  // ;
-        case 0x27: return 52;  // '
-        case 0x32: return 53;  // `
-        case 0x2B: return 54;  // ,
-        case 0x2F: return 55;  // .
-        case 0x2C: return 56;  // /
-        case 0x39: return 57;  // CapsLock
-        case 0x7A: return 58;  // F1
-        case 0x78: return 59;  // F2
-        case 0x63: return 60;  // F3
-        case 0x76: return 61;  // F4
-        case 0x60: return 62;  // F5
-        case 0x61: return 63;  // F6
-        case 0x62: return 64;  // F7
-        case 0x64: return 65;  // F8
-        case 0x65: return 66;  // F9
-        case 0x6D: return 67;  // F10
-        case 0x67: return 68;  // F11
-        case 0x6F: return 69;  // F12
-        case 0x72: return 73;  // Insert / Help
-        case 0x73: return 74;  // Home
-        case 0x74: return 75;  // PageUp
-        case 0x75: return 76;  // Delete
-        case 0x77: return 77;  // End
-        case 0x79: return 78;  // PageDown
-        case 0x7C: return 79;  // Right
-        case 0x7B: return 80;  // Left
-        case 0x7D: return 81;  // Down
-        case 0x7E: return 82;  // Up
-        case 0x47: return 83;  // Keypad Clear / NumLock
-        case 0x4B: return 84;  // KP /
-        case 0x43: return 85;  // KP *
-        case 0x4E: return 86;  // KP -
-        case 0x45: return 87;  // KP +
-        case 0x4C: return 88;  // KP Enter
-        case 0x53: return 89;  // KP 1
-        case 0x54: return 90;  // KP 2
-        case 0x55: return 91;  // KP 3
-        case 0x56: return 92;  // KP 4
-        case 0x57: return 93;  // KP 5
-        case 0x58: return 94;  // KP 6
-        case 0x59: return 95;  // KP 7
-        case 0x5B: return 96;  // KP 8
-        case 0x5C: return 97;  // KP 9
-        case 0x52: return 98;  // KP 0
-        case 0x41: return 99;  // KP .
-        case 0x3B: return 224; // LCtrl
-        case 0x38: return 225; // LShift
-        case 0x3A: return 226; // LAlt
-        case 0x37: return 227; // LGui
-        case 0x3E: return 228; // RCtrl
-        case 0x3C: return 229; // RShift
-        case 0x3D: return 230; // RAlt
-        case 0x36: return 231; // RGui
+        case 0x00: return 4;
+        case 0x0B: return 5;
+        case 0x08: return 6;
+        case 0x02: return 7;
+        case 0x0E: return 8;
+        case 0x03: return 9;
+        case 0x05: return 10;
+        case 0x04: return 11;
+        case 0x22: return 12;
+        case 0x26: return 13;
+        case 0x28: return 14;
+        case 0x25: return 15;
+        case 0x2E: return 16;
+        case 0x2D: return 17;
+        case 0x1F: return 18;
+        case 0x23: return 19;
+        case 0x0C: return 20;
+        case 0x0F: return 21;
+        case 0x01: return 22;
+        case 0x11: return 23;
+        case 0x20: return 24;
+        case 0x09: return 25;
+        case 0x0D: return 26;
+        case 0x07: return 27;
+        case 0x10: return 28;
+        case 0x06: return 29;
+        case 0x12: return 30;
+        case 0x13: return 31;
+        case 0x14: return 32;
+        case 0x15: return 33;
+        case 0x17: return 34;
+        case 0x16: return 35;
+        case 0x1A: return 36;
+        case 0x1C: return 37;
+        case 0x19: return 38;
+        case 0x1D: return 39;
+        case 0x24: return 40;
+        case 0x35: return 41;
+        case 0x33: return 42;
+        case 0x30: return 43;
+        case 0x31: return 44;
+        case 0x1B: return 45;
+        case 0x18: return 46;
+        case 0x21: return 47;
+        case 0x1E: return 48;
+        case 0x2A: return 49;
+        case 0x29: return 51;
+        case 0x27: return 52;
+        case 0x32: return 53;
+        case 0x2B: return 54;
+        case 0x2F: return 55;
+        case 0x2C: return 56;
+        case 0x39: return 57;
+        case 0x7A: return 58;
+        case 0x78: return 59;
+        case 0x63: return 60;
+        case 0x76: return 61;
+        case 0x60: return 62;
+        case 0x61: return 63;
+        case 0x62: return 64;
+        case 0x64: return 65;
+        case 0x65: return 66;
+        case 0x6D: return 67;
+        case 0x67: return 68;
+        case 0x6F: return 69;
+        case 0x72: return 73;
+        case 0x73: return 74;
+        case 0x74: return 75;
+        case 0x75: return 76;
+        case 0x77: return 77;
+        case 0x79: return 78;
+        case 0x7C: return 79;
+        case 0x7B: return 80;
+        case 0x7D: return 81;
+        case 0x7E: return 82;
+        case 0x47: return 83;
+        case 0x4B: return 84;
+        case 0x43: return 85;
+        case 0x4E: return 86;
+        case 0x45: return 87;
+        case 0x4C: return 88;
+        case 0x53: return 89;
+        case 0x54: return 90;
+        case 0x55: return 91;
+        case 0x56: return 92;
+        case 0x57: return 93;
+        case 0x58: return 94;
+        case 0x59: return 95;
+        case 0x5B: return 96;
+        case 0x5C: return 97;
+        case 0x52: return 98;
+        case 0x41: return 99;
+        case 0x3B: return 224;
+        case 0x38: return 225;
+        case 0x3A: return 226;
+        case 0x37: return 227;
+        case 0x3E: return 228;
+        case 0x3C: return 229;
+        case 0x3D: return 230;
+        case 0x36: return 231;
         default:   return 0;
     }
 }
@@ -207,7 +205,6 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
 - (void)commitPendingFrame;
 @end
 
-/* Multi-window registry routing NSEvents independently across up to 8 live windows. */
 static BpnWindow *g_bpn_windows[BPN_MAX_WINDOWS];
 static uint64_t g_bpn_next_window_id = 1ull;
 
@@ -726,7 +723,6 @@ uint32_t bpn_window_poll(uint64_t handle) {
     BpnWindow *win = (BpnWindow *)handle;
     if (!win) return 0;
     @autoreleasepool {
-        // Clear ended/cancelled touches from previous frame before draining new events.
         for (uint32_t i = 0; i < BPN_MAX_TOUCHES; i++) {
             if (win->touches[i].active && win->touches[i].phase >= 2u) {
                 win->touches[i].active = 0u;

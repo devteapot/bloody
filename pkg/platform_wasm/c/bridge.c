@@ -22,7 +22,6 @@ void bloody_wasm_slot_set(uint64_t v) {
     g_bloody_wasm_slot = v;
 }
 
-// Holds the `std.hot` box of `platform_wasm.WasmStorageState`. Blood owns the save bytes.
 static uint64_t g_bloody_wasm_storage_slot = 0;
 
 uint64_t bloody_wasm_storage_slot_get(void) {
@@ -95,8 +94,6 @@ float bloody_wasm_rumble_high(uint32_t slot) {
     return slot < 4u ? g_bloody_wasm_pads[slot].rumble_high : 0.0f;
 }
 
-// ---- Pointer state (mouse/touch + relative deltas) ----
-
 static float g_pointer_x = 0.0f;
 static float g_pointer_y = 0.0f;
 static float g_pointer_dx = 0.0f;
@@ -164,8 +161,6 @@ float bloody_wasm_pointer_wheel(void) {
     return w;
 }
 
-// ---- Full 256-bit USB HID keyboard words ----
-
 static uint64_t g_hid_words[4];
 
 void bloody_wasm_hid_set_word(uint32_t word_idx, uint64_t bits) {
@@ -203,8 +198,6 @@ void bloody_wasm_hid_clear(void) {
     g_hid_words[3] = 0u;
 }
 
-// ---- Canvas metrics ----
-
 static uint32_t g_canvas_width = 1280u;
 static uint32_t g_canvas_height = 720u;
 static float g_canvas_dpr = 1.0f;
@@ -227,8 +220,6 @@ float bloody_wasm_canvas_dpr(void) {
     return g_canvas_dpr;
 }
 
-// ---- Cursor style hint ----
-
 static uint32_t g_cursor_style = 0u;
 
 void bloody_wasm_cursor_set(uint32_t style) {
@@ -239,8 +230,6 @@ uint32_t bloody_wasm_cursor_get(void) {
     return g_cursor_style;
 }
 
-// ---- Multi-touch state (up to 10 concurrent touches) ----
-
 #define BLOODY_WASM_MAX_TOUCHES 10u
 
 typedef struct BloodyWasmTouch {
@@ -248,7 +237,7 @@ typedef struct BloodyWasmTouch {
     uint32_t id;
     float x;
     float y;
-    uint32_t phase; /* 0 = Started, 1 = Moved, 2 = Ended, 3 = Cancelled */
+    uint32_t phase;
 } BloodyWasmTouch;
 
 static BloodyWasmTouch g_touches[BLOODY_WASM_MAX_TOUCHES];
@@ -334,8 +323,6 @@ uint32_t bloody_wasm_touch_phase(uint32_t idx) {
     return t ? t->phase : 0u;
 }
 
-// ---- Pinch / Rotate gesture deltas ----
-
 static float g_gesture_pinch = 0.0f;
 static float g_gesture_rotate = 0.0f;
 
@@ -355,8 +342,6 @@ float bloody_wasm_gesture_rotate(void) {
     g_gesture_rotate = 0.0f;
     return v;
 }
-
-// ---- IME preedit buffer + committed UTF-8 ring ----
 
 #define BLOODY_WASM_IME_CAP 256u
 

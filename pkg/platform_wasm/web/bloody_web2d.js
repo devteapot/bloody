@@ -1,6 +1,3 @@
-// Bloody Web2D: Pull-ABI command stream executor for Gpu.Wasm.
-// Tries WebGPU first, falls back to WebGL2. Zero per-frame JS allocations.
-
 const OP_CLEAR = 1;
 const OP_WRITE_BUF = 2;
 const OP_DRAW = 3;
@@ -14,7 +11,6 @@ const OP_WRITE_TEX = 10;
 const OP_BEGIN_RT = 11;
 const OP_END_RT = 12;
 
-// Blend codes from gpu_api.wasm_blend_code, used by SET_BLEND and every pipeline-creation opcode.
 export const BLEND_OPAQUE = 0;
 export const BLEND_ALPHA = 1;
 export const BLEND_ADDITIVE = 2;
@@ -22,15 +18,14 @@ export const BLEND_PREMULTIPLIED = 3;
 export const BLEND_MULTIPLY = 4;
 export const BLEND_CODES = Object.freeze([BLEND_OPAQUE, BLEND_ALPHA, BLEND_ADDITIVE, BLEND_PREMULTIPLIED, BLEND_MULTIPLY]);
 
-// Vertex layout from render.quad2d_vertex_layout: 17 floats.
 export const VERT_STRIDE = 68;
 export const VERT_ATTRIBUTES = Object.freeze([
-  Object.freeze({ shaderLocation: 0, offset: 0, format: "float32x2" }), // pos
-  Object.freeze({ shaderLocation: 1, offset: 8, format: "float32x2" }), // uv
-  Object.freeze({ shaderLocation: 2, offset: 16, format: "float32x4" }), // color
-  Object.freeze({ shaderLocation: 3, offset: 32, format: "float32x4" }), // shape, shape_param, aspect, grad_mode
-  Object.freeze({ shaderLocation: 4, offset: 48, format: "float32x4" }), // color2
-  Object.freeze({ shaderLocation: 5, offset: 64, format: "float32" }), // grad_angle
+  Object.freeze({ shaderLocation: 0, offset: 0, format: "float32x2" }),
+  Object.freeze({ shaderLocation: 1, offset: 8, format: "float32x2" }),
+  Object.freeze({ shaderLocation: 2, offset: 16, format: "float32x4" }),
+  Object.freeze({ shaderLocation: 3, offset: 32, format: "float32x4" }),
+  Object.freeze({ shaderLocation: 4, offset: 48, format: "float32x4" }),
+  Object.freeze({ shaderLocation: 5, offset: 64, format: "float32" }),
 ]);
 const VERT_FORMAT_FLOATS = { "float32": 1, "float32x2": 2, "float32x4": 4 };
 
@@ -82,7 +77,6 @@ export function applyGlBlendState(gl, blend) {
   );
 }
 
-/// Declares the 2D vertex attributes on the bound VAO and ARRAY_BUFFER.
 export function bindGlQuadAttributes(gl) {
   for (const a of VERT_ATTRIBUTES) {
     gl.enableVertexAttribArray(a.shaderLocation);
@@ -90,26 +84,19 @@ export function bindGlQuadAttributes(gl) {
   }
 }
 
-/// QUAD2D_WGSL fragment entry point for a blend code, matching render.quad_fragment_entry.
 export function quadFragmentEntry(code) {
   if (code === BLEND_PREMULTIPLIED) return "fs_2d_premultiplied";
   return code === BLEND_MULTIPLY || code === BLEND_OPAQUE ? "fs_2d_premultiply" : "fs_2d";
 }
 
-// ---------------------------------------------------------------------------
-// Procedural textures
-// ---------------------------------------------------------------------------
-
 export function createProceduralTextures() {
   const textures = new Map();
 
-  // Slot 0: 2x2 white
   {
     const data = new Uint8Array(16).fill(255);
     textures.set(0, { width: 2, height: 2, data });
   }
 
-  // Slot 1: 64x64 checker
   {
     const size = 64, cell = 8;
     const data = new Uint8Array(size * size * 4);
@@ -124,7 +111,6 @@ export function createProceduralTextures() {
     textures.set(1, { width: size, height: size, data });
   }
 
-  // Slot 5: 64x64 radial glow (center alpha 0.875, 0.447 at r=0.32, smooth falloff to 0 at r=1)
   {
     const size = 64;
     const data = new Uint8Array(size * size * 4);
@@ -145,11 +131,6 @@ export function createProceduralTextures() {
   return textures;
 }
 
-// ---------------------------------------------------------------------------
-// Shader source (shared layout between WebGPU WGSL and WebGL2 GLSL)
-// ---------------------------------------------------------------------------
-
-// Verbatim copy of render.SHADER_2D_WGSL from pkg/render/render.blood. verify_webgpu_abi.mjs compares them.
 export const QUAD2D_WGSL = `
 @group(0) @binding(0) var sprite_tex: texture_2d<f32>;
 @group(0) @binding(1) var sprite_samp: sampler;
@@ -286,9 +267,6 @@ fn fs_2d_premultiplied(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
-// This backend uploads textures premultiplied, so its entry points take premultiplied texels and always
-// output premultiplied alpha. Render targets keep whatever was drawn into them, so BLEND_PREMULTIPLIED
-// samples them unchanged through fs_2d_premultiplied, and recovers the original bytes of uploaded textures.
 const WGSL_SHADER = QUAD2D_WGSL + `
 @fragment
 fn fs_2d_premul_tex(in: VsOut) -> @location(0) vec4<f32> {
@@ -306,7 +284,6 @@ fn fs_2d_premultiplied_upload(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
-// GLSL ES 3.00 port of QUAD2D_WGSL. bloody_web3d.js shares these pieces.
 export const QUAD2D_GLSL_VERT = `#version 300 es
 precision highp float;
 layout(location=0) in vec2 a_pos;
@@ -404,9 +381,9 @@ vec4 fill_premultiplied() {
 }
 `;
 
-const FILL_STRAIGHT = 0; // straight fill, premultiplied texel (every mode except BLEND_PREMULTIPLIED)
-const FILL_PREMULTIPLIED = 1; // premultiplied fill, texel sampled unchanged (render targets)
-const FILL_PREMULTIPLIED_UPLOAD = 2; // premultiplied fill, original bytes of an uploaded texel
+const FILL_STRAIGHT = 0;
+const FILL_PREMULTIPLIED = 1;
+const FILL_PREMULTIPLIED_UPLOAD = 2;
 
 const GLSL_FRAG = QUAD2D_GLSL_FRAG_COMMON + `
 uniform int u_fill;
@@ -423,10 +400,6 @@ void main() {
   if (u_fill == ${FILL_PREMULTIPLIED_UPLOAD}) texel.rgb /= max(texel.a, 0.00001);
   outColor = texel * fill_premultiplied() * mask;
 }`;
-
-// ---------------------------------------------------------------------------
-// WebGL2 backend
-// ---------------------------------------------------------------------------
 
 function createWebGL2Backend(canvas, textureMap) {
   const gl = canvas.getContext("webgl2", {
@@ -488,7 +461,7 @@ function createWebGL2Backend(canvas, textureMap) {
   const glTextures = new Map();
   const glFbos = new Map();
   let activeRtTex = null;
-  const rtIds = new Set(); // texture ids last written by a render target pass
+  const rtIds = new Set();
   const whiteTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, whiteTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16).fill(255));
@@ -512,8 +485,6 @@ function createWebGL2Backend(canvas, textureMap) {
       glTextures.set(id, tex);
     }
     gl.bindTexture(gl.TEXTURE_2D, tex);
-    // Upload premultiplied alpha so bilinear and mipmap filtering around transparent
-    // sprite and glyph edges never bleeds dark RGB fringe into visible pixels.
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     const w = source.width || source.displayWidth || 2;
     const h = source.height || source.displayHeight || 2;
@@ -527,9 +498,6 @@ function createWebGL2Backend(canvas, textureMap) {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
-    // Keep font atlases (HTMLCanvasElement) and small textures crisp with pure LINEAR;
-    // use LINEAR_MIPMAP_NEAREST + anisotropy on large art sheets to avoid trilinear blur
-    // while preventing shimmer when downscaling large sprites.
     const isCanvasFont = typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement;
     const useMips = opts.mipmaps !== undefined ? !!opts.mipmaps : (!isCanvasFont && w >= 256 && h >= 256);
     if (useMips) {
@@ -658,7 +626,6 @@ function createWebGL2Backend(canvas, textureMap) {
     setScissor(x, y, w, h) {
       gl.enable(gl.SCISSOR_TEST);
       scissorEnabled = true;
-      // Render targets are drawn with u_flip_y = -1, so their row 0 is already the top row.
       gl.scissor(x, activeRtTex ? y : canvas.height - y - h, w, h);
     },
     draw(vertCount, firstVert) {
@@ -679,10 +646,6 @@ function createWebGL2Backend(canvas, textureMap) {
     },
   };
 }
-
-// ---------------------------------------------------------------------------
-// WebGPU backend
-// ---------------------------------------------------------------------------
 
 async function createWebGPUBackend(canvas, textureMap) {
   if (!navigator.gpu) return null;
@@ -716,7 +679,6 @@ async function createWebGPUBackend(canvas, textureMap) {
     });
   }
 
-  // Indexed by blend code
   const pipelines = BLEND_CODES.map((code) =>
     makePipeline(code, code === BLEND_PREMULTIPLIED ? "fs_2d_premultiplied_upload" : "fs_2d_premul_tex"));
   const pipePremultipliedRt = makePipeline(BLEND_PREMULTIPLIED, "fs_2d_premultiplied");
@@ -724,7 +686,7 @@ async function createWebGPUBackend(canvas, textureMap) {
 
   const gpuTextures = new Map();
   const bindGroups = new Map();
-  const rtIds = new Set(); // texture ids last written by a render target pass
+  const rtIds = new Set();
 
   function uploadTexture(id, source) {
     const width = source.width || source.displayWidth || 2;
@@ -775,7 +737,6 @@ async function createWebGPUBackend(canvas, textureMap) {
   let vbufCapacity = 512 * 1024;
   let vbuf = device.createBuffer({ size: vbufCapacity, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
 
-  // Pre-allocated flat draw list (zero per-frame allocations)
   const clearValue = { r: 0, g: 0, b: 0, a: 1 };
   let drawCap = 256;
   let drawBlend = new Uint8Array(drawCap);
@@ -924,10 +885,6 @@ async function createWebGPUBackend(canvas, textureMap) {
     },
   };
 }
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
 
 export async function createBloodyWeb2D(canvas, textureMap) {
   let backend = null;

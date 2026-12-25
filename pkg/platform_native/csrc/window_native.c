@@ -23,16 +23,6 @@
 #include <windows.h>
 #endif
 
-/*
- * Cross-platform native OS window and input event loop shim for Bloody platform_native.
- * Backends:
- *   0 = headless (fallback when no display server is present)
- *   1 = Linux Wayland (runtime-loaded libwayland-client.so.0 + xdg-shell + pointer constraints)
- *   2 = Linux X11 (Xlib)
- *   3 = macOS Cocoa + CAMetalLayer (pure C11 via Objective-C runtime)
- *   4 = Windows Win32 (CreateWindowExW + PeekMessageW + WM_INPUT + DPI awareness)
- */
-
 #define BPN_BACKEND_HEADLESS 0u
 #define BPN_BACKEND_WAYLAND  1u
 #define BPN_BACKEND_X11      2u
@@ -50,12 +40,11 @@ typedef struct BpnTouchPoint {
     float x;
     float y;
     float pressure;
-    uint32_t phase; /* 0 = Started, 1 = Moved, 2 = Ended, 3 = Cancelled */
+    uint32_t phase;
 } BpnTouchPoint;
 
 static uint64_t g_bpn_next_window_id = 1ULL;
 
-/* Key bitmask bits shared with platform_native.blood */
 #define BPN_BIT_W      (1ULL << 0)
 #define BPN_BIT_S      (1ULL << 1)
 #define BPN_BIT_A      (1ULL << 2)
@@ -96,9 +85,6 @@ static void bpn_hid_clear(uint64_t words[4], uint8_t hid) {
     words[hid >> 6] &= ~(1ULL << (hid & 63u));
 }
 
-/* ============================================================================
- * Linux Wayland runtime ABI (loaded via dlopen("libwayland-client.so.0"))
- * ========================================================================== */
 #ifdef __linux__
 
 struct bpn_wl_display;
@@ -236,7 +222,6 @@ static const struct bpn_wl_interface bpn_xdg_toplevel_interface = {
     2, bpn_xdg_toplevel_events,
 };
 
-/* zwp_pointer_constraints_v1 / zwp_locked_pointer_v1 protocol interfaces */
 static const struct bpn_wl_message bpn_zwp_pointer_constraints_requests[] = {
     { "destroy", "", bpn_xdg_null_types },
     { "lock_pointer", "noo?ou", bpn_lock_pointer_types },
@@ -266,7 +251,6 @@ static const struct bpn_wl_interface bpn_zwp_locked_pointer_v1_interface = {
     2, bpn_zwp_locked_pointer_events,
 };
 
-/* zwp_relative_pointer_manager_v1 / zwp_relative_pointer_v1 protocol interfaces */
 static const struct bpn_wl_message bpn_zwp_rel_mgr_requests[] = {
     { "destroy", "", bpn_xdg_null_types },
     { "get_relative_pointer", "no", bpn_get_rel_pointer_types },
@@ -341,23 +325,17 @@ static int bpn_wl_load_api(BpnWlApi *api) {
     return 1;
 }
 
-#endif /* __linux__ */
-
-/* ============================================================================
- * Window struct
- * ========================================================================== */
+#endif
 
 typedef struct BpnWindow {
     uint64_t window_id;
     uint32_t backend_kind;
     uint32_t focused;
 #ifdef __linux__
-    /* X11 state */
     Display *dpy;
     Window win;
     Atom wm_delete;
     Cursor blank_cursor;
-    /* Wayland state */
     BpnWlApi wl;
     struct bpn_wl_display *wl_display;
     struct bpn_wl_proxy *wl_registry;
@@ -483,9 +461,6 @@ static uint8_t g_fallback_clipboard[BPN_CLIPBOARD_CAP];
 static uint32_t g_fallback_clipboard_len = 0u;
 #endif
 
-/* ============================================================================
- * Linux key mapping + Wayland listeners
- * ========================================================================== */
 #ifdef __linux__
 
 static uint64_t map_x11_keysym(KeySym ks) {
@@ -569,7 +544,6 @@ static uint8_t map_x11_keysym_hid(KeySym ks) {
     }
 }
 
-/* Linux evdev / input-event-codes keycodes delivered by wl_keyboard::key */
 static uint64_t map_linux_keycode(uint32_t key) {
     switch (key) {
         case 17u:  return BPN_BIT_W;
@@ -605,92 +579,91 @@ static uint64_t map_linux_keycode(uint32_t key) {
     }
 }
 
-/* Maps Linux evdev keycodes (input-event-codes.h) to USB HID Usage Page 0x07. */
 static uint8_t map_linux_keycode_hid(uint32_t key) {
     switch (key) {
-        case 30u: return 4u;   /* A */
-        case 48u: return 5u;   /* B */
-        case 46u: return 6u;   /* C */
-        case 32u: return 7u;   /* D */
-        case 18u: return 8u;   /* E */
-        case 33u: return 9u;   /* F */
-        case 34u: return 10u;  /* G */
-        case 35u: return 11u;  /* H */
-        case 23u: return 12u;  /* I */
-        case 36u: return 13u;  /* J */
-        case 37u: return 14u;  /* K */
-        case 38u: return 15u;  /* L */
-        case 50u: return 16u;  /* M */
-        case 49u: return 17u;  /* N */
-        case 24u: return 18u;  /* O */
-        case 25u: return 19u;  /* P */
-        case 16u: return 20u;  /* Q */
-        case 19u: return 21u;  /* R */
-        case 31u: return 22u;  /* S */
-        case 20u: return 23u;  /* T */
-        case 22u: return 24u;  /* U */
-        case 47u: return 25u;  /* V */
-        case 17u: return 26u;  /* W */
-        case 45u: return 27u;  /* X */
-        case 21u: return 28u;  /* Y */
-        case 44u: return 29u;  /* Z */
-        case 2u:  return 30u;  /* 1 */
-        case 3u:  return 31u;  /* 2 */
-        case 4u:  return 32u;  /* 3 */
-        case 5u:  return 33u;  /* 4 */
-        case 6u:  return 34u;  /* 5 */
-        case 7u:  return 35u;  /* 6 */
-        case 8u:  return 36u;  /* 7 */
-        case 9u:  return 37u;  /* 8 */
-        case 10u: return 38u;  /* 9 */
-        case 11u: return 39u;  /* 0 */
-        case 28u: return 40u;  /* Enter */
-        case 1u:  return 41u;  /* Esc */
-        case 14u: return 42u;  /* Backspace */
-        case 15u: return 43u;  /* Tab */
-        case 57u: return 44u;  /* Space */
-        case 12u: return 45u;  /* - */
-        case 13u: return 46u;  /* = */
-        case 26u: return 47u;  /* [ */
-        case 27u: return 48u;  /* ] */
-        case 43u: return 49u;  /* \ */
-        case 39u: return 51u;  /* ; */
-        case 40u: return 52u;  /* ' */
-        case 41u: return 53u;  /* ` */
-        case 51u: return 54u;  /* , */
-        case 52u: return 55u;  /* . */
-        case 53u: return 56u;  /* / */
-        case 58u: return 57u;  /* CapsLock */
-        case 59u: return 58u;  /* F1 */
-        case 60u: return 59u;  /* F2 */
-        case 61u: return 60u;  /* F3 */
-        case 62u: return 61u;  /* F4 */
-        case 63u: return 62u;  /* F5 */
-        case 64u: return 63u;  /* F6 */
-        case 65u: return 64u;  /* F7 */
-        case 66u: return 65u;  /* F8 */
-        case 67u: return 66u;  /* F9 */
-        case 68u: return 67u;  /* F10 */
-        case 87u: return 68u;  /* F11 */
-        case 88u: return 69u;  /* F12 */
-        case 110u: return 73u; /* Insert */
-        case 102u: return 74u; /* Home */
-        case 104u: return 75u; /* PageUp */
-        case 111u: return 76u; /* Delete */
-        case 107u: return 77u; /* End */
-        case 109u: return 78u; /* PageDown */
-        case 106u: return 79u; /* Right */
-        case 105u: return 80u; /* Left */
-        case 108u: return 81u; /* Down */
-        case 103u: return 82u; /* Up */
-        case 29u:  return 224u; /* LCtrl */
-        case 42u:  return 225u; /* LShift */
-        case 56u:  return 226u; /* LAlt */
-        case 125u: return 227u; /* LMeta */
-        case 97u:  return 228u; /* RCtrl */
-        case 54u:  return 229u; /* RShift */
-        case 100u: return 230u; /* RAlt */
-        case 126u: return 231u; /* RMeta */
+        case 30u: return 4u;
+        case 48u: return 5u;
+        case 46u: return 6u;
+        case 32u: return 7u;
+        case 18u: return 8u;
+        case 33u: return 9u;
+        case 34u: return 10u;
+        case 35u: return 11u;
+        case 23u: return 12u;
+        case 36u: return 13u;
+        case 37u: return 14u;
+        case 38u: return 15u;
+        case 50u: return 16u;
+        case 49u: return 17u;
+        case 24u: return 18u;
+        case 25u: return 19u;
+        case 16u: return 20u;
+        case 19u: return 21u;
+        case 31u: return 22u;
+        case 20u: return 23u;
+        case 22u: return 24u;
+        case 47u: return 25u;
+        case 17u: return 26u;
+        case 45u: return 27u;
+        case 21u: return 28u;
+        case 44u: return 29u;
+        case 2u:  return 30u;
+        case 3u:  return 31u;
+        case 4u:  return 32u;
+        case 5u:  return 33u;
+        case 6u:  return 34u;
+        case 7u:  return 35u;
+        case 8u:  return 36u;
+        case 9u:  return 37u;
+        case 10u: return 38u;
+        case 11u: return 39u;
+        case 28u: return 40u;
+        case 1u:  return 41u;
+        case 14u: return 42u;
+        case 15u: return 43u;
+        case 57u: return 44u;
+        case 12u: return 45u;
+        case 13u: return 46u;
+        case 26u: return 47u;
+        case 27u: return 48u;
+        case 43u: return 49u;
+        case 39u: return 51u;
+        case 40u: return 52u;
+        case 41u: return 53u;
+        case 51u: return 54u;
+        case 52u: return 55u;
+        case 53u: return 56u;
+        case 58u: return 57u;
+        case 59u: return 58u;
+        case 60u: return 59u;
+        case 61u: return 60u;
+        case 62u: return 61u;
+        case 63u: return 62u;
+        case 64u: return 63u;
+        case 65u: return 64u;
+        case 66u: return 65u;
+        case 67u: return 66u;
+        case 68u: return 67u;
+        case 87u: return 68u;
+        case 88u: return 69u;
+        case 110u: return 73u;
+        case 102u: return 74u;
+        case 104u: return 75u;
+        case 111u: return 76u;
+        case 107u: return 77u;
+        case 109u: return 78u;
+        case 106u: return 79u;
+        case 105u: return 80u;
+        case 108u: return 81u;
+        case 103u: return 82u;
+        case 29u:  return 224u;
+        case 42u:  return 225u;
+        case 56u:  return 226u;
+        case 125u: return 227u;
+        case 97u:  return 228u;
+        case 54u:  return 229u;
+        case 100u: return 230u;
+        case 126u: return 231u;
         default: return 0u;
     }
 }
@@ -839,7 +812,6 @@ static void bpn_wl_ptr_button(void *data, struct bpn_wl_proxy *ptr, uint32_t ser
     (void)ptr; (void)serial; (void)time_ms;
     BpnWindow *w = (BpnWindow *)data;
     if (!w) return;
-    /* BTN_LEFT=0x110, BTN_RIGHT=0x111, BTN_MIDDLE=0x112, BTN_SIDE=0x113, BTN_EXTRA=0x114 */
     uint32_t bit = 0u;
     if (button == 0x110u) bit = 1u;
     else if (button == 0x111u) bit = 2u;
@@ -1043,7 +1015,7 @@ static const struct bpn_xdg_wm_base_listener bpn_xdg_wm_base_listener = {
 static void bpn_xdg_surface_configure(void *data, struct bpn_wl_proxy *xdg_surf, uint32_t serial) {
     BpnWindow *w = (BpnWindow *)data;
     if (!w) return;
-    w->wl.proxy_marshal(xdg_surf, 4u, serial); /* ack_configure */
+    w->wl.proxy_marshal(xdg_surf, 4u, serial);
     if (w->wl_pending_w > 0 && w->wl_pending_h > 0) {
         uint32_t nw = (uint32_t)w->wl_pending_w;
         uint32_t nh = (uint32_t)w->wl_pending_h;
@@ -1057,7 +1029,7 @@ static void bpn_xdg_surface_configure(void *data, struct bpn_wl_proxy *xdg_surf,
     }
     w->wl_configured = 1u;
     if (w->wl_surface) {
-        w->wl.proxy_marshal(w->wl_surface, 6u); /* wl_surface::commit */
+        w->wl.proxy_marshal(w->wl_surface, 6u);
     }
 }
 
@@ -1258,16 +1230,15 @@ static BpnWindow *bpn_try_open_wayland(const char *title_buf, uint32_t width, ui
     }
     w->wl.proxy_add_listener(w->xdg_toplevel, (void (**)(void))&bpn_xdg_toplevel_listener, w);
 
-    w->wl.proxy_marshal(w->xdg_toplevel, 2u, title_buf); /* set_title */
-    w->wl.proxy_marshal(w->xdg_toplevel, 3u, "bloody");  /* set_app_id */
-    w->wl.proxy_marshal(w->wl_surface, 6u);              /* wl_surface::commit */
+    w->wl.proxy_marshal(w->xdg_toplevel, 2u, title_buf);
+    w->wl.proxy_marshal(w->xdg_toplevel, 3u, "bloody");
+    w->wl.proxy_marshal(w->wl_surface, 6u);
     w->wl.display_roundtrip(w->wl_display);
     w->resized = 0u;
 
     return w;
 }
 
-/* 1x1 fully transparent cursor used to hide the pointer while grabbed on X11. */
 static Cursor bpn_make_blank_cursor(Display *dpy, Window win) {
     char data[1] = { 0 };
     Pixmap blank = XCreateBitmapFromData(dpy, win, data, 1, 1);
@@ -1279,11 +1250,8 @@ static Cursor bpn_make_blank_cursor(Display *dpy, Window win) {
     return cursor;
 }
 
-#endif /* __linux__ */
+#endif
 
-/* ============================================================================
- * macOS Cocoa + CAMetalLayer pure C11 backend
- * ========================================================================== */
 #ifdef __APPLE__
 
 typedef struct BpnNSPoint {
@@ -1349,7 +1317,6 @@ static BpnNSRect bpn_msg_rect(id obj, const char *sel_name) {
 #endif
 }
 
-/* macOS virtual keycodes (HIToolbox/Events.h) */
 static uint64_t map_macos_keycode(unsigned short kc) {
     switch (kc) {
         case 0x0Du: return BPN_BIT_W;
@@ -1406,11 +1373,8 @@ static uint8_t map_macos_keycode_hid(unsigned short kc) {
     }
 }
 
-#endif /* __APPLE__ */
+#endif
 
-/* ============================================================================
- * Windows Win32 backend
- * ========================================================================== */
 #ifdef _WIN32
 
 #ifndef WM_IME_STARTCOMPOSITION
@@ -1472,7 +1436,6 @@ static void bpn_win32_enable_dpi(void) {
     typedef BOOL (WINAPI *SetDpiCtxFn)(HANDLE);
     SetDpiCtxFn set_ctx = (SetDpiCtxFn)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
     if (set_ctx) {
-        /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4 */
         set_ctx((HANDLE)(intptr_t)-4);
     } else {
         typedef BOOL (WINAPI *SetDpiAwareFn)(void);
@@ -1783,11 +1746,7 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
     }
 }
 
-#endif /* _WIN32 */
-
-/* ============================================================================
- * Public C ABI
- * ========================================================================== */
+#endif
 
 uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width, uint32_t height) {
     char title_buf[256];
@@ -1948,8 +1907,8 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
 
 #ifdef WM_INPUT
     RAWINPUTDEVICE rid;
-    rid.usUsagePage = 0x01; /* HID_USAGE_PAGE_GENERIC */
-    rid.usUsage = 0x02;     /* HID_USAGE_GENERIC_MOUSE */
+    rid.usUsagePage = 0x01;
+    rid.usUsage = 0x02;
     rid.dwFlags = 0;
     rid.hwndTarget = hwnd;
     if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
@@ -2471,8 +2430,8 @@ void bpn_window_set_fullscreen(uint64_t win_h, uint32_t fullscreen) {
     w->fullscreen = want;
 #ifdef __linux__
     if (w->backend_kind == BPN_BACKEND_WAYLAND && w->xdg_toplevel) {
-        if (want) w->wl.proxy_marshal(w->xdg_toplevel, 11u, NULL); /* set_fullscreen */
-        else w->wl.proxy_marshal(w->xdg_toplevel, 12u);            /* unset_fullscreen */
+        if (want) w->wl.proxy_marshal(w->xdg_toplevel, 11u, NULL);
+        else w->wl.proxy_marshal(w->xdg_toplevel, 12u);
         w->wl.display_flush(w->wl_display);
     } else if (w->backend_kind == BPN_BACKEND_X11 && w->dpy && w->win) {
         Atom wm_state = XInternAtom(w->dpy, "_NET_WM_STATE", False);
@@ -2483,7 +2442,7 @@ void bpn_window_set_fullscreen(uint64_t win_h, uint32_t fullscreen) {
         xev.xclient.window = w->win;
         xev.xclient.message_type = wm_state;
         xev.xclient.format = 32;
-        xev.xclient.data.l[0] = want ? 1 : 0; /* _NET_WM_STATE_ADD / REMOVE */
+        xev.xclient.data.l[0] = want ? 1 : 0;
         xev.xclient.data.l[1] = (long)fs_atom;
         xev.xclient.data.l[2] = 0;
         xev.xclient.data.l[3] = 1;
@@ -2564,7 +2523,6 @@ void bpn_window_set_cursor_grab(uint64_t win_h, uint32_t grabbed) {
             if (w->wl_pointer) {
                 w->wl.proxy_marshal(w->wl_pointer, 0u, w->wl_pointer_enter_serial, NULL, 0, 0);
                 if (w->wl_ptr_constraints && w->wl_surface && !w->wl_locked_ptr) {
-                    /* lifetime = 2 (persistent) */
                     w->wl_locked_ptr = w->wl.proxy_marshal_constructor(
                         w->wl_ptr_constraints, 1u, &bpn_zwp_locked_pointer_v1_interface,
                         NULL, w->wl_surface, w->wl_pointer, NULL, 2u);

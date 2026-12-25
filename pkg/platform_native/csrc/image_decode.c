@@ -20,10 +20,6 @@
 #include <windows.h>
 #endif
 
-/*
- * Native PNG and WebP RGBA8 image decoder for Bloody.
- */
-
 typedef struct BpnImage {
     uint8_t *rgba;
     uint32_t width;
@@ -126,7 +122,6 @@ static void ensure_webp_loaded(void) {
     g_webp_probed = 1;
 #if defined(__linux__) || defined(__APPLE__)
 #ifdef __APPLE__
-    /* Probe DYLD_LIBRARY_PATH / default loader first, then Apple Silicon and Intel Homebrew paths. */
     void *h = dlopen("libwebp.7.dylib", RTLD_LAZY);
     if (!h) h = dlopen("libwebp.dylib", RTLD_LAZY);
     if (!h) h = dlopen("/opt/homebrew/opt/webp/lib/libwebp.dylib", RTLD_LAZY);

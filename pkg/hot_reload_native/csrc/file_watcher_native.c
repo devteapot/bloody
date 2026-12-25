@@ -35,23 +35,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/*
- * Native OS file-watcher shim for Bloody hot_reload_native.
- * - Linux: non-blocking inotify on directories. A single-file watch monitors the parent directory and
- *   filters by the file name, so a file that is replaced by rename keeps its watch.
- * - macOS: non-blocking kqueue on directories and single files. An event on a directory only says that
- *   an entry came or went, so its children are listed and compared. Writes into a child cause no event
- *   at all, so the children are also compared every BHR_APPLE_SCAN_MS milliseconds.
- * - Windows: overlapped ReadDirectoryChangesW, which covers a whole subtree with one handle.
- * - Other platforms: stat mtime + size polling fallback.
- *
- * A path that the caller watches stays watched while it is missing. When it comes back, or when another
- * directory takes its place, it is reported and watched again.
- *
- * If the system lost events, the watched paths themselves are reported. A reported directory therefore
- * means that anything below it may have changed.
- */
-
 #define BHR_MAX_RECURSIVE_DEPTH 64
 
 #if defined(__APPLE__)
@@ -74,34 +57,26 @@ typedef struct BhrWatchEntry {
     size_t path_len;
     int recursive;
 #if defined(__linux__) || defined(__APPLE__)
-    /* The caller asked for this path. Subdirectories of a recursive watch have 0. */
     int is_user;
-    /* bhr_sweep removes the entry. Until then the other entries keep their index. */
     int dead;
-    /* Identify the watched directory or file. */
     dev_t dev;
     ino_t ino;
 #endif
 #if defined(__linux__)
-    /* The watch on `dir_path`, or -1 while that directory is missing. */
     int wd;
-    /* `path` itself, or the parent of a single file. */
     char *dir_path;
     int is_dir;
     char *leaf_name;
     size_t leaf_len;
 #elif defined(__APPLE__)
     uint64_t watch_id;
-    /* -1 while `path` is missing. */
     int fd;
     int is_dir;
     int dir_dirty;
     BhrDirChild *children;
     size_t child_len;
 #elif defined(_WIN32)
-    /* INVALID_HANDLE_VALUE while `dir_path` is missing. */
     HANDLE dir_handle;
-    /* `path` itself, or the parent of a single file. */
     char *dir_path;
     /* The system writes here while a read is pending, so it must not move with the entry. */
     OVERLAPPED *overlapped;
@@ -131,7 +106,6 @@ typedef struct BhrPathItem {
 typedef struct BhrWatcher {
 #if defined(__linux__)
     int inotify_fd;
-    /* The kernel dropped events since the last poll. */
     int lost_events;
 #elif defined(__APPLE__)
     int kq_fd;
@@ -157,7 +131,7 @@ static void bhr_clear_pending(BhrWatcher *w) {
 
 static void bhr_push_pending(BhrWatcher *w, const char *path, size_t len) {
     if (!w || !path || len == 0) return;
-    uint64_t hash = 14695981039346656037u; /* FNV-1a */
+    uint64_t hash = 14695981039346656037u;
     for (size_t i = 0; i < len; ++i) {
         hash = (hash ^ (uint8_t)path[i]) * 1099511628211u;
     }
@@ -219,7 +193,6 @@ static char *bhr_join_path(const char *dir, size_t dir_len, const char *name, si
 
 static void bhr_remove_watch_at(BhrWatcher *w, size_t idx);
 
-/* Marks the watches below `path` as dead, and with `self` also the one on `path`. Watches of the caller stay. */
 static void bhr_forget_dir(BhrWatcher *w, const char *path, size_t len, int self) {
     for (size_t i = 0; i < w->watch_len; ++i) {
         BhrWatchEntry *entry = &w->watches[i];
@@ -246,7 +219,6 @@ static void bhr_sweep(BhrWatcher *w) {
 static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, int recursive, int is_user);
 
 #if defined(__linux__)
-/* Returns 0 if a subdirectory exists but cannot be watched. Without `recursive` it only reports the entries. */
 static int bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int recursive, int emit_initial, int depth) {
     DIR *dir = opendir(dir_path);
     if (!dir) return errno == ENOENT;
@@ -285,7 +257,6 @@ static int bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t d
     return ok;
 }
 
-/* Watches the directory that `entry->dir_path` names now. */
 static int bhr_linux_attach(BhrWatcher *w, BhrWatchEntry *entry) {
     uint32_t mask = IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_ATTRIB | IN_ONLYDIR;
     struct stat st;
@@ -297,7 +268,6 @@ static int bhr_linux_attach(BhrWatcher *w, BhrWatchEntry *entry) {
     return entry->wd >= 0;
 }
 
-/* Stops the watch `wd` unless an entry still uses it. */
 static void bhr_linux_release(BhrWatcher *w, int wd) {
     if (wd < 0) return;
     for (size_t i = 0; i < w->watch_len; ++i) {
@@ -315,7 +285,6 @@ static void bhr_linux_free_entry(BhrWatcher *w, size_t idx) {
     free(w->watches[idx].path);
 }
 
-/* Watches the caller's paths again if their directory was replaced or came back, or if events were lost. */
 static void bhr_linux_check_user(BhrWatcher *w) {
     size_t count = w->watch_len;
     for (size_t i = 0; i < count; ++i) {
@@ -332,10 +301,9 @@ static void bhr_linux_check_user(BhrWatcher *w) {
         if (entry->is_dir) bhr_forget_dir(w, entry->path, entry->path_len, 0);
         int is_watched = bhr_linux_attach(w, entry);
         if (entry->wd != old_wd) bhr_linux_release(w, old_wd);
-        if (old_wd < 0 && !is_watched) continue; /* It was reported when it went missing. */
+        if (old_wd < 0 && !is_watched) continue;
         bhr_push_pending(w, entry->path, entry->path_len);
         if (is_watched && entry->is_dir) {
-            /* This can move the entries, but not their path strings. */
             bhr_linux_watch_subdirs(w, entry->path, entry->path_len, entry->recursive, 1, 0);
         }
     }
@@ -396,7 +364,6 @@ static void bhr_apple_push_user_root(BhrWatcher *w, const char *path, size_t len
     }
 }
 
-/* Returns 0 if a subdirectory exists but cannot be watched. Without `recursive` it only reports the entries. */
 static int bhr_apple_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int recursive, int emit_initial, int depth) {
     DIR *dir = opendir(dir_path);
     if (!dir) return errno == ENOENT;
@@ -434,7 +401,6 @@ static int bhr_apple_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t d
     return ok;
 }
 
-/* Opens what `entry->path` names now and registers it with the kqueue. */
 static int bhr_apple_attach(BhrWatcher *w, BhrWatchEntry *entry) {
     entry->fd = open(entry->path, O_EVTONLY | O_CLOEXEC);
     if (entry->fd < 0) return 0;
@@ -460,7 +426,6 @@ static int bhr_apple_attach(BhrWatcher *w, BhrWatchEntry *entry) {
     return 1;
 }
 
-/* Watches the caller's paths again if something else is there now. */
 static void bhr_apple_check_user(BhrWatcher *w) {
     size_t count = w->watch_len;
     for (size_t i = 0; i < count; ++i) {
@@ -480,14 +445,13 @@ static void bhr_apple_check_user(BhrWatcher *w) {
         entry->children = NULL;
         entry->child_len = 0;
         int is_watched = bhr_apple_attach(w, entry);
-        if (was_missing && !is_watched) continue; /* It was reported when it went missing. */
+        if (was_missing && !is_watched) continue;
         bhr_push_pending(w, entry->path, entry->path_len);
         if (is_watched && entry->is_dir) {
             char *entry_path = entry->path;
             size_t entry_path_len = entry->path_len;
             int entry_recursive = entry->recursive;
             bhr_apple_scan_dir_by_id(w, entry->watch_id, 0, 0);
-            /* This can move the entries, but not their path strings. */
             if (!bhr_apple_watch_subdirs(w, entry_path, entry_path_len, entry_recursive, 1, 0)) {
                 bhr_push_pending(w, entry_path, entry_path_len);
             }
@@ -593,7 +557,7 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
                         new_subdirs[new_subdir_len] = full;
                         new_subdir_lens[new_subdir_len] = full_len;
                         new_subdir_len += 1u;
-                        full = NULL; /* ownership transferred */
+                        full = NULL;
                     }
                 }
             }
@@ -620,7 +584,6 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
     }
     closedir(dir);
 
-    /* Emit deletion events for any previously seen children that disappeared */
     if (emit_changes) {
         for (size_t i = 0; i < entry->child_len; ++i) {
             if (!bhr_apple_find_child(next, next_len, entry->children[i].name, entry->children[i].name_len)) {
@@ -642,7 +605,6 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
     entry->children = next;
     entry->child_len = next_len;
 
-    /* Watch newly created subdirectories after releasing pointer into w->watches */
     for (size_t i = 0; i < new_subdir_len; ++i) {
         int attached = 0;
         if (bhr_watch_internal(w, new_subdirs[i], new_subdir_lens[i], 1, 0)) {
@@ -718,7 +680,6 @@ static void bhr_win_close(BhrWatchEntry *entry) {
     entry->has_id = 0;
 }
 
-/* Opens the directory that `entry->dir_path` names now and starts to read its changes. */
 static int bhr_win_open(BhrWatchEntry *entry) {
     WCHAR *wdir = bhr_win_utf8_to_wide(entry->dir_path);
     if (!wdir) return 0;
@@ -747,7 +708,6 @@ static int bhr_win_open(BhrWatchEntry *entry) {
     return 0;
 }
 
-/* Returns 1 if `entry->dir_path` still names the same directory as `entry->dir_handle`. */
 static int bhr_win_dir_matches(const BhrWatchEntry *entry) {
     if (entry->dir_handle == INVALID_HANDLE_VALUE) return 0;
     WCHAR *wdir = bhr_win_utf8_to_wide(entry->dir_path);
@@ -1170,7 +1130,6 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
                 if (w->watches[i].dead || w->watches[i].wd != ev->wd) continue;
 
                 if ((ev->mask & IN_IGNORED) != 0) {
-                    /* The directory is gone. */
                     if (w->watches[i].is_user) {
                         w->watches[i].wd = -1;
                         bhr_push_pending(w, w->watches[i].path, w->watches[i].path_len);
@@ -1242,7 +1201,6 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
                     entry->dir_dirty = 1;
                 }
                 if (!entry->is_user && (events[i].fflags & (NOTE_RENAME | NOTE_DELETE)) != 0) {
-                    /* The scan of the parent watches whatever is at this path now. */
                     bhr_forget_dir(w, entry->path, entry->path_len, 1);
                 }
             }
@@ -1271,7 +1229,6 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
             continue;
         }
         if (!bhr_win_dir_matches(entry)) {
-            /* The watched directory was removed, renamed away, or replaced. */
             bhr_win_close(entry);
             bhr_win_open(entry);
             bhr_push_pending(w, entry->path, entry->path_len);
@@ -1280,7 +1237,6 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
         DWORD bytes_transferred = 0;
         if (!GetOverlappedResult(entry->dir_handle, entry->overlapped, &bytes_transferred, FALSE)) {
             if (GetLastError() == ERROR_IO_INCOMPLETE) continue;
-            /* The directory is gone, or the system lost events. */
             entry->armed = 0;
             bhr_win_close(entry);
             bhr_win_open(entry);
