@@ -1,16 +1,18 @@
 # Author models and animations with Python
 
-Use `bloody_modeler.py` to write `bloody.model/2` documents with the Python standard library. The native modeler evaluates geometry, solves the rig, renders images, and exports GLB files. The [test suite](test_sdk.py) includes complete Kestrel and Juniper models.
+Use `bloody_modeler.py` to write `bloody.model/2` documents with the Python standard library. The `field`, `paint` and `skin_field` calls also need numpy. The native modeler evaluates geometry, solves the rig, renders images, and exports GLB files. The [test suite](test_sdk.py) includes complete Kestrel and Juniper models.
 
 Run these commands at the repository root.
 
 ```sh
 blood build modeler_native.main -o target/modeler_native
-python3 -m unittest pkg/modeler/sdk/test_sdk.py
+uv run --with numpy python -m unittest pkg/modeler/sdk/test_sdk.py
 export PYTHONPATH="$PWD/pkg/modeler/sdk:$PYTHONPATH"
 ```
 
-The SDK looks for `bin_path=`, then `BLOODY_MODELER_BIN`, then `target/modeler_native`, then `modeler_native` on `PATH`. You can save JSON without the binary.
+The SDK looks for `bin_path=`, then `BLOODY_MODELER_BIN`, then `target/modeler_native`, then `modeler_native` on `PATH`. You can save JSON without the binary unless the model is painted.
+
+Run a script that uses numpy with `uv run --with numpy script.py`. The other calls work with plain `python3`.
 
 ## Layer 1. Build the model
 
@@ -35,10 +37,103 @@ Choose the builder that matches the part.
 | Shape a cross section | Pass `rrect`, `circle`, `ellipse`, `ngon`, `stadium`, or `polygon` to `extrude` or `loft`. A loft takes a list of `(offset, profile)` pairs. Use `lathe` to revolve a profile. |
 | Sweep a path | Call `tube` with a radius or a profile. Set `scales` per point. Use `bands=[(0.5, steel)]` to change material halfway along one closed mesh. |
 | Blend volumes | Pass a list of `sdf_sphere`, `sdf_ellipsoid`, `sdf_capsule`, `sdf_cone`, `sdf_box`, `sdf_torus`, or `sdf_chain` calls to `sdf`. Use `op="subtract"` to cut a hole or `sdf_paint(shape, material)` for a marking. |
-| Supply topology | Call `mesh(id, positions, faces, material)`. Face indices start at zero. |
+| Shape a formula | Call `field(id, fn, lo, hi, voxel, material)` with any numpy distance function. |
+| Cover a curved surface | Call `plate(id, fn, outline, bottom, top, material)` for a panel, badge or window that follows the surface of a formula. Pass `frame=(inner, outer)` for a bezel. |
+| Place code in a part's coordinates | `m.world_matrix("Node")` or `m.world_matrix("Node/socket")` returns its 4x4 matrix at rest. |
+| Hang a hose | Call `m.hose(id, start, end, radius, material, ...)` between two fittings on joints. |
+| Supply topology | Call `mesh(id, positions, faces, material)`. Face indices start at zero. Pass `face_materials=[...]` with one name per face to use several materials. |
 | Repeat parts | Define a `prototype` and place each `instance`. Use `between` for a group whose local Y axis follows two endpoints. |
 
-Chain modifiers in evaluation order. For example, use `polygon(points, closed=False)` for an open loft, then call `.solidify(3).bend(angle_deg=20)`. Other modifiers include `mirror`, `array_linear`, `array_radial`, `subdiv`, `taper`, `twist`, and `weighted_normals`.
+Chain modifiers in evaluation order. For example, use `polygon(points, closed=False)` for an open loft, then call `.solidify(3).bend(angle_deg=20)`. Other modifiers include `mirror`, `array_linear`, `array_radial`, `subdiv`, `taper`, `twist`, `weighted_normals`, and `reduce`.
+
+### Shape a part with a formula
+
+Use `field` when the ready-made shapes do not fit. Pleats, folds, tapered ears, rims, vents and pointed fur tufts are each a few lines of numpy. The function receives points with shape `(N, 3)` in node space. It returns `N` numbers that are negative inside the shape. The values should be close to a distance in model units. Use a voxel of about a third of the thinnest detail.
+
+```python
+import numpy as np
+
+def skirt(p):
+	angle = np.arctan2(p[:, 0], p[:, 2])
+	radius = np.hypot(p[:, 0], p[:, 2])
+	drop = np.clip((300 - p[:, 1]) / 240, 0, 1)
+	wall = 90 + 84 * drop + 8 * drop * np.cos(12 * angle)      # pleats deepen towards the hem
+	shell = np.abs(radius - wall) - 3                          # 6 mm thick cloth
+	vent = np.maximum(np.abs(p[:, 0]) - 12 * drop, -p[:, 2])   # a slit at the front
+	return np.maximum.reduce([shell, p[:, 1] - 300, 60 - p[:, 1], -vent])
+
+s = bm.Model("Skirt")
+cloth = s.material("cloth", "#4060A0", roughness=0.8)
+part = s.field("Skirt", skirt, (-200, 50, -200), (200, 310, 200), 3, cloth)
+part.reduce(0.3)
+```
+
+Combine shapes with `np.minimum` for a union, `np.maximum(a, b)` for an overlap and `np.maximum(a, -b)` for a cut. Creases from these calls stay sharp. Use `bm.smooth_min(a, b, k)` and `bm.smooth_max(a, b, k)` for a rounded join of width `k`. `bm.outline_distance(outline, u, v)` gives the distance to a 2D profile such as `bm.rrect(80, 40, 10)`. It serves to cut a recess, and to paint a mark with that outline.
+
+The mesher splits the cells near a bend into 3 cells per side, so rims, grooves and cuts need no finer voxel. Set `detail=1` to turn that off, or `detail=4` for very thin edges. It also finds grooves and ribs that pass between two grid points, down to a third of the voxel.
+
+Pass `keep=lambda p: ...` to drop the surface under clothing. It receives vertices and returns True for those to keep. Pass `face_materials=lambda centres: ...` to choose a material per face. That border follows the voxels, so paint the surface when you need a clean line.
+
+The mesher calls the function from several threads with blocks of points. Make each result depend only on its own point. Blocks far from the surface are skipped, so return values close to a distance. A small separate part can go missing when the function changes much faster than distance around it. Divide the function by its steepest slope in that case. The mesh is always closed, and each edge joins two faces.
+
+Call `reduce(0.3)` to keep 30 percent of the triangles. Start with a fine voxel and reduce afterwards. This keeps tips and folds sharper than a coarse voxel. On a part that bends, set `max_edge` so that joints keep enough vertices.
+
+### Lay plates and frames on a curved surface
+
+Pass the same formula to `plate` that shaped the part. The outline is projected along `axis` onto the surface. `bottom` and `top` are heights over it, and negative heights lie inside. This cuts a recess in a helmet, puts glass in it and frames the edge. The mesh is coarse on flat ground and finer where the surface bends.
+
+```python
+h = bm.Model("Helmet")
+paint, glass, trim = h.material("paint", "#E0D8C0"), h.material("glass", "#04161C", roughness=0.1), h.material("trim", "#7C858F", metallic=0.9)
+window = bm.rrect(180, 90, 40)
+
+def dome(p):
+	return (np.linalg.norm(p / [150, 130, 140], axis=1) - 1) * 130
+
+def helmet(p):
+	d = dome(p)
+	recess = np.maximum.reduce([bm.outline_distance(window, p[:, 0], p[:, 1] - 10), -(d + 16), -p[:, 2]])
+	return bm.smooth_max(d, -recess, 3)
+
+h.field("Helmet", helmet, (-160, -140, -150), (160, 140, 150), 4, paint).reduce(0.3)
+h.plate("Visor", dome, window, -20, -10, glass, center=(0, 10))
+h.plate("Bezel", dome, window, -12, 4, trim, center=(0, 10), frame=(4, 7), bevel=3)
+h.plate("Badge", dome, bm.circle(18), -3, 3, trim, axis="x")
+h.render("out/helmet.png")
+```
+
+## Paint the surface
+
+Flat materials suit separate hard parts. For markings, stitching, trim, cloth texture and soft colour changes, paint the finished meshes. The engine unwraps every mesh that uses the material into one picture, so you never handle texture coordinates.
+
+```python
+def cloth_color(s):
+	color = np.tile(bm.rgb("#4060A0"), (len(s), 1))
+	color *= (0.9 + 0.2 * bm.value_noise(s.pos, 10))[:, None]
+	trim = bm.smoothstep(76, 74, s.pos[:, 1])[:, None]
+	color = color * (1 - trim) + bm.rgb("#E0B040") * trim
+	angle = np.arctan2(s.pos[:, 0], s.pos[:, 2])
+	stitch = (np.sin(120 * angle) > 0) & (np.abs(s.pos[:, 1] - 80) < 1)
+	color[stitch] = bm.rgb("#F5E6CC")
+	return color
+
+s.paint("cloth", cloth_color, size=2048, shadow=0.5)
+s.render("out/skirt.png")
+print(s.paint_info)
+```
+
+The function returns sRGB colours between 0 and 1 with shape `(len(s), 3)`. The argument has these members.
+
+| Member | Value |
+| --- | --- |
+| `s.pos`, `s.normal` | World position at rest in model units and unit surface direction. Both have shape `(N, 3)`. |
+| `s.shade` | How much nearby surfaces hide the point, from 0 to 1. |
+| `s.on("Head", "Ear.L")` | Mask of the points on those nodes. |
+| `s.interpolate("Tail", values)` | One value or row per vertex of the node, spread over its points. Use the vertex order of `m.node("Tail").vertices()`. |
+
+`shadow` darkens creases and contact areas by up to that share. It is computed for the picture, so large triangles do not smear it. `shadow_reach` sets the longest shadow distance in model units. Large pictures are painted in blocks on several threads. A function that measures all of its points, such as `s.pos[:, 1].max()`, still gets them in one call, which is slower. Use fixed numbers where you can. Each material can have its own `shadow_reach` at no extra cost. Painting runs when you save, render, export or push the model. It runs again only after a mesh changes. Material borders and part borders do not limit the picture, so several nodes can share one painted material. Metallic and roughness values still come from the material. Use another material for eyes, metal and other finishes.
+
+Check `paint_info` for the picture scale. A line needs about three pixels to look clean, so raise `size` to 4096 for fine stitching on a large character. Nodes that share one prototype also share its paint.
 
 ## Layer 2. Add joints and rigid parts
 
@@ -63,27 +158,40 @@ Choose a joint kind before you write poses. Use document units for distances and
 | Kind | Joint settings | Pose value |
 | --- | --- | --- |
 | `hinge` by default | `axis`, `limits_deg` | `-14` |
-| `ball` | `swing_deg`, `twist_axis`, `twist_deg` | `(0, 12, 0)` in X, Y, Z order with YXZ rotation |
+| `ball` | `twist_axis` along the bone, `swing_deg`, `twist_deg` | `(0, 12, 0)` in X, Y, Z order with YXZ rotation |
 | `slide` | `axis`, `slide_limits` | `30` along the axis |
 | `free` | The joint can translate and rotate. | `{"offset": (0, -45, 0), "rot_deg": (0, 5, 0)}` |
 | `fixed` | The joint follows its parent. | Omit the joint. |
+
+For a ball joint, `swing_deg` is the largest tilt of the bone. One number gives a round cone. Most shoulders, hips and ankles need a different angle on each side. Give the tilt toward both sides of two joint axes. One such joint replaces a chain of hinges.
+
+```python
+legs = bm.Model("Legs")
+body = legs.joint("Pelvis", (0, 400, 0), kind="free")
+for side, sign in [("L", 1), ("R", -1)]:
+	out, inward = ("+x", "-x") if sign > 0 else ("-x", "+x")
+	thigh = body.joint(f"Thigh.{side}", (60 * sign, 0, 0), kind="ball", twist_axis=(0, -1, 0), twist_deg=(-20, 20),
+		swing_deg={out: 40, inward: 5, "+z": 60, "-z": 30})
+	shank = thigh.joint(f"Shank.{side}", (0, -180, 0), limits_deg=(-5, 130))
+	shank.joint(f"Foot.{side}", (0, -180, 0), kind="ball", twist_axis=(0, -1, 0), swing_deg=50)
+```
+
+The axes belong to the joint at rest. Pick the two that cross the bone, such as y and z for an arm that points along x. Between two sides the limit follows an ellipse. The sweep tests each side and names it, for example `Thigh.L@swing+z`.
+
+Start with rough limits. After the last clip, call `m.fit_limits()` to set each limit to the range that the poses and clips use, plus 2 degrees on every side. It covers splines, IK and foot plants between the keys, and it returns the range of each joint as text. Joints that nothing moves keep their limits. Pass `joints=["Thigh.L", "Thigh.R"]` to fit only those. If a key leaves the limits, `validate` names the joint, the first clip and time, and the limits it needs.
 
 Set `length` to override the distance to the first child joint. Set `deform=False` to exclude a joint from skin weights. Rigid children follow their parent. Call `part.bind("Knee.L")` to attach an existing part at its current world position. Set `consolidate_rigid=True` to merge rigid parts by material on export.
 
 ### Drive a hose and a piston
 
-Use socket names such as `Elbow.L/port` for fittings. Give each tangent in its fitting's local coordinates. Order the helper joints along the hose. By default, the driver spaces them evenly. Use `helper_anchors` to specify their positions as fractions of the hose length.
+Give each end of a hose a socket on a part that moves with a joint. Both tangents point along the hose from start to end, in the coordinates of their fitting. `m.hose` adds the tube, its helper joints and the skin. The hose bows between the fittings and keeps its length in every pose. Set `slack` to the share by which the fittings move apart, so that the hose does not stretch.
 
 ```python
 arm = root.joint("Shoulder.L", (200, 200, 0))
 arm.socket("port", (0, 0, -30))
 arm.joint("Elbow.L", (0, -200, 0)).socket("port", (0, -50, -30))
-arm.joint("ElbowHose.L", (0, -125, -30), kind="fixed")
-down = (0, -1, 0)
-driver = bm.hose_driver("Shoulder.L/port", "Elbow.L/port", down, down, ["ElbowHose.L"])
-hose = m.tube("FlexLine.L", [(200, 935, -30), (200, 685, -30)], 6, steel)
-hose.skin_path(["Shoulder.L", "ElbowHose.L", "Elbow.L"], anchors=[0, 0.5, 1],
-	blend=0.8, rigid_start_len=20, rigid_end_len=20, hose_driver=driver)
+m.hose("FlexLine.L", "Shoulder.L/port", "Elbow.L/port", 6, steel, start_tangent=(0, -1, -0.5), end_tangent=(0, -1, 0.5),
+	slack=0.1, fittings=steel)
 
 lift = root.joint("Lift", (0, 200, 0), kind="slide", axis=(0, 1, 0), slide_limits=(0, 60))
 lift.socket("end")
@@ -92,7 +200,7 @@ lift.joint("Rod", kind="fixed", rot_deg=(0, 0, 180)).cyl("Shaft", (0, 60, 0), 12
 m.piston("Sleeve", "Rod", "Kestrel", "Lift/end", axis=(0, 1, 0))
 ```
 
-The rigid lengths keep the hose ends attached. The piston driver aims the sleeve and rod at opposite anchors.
+The piston driver aims the sleeve and rod at opposite anchors. Both may be solid, because the sweep lets the rod slide inside the sleeve. It reports a pose that pulls the rod out of the sleeve, or that pushes either of them into another part. For a hose that you mesh yourself, pass `bm.hose_driver(...)` to `skin_path` and order the helper joints along the hose.
 
 ### Pose and animate the robot
 
@@ -114,9 +222,25 @@ wave.key(1.6, pose="rest", ease="ease")
 
 Omitted joints hold their last value. Use `pose="rest"` to reset all joints. Set `ease` to `spline`, `linear`, `ease`, or `step`. Keep each step channel separate from continuous interpolation.
 
-Use `mirror_cycle()` to shift mirrored keys by half a cycle. Call `plant` for each foot. Omit `window` to detect contact by height. Set `heel_socket` and `toe_socket` to check the sole. Pass the IDs of the meshes that touch the floor in `sole_nodes`. For a two-piece sole, use `sole_nodes=["Heel.L", "Tread.L"]`.
+Use `mirror_cycle()` to shift mirrored keys by half a cycle. Call `plant` for each foot. Put its sockets on the foot joint. A socket on a skinned mesh does not bend with the mesh, so contacts and inverse kinematics reject it. Omit `window` to detect contact by height. When a stance runs over the end of a loop, pass a window that ends before it starts, such as `(0.9, 0.3)`. Set `heel_socket` and `toe_socket` to check the sole. Pass the IDs of the meshes that touch the floor in `sole_nodes`. For a two-piece sole, use `sole_nodes=["Heel.L", "Tread.L"]`.
 
-For other inverse kinematics targets, call `clip.ik(tip, [(time, world_position)], pole=(0, 0, 1))`. The available solvers are `two_bone`, `fabrik`, and `aim`.
+Call `clip.ik` to move a hand or foot along your own path. Each target is `(time, position)` or `(time, position, rotation)` in world axes. The solver finds the angles of the two joints above the tip. The rotation turns the tip joint away from its rest pose, so `(0, 0, 0)` keeps a foot level however the hips turn. `pole` is the direction that the knee or elbow points in. Targets join in straight lines, so sample a curved path once per frame. On a clip with `root_motion`, write the path in place: a planted foot moves backward by the travel.
+
+```python
+import math
+
+step = legs.clip("step", duration=1, fps=30, loop=False)
+step.key(0, {"Pelvis": {"offset": (0, -40, 0), "rot_deg": (0, 8, 0)}})
+step.key(1, {"Pelvis": {"offset": (0, -40, 60), "rot_deg": (0, -8, 0)}})
+path = []
+for i in range(31):
+	t = i / 30
+	lift = math.sin(math.pi * t)
+	path.append((t, (60, 40 + 50 * lift, 120 * t), (15 * lift, 0, 0)))
+step.ik("Foot.L", path).ik("Foot.R", [(0, (-60, 40, 0), (0, 0, 0))])
+```
+
+`ik` also works on a clip made with `baked_frame`. You then write the body, arms and head for each frame and leave the legs to the solver. `plant` only checks the contact on such a clip and does not move the foot. Start and end each stance on a frame. The other solvers are `fabrik` for longer chains and `aim`.
 
 By default, `root_motion` records travel per cycle and leaves the clip in place. Pass `yaw_deg` to turn or `bake=True` to put travel on the root track.
 
@@ -168,6 +292,19 @@ j.mesh("Tuft", vertices, [[0, 1, 2]], cream).skin_explicit(bones, *rows)
 
 For `skin_explicit(bones, joints, weights)`, supply one row per source vertex. On a plain `mesh`, use the order of `positions`. Every copy at a sharp edge or material seam inherits the same row. For generated geometry or modifiers that change topology, use the vertex order after generation and modifiers, before the evaluator splits vertices. Each row has four indices into `bones` and four weights. Pad unused slots with zeros.
 
+For generated or reduced meshes, use `skin_field`. It gives your function the world position of every vertex after the modifiers, and the function returns one weight per bone. Call it after the last modifier.
+
+```python
+band = j.field("Scarf", lambda p: np.linalg.norm((p - [0, 235, 0]) / [70, 18, 62], axis=1) * 18 - 18,
+	(-80, 210, -70), (80, 260, 70), 4, cream).reduce(0.4, max_edge=15)
+def scarf_weights(p):
+	up = bm.smoothstep(225, 245, p[:, 1])
+	return np.stack([1 - up, up], axis=1)
+band.skin_field(["Hips", "Chest"], scarf_weights, smooth_iters=4)
+```
+
+`smooth_iters` averages the weights along the surface. Use it when the sweep reports stretched or flipped triangles. Surfaces that are close but not connected, such as two legs or a sleeve and the body, do not mix. Leave it at zero where a border must stay exact.
+
 To give split copies different weights, supply one row per evaluated vertex across all material parts in part order. The evaluator uses this order whenever the row count matches the evaluated count, even if both counts are equal.
 
 The Gaussian helper projects vertices onto the path and normalizes the four closest influences. Anchors and `sigma` use fractions of total path length. Matching seam positions get identical rows when both bands use the same inputs. For a vertical blend, use `bm.height_mask_weights(vertices, 0, 1, y_low=100, y_high=190)`. Both helpers return `joints, weights`.
@@ -186,7 +323,7 @@ for i in range(91):
 
 ## Inspect and export
 
-Use `validate` to check the document. Use `rig_info` to check joint order, parents, limits, skin modes, and clip count. Request a vertex to inspect its bone names and weights.
+Use `validate` to check the document. Use `rig_info` to check joint order, parents, limits, the range that the clips use, skin modes, and clip count. Request a vertex to inspect its bone names and weights.
 
 ```python
 m.save("out/kestrel.json")
@@ -203,9 +340,19 @@ m.audit_config(floor_tol=0.5, max_penetration=1, contact_tolerance=0.25,
                target_height=1000, height_tol=20, allow_coplanar=False, coplanar_min_area=4)
 ```
 
-Use `expect_contact(a, b, max_gap)`, `expect_clearance(a, b, min_gap)`, and `allow_intersection(a, b, max_depth)` to describe part fit. Use `allow_detached` for separate parts and `allow_hidden` for enclosed parts. Run `m.audit("out/audit.json")` for a static report.
+Build parts into each other where they join, like a pin in a hinge or a neck in a collar. Parts on the same joint, or on joints next to each other, may overlap at rest by any depth and slide deeper in motion. You do not declare them. Two skins that share a joint count as parts on the same joint. `penetration_limit` counts these fits and names the deepest one.
 
-The following calls require a native build with the animation inspection commands. Use `probe` to check a socket over time. A filmstrip shares one camera across all frames. Set `travel=True` to view root motion. The sweep returns the contents of `sweep.json`. Its distance settings ending in `_mm` always use millimeters.
+The audit fails when parts that sit further apart overlap at rest by more than `max_penetration`, such as a hand inside a thigh. The sweep fails when a pose pushes two parts more than 5 mm deeper into each other and they were not built into each other at rest. Move a part, reduce the motion, or approve the pair with `allow_intersection(a, b, max_depth)`, for example for a rubber seal that a joint squeezes. Approve a pair only after you have looked at it.
+
+Use `expect_contact(a, b, max_gap)` and `expect_clearance(a, b, min_gap)` for a fit that must hold. The audit checks them at rest and the sweep checks them in every pose.
+
+The sweep also measures what players can see. It fails with `visible_overlap` when a clip pushes outside surface of one part into another, whether or not the pair is approved. It reports patches larger than one percent of the model's diagonal squared, about 200 square millimeters for a character of 1.2 m, that sink at least 5 mm. The file `closeups.png` next to `sweep.json` shows each one. Open it, then add clearance, share weights between the two parts, or reduce the motion. If a patch looks right, such as an elbow pressing into a cuff, accept its area with `m.allow_intersection("Sleeve", "Cuff", 12, visible_mm2=600)`.
+
+The `skin_stretch` and `skin_flip` warnings count surface that shows in the pose. Hidden folds do not count. `closeups.png` also shows the worst place of each part whose skin stretches or turns inside out in a clip, with the length ratio in the caption. Overlaps come first, then the worst skin. Look for smeared texture, pinched cloth and torn seams. A high ratio that looks clean needs no fix.
+
+Use `allow_detached` for separate parts and `allow_hidden` for enclosed parts. Run `m.audit("out/audit.json")` for a static report. `m.audit`, `m.sweep` and `m.build` return the report of a failed check, so read `passed`, or `audit_passed` and `sweep_passed` for a build. The commands `modeler_native audit`, `sweep` and `build` exit with code 1 when a check fails. A command first removes the file it is about to write. If it fails, the file is missing, so you cannot mistake an older result for a new one.
+
+The following calls require a native build with the animation inspection commands. Use `probe` to check a socket over time. A filmstrip shares one camera across all frames. Its cells are 512 pixels tall and take the shape of the subject. Set `size=384` for square cells, or `size="640x360"` for another shape. Set `travel=True` to view root motion. The sweep returns the contents of `sweep.json`. Read `colliding_pairs` first. It has one row per pair of parts with the number of poses, the clips and joints that cause it, and the deepest pose, while `collisions` has one row per pose. In `skin_summary`, `max_clip_stretch` and `clip_flip_count` cover the clips alone, while `max_stretch` also covers poses at the joint limits. Fix a high clip value first, because players see it. The sweep's distance settings ending in `_mm` always use millimeters.
 
 ```python
 print(m.probe("walk", "Boot.L/ground"))
