@@ -1,0 +1,175 @@
+namespace image_verify;
+
+priv fn solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+	let n = w.to_u64() * h.to_u64()
+	let out: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+	for _ in 0..n {
+		out.push(r)
+		out.push(g)
+		out.push(b)
+		out.push(a)
+	}
+	out
+}
+
+priv fn gradient_rgba(w: u32, h: u32) -> Vec<u8> {
+	let wu = w.to_u64()
+	let hu = h.to_u64()
+	let out: Vec<u8> = Vec.with_capacity<u8>(wu * hu * 4u64)
+	for y in 0..hu {
+		for x in 0..wu {
+			out.push(((x * 3u64 + y) & 255u64).to_u8())
+			out.push(((x + y * 5u64) & 255u64).to_u8())
+			out.push(((x * 2u64 + y * 2u64 + 40u64) & 255u64).to_u8())
+			out.push(255u8)
+		}
+	}
+	out
+}
+
+test "identical RGBA8 frames yield exact Blake3 match, zero tile drift, and clean repeatability" {
+	let px = gradient_rgba(120u32, 90u32)
+	let fp_a = image_verify.compute_fingerprint("grad", "test-adapter", px.view_of(), 120u32, 90u32, 30u32, 30u32)?
+	let fp_b = image_verify.compute_fingerprint("grad", "test-adapter", px.view_of(), 120u32, 90u32, 30u32, 30u32)?
+	assert(fp_a.cols == 4u32 && fp_a.rows == 3u32)
+	assert(fp_a.tiles.len() == 12u64)
+	assert(fp_a.blake3_hex.len() == 64u64)
+
+	let cmp = image_verify.compare_fingerprints(fp_a, fp_b, image_verify.DEFAULT_MAX_DRIFT)
+	assert(cmp.exact_match && cmp.passed && !cmp.dimension_mismatch)
+	assert(cmp.worst_mean_diff == 0.0f32 && cmp.worst_std_diff == 0.0f32 && cmp.max_diff == 0.0f32)
+	assert(cmp.failed_tiles == 0u64)
+
+	let rep = image_verify.check_exact_repeatability(px.view_of(), px.view_of(), 120u32, 90u32)
+	assert(rep.passed && rep.digest_a == rep.digest_b && rep.first_diff_byte.is_none())
+	assert(image_verify.bytes_equal(px.view_of(), px.view_of()))
+}
+
+test "small-region perturbation fails tile comparison, pinpoints tile and channel, and matches image.diff diagnostics" {
+	let w = 120u32
+	let h = 90u32
+	let base = solid_rgba(w, h, 80u8, 120u8, 160u8, 255u8)
+	let perturbed = base.clone()
+
+	// Perturb a 10x10 patch inside tile (tx=2, ty=1), pixel coords x=[65..75), y=[35..45), green channel +45.
+	for y in 35u64..45u64 {
+		for x in 65u64..75u64 {
+			let off = (y * w.to_u64() + x) * 4u64
+			perturbed[off + 1u64] = 165u8
+		}
+	}
+
+	let fp_exp = image_verify.compute_fingerprint("patch", "vulkan-ref", base.view_of(), w, h, 30u32, 30u32)?
+	let fp_act = image_verify.compute_fingerprint("patch", "vulkan-ref", perturbed.view_of(), w, h, 30u32, 30u32)?
+	let cmp = image_verify.compare_fingerprints(fp_exp, fp_act, 1.5f32)
+	assert(!cmp.exact_match && !cmp.passed && !cmp.dimension_mismatch)
+	assert(cmp.worst_tile_x == 2u32 && cmp.worst_tile_y == 1u32)
+	assert(cmp.worst_channel == 1u8 && image_verify.channel_name(cmp.worst_channel) == "G")
+	assert(cmp.worst_mean_diff > 4.5f32 && cmp.worst_std_diff > 13.0f32)
+	assert(cmp.failed_tiles == 1u64)
+
+	// Repeatability pinpoints the first perturbed pixel and channel.
+	let rep = image_verify.check_exact_repeatability(base.view_of(), perturbed.view_of(), w, h)
+	assert(!rep.passed)
+	assert(rep.first_diff_x == .Some(65u32) && rep.first_diff_y == .Some(35u32) && rep.first_diff_channel == .Some(1u8))
+
+	// Upstream image.diff provides exact dirty rect, mismatch count, max_delta, and delta histogram.
+	let img_a = image.Image { w: w, h: h, pixels: base }
+	let img_b = image.Image { w: w, h: h, pixels: perturbed.clone() }
+	let dr = image.diff(img_a, img_b, image.DiffOptions.within(1u8))?
+	assert(!dr.passed())
+	assert(dr.mismatched == 100u64)
+	assert(dr.max_delta == 45u8)
+	assert(dr.histogram[45u64] == 100u64)
+	assert(dr.dirty == .Some(image.Rect { x: 65u32, y: 35u32, w: 10u32, h: 10u32 }))
+
+	let tile_diff = image_verify.render_tile_diff_rgba8(fp_exp, fp_act, perturbed.view_of(), 1.5f32)
+	assert(tile_diff.len() == w.to_u64() * h.to_u64() * 4u64)
+}
+
+test "equal-mean texture swap is caught by population stddev and non-divisible dimensions tile cleanly" {
+	let w = 75u32
+	let h = 50u32
+	let flat = solid_rgba(w, h, 100u8, 100u8, 100u8, 255u8)
+	let striped = flat.clone()
+
+	// Tile (tx=1, ty=0) spans x=[30..60), y=[0..30). Alternating 90/110 keeps exact mean 100, stddev 10.
+	for y in 0u64..30u64 {
+		for x in 30u64..60u64 {
+			let off = (y * w.to_u64() + x) * 4u64
+			striped[off] = if (x & 1u64) == 0u64 { 90u8 } else { 110u8 }
+		}
+	}
+
+	let fp_flat = image_verify.compute_fingerprint("tex", "cpu", flat.view_of(), w, h, 30u32, 30u32)?
+	let fp_striped = image_verify.compute_fingerprint("tex", "cpu", striped.view_of(), w, h, 30u32, 30u32)?
+	assert(fp_flat.cols == 3u32 && fp_flat.rows == 2u32 && fp_flat.tiles.len() == 6u64)
+	assert(fp_flat.tiles[1].mean_r == 100.0f32 && fp_flat.tiles[1].std_r == 0.0f32)
+	assert(fp_striped.tiles[1].mean_r == 100.0f32 && fp_striped.tiles[1].std_r == 10.0f32)
+
+	let cmp = image_verify.compare_fingerprints(fp_flat, fp_striped, 1.0f32)
+	assert(!cmp.exact_match && !cmp.passed)
+	assert(cmp.worst_tile_x == 1u32 && cmp.worst_tile_y == 0u32 && cmp.worst_channel == 0u8)
+	assert(cmp.worst_mean_diff == 0.0f32)
+	assert(std.f32.abs(cmp.worst_std_diff - 10.0f32) < 0.01f32)
+}
+
+test "check_pops_rgba8 passes static and linear fade sequences and flags localized middle-frame pop" {
+	let w = 64u32
+	let h = 36u32
+	let lo = solid_rgba(w, h, 50u8, 50u8, 50u8, 255u8)
+	let mid = solid_rgba(w, h, 100u8, 100u8, 100u8, 255u8)
+	let hi = solid_rgba(w, h, 150u8, 150u8, 150u8, 255u8)
+
+	let static_rep = image_verify.check_pops_rgba8(lo.view_of(), lo.view_of(), lo.view_of(), w, h, 0u32, 0u32)
+	assert(static_rep.grid_x == 32u32 && static_rep.grid_y == 18u32)
+	assert(static_rep.pop_count == 0u64 && static_rep.max_ratio == 0.0f32)
+
+	let fade_rep = image_verify.check_pops_rgba8(lo.view_of(), mid.view_of(), hi.view_of(), w, h, 8u32, 6u32)
+	assert(fade_rep.pop_count == 0u64 && fade_rep.max_ratio < 0.001f32)
+
+	// Inject a bright pop in patch (gx=5, gy=3) on an 8x6 grid (x=[40..48), y=[18..24)).
+	let popped = lo.clone()
+	for y in 18u64..24u64 {
+		for x in 40u64..48u64 {
+			let off = (y * w.to_u64() + x) * 4u64
+			popped[off] = 220u8
+			popped[off + 1u64] = 220u8
+			popped[off + 2u64] = 220u8
+		}
+	}
+	let pop_rep = image_verify.check_pops_rgba8(lo.view_of(), popped.view_of(), lo.view_of(), w, h, 8u32, 6u32)
+	assert(pop_rep.pop_count == 1u64)
+	assert(pop_rep.worst_gx == 5u32 && pop_rep.worst_gy == 3u32)
+	assert(pop_rep.max_ratio > 20.0f32)
+	assert(pop_rep.pops[0].bbox == image_verify.PopBounds { x: 40u32, y: 18u32, w: 8u32, h: 6u32 })
+}
+
+test "FrameFingerprint JSON round-trips with adapter metadata and rejects malformed inputs" {
+	let px = gradient_rgba(60u32, 60u32)
+	let fp = image_verify.compute_fingerprint("scene_02_pbr_shadows", "wgpu-native v29 (Vulkan)", px.view_of(), 60u32, 60u32, 30u32, 30u32)?
+	let encoded = image_verify.encode_fingerprint_json(fp)
+	let decoded = image_verify.decode_fingerprint_json(encoded)?
+	assert(decoded == fp)
+	assert(decoded.scene == "scene_02_pbr_shadows")
+	assert(decoded.adapter == "wgpu-native v29 (Vulkan)")
+
+	let bad_json = try {
+		let _ = image_verify.decode_fingerprint_json("{not json")?
+		false
+	} catch {
+		image_verify.VerifyError.InvalidJson(_) => true,
+		image_verify.VerifyError.InvalidDimensions => false,
+		image_verify.VerifyError.BufferLengthMismatch { .. } => false,
+	}
+	assert(bad_json)
+
+	// Fresh-process digest comparison catches mismatches cleanly.
+	let d1 = image_verify.CaptureDigest {
+		scene: "s1", adapter: "cpu", width: 60u32, height: 60u32, blake3_hex: fp.blake3_hex.clone(),
+	}
+	let d2 = d1.clone()
+	assert(image_verify.check_fresh_capture_digests([d1.clone()], [d2.clone()]).is_none())
+	d2.blake3_hex = "0000000000000000000000000000000000000000000000000000000000000000"
+	assert(image_verify.check_fresh_capture_digests([d1], [d2]).is_some())
+}

@@ -12,7 +12,48 @@ All interactions go through the executable helper [.agents/skills/verify-bloody/
 ## Surfaces
 
 - **Primary:** Multi-client scene server (`arena3d serve`), JSON-RPC CLI (`inspect_cli`), static scene checker (`arena3d check`), and Bloody Studio (`bloody_studio attach`).
-- **Secondary:** Standalone Pong (`pong_native`) and WebAssembly verification (`pong_wasm`, `wasm_smoke` with Node.js verifiers under `pkg/platform_wasm/web/`).
+- **Secondary:** Standalone Pong (`pong_native`), WebAssembly verification (`pong_wasm`, `wasm_smoke` with Node.js verifiers under `pkg/platform_wasm/web/`), and rendered-image regression (`pkg/image_verify` and `pkg/gpu_native/picture_regression_test.blood`).
+
+## Rendered image regression
+
+Run the pure fingerprint and pop-detector tests and the native 6-scene rendered-image suite:
+
+```sh
+blood test pkg/image_verify
+blood test pkg/gpu_native -k "picture regression" --show-output
+```
+
+The runner covers six deterministic fixed-seed scenes stored under `pkg/gpu_native/baselines/`:
+
+- `scene_01_2d_shapes_text`: 2D rounded rects, gradients, transforms, clipping, polylines, additive circles, and text via `Draw2D` and `Batch2DCache` (`240x180`, `30x30` tiles).
+- `scene_02_pbr_shadows`: PBR scene with directional CSM shadows, AgX tonemapping, bloom, and FXAA via `render_pbr_offscreen_cached` (`240x180`, `30x30` tiles).
+- `scene_03_skinned_mesh`: Multi-bone articulated skinned meshes lit by sun and point light (`240x180`, `30x30` tiles).
+- `scene_04_procedural_sky`: Procedural sunset sky dome, ground grid, geometric props, and translucent quad via `render_sky_scene_offscreen` (`240x180`, `30x30` tiles).
+- `scene_05_alpha_blending`: Overlapping `AlphaMode.Blend` glass panes and `AlphaMode.Mask` geometry over an opaque backdrop (`240x180`, `30x30` tiles).
+- `scene_06_cpu_sprite_atlas`: Deterministic CPU sprite bake and atlas pack from `pkg/sprite_author` (`40x20`, `16x16` tiles).
+
+Baseline rules differ between CPU and GPU scenes:
+
+- `scene_06_cpu_sprite_atlas` requires an exact Blake3 match and zero tile drift.
+- GPU scenes (`scene_01` through `scene_05`) assert exact byte-for-byte same-process repeatability, exact fresh-process Blake3 repeatability across a spawned child process, zero single-frame pops via `check_pops_rgba8`, and per-tile RGBA mean and population standard deviation drift within `1.5` code values against the baseline JSON.
+- Each baseline JSON records the GPU `adapter` string alongside the Blake3 digest and per-tile statistics.
+- When no Vulkan, Metal, or D3D12 adapter is available, the runner prints an explicit skip notice for the 5 GPU scenes and still verifies `scene_06_cpu_sprite_atlas`.
+
+Approve updated baselines only after intentional rendering changes:
+
+```sh
+BLOODY_APPROVE_BASELINES=1 blood test pkg/gpu_native -k "6 representative scenes" --show-output
+git diff pkg/gpu_native/baselines/
+blood test pkg/gpu_native -k "picture regression" --show-output
+```
+
+Set `BLOODY_BASELINES_DIR` or `BLOODY_FAILURE_DIR` to redirect baseline reads or failure outputs during isolated checks.
+
+On mismatch, inspect stderr and the PNG artifacts written under `target/picture_failures/`:
+
+- Baseline drift writes `<scene>_actual.png` and `<scene>_diff.png`. The diff image marks failing tiles over dimmed actual pixels.
+- Same-process repeatability failure writes `<scene>_run1.png`, `<scene>_run2.png`, and `<scene>_repeat_diff.png`.
+- Stderr logs the expected and actual adapter names, Blake3 digests, worst tile coordinates, worst RGBA channel, peak mean difference, peak standard deviation difference, and failing tile count.
 
 ## Launch
 
