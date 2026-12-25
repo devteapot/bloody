@@ -1062,6 +1062,7 @@ class CmdBuilder {
     let glTexSeq = 1;
     const glTexUploads = [];
     const glTexSubUploads = [];
+    const glDeletedTextures = [];
     const glFboAttachments = [];
     const glUniforms = [];
     const glBlendFuncs = [];
@@ -1092,10 +1093,16 @@ class CmdBuilder {
       uniform1i(loc, val) { glUniforms.push({ name: loc?.name, val }); },
       uniform1f() {},
       createTexture: () => ({ id: glTexSeq++ }),
-      deleteTexture() {},
+      deleteTexture(tex) { glDeletedTextures.push(tex); },
       deleteFramebuffer() {},
       bindTexture(_t, tex) { glMock._boundTex = tex; },
-      texImage2D(_t, _l, _if, w, h, _b, _f, _ty, data) { glTexUploads.push({ tex: glMock._boundTex, w, h, hasData: data !== null, premul: !!glMock._unpackPremul }); },
+      texImage2D(...args) {
+        if (args.length === 6) {
+          glTexUploads.push({ tex: glMock._boundTex, source: args[5], premul: !!glMock._unpackPremul });
+        } else {
+          glTexUploads.push({ tex: glMock._boundTex, w: args[3], h: args[4], hasData: args[8] !== null, premul: !!glMock._unpackPremul });
+        }
+      },
       texSubImage2D(_t, _l, x, y, w, h) { glTexSubUploads.push({ tex: glMock._boundTex, x, y, w, h, premul: !!glMock._unpackPremul }); },
       copyTexSubImage2D(_t, _l, xoff, yoff, x, y, w, h) { glTexCopies.push({ dstTex: glMock._boundTex, xoff, yoff, x, y, w, h }); },
       texParameteri() {},
@@ -1211,6 +1218,94 @@ class CmdBuilder {
       glUniforms.filter((u) => u.name === "u_fill").every((u) => u.val === 0 || u.val === 1),
       "WebGL2: shader only uses FILL_STRAIGHT (0) and FILL_PREMULTIPLIED (1)",
     );
+
+    // A7-PL-1 WebGL2: Canvas, HTMLImageElement, and ImageBitmap populate both premultiplied and raw companion textures,
+    // ImageBitmap rasterizes through a 2D canvas so UNPACK_PREMULTIPLY_ALPHA_WEBGL is honored, and redefining cleans up rawTex
+    {
+      const prevDoc = globalThis.document;
+      const prevCanvas = globalThis.HTMLCanvasElement;
+      const prevImg = globalThis.HTMLImageElement;
+      const prevBmp = globalThis.ImageBitmap;
+      try {
+        class FakeCanvas { constructor(w, h) { this.width = w; this.height = h; } }
+        class FakeImage { constructor(w, h) { this.naturalWidth = w; this.naturalHeight = h; this.width = w; this.height = h; } }
+        class FakeBitmap { constructor(w, h) { this.width = w; this.height = h; } }
+        globalThis.HTMLCanvasElement = FakeCanvas;
+        globalThis.HTMLImageElement = FakeImage;
+        globalThis.ImageBitmap = FakeBitmap;
+        const bitmapBlits = [];
+        globalThis.document = {
+          createElement(tag) {
+            assert.equal(tag, "canvas");
+            const c = new FakeCanvas(0, 0);
+            c.getContext = (kind) => {
+              assert.equal(kind, "2d");
+              return { drawImage(s, x, y, w, h) { bitmapBlits.push({ s, x, y, w, h }); } };
+            };
+            return c;
+          },
+        };
+
+        const sources = [
+          [91, new FakeCanvas(8, 8)],
+          [92, new FakeImage(8, 8)],
+          [93, new FakeBitmap(8, 8)],
+        ];
+        for (const [texId, src] of sources) {
+          glTexUploads.length = 0;
+          glBoundDraws.length = 0;
+          wgl.setTexture(texId, src);
+          assert.equal(glTexUploads.length, 2, `A7-PL-1 WebGL2: tex ${texId} must upload premul + raw`);
+          assert.equal(glTexUploads[0].premul, true, `A7-PL-1 WebGL2: tex ${texId} main upload must premultiply`);
+          assert.equal(glTexUploads[1].premul, false, `A7-PL-1 WebGL2: tex ${texId} raw companion must not premultiply`);
+          assert.notEqual(glTexUploads[0].tex, glTexUploads[1].tex, `A7-PL-1 WebGL2: tex ${texId} raw companion must be distinct`);
+          if (src instanceof FakeBitmap) {
+            assert.ok(glTexUploads[0].source instanceof FakeCanvas && glTexUploads[1].source === glTexUploads[0].source,
+              "A7-PL-1 WebGL2: ImageBitmap must upload via a single 2D canvas so UNPACK_PREMULTIPLY_ALPHA_WEBGL applies");
+          }
+          const drawPair = new CmdBuilder()
+            .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+            .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
+            .op(WASM_OP.SET_TEX, (p) => p.u(texId))
+            .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
+            .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+            .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+            .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+            .op(WASM_OP.SUBMIT)
+            .bytes();
+          wgl.executeFrame({ buffer: drawPair.buffer }, drawPair.byteOffset, drawPair.byteLength);
+          assert.equal(glBoundDraws[0], glTexUploads[0].tex, `A7-PL-1 WebGL2: BLEND_ALPHA must bind premul tex ${texId}`);
+          assert.equal(glBoundDraws[1], glTexUploads[1].tex, `A7-PL-1 WebGL2: BLEND_PREMULTIPLIED must bind raw tex ${texId}`);
+        }
+        assert.equal(bitmapBlits.length, 1, "A7-PL-1 WebGL2: ImageBitmap must be drawn once to temp canvas");
+
+        // Redefining tex 91 with opaque bytes deletes its raw companion and binds main tex under BLEND_PREMULTIPLIED
+        const rawTex91 = glTexUploads[1].tex;
+        glDeletedTextures.length = 0;
+        glBoundDraws.length = 0;
+        wgl.setTexture(93, { width: 4, height: 4, data: new Uint8Array(4 * 4 * 4).fill(255) });
+        assert.ok(glDeletedTextures.includes(rawTex91),
+          "A7-PL-1 WebGL2: redefining external texture with opaque bytes must delete old raw companion");
+        const drawRedef = new CmdBuilder()
+          .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+          .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
+          .op(WASM_OP.SET_TEX, (p) => p.u(93))
+          .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
+          .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+          .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+          .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+          .op(WASM_OP.SUBMIT)
+          .bytes();
+        wgl.executeFrame({ buffer: drawRedef.buffer }, drawRedef.byteOffset, drawRedef.byteLength);
+        assert.equal(glBoundDraws[0], glBoundDraws[1],
+          "A7-PL-1 WebGL2: after opaque redefinition, BLEND_PREMULTIPLIED must not bind a stale raw companion");
+      } finally {
+        globalThis.document = prevDoc;
+        globalThis.HTMLCanvasElement = prevCanvas;
+        globalThis.HTMLImageElement = prevImg;
+        globalThis.ImageBitmap = prevBmp;
+      }
+    }
   } finally {
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
     globalThis.GPUShaderStage = prevStage;
@@ -1784,11 +1879,14 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
   ex.destroy();
 }
 
-// R3-S8-15: bloody_web2d.js WebGPU backend uploads HTMLImageElement directly and falls back to 2D canvas if rejected
+// R3-S8-15 & A7-PL-1: bloody_web2d.js WebGPU backend uploads HTMLCanvasElement, HTMLImageElement (direct + canvas fallback),
+// and ImageBitmap to both premultiplied main and unpremultiplied raw companion textures, and cleans up companions on redefinition
 {
   const prevNav = globalThis.navigator;
   const prevDoc = globalThis.document;
+  const prevCanvas = globalThis.HTMLCanvasElement;
   const prevImg = globalThis.HTMLImageElement;
+  const prevBmp = globalThis.ImageBitmap;
   const prevStage = globalThis.GPUShaderStage;
   const prevTexUsage = globalThis.GPUTextureUsage;
   const prevBufUsage = globalThis.GPUBufferUsage;
@@ -1796,12 +1894,20 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
     globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
     globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
+    class FakeCanvas {
+      constructor(w, h) { this.width = w; this.height = h; }
+    }
     class FakeImage {
       constructor(w, h) { this.naturalWidth = w; this.naturalHeight = h; this.width = w; this.height = h; }
     }
+    class FakeBitmap {
+      constructor(w, h) { this.width = w; this.height = h; }
+    }
+    globalThis.HTMLCanvasElement = FakeCanvas;
     globalThis.HTMLImageElement = FakeImage;
+    globalThis.ImageBitmap = FakeBitmap;
 
-    // Direct copyExternalImageToTexture acceptance
+    // Direct copyExternalImageToTexture acceptance across Image, Canvas, and ImageBitmap
     const m1 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
     Object.defineProperty(globalThis, "navigator", {
       value: {
@@ -1819,10 +1925,65 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     };
     const w2d1 = await createBloodyWeb2D(fakeCanvas);
     const img = new FakeImage(16, 12);
-    w2d1.setTexture(9, img);
-    assert.equal(m1.log.externalImageCopies.length, 1, "R3-S8-15: HTMLImageElement must be uploaded via copyExternalImageToTexture");
-    assert.equal(m1.log.externalImageCopies[0].source, img);
-    assert.deepEqual(m1.log.externalImageCopies[0].size, [16, 12]);
+    const extCanvas = new FakeCanvas(16, 12);
+    const extBmp = new FakeBitmap(16, 12);
+    const extQuad = new Uint8Array(VERT_STRIDE * 6);
+    for (const [texId, src] of [[9, img], [20, extCanvas], [21, extBmp]]) {
+      const extBefore = m1.log.externalImageCopies.length;
+      const passesBeforeExt = m1.log.renderPasses.length;
+      w2d1.setTexture(texId, src);
+      const copies = m1.log.externalImageCopies.slice(extBefore);
+      assert.equal(copies.length, 2, `A7-PL-1 WebGPU: tex ${texId} must copy both premultiplied and raw companion`);
+      assert.equal(copies[0].source, src);
+      assert.equal(copies[1].source, src);
+      assert.equal(copies[0].premultipliedAlpha, true);
+      assert.equal(copies[1].premultipliedAlpha, false);
+      assert.notEqual(copies[0].id, copies[1].id, `A7-PL-1 WebGPU: tex ${texId} premul and raw textures must be distinct`);
+      assert.deepEqual(copies[0].size, [16, 12]);
+      assert.deepEqual(copies[1].size, [16, 12]);
+
+      const drawExt = new CmdBuilder()
+        .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+        .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(extQuad.byteLength).raw(extQuad))
+        .op(WASM_OP.SET_TEX, (p) => p.u(texId))
+        .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
+        .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+        .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+        .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+        .op(WASM_OP.SUBMIT)
+        .bytes();
+      w2d1.executeFrame({ buffer: drawExt.buffer }, drawExt.byteOffset, drawExt.byteLength);
+      const extPass = m1.log.renderPasses[passesBeforeExt];
+      assert.equal(extPass.bindGroups[0].bg.entries[0].resource.textureId, copies[0].id,
+        `A7-PL-1 WebGPU: BLEND_ALPHA must bind premul texture for tex ${texId}`);
+      assert.equal(extPass.bindGroups[1].bg.entries[0].resource.textureId, copies[1].id,
+        `A7-PL-1 WebGPU: BLEND_PREMULTIPLIED must bind raw companion texture for tex ${texId}`);
+    }
+
+    // Resizing external tex 21 destroys old main + raw textures; redefining with opaque bytes destroys raw companion
+    const destroyedBeforeResize = m1.log.destroyedTextures;
+    w2d1.setTexture(21, new FakeBitmap(32, 32));
+    assert.equal(m1.log.destroyedTextures, destroyedBeforeResize + 2,
+      "A7-PL-1 WebGPU: resizing external texture must destroy previous premul and raw textures");
+    const destroyedBeforeOpaque = m1.log.destroyedTextures;
+    w2d1.setTexture(21, { width: 32, height: 32, data: new Uint8Array(32 * 32 * 4).fill(255) });
+    assert.equal(m1.log.destroyedTextures, destroyedBeforeOpaque + 1,
+      "A7-PL-1 WebGPU: redefining external texture with opaque bytes must destroy old raw companion");
+    const passesBeforeOpaqueDraw = m1.log.renderPasses.length;
+    const drawOpaqueRedef = new CmdBuilder()
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(extQuad.byteLength).raw(extQuad))
+      .op(WASM_OP.SET_TEX, (p) => p.u(21))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.SUBMIT)
+      .bytes();
+    w2d1.executeFrame({ buffer: drawOpaqueRedef.buffer }, drawOpaqueRedef.byteOffset, drawOpaqueRedef.byteLength);
+    const redefPass = m1.log.renderPasses[passesBeforeOpaqueDraw];
+    assert.equal(redefPass.bindGroups.length, 1,
+      "A7-PL-1 WebGPU: after opaque redefinition, BLEND_PREMULTIPLIED must reuse the main texture bind group");
 
     // R5-S8-1, R6-S8-2, A6-PL-2, A6-PL-3, A6-PL-4 WebGPU:
     // - Sub-rect OP_WRITE_TEX updates in place without destroying existing texture
@@ -1945,12 +2106,19 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     w2d2.setTexture(9, img);
     assert.deepEqual(drawn, { s: img, x: 0, y: 0, w: 16, h: 12 },
       "R3-S8-15: rejected HTMLImageElement must be rasterized onto a 2D canvas");
-    assert.equal(m2.log.externalImageCopies.length, 1);
+    assert.equal(m2.log.externalImageCopies.length, 2,
+      "A7-PL-1 WebGPU: fallback HTMLImageElement upload must copy both premultiplied and raw companion textures");
+    assert.equal(m2.log.externalImageCopies[0].premultipliedAlpha, true);
+    assert.equal(m2.log.externalImageCopies[1].premultipliedAlpha, false);
+    assert.notEqual(m2.log.externalImageCopies[0].id, m2.log.externalImageCopies[1].id);
     assert.deepEqual(m2.log.externalImageCopies[0].size, [16, 12]);
+    assert.deepEqual(m2.log.externalImageCopies[1].size, [16, 12]);
   } finally {
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
     globalThis.document = prevDoc;
+    globalThis.HTMLCanvasElement = prevCanvas;
     globalThis.HTMLImageElement = prevImg;
+    globalThis.ImageBitmap = prevBmp;
     globalThis.GPUShaderStage = prevStage;
     globalThis.GPUTextureUsage = prevTexUsage;
     globalThis.GPUBufferUsage = prevBufUsage;

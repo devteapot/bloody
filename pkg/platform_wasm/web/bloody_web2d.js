@@ -553,8 +553,6 @@ function createWebGL2Backend(canvas, textureMap) {
       tex = gl.createTexture();
       glTextures.set(id, tex);
     }
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     const w = source.naturalWidth || source.width || source.displayWidth || 2;
     const h = source.naturalHeight || source.height || source.displayHeight || 2;
     const fboEntry = glFbos.get(id);
@@ -562,23 +560,44 @@ function createWebGL2Backend(canvas, textureMap) {
       fboEntry.w = w;
       fboEntry.h = h;
     }
+    const isBitmap = !source.data && typeof ImageBitmap !== "undefined" && source instanceof ImageBitmap;
+    const isCanvas = !source.data && typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement;
+    const isImage = !source.data && typeof HTMLImageElement !== "undefined" && source instanceof HTMLImageElement;
+    const isExternal = isBitmap || isCanvas || isImage;
+
+    // WebGL2 ignores UNPACK_PREMULTIPLY_ALPHA_WEBGL for ImageBitmap sources, so
+    // rasterize ImageBitmap onto a 2D canvas to produce both premultiplied and raw uploads.
+    let uploadSrc = source;
+    if (isBitmap) {
+      let tmp = null;
+      if (typeof document !== "undefined" && typeof document.createElement === "function") {
+        tmp = document.createElement("canvas");
+        tmp.width = w;
+        tmp.height = h;
+      } else if (typeof OffscreenCanvas !== "undefined") {
+        tmp = new OffscreenCanvas(w, h);
+      }
+      const ctx2d = tmp && tmp.getContext ? tmp.getContext("2d") : null;
+      if (ctx2d) {
+        ctx2d.drawImage(source, 0, 0, w, h);
+        uploadSrc = tmp;
+      }
+    }
+
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     if (source.data) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, source.data);
-    } else if (
-      (typeof ImageBitmap !== "undefined" && source instanceof ImageBitmap) ||
-      (typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement) ||
-      (typeof HTMLImageElement !== "undefined" && source instanceof HTMLImageElement)
-    ) {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+    } else if (isExternal) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSrc);
     }
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
 
-    const isCanvasFont = typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement;
-    const useMips = opts.mipmaps !== undefined ? !!opts.mipmaps : (!isCanvasFont && w >= 256 && h >= 256);
+    const useMips = opts.mipmaps !== undefined ? !!opts.mipmaps : (!isCanvas && w >= 256 && h >= 256);
     glTexDims.set(id, { w, h, hasMips: useMips });
     configureGlTexParams(useMips);
 
-    if (source.data && hasDiffFromPremul(source.data)) {
+    if ((source.data && hasDiffFromPremul(source.data)) || isExternal) {
       let rawTex = glRawTextures.get(id);
       if (!rawTex) {
         rawTex = gl.createTexture();
@@ -586,7 +605,11 @@ function createWebGL2Backend(canvas, textureMap) {
       }
       gl.bindTexture(gl.TEXTURE_2D, rawTex);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, source.data);
+      if (source.data) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, source.data);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSrc);
+      }
       configureGlTexParams(useMips);
       if (fboEntry) ensureRawFbo(fboEntry, rawTex);
     } else {
@@ -959,6 +982,14 @@ async function createWebGPUBackend(canvas, textureMap) {
     return premul;
   }
 
+  function ensureRawGpuTexture(id, width, height) {
+    let rawTex = rawGpuTextures.get(id);
+    if (!rawTex || rawTex.width !== width || rawTex.height !== height) {
+      rawTex = allocGpuTexture(width, height, id, true);
+    }
+    return rawTex;
+  }
+
   function uploadTexture(id, source) {
     const width = source.naturalWidth || source.width || source.displayWidth || 2;
     const height = source.naturalHeight || source.height || source.displayHeight || 2;
@@ -974,10 +1005,7 @@ async function createWebGPUBackend(canvas, textureMap) {
         [width, height],
       );
       if (hasDiffFromPremul(source.data)) {
-        let rawTex = rawGpuTextures.get(id);
-        if (!rawTex || rawTex.width !== width || rawTex.height !== height) {
-          rawTex = allocGpuTexture(width, height, id, true);
-        }
+        const rawTex = ensureRawGpuTexture(id, width, height);
         device.queue.writeTexture(
           { texture: rawTex },
           source.data,
@@ -991,18 +1019,23 @@ async function createWebGPUBackend(canvas, textureMap) {
       (typeof ImageBitmap !== "undefined" && source instanceof ImageBitmap) ||
       (typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement)
     ) {
+      const rawTex = ensureRawGpuTexture(id, width, height);
       device.queue.copyExternalImageToTexture({ source }, { texture: tex, premultipliedAlpha: true }, [width, height]);
-      destroyRawTexture(id);
+      device.queue.copyExternalImageToTexture({ source }, { texture: rawTex, premultipliedAlpha: false }, [width, height]);
     } else if (typeof HTMLImageElement !== "undefined" && source instanceof HTMLImageElement) {
+      const rawTex = ensureRawGpuTexture(id, width, height);
       try {
         device.queue.copyExternalImageToTexture({ source }, { texture: tex, premultipliedAlpha: true }, [width, height]);
+        device.queue.copyExternalImageToTexture({ source }, { texture: rawTex, premultipliedAlpha: false }, [width, height]);
       } catch (_) {
         const tmp = document.createElement("canvas");
         tmp.width = width;
         tmp.height = height;
         tmp.getContext("2d").drawImage(source, 0, 0, width, height);
         device.queue.copyExternalImageToTexture({ source: tmp }, { texture: tex, premultipliedAlpha: true }, [width, height]);
+        device.queue.copyExternalImageToTexture({ source: tmp }, { texture: rawTex, premultipliedAlpha: false }, [width, height]);
       }
+    } else {
       destroyRawTexture(id);
     }
   }
@@ -1162,23 +1195,35 @@ async function createWebGPUBackend(canvas, textureMap) {
     activeRtLoadOp = "load";
   }
 
+  function flushBeforeTextureMutation(id) {
+    if (activeRtView) {
+      if (activeRtId === id || drawSamplesTex(id)) {
+        flushActiveRtPass();
+      }
+    } else if (mainDirty && drawSamplesTex(id)) {
+      const scTex = ctx.getCurrentTexture();
+      flushPass(scTex.createView(), mainLoadOp, mainClearValue, scTex.width || canvas.width, scTex.height || canvas.height);
+      mainLoadOp = "load";
+      mainDirty = false;
+    }
+  }
+
   return {
     kind: "WebGPU",
     device,
     uploadTexture(id, source) {
+      flushBeforeTextureMutation(id);
       uploadTexture(id, source);
+      if (activeRtId === id) {
+        const nextTex = gpuTextures.get(id);
+        activeRtView = nextTex.createView();
+        activeRtW = nextTex.width;
+        activeRtH = nextTex.height;
+        activeRtFormat = nextTex.format || "rgba8unorm";
+      }
     },
     writeTexture(id, w, h, data) {
-      if (activeRtView) {
-        if (activeRtId === id || drawSamplesTex(id)) {
-          flushActiveRtPass();
-        }
-      } else if (mainDirty && drawSamplesTex(id)) {
-        const scTex = ctx.getCurrentTexture();
-        flushPass(scTex.createView(), mainLoadOp, mainClearValue, scTex.width || canvas.width, scTex.height || canvas.height);
-        mainLoadOp = "load";
-        mainDirty = false;
-      }
+      flushBeforeTextureMutation(id);
       const tex = gpuTextures.get(id);
       if (!tex || w > tex.width || h > tex.height) {
         uploadTexture(id, { width: w, height: h, data });
