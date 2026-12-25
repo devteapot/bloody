@@ -40,6 +40,12 @@ priv struct PrimLevelBox {
 }
 
 @derive(Copy)
+priv struct SdfActiveBox {
+	pub min: spatial.Vec3
+	pub max: spatial.Vec3
+}
+
+@derive(Copy)
 priv struct SdfGridInfo {
 	pub origin: spatial.Vec3
 	pub voxel: f32
@@ -328,102 +334,170 @@ priv fn expand_bounds_box(mut bmin: spatial.Vec3, mut bmax: spatial.Vec3, pmin: 
 	if pmax.z > bmax.z { bmax.z = pmax.z }
 }
 
-priv fn expand_bounds_level_box(mut bmin: spatial.Vec3, mut bmax: spatial.Vec3, lb: PrimLevelBox) {
-	expand_bounds_box(mut bmin, mut bmax, lb.min0, lb.max0)
-	if lb.has_mirror {
-		expand_bounds_box(mut bmin, mut bmax, lb.min1, lb.max1)
-	}
+priv fn aabb_is_finite(bmin: spatial.Vec3, bmax: spatial.Vec3) -> bool {
+	vec3_is_finite(bmin) && vec3_is_finite(bmax)
 }
 
-priv fn level_box_overlaps(lb: PrimLevelBox, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> bool {
-	if x1 >= lb.min0.x && x0 <= lb.max0.x
-		&& y1 >= lb.min0.y && y0 <= lb.max0.y
-		&& z1 >= lb.min0.z && z0 <= lb.max0.z
-	{
-		return true
-	}
-	lb.has_mirror
-		&& x1 >= lb.min1.x && x0 <= lb.max1.x
-		&& y1 >= lb.min1.y && y0 <= lb.max1.y
-		&& z1 >= lb.min1.z && z0 <= lb.max1.z
+priv fn level_box_is_finite(lb: PrimLevelBox) -> bool {
+	aabb_is_finite(lb.min0, lb.max0) && (!lb.has_mirror || aabb_is_finite(lb.min1, lb.max1))
+}
+
+priv fn active_box_overlaps(b: SdfActiveBox, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> bool {
+	x1 >= b.min.x && x0 <= b.max.x
+		&& y1 >= b.min.y && y0 <= b.max.y
+		&& z1 >= b.min.z && z0 <= b.max.z
 }
 
 priv fn safe_level_margin(level: f64) -> f64 {
 	if level > 0.0 { level * 1.0001 + 1.0e-5 } else { 0.0 }
 }
 
-/// Exact upper bound on how much a sequence of polynomial smooth unions can lower `min_t d_t`.
-priv fn compute_smooth_union_delta(compiled: Vec<CompiledSdfPrim>) -> f64 {
-	let seen_first = false
-	let delta = 0.0
-	for i in 0u64..compiled.len() {
-		let pr = compiled[i]
-		if pr.op != 0u32 {
-			continue
+priv fn push_active_box(mut boxes: Vec<SdfActiveBox>, bmin: spatial.Vec3, bmax: spatial.Vec3) {
+	if bmin.x > bmax.x || bmin.y > bmax.y || bmin.z > bmax.z {
+		return ()
+	}
+	for i in 0u64..boxes.len() {
+		let cur = boxes[i]
+		if cur.min.x <= bmin.x && cur.min.y <= bmin.y && cur.min.z <= bmin.z
+			&& cur.max.x >= bmax.x && cur.max.y >= bmax.y && cur.max.z >= bmax.z
+		{
+			return ()
 		}
-		if !seen_first {
-			seen_first = true
-			continue
-		}
-		let k = pr.blend.to_f64()
-		if k > 0.000001 && delta < k {
-			let h = (k - delta) / k
-			delta = delta + h * h * k * 0.25
+		if bmin.x <= cur.min.x && bmin.y <= cur.min.y && bmin.z <= cur.min.z
+			&& bmax.x >= cur.max.x && bmax.y >= cur.max.y && bmax.z >= cur.max.z
+		{
+			boxes[i] = SdfActiveBox { min: bmin, max: bmax }
+			return ()
 		}
 	}
-	safe_level_margin(delta)
+	boxes.push(SdfActiveBox { min: bmin, max: bmax })
 }
 
-priv fn compute_sdf_grid(compiled: Vec<CompiledSdfPrim>, voxel_req_m: f32) -> SdfGridInfo {
-	let zero_v = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
-	let delta = compute_smooth_union_delta(compiled)
-	let has_union = false
-	let delta_min = zero_v
-	let delta_max = zero_v
-	let cap_min = zero_v
-	let cap_max = zero_v
+priv fn push_aabb_intersection(
+	mut boxes: Vec<SdfActiveBox>,
+	amin: spatial.Vec3,
+	amax: spatial.Vec3,
+	bmin: spatial.Vec3,
+	bmax: spatial.Vec3,
+) {
+	let imin = spatial.Vec3.new(
+		std.f32.max(amin.x, bmin.x),
+		std.f32.max(amin.y, bmin.y),
+		std.f32.max(amin.z, bmin.z),
+	)
+	let imax = spatial.Vec3.new(
+		std.f32.min(amax.x, bmax.x),
+		std.f32.min(amax.y, bmax.y),
+		std.f32.min(amax.z, bmax.z),
+	)
+	push_active_box(mut boxes, imin, imax)
+}
 
+priv fn push_level_box_intersection(mut boxes: Vec<SdfActiveBox>, a: PrimLevelBox, b: PrimLevelBox) {
+	push_aabb_intersection(mut boxes, a.min0, a.max0, b.min0, b.max0)
+	if b.has_mirror {
+		push_aabb_intersection(mut boxes, a.min0, a.max0, b.min1, b.max1)
+	}
+	if a.has_mirror {
+		push_aabb_intersection(mut boxes, a.min1, a.max1, b.min0, b.max0)
+		if b.has_mirror {
+			push_aabb_intersection(mut boxes, a.min1, a.max1, b.min1, b.max1)
+		}
+	}
+}
+
+/// Computes exact conservative active AABBs covering `{ p : eval_sdf(compiled, p) <= 0 }`.
+/// For chained smooth unions `D_t = smin(D_{t-1}, f_t, k_t)`, any point with `D <= 0` lies in:
+/// - some additive primitive's zero-level box `B_t(0)`, or
+/// - at the first step `t` where `D_t(p) <= 0` with `f_0..f_t > 0`, for the minimizer `i < t` of `f_0..f_{t-1}`:
+///   `B_i(delta_t) ∩ B_t(k_t)`, `B_i(delta_{t-1} + k_t) ∩ B_t(k_t / 4)`, or
+///   (when `delta_{t-1} > 0`) `B_i(delta_{t-1} + k_t / 4) ∩ B_t(min(delta_t, k_t))`.
+priv fn compute_sdf_active_boxes(compiled: Vec<CompiledSdfPrim>) -> (Vec<SdfActiveBox>, bool) {
+	let union_idx: Vec<u64> = []
 	for i in 0u64..compiled.len() {
-		let p = compiled[i]
-		if p.op != 0u32 {
+		if compiled[i].op == 0u32 {
+			union_idx.push(i)
+		}
+	}
+	let boxes: Vec<SdfActiveBox> = []
+	if union_idx.is_empty() {
+		return (boxes, false)
+	}
+
+	let delta_prev = 0.0
+	for t in 0u64..union_idx.len() {
+		let pt = compiled[union_idx[t]]
+		let b0 = prim_level_boxes(pt, 0.0)
+		if !level_box_is_finite(b0) {
+			return ([], false)
+		}
+		push_active_box(mut boxes, b0.min0, b0.max0)
+		if b0.has_mirror {
+			push_active_box(mut boxes, b0.min1, b0.max1)
+		}
+
+		if t == 0u64 {
 			continue
 		}
-		let dbox = prim_level_boxes(p, delta)
-		let cap_level = if !has_union || p.blend <= 0.000001f32 { 0.0 } else { safe_level_margin(p.blend.to_f64()) }
-		let cbox = prim_level_boxes(p, cap_level)
-		if !has_union {
-			delta_min = dbox.min0
-			delta_max = dbox.max0
-			if dbox.has_mirror {
-				expand_bounds_box(mut delta_min, mut delta_max, dbox.min1, dbox.max1)
-			}
-			cap_min = cbox.min0
-			cap_max = cbox.max0
-			if cbox.has_mirror {
-				expand_bounds_box(mut cap_min, mut cap_max, cbox.min1, cbox.max1)
-			}
-			has_union = true
+
+		let k = pt.blend.to_f64()
+		let delta_t = if k > 0.000001 && delta_prev < k {
+			let h = (k - delta_prev) / k
+			delta_prev + h * h * k * 0.25
 		} else {
-			expand_bounds_level_box(mut delta_min, mut delta_max, dbox)
-			expand_bounds_level_box(mut cap_min, mut cap_max, cbox)
+			delta_prev
 		}
+
+		if k > 0.000001 {
+			let bt_k = prim_level_boxes(pt, safe_level_margin(k))
+			let bt_k4 = prim_level_boxes(pt, safe_level_margin(k * 0.25))
+			let has_mid = delta_prev > 0.0
+			let bt_mid = if has_mid {
+				prim_level_boxes(pt, safe_level_margin(std.f64.min(delta_t, k)))
+			} else {
+				bt_k4
+			}
+			if !level_box_is_finite(bt_k) || !level_box_is_finite(bt_k4) || !level_box_is_finite(bt_mid) {
+				return ([], false)
+			}
+			let lvl_i_dt = safe_level_margin(delta_t)
+			let lvl_i_pk = safe_level_margin(delta_prev + k)
+			let lvl_i_mid = safe_level_margin(delta_prev + k * 0.25)
+
+			for i in 0u64..t {
+				let pi = compiled[union_idx[i]]
+				let bi_dt = prim_level_boxes(pi, lvl_i_dt)
+				let bi_pk = prim_level_boxes(pi, lvl_i_pk)
+				if !level_box_is_finite(bi_dt) || !level_box_is_finite(bi_pk) {
+					return ([], false)
+				}
+				push_level_box_intersection(mut boxes, bi_dt, bt_k)
+				push_level_box_intersection(mut boxes, bi_pk, bt_k4)
+				if has_mid {
+					let bi_mid = prim_level_boxes(pi, lvl_i_mid)
+					if !level_box_is_finite(bi_mid) {
+						return ([], false)
+					}
+					push_level_box_intersection(mut boxes, bi_mid, bt_mid)
+				}
+			}
+		}
+		delta_prev = delta_t
 	}
-	if !has_union {
+	(boxes, !boxes.is_empty())
+}
+
+priv fn compute_sdf_grid_from_boxes(boxes: Vec<SdfActiveBox>, valid: bool, voxel_req_m: f32) -> SdfGridInfo {
+	let zero_v = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	if !valid || boxes.is_empty() {
 		return SdfGridInfo { origin: zero_v, voxel: 0.01f32, nx: 0u64, ny: 0u64, nz: 0u64, clamped: false, valid: false }
 	}
-	let gmin = spatial.Vec3.new(
-		std.f32.max(delta_min.x, cap_min.x),
-		std.f32.max(delta_min.y, cap_min.y),
-		std.f32.max(delta_min.z, cap_min.z),
-	)
-	let gmax = spatial.Vec3.new(
-		std.f32.min(delta_max.x, cap_max.x),
-		std.f32.min(delta_max.y, cap_max.y),
-		std.f32.min(delta_max.z, cap_max.z),
-	)
-	if !std.f32.is_finite(gmin.x) || !std.f32.is_finite(gmin.y) || !std.f32.is_finite(gmin.z)
-		|| !std.f32.is_finite(gmax.x) || !std.f32.is_finite(gmax.y) || !std.f32.is_finite(gmax.z)
-	{
+	let gmin = boxes[0u64].min
+	let gmax = boxes[0u64].max
+	for i in 1u64..boxes.len() {
+		expand_bounds_box(mut gmin, mut gmax, boxes[i].min, boxes[i].max)
+	}
+	if !aabb_is_finite(gmin, gmax) {
 		return SdfGridInfo { origin: zero_v, voxel: 0.01f32, nx: 0u64, ny: 0u64, nz: 0u64, clamped: false, valid: false }
 	}
 
@@ -487,6 +561,11 @@ priv fn compute_sdf_grid(compiled: Vec<CompiledSdfPrim>, voxel_req_m: f32) -> Sd
 		clamped: clamped,
 		valid: true,
 	}
+}
+
+priv fn compute_sdf_grid(compiled: Vec<CompiledSdfPrim>, voxel_req_m: f32) -> SdfGridInfo {
+	let (boxes, valid) = compute_sdf_active_boxes(compiled)
+	compute_sdf_grid_from_boxes(boxes, valid, voxel_req_m)
 }
 
 priv fn pt_to_box_dist(p: spatial.Vec3, bmin: spatial.Vec3, bmax: spatial.Vec3) -> f32 {
@@ -984,7 +1063,8 @@ pub fn modeler.gen_sdf(prims: Vec<modeler.SdfPrim>, voxel_req: f32, unit_scale: 
 	}
 	let s = if unit_scale > 0.0f32 { unit_scale } else { 1.0f32 }
 	let compiled = compile_sdf_prims(prims, s)
-	let grid = compute_sdf_grid(compiled, voxel_req * s)
+	let (active_boxes, active_valid) = compute_sdf_active_boxes(compiled)
+	let grid = compute_sdf_grid_from_boxes(active_boxes, active_valid, voxel_req * s)
 	if !grid.valid || grid.nx < 2u64 || grid.ny < 2u64 || grid.nz < 2u64 {
 		return em
 	}
@@ -1030,29 +1110,13 @@ pub fn modeler.gen_sdf(prims: Vec<modeler.SdfPrim>, voxel_req: f32, unit_scale: 
 	let max_proj = 0.75f32 * vox
 
 	// Ellipsoid's approximate SDF is not 1-Lipschitz, so disable Lipschitz block skipping
-	// when any ellipsoid primitive is present and cull blocks using exact analytical level-set boxes.
+	// when any ellipsoid primitive is present and cull blocks using exact analytical active boxes.
 	let has_ellipsoid = for pi in 0u64..compiled.len() {
 		if compiled[pi].shape == 1u32 && compiled[pi].op != 3u32 {
 			break true
 		}
 	} else {
 		false
-	}
-	let delta_boxes: Vec<PrimLevelBox> = []
-	let cap_boxes: Vec<PrimLevelBox> = []
-	if has_ellipsoid {
-		let delta = compute_smooth_union_delta(compiled)
-		let first_union = true
-		for pi in 0u64..compiled.len() {
-			let pr = compiled[pi]
-			if pr.op != 0u32 {
-				continue
-			}
-			delta_boxes.push(prim_level_boxes(pr, delta))
-			let cap_level = if first_union || pr.blend <= 0.000001f32 { 0.0 } else { safe_level_margin(pr.blend.to_f64()) }
-			cap_boxes.push(prim_level_boxes(pr, cap_level))
-			first_union = false
-		}
 	}
 
 	for bz in 0u64..bz_count {
@@ -1083,25 +1147,14 @@ pub fn modeler.gen_sdf(prims: Vec<modeler.SdfPrim>, voxel_req: f32, unit_scale: 
 					let b_x1 = b_x0 + b_dx
 					let b_y1 = b_y0 + b_dy
 					let b_z1 = b_z0 + b_dz
-					let touches_delta = for bi in 0u64..delta_boxes.len() {
-						if level_box_overlaps(delta_boxes[bi], b_x0, b_y0, b_z0, b_x1, b_y1, b_z1) {
+					let touches_active = for bi in 0u64..active_boxes.len() {
+						if active_box_overlaps(active_boxes[bi], b_x0, b_y0, b_z0, b_x1, b_y1, b_z1) {
 							break true
 						}
 					} else {
 						false
 					}
-					let touches_cap = if touches_delta {
-						for bi in 0u64..cap_boxes.len() {
-							if level_box_overlaps(cap_boxes[bi], b_x0, b_y0, b_z0, b_x1, b_y1, b_z1) {
-								break true
-							}
-						} else {
-							false
-						}
-					} else {
-						false
-					}
-					!(touches_delta && touches_cap)
+					!touches_active
 				} else {
 					let half_diag = 0.5f32 * std.f32.sqrt(b_dx * b_dx + b_dy * b_dy + b_dz * b_dz)
 					let center = spatial.Vec3.new(b_x0 + b_dx * 0.5f32, b_y0 + b_dy * 0.5f32, b_z0 + b_dz * 0.5f32)
