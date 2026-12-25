@@ -102,7 +102,7 @@ pub struct modeler.CollidingPair {
 	pub node_b: str
 	pub poses: u32 = 0u32
 	pub worst_pose: str
-	/// Zero when one part sits entirely inside the other or the depth is unknown.
+	/// Deepest excess penetration in mm; uses a positive estimate for containment or open-mesh hits.
 	pub depth_mm: f32 = 0.0f32
 	/// The clips and joints that cause it. `combined` stands for the random poses.
 	pub sources: Vec<str> = []
@@ -305,7 +305,7 @@ priv fn skin_topology(skin: modeler.EvaluatedSkin) -> SkinPose {
 				let b = base+part.mesh.indices[t*3u64+(k+1u64)%3u64].to_u64()
 				if !seen.insert(make_node_pair_key(a,b)) { continue }
 				let length = pose.points[a].sub(pose.points[b]).len()
-				if length > 0.00000001f32 { pose.edges.push(SkinEdge { a: a, b: b, length: length, tri: first+t }) }
+				if length > 1.0e-12f32 { pose.edges.push(SkinEdge { a: a, b: b, length: length, tri: first+t }) }
 			}
 		}
 	}
@@ -340,6 +340,8 @@ priv struct SweepBody {
 	pub full_posed: u64
 	pub moved: bool = false
 	pub full_ready: bool = false
+	pub opaque: bool = true
+	pub part_transparent: Vec<bool> = []
 }
 
 priv struct SweepExpectation {
@@ -451,6 +453,100 @@ priv fn skin_slots(mut g: SweepGeometry, parts: [modeler.SkinnedPart], bounds: s
 	(bind,posed)
 }
 
+priv fn pose_has_glob(pattern: str) -> bool {
+	pattern.contains("*") || pattern.contains("?")
+}
+
+priv fn pose_glob_match(pattern: str, text: str) -> bool {
+	let p = std.bytes.of_str(pattern)
+	let s = std.bytes.of_str(text)
+	let pi = 0u64
+	let si = 0u64
+	let star_p = p.len()
+	let star_s = 0u64
+	while si < s.len() {
+		if pi < p.len() && (p[pi] == 63u8 || p[pi] == s[si]) {
+			pi += 1u64
+			si += 1u64
+		} else if pi < p.len() && p[pi] == 42u8 {
+			star_p = pi
+			star_s = si
+			pi += 1u64
+		} else if star_p < p.len() {
+			pi = star_p + 1u64
+			star_s += 1u64
+			si = star_s
+		} else {
+			return false
+		}
+	}
+	while pi < p.len() && p[pi] == 42u8 { pi += 1u64 }
+	pi == p.len()
+}
+
+priv fn matches_any_pattern(patterns: [str], id: str) -> bool {
+	for pat in patterns {
+		if pat == id || (pose_has_glob(pat) && pose_glob_match(pat, id)) { return true }
+	}
+	false
+}
+
+priv fn resolve_sweep_slots(
+	sc: modeler.EvaluatedScene,
+	names: Map<str, u64>,
+	slots: Map<u64, u64>,
+	target: str,
+) -> Vec<u64> {
+	if !pose_has_glob(target) {
+		return resolve_subtree_slots(sc, names, slots, target) ?? []
+	}
+	let out: Vec<u64> = []
+	let seen = Set.new<u64>()
+	for i in 0..sc.nodes.len() {
+		if !pose_glob_match(target, sc.nodes[i].id) { continue }
+		if resolve_subtree_slots(sc, names, slots, sc.nodes[i].id) is .Some(found) {
+			for slot in found {
+				if seen.insert(slot) { out.push(slot) }
+			}
+		}
+	}
+	out
+}
+
+priv fn material_is_transparent(mat: modeler.ModelMaterial) -> bool {
+	mat.opacity < 0.99f32 || mat.alpha_mode == "blend"
+}
+
+priv fn body_opacity(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, node_idx: u64, mid: u32, skin_idx: i32) -> (bool, Vec<bool>) {
+	let any_opaque = false
+	let any_transp = false
+	let flags: Vec<bool> = []
+	if skin_idx >= 0i32 {
+		for part in rig.skins[skin_idx.to_u64()].parts {
+			let mi = part.material_idx.to_u64()
+			let transp = mi < sc.materials.len() && material_is_transparent(sc.materials[mi])
+			flags.push(transp)
+			if transp { any_transp = true } else { any_opaque = true }
+		}
+	} else {
+		let default_mat = sc.nodes[node_idx].material_idx
+		for part in sc.meshes[mid.to_u64()].parts {
+			let mi = default_mat.to_u64()
+			if !part.material.is_empty() {
+				for k in 0..sc.materials.len() {
+					if sc.materials[k].name == part.material { mi = k; break }
+				}
+			}
+			let transp = mi < sc.materials.len() && material_is_transparent(sc.materials[mi])
+			flags.push(transp)
+			if transp { any_transp = true } else { any_opaque = true }
+		}
+	}
+	if !any_transp { return (true, []) }
+	if !any_opaque { return (false, []) }
+	(true, move flags)
+}
+
 priv fn sweep_geometry(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, mut report: modeler.SweepReport) -> SweepGeometry {
 	let g = SweepGeometry {}
 	for skin in rig.skins { g.skins.push(skin_topology(skin)) }
@@ -466,6 +562,7 @@ priv fn sweep_geometry(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, mu
 		let _ = slots.insert(i,g.bodies.len())
 		let s = rig.skin_index(i)
 		let b = rig.node_to_bone[i]
+		let (opaque, part_transparent) = body_opacity(sc,rig,i,mid,s)
 		if s < 0i32 {
 			let id = rigid.lookup(mid) ?? g.indices.len()
 			if id == g.indices.len() {
@@ -474,7 +571,8 @@ priv fn sweep_geometry(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, mu
 			}
 			let r = sweep_slot(mut g,id,n.world_mat,bounds)
 			let p = sweep_slot(mut g,id,n.world_mat,bounds)
-			g.bodies.push(SweepBody { node: i, bone: b, skin: s, rest: r, posed: p, full_rest: r, full_posed: p })
+			g.bodies.push(SweepBody { node: i, bone: b, skin: s, rest: r, posed: p, full_rest: r, full_posed: p,
+				opaque: opaque, part_transparent: move part_transparent })
 		} else {
 			let skin = rig.skins[s.to_u64()]
 			let spec = sc.audit_expectation.sweep
@@ -483,7 +581,8 @@ priv fn sweep_geometry(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, mu
 			if !proxy.is_empty() { report.approximate = true }
 			let (fr,fp) = skin_slots(mut g,skin.parts.view_of(),bounds)
 			let (r,p) = if proxy.is_empty() { (fr,fp) } else { skin_slots(mut g,proxy.view_of(),bounds) }
-			g.bodies.push(SweepBody { node: i, bone: b, skin: s, proxy_sources: move sources, rest: r, posed: p, full_rest: fr, full_posed: fp })
+			g.bodies.push(SweepBody { node: i, bone: b, skin: s, proxy_sources: move sources, rest: r, posed: p, full_rest: fr, full_posed: fp,
+				opaque: opaque, part_transparent: move part_transparent })
 		}
 	}
 	for i in 0..g.bodies.len() { g.rest_tree.insert(ecs.Entity { index: i.to_u32(), gen: 1u32 },g.bounds[g.bodies[i].rest]) }
@@ -491,8 +590,8 @@ priv fn sweep_geometry(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, mu
 	g.reach = piston_reach(sc,rig,g.bodies.view_of())
 	for i in 0..sc.audit_expectation.pair_expectations.len() {
 		let e = sc.audit_expectation.pair_expectations[i]
-		let a = resolve_subtree_slots(sc,names,slots,e.a) ?? []
-		let b = resolve_subtree_slots(sc,names,slots,e.b) ?? []
+		let a = resolve_sweep_slots(sc,names,slots,e.a)
+		let b = resolve_sweep_slots(sc,names,slots,e.b)
 		if e.kind == "seated" {
 			for x in a {
 				for y in b {
@@ -594,8 +693,8 @@ priv fn sweep_depth(g: SweepGeometry, a: u64, b: u64, exact: bool, mut stats: mo
 	let m = query_node_pair(a,b,0.0f32,!exact,exact,g.indices,g.ids,g.world,g.inv,g.singular,g.bounds)
 	let d = SweepDepth { mm: m.depth*1000.0f32, known: m.depth_known && (!m.pierce || x.closed || y.closed) }
 	if !m.pierce && m.coplanar_count == 0u32 {
-		if contained_in(x,y,g.inv[b].mul(g.world[a])) { d.inside = 1i32 }
-		else if contained_in(y,x,g.inv[a].mul(g.world[b])) { d.inside = -1i32 }
+		if aabb_contains(g.bounds[b],g.bounds[a],0.000001) && contained_in(x,y,g.inv[b].mul(g.world[a])) { d.inside = 1i32 }
+		else if aabb_contains(g.bounds[a],g.bounds[b],0.000001) && contained_in(y,x,g.inv[a].mul(g.world[b])) { d.inside = -1i32 }
 	}
 	d
 }
@@ -656,20 +755,59 @@ priv fn pair_hit(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, mut g: S
 		let .Some(full) = depth_change(mut g,x,y,fa,fb,limit,max_pen,!fit,mut stats) else { return .None }
 		hit = full
 	}
-	if fit && hit.pose.known && hit.pose.inside == 0i32 { .None } else { .Some(hit) }
+	let key = make_node_pair_key(i,j)
+	let explicitly_allowed = g.allowed.contains(key)
+	let hidden_allowed = matches_any_pattern(sc.audit_expectation.allow_hidden.view_of(),sc.nodes[g.bodies[i].node].id)
+		|| matches_any_pattern(sc.audit_expectation.allow_hidden.view_of(),sc.nodes[g.bodies[j].node].id)
+	if fit && hit.pose.known && (hit.pose.inside == 0i32 || explicitly_allowed || hidden_allowed) { return .None }
+	if hit.pose.inside != 0i32 && (explicitly_allowed || hidden_allowed) { return .None }
+	.Some(hit)
+}
+
+priv fn vec3_len_f64(v: spatial.Vec3) -> f32 {
+	let x = v.x.to_f64()
+	let y = v.y.to_f64()
+	let z = v.z.to_f64()
+	std.f64.sqrt(x*x + y*y + z*z).to_f32()
+}
+
+priv fn slot_hit_parts(g: SweepGeometry, slot: u64, part_transparent: [bool], o: spatial.Vec3, d: spatial.Vec3, reach: f32) -> Option<f32> {
+	let idx = g.indices[g.ids[slot]]
+	let ro = modeler.xform_point(g.inv[slot],o)
+	let raw_rd = modeler.xform_dir(g.inv[slot],d)
+	let rd_len_d = std.f64.sqrt(
+		raw_rd.x.to_f64()*raw_rd.x.to_f64()
+		+ raw_rd.y.to_f64()*raw_rd.y.to_f64()
+		+ raw_rd.z.to_f64()*raw_rd.z.to_f64()
+	)
+	if !std.f64.is_finite(rd_len_d) || rd_len_d <= 1.0e-30 { return .None }
+	let rd_len = rd_len_d.to_f32()
+	let rd = raw_rd.unit()
+	if rd.len_sq() == 0.0f32 { return .None }
+	let local_reach_d = reach.to_f64() * rd_len_d
+	let limit = std.f64.min(local_reach_d, 1.0e30).to_f32()
+	let local_ext = if idx.bvh.nodes.is_empty() { 1.0f32 } else {
+		let b = idx.bvh.nodes[0].bounds
+		std.f64.max(b.max_x - b.min_x, std.f64.max(b.max_y - b.min_y, b.max_z - b.min_z)).to_f32()
+	}
+	let t_min = std.f32.max(1.0e-9f32, local_ext * 0.00001f32)
+	let ray = spatial.Ray3D { ox: ro.x.to_f64(), oy: ro.y.to_f64(), oz: ro.z.to_f64(), dx: rd.x.to_f64(), dy: rd.y.to_f64(), dz: rd.z.to_f64() }
+	let best: Option<f32> = .None
+	for hit in idx.bvh.query_ray(ray,local_reach_d) {
+		let tri = idx.tris[hit.index.to_u64()]
+		let pi = tri.part_idx.to_u64()
+		if pi < part_transparent.len() && part_transparent[pi] { continue }
+		if ray_hits_tri(ro,rd,tri,t_min,limit) is .Some(t) { best = .Some(t); limit = t }
+	}
+	match best {
+		.Some(t) => .Some((t.to_f64() / rd_len_d).to_f32()),
+		.None => .None,
+	}
 }
 
 priv fn slot_hit(g: SweepGeometry, slot: u64, o: spatial.Vec3, d: spatial.Vec3, reach: f32) -> Option<f32> {
-	let idx = g.indices[g.ids[slot]]
-	let ro = modeler.xform_point(g.inv[slot],o)
-	let rd = modeler.xform_dir(g.inv[slot],d)
-	let ray = spatial.Ray3D { ox: ro.x.to_f64(), oy: ro.y.to_f64(), oz: ro.z.to_f64(), dx: rd.x.to_f64(), dy: rd.y.to_f64(), dz: rd.z.to_f64() }
-	let best: Option<f32> = .None
-	let limit = reach
-	for hit in idx.bvh.query_ray(ray,reach.to_f64()) {
-		if ray_hits_tri(ro,rd,idx.tris[hit.index.to_u64()],0.00001f32,limit) is .Some(t) { best = .Some(t); limit = t }
-	}
-	best
+	let empty: Vec<bool> = []
+	slot_hit_parts(g,slot,empty.view_of(),o,d,reach)
 }
 
 @derive(Copy)
@@ -679,30 +817,37 @@ priv struct SurfaceSample {
 	pub area: f32
 }
 
+priv fn tri_surface_sample(a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3) -> Option<SurfaceSample> {
+	let n = b.sub(a).cross(c.sub(a))
+	let len = vec3_len_f64(n)
+	if !std.f32.is_finite(len) || len <= 1.0e-20f32 { return .None }
+	let normal = n.unit()
+	if normal.len_sq() == 0.0f32 { return .None }
+	.Some(SurfaceSample { at: a.add(b).add(c).scale(1.0f32/3.0f32), normal: normal, area: len*0.5f32 })
+}
+
 priv fn surface_sample(g: SweepGeometry, slot: u64, tri: u64) -> Option<SurfaceSample> {
 	let t = g.indices[g.ids[slot]].tris[tri]
 	let a = modeler.xform_point(g.world[slot],t.a)
 	let b = modeler.xform_point(g.world[slot],t.b)
 	let c = modeler.xform_point(g.world[slot],t.c)
-	let n = b.sub(a).cross(c.sub(a))
-	let len = n.len()
-	if len <= 0.000000001f32 { return .None }
-	.Some(SurfaceSample { at: a.add(b).add(c).scale(1.0f32/3.0f32), normal: n.scale(1.0f32/len), area: len*0.5f32 })
+	tri_surface_sample(a,b,c)
 }
 
 priv fn faces_outside(g: SweepGeometry, tree: spatial.Bvh3D, s: SurfaceSample, rest: bool, skip: u64) -> bool {
 	let side = if std.f32.abs(s.normal.y) < 0.9f32 { spatial.Vec3 { y: 1.0f32 } } else { spatial.Vec3 { x: 1.0f32 } }
-	let ax = side.cross(s.normal).normalize()
+	let ax = side.cross(s.normal).unit()
 	let ay = s.normal.cross(ax)
 	let shut = 0u64
 	for k in 0..7u64 {
 		let turn = std.f32.TAU*k.to_f32()/6.0f32
-		let d = if k == 6u64 { s.normal } else { s.normal.add(ax.scale(std.f32.cos(turn))).add(ay.scale(std.f32.sin(turn))).normalize() }
+		let d = if k == 6u64 { s.normal } else { s.normal.add(ax.scale(std.f32.cos(turn))).add(ay.scale(std.f32.sin(turn))).unit() }
 		let ray = spatial.Ray3D { ox: s.at.x.to_f64(), oy: s.at.y.to_f64(), oz: s.at.z.to_f64(), dx: d.x.to_f64(), dy: d.y.to_f64(), dz: d.z.to_f64() }
 		for hit in tree.query_ray(ray,1000000.0) {
 			let i = hit.index.to_u64()
-			if i == skip { continue }
-			if slot_hit(g,if rest { g.bodies[i].full_rest } else { active_slot(g.bodies[i]) },s.at,d,1000000.0f32).is_some() { shut += 1u64; break }
+			if i == skip || !g.bodies[i].opaque { continue }
+			let slot = if rest { g.bodies[i].full_rest } else { active_slot(g.bodies[i]) }
+			if slot_hit_parts(g,slot,g.bodies[i].part_transparent.view_of(),s.at,d,1000000.0f32).is_some() { shut += 1u64; break }
 		}
 		if shut > 2u64 { return false }
 	}
@@ -712,31 +857,118 @@ priv fn faces_outside(g: SweepGeometry, tree: spatial.Bvh3D, s: SurfaceSample, r
 priv fn outside_triangles(g: SweepGeometry, i: u64) -> Vec<u64> {
 	let out: Vec<u64> = []
 	let slot = g.bodies[i].full_rest
-	for t in 0..g.indices[g.ids[slot]].tris.len() {
-		let .Some(s) = surface_sample(g,slot,t) else { continue }
-		if faces_outside(g,g.rest_tree,s,true,g.bodies.len()) { out.push(t) }
+	let idx = g.indices[g.ids[slot]]
+	for t in 0..idx.tris.len() {
+		let tri = idx.tris[t]
+		let a = modeler.xform_point(g.world[slot],tri.a)
+		let b = modeler.xform_point(g.world[slot],tri.b)
+		let c = modeler.xform_point(g.world[slot],tri.c)
+		let .Some(s) = tri_surface_sample(a,b,c) else { continue }
+		if faces_outside(g,g.rest_tree,s,true,g.bodies.len()) { out.push(t); continue }
+		let mab = a.add(b).scale(0.5f32)
+		let mbc = b.add(c).scale(0.5f32)
+		let mca = c.add(a).scale(0.5f32)
+		let corners: [spatial.Vec3; 3] = [
+			a.add(mab).add(mca).scale(1.0f32/3.0f32),
+			mab.add(b).add(mbc).scale(1.0f32/3.0f32),
+			mca.add(mbc).add(c).scale(1.0f32/3.0f32),
+		]
+		let exposed = for pt in corners {
+			let corner_s = SurfaceSample { at: pt, normal: s.normal, area: s.area*0.25f32 }
+			if faces_outside(g,g.rest_tree,corner_s,true,g.bodies.len()) { break true }
+		} else { false }
+		if exposed { out.push(t) }
 	}
 	out
+}
+
+priv fn tri_bounds_3d(a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3) -> spatial.Aabb3D {
+	spatial.Aabb3D {
+		min_x: std.f32.min(a.x,std.f32.min(b.x,c.x)).to_f64(),
+		min_y: std.f32.min(a.y,std.f32.min(b.y,c.y)).to_f64(),
+		min_z: std.f32.min(a.z,std.f32.min(b.z,c.z)).to_f64(),
+		max_x: std.f32.max(a.x,std.f32.max(b.x,c.x)).to_f64(),
+		max_y: std.f32.max(a.y,std.f32.max(b.y,c.y)).to_f64(),
+		max_z: std.f32.max(a.z,std.f32.max(b.z,c.z)).to_f64(),
+	}
+}
+
+priv fn eval_visible_subtri(
+	g: SweepGeometry,
+	j: u64,
+	b_slot: u64,
+	tree: spatial.Bvh3D,
+	pa: spatial.Vec3,
+	pb: spatial.Vec3,
+	pc: spatial.Vec3,
+	ra: spatial.Vec3,
+	rb: spatial.Vec3,
+	rc: spatial.Vec3,
+	max_sub_edge: f32,
+	depth_left: u32,
+	subdivided: bool,
+	mut area: f32,
+	mut depth: f32,
+	mut worst: SurfaceSample,
+) {
+	if !tri_bounds_3d(pa,pb,pc).intersects(g.bounds[b_slot]) { return () }
+	let max_edge = std.f32.max(pb.sub(pa).len(),std.f32.max(pc.sub(pb).len(),pa.sub(pc).len()))
+	if depth_left > 0u32 && max_sub_edge > 0.0f32 && max_edge > max_sub_edge {
+		let pab = pa.add(pb).scale(0.5f32)
+		let pbc = pb.add(pc).scale(0.5f32)
+		let pca = pc.add(pa).scale(0.5f32)
+		let rab = ra.add(rb).scale(0.5f32)
+		let rbc = rb.add(rc).scale(0.5f32)
+		let rca = rc.add(ra).scale(0.5f32)
+		let next = depth_left - 1u32
+		eval_visible_subtri(g,j,b_slot,tree,pa,pab,pca,ra,rab,rca,max_sub_edge,next,true,mut area,mut depth,mut worst)
+		eval_visible_subtri(g,j,b_slot,tree,pab,pb,pbc,rab,rb,rbc,max_sub_edge,next,true,mut area,mut depth,mut worst)
+		eval_visible_subtri(g,j,b_slot,tree,pca,pbc,pc,rca,rbc,rc,max_sub_edge,next,true,mut area,mut depth,mut worst)
+		eval_visible_subtri(g,j,b_slot,tree,pab,pbc,pca,rab,rbc,rca,max_sub_edge,next,true,mut area,mut depth,mut worst)
+		return ()
+	}
+	let .Some(s) = tri_surface_sample(pa,pb,pc) else { return () }
+	if !aabb_contains_pt(g.bounds[b_slot],s.at,0.0) { return () }
+	let local = modeler.xform_point(g.inv[b_slot],s.at)
+	if !point_inside(g.indices[g.ids[b_slot]],local) { return () }
+	let .Some(near) = closest_surface_point(g.indices[g.ids[b_slot]],local) else { return () }
+	let mm = modeler.xform_point(g.world[b_slot],near).sub(s.at).len()*1000.0f32
+	if mm < 1.0f32 || !faces_outside(g,tree,s,false,j) { return () }
+	if subdivided {
+		let .Some(rest_s) = tri_surface_sample(ra,rb,rc) else { return () }
+		if !faces_outside(g,g.rest_tree,rest_s,true,g.bodies.len()) { return () }
+	}
+	area += s.area
+	if mm > depth { depth = mm; worst = s }
 }
 
 priv fn check_visible_overlap(sc: modeler.EvaluatedScene, i: u64, j: u64, tree: spatial.Bvh3D, mut g: SweepGeometry, mut results: SweepResults) {
 	let b = full_slot(mut g,j,mut results.report.stats)
 	if !g.indices[g.ids[b]].closed { return () }
 	let a = full_slot(mut g,i,mut results.report.stats)
+	let ra_slot = g.bodies[i].full_rest
 	if !g.outside.contains(i) { let _ = g.outside.insert(i,outside_triangles(g,i)) }
+	let bb = g.bounds[b]
+	let dx = (bb.max_x - bb.min_x).to_f32()
+	let dy = (bb.max_y - bb.min_y).to_f32()
+	let dz = (bb.max_z - bb.min_z).to_f32()
+	let target_diag = std.f32.sqrt(dx*dx + dy*dy + dz*dz)
+	let max_sub_edge = target_diag * 0.25f32
+	let idx_a = g.indices[g.ids[a]]
+	let idx_ra = g.indices[g.ids[ra_slot]]
 	let area = 0.0f32
 	let depth = 0.0f32
 	let worst = SurfaceSample { at: spatial.Vec3 {}, normal: spatial.Vec3 {}, area: 0.0f32 }
 	for t in g.outside.lookup(i) ?? [] {
-		let .Some(s) = surface_sample(g,a,t) else { continue }
-		if !aabb_contains_pt(g.bounds[b],s.at,0.0) { continue }
-		let local = modeler.xform_point(g.inv[b],s.at)
-		if !point_inside(g.indices[g.ids[b]],local) { continue }
-		let .Some(near) = closest_surface_point(g.indices[g.ids[b]],local) else { continue }
-		let mm = modeler.xform_point(g.world[b],near).sub(s.at).len()*1000.0f32
-		if mm < 1.0f32 || !faces_outside(g,tree,s,false,j) { continue }
-		area += s.area
-		if mm > depth { depth = mm; worst = s }
+		let pt = idx_a.tris[t]
+		let pa = modeler.xform_point(g.world[a],pt.a)
+		let pb = modeler.xform_point(g.world[a],pt.b)
+		let pc = modeler.xform_point(g.world[a],pt.c)
+		let rt = idx_ra.tris[t]
+		let ra = modeler.xform_point(g.world[ra_slot],rt.a)
+		let rb = modeler.xform_point(g.world[ra_slot],rt.b)
+		let rc = modeler.xform_point(g.world[ra_slot],rt.c)
+		eval_visible_subtri(g,j,b,tree,pa,pb,pc,ra,rb,rc,max_sub_edge,4u32,false,mut area,mut depth,mut worst)
 	}
 	if area <= 0.0f32 { return () }
 	let node = sc.nodes[g.bodies[i].node].id
@@ -755,21 +987,48 @@ priv fn merge_overlap(mut report: modeler.SweepReport, move row: modeler.Visible
 	report.visible_overlaps.push(move row)
 }
 
+priv fn in_time_windows(windows: [modeler.TimeWindow], t: f32) -> bool {
+	for w in windows {
+		if (w.from <= w.to && t >= w.from - 0.00001f32 && t <= w.to + 0.00001f32)
+			|| (w.from > w.to && (t >= w.from - 0.00001f32 || t <= w.to + 0.00001f32)) {
+			return true
+		}
+	}
+	false
+}
+
+priv fn expectation_applies(e: modeler.PairExpectation, clip: str, t: f32) -> bool {
+	if !e.clip.is_empty() {
+		if clip != e.clip { return false }
+		if !e.windows.is_empty() && !in_time_windows(e.windows.view_of(),t) { return false }
+	} else if !e.windows.is_empty() {
+		if clip.is_empty() || !in_time_windows(e.windows.view_of(),t) { return false }
+	}
+	true
+}
+
 priv fn check_expectations(sc: modeler.EvaluatedScene, label: str, mut g: SweepGeometry, mut results: SweepResults) {
 	if g.expectations.is_empty() { return () }
+	let active: Vec<u64> = []
+	for i in 0..g.expectations.len() {
+		let e = sc.audit_expectation.pair_expectations[g.expectations[i].index]
+		if expectation_applies(e,results.clip,results.time) { active.push(i) }
+	}
+	if active.is_empty() { return () }
 	let full: Vec<u64> = []
 	for body in g.bodies { full.push(active_slot(body)) }
-	for i in 0..g.expectations.len() {
-		for k in 0..g.expectations[i].a.len() {
-			let j = g.expectations[i].a[k]
+	for idx in active {
+		for k in 0..g.expectations[idx].a.len() {
+			let j = g.expectations[idx].a[k]
 			full[j] = full_slot(mut g,j,mut results.report.stats)
 		}
-		for k in 0..g.expectations[i].b.len() {
-			let j = g.expectations[i].b[k]
+		for k in 0..g.expectations[idx].b.len() {
+			let j = g.expectations[idx].b[k]
 			full[j] = full_slot(mut g,j,mut results.report.stats)
 		}
 	}
-	for task in g.expectations {
+	for idx in active {
+		let task = g.expectations[idx]
 		let e = sc.audit_expectation.pair_expectations[task.index]
 		let a: Vec<u64> = []
 		let b: Vec<u64> = []
@@ -821,6 +1080,46 @@ priv fn moves_along(a: SweepBody, b: SweepBody, motion: [spatial.Mat4]) -> bool 
 	true
 }
 
+priv fn aabb_overlap_mm(a: spatial.Aabb3D, b: spatial.Aabb3D) -> f32 {
+	let ox = std.f64.max(0.0,std.f64.min(a.max_x,b.max_x)-std.f64.max(a.min_x,b.min_x))
+	let oy = std.f64.max(0.0,std.f64.min(a.max_y,b.max_y)-std.f64.max(a.min_y,b.min_y))
+	let oz = std.f64.max(0.0,std.f64.min(a.max_z,b.max_z)-std.f64.max(a.min_z,b.min_z))
+	let best: f64 = 0.0
+	for v in [ox,oy,oz] {
+		if v > 0.0 && (best == 0.0 || v < best) { best = v }
+	}
+	if best <= 0.0 {
+		let hi = std.f64.max(ox,std.f64.max(oy,oz))
+		if hi > 0.0 { best = hi }
+	}
+	std.f32.max(best.to_f32()*1000.0f32,0.1f32)
+}
+
+priv fn fallback_depth_mm(g: SweepGeometry, slot_a: u64, slot_b: u64, inside: i32) -> f32 {
+	if inside != 0i32 {
+		let (inner, outer) = if inside == 1i32 { (slot_a, slot_b) } else { (slot_b, slot_a) }
+		let ib = g.bounds[inner]
+		let center = spatial.Vec3.new(
+			((ib.min_x+ib.max_x)*0.5).to_f32(),
+			((ib.min_y+ib.max_y)*0.5).to_f32(),
+			((ib.min_z+ib.max_z)*0.5).to_f32(),
+		)
+		let outer_idx = g.indices[g.ids[outer]]
+		let best = 0.0f32
+		if closest_surface_point(outer_idx,modeler.xform_point(g.inv[outer],center)) is .Some(near) {
+			best = std.f32.max(best,modeler.xform_point(g.world[outer],near).sub(center).len()*1000.0f32)
+		}
+		for pt in g.indices[g.ids[inner]].component_points {
+			let pw = modeler.xform_point(g.world[inner],pt)
+			if closest_surface_point(outer_idx,modeler.xform_point(g.inv[outer],pw)) is .Some(near) {
+				best = std.f32.max(best,modeler.xform_point(g.world[outer],near).sub(pw).len()*1000.0f32)
+			}
+		}
+		if best > 0.0f32 { return best }
+	}
+	aabb_overlap_mm(g.bounds[slot_a],g.bounds[slot_b])
+}
+
 priv fn sweep_pairs(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, frame: modeler.PoseFrame, label: str, mut g: SweepGeometry, mut results: SweepResults) -> Vec<AngularHit> {
 	let moved = changed_bones(rig,frame)
 	let tree = spatial.Bvh3D.new()
@@ -854,8 +1153,13 @@ priv fn sweep_pairs(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, frame
 			let hint = if !hit.pose.known { "Open meshes intersect. Close a mesh to measure penetration." }
 				else if hit.pose.inside != 0i32 { "One mesh lies entirely inside the other." }
 				else { "Reduce the joint range or increase clearance." }
-			let delta = hit.pose.mm-hit.rest.mm
-			let measured = if delta > limit { delta } else { hit.pose.mm }
+			let depth_mm = if (hit.pose.inside != 0i32 || !hit.pose.known) && hit.pose.mm <= 0.0f32 {
+				let sa = full_slot(mut g,pair.a,mut results.report.stats)
+				let sb = full_slot(mut g,pair.b,mut results.report.stats)
+				fallback_depth_mm(g,sa,sb,hit.pose.inside)
+			} else { hit.pose.mm }
+			let delta = if hit.pose.inside != 0i32 || !hit.pose.known { depth_mm } else { depth_mm-hit.rest.mm }
+			let measured = if delta > limit { delta } else { depth_mm }
 			let detail = if hit.pose.inside == 1i32 { "${label} puts ${a} entirely inside ${b}" }
 				else if hit.pose.inside == -1i32 { "${label} puts ${b} entirely inside ${a}" }
 				else if hit.pose.known && delta > limit { "${label} intersects ${a} and ${b}, ${delta} mm deeper than at rest" }
@@ -864,7 +1168,7 @@ priv fn sweep_pairs(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, frame
 			hits.push(AngularHit { pair: pair, collision: results.report.collisions.len() })
 			results.report.collisions.push(modeler.PoseCollision {
 				pose: label.clone(), node_a: a.clone(), node_b: b.clone(), hint: hint.clone(),
-				depth_mm: hit.pose.mm, depth_known: hit.pose.known, baseline_mm: hit.rest.mm, baseline_known: hit.rest.known,
+				depth_mm: depth_mm, depth_known: hit.pose.known, baseline_mm: hit.rest.mm, baseline_known: hit.rest.known,
 			})
 			results.report.checks.push(modeler.AuditCheck {
 				name: "pose_collision", passed: false, detail: detail, hint: hint.clone(),
@@ -907,12 +1211,26 @@ priv fn skin_score(issue: modeler.SkinIssue) -> f32 {
 	if issue.worst_value < 1.0f32 { 1.0f32/std.f32.max(issue.worst_value,0.001f32) } else { issue.worst_value }
 }
 
-priv fn add_skin(mut results: SweepResults, node: str, kind: str, pose: str, issue: SkinCount) {
+priv fn skin_source_vertex(skin: modeler.EvaluatedSkin, vertex: u64) -> i32 {
+	let base = 0u64
+	for part in skin.parts {
+		let n = part.mesh.vertices.len()
+		if vertex < base+n {
+			let vi = vertex-base
+			return if vi < part.source_vertex_ids.len() { part.source_vertex_ids[vi].to_i32() } else { -1i32 }
+		}
+		base += n
+	}
+	-1i32
+}
+
+priv fn add_skin(mut results: SweepResults, skin: modeler.EvaluatedSkin, node: str, kind: str, pose: str, issue: SkinCount) {
 	if issue.count == 0u64 { return () }
 	let clip = results.clip.clone()
 	let time = if clip.is_empty() { 0.0f32 } else { results.time }
+	let src = skin_source_vertex(skin,issue.vertex)
 	merge_skin(mut results.report,modeler.SkinIssue { node: node.clone(), kind: kind.clone(), count: issue.count,
-		worst_value: issue.worst, example_vertex: issue.vertex, pose: pose.clone(), clip: move clip, time: time, at: issue.at, normal: issue.normal })
+		worst_value: issue.worst, example_vertex: issue.vertex, source_vertex: src, pose: pose.clone(), clip: move clip, time: time, at: issue.at, normal: issue.normal })
 }
 
 priv fn merge_skin(mut report: modeler.SweepReport, move issue: modeler.SkinIssue) {
@@ -935,16 +1253,102 @@ priv fn vertex_point(part: modeler.SkinnedPart, i: u64) -> spatial.Vec3 {
 	spatial.Vec3.new(v.px,v.py,v.pz)
 }
 
+priv fn path_skin_segments(rig: modeler.EvaluatedRig, skin: modeler.EvaluatedSkin) -> Vec<BoneSegment> {
+	let out: Vec<BoneSegment> = []
+	let pairs = Set.new<NodePairKey>()
+	for part in skin.parts {
+		for i in 0..part.weights.len() {
+			let w = part.weights[i]
+			let j = part.joints[i]
+			let vals: [f32;4] = [w.x,w.y,w.z,w.w]
+			let ids: [u16;4] = [j.j0,j.j1,j.j2,j.j3]
+			for a in 0..4u64 {
+				if vals[a] <= 0.0f32 { continue }
+				for b in (a+1u64)..4u64 {
+					if vals[b] <= 0.0f32 || ids[a] == ids[b] { continue }
+					let ja = ids[a].to_u64()
+					let jb = ids[b].to_u64()
+					if pairs.insert(make_node_pair_key(ja,jb)) {
+						let pa = joint_pos(rig,ja)
+						let pb = joint_pos(rig,jb)
+						out.push(BoneSegment { joint: ja.to_u32(), parent: -1i32, a: pa, b: pb })
+						out.push(BoneSegment { joint: jb.to_u32(), parent: -1i32, a: pb, b: pa })
+					}
+				}
+			}
+		}
+	}
+	let skin_bones = Set.new<u32>()
+	for b in skin.influence_bones { let _ = skin_bones.insert(b) }
+	for h in rig.hose_drivers {
+		let matched = false
+		for b in h.helpers { if skin_bones.contains(b) { matched = true; break } }
+		if !matched { continue }
+		let pts: Vec<spatial.Vec3> = [origin(rig.rest_world[h.start.node_idx.to_u64()].mul(h.start.local))]
+		let jids: Vec<i32> = []
+		let sb = rig.node_to_bone[h.start.node_idx.to_u64()]
+		jids.push(if sb >= 0i32 { rig.bone_to_skin_joint[sb.to_u64()] } else { -1i32 })
+		for b in h.helpers {
+			let j = rig.bone_to_skin_joint[b.to_u64()]
+			pts.push(origin(rig.rest_world[rig.bone_to_node[b.to_u64()].to_u64()]))
+			jids.push(j)
+		}
+		pts.push(origin(rig.rest_world[h.end.node_idx.to_u64()].mul(h.end.local)))
+		let eb = rig.node_to_bone[h.end.node_idx.to_u64()]
+		jids.push(if eb >= 0i32 { rig.bone_to_skin_joint[eb.to_u64()] } else { -1i32 })
+		for k in 0..jids.len() {
+			let j = jids[k]
+			if j < 0i32 { continue }
+			if k > 0u64 { out.push(BoneSegment { joint: j.to_u32(), parent: -1i32, a: pts[k], b: pts[k-1u64] }) }
+			if k+1u64 < pts.len() { out.push(BoneSegment { joint: j.to_u32(), parent: -1i32, a: pts[k], b: pts[k+1u64] }) }
+		}
+	}
+	for b in skin.influence_bones {
+		let j = rig.bone_to_skin_joint[b.to_u64()]
+		if j < 0i32 { continue }
+		let ju = j.to_u32()
+		let has_seg = for s in out { if s.joint == ju { break true } } else { false }
+		if has_seg { continue }
+		let pa = joint_pos(rig,j.to_u64())
+		let d1 = 1.0e30f32
+		let d2 = 1.0e30f32
+		let p1 = pa
+		let p2 = pa
+		for ob in skin.influence_bones {
+			if ob == b { continue }
+			let oj = rig.bone_to_skin_joint[ob.to_u64()]
+			if oj < 0i32 { continue }
+			let pb = joint_pos(rig,oj.to_u64())
+			let d = pb.sub(pa).len()
+			if d <= 0.0f32 { continue }
+			if d < d1 { d2 = d1; p2 = p1; d1 = d; p1 = pb }
+			else if d < d2 { d2 = d; p2 = pb }
+		}
+		if d1 < 1.0e30f32 { out.push(BoneSegment { joint: ju, parent: -1i32, a: pa, b: p1 }) }
+		if d2 < 1.0e30f32 { out.push(BoneSegment { joint: ju, parent: -1i32, a: pa, b: p2 }) }
+	}
+	out
+}
+
 priv fn check_skin_rest(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, mut results: SweepResults) {
 	let joints: Vec<u32> = []
 	for j in 0..rig.skin_joint_to_bone.len() { joints.push(j.to_u32()) }
 	let segments = bone_segments(sc,rig,joints.view_of())
+	let has_child: Vec<bool> = []
+	for _ in 0..rig.skin_joint_to_bone.len() { has_child.push(false) }
+	for k in 0..rig.skin_joint_to_bone.len() {
+		let p = deform_parent(rig,rig.skin_joint_to_bone[k].to_u64())
+		if p >= 0i32 { has_child[p.to_u64()] = true }
+	}
+	let model_diag = modeler.scene_diagonal_m(sc)
 	for skin in rig.skins {
 		let node = sc.nodes[skin.node_idx.to_u64()].id
 		let summary = modeler.SkinDeformationSummary { node: node.clone() }
 		let sums = SkinCount {}
 		let zeros = SkinCount {}
 		let leaks = SkinCount {}
+		let is_path = skin.mode == "path"
+		let active_segs = if is_path { path_skin_segments(rig,skin) } else { segments.clone() }
 		let base = 0u64
 		for part in skin.parts {
 			for i in 0..part.weights.len() {
@@ -959,16 +1363,33 @@ priv fn check_skin_rest(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, m
 				let p = vertex_point(part,i)
 				for k in 0..4u64 {
 					if values[k] <= 0.0f32 { continue }
+					let jid = ids[k].to_u64()
+					let bone = rig.skin_joint_to_bone[jid].to_u64()
+					let explicit_len = match sc.nodes[rig.bone_to_node[bone].to_u64()].joint {
+						.Some(spec) => spec.length > 0.0f32,
+						.None => false,
+					}
 					let ratio = 1e30f32
-					for seg in segments {
+					for seg in active_segs {
 						if seg.joint != ids[k].to_u32() { continue }
 						let length = seg.b.sub(seg.a).len()
-						if length > 0.0f32 { ratio = std.f32.min(ratio,segment_dist(p,seg.a,seg.b)/length) }
+						if length <= 0.0f32 { continue }
+						let ref_len = length
+						if is_path {
+							ref_len = std.f32.max(ref_len,0.05f32*model_diag)
+						} else if !explicit_len {
+							ref_len = std.f32.max(ref_len,0.05f32*model_diag)
+							if !has_child[jid] && seg.parent >= 0i32 {
+								let pdist = seg.a.sub(joint_pos(rig,seg.parent.to_u64())).len()
+								ref_len = std.f32.max(ref_len,pdist)
+							}
+						}
+						ratio = std.f32.min(ratio,segment_dist(p,seg.a,seg.b)/ref_len)
 					}
 					if ratio > 3.0f32 && ratio < 1e30f32 {
 						if values[k] > summary.max_leak_weight {
 							summary.max_leak_weight = values[k]
-							summary.max_leak_bone = rig.skeleton.names[rig.skin_joint_to_bone[ids[k].to_u64()].to_u64()].clone()
+							summary.max_leak_bone = rig.skeleton.names[bone].clone()
 						}
 						if values[k] > 0.05f32 { record_skin(mut leaks,ratio,base+i,ratio) }
 					}
@@ -977,9 +1398,9 @@ priv fn check_skin_rest(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, m
 			base += part.weights.len()
 		}
 		results.report.skin_summary.push(move summary)
-		add_skin(mut results,node,"skin_weights_normalized","",sums)
-		add_skin(mut results,node,"skin_zero_weight","",zeros)
-		add_skin(mut results,node,"skin_influence_leak","",leaks)
+		add_skin(mut results,skin,node,"skin_weights_normalized","",sums)
+		add_skin(mut results,skin,node,"skin_zero_weight","",zeros)
+		add_skin(mut results,skin,node,"skin_influence_leak","",leaks)
 	}
 }
 
@@ -1004,14 +1425,14 @@ priv fn carried_sample(skin: modeler.EvaluatedSkin, points: [spatial.Vec3], pale
 		let i = (tri-first)*3u64
 		let ids: [u64;3] = [part.mesh.indices[i].to_u64(),part.mesh.indices[i+1u64].to_u64(),part.mesh.indices[i+2u64].to_u64()]
 		let p = vertex_point(part,ids[0])
-		let rest = vertex_point(part,ids[1]).sub(p).cross(vertex_point(part,ids[2]).sub(p)).normalize()
+		let rest = vertex_point(part,ids[1]).sub(p).cross(vertex_point(part,ids[2]).sub(p)).unit()
 		let at = spatial.Vec3 {}
 		let normal = spatial.Vec3 {}
 		for k in 0..3u64 {
 			at = at.add(points[base+ids[k]].scale(1.0f32/3.0f32))
 			normal = normal.add(transport_normal(part,ids[k],rest,palette))
 		}
-		return SurfaceSample { at: at, normal: normal.normalize(), area: 0.0f32 }
+		return SurfaceSample { at: at, normal: normal.unit(), area: 0.0f32 }
 	}
 	SurfaceSample { at: spatial.Vec3 {}, normal: spatial.Vec3 {}, area: 0.0f32 }
 }
@@ -1021,11 +1442,13 @@ priv fn merge_summary(mut into: modeler.SkinDeformationSummary, from: modeler.Sk
 		into.max_stretch = from.max_stretch
 		into.max_stretch_pose = from.max_stretch_pose.clone()
 		into.max_stretch_vertex = from.max_stretch_vertex
+		into.max_stretch_source_vertex = from.max_stretch_source_vertex
 	}
 	if !from.max_clip_stretch_pose.is_empty() && (into.max_clip_stretch_pose.is_empty() || from.max_clip_stretch > into.max_clip_stretch) {
 		into.max_clip_stretch = from.max_clip_stretch
 		into.max_clip_stretch_pose = from.max_clip_stretch_pose.clone()
 		into.max_clip_stretch_vertex = from.max_clip_stretch_vertex
+		into.max_clip_stretch_source_vertex = from.max_clip_stretch_source_vertex
 	}
 	if !from.min_compression_pose.is_empty() && (into.min_compression_pose.is_empty() || from.min_compression < into.min_compression) {
 		into.min_compression = from.min_compression
@@ -1071,14 +1494,17 @@ priv fn check_skin_pose(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, f
 				let ids: [u64;3] = [a,b,c]
 				let p = vertex_point(part,a)
 				let rest = vertex_point(part,b).sub(p).cross(vertex_point(part,c).sub(p))
-				let area = rest.len()
-				if area <= 0.000000001f32 { continue }
+				let area = vec3_len_f64(rest)
+				if !std.f32.is_finite(area) || area <= 1.0e-20f32 { continue }
+				let rest_n = rest.unit()
+				if rest_n.len_sq() == 0.0f32 { continue }
 				let expected = spatial.Vec3 {}
 				for k in 0..3u64 {
-					expected = expected.add(transport_normal(part,ids[k],rest.scale(1.0f32/area),palette))
+					expected = expected.add(transport_normal(part,ids[k],rest_n,palette))
 				}
 				let posed = points[base+b].sub(points[base+a]).cross(points[base+c].sub(points[base+a]))
-				let normal = expected.normalize()
+				let normal = expected.unit()
+				if normal.len_sq() == 0.0f32 { continue }
 				let signed = posed.dot(normal)/area
 				if signed > 0.00001f32 { continue }
 				let at = points[base+a].add(points[base+b]).add(points[base+c]).scale(1.0f32/3.0f32)
@@ -1090,21 +1516,24 @@ priv fn check_skin_pose(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, f
 		let node = sc.nodes[skin.node_idx.to_u64()].id
 		let pose = modeler.SkinDeformationSummary { node: node.clone(), flip_count: flips.count }
 		if peak >= 0.0f32 {
+			let peak_src = skin_source_vertex(skin,peak_vertex)
 			pose.max_stretch = peak
 			pose.max_stretch_pose = label.clone()
 			pose.max_stretch_vertex = peak_vertex
+			pose.max_stretch_source_vertex = peak_src
 			pose.min_compression = low
 			pose.min_compression_pose = label.clone()
 			if !results.clip.is_empty() {
 				pose.max_clip_stretch = peak
 				pose.max_clip_stretch_pose = label.clone()
 				pose.max_clip_stretch_vertex = peak_vertex
+				pose.max_clip_stretch_source_vertex = peak_src
 			}
 		}
 		if !results.clip.is_empty() { pose.clip_flip_count = flips.count }
 		merge_summary(mut results.report.skin_summary[s],pose)
-		add_skin(mut results,node,"skin_stretch",label,stretch)
-		add_skin(mut results,node,"skin_flip",label,flips)
+		add_skin(mut results,skin,node,"skin_stretch",label,stretch)
+		add_skin(mut results,skin,node,"skin_flip",label,flips)
 		if flips.count+stretch.count > 0u64 { focus_pose(mut results,label,std.f32.max(flips.score,stretch.score),node) }
 	}
 }
@@ -1141,6 +1570,7 @@ priv fn tilt_name(limit: anim.JointLimit, i: u64) -> str {
 }
 
 priv fn bisect_hit(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, bone: u64, pair: NodePairKey, start: f32, end: f32, mut g: SweepGeometry, mut stats: modeler.SweepStats) -> f32 {
+	if rig.driven_bones.contains(bone) { return end*180.0f32/std.f32.PI }
 	let lo = start
 	let hi = end
 	let local = rig.skeleton.rest_poses.clone()
@@ -1163,6 +1593,7 @@ priv fn bisect_hit(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, bone: 
 }
 
 priv fn independent_scan(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, bone: u64, mut g: SweepGeometry, mut results: SweepResults) {
+	if rig.driven_bones.contains(bone) { return () }
 	let l = rig.limits[bone]
 	if l.kind < 1u32 || l.kind > 3u32 { return () }
 	let samples = if l.kind == 1u32 { 8u64 } else if l.kind == 2u32 { 6u64 } else { 2u64 }
@@ -1222,6 +1653,7 @@ priv fn combined_scan(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, fro
 	for i in 0..to {
 		let local = rig.skeleton.rest_poses.clone()
 		for b in 0..rig.limits.len() {
+			if rig.driven_bones.contains(b) { continue }
 			let l = rig.limits[b]
 			if l.kind < 1u32 || l.kind > 3u32 { continue }
 			let u = sweep_random(mut seed)
@@ -1240,6 +1672,14 @@ priv fn combined_scan(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, fro
 		if i < from { continue }
 		let frame = modeler.pose_frame(sc,rig,local.view_of())
 		let _ = sweep_frame(sc,rig,frame,"combined#${i}",mut g,mut results)
+	}
+}
+
+priv fn sweep_named_poses(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, from: u64, to: u64, mut g: SweepGeometry, mut results: SweepResults) {
+	for i in from..to {
+		let pose = rig.poses[i]
+		let frame = modeler.pose_frame(sc,rig,pose.local.view_of())
+		let _ = sweep_frame(sc,rig,frame,"pose:${pose.name}",mut g,mut results)
 	}
 }
 
@@ -1290,6 +1730,30 @@ priv struct FootTrack {
 	pub socket: spatial.Vec3
 	pub samples: Vec<FootSample> = []
 	pub sole_nodes: Vec<u64>
+	pub sole_bones: Vec<u32> = []
+}
+
+priv fn bone_in_subtree(rig: modeler.EvaluatedRig, bone: i32, root: i32) -> bool {
+	if bone < 0i32 || root < 0i32 { return false }
+	let cur = bone
+	while cur >= 0i32 {
+		if cur == root { return true }
+		cur = rig.skeleton.parents[cur.to_u64()]
+	}
+	false
+}
+
+priv fn contact_bone_subtree(rig: modeler.EvaluatedRig, c: modeler.ResolvedContact) -> Vec<u32> {
+	let bones: Vec<u32> = []
+	let contact_bone = rig.node_to_bone[c.node_idx.to_u64()]
+	let tip_bone = c.ik_tip_bone
+	for b in 0..rig.skeleton.parents.len() {
+		let bi = b.to_i32()
+		if bone_in_subtree(rig,bi,contact_bone) || bone_in_subtree(rig,bi,tip_bone) {
+			bones.push(b.to_u32())
+		}
+	}
+	bones
 }
 
 priv fn dominant_bone(rig: modeler.EvaluatedRig, skin: modeler.EvaluatedSkin) -> i32 {
@@ -1342,6 +1806,7 @@ priv fn foot_tracks(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, meta:
 		let c = meta.contacts[k]
 		let node = sc.nodes[c.node_idx.to_u64()]
 		let soles = sole_meshes(sc,rig,c,dominant.view_of())
+		let bones = contact_bone_subtree(rig,c)
 		if soles.is_empty() {
 			report.checks.push(modeler.AuditCheck { name: "foot_coverage", severity: "warning", passed: false,
 				detail: "${meta.name} has socket_only coverage for ${node.id}. Specify sole_nodes to check the sole mesh." })
@@ -1351,7 +1816,7 @@ priv fn foot_tracks(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, meta:
 			if name.is_empty() { continue }
 			for s in node.sockets {
 				if s.name == name {
-					tracks.push(FootTrack { contact: k, name: name.clone(), socket: s.pos, sole_nodes: soles.clone() })
+					tracks.push(FootTrack { contact: k, name: name.clone(), socket: s.pos, sole_nodes: soles.clone(), sole_bones: bones.clone() })
 				}
 			}
 		}
@@ -1359,17 +1824,57 @@ priv fn foot_tracks(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, meta:
 	tracks
 }
 
-priv fn sole_height(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, frame: modeler.PoseFrame, motion: spatial.Mat4, nodes: [u64], g: SweepGeometry) -> (f32,u64) {
+priv fn slice_has_u32(items: [u32], needle: u32) -> bool {
+	for x in items { if x == needle { return true } }
+	false
+}
+
+priv fn vertex_subtree_weight(rig: modeler.EvaluatedRig, part: modeler.SkinnedPart, vi: u64, sole_bones: [u32]) -> f32 {
+	let j = part.joints[vi]
+	let w = part.weights[vi]
+	let ids: [u16;4] = [j.j0,j.j1,j.j2,j.j3]
+	let vals: [f32;4] = [w.x,w.y,w.z,w.w]
+	let sum = 0.0f32
+	for k in 0..4u64 {
+		if vals[k] > 0.0f32 && slice_has_u32(sole_bones,rig.skin_joint_to_bone[ids[k].to_u64()]) {
+			sum += vals[k]
+		}
+	}
+	sum
+}
+
+priv fn sole_height(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, frame: modeler.PoseFrame, motion: spatial.Mat4, c: modeler.ResolvedContact, nodes: [u64], sole_bones: [u32], g: SweepGeometry) -> (f32,u64) {
 	let low = 1e30f32
 	let vertex = 0u64
 	let index = 0u64
 	for node in nodes {
 		let s = rig.skin_index(node)
 		if s >= 0i32 {
-			for p in g.skins[s.to_u64()].points {
-				let y = modeler.xform_point(motion,p).y
-				if y < low { low = y; vertex = index }
-				index += 1u64
+			let skin = rig.skins[s.to_u64()]
+			let pts = g.skins[s.to_u64()].points
+			let filter = !sole_bones.is_empty() && c.sole_node_indices.contains(node.to_u32())
+			let has_weighted = false
+			if filter {
+				for part in skin.parts {
+					for vi in 0..part.weights.len() {
+						if vertex_subtree_weight(rig,part,vi,sole_bones) >= 0.5f32 {
+							has_weighted = true
+							break
+						}
+					}
+					if has_weighted { break }
+				}
+			}
+			let local = 0u64
+			for part in skin.parts {
+				for vi in 0..part.mesh.vertices.len() {
+					if !has_weighted || vertex_subtree_weight(rig,part,vi,sole_bones) >= 0.5f32 {
+						let y = modeler.xform_point(motion,pts[local]).y
+						if y < low { low = y; vertex = index }
+					}
+					local += 1u64
+					index += 1u64
+				}
 			}
 		} else if sc.nodes[node].mesh_idx is .Some(id) {
 			let world = motion.mul(frame.node_world[node])
@@ -1398,9 +1903,10 @@ priv fn sample_feet(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, frame
 	let low = 1e30f32
 	let vertex = 0u64
 	for track in mut tracks {
-		let i = meta.contacts[track.contact].node_idx.to_u64()
+		let c = meta.contacts[track.contact]
+		let i = c.node_idx.to_u64()
 		if last != track.contact {
-			let (height,v) = sole_height(sc,rig,frame,motion,track.sole_nodes.view_of(),g)
+			let (height,v) = sole_height(sc,rig,frame,motion,c,track.sole_nodes.view_of(),track.sole_bones.view_of(),g)
 			low = height
 			vertex = v
 			last = track.contact
@@ -1510,6 +2016,10 @@ priv fn sole_planted(sc: modeler.EvaluatedScene, meta: modeler.EvaluatedClipMeta
 		if other.contact == track.contact || !in_stance(meta.contacts[other.contact],t) { continue }
 		let node = meta.contacts[other.contact].node_idx.to_u64()
 		if is_in_focus_subtree(sc.nodes,node,own) || is_in_focus_subtree(sc.nodes,own,node) { return true }
+		if !track.sole_bones.is_empty() && !other.sole_bones.is_empty() {
+			for b in other.sole_bones { if track.sole_bones.contains(b) { return true } }
+			continue
+		}
 		for sole in other.sole_nodes { if track.sole_nodes.contains(sole) { return true } }
 	}
 	false
@@ -1622,6 +2132,7 @@ const JOB_JOINT: u32 = 0u32
 const JOB_COMBINED: u32 = 1u32
 const JOB_CLIP: u32 = 2u32
 const JOB_FEET: u32 = 3u32
+const JOB_POSE: u32 = 4u32
 
 @derive(Copy)
 priv struct SweepJob {
@@ -1645,9 +2156,11 @@ priv fn push_poses(kind: u32, index: u64, count: u64, mut jobs: Vec<SweepJob>) {
 }
 
 priv fn group_jobs(jobs: [SweepJob]) -> Vec<Vec<SweepJob>> {
+	if jobs.is_empty() { return [] }
+	let target = std.num.min(JOB_GROUPS,jobs.len())
 	let total = 0u64
 	for job in jobs { total += job.cost }
-	let share = total/JOB_GROUPS+1u64
+	let share = total/target+1u64
 	let groups: Vec<Vec<SweepJob>> = []
 	let cost = share
 	for job in jobs {
@@ -1663,7 +2176,8 @@ priv fn run_job(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, job: Swee
 	if job.kind == JOB_JOINT { independent_scan(sc,rig,job.index,mut g,mut results) }
 	else if job.kind == JOB_COMBINED { combined_scan(sc,rig,job.from,job.to,mut g,mut results) }
 	else if job.kind == JOB_CLIP { sweep_clip(sc,rig,rig.clips[job.index],rig.clip_meta[job.index],job.from,job.to,mut g,mut results) }
-	else { sweep_feet(sc,rig,rig.clips[job.index],rig.clip_meta[job.index],mut g,mut results) }
+	else if job.kind == JOB_FEET { sweep_feet(sc,rig,rig.clips[job.index],rig.clip_meta[job.index],mut g,mut results) }
+	else { sweep_named_poses(sc,rig,job.from,job.to,mut g,mut results) }
 }
 
 priv fn merge_results(mut into: SweepResults, move from: SweepResults) {
@@ -1690,15 +2204,6 @@ priv fn visible_limit(sc: modeler.EvaluatedScene) -> f32 {
 }
 
 priv fn finish_visible(sc: modeler.EvaluatedScene, g: SweepGeometry, mut report: modeler.SweepReport) {
-	let limit = visible_limit(sc)
-	let accepted = Map.new<str,f32>()
-	for i in 0..g.bodies.len() {
-		for j in 0..g.bodies.len() {
-			if g.allowed.lookup(make_node_pair_key(i,j)) is .Some(mm2) {
-				let _ = accepted.insert("${sc.nodes[g.bodies[i].node].id}\n${sc.nodes[g.bodies[j].node].id}",mm2)
-			}
-		}
-	}
 	report.skin.sort_by() { x, y =>
 		let a = skin_score(x)
 		let b = skin_score(y)
@@ -1707,9 +2212,20 @@ priv fn finish_visible(sc: modeler.EvaluatedScene, g: SweepGeometry, mut report:
 	report.visible_overlaps.sort_by() { x, y =>
 		if x.area_mm2 > y.area_mm2 { std.Ordering.Less } else if x.area_mm2 < y.area_mm2 { std.Ordering.Greater } else { std.Ordering.Equal }
 	}
+	if report.visible_overlaps.is_empty() { return () }
+	let limit = visible_limit(sc)
+	let delta_limit = modeler.effective_sweep_delta_mm(sc)
+	let node_to_body = Map.new<str,u64>()
+	for i in 0..g.bodies.len() {
+		let _ = node_to_body.insert(sc.nodes[g.bodies[i].node].id.clone(),i)
+	}
 	for row in mut report.visible_overlaps {
-		let allowed = std.f32.max(limit,accepted.lookup("${row.node}\n${row.inside}") ?? 0.0f32)
-		if row.area_mm2 <= allowed || row.depth_mm < modeler.effective_sweep_delta_mm(sc) { continue }
+		let pair_allowed = match (node_to_body.lookup(row.node), node_to_body.lookup(row.inside)) {
+			(.Some(bi), .Some(bj)) => g.allowed.lookup(make_node_pair_key(bi,bj)) ?? 0.0f32,
+			_ => 0.0f32,
+		}
+		let allowed = std.f32.max(limit,pair_allowed)
+		if row.area_mm2 <= allowed || row.depth_mm < delta_limit { continue }
 		row.failed = true
 		let deg = 180.0f32/std.f32.PI
 		let azimuth = std.f32.round(std.f32.atan2(row.normal.x,row.normal.z)*deg)
@@ -1729,7 +2245,7 @@ priv fn group_collisions(mut report: modeler.SweepReport) {
 			let _ = rows.insert(key,i)
 			report.colliding_pairs.push(modeler.CollidingPair { node_a: hit.node_a.clone(), node_b: hit.node_b.clone(), worst_pose: hit.pose.clone() })
 		}
-		let depth = if hit.depth_known { hit.depth_mm-hit.baseline_mm } else { 0.0f32 }
+		let depth = if hit.depth_known { std.f32.max(0.0f32,hit.depth_mm-hit.baseline_mm) } else { hit.depth_mm }
 		let source = hit.pose.split(if hit.pose.contains("@") { "@" } else { "#" })[0].clone()
 		let row = report.colliding_pairs[i].clone()
 		row.poses += 1u32
@@ -1739,6 +2255,25 @@ priv fn group_collisions(mut report: modeler.SweepReport) {
 	}
 	report.colliding_pairs.sort_by() { x, y =>
 		if x.depth_mm > y.depth_mm { std.Ordering.Less } else if x.depth_mm < y.depth_mm { std.Ordering.Greater } else { std.Ordering.Equal }
+	}
+}
+
+priv fn precompute_rest_caches(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, mut g: SweepGeometry, precompute_outside: bool, mut stats: modeler.SweepStats) needs { std.tasks.Tasks } {
+	for i in 0..g.bodies.len() {
+		let cands = g.rest_tree.query_box(g.bounds[g.bodies[i].rest])
+		for cand in cands {
+			let j = cand.index.to_u64()
+			if j <= i { continue }
+			if g.bodies[i].skin < 0i32 && g.bodies[j].skin < 0i32 && g.bodies[i].bone == g.bodies[j].bone { continue }
+			let _ = may_overlap(sc,rig,i,j,mut g,mut stats)
+			let _ = rest_depth(mut g,g.bodies[i].rest,g.bodies[j].rest,mut stats)
+		}
+	}
+	if precompute_outside && !g.bodies.is_empty() {
+		let ids: Vec<u64> = []
+		for i in 0..g.bodies.len() { ids.push(i) }
+		let lists = std.tasks.par_map_dynamic(ids.view_of(),1u64) { i => outside_triangles(g,i) }
+		for i in 0..lists.len() { let _ = g.outside.insert(i,lists[i].clone()) }
 	}
 }
 
@@ -1769,45 +2304,75 @@ pub fn modeler.sweep_audit(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig
 
 pub fn modeler.sweep_samples(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, filter_clip: str, filter_joint: str) -> (modeler.SweepReport,Vec<modeler.SweepSample>) needs { std.tasks.Tasks } {
 	let results = SweepResults {}
-	if !sc.audit_expectation.sweep.enabled { return (modeler.SweepReport {},[]) }
+	let mode = if sc.audit_expectation.sweep.mode == "clips" { "clips" } else { "full" }
+	results.report.sweep_mode = mode.clone()
+	results.report.delta_penetration_limit_mm = modeler.effective_sweep_delta_mm(sc)
+	if !sc.audit_expectation.sweep.enabled { return (move results.report,[]) }
 	for issue in rig.issues {
 		if issue.name == "pose_limits" || issue.name == "joint_limits" || issue.name == "contact_sole" || issue.name == "contact_tip" || issue.name == "contact_node" || issue.name == "contact_socket" || issue.name == "contact_window" || issue.name == "skin_weights" {
 			results.report.checks.push(issue.clone())
 		}
+	}
+	let free_joints: Vec<str> = []
+	for b in 0..rig.limits.len() {
+		if rig.limits[b].kind == 4u32 { free_joints.push(rig.skeleton.names[b].clone()) }
+	}
+	if !free_joints.is_empty() {
+		results.report.checks.push(modeler.AuditCheck {
+			name: "free_joints_clip_only",
+			severity: "info",
+			passed: true,
+			measured: free_joints.len().to_f32(),
+			detail: "Free joints covered by clips and named poses only: ${join_hints(free_joints, ", ")}.",
+		})
 	}
 	check_skin_rest(sc,rig,mut results)
 	let g = sweep_geometry(sc,rig,mut results.report)
 	for _ in g.reach { results.strokes.push(PistonStroke {}) }
 	let jobs: Vec<SweepJob> = []
 	let all = filter_clip.is_empty() && filter_joint.is_empty()
-	if all || !filter_joint.is_empty() {
+	let run_joints = (all && mode != "clips") || (!filter_joint.is_empty() && filter_clip.is_empty())
+	let run_combined = all && mode != "clips"
+	let run_poses = all && mode != "clips"
+	let run_clips = all || !filter_clip.is_empty()
+	if run_joints {
 		if !all && rig.bone(filter_joint) < 0i32 { results.report.checks.push(modeler.rig_error("pose_limits","Unknown joint ${filter_joint}")) }
 		for b in 0..rig.limits.len() {
+			if rig.driven_bones.contains(b) { continue }
 			if all || rig.skeleton.names[b] == filter_joint { jobs.push(SweepJob { kind: JOB_JOINT, index: b, cost: 6u64 }) }
 		}
-		if all { push_poses(JOB_COMBINED,0u64,sc.audit_expectation.sweep.pose_samples.to_u64(),mut jobs) }
 	}
-	if all || !filter_clip.is_empty() {
+	if run_combined { push_poses(JOB_COMBINED,0u64,sc.audit_expectation.sweep.pose_samples.to_u64(),mut jobs) }
+	if run_poses { push_poses(JOB_POSE,0u64,rig.poses.len(),mut jobs) }
+	let clip_jobs = 0u64
+	if run_clips {
 		let found = false
 		for i in 0..rig.clips.len() {
 			if !all && rig.clips[i].name != filter_clip { continue }
 			found = true
+			let before = jobs.len()
 			push_poses(JOB_CLIP,i,clip_times(rig.clips[i],rig.clip_meta[i],sc.audit_expectation.sweep.clip_fps_divisor).len(),mut jobs)
+			clip_jobs += jobs.len() - before
 			jobs.push(SweepJob { kind: JOB_FEET, index: i })
 		}
 		if !found && !all { results.report.checks.push(modeler.rig_error("pose_clip","Unknown clip ${filter_clip}")) }
 	}
-	let empty = SweepResults {}
-	for skin in rig.skins { empty.report.skin_summary.push(modeler.SkinDeformationSummary { node: sc.nodes[skin.node_idx.to_u64()].id.clone() }) }
-	for _ in g.reach { empty.strokes.push(PistonStroke {}) }
 	let groups = group_jobs(jobs.view_of())
-	let parts = std.tasks.par_map_dynamic(groups.view_of(),1u64) { group =>
-		let own = g.clone()
-		let found = empty.clone()
-		for job in group { run_job(sc,rig,job,mut own,mut found) }
-		found
+	if groups.len() == 1u64 {
+		for job in groups[0] { run_job(sc,rig,job,mut g,mut results) }
+	} else if groups.len() > 1u64 {
+		precompute_rest_caches(sc,rig,mut g,clip_jobs > 1u64,mut results.report.stats)
+		let empty = SweepResults {}
+		for skin in rig.skins { empty.report.skin_summary.push(modeler.SkinDeformationSummary { node: sc.nodes[skin.node_idx.to_u64()].id.clone() }) }
+		for _ in g.reach { empty.strokes.push(PistonStroke {}) }
+		let parts = std.tasks.par_map_dynamic(groups.view_of(),1u64) { group =>
+			let own = g.clone()
+			let found = empty.clone()
+			for job in group { run_job(sc,rig,job,mut own,mut found) }
+			found
+		}
+		for part in move parts { merge_results(mut results,move part) }
 	}
-	for part in move parts { merge_results(mut results,move part) }
 	results.clip = ""
 	finish_strokes(rig,mut results)
 	finish_visible(sc,g,mut results.report)
