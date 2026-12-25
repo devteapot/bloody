@@ -3,9 +3,9 @@
 Builds canonical `bloody.sprite/1` JSON documents matching `pkg/sprite_author/document.blood`,
 provides plain-Python 2D animation and geometry helpers (2-bone IK, FK solver, heel/toe foot
 roll, periodic and non-looping damped spring chains, 1D scalar springs, Catmull-Rom spline
-flattening, parametric vertex warps), invokes the CPU-only `sprite_author_native` CLI for
-validation, rendering, auditing, packing, and building, and pushes live documents over loopback
-TCP to `sprite_author_native serve`.
+and Bézier curve flattening, squash-and-stretch deformations, parametric vertex warps),
+invokes the CPU-only `sprite_author_native` CLI for validation, rendering, auditing, packing,
+and building, and pushes live documents over loopback TCP to `sprite_author_native serve`.
 
 Runs purely on the Python 3 standard library.
 """
@@ -68,7 +68,7 @@ class SpriteError(RuntimeError):
                 detail = str(report["stderr"])
             elif report.get("raw"):
                 detail = str(report["raw"])
-            elif report.get("audit_passed") is False:
+            elif report.get("audit_passed") is False or report.get("passed") is False:
                 detail = "audit failed"
             elif report.get("audit_warnings"):
                 detail = f"strict audit failed with {report['audit_warnings']} warning(s)"
@@ -839,6 +839,140 @@ def catmull_rom_flatten(
     return out3
 
 
+def bezier_flatten(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    p3: tuple[float, float],
+    samples: int = 12,
+) -> list[tuple[float, float]]:
+    """Evaluates a cubic Bézier curve from `p0` to `p3` at `samples + 1` evenly spaced `t` values."""
+    n = max(1, int(samples))
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    x3, y3 = float(p3[0]), float(p3[1])
+    out: list[tuple[float, float]] = []
+    for i in range(n + 1):
+        t = i / float(n)
+        u = 1.0 - t
+        u2 = u * u
+        u3 = u2 * u
+        t2 = t * t
+        t3 = t2 * t
+        x = u3 * x0 + 3.0 * u2 * t * x1 + 3.0 * u * t2 * x2 + t3 * x3
+        y = u3 * y0 + 3.0 * u2 * t * y1 + 3.0 * u * t2 * y2 + t3 * y3
+        out.append((x, y))
+    return out
+
+
+def quad_bezier_flatten(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    p2: tuple[float, float],
+    samples: int = 8,
+) -> list[tuple[float, float]]:
+    """Evaluates a quadratic Bézier curve from `p0` to `p2` at `samples + 1` evenly spaced `t` values."""
+    n = max(1, int(samples))
+    x0, y0 = float(p0[0]), float(p0[1])
+    x1, y1 = float(p1[0]), float(p1[1])
+    x2, y2 = float(p2[0]), float(p2[1])
+    out: list[tuple[float, float]] = []
+    for i in range(n + 1):
+        t = i / float(n)
+        u = 1.0 - t
+        u2 = u * u
+        t2 = t * t
+        x = u2 * x0 + 2.0 * u * t * x1 + t2 * x2
+        y = u2 * y0 + 2.0 * u * t * y1 + t2 * y2
+        out.append((x, y))
+    return out
+
+
+def bezier_path_flatten(
+    start: tuple[float, float],
+    segments: Sequence[Sequence[tuple[float, float]]],
+    samples_per_seg: int = 10,
+    closed: bool = False,
+) -> list[tuple[float, float]]:
+    """Flattens a chained path of line, quadratic Bézier, and cubic Bézier segments.
+
+    Each entry in `segments` has 1 point `(end,)` for a straight line, 2 points `(c1, end)`
+    for a quadratic Bézier, or 3 points `(c1, c2, end)` for a cubic Bézier. Duplicate seam
+    points between consecutive segments are removed. When `closed=True` and the final point
+    matches `start` within `1e-6`, the closing duplicate is dropped.
+    """
+    n = max(1, int(samples_per_seg))
+    cur = (float(start[0]), float(start[1]))
+    out: list[tuple[float, float]] = [cur]
+    for idx, seg in enumerate(segments):
+        seg_len = len(seg)
+        if seg_len == 1:
+            end = (float(seg[0][0]), float(seg[0][1]))
+            if math.hypot(end[0] - cur[0], end[1] - cur[1]) > 1e-6:
+                out.append(end)
+            cur = end
+        elif seg_len == 2:
+            c1 = (float(seg[0][0]), float(seg[0][1]))
+            end = (float(seg[1][0]), float(seg[1][1]))
+            out.extend(quad_bezier_flatten(cur, c1, end, samples=n)[1:])
+            cur = end
+        elif seg_len == 3:
+            c1 = (float(seg[0][0]), float(seg[0][1]))
+            c2 = (float(seg[1][0]), float(seg[1][1]))
+            end = (float(seg[2][0]), float(seg[2][1]))
+            out.extend(bezier_flatten(cur, c1, c2, end, samples=n)[1:])
+            cur = end
+        else:
+            raise ValueError(
+                f"segment {idx} must have 1 (line), 2 (quadratic), or 3 (cubic) points, got {seg_len}"
+            )
+    if closed and len(out) > 1 and math.hypot(out[-1][0] - out[0][0], out[-1][1] - out[0][1]) <= 1e-6:
+        out.pop()
+    return out
+
+
+def squash_stretch(
+    points: Sequence[tuple[float, float]],
+    anchor: tuple[float, float],
+    sx: float,
+    sy: float,
+    shear_x: float = 0.0,
+    rot_deg: float = 0.0,
+) -> list[tuple[float, float]]:
+    """Applies non-uniform scale, horizontal shear, and clockwise rotation around `anchor`."""
+    ax, ay = float(anchor[0]), float(anchor[1])
+    sx_f = float(sx)
+    sy_f = float(sy)
+    sh_f = float(shear_x)
+    rad = math.radians(float(rot_deg))
+    c, s = math.cos(rad), math.sin(rad)
+    out: list[tuple[float, float]] = []
+    for p in points:
+        dx = float(p[0]) - ax
+        dy = float(p[1]) - ay
+        lx = dx * sx_f + dy * sh_f
+        ly = dy * sy_f
+        rx = lx * c - ly * s
+        ry = lx * s + ly * c
+        out.append((ax + rx, ay + ry))
+    return out
+
+
+def volume_squash(
+    points: Sequence[tuple[float, float]],
+    anchor: tuple[float, float],
+    sy: float,
+    shear_x: float = 0.0,
+    rot_deg: float = 0.0,
+) -> list[tuple[float, float]]:
+    """Applies area-preserving squash-and-stretch (`sx = 1 / sy`) around `anchor`."""
+    sy_f = float(sy)
+    if not math.isfinite(sy_f) or sy_f <= 0.0:
+        raise ValueError(f"sy must be finite and > 0, got {sy}")
+    return squash_stretch(points, anchor, 1.0 / sy_f, sy_f, shear_x=shear_x, rot_deg=rot_deg)
+
+
 def warp_polygon(
     points: Sequence[tuple[float, float]],
     fn: Callable[[float, float, int], tuple[float, float]],
@@ -1463,13 +1597,15 @@ class Sprite:
         self,
         out_path: str | os.PathLike[str] | None = None,
         strict: bool = False,
+        raise_on_fail: bool = False,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         """Runs the sprite audit suite and returns the structured `AuditReport` dict.
 
         Pass `strict=True` to forward `--strict` to the CLI so warnings also fail the audit.
-        Raises `SpriteError` if execution failed before auditing started (such as usage,
-        I/O, parse, or validation errors).
+        Pass `raise_on_fail=True` to raise `SpriteError(data, stage="audit")` whenever
+        `data["passed"]` is false. Always raises `SpriteError` if execution failed before
+        auditing started (such as usage, I/O, parse, or validation errors).
         """
         args: list[str] = []
         if out_path is not None:
@@ -1480,6 +1616,8 @@ class Sprite:
         stage = str(data.get("stage", ""))
         if stage in _PRE_AUDIT_STAGES or "passed" not in data:
             raise SpriteError(data, stage=stage or "cli")
+        if raise_on_fail and not data.get("passed"):
+            raise SpriteError(data, stage="audit")
         return data
 
     def pack(
@@ -1501,6 +1639,8 @@ class Sprite:
         sheet_layout: str = "dual",
         audit: bool = True,
         strict: bool = False,
+        treadmill: bool = False,
+        max_cols: int = 0,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         """Builds atlas PNG, manifest, APNG, contact sheet, and runs audit by default.
@@ -1508,13 +1648,22 @@ class Sprite:
         Raises `SpriteError` carrying the structured report if validation, build, or audit
         fails (including when `audit=True` and `audit_passed` is `False`). Pass `audit=False`
         to skip auditing. Pass `strict=True` to forward `--strict` to the CLI and raise
-        `SpriteError` if the CLI exits non-zero or reports warnings or errors.
+        `SpriteError` if the CLI exits non-zero or reports warnings or errors. Pass
+        `treadmill=True` to emit scrolling ground-reference APNGs for clips with non-zero
+        `travel_px`. Pass `max_cols > 0` to cap contact-sheet columns per row.
         """
         args = ["--out-dir", str(out_dir), "--sheet-layout", str(sheet_layout)]
         if not audit:
             args.append("--no-audit")
         if strict:
             args.append("--strict")
+        if treadmill:
+            args.append("--treadmill")
+        if max_cols:
+            max_cols_i = int(max_cols)
+            if max_cols_i <= 0:
+                raise ValueError(f"max_cols must be > 0, got {max_cols}")
+            args.extend(["--max-cols", str(max_cols_i)])
         rc, data = self._run_cli("build", args, bin_path=bin_path, allow_fail=True)
         has_warnings = bool(data.get("audit_warnings")) or bool(data.get("warnings"))
         has_errors = bool(data.get("audit_errors")) or bool(data.get("errors"))

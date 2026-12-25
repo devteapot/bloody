@@ -10,6 +10,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import zlib
 
 from pkg.sprite_author.sdk import bloody_sprite as bs
 from pkg.sprite_author.sdk.examples.pixel_knight import build_pixel_knight
@@ -28,6 +29,94 @@ def _foot_local_to_world(
     rad = math.radians(pitch_deg)
     c, s = math.cos(rad), math.sin(rad)
     return (ankle[0] + lx * c - ly * s, ankle[1] + lx * s + ly * c)
+
+
+def _polygon_area(points: list[tuple[float, float]]) -> float:
+    acc = 0.0
+    n = len(points)
+    for i in range(n):
+        x0, y0 = points[i]
+        x1, y1 = points[(i + 1) % n]
+        acc += x0 * y1 - x1 * y0
+    return abs(acc) * 0.5
+
+
+def _parse_png_chunks(data: bytes) -> list[tuple[bytes, bytes]]:
+    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("not a PNG")
+    chunks: list[tuple[bytes, bytes]] = []
+    pos = 8
+    while pos + 12 <= len(data):
+        length, ctype = struct.unpack(">I4s", data[pos : pos + 8])
+        payload = data[pos + 8 : pos + 8 + length]
+        chunks.append((ctype, payload))
+        pos += 12 + length
+        if ctype == b"IEND":
+            break
+    return chunks
+
+
+def _decode_png_rgba(data: bytes) -> tuple[int, int, int, bytes]:
+    chunks = _parse_png_chunks(data)
+    ihdr = next(p for t, p in chunks if t == b"IHDR")
+    width, height, bit_depth, color_type = struct.unpack(">IIBB", ihdr[:10])
+    if bit_depth != 8:
+        raise ValueError(f"unsupported bit depth {bit_depth}")
+    bpp = {2: 3, 3: 1, 6: 4}[color_type]
+    raw = zlib.decompress(b"".join(p for t, p in chunks if t == b"IDAT"))
+    stride = width * bpp
+    rows: list[bytearray] = []
+    pos = 0
+    for _ in range(height):
+        flt = raw[pos]
+        pos += 1
+        row = bytearray(raw[pos : pos + stride])
+        pos += stride
+        prev = rows[-1] if rows else bytearray(stride)
+        if flt == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif flt == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif flt == 3:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif flt == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        elif flt != 0:
+            raise ValueError(f"unsupported PNG filter {flt}")
+        rows.append(row)
+
+    out = bytearray(width * height * 4)
+    if color_type == 6:
+        for y, row in enumerate(rows):
+            out[y * width * 4 : (y + 1) * width * 4] = row
+    elif color_type == 2:
+        dst = 0
+        for row in rows:
+            for x in range(0, stride, 3):
+                out[dst : dst + 4] = bytes((row[x], row[x + 1], row[x + 2], 255))
+                dst += 4
+    elif color_type == 3:
+        plte = next(p for t, p in chunks if t == b"PLTE")
+        trns = next((p for t, p in chunks if t == b"tRNS"), b"")
+        dst = 0
+        for row in rows:
+            for idx in row:
+                rgb = plte[idx * 3 : idx * 3 + 3]
+                alpha = trns[idx] if idx < len(trns) else 255
+                out[dst : dst + 4] = bytes((rgb[0], rgb[1], rgb[2], alpha))
+                dst += 4
+    return width, height, color_type, bytes(out)
 
 
 class TestSpriteSdkHelpers(unittest.TestCase):
@@ -206,6 +295,74 @@ class TestSpriteSdkHelpers(unittest.TestCase):
         closed3 = bs.catmull_rom_flatten(pts3, samples_per_seg=3, closed=True)
         self.assertEqual(len(closed3), 4 * 3)
         self.assertTrue(all(len(p) == 3 and p[2] >= 0.0 for p in closed3))
+
+    def test_bezier_helpers_and_path_flattening(self) -> None:
+        cubic = bs.bezier_flatten((0.0, 0.0), (0.0, 10.0), (10.0, 10.0), (10.0, 0.0), samples=4)
+        self.assertEqual(len(cubic), 5)
+        self.assertEqual(cubic[0], (0.0, 0.0))
+        self.assertEqual(cubic[-1], (10.0, 0.0))
+        self.assertAlmostEqual(cubic[2][0], 5.0, places=4)
+        self.assertAlmostEqual(cubic[2][1], 7.5, places=4)
+
+        quad = bs.quad_bezier_flatten((0.0, 0.0), (5.0, 10.0), (10.0, 0.0), samples=4)
+        self.assertEqual(len(quad), 5)
+        self.assertEqual(quad[0], (0.0, 0.0))
+        self.assertEqual(quad[-1], (10.0, 0.0))
+        self.assertAlmostEqual(quad[2][0], 5.0, places=4)
+        self.assertAlmostEqual(quad[2][1], 5.0, places=4)
+
+        # Chained path: line (1 pt) + quad (2 pts) + cubic (3 pts) closing back to start
+        segs = [
+            [(10.0, 0.0)],
+            [(15.0, 5.0), (10.0, 10.0)],
+            [(6.0, 12.0), (2.0, 8.0), (0.0, 0.0)],
+        ]
+        open_path = bs.bezier_path_flatten((0.0, 0.0), segs, samples_per_seg=4, closed=False)
+        # 1 start + 1 line end + 4 quad + 4 cubic = 10 points (no duplicate seams)
+        self.assertEqual(len(open_path), 10)
+        self.assertEqual(open_path[0], (0.0, 0.0))
+        self.assertEqual(open_path[1], (10.0, 0.0))
+        self.assertEqual(open_path[5], (10.0, 10.0))
+        self.assertEqual(open_path[-1], (0.0, 0.0))
+
+        closed_path = bs.bezier_path_flatten((0.0, 0.0), segs, samples_per_seg=4, closed=True)
+        # Duplicate closing vertex matching start is dropped
+        self.assertEqual(len(closed_path), 9)
+        self.assertEqual(closed_path, open_path[:-1])
+
+        for bad_seg in ([], [(1.0, 1.0), (2.0, 2.0), (3.0, 3.0), (4.0, 4.0)]):
+            with self.assertRaises(ValueError):
+                bs.bezier_path_flatten((0.0, 0.0), [bad_seg])
+
+    def test_squash_stretch_and_volume_squash(self) -> None:
+        anchor = (10.0, 20.0)
+        poly = [anchor, (20.0, 20.0), (20.0, 30.0), (10.0, 30.0)]
+        orig_area = _polygon_area(poly)
+
+        # Anchor invariance, scaling, horizontal shear, and clockwise 90-deg rotation in Y-down
+        deformed = bs.squash_stretch(poly, anchor, sx=2.0, sy=0.5, shear_x=1.0, rot_deg=0.0)
+        self.assertAlmostEqual(deformed[0][0], anchor[0], places=6)
+        self.assertAlmostEqual(deformed[0][1], anchor[1], places=6)
+        self.assertAlmostEqual(deformed[1][0], 30.0, places=6)
+        self.assertAlmostEqual(deformed[1][1], 20.0, places=6)
+        # (10, 30) -> dx=0, dy=10 -> lx=10, ly=5 -> (20, 25)
+        self.assertAlmostEqual(deformed[3][0], 20.0, places=6)
+        self.assertAlmostEqual(deformed[3][1], 25.0, places=6)
+
+        rotated = bs.squash_stretch([(20.0, 20.0)], anchor, sx=1.0, sy=1.0, rot_deg=90.0)
+        self.assertAlmostEqual(rotated[0][0], 10.0, places=5)
+        self.assertAlmostEqual(rotated[0][1], 30.0, places=5)
+
+        # Area preservation under volume_squash across squash, stretch, shear, and rotation
+        for sy, shear, rot in ((0.6, 0.0, 0.0), (1.4, 0.35, -25.0), (0.8, -0.2, 40.0)):
+            vol = bs.volume_squash(poly, anchor, sy=sy, shear_x=shear, rot_deg=rot)
+            self.assertAlmostEqual(vol[0][0], anchor[0], places=6)
+            self.assertAlmostEqual(vol[0][1], anchor[1], places=6)
+            self.assertAlmostEqual(_polygon_area(vol), orig_area, places=4)
+
+        for bad_sy in (0.0, -0.5, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                bs.volume_squash(poly, anchor, sy=bad_sy)
 
     def test_periodic_spring_chain_wraps_smoothly(self) -> None:
         frames = bs.periodic_spring_chain(
@@ -735,9 +892,157 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
             self.assertFalse(val_audit_disk["passed"])
             self.assertTrue(any(w["check"] == "validate" for w in val_audit_disk["warnings"]))
 
-        # SDK audit(strict=True) must also report failure on warnings.
-        strict_rep = warn_only.audit(strict=True, bin_path=binary)
+        # SDK audit(strict=True) returns passed=False by default and raises SpriteError with raise_on_fail=True.
+        strict_rep = warn_only.audit(strict=True, raise_on_fail=False, bin_path=binary)
         self.assertFalse(strict_rep["passed"])
+        with self.assertRaises(bs.SpriteError) as ctx_audit_raise:
+            warn_only.audit(strict=True, raise_on_fail=True, bin_path=binary)
+        self.assertEqual(ctx_audit_raise.exception.stage, "audit")
+        self.assertFalse(ctx_audit_raise.exception.report["passed"])
+        self.assertIn("[boxes]", str(ctx_audit_raise.exception))
+
+    def test_stamp_omitted_legend_uses_single_char_palette_keys(self) -> None:
+        binary = self._require_binary()
+        s = bs.Sprite("stamp_palette_fallback", 32, 32, (16, 28), mode="pixel")
+        s.palette("R", "#CC3344")
+        s.palette("G", "#33BB55")
+        s.palette("ink", "#111111")
+        s.stamp(
+            "badge",
+            at=(12, 12),
+            rows=[
+                ".RR.",
+                "RGG.",
+                "RGG.",
+                ".RR.",
+            ],
+            outline=bs.outline(1.0, "ink"),
+        )
+        s.clip("idle").frame(100)
+
+        # Ensure legend was omitted in the emitted shape dict
+        self.assertNotIn("legend", s.to_dict()["parts"][0]["shape"])
+
+        vrep = s.validate(bin_path=binary)
+        self.assertTrue(vrep["ok"], f"validate failed: {vrep}")
+        self.assertEqual(vrep["errors"], [])
+        self.assertEqual(vrep["warnings"], [])
+
+        with tempfile.TemporaryDirectory(prefix="bloody_stamp_noleg_") as tmp:
+            brep = s.build(Path(tmp), audit=True, bin_path=binary)
+            self.assertTrue(brep["ok"], f"build failed: {brep}")
+            self.assertTrue(brep["audit_passed"])
+            self.assertTrue(Path(brep["png"]).is_file())
+
+    def test_build_treadmill_indexed_apngs_max_cols_and_clean_sheet_header(self) -> None:
+        binary = self._require_binary()
+
+        def _make_two_clip_sprite(mode: str) -> bs.Sprite:
+            sp = bs.Sprite(f"feat_{mode}", 64, 64, (32, 56), mode=mode)
+            sp.palette("body", "#1122EE")
+            sp.palette("trim", "#EE8811")
+            sp.material("body_mat", base="body")
+            sp.material("trim_mat", base="trim")
+            sp.bone("root", at=(32.0, 48.0))
+            sp.poly("torso", [(-8, -16), (8, -16), (8, 6), (-8, 6)], "body_mat", bone="root", order=0)
+            sp.poly("sash", [(-7, -4), (7, -4), (7, 0), (-7, 0)], "trim_mat", bone="root", order=1)
+
+            idle = sp.clip("idle", loop=True, travel_px=0.0)
+            for i in range(2):
+                idle.frame(120, bones={"root": (32.0, 48.0 - i, 0.0)})
+
+            walk = sp.clip("walk", loop=True, travel_px=24.0)
+            for i in range(6):
+                bob = -1.0 if i % 2 == 0 else 0.0
+                walk.frame(90, bones={"root": (32.0, 48.0 + bob, 0.0)})
+            return sp
+
+        pix = _make_two_clip_sprite("pixel")
+        vec = _make_two_clip_sprite("vector")
+
+        with tempfile.TemporaryDirectory(prefix="bloody_treadmill_") as tmp:
+            tmp_path = Path(tmp)
+
+            # Invalid max_cols raises ValueError before invoking CLI
+            with self.assertRaises(ValueError):
+                pix.build(tmp_path / "bad_cols", max_cols=-1, bin_path=binary)
+
+            # Pixel build with clean layout, treadmill=True, and max_cols=4
+            pix_clean_dir = tmp_path / "pix_clean"
+            brep = pix.build(
+                pix_clean_dir,
+                sheet_layout="clean",
+                audit=True,
+                treadmill=True,
+                max_cols=4,
+                bin_path=binary,
+            )
+            self.assertTrue(brep["ok"], f"build failed: {brep}")
+
+            # Treadmill APNGs are emitted only for clips with travel_px != 0 (walk, not idle)
+            treadmills = brep.get("treadmill_apngs") or []
+            self.assertEqual(len(treadmills), 1)
+            tm_path = Path(treadmills[0])
+            self.assertIn("walk", tm_path.name)
+            self.assertTrue(tm_path.is_file())
+            tm_chunks = [t for t, _ in _parse_png_chunks(tm_path.read_bytes())]
+            self.assertIn(b"acTL", tm_chunks)
+            self.assertIn(b"fcTL", tm_chunks)
+            self.assertIn(b"fdAT", tm_chunks)
+
+            # Pixel-mode combined and per-clip APNGs use PNG color type 3 (indexed) with PLTE, tRNS, acTL
+            for apng_path_str in [brep["apng"], *brep["clip_apngs"]]:
+                apng_bytes = Path(apng_path_str).read_bytes()
+                chunks = _parse_png_chunks(apng_bytes)
+                chunk_types = {t for t, _ in chunks}
+                ihdr = next(p for t, p in chunks if t == b"IHDR")
+                _, _, _, color_type = struct.unpack(">IIBB", ihdr[:10])
+                self.assertEqual(color_type, 3, f"expected indexed APNG for {apng_path_str}")
+                self.assertIn(b"PLTE", chunk_types)
+                self.assertIn(b"tRNS", chunk_types)
+                self.assertIn(b"acTL", chunk_types)
+
+            # Clean pixel sheet header omits overlay legend colors and shows document palette swatches
+            cw, ch, _, crgba = _decode_png_rgba(Path(brep["sheet"]).read_bytes())
+            header_end = 0
+            for y in range(min(ch, 80)):
+                off = y * cw * 4
+                if (crgba[off], crgba[off + 1], crgba[off + 2]) == (62, 70, 86):
+                    header_end = y
+                    break
+            self.assertGreater(header_end, 10)
+            header_colors = {
+                (crgba[i], crgba[i + 1], crgba[i + 2])
+                for i in range(0, header_end * cw * 4, 4)
+            }
+            # Document palette swatches present in clean pixel header
+            self.assertIn((0x11, 0x22, 0xEE), header_colors)
+            self.assertIn((0xEE, 0x88, 0x11), header_colors)
+            # Overlay legend swatches absent from clean header
+            for overlay_rgb in ((80, 220, 180), (60, 240, 255), (255, 64, 64)):
+                self.assertNotIn(overlay_rgb, header_colors)
+
+            # max_cols=4 wraps 6-frame walk clip narrower and taller than default max_cols=0
+            pix_wide_dir = tmp_path / "pix_wide"
+            brep_wide = pix.build(
+                pix_wide_dir,
+                sheet_layout="clean",
+                audit=False,
+                treadmill=False,
+                max_cols=0,
+                bin_path=binary,
+            )
+            self.assertEqual(brep_wide.get("treadmill_apngs") or [], [])
+            ww, wh, _, _ = _decode_png_rgba(Path(brep_wide["sheet"]).read_bytes())
+            self.assertLess(cw, ww)
+            self.assertGreater(ch, wh)
+
+            # Clean vector contact sheet has a tighter header than overlay layout
+            vec_clean = vec.build(tmp_path / "vec_clean", sheet_layout="clean", audit=False, bin_path=binary)
+            vec_overlay = vec.build(tmp_path / "vec_overlay", sheet_layout="overlay", audit=False, bin_path=binary)
+            _, vc_h, _, _ = _decode_png_rgba(Path(vec_clean["sheet"]).read_bytes())
+            _, vo_h, _, _ = _decode_png_rgba(Path(vec_overlay["sheet"]).read_bytes())
+            self.assertLess(vc_h, vo_h)
 
     def test_subcommand_help_exits_zero(self) -> None:
         binary = self._require_binary()
