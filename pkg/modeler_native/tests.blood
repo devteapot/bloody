@@ -479,3 +479,125 @@ test "the posed cyclorama meets the audit floor at zero even when the rig is abo
 	}
 	assert(on_plane >= 4u64)
 }
+
+test "regression S7-1, S7-19, S7-33, S7-34, S7-35, S7-36: CLI validation, render size cap, u16/u32 range, view whitelist, audit exit code, live RPC guard" {
+	// S7-19: render size validated against device 8192 limit (including SSAA multiplier)
+	assert(modeler_native.validate_render_size(20000u32, 20000u32, 1u32).is_some())
+	assert(modeler_native.validate_render_size(100000u32, 1u32, 1u32).is_some())
+	assert(modeler_native.validate_render_size(5000u32, 5000u32, 2u32).is_some())
+	assert(modeler_native.validate_render_size(8192u32, 8192u32, 1u32).is_none())
+	assert(modeler_native.validate_render_size(4096u32, 4096u32, 2u32).is_none())
+
+	// S7-34: CLI number parsers reject out-of-range u16/u32 values instead of wrapping
+	assert(modeler_native.parse_u16_checked("70000").is_none())
+	assert(modeler_native.parse_u16_checked("65536").is_none())
+	assert(modeler_native.parse_u16_checked("65535") == .Some(65535u16))
+	assert(modeler_native.parse_u32_checked("4294967297").is_none())
+	assert(modeler_native.parse_u32_checked("4294967295") == .Some(4294967295u32))
+	assert(modeler_native.parse_size_arg("4294967297x100").is_none())
+	assert(modeler_native.parse_size_arg("640x480") == .Some((640u32, 480u32)))
+
+	// S7-35: only known view presets are accepted; path traversal is rejected
+	assert(!modeler_native.is_valid_view_preset("../../escaped_view"))
+	assert(!modeler_native.is_valid_view_preset("foo/bar"))
+	assert(modeler_native.is_valid_view_preset("front_3q"))
+	assert(modeler_native.is_valid_view_preset("back_3q"))
+	assert(modeler_native.is_valid_view_preset("front"))
+	assert(modeler_native.is_valid_view_preset("side"))
+	assert(modeler_native.is_valid_view_preset("back"))
+	assert(modeler_native.is_valid_view_preset("top"))
+
+	// S7-33: overflowed bounds rejected by validate_doc without producing null JSON bounds
+	let ovf_doc = modeler.ModelDocument {
+		name: "ovf",
+		nodes: [
+			modeler.NodeSpec {
+				id: "a",
+				pos: spatial.Vec3.new(3.0e38f32, 0.0f32, 0.0f32),
+				scale: spatial.Vec3.new(3.0f32, 1.0f32, 1.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(3.0e38f32, 1.0f32, 1.0f32) },
+			},
+		],
+	}
+	let ovf_res = modeler_native.validate_doc(ovf_doc)
+	assert(!ovf_res.ok && !ovf_res.errors.is_empty())
+
+	// S7-36: cmd_audit exits 1 when audit fails and 0 when audit passes
+	let fail_doc = modeler.ModelDocument {
+		name: "audit_fail",
+		units: "mm",
+		nodes: [
+			modeler.NodeSpec {
+				id: "floating",
+				pos: spatial.Vec3.new(0.0f32, 500.0f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(20.0f32, 20.0f32, 20.0f32) },
+			},
+		],
+		audit: modeler.AuditExpectation { require_floor_contact: true },
+	}
+	let pass_doc = modeler.ModelDocument {
+		name: "audit_pass",
+		units: "mm",
+		nodes: [
+			modeler.NodeSpec {
+				id: "base",
+				pos: spatial.Vec3.new(0.0f32, 10.0f32, 0.0f32),
+				geometry: modeler.GeometrySpec { kind: "box", size: spatial.Vec3.new(20.0f32, 20.0f32, 20.0f32) },
+			},
+		],
+		audit: modeler.AuditExpectation { require_floor_contact: true },
+	}
+	provide { std.sys.SystemFs } {
+		let fail_path = "/tmp/bloody_s7_36_fail.json"
+		let pass_path = "/tmp/bloody_s7_36_pass.json"
+		std.sys.Fs.write(fail_path, std.bytes.of_str(fail_doc.to_json()))?
+		std.sys.Fs.write(pass_path, std.bytes.of_str(pass_doc.to_json()))?
+		provide { std.sys.Host } {
+			let rc_fail = cmd_audit(["audit", fail_path])?
+			let rc_pass = cmd_audit(["audit", pass_path])?
+			assert(rc_fail == 1u8)
+			assert(rc_pass == 0u8)
+		}
+	}
+
+	// S7-1: live TCP server rejects invalid load_document (empty loft, w=0 rim, huge cylinder) and stays responsive
+	let app = modeler_native.ModelerApp.new()
+	let lp = plugin.AppLoop.new(60u32)
+	assert(lp.startup(mut app).ok)
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Bloody Modeler")?
+		defer agent_native.RpcServer.close(move srv)
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let bad_doc = modeler.ModelDocument {
+			name: "bad_rpc_doc",
+			nodes: [modeler.NodeSpec { id: "a", geometry: modeler.GeometrySpec { kind: "cylinder", segs: 300000u32 } }],
+		}
+		let bad_env = agent.PluginEventEnvelope {
+			plugin_id: "bloody.modeler",
+			event: agent.StudioEvent.Command { command_id: "load_document", params_json: bad_doc.to_json() },
+		}
+		let req_bad = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.plugin_event", params_json: std.json.encode(bad_env) })}\n"
+		std.sys.Net.send(cli.fd, req_bad)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_with_app(mut lp, mut app, 1000u64)
+			if srv.requests_served >= 1u64 { break }
+		}
+		assert(srv.requests_served >= 1u64)
+		assert(app.modeler.scene.is_none())
+
+		// Server remains responsive and loads a valid document next
+		let good_env = agent.PluginEventEnvelope {
+			plugin_id: "bloody.modeler",
+			event: agent.StudioEvent.Command { command_id: "load_document", params_json: pass_doc.to_json() },
+		}
+		let req_good = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.plugin_event", params_json: std.json.encode(good_env) })}\n"
+		std.sys.Net.send(cli.fd, req_good)?
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_with_app(mut lp, mut app, 1000u64)
+			if app.modeler.scene.is_some() { break }
+		}
+		assert(app.modeler.scene.is_some())
+	}
+}

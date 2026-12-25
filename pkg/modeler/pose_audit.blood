@@ -352,6 +352,7 @@ priv struct SweepGeometry {
 	pub ids: Vec<u64> = []
 	pub world: Vec<spatial.Mat4> = []
 	pub inv: Vec<spatial.Mat4> = []
+	pub singular: Vec<bool> = []
 	pub bounds: Vec<spatial.Aabb3D> = []
 	pub baseline: Map<NodePairKey,SweepDepth> = Map.new<NodePairKey,SweepDepth>()
 	pub allowed: Map<NodePairKey,f32> = Map.new<NodePairKey,f32>()
@@ -426,7 +427,9 @@ priv fn sweep_slot(mut g: SweepGeometry, id: u64, world: spatial.Mat4, bounds: s
 	let slot = g.ids.len()
 	g.ids.push(id)
 	g.world.push(world)
-	g.inv.push(world.inverse() ?? spatial.Mat4.identity())
+	let inv_opt = world.inverse()
+	g.inv.push(inv_opt ?? spatial.Mat4.identity())
+	g.singular.push(inv_opt.is_none())
 	g.bounds.push(bounds)
 	slot
 }
@@ -542,7 +545,9 @@ priv fn update_body(mut g: SweepGeometry, i: u64, rig: modeler.EvaluatedRig, fra
 	if skin < 0i32 {
 		let m = frame.node_world[g.bodies[i].node]
 		g.world[p] = m
-		g.inv[p] = m.inverse() ?? spatial.Mat4.identity()
+		let inv_opt = m.inverse()
+		g.inv[p] = inv_opt ?? spatial.Mat4.identity()
+		g.singular[p] = inv_opt.is_none()
 		g.bounds[p] = transform_aabb(g.bounds[r],m.mul(g.inv[r]))
 	} else {
 		let s = skin.to_u64()
@@ -581,7 +586,7 @@ priv fn sweep_depth(g: SweepGeometry, a: u64, b: u64, exact: bool, mut stats: mo
 	stats.narrowphase_calls += 1u64
 	let x = g.indices[g.ids[a]]
 	let y = g.indices[g.ids[b]]
-	let m = query_node_pair(a,b,0.0f32,if exact { 0.0f32 } else { 1e-9f32 },exact,g.indices,g.ids,g.world,g.inv,g.bounds)
+	let m = query_node_pair(a,b,0.0f32,if exact { 0.0f32 } else { 1e-9f32 },exact,g.indices,g.ids,g.world,g.inv,g.singular,g.bounds)
 	let d = SweepDepth { mm: m.depth*1000.0f32, known: m.depth_known && (!m.pierce || x.closed || y.closed) }
 	if !m.pierce && m.coplanar_count == 0u32 {
 		if contained_in(x,y,g.inv[b].mul(g.world[a])) { d.inside = 1i32 }
@@ -604,11 +609,11 @@ priv fn rest_depth(mut g: SweepGeometry, ra: u64, rb: u64, mut stats: modeler.Sw
 	rest
 }
 
-priv fn depth_change(mut g: SweepGeometry, a: u64, b: u64, ra: u64, rb: u64, limit: f32, exact: bool, mut stats: modeler.SweepStats) -> Option<SweepHit> {
+priv fn depth_change(mut g: SweepGeometry, a: u64, b: u64, ra: u64, rb: u64, limit: f32, max_pen: f32, exact: bool, mut stats: modeler.SweepStats) -> Option<SweepHit> {
 	let d = sweep_depth(g,a,b,exact,mut stats)
 	if d.known && d.mm <= limit && d.inside == 0i32 { return .None }
 	let rest = rest_depth(mut g,ra,rb,mut stats)
-	if (d.known && rest.known && d.mm-rest.mm > limit) || (!d.known && rest.known) || (d.inside != 0i32 && d.inside != rest.inside) {
+	if (d.known && rest.known && (d.mm-rest.mm > limit || (exact && rest.mm > max_pen && d.mm > max_pen))) || (!d.known && rest.known) || (d.inside != 0i32 && d.inside != rest.inside) {
 		return .Some(SweepHit { rest: rest, pose: d })
 	}
 	.None
@@ -635,14 +640,15 @@ priv fn pair_hit(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, mut g: S
 	let rb = g.bodies[j].rest
 	if !g.bounds[a].intersects(g.bounds[b]) { return .None }
 	let fit = may_overlap(sc,rig,i,j,mut g,mut stats)
-	let .Some(hit) = depth_change(mut g,a,b,ra,rb,limit,!fit,mut stats) else { return .None }
+	let max_pen = sc.audit_expectation.max_penetration*sc.unit_scale*1000.0f32
+	let .Some(hit) = depth_change(mut g,a,b,ra,rb,limit,max_pen,!fit,mut stats) else { return .None }
 	let fa = g.bodies[i].full_rest
 	let fb = g.bodies[j].full_rest
 	stats.full_res_confirmations += 1u64
 	if ra != fa || rb != fb {
 		let x = full_slot(mut g,i,mut stats)
 		let y = full_slot(mut g,j,mut stats)
-		let .Some(full) = depth_change(mut g,x,y,fa,fb,limit,!fit,mut stats) else { return .None }
+		let .Some(full) = depth_change(mut g,x,y,fa,fb,limit,max_pen,!fit,mut stats) else { return .None }
 		hit = full
 	}
 	if fit && hit.pose.known && hit.pose.inside == 0i32 { .None } else { .Some(hit) }
@@ -771,7 +777,7 @@ priv fn check_expectations(sc: modeler.EvaluatedScene, label: str, mut g: SweepG
 				}
 			}
 		}
-		let m = pair_query(a,b,task.limit,0.0f32,false,g.indices,g.ids,g.world,g.inv,g.bounds)
+		let m = pair_query(a,b,task.limit,0.0f32,false,g.indices,g.ids,g.world,g.inv,g.singular,g.bounds)
 		let ok = if e.kind == "contact" {
 			m.pierce || (m.kind == MEASURE_EXACT && m.min_distance <= task.limit)
 		} else { !m.pierce && m.min_distance >= task.limit-0.00001f32 }
@@ -844,9 +850,11 @@ priv fn sweep_pairs(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, frame
 				else if hit.pose.inside != 0i32 { "One mesh lies entirely inside the other." }
 				else { "Reduce the joint range or increase clearance." }
 			let delta = hit.pose.mm-hit.rest.mm
+			let measured = if delta > limit { delta } else { hit.pose.mm }
 			let detail = if hit.pose.inside == 1i32 { "${label} puts ${a} entirely inside ${b}" }
 				else if hit.pose.inside == -1i32 { "${label} puts ${b} entirely inside ${a}" }
-				else if hit.pose.known { "${label} intersects ${a} and ${b}, ${delta} mm deeper than at rest" }
+				else if hit.pose.known && delta > limit { "${label} intersects ${a} and ${b}, ${delta} mm deeper than at rest" }
+				else if hit.pose.known { "${label} intersects ${a} and ${b} by ${hit.pose.mm} mm" }
 				else { "${label} intersects ${a} and ${b}" }
 			hits.push(AngularHit { pair: pair, collision: results.report.collisions.len() })
 			results.report.collisions.push(modeler.PoseCollision {
@@ -855,9 +863,9 @@ priv fn sweep_pairs(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, frame
 			})
 			results.report.checks.push(modeler.AuditCheck {
 				name: "pose_collision", passed: false, detail: detail, hint: hint.clone(),
-				measured: delta, limit: limit, measured_kind: if hit.pose.known { "exact" } else { "unknown" },
+				measured: measured, limit: limit, measured_kind: if hit.pose.known { "exact" } else { "unknown" },
 			})
-			focus_pose(mut results,label,std.f32.max(limit,delta),a)
+			focus_pose(mut results,label,std.f32.max(limit,measured),a)
 		}
 	}
 	check_expectations(sc,label,mut g,mut results)

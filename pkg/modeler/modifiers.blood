@@ -83,8 +83,18 @@ pub fn modeler.apply_mirror(em: modeler.EditableMesh, axis: str, weld: bool, wel
 	out
 }
 
+pub const modeler.MAX_ARRAY_COUNT: u32 = 256u32
+pub const modeler.MAX_SUBDIV_LEVELS: u32 = 3u32
+pub const modeler.MAX_MODIFIER_VERTS: u64 = 500_000u64
+
+/// Duplicates `em` `count` times with linear translation step `offset`.
 pub fn modeler.apply_array_linear(em: modeler.EditableMesh, count: u32, offset: spatial.Vec3) -> modeler.EditableMesh {
-	let n = if count < 1u32 { 1u32 } else { count }
+	let n = if count < 1u32 { 1u32 } else if count > modeler.MAX_ARRAY_COUNT { modeler.MAX_ARRAY_COUNT } else { count }
+	let vlen = em.positions.len()
+	if vlen > 0u64 && n.to_u64() * vlen > modeler.MAX_MODIFIER_VERTS {
+		let max_n = (modeler.MAX_MODIFIER_VERTS / vlen).to_u32()
+		n = if max_n < 1u32 { 1u32 } else { max_n }
+	}
 	let out = modeler.EditableMesh.new()
 	for k in 0u32..n {
 		let copy = em.clone()
@@ -105,7 +115,12 @@ pub fn modeler.apply_array_radial(
 	angle_deg: f32,
 	start_deg: f32,
 ) -> modeler.EditableMesh {
-	let n = if count < 1u32 { 1u32 } else { count }
+	let n = if count < 1u32 { 1u32 } else if count > modeler.MAX_ARRAY_COUNT { modeler.MAX_ARRAY_COUNT } else { count }
+	let vlen = em.positions.len()
+	if vlen > 0u64 && n.to_u64() * vlen > modeler.MAX_MODIFIER_VERTS {
+		let max_n = (modeler.MAX_MODIFIER_VERTS / vlen).to_u32()
+		n = if max_n < 1u32 { 1u32 } else { max_n }
+	}
 	let out = modeler.EditableMesh.new()
 	let full = std.f32.abs(angle_deg) >= 359.99f32
 	let step_deg = if full || n <= 1u32 {
@@ -287,9 +302,12 @@ pub fn modeler.apply_catmull_clark(em: modeler.EditableMesh, levels: u32) -> mod
 	if levels == 0u32 {
 		return em.clone()
 	}
-	let iters = if levels > 3u32 { 3u32 } else { levels }
+	let iters = if levels > modeler.MAX_SUBDIV_LEVELS { modeler.MAX_SUBDIV_LEVELS } else { levels }
 	let cur = em.clone()
 	for _ in 0u32..iters {
+		if cur.positions.len() * 4u64 > modeler.MAX_MODIFIER_VERTS {
+			break
+		}
 		cur = catmull_clark_step(cur)
 	}
 	cur
@@ -299,10 +317,22 @@ pub fn modeler.apply_catmull_clark(em: modeler.EditableMesh, levels: u32) -> mod
 pub fn modeler.apply_solidify(em: modeler.EditableMesh, thickness: f32) -> modeler.EditableMesh {
 	let vcount = em.positions.len()
 	let fcount = em.faces.len()
-	if vcount == 0u64 || fcount == 0u64 || std.f32.abs(thickness) <= 0.0000001f32 {
+	if vcount == 0u64 || fcount == 0u64 || !std.f32.is_finite(thickness) || std.f32.abs(thickness) <= 1.0e-12f32 {
 		return em.clone()
 	}
 
+	let fnorms: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(fcount)
+	let fareas: Vec<f32> = Vec.with_capacity<f32>(fcount)
+	let max_area = 0.0f32
+	for fi in 0u64..fcount {
+		let (fnorm, farea) = compute_face_normal_area(em.positions, em.faces[fi])
+		fnorms.push(fnorm)
+		fareas.push(farea)
+		if farea > max_area {
+			max_area = farea
+		}
+	}
+	let inv_max_area = if max_area > 0.0f32 { 1.0f32 / max_area } else { 0.0f32 }
 	let vnorm: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(vcount)
 	for _ in 0u64..vcount {
 		vnorm.push(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
@@ -310,8 +340,8 @@ pub fn modeler.apply_solidify(em: modeler.EditableMesh, thickness: f32) -> model
 	let edge_counts = Map.new<SubdivEdgeKey, u32>()
 	for fi in 0u64..fcount {
 		let f = em.faces[fi]
-		let (fnorm, farea) = compute_face_normal_area(em.positions, f)
-		let w = std.f32.max(farea, 0.000001f32)
+		let fnorm = fnorms[fi]
+		let w = if inv_max_area > 0.0f32 { std.f32.max(fareas[fi] * inv_max_area, 1.0e-6f32) } else { 1.0f32 }
 		for k in 0u64..f.len() {
 			let vi = f[k].to_u64()
 			vnorm[vi] = vnorm[vi].add(fnorm.scale(w))
@@ -328,7 +358,7 @@ pub fn modeler.apply_solidify(em: modeler.EditableMesh, thickness: f32) -> model
 	}
 	let inner_base = vcount.to_u32()
 	for i in 0u64..vcount {
-		let n = if vnorm[i].len_sq() > 0.000001f32 { vnorm[i].normalize() } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+		let n = if vnorm[i].len_sq() > 1.0e-12f32 { vnorm[i].normalize() } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
 		let _ = out.add_vertex(em.positions[i].sub(n.scale(thickness)))
 	}
 
@@ -462,6 +492,7 @@ pub fn modeler.apply_modifiers(
 	let s = if unit_scale > 0.0f32 { unit_scale } else { 1.0f32 }
 	let cur = em_in.clone()
 	let smooth_deg = auto_smooth_deg
+	let subdiv_used: u32 = 0u32
 	for i in 0u64..mods.len() {
 		let m = mods[i]
 		if m.kind == "mirror" {
@@ -471,7 +502,12 @@ pub fn modeler.apply_modifiers(
 		} else if m.kind == "array_radial" {
 			cur = modeler.apply_array_radial(cur, m.count, m.axis, m.radius * s, m.angle_deg, m.start_deg)
 		} else if m.kind == "subdiv" {
-			cur = modeler.apply_catmull_clark(cur, m.levels)
+			if subdiv_used < modeler.MAX_SUBDIV_LEVELS {
+				let rem = modeler.MAX_SUBDIV_LEVELS - subdiv_used
+				let lv = if m.levels > rem { rem } else { m.levels }
+				cur = modeler.apply_catmull_clark(cur, lv)
+				subdiv_used += lv
+			}
 		} else if m.kind == "solidify" {
 			cur = modeler.apply_solidify(cur, m.thickness * s)
 		} else if m.kind == "taper" {

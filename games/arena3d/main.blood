@@ -189,6 +189,9 @@ impl plugin.Plugin for arena3d.OrbitPlugin {
 		}
 		p.last_pulse = pulse
 		let dt = ctx.fixed_dt
+		let eff_scale = if std.f32.is_finite(p.speed_scale) { std.f32.clamp(p.speed_scale, 0.0f32, 4.0f32) } else { 1.0f32 }
+		p.speed_scale = eff_scale
+		let tau64 = 6.283185307179586
 		let turned = Set.new<ecs.Entity>()
 		for sat_e in ctx.world_entities() {
 			let .Some(orb) = ctx.world_get<arena3d.Orbit>("orbits", sat_e) else { continue }
@@ -197,14 +200,25 @@ impl plugin.Plugin for arena3d.OrbitPlugin {
 			let core_e = parents[0]
 			let .Some(core_b) = ctx.world_get<arena3d.Body3D>("bodies", core_e) else { continue }
 			if turned.insert(core_e) {
+				let raw_yaw = core_b.yaw.to_f64() + 0.4 * eff_scale.to_f64() * dt.to_f64()
+				let wrapped_yaw = if std.f64.is_finite(raw_yaw) {
+					(raw_yaw - std.f64.floor(raw_yaw / tau64) * tau64).to_f32()
+				} else {
+					0.0f32
+				}
 				ctx.world_set<arena3d.Body3D>("bodies", core_e, arena3d.Body3D {
 					px: core_b.px, py: core_b.py, pz: core_b.pz,
-					yaw: core_b.yaw + 0.4f32 * p.speed_scale * dt,
+					yaw: wrapped_yaw,
 					pitch: core_b.pitch, scale: core_b.scale,
 					cr: core_b.cr, cg: core_b.cg, cb: core_b.cb,
 				})
 			}
-			let next_phase = orb.phase + orb.speed * p.speed_scale * dt
+			let raw_phase = orb.phase.to_f64() + orb.speed.to_f64() * eff_scale.to_f64() * dt.to_f64()
+			let next_phase = if std.f64.is_finite(raw_phase) {
+				(raw_phase - std.f64.floor(raw_phase / tau64) * tau64).to_f32()
+			} else {
+				0.0f32
+			}
 			ctx.world_set<arena3d.Orbit>("orbits", sat_e, arena3d.Orbit {
 				radius: orb.radius, speed: orb.speed, phase: next_phase, height: orb.height,
 			})
@@ -275,8 +289,12 @@ impl plugin.Plugin for arena3d.OrbitPlugin {
 			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
 				if widget_id == "speed_scale" {
 					if parse_json_f32_opt(value_json) is .Some(v) {
-						p.speed_scale = v
-						ctx.log("arena3d.orbit:speed_scale=${v}")
+						if !std.f32.is_finite(v) {
+							return false
+						}
+						let clamped = std.f32.clamp(v, 0.0f32, 4.0f32)
+						p.speed_scale = clamped
+						ctx.log("arena3d.orbit:speed_scale=${clamped}")
 						true
 					} else {
 						false
@@ -361,8 +379,16 @@ impl plugin.Plugin for arena3d.TelemetryPlugin {
 				p.pulse_messages_seen += 1u64
 			}
 		}
-		if p.pulse_history.len() < 16u64 {
-			p.pulse_history.push(ctx.dt * 1000.0f32)
+		let frame_ms = ctx.dt * 1000.0f32
+		if std.f32.is_finite(frame_ms) {
+			if p.pulse_history.len() >= 16u64 {
+				for i in 1u64..p.pulse_history.len() {
+					p.pulse_history[i - 1u64] = p.pulse_history[i]
+				}
+				p.pulse_history[p.pulse_history.len() - 1u64] = frame_ms
+			} else {
+				p.pulse_history.push(frame_ms)
+			}
 		}
 	}
 	fn post_update(mut _p: arena3d.TelemetryPlugin, mut _ctx: plugin.PluginCtx) {}
@@ -1273,5 +1299,51 @@ test "arena3d ArenaApp attaches live to agent_native.RpcServer.poll_app_with wit
 		assert(app.world.nav_agents.px[0] > start_nav_x + 0.05f32)
 		assert(app.orbit.anchor_x == 0.65f32 && app.orbit.anchor_y == 0.45f32)
 		assert(srv.extensions.contributions.len() == 6u64)
+	}
+}
+
+test "regression S7-26 and S7-42: arena3d clamps speed_scale, wraps orbit phase, and rolls pulse_history" {
+	provide { std.sys.SystemFs } {
+		let app = arena3d.ArenaApp.new()
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+		let _ = arena3d.load_scenes(mut app.world)?
+		let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+
+		// S7-26: speed_scale 3e38 clamps to 4.0 and orbit phase wraps so orbits keep moving after reset to 1.0
+		assert(plugin.Plugin.on_studio_event(
+			mut app.orbit,
+			agent.StudioEvent.WidgetChanged { widget_id: "speed_scale", value_json: "3e38" },
+			mut ctx,
+		))
+		assert(app.orbit.speed_scale == 4.0f32)
+		for tick in 1u64..=120u64 {
+			let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(tick), input.HidKeys.empty())
+		}
+		assert(plugin.Plugin.on_studio_event(
+			mut app.orbit,
+			agent.StudioEvent.WidgetChanged { widget_id: "speed_scale", value_json: "1.0" },
+			mut ctx,
+		))
+		let phase_before = app.world.orbits.data[0].phase
+		let _ = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(121u64), input.HidKeys.empty())
+		let phase_after = app.world.orbits.data[0].phase
+		assert(std.f32.is_finite(phase_after))
+		assert(phase_after != phase_before)
+
+		// S7-42: telemetry pulse_history slides as a 16-frame rolling window instead of freezing after frame 16
+		let telem = arena3d.TelemetryPlugin.new()
+		for _ in 0u32..16u32 {
+			let c1 = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+			c1.dt = 1.0f32 / 60.0f32
+			plugin.Plugin.update(mut telem, mut c1)
+		}
+		for _ in 0u32..24u32 {
+			let c2 = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+			c2.dt = 0.05f32
+			plugin.Plugin.update(mut telem, mut c2)
+		}
+		assert(telem.pulse_history.len() == 16u64)
+		assert(std.f32.abs(telem.pulse_history[15] - 50.0f32) < 0.1f32)
 	}
 }

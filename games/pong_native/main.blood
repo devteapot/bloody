@@ -52,6 +52,83 @@ priv fn run_tui_demo(use_gpu_shader: bool) needs { std.sys.Stdio, gpu_native.Nat
 	}
 }
 
+pub const pong_native.MAX_INSPECT_TICKS: u64 = 10000u64
+
+pub fn pong_native.handle_inspect_line(
+	mut w: pong_sim.World,
+	mut cur_tick: u64,
+	mut queued: input.InputFrame,
+	abox: u64,
+	line: str,
+) -> str {
+	let out = agent.dispatch_rpc(mut w, line, cur_tick)
+	if out.control is .Some(ctrl) {
+		match ctrl {
+			agent.ControlAction.InjectInput { frame } => { queued = frame }
+			agent.ControlAction.Step { ticks } => {
+				if ticks > pong_native.MAX_INSPECT_TICKS {
+					let req_id: u64 = try {
+						std.json.decode<agent.RpcRequest>(line)?.id
+					} catch {
+						std.json.Bad { .. } => 0u64,
+					}
+					return agent.error_response(req_id, "ticks_limit_exceeded", "ticks ${ticks} exceeds cap ${pong_native.MAX_INSPECT_TICKS}")
+				}
+				provide { ecs.IntegrateKern.Serial, audio_api.Audio.Sim(abox) } {
+					for _ in 0..ticks {
+						cur_tick += 1u64
+						pong_sim.step_tick(mut w, queued, 1.0f32 / 60.0f32, cur_tick)
+					}
+				}
+			}
+		}
+	}
+	out.response_json
+}
+
+priv fn serve_inspect_stdio(mut w: pong_sim.World, mut cur_tick: u64, abox: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+	let queued = input.InputFrame.empty(0u64)
+	let buf = std.bytes.Bytes.with_capacity(1024u64)
+	while true {
+		let got = std.sys.Stdio.read_in(mut buf)?
+		while true {
+			let v = buf.view_of()
+			let nl_pos: i64 = -1i64
+			for k in 0u64..v.len() {
+				if v[k] == 10u8 {
+					nl_pos = k.to_i64()
+					break
+				}
+			}
+			if nl_pos < 0i64 { break }
+			let nl = nl_pos.to_u64()
+			let line_bytes = std.bytes.Bytes.with_capacity(nl)
+			for k in 0u64..nl {
+				if v[k] != 13u8 { line_bytes.push_byte(v[k]) }
+			}
+			let rem = std.bytes.Bytes.with_capacity(v.len() - nl - 1u64)
+			for k in (nl + 1u64)..v.len() { rem.push_byte(v[k]) }
+			buf = rem
+
+			let line_opt: Option<str> = try { Option.Some(line_bytes.to_str()?) } catch { std.Malformed { .. } => Option.None }
+			let trimmed = match line_opt { .Some(s) => s.trim(), .None => "" }
+			if !trimmed.is_empty() {
+				let resp = pong_native.handle_inspect_line(mut w, mut cur_tick, mut queued, abox, trimmed)
+				std.sys.Stdio.write_out("${resp}\n")?
+			}
+		}
+		if got == 0u64 { break }
+	}
+	if buf.len() > 0u64 {
+		let tail_opt: Option<str> = try { Option.Some(buf.to_str()?) } catch { std.Malformed { .. } => Option.None }
+		let trimmed = match tail_opt { .Some(s) => s.trim(), .None => "" }
+		if !trimmed.is_empty() {
+			let resp = pong_native.handle_inspect_line(mut w, mut cur_tick, mut queued, abox, trimmed)
+			std.sys.Stdio.write_out("${resp}\n")?
+		}
+	}
+}
+
 pub fn pong_native.main() -> u8 {
 	provide { std.sys.Host } {
 		provide { gpu_native.NativeShim } {
@@ -84,20 +161,7 @@ pub fn pong_native.main() -> u8 {
 					let abox = audio_api.sim_state_new()
 					defer audio_api.sim_state_drop(abox)
 					let tick: u64 = 0u64
-					let queued = input.InputFrame.empty(0u64)
-					agent_native.serve_stdio(mut w, mut tick) { mut world, move ctrl, mut cur_tick =>
-						match ctrl {
-							agent.ControlAction.InjectInput { frame } => { queued = frame }
-							agent.ControlAction.Step { ticks } => {
-								provide { ecs.IntegrateKern.Serial, audio_api.Audio.Sim(abox) } {
-									for _ in 0..ticks {
-										cur_tick += 1u64
-										pong_sim.step_tick(mut world, queued.clone(), 1.0f32 / 60.0f32, cur_tick)
-									}
-								}
-							}
-						}
-					}?
+					serve_inspect_stdio(mut w, mut tick, abox)?
 					true
 				} else {
 					std.sys.Stdio.write_out("usage: pong_native <render-2d OUT|render-3d OUT|tui|tui-gpu|editor-demo|inspect>\n")?
@@ -116,4 +180,24 @@ pub fn pong_native.main() -> u8 {
 			if ok { 0u8 } else { 1u8 }
 		}
 	}
+}
+
+test "regression S7-28: pong_native inspect caps sim.step ticks and returns error immediately" {
+	let w = pong_sim.new_world()
+	let abox = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(abox)
+	let tick: u64 = 0u64
+	let queued = input.InputFrame.empty(0u64)
+	let huge_req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"sim.step\",\"params_json\":\"{\\\"ticks\\\":18446744073709551615}\"}"
+	let resp_json = pong_native.handle_inspect_line(mut w, mut tick, mut queued, abox, huge_req)
+	let resp = std.json.decode<agent.RpcResponse>(resp_json)?
+	assert(!resp.ok)
+	assert(resp.error == "bad_params")
+	assert(tick == 0u64)
+
+	// Valid step count within cap succeeds
+	let ok_req = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"sim.step\",\"params_json\":\"{\\\"ticks\\\":5}\"}"
+	let ok_json = pong_native.handle_inspect_line(mut w, mut tick, mut queued, abox, ok_req)
+	let ok_resp = std.json.decode<agent.RpcResponse>(ok_json)?
+	assert(ok_resp.ok && tick == 5u64)
 }

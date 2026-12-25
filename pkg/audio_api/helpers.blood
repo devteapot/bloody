@@ -47,6 +47,9 @@ pub fn audio_api.VoiceQueue.advance(mut q: audio_api.VoiceQueue, ended: [u32]) n
 			q.active_voice = 0u32
 		}
 	}
+	if q.active_voice != 0u32 && !audio_api.Audio.voice_is_playing(q.active_voice) {
+		q.active_voice = 0u32
+	}
 	if q.active_voice == 0u32 {
 		voice_queue_start_next(mut q)
 	}
@@ -133,12 +136,16 @@ pub fn audio_api.BusDucker.new(priority_bus: u32, attack_sec: f32, release_sec: 
 }
 
 /// Adds a target bus, or replaces its gains when it is already a target. The next `tick` applies
-/// the gains. Returns false for the priority bus, which cannot duck itself.
+/// the gains. Returns false for the priority bus, which cannot duck itself, or for non-finite gains.
 pub fn audio_api.BusDucker.set_target(mut d: audio_api.BusDucker, bus: u32, base_gain: f32, ducked_gain: f32) -> bool {
-	if bus == d.priority_bus {
+	if bus == d.priority_bus || !std.f32.is_finite(base_gain) || !std.f32.is_finite(ducked_gain) {
 		return false
 	}
-	let target = audio_api.DuckTarget { bus: bus, base_gain: base_gain, ducked_gain: ducked_gain }
+	let target = audio_api.DuckTarget {
+		bus: bus,
+		base_gain: std.f32.clamp(base_gain, 0.0f32, 2.0f32),
+		ducked_gain: std.f32.clamp(ducked_gain, 0.0f32, 2.0f32),
+	}
 	d.gains_changed = true
 	for i in 0..d.targets.len() {
 		if d.targets[i].bus == bus {
@@ -151,16 +158,31 @@ pub fn audio_api.BusDucker.set_target(mut d: audio_api.BusDucker, bus: u32, base
 }
 
 pub fn audio_api.BusDucker.tick(mut d: audio_api.BusDucker, dt_sec: f32, priority_active: bool) needs { audio_api.Audio } {
+	if !std.f32.is_finite(d.level) {
+		d.level = 0.0f32
+	}
+	if !std.f32.is_finite(dt_sec) {
+		return ()
+	}
 	let goal = if priority_active { 1.0f32 } else { 0.0f32 }
 	let ramp_sec = if priority_active { d.attack_sec } else { d.release_sec }
+	if !std.f32.is_finite(ramp_sec) {
+		return ()
+	}
 	let dt = if dt_sec > 0.0f32 { dt_sec } else { 0.0f32 }
 	let step = if ramp_sec > 0.0f32 { dt / ramp_sec } else { 1.0f32 }
+	if !std.f32.is_finite(step) {
+		return ()
+	}
 	let next = if d.level < goal {
 		if d.level + step >= goal { goal } else { d.level + step }
 	} else if d.level - step <= goal {
 		goal
 	} else {
 		d.level - step
+	}
+	if !std.f32.is_finite(next) {
+		return ()
 	}
 	if next == d.level && !d.gains_changed {
 		return ()
@@ -169,8 +191,13 @@ pub fn audio_api.BusDucker.tick(mut d: audio_api.BusDucker, dt_sec: f32, priorit
 	d.gains_changed = false
 	for i in 0..d.targets.len() {
 		let t = d.targets[i]
+		if !std.f32.is_finite(t.base_gain) || !std.f32.is_finite(t.ducked_gain) {
+			continue
+		}
 		let gain = if next >= 1.0f32 { t.ducked_gain } else { t.base_gain + (t.ducked_gain - t.base_gain) * next }
-		audio_api.Audio.set_bus_gain(t.bus, gain)
+		if std.f32.is_finite(gain) {
+			audio_api.Audio.set_bus_gain(t.bus, gain)
+		}
 	}
 }
 
@@ -298,5 +325,57 @@ test "bus ducker ramps target buses, restores the base gain exactly, and is idle
 		assert(d.set_target(audio_api.BUS_MUSIC, 0.4f32, 0.1f32))
 		d.tick(0.016f32, false)
 		assert(test_bus_gain(box_id, 1u64) == 0.4f32 && d.targets.len() == 2u64)
+	}
+}
+
+test "regression S7-30: VoiceQueue advances even if its ended id was evicted from ring" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+	provide { audio_api.Audio.Sim(box_id) } {
+		let samples: Vec<f32> = [0.2f32, -0.2f32]
+		let c1 = audio_api.Audio.upload_clip(samples.view_of(), 48000u32, 1u16)
+		let c2 = audio_api.Audio.upload_clip(samples.view_of(), 48000u32, 1u16)
+		let q = audio_api.VoiceQueue.new()
+		q.enqueue_clip(c1)
+		q.enqueue_clip(c2)
+		let _ = q.tick()
+		assert(q.is_playing() && q.pending_count() == 1u64)
+		let first = q.active_voice
+
+		// End the first voice, then end 1100 other voices so `first` is evicted from the 1024-entry ring
+		let pcm: Vec<f32> = Vec.with_capacity<f32>(256u64)
+		for _ in 0u64..256u64 { pcm.push(0.0f32) }
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 256u64))
+		for _ in 0u32..1100u32 {
+			let _ = audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				duration_sec: 0.0001f32,
+			})
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 32u64))
+		}
+		assert(!audio_api.Audio.voice_is_playing(first))
+		let _ = q.tick()
+		assert(q.is_playing() && q.active_voice != first && q.pending_count() == 0u64)
+	}
+}
+
+test "regression S7-39: BusDucker ignores non-finite steps and rejects NaN targets" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+	provide { audio_api.Audio.Sim(box_id) } {
+		let nan = 0.0f32 / 0.0f32
+		let inf = 1.0f32 / 0.0f32
+		let d = audio_api.BusDucker.new(audio_api.BUS_VOICE, inf, 0.2f32)
+		assert(!d.set_target(audio_api.BUS_MUSIC, nan, 0.2f32))
+		assert(!d.set_target(audio_api.BUS_MUSIC, 0.8f32, nan))
+		assert(d.set_target(audio_api.BUS_MUSIC, 0.8f32, 0.2f32))
+
+		d.tick(inf, true)
+		assert(std.f32.is_finite(d.level))
+		for _ in 0u32..10u32 {
+			d.tick(0.05f32, false)
+		}
+		assert(std.f32.is_finite(d.level) && std.f32.is_finite(test_bus_gain(box_id, 1u64)))
+		assert(std.f32.abs(test_bus_gain(box_id, 1u64) - 0.8f32) < 0.001f32)
 	}
 }

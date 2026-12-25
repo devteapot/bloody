@@ -43,6 +43,58 @@ pub struct audio_plugin.AudioListener3D {
 	pub speed_of_sound: f32 = 343.0f32
 }
 
+/// Tracks active spatial voices per entity so removed sources and clip changes stop old voices.
+@derive(Copy, std.Eq, std.Show)
+pub struct audio_plugin.SpatialVoiceEntry {
+	pub entity: ecs.Entity
+	pub voice_id: u32
+	pub clip_id: u32
+}
+
+pub struct audio_plugin.SpatialAudioState {
+	pub voices: Vec<audio_plugin.SpatialVoiceEntry> = []
+}
+
+pub fn audio_plugin.SpatialAudioState.new() -> audio_plugin.SpatialAudioState {
+	audio_plugin.SpatialAudioState { voices: [] }
+}
+
+priv fn safe_dir_and_dist_f64(
+	dx: f64,
+	dy: f64,
+	dz: f64,
+) -> Option<(f64, f64, f64, f64)> {
+	if !std.f64.is_finite(dx) || !std.f64.is_finite(dy) || !std.f64.is_finite(dz) {
+		return .None
+	}
+	let ax = if dx < 0.0 { -dx } else { dx }
+	let ay = if dy < 0.0 { -dy } else { dy }
+	let az = if dz < 0.0 { -dz } else { dz }
+	let m = if ax >= ay && ax >= az { ax } else if ay >= az { ay } else { az }
+	if m <= 0.0 {
+		return .Some((0.0, 0.0, 0.0, 0.0))
+	}
+	let sx = dx / m
+	let sy = dy / m
+	let sz = dz / m
+	let s_len = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+	if !std.f64.is_finite(s_len) || s_len <= 0.0 {
+		return .None
+	}
+	let dist = m * s_len
+	.Some((sx / s_len, sy / s_len, sz / s_len, dist))
+}
+
+priv fn safe_norm_vec3_f64(v: spatial.Vec3) -> Option<(f64, f64, f64)> {
+	let .Some((nx, ny, nz, len)) = safe_dir_and_dist_f64(v.x.to_f64(), v.y.to_f64(), v.z.to_f64()) else {
+		return .None
+	}
+	if len <= 1.0e-12 {
+		return .None
+	}
+	.Some((nx, ny, nz))
+}
+
 /// Computes `(attenuation_gain, stereo_pan)` for a 3D sound source relative to a listener.
 pub fn audio_plugin.compute_spatial_3d(
 	listener_pos: spatial.WorldPos,
@@ -51,26 +103,33 @@ pub fn audio_plugin.compute_spatial_3d(
 	ref_dist: f32,
 	max_dist: f32,
 ) -> (f32, f32) {
-	let rel = source_pos.to_camera_relative(listener_pos)
-	let dist = rel.len()
-	let r_ref = if ref_dist < 0.001f32 { 0.001f32 } else { ref_dist }
-	let r_max = if max_dist <= r_ref { r_ref + 1.0f32 } else { max_dist }
+	let dx = source_pos.x - listener_pos.x
+	let dy = source_pos.y - listener_pos.y
+	let dz = source_pos.z - listener_pos.z
+	let .Some((dir_x, dir_y, dir_z, dist64)) = safe_dir_and_dist_f64(dx, dy, dz) else {
+		return (0.0f32, 0.0f32)
+	}
+	let r_ref = if !std.f32.is_finite(ref_dist) || ref_dist < 0.001f32 { 0.001f32 } else { ref_dist }
+	let r_max = if !std.f32.is_finite(max_dist) || max_dist <= r_ref { r_ref + 1.0f32 } else { max_dist }
 
-	let gain = if dist <= r_ref {
+	let gain = if dist64 <= r_ref.to_f64() {
 		1.0f32
-	} else if dist >= r_max {
+	} else if dist64 >= r_max.to_f64() || !std.f64.is_finite(dist64) {
 		0.0f32
 	} else {
+		let dist = dist64.to_f32()
 		let t = (dist - r_ref) / (r_max - r_ref)
-		std.f32.clamp((r_ref / dist) * (1.0f32 - t), 0.0f32, 1.0f32)
+		let g = (r_ref / dist) * (1.0f32 - t)
+		if std.f32.is_finite(g) { std.f32.clamp(g, 0.0f32, 1.0f32) } else { 0.0f32 }
 	}
 
-	let pan = if dist <= 0.0001f32 {
+	let pan = if dist64 <= 0.0001 {
 		0.0f32
+	} else if safe_norm_vec3_f64(listener_right) is .Some((rx, ry, rz)) {
+		let dot = (dir_x * rx + dir_y * ry + dir_z * rz).to_f32()
+		if std.f32.is_finite(dot) { std.f32.clamp(dot, -1.0f32, 1.0f32) } else { 0.0f32 }
 	} else {
-		let dir = rel.scale(1.0f32 / dist)
-		let right_n = listener_right.normalize()
-		std.f32.clamp(dir.dot(right_n), -1.0f32, 1.0f32)
+		0.0f32
 	}
 
 	(gain, pan)
@@ -91,72 +150,164 @@ pub fn audio_plugin.compute_spatial_3d_ex(
 	doppler_factor: f32,
 	speed_of_sound: f32,
 ) -> (f32, f32, f32) {
-	let rel = source_pos.to_camera_relative(listener_pos)
-	let dist = rel.len()
-	let r_ref = if ref_dist < 0.001f32 { 0.001f32 } else { ref_dist }
-	let r_max = if max_dist <= r_ref { r_ref + 1.0f32 } else { max_dist }
-	let rf = if rolloff_factor < 0.0f32 { 0.0f32 } else { rolloff_factor }
+	let dx = source_pos.x - listener_pos.x
+	let dy = source_pos.y - listener_pos.y
+	let dz = source_pos.z - listener_pos.z
+	let .Some((dir_x, dir_y, dir_z, dist64)) = safe_dir_and_dist_f64(dx, dy, dz) else {
+		return (0.0f32, 0.0f32, 1.0f32)
+	}
+	let r_ref = if !std.f32.is_finite(ref_dist) || ref_dist < 0.001f32 { 0.001f32 } else { ref_dist }
+	let r_max = if !std.f32.is_finite(max_dist) || max_dist <= r_ref { r_ref + 1.0f32 } else { max_dist }
+	let rf = if !std.f32.is_finite(rolloff_factor) || rolloff_factor < 0.0f32 { 0.0f32 } else { rolloff_factor }
 
-	let gain = if dist <= r_ref {
+	let gain = if dist64 <= r_ref.to_f64() {
 		1.0f32
-	} else if dist >= r_max {
+	} else if dist64 >= r_max.to_f64() || !std.f64.is_finite(dist64) {
 		0.0f32
 	} else if rolloff_mode == audio_plugin.ROLLOFF_LINEAR {
-		let t = (dist - r_ref) / (r_max - r_ref)
-		std.f32.clamp(1.0f32 - rf * t, 0.0f32, 1.0f32)
+		let t = ((dist64 - r_ref.to_f64()) / (r_max.to_f64() - r_ref.to_f64())).to_f32()
+		let g = 1.0f32 - rf * t
+		if std.f32.is_finite(g) { std.f32.clamp(g, 0.0f32, 1.0f32) } else { 0.0f32 }
 	} else if rolloff_mode == audio_plugin.ROLLOFF_EXPONENTIAL {
-		let norm_d = (dist - r_ref) / r_ref
-		std.f32.clamp(std.f32.exp(-rf * norm_d), 0.0f32, 1.0f32)
+		let norm_d = ((dist64 - r_ref.to_f64()) / r_ref.to_f64()).to_f32()
+		let g = std.f32.exp(-rf * norm_d)
+		if std.f32.is_finite(g) { std.f32.clamp(g, 0.0f32, 1.0f32) } else { 0.0f32 }
 	} else {
-		let denom = r_ref + rf * (dist - r_ref)
-		if denom <= 0.0001f32 { 1.0f32 } else { std.f32.clamp(r_ref / denom, 0.0f32, 1.0f32) }
+		let denom = r_ref.to_f64() + rf.to_f64() * (dist64 - r_ref.to_f64())
+		if !std.f64.is_finite(denom) || denom <= 0.0001 {
+			1.0f32
+		} else {
+			let g = (r_ref.to_f64() / denom).to_f32()
+			if std.f32.is_finite(g) { std.f32.clamp(g, 0.0f32, 1.0f32) } else { 0.0f32 }
+		}
 	}
 
-	let pan = if dist <= 0.0001f32 {
+	let pan = if dist64 <= 0.0001 {
 		0.0f32
+	} else if safe_norm_vec3_f64(listener_right) is .Some((rx, ry, rz)) {
+		let dot = (dir_x * rx + dir_y * ry + dir_z * rz).to_f32()
+		if std.f32.is_finite(dot) { std.f32.clamp(dot, -1.0f32, 1.0f32) } else { 0.0f32 }
 	} else {
-		let dir = rel.scale(1.0f32 / dist)
-		let right_n = listener_right.normalize()
-		std.f32.clamp(dir.dot(right_n), -1.0f32, 1.0f32)
+		0.0f32
 	}
 
-	let c = if speed_of_sound < 1.0f32 { 343.0f32 } else { speed_of_sound }
-	let doppler = if dist <= 0.0001f32 || doppler_factor <= 0.0f32 {
+	let c = if !std.f32.is_finite(speed_of_sound) || !(speed_of_sound >= 1.0f32) { 343.0f32 } else { speed_of_sound }
+	let vel_ok = std.f32.is_finite(listener_vel.x) && std.f32.is_finite(listener_vel.y) && std.f32.is_finite(listener_vel.z)
+		&& std.f32.is_finite(source_vel.x) && std.f32.is_finite(source_vel.y) && std.f32.is_finite(source_vel.z)
+	let doppler = if dist64 <= 0.0001 || !std.f32.is_finite(doppler_factor) || !(doppler_factor > 0.0f32) || !vel_ok {
 		1.0f32
 	} else {
-		let dir = rel.scale(1.0f32 / dist)
-		let max_v = c * 0.9f32
-		let v_l = std.f32.clamp(listener_vel.dot(dir), -max_v, max_v)
-		let v_s = std.f32.clamp(source_vel.dot(dir), -max_v, max_v)
-		let df = std.f32.clamp(doppler_factor, 0.0f32, 4.0f32)
-		let num = c + df * v_l
-		let den = c + df * v_s
-		if den <= 0.01f32 { 4.0f32 } else { std.f32.clamp(num / den, 0.25f32, 4.0f32) }
+		let max_v = c.to_f64() * 0.9
+		let vl_dot = listener_vel.x.to_f64() * dir_x + listener_vel.y.to_f64() * dir_y + listener_vel.z.to_f64() * dir_z
+		let vs_dot = source_vel.x.to_f64() * dir_x + source_vel.y.to_f64() * dir_y + source_vel.z.to_f64() * dir_z
+		let v_l = if vl_dot < -max_v { -max_v } else if vl_dot > max_v { max_v } else { vl_dot }
+		let v_s = if vs_dot < -max_v { -max_v } else if vs_dot > max_v { max_v } else { vs_dot }
+		let df = std.f32.clamp(doppler_factor, 0.0f32, 4.0f32).to_f64()
+		let num = c.to_f64() + df * v_l
+		let den = c.to_f64() + df * v_s
+		if !std.f64.is_finite(num) || !std.f64.is_finite(den) {
+			1.0f32
+		} else if den <= 0.01 {
+			4.0f32
+		} else {
+			let ratio = (num / den).to_f32()
+			if std.f32.is_finite(ratio) { std.f32.clamp(ratio, 0.25f32, 4.0f32) } else { 1.0f32 }
+		}
 	}
 
 	(gain, pan, doppler)
 }
 
+priv fn spatial_state_find(state: audio_plugin.SpatialAudioState, ent: ecs.Entity) -> Option<u64> {
+	for i in 0..state.voices.len() {
+		if state.voices[i].entity == ent {
+			return .Some(i)
+		}
+	}
+	.None
+}
+
+priv fn spatial_state_set(mut state: audio_plugin.SpatialAudioState, ent: ecs.Entity, voice_id: u32, clip_id: u32) {
+	if spatial_state_find(state, ent) is .Some(idx) {
+		state.voices[idx] = audio_plugin.SpatialVoiceEntry {
+			entity: ent,
+			voice_id: voice_id,
+			clip_id: clip_id,
+		}
+	} else {
+		state.voices.push(audio_plugin.SpatialVoiceEntry {
+			entity: ent,
+			voice_id: voice_id,
+			clip_id: clip_id,
+		})
+	}
+}
+
+priv fn spatial_state_remove(mut state: audio_plugin.SpatialAudioState, ent: ecs.Entity) {
+	if spatial_state_find(state, ent) is .Some(idx) {
+		ecs.vec_swap_remove_drop(mut state.voices, idx)
+	}
+}
+
 /// Steps all 3D spatial audio sources in `sources` relative to `listener`, auto-starting
-/// inactive voices when `clip_id != 0` and updating live gain, pan, and Doppler pitch.
+/// inactive voices when `clip_id != 0`, restarting stolen looping voices, stopping voices
+/// for removed sources or changed clips, and updating live gain, pan, and Doppler pitch.
 pub fn audio_plugin.step_spatial_audio(
 	mut sources: audio_plugin.AudioSource3D.Columns,
 	listener: audio_plugin.AudioListener3D,
+	mut state: audio_plugin.SpatialAudioState,
 ) needs { audio_api.Audio } {
+	// Stop voices whose source entity was removed from `sources`.
+	let ti: u64 = 0u64
+	while ti < state.voices.len() {
+		let entry = state.voices[ti]
+		if sources.row_of(entry.entity).is_none() {
+			if entry.voice_id != 0u32 {
+				audio_api.Audio.stop(audio_api.VoiceId { id: entry.voice_id })
+			}
+			ecs.vec_swap_remove_drop(mut state.voices, ti)
+		} else {
+			ti += 1u64
+		}
+	}
+
+	let listener_ok = std.f64.is_finite(listener.px) && std.f64.is_finite(listener.py) && std.f64.is_finite(listener.pz)
 	let lpos = spatial.WorldPos.new(listener.px, listener.py, listener.pz)
 	let lvel = spatial.Vec3.new(listener.vx, listener.vy, listener.vz)
 	let lright = spatial.Vec3.new(listener.right_x, listener.right_y, listener.right_z)
 	let sos = listener.speed_of_sound
 
 	for i in 0..sources.len() {
+		let ent = sources.entities[i]
+		let tracked_idx = spatial_state_find(state, ent)
+		let tracked_clip = match tracked_idx {
+			.Some(idx) => state.voices[idx].clip_id,
+			.None => sources.clip_id[i],
+		}
 		if !sources.active[i] {
 			let vid = sources.voice_id[i]
 			if vid != 0u32 {
 				audio_api.Audio.stop(audio_api.VoiceId { id: vid })
 				sources.voice_id[i] = 0u32
 			}
+			spatial_state_remove(mut state, ent)
 			continue
 		}
+
+		let src_ok = listener_ok
+			&& std.f64.is_finite(sources.px[i]) && std.f64.is_finite(sources.py[i]) && std.f64.is_finite(sources.pz[i])
+			&& std.f32.is_finite(sources.vx[i]) && std.f32.is_finite(sources.vy[i]) && std.f32.is_finite(sources.vz[i])
+			&& std.f32.is_finite(sources.gain[i]) && std.f32.is_finite(sources.pitch[i])
+		if !src_ok {
+			let vid = sources.voice_id[i]
+			if vid != 0u32 {
+				audio_api.Audio.stop(audio_api.VoiceId { id: vid })
+				sources.voice_id[i] = 0u32
+			}
+			spatial_state_remove(mut state, ent)
+			continue
+		}
+
 		let spos = spatial.WorldPos.new(sources.px[i], sources.py[i], sources.pz[i])
 		let svel = spatial.Vec3.new(sources.vx[i], sources.vy[i], sources.vz[i])
 		let (atten, pan, doppler) = audio_plugin.compute_spatial_3d_ex(
@@ -172,25 +323,58 @@ pub fn audio_plugin.step_spatial_audio(
 			sources.doppler_factor[i],
 			sos,
 		)
-		let eff_gain = sources.gain[i] * atten
-		let eff_pitch = std.f32.clamp(sources.pitch[i] * doppler, 0.05f32, 4.0f32)
+		let raw_gain = sources.gain[i] * atten
+		let raw_pitch = sources.pitch[i] * doppler
+		if !std.f32.is_finite(raw_gain) || !std.f32.is_finite(pan) || !std.f32.is_finite(raw_pitch) {
+			let vid = sources.voice_id[i]
+			if vid != 0u32 {
+				audio_api.Audio.stop(audio_api.VoiceId { id: vid })
+				sources.voice_id[i] = 0u32
+			}
+			spatial_state_remove(mut state, ent)
+			continue
+		}
+		let eff_gain = std.f32.clamp(raw_gain, 0.0f32, 4.0f32)
+		let eff_pan = std.f32.clamp(pan, -1.0f32, 1.0f32)
+		let eff_pitch = std.f32.clamp(raw_pitch, 0.05f32, 4.0f32)
 
 		let vid = sources.voice_id[i]
+		let cid = sources.clip_id[i]
+		if vid != 0u32 {
+			if !audio_api.Audio.voice_is_playing(vid) {
+				sources.voice_id[i] = 0u32
+				spatial_state_remove(mut state, ent)
+				vid = 0u32
+				if !sources.looping[i] {
+					sources.active[i] = false
+					continue
+				}
+			} else if tracked_clip != cid {
+				audio_api.Audio.stop(audio_api.VoiceId { id: vid })
+				sources.voice_id[i] = 0u32
+				spatial_state_remove(mut state, ent)
+				vid = 0u32
+			}
+		}
+
 		if vid == 0u32 {
-			let cid = sources.clip_id[i]
 			if cid != 0u32 {
 				let started = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
 					clip_id: cid,
 					gain: eff_gain,
-					pan: pan,
+					pan: eff_pan,
 					pitch: eff_pitch,
 					bus: sources.bus[i],
 					looping: sources.looping[i],
 				})
 				sources.voice_id[i] = started
+				if started != 0u32 {
+					spatial_state_set(mut state, ent, started, cid)
+				}
 			}
 		} else {
-			audio_api.Audio.set_voice_params(vid, eff_gain, pan, eff_pitch)
+			audio_api.Audio.set_voice_params(vid, eff_gain, eff_pan, eff_pitch)
+			spatial_state_set(mut state, ent, vid, cid)
 		}
 	}
 }
@@ -250,12 +434,129 @@ test "audio_plugin rolloff modes, Doppler shift, and step_spatial_audio voice up
 			looping: true,
 		}, 1u64)
 		let listener = audio_plugin.AudioListener3D { px: 0.0, py: 0.0, pz: 0.0 }
-		audio_plugin.step_spatial_audio(mut sources, listener)
+		let state = audio_plugin.SpatialAudioState.new()
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
 		assert(sources.voice_id[0] > 0u32)
 		assert(audio_api.Audio.voice_is_playing(sources.voice_id[0]))
 		sources.px[0] = -5.0
-		audio_plugin.step_spatial_audio(mut sources, listener)
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
 		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
 		assert(std.f32.abs(pcm[0]) > std.f32.abs(pcm[1]) * 3.0f32)
+	}
+}
+
+test "regression S7-12 and S7-13: NaN speed_of_sound, non-finite sources, and 3e38 coords stay finite" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+	provide { audio_api.Audio.Sim(box_id) } {
+		let nan = 0.0f32 / 0.0f32
+		let inf = 1.0f32 / 0.0f32
+		audio_api.Audio.set_bus_effect(audio_api.BUS_SFX, audio_api.DspEffect.LowPass { cutoff_hz: 4000.0f32 })
+		let tone: Vec<f32> = Vec.with_capacity<f32>(256u64)
+		for _ in 0u64..256u64 { tone.push(0.5f32) }
+		let tid = audio_api.Audio.upload_clip(tone.view_of(), 48000u32, 1u16)
+
+		// S7-12: NaN speed_of_sound must not panic
+		let lpos = spatial.WorldPos { x: 0.0, y: 0.0, z: 0.0 }
+		let lvel = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		let lright = spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		let (g_nan, p_nan, dp_nan) = audio_plugin.compute_spatial_3d_ex(
+			lpos, lvel, lright,
+			spatial.WorldPos { x: 5.0, y: 0.0, z: 0.0 },
+			spatial.Vec3.new(-10.0f32, 0.0f32, 0.0f32),
+			1.0f32, 20.0f32, audio_plugin.ROLLOFF_INVERSE, 1.0f32, 1.0f32, nan,
+		)
+		assert(std.f32.is_finite(g_nan) && std.f32.is_finite(p_nan) && std.f32.is_finite(dp_nan))
+
+		// S7-13: huge positions near 3e38 must produce finite pan and gain
+		let (g_big, p_big, dp_big) = audio_plugin.compute_spatial_3d_ex(
+			spatial.WorldPos { x: -3.0e38, y: -3.0e38, z: 0.0 }, lvel, lright,
+			spatial.WorldPos { x: 3.0e38, y: 3.0e38, z: 3.0e38 }, lvel,
+			1.0f32, 100.0f32, audio_plugin.ROLLOFF_INVERSE, 1.0f32, 1.0f32, 343.0f32,
+		)
+		assert(std.f32.is_finite(g_big) && std.f32.is_finite(p_big) && std.f32.is_finite(dp_big))
+
+		// S7-12 + S7-13 in step_spatial_audio with NaN listener speed_of_sound and non-finite source fields
+		let ents = ecs.Entities.new()
+		let e_bad = ents.spawn()
+		let sources = audio_plugin.AudioSource3D.Columns.new()
+		sources.insert(e_bad, audio_plugin.AudioSource3D {
+			px: nan.to_f64(), py: 0.0, pz: inf.to_f64(),
+			vx: nan, vy: 0.0f32, vz: 0.0f32,
+			clip_id: tid, gain: nan, looping: true,
+		}, 1u64)
+		let listener = audio_plugin.AudioListener3D { speed_of_sound: nan }
+		let state = audio_plugin.SpatialAudioState.new()
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
+		let pcm: Vec<f32> = Vec.with_capacity<f32>(256u64)
+		for _ in 0u64..256u64 { pcm.push(0.0f32) }
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 256u64))
+		for i in 0u64..256u64 { assert(std.f32.is_finite(pcm[i])) }
+
+		// Recover source to valid fields and verify clean finite output
+		sources.px[0] = 2.0
+		sources.pz[0] = 0.0
+		sources.vx[0] = 0.0f32
+		sources.gain[0] = 0.8f32
+		listener.speed_of_sound = 343.0f32
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 256u64))
+		let peak = 0.0f32
+		for i in 0u64..256u64 {
+			assert(std.f32.is_finite(pcm[i]))
+			if std.f32.abs(pcm[i]) > peak { peak = std.f32.abs(pcm[i]) }
+		}
+		assert(peak > 0.05f32)
+	}
+}
+
+test "regression S7-23 and S7-24: stolen spatial voices restart, removed sources stop, clip change restarts" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+	provide { audio_api.Audio.Sim(box_id) } {
+		let tone1: Vec<f32> = Vec.with_capacity<f32>(128u64)
+		let tone2: Vec<f32> = Vec.with_capacity<f32>(128u64)
+		for _ in 0u64..128u64 {
+			tone1.push(0.5f32)
+			tone2.push(-0.5f32)
+		}
+		let c1 = audio_api.Audio.upload_clip(tone1.view_of(), 48000u32, 1u16)
+		let c2 = audio_api.Audio.upload_clip(tone2.view_of(), 48000u32, 1u16)
+
+		// S7-23: start 70 looping sources (> MAX_VOICES=64), deactivate 10, verify all 60 active play
+		let ents = ecs.Entities.new()
+		let sources = audio_plugin.AudioSource3D.Columns.new()
+		for i in 0u32..70u32 {
+			let e = ents.spawn()
+			sources.insert(e, audio_plugin.AudioSource3D {
+				px: 1.0 + i.to_f64() * 0.01,
+				clip_id: c1,
+				looping: true,
+			}, 1u64)
+		}
+		let listener = audio_plugin.AudioListener3D {}
+		let state = audio_plugin.SpatialAudioState.new()
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
+		assert(audio_api.Audio.active_voices() == audio_api.MAX_VOICES)
+
+		for i in 0u64..10u64 {
+			sources.active[i] = false
+		}
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
+		assert(audio_api.Audio.active_voices() == 60u64)
+
+		// S7-24: removing a live source stops its looping voice; changing clip_id switches the voice
+		let live_e = sources.entities[10]
+		let old_vid = sources.voice_id[10]
+		sources.clip_id[10] = c2
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
+		let new_vid = sources.voice_id[10]
+		assert(new_vid != old_vid && audio_api.Audio.voice_is_playing(new_vid) && !audio_api.Audio.voice_is_playing(old_vid))
+
+		let _ = sources.remove(live_e, 2u64)
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
+		assert(!audio_api.Audio.voice_is_playing(new_vid))
+		assert(audio_api.Audio.active_voices() == 59u64)
 	}
 }
