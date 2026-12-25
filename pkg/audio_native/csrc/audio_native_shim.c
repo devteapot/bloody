@@ -1162,11 +1162,6 @@ uint32_t ban_play_bus(uint64_t dev_h, uint32_t sound_id, float freq_hz, float ga
     return id;
 }
 
-uint32_t ban_play(uint64_t dev_h, uint32_t sound_id, float freq_hz, float gain, float pan, float duration_sec, uint32_t looping) {
-    uint32_t inferred_bus = sound_id >= 200u ? 1u : (sound_id >= 100u ? 2u : 0u);
-    return ban_play_bus(dev_h, sound_id, freq_hz, gain, pan, duration_sec, looping, inferred_bus);
-}
-
 uint32_t ban_upload_clip(uint64_t dev_h, const float *samples, size_t sample_len, uint32_t sample_rate, uint32_t channels) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d || !samples || sample_len == 0) return 0u;
