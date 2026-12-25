@@ -1,0 +1,152 @@
+namespace modeler_native;
+
+// Tables for the SDK: evaluated vertices, and texels of painted materials.
+
+@derive(std.Json)
+priv struct NodeVertices {
+	pub node: str
+	/// World rest positions in document units, three numbers per vertex.
+	pub positions: Vec<f32> = []
+	pub triangles: Vec<u32> = []
+}
+
+@derive(std.Json)
+priv struct VerticesResult {
+	pub nodes: Vec<NodeVertices> = []
+}
+
+priv fn cmd_vertices(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+	let usage = "usage: modeler_native vertices <model.json> --node ID [--node ID ...]"
+	let wanted: Vec<str> = []
+	let k = 2u64
+	while k < args.len() {
+		if args[k] != "--node" || k+1u64 >= args.len() { std.sys.Stdio.eprintln(usage); return 2u8 }
+		wanted.push(args[k+1u64].clone())
+		k += 2u64
+	}
+	if wanted.is_empty() { std.sys.Stdio.eprintln(usage); return 2u8 }
+	let .Some(doc) = load_document_file(args[1]) else { return 1u8 }
+	let sc = modeler.evaluate_document(doc)
+	let result = VerticesResult {}
+	for id in wanted {
+		let entry = NodeVertices { node: id.clone() }
+		for node in sc.nodes {
+			if node.id != id { continue }
+			let .Some(mid) = node.mesh_idx else { continue }
+			for p in sc.meshes[mid.to_u64()].source_positions {
+				let w = modeler.xform_point(node.world_mat,p)
+				entry.positions.push(w.x/sc.unit_scale)
+				entry.positions.push(w.y/sc.unit_scale)
+				entry.positions.push(w.z/sc.unit_scale)
+			}
+			for part in sc.meshes[mid.to_u64()].parts {
+				for k in part.mesh.indices { entry.triangles.push(part.source_vertex_ids[k.to_u64()]) }
+			}
+		}
+		if entry.positions.is_empty() { std.sys.Stdio.eprintln("No mesh on node ${id}"); return 1u8 }
+		result.nodes.push(move entry)
+	}
+	std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+	0u8
+}
+
+@derive(std.Json)
+priv struct AtlasEntry {
+	pub material: str
+	pub size: u32
+	pub layout: str
+	pub charts: u64
+	pub texels_per_m: f32
+	pub texels: u64
+	pub triangles: u64
+	pub vertices: u64
+	pub nodes: Vec<str>
+	pub node_vertices: Vec<u64>
+}
+
+@derive(std.Json)
+priv struct AtlasResult {
+	pub ok: bool = true
+	pub materials: Vec<AtlasEntry> = []
+}
+
+priv fn put_u32s(mut out: std.bytes.Bytes, values: Vec<u32>) { for v in values { out.push_u32_le(v) } }
+priv fn put_f32s(mut out: std.bytes.Bytes, values: Vec<f32>) { for v in values { out.push_u32_le(std.f32.to_bits(v)) } }
+priv fn put_vec3s(mut out: std.bytes.Bytes, values: Vec<spatial.Vec3>, scale: f32) {
+	for v in values {
+		for c in [v.x,v.y,v.z] { out.push_u32_le(std.f32.to_bits(c*scale)) }
+	}
+}
+
+/// Little-endian 32-bit arrays per material: texels, texel triangles, corner weights b and c, shade, triangle vertices,
+/// positions in document units, normals, vertex nodes and vertex sources.
+priv fn cmd_atlas(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+	let usage = "usage: modeler_native atlas <model.json> --out atlas.bin [--shade MATERIAL RAYS METRES ...]"
+	let path = ""
+	let names: Vec<str> = []
+	let specs: Vec<modeler.ShadeSpec> = []
+	let k = 2u64
+	while k < args.len() {
+		if k+1u64 >= args.len() { std.sys.Stdio.eprintln(usage); return 2u8 }
+		let value = args[k+1u64]
+		if args[k] == "--out" { path = value.clone() }
+		else if args[k] == "--shade" && k+3u64 < args.len() {
+			let .Some(n) = parse_u32_opt(args[k+2u64]) else { std.sys.Stdio.eprintln(usage); return 2u8 }
+			let .Some(d) = parse_f32_opt(args[k+3u64]) else { std.sys.Stdio.eprintln(usage); return 2u8 }
+			names.push(value.clone())
+			specs.push(modeler.ShadeSpec { rays: n, reach: d })
+			k += 2u64
+		} else { std.sys.Stdio.eprintln(usage); return 2u8 }
+		k += 2u64
+	}
+	if path.is_empty() { std.sys.Stdio.eprintln(usage); return 2u8 }
+	let .Some(doc) = load_document_file(args[1]) else { return 1u8 }
+	let sc = modeler.evaluate_document(doc)
+	let failed = false
+	for issue in sc.issues {
+		if issue.passed { continue }
+		std.sys.Stdio.eprintln("${issue.name}: ${issue.detail}")
+		failed = true
+	}
+	if failed { return 1u8 }
+	let b = sc.scene_bounds
+	let normal_reach = (std.f64.sqrt((b.max_x-b.min_x)*(b.max_x-b.min_x)+(b.max_y-b.min_y)*(b.max_y-b.min_y)+(b.max_z-b.min_z)*(b.max_z-b.min_z))*0.12).to_f32()
+	let shades: Vec<modeler.ShadeSpec> = []
+	for m in sc.materials {
+		let shade = modeler.ShadeSpec {}
+		for s in 0..names.len() { if names[s] == m.name { shade = specs[s] } }
+		if shade.reach <= 0.0f32 { shade.reach = normal_reach }
+		shades.push(shade)
+	}
+	let tables = modeler.paint_tables(sc,shades.view_of())
+	let result = AtlasResult {}
+	let out = std.bytes.Bytes.new()
+	for i in 0..sc.materials.len() {
+		let .Some(t) = tables[i] else {
+			if sc.materials[i].paint.is_some() {
+				std.sys.Stdio.eprintln("No visible mesh uses painted material ${sc.materials[i].name}")
+				return 1u8
+			}
+			continue
+		}
+		result.materials.push(AtlasEntry {
+			material: t.material.clone(), size: t.size, layout: t.layout.clone(), charts: t.charts, texels_per_m: t.density,
+			texels: t.texels.len(), triangles: t.tris.len()/3u64, vertices: t.positions.len(),
+			nodes: t.node_ids.clone(), node_vertices: t.node_sources.clone(),
+		})
+		put_u32s(mut out,t.texels)
+		put_u32s(mut out,t.texel_tris)
+		put_f32s(mut out,t.weight_b)
+		put_f32s(mut out,t.weight_c)
+		put_f32s(mut out,t.shade)
+		put_u32s(mut out,t.tris)
+		put_vec3s(mut out,t.positions,1.0f32/sc.unit_scale)
+		put_vec3s(mut out,t.normals,1.0f32)
+		put_u32s(mut out,t.vertex_nodes)
+		put_u32s(mut out,t.vertex_sources)
+	}
+	ensure_parent_dir(path)?
+	std.sys.Fs.write(path,std.bytes.Bytes.into_vec(move out))?
+	std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
+	0u8
+}

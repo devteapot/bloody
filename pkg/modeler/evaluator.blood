@@ -77,13 +77,14 @@ pub struct modeler.EvaluatedNode {
 @derive(std.Show)
 pub struct modeler.EvaluatedMesh {
 	pub parts: Vec<modeler.MeshPart> = []
-	pub source_vertex_count: u64 = 0u64
+	/// Vertices after the modifiers and before splits at sharp edges, material borders and paint charts.
+	pub source_positions: Vec<spatial.Vec3> = []
 }
 
 priv fn evaluate_mesh(em: modeler.EditableMesh, smooth_deg: f32) -> modeler.EvaluatedMesh {
 	modeler.EvaluatedMesh {
 		parts: modeler.evaluate_to_mesh_parts(em,smooth_deg),
-		source_vertex_count: em.positions.len(),
+		source_positions: em.positions.clone(),
 	}
 }
 
@@ -119,6 +120,8 @@ pub struct modeler.EvaluatedScene {
 	pub units: str = "m"
 	pub unit_scale: f32
 	pub materials: Vec<modeler.ModelMaterial> = []
+	/// One entry per material. Unpainted materials have none.
+	pub pictures: Vec<Option<modeler.Picture>> = []
 	pub meshes: Vec<modeler.EvaluatedMesh> = []
 	pub mesh_names: Vec<str> = []
 	pub nodes: Vec<modeler.EvaluatedNode> = []
@@ -548,7 +551,11 @@ priv fn evaluate_scene(doc: modeler.ModelDocument, geometry: bool) -> modeler.Ev
 	// Resolve authored transforms first. All bindings use this same rest snapshot.
 	let issues: Vec<modeler.AuditCheck> = []
 	let has_binding = false
+	let seen = Set.new<str>()
 	for i in 0..node_count {
+		if !seen.insert(eval_nodes[i].id.clone()) {
+			issues.push(modeler.rig_error("duplicate_id", "Duplicate node id ${eval_nodes[i].id}"))
+		}
 		if !eval_nodes[i].bind_bone.is_empty() { has_binding = true }
 		if doc.nodes[i].parent == eval_nodes[i].id {
 			issues.push(modeler.rig_error("parent_cycle", "Node ${eval_nodes[i].id} is its own parent"))
@@ -605,6 +612,8 @@ priv fn evaluate_scene(doc: modeler.ModelDocument, geometry: bool) -> modeler.Ev
 	}
 	if has_binding { propagate_world(mut eval_nodes, mut issues) }
 
+	let pictures = evaluate_pictures(mut meshes,eval_nodes,mut materials,mut issues)
+
 	// 7. Compute exact world-space AABBs and total counts
 	let has_bounds = false
 	let scene_bounds = spatial.Aabb3D {
@@ -637,6 +646,7 @@ priv fn evaluate_scene(doc: modeler.ModelDocument, geometry: bool) -> modeler.Ev
 		units: doc.units.clone(),
 		unit_scale: unit_scale,
 		materials: materials,
+		pictures: move pictures,
 		meshes: meshes,
 		mesh_names: mesh_names,
 		nodes: eval_nodes,
@@ -737,10 +747,22 @@ priv fn export_clip(rig: modeler.EvaluatedRig, source: anim.AnimClip) -> anim.An
 pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig) -> assets.GltfSceneData {
 	// 1. Convert materials (glTF 2.0 expects linear RGB baseColorFactor and [0,1] emissiveFactor
 	//    with KHR_materials_emissive_strength and KHR_materials_clearcoat extensions)
+	let textures: Vec<assets.GltfTexture> = []
+	let images: Vec<assets.GltfImage> = []
 	let gltf_mats: Vec<assets.GltfMaterial> = Vec.with_capacity<assets.GltfMaterial>(sc.materials.len())
 	for i in 0u64..sc.materials.len() {
 		let m = sc.materials[i]
 		let lin_base = modeler.hex_to_linear(m.base_hex)
+		let base_texture: Option<u32> = .None
+		if sc.pictures[i] is .Some(picture) {
+			if picture.image.is_some() {
+				// The picture holds the full colour.
+				lin_base = spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32)
+				base_texture = .Some(textures.len().to_u32())
+				textures.push(assets.GltfTexture { name: m.name.clone(), source: .Some(images.len().to_u32()) })
+				images.push(assets.GltfImage { name: m.name.clone(), mime_type: "image/png", data: picture.png.clone() })
+			}
+		}
 		let raw_em = modeler.hex_to_linear(m.emissive_hex)
 		let has_em = m.emissive_strength > 0.0f32 && (raw_em.x > 0.0f32 || raw_em.y > 0.0f32 || raw_em.z > 0.0f32)
 		let em_factor = if has_em { raw_em } else { spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32) }
@@ -749,6 +771,7 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene, rig
 		let cc_rough = if cc_factor > 0.0f32 { std.f32.clamp(m.clearcoat_roughness, 0.0f32, 1.0f32) } else { 0.0f32 }
 		gltf_mats.push(assets.GltfMaterial {
 			name: m.name.clone(),
+			base_color_texture: base_texture,
 			base_color_factor: spatial.Vec4 { x: lin_base.x, y: lin_base.y, z: lin_base.z, w: 1.0f32 },
 			metallic_factor: std.f32.clamp(m.metallic, 0.0f32, 1.0f32),
 			roughness_factor: std.f32.clamp(m.roughness, 0.045f32, 1.0f32),
@@ -937,8 +960,8 @@ pub fn modeler.EvaluatedScene.to_gltf_scene_data(sc: modeler.EvaluatedScene, rig
 		nodes: gltf_nodes,
 		meshes: gltf_meshes,
 		materials: gltf_mats,
-		textures: [],
-		images: [],
+		textures: move textures,
+		images: move images,
 		skins: move skins,
 		animations: move animations,
 	}
@@ -990,11 +1013,12 @@ priv fn build_cyclorama_mesh(center_x: f32, floor_y: f32, center_z: f32, span: f
 		em.add_quad(l0, r0, r1, l1, true, 0u32)
 	}
 	let parts = modeler.evaluate_to_mesh_parts(em, 65.0f32)
-	if parts.is_empty() {
-		assets.MeshData { vertices: [], indices: [] }
-	} else {
-		parts[0u64].mesh.clone()
-	}
+	if parts.is_empty() { return assets.MeshData { vertices: [], indices: [] } }
+	let mesh = parts[0u64].mesh.clone()
+	// Shade the wall like the floor. The key light then reaches it from every side view alike.
+	let floor = mesh.vertices[0]
+	for v in mut mesh.vertices { v.nx = floor.nx; v.ny = floor.ny; v.nz = floor.nz }
+	mesh
 }
 
 /// Deterministic high-contrast golden-ratio HSV color palette (linear RGB) for `"part_id"` diagnostic mode.
@@ -1054,48 +1078,128 @@ pub fn modeler.focus_index(sc: modeler.EvaluatedScene, name: str) -> Option<u64>
 	.None
 }
 
+/// The space a picture must show. `box` holds its extent in the world.
+/// The other fields hold how far it reaches along the outward normal of each side of the view.
+@derive(Copy)
+pub struct modeler.ViewBounds {
+	pub box: spatial.Aabb3D
+	pub top: f32
+	pub bottom: f32
+	pub right: f32
+	pub left: f32
+}
+
+priv struct ViewSides {
+	pub out: spatial.Vec3
+	pub right: spatial.Vec3
+	pub up: spatial.Vec3
+	/// Tangents of half the view angle, reduced to leave a border around the subject.
+	pub tan_v: f32
+	pub tan_h: f32
+	pub normals: [spatial.Vec3; 4]
+}
+
+priv const VIEW_BORDER: f32 = 1.1f32
+
+priv fn view_elevation(view: modeler.ViewConfig) -> f32 {
+	let (_, el_deg) = modeler.camera_preset_angles(view.preset, view.azimuth_deg, view.elevation_deg)
+	let el = modeler.deg_to_rad(std.f32.clamp(el_deg, -89.0f32, 89.0f32))
+	if view.ortho && view.cyclorama { std.f32.max(el, modeler.deg_to_rad(1.0f32)) } else { el }
+}
+
+priv fn view_sides(view: modeler.ViewConfig) -> ViewSides {
+	let (az_deg, _) = modeler.camera_preset_angles(view.preset, view.azimuth_deg, view.elevation_deg)
+	let az = modeler.deg_to_rad(az_deg)
+	let el = view_elevation(view)
+	let ce = std.f32.cos(el)
+	let out = spatial.Vec3.new(std.f32.sin(az) * ce, std.f32.sin(el), std.f32.cos(az) * ce).normalize()
+	let world_up = if std.f32.abs(el) > modeler.deg_to_rad(84.0f32) {
+		spatial.Vec3.new(-std.f32.sin(az), 0.0f32, -std.f32.cos(az)).normalize()
+	} else {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+	let right = world_up.cross(out).normalize()
+	let up = out.cross(right).normalize()
+	let fov = modeler.deg_to_rad(std.f32.clamp(view.fov_deg, 15.0f32, 95.0f32))
+	let tan_v = std.f32.tan(fov * 0.5f32) / VIEW_BORDER
+	let tan_h = tan_v * (if view.aspect > 0.05f32 { view.aspect } else { 1.0f32 })
+	// The sides of a perspective view lean outward by half the view angle.
+	let lean_v = if view.ortho { spatial.Vec3 {} } else { out.scale(tan_v) }
+	let lean_h = if view.ortho { spatial.Vec3 {} } else { out.scale(tan_h) }
+	ViewSides { out: out, right: right, up: up, tan_v: tan_v, tan_h: tan_h, normals: [
+		up.add(lean_v), up.scale(-1.0f32).add(lean_v), right.add(lean_h), right.scale(-1.0f32).add(lean_h),
+	] }
+}
+
 priv fn include_point(mut bounds: Option<spatial.Aabb3D>, p: spatial.Vec3) {
 	let point = spatial.Aabb3D.from_center(spatial.WorldPos.new(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()), 0.0, 0.0, 0.0)
 	bounds = match bounds { .Some(b) => .Some(b.union(point)), .None => .Some(point) }
 }
 
-pub fn modeler.posed_bounds(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, view: modeler.ViewConfig, frame: modeler.PoseFrame) -> Option<spatial.Aabb3D> {
+priv fn include_view_point(mut bounds: Option<modeler.ViewBounds>, sides: ViewSides, p: spatial.Vec3) {
+	let point = spatial.Aabb3D.from_center(spatial.WorldPos.new(p.x.to_f64(), p.y.to_f64(), p.z.to_f64()), 0.0, 0.0, 0.0)
+	let next = modeler.ViewBounds { box: point, top: p.dot(sides.normals[0]), bottom: p.dot(sides.normals[1]), right: p.dot(sides.normals[2]), left: p.dot(sides.normals[3]) }
+	include_bounds(mut bounds, next)
+}
+
+priv fn include_bounds(mut bounds: Option<modeler.ViewBounds>, next: modeler.ViewBounds) {
+	bounds = match bounds {
+		.Some(b) => .Some(modeler.ViewBounds { box: b.box.union(next.box), top: std.f32.max(b.top, next.top), bottom: std.f32.max(b.bottom, next.bottom), right: std.f32.max(b.right, next.right), left: std.f32.max(b.left, next.left) }),
+		.None => .Some(next),
+	}
+}
+
+/// Frames a box in the world.
+pub fn modeler.box_bounds(view: modeler.ViewConfig, box: spatial.Aabb3D) -> modeler.ViewBounds {
+	let sides = view_sides(view)
+	let c = spatial.Vec3.new(((box.min_x + box.max_x) * 0.5).to_f32(), ((box.min_y + box.max_y) * 0.5).to_f32(), ((box.min_z + box.max_z) * 0.5).to_f32())
+	let e = spatial.Vec3.new(((box.max_x - box.min_x) * 0.5).to_f32(), ((box.max_y - box.min_y) * 0.5).to_f32(), ((box.max_z - box.min_z) * 0.5).to_f32())
+	let reach: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+	for k in 0u64..4u64 {
+		let n = sides.normals[k]
+		reach[k] = c.dot(n) + std.f32.abs(n.x) * e.x + std.f32.abs(n.y) * e.y + std.f32.abs(n.z) * e.z
+	}
+	modeler.ViewBounds { box: box, top: reach[0], bottom: reach[1], right: reach[2], left: reach[3] }
+}
+
+pub fn modeler.posed_bounds(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, view: modeler.ViewConfig, frame: modeler.PoseFrame) -> Option<modeler.ViewBounds> {
 	let focus = modeler.focus_index(sc, view.focus_node)
-	let bounds: Option<spatial.Aabb3D> = .None
+	let sides = view_sides(view)
+	let bounds: Option<modeler.ViewBounds> = .None
 	let skeleton = view.shading == "skeleton"
 	for i in 0..sc.nodes.len() {
 		let n = sc.nodes[i]
 		if focus is .Some(fi) { if !is_in_focus_subtree(sc.nodes, i, fi) { continue } }
 		if skeleton || !view.overlay.is_empty() {
-			if n.joint.is_some() { include_point(mut bounds, origin(frame.node_world[i])) }
-			for sk in n.sockets { include_point(mut bounds, modeler.xform_point(frame.node_world[i], sk.pos)) }
+			if n.joint.is_some() { include_view_point(mut bounds, sides, origin(frame.node_world[i])) }
+			for sk in n.sockets { include_view_point(mut bounds, sides, modeler.xform_point(frame.node_world[i], sk.pos)) }
 		}
 		if !n.visible || (skeleton && focus.is_none()) { continue }
 		let .Some(mid) = n.mesh_idx else { continue }
 		let skin = rig.skin_index(i)
 		if skin >= 0i32 {
 			for part in rig.skins[skin.to_u64()].parts {
-				for p in modeler.skin_positions_cpu(part, frame.palette.view_of()) { include_point(mut bounds, p) }
+				for p in modeler.skin_positions_cpu(part, frame.palette.view_of()) { include_view_point(mut bounds, sides, p) }
 			}
-		} else if compute_world_bounds(sc.meshes[mid.to_u64()], frame.node_world[i]) is .Some(rb) {
-			bounds = match bounds { .Some(b) => .Some(b.union(rb)), .None => .Some(rb) }
+		} else {
+			for part in sc.meshes[mid.to_u64()].parts {
+				for v in part.mesh.vertices { include_view_point(mut bounds, sides, modeler.xform_point(frame.node_world[i], spatial.Vec3.new(v.px, v.py, v.pz))) }
+			}
 		}
 	}
 	if bounds.is_none() {
-		if focus is .Some(i) { include_point(mut bounds, origin(frame.node_world[i])) }
+		if focus is .Some(i) { include_view_point(mut bounds, sides, origin(frame.node_world[i])) }
 	}
 	bounds
 }
 
-priv fn extend_frame_bounds(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, view: modeler.ViewConfig, mut bounds: Option<spatial.Aabb3D>) {
-	if modeler.posed_bounds(sc,rig,view,modeler.view_frame(sc,rig,view)) is .Some(next) {
-		bounds = match bounds { .Some(b) => .Some(b.union(next)), .None => .Some(next) }
-	}
+priv fn extend_frame_bounds(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, view: modeler.ViewConfig, mut bounds: Option<modeler.ViewBounds>) {
+	if modeler.posed_bounds(sc,rig,view,modeler.view_frame(sc,rig,view)) is .Some(next) { include_bounds(mut bounds, next) }
 }
 
 /// Include the clip keys even when a short sheet omits an extreme pose.
-pub fn modeler.compute_union_posed_bounds(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, views: [modeler.ViewConfig], cycles: u32) -> Option<spatial.Aabb3D> {
-	let bounds: Option<spatial.Aabb3D> = .None
+pub fn modeler.compute_union_posed_bounds(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, views: [modeler.ViewConfig], cycles: u32) -> Option<modeler.ViewBounds> {
+	let bounds: Option<modeler.ViewBounds> = .None
 	if views.is_empty() { return bounds }
 	for view in views { extend_frame_bounds(sc,rig,view,mut bounds) }
 	if views[0].clip.is_empty() { return bounds }
@@ -1128,74 +1232,51 @@ pub fn modeler.EvaluatedScene.build_pbr_scene(sc: modeler.EvaluatedScene, rig: m
 }
 
 /// Fit the camera, lights and backdrop to the same bounds for every frame in a sequence.
-pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, view: modeler.ViewConfig, frame: modeler.PoseFrame, bounds: Option<spatial.Aabb3D>) -> render.PbrScene {
+pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, view: modeler.ViewConfig, frame: modeler.PoseFrame, bounds: Option<modeler.ViewBounds>) -> render.PbrScene {
 	let pbr = render.PbrScene.new()
 	let focus_idx = modeler.focus_index(sc, view.focus_node)
-	let frame_bounds = bounds ?? sc.scene_bounds
 	let has_any_bounds = bounds.is_some() || sc.has_bounds
+	let empty = spatial.Aabb3D { min_x: -0.5, min_y: 0.0, min_z: -0.5, max_x: 0.5, max_y: 1.0, max_z: 0.5 }
+	let fit = bounds ?? modeler.box_bounds(view, if has_any_bounds { sc.scene_bounds } else { empty })
+	let frame_bounds = fit.box
 
-	let cx = if has_any_bounds { ((frame_bounds.min_x + frame_bounds.max_x) * 0.5).to_f32() } else { 0.0f32 }
-	let cy = if has_any_bounds { ((frame_bounds.min_y + frame_bounds.max_y) * 0.5).to_f32() } else { 0.5f32 }
-	let cz = if has_any_bounds { ((frame_bounds.min_z + frame_bounds.max_z) * 0.5).to_f32() } else { 0.0f32 }
-	let ex = if has_any_bounds { ((frame_bounds.max_x - frame_bounds.min_x) * 0.5).to_f32() } else { 0.5f32 }
-	let ey = if has_any_bounds { ((frame_bounds.max_y - frame_bounds.min_y) * 0.5).to_f32() } else { 0.5f32 }
-	let ez = if has_any_bounds { ((frame_bounds.max_z - frame_bounds.min_z) * 0.5).to_f32() } else { 0.5f32 }
+	let cx = ((frame_bounds.min_x + frame_bounds.max_x) * 0.5).to_f32()
+	let cy = ((frame_bounds.min_y + frame_bounds.max_y) * 0.5).to_f32()
+	let cz = ((frame_bounds.min_z + frame_bounds.max_z) * 0.5).to_f32()
+	let ex = ((frame_bounds.max_x - frame_bounds.min_x) * 0.5).to_f32()
+	let ey = ((frame_bounds.max_y - frame_bounds.min_y) * 0.5).to_f32()
+	let ez = ((frame_bounds.max_z - frame_bounds.min_z) * 0.5).to_f32()
 	let radius = std.f32.max(std.f32.sqrt(ex * ex + ey * ey + ez * ez), 0.05f32)
 
-	let (az_deg, el_deg) = modeler.camera_preset_angles(view.preset, view.azimuth_deg, view.elevation_deg)
-	let az = modeler.deg_to_rad(az_deg)
-	let el = modeler.deg_to_rad(std.f32.clamp(el_deg, -89.0f32, 89.0f32))
-	let el_c = if view.ortho && view.cyclorama {
-		std.f32.max(el, modeler.deg_to_rad(1.0f32))
-	} else {
-		el
-	}
+	let sides = view_sides(view)
+	let cam_dir = sides.out
+	let el_c = view_elevation(view)
 	let fov_rad = modeler.deg_to_rad(std.f32.clamp(view.fov_deg, 15.0f32, 95.0f32))
 	let dscale = std.f32.clamp(view.distance_scale, 0.25f32, 6.0f32)
-
-	let target = spatial.Vec3.new(cx, cy, cz)
-	let ce = std.f32.cos(el_c)
-	let cam_dir = spatial.Vec3.new(
-		std.f32.sin(az) * ce,
-		std.f32.sin(el_c),
-		std.f32.cos(az) * ce,
-	).normalize()
-	let cam_up = if std.f32.abs(el_c) > modeler.deg_to_rad(84.0f32) {
-		spatial.Vec3.new(-std.f32.sin(az), 0.0f32, -std.f32.cos(az)).normalize()
-	} else {
-		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
-	}
-
-	// Project framed AABB half-extents onto the camera orthonormal basis for tight framing
-	let cam_right = cam_up.cross(cam_dir).normalize()
-	let cam_true_up = cam_dir.cross(cam_right).normalize()
-	let proj_half_w = std.f32.abs(cam_right.x) * ex + std.f32.abs(cam_right.y) * ey + std.f32.abs(cam_right.z) * ez
-	let proj_half_h = std.f32.abs(cam_true_up.x) * ex + std.f32.abs(cam_true_up.y) * ey + std.f32.abs(cam_true_up.z) * ez
-	let proj_half_d = std.f32.abs(cam_dir.x) * ex + std.f32.abs(cam_dir.y) * ey + std.f32.abs(cam_dir.z) * ez
+	let center = spatial.Vec3.new(cx, cy, cz)
+	let depth = center.dot(cam_dir)
+	let half_d = std.f32.abs(cam_dir.x) * ex + std.f32.abs(cam_dir.y) * ey + std.f32.abs(cam_dir.z) * ez
 	let eff_aspect = if view.aspect > 0.05f32 { view.aspect } else { 1.0f32 }
-	let req_half_h = std.f32.max(proj_half_h, proj_half_w / eff_aspect)
 
-	let ortho_height = if view.ortho {
-		std.f32.max(req_half_h * 2.0f32 * 1.16f32 * dscale, 0.05f32)
-	} else {
-		0.0f32
-	}
+	// Both sides of each pair touch the subject. That fixes the middle of the view and its distance.
+	let target = sides.right.scale((fit.right - fit.left) * 0.5f32).add(sides.up.scale((fit.top - fit.bottom) * 0.5f32)).add(cam_dir.scale(depth))
+	let half_h = std.f32.max((fit.top + fit.bottom) * 0.5f32, (fit.right + fit.left) * 0.5f32 / eff_aspect)
+	let ortho_height = if view.ortho { std.f32.max(half_h * 2.0f32 * VIEW_BORDER * dscale, 0.05f32) } else { 0.0f32 }
 
 	let floor_y = if sc.has_bounds && rig.limits.is_empty() { sc.scene_bounds.min_y.to_f32() - 0.001f32 } else { 0.0f32 }
-	let tan_half_v = std.f32.max(std.f32.tan(fov_rad * 0.5f32), 0.1f32)
-	let persp_dist = (req_half_h / tan_half_v) * 1.16f32 * dscale + proj_half_d
 	let dist = if view.ortho {
-		let base_ortho_dist = std.f32.max(proj_half_d * 2.5f32 + radius * 2.0f32, 0.5f32)
+		let base_ortho_dist = std.f32.max(half_d * 2.5f32 + radius * 2.0f32, 0.5f32)
 		if view.cyclorama {
-			let half_h = ortho_height * 0.5f32
+			let half = ortho_height * 0.5f32
 			let margin = ortho_height * 0.01f32
-			let dist_floor = (floor_y + margin - cy + half_h * std.f32.cos(el_c)) / std.f32.sin(el_c)
+			let dist_floor = (floor_y + margin - target.y + half * std.f32.cos(el_c)) / std.f32.sin(el_c)
 			std.f32.max(base_ortho_dist, dist_floor)
 		} else {
 			base_ortho_dist
 		}
 	} else {
-		std.f32.max(persp_dist, proj_half_d * 1.6f32 + 0.1f32)
+		let near = std.f32.max((fit.top + fit.bottom) * 0.5f32 / sides.tan_v, (fit.right + fit.left) * 0.5f32 / sides.tan_h) - depth
+		std.f32.max(near * dscale, half_d + 0.05f32)
 	}
 	let eye = target.add(cam_dir.scale(dist))
 
@@ -1203,7 +1284,7 @@ pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: mode
 		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
 		eye: eye,
 		target: target,
-		up: cam_up,
+		up: sides.up,
 		fov_y_rad: fov_rad,
 		z_near: std.f32.max(dist * 0.01f32, 0.005f32),
 		z_far: std.f32.max(dist * 8.0f32 + radius * 8.0f32, 40.0f32),
@@ -1212,7 +1293,7 @@ pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: mode
 
 	if view.shading == "skeleton" { return pbr }
 
-	// 2. 4-point studio lighting + fitted 2048px PCSS shadows + depth AO + softbox IBL + AgX look
+	// 2. 4-point studio lighting + fitted 4096px PCSS shadows + depth AO + softbox IBL + AgX look
 	let is_pbr = view.shading == "pbr"
 	// ~60 deg elevation upper-left 3/4 key keeps grounded PCSS shadows compact inside frame
 	let key_dir = spatial.Vec3.new(-0.42f32, 0.86f32, 0.29f32).normalize()
@@ -1228,6 +1309,8 @@ pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: mode
 	pbr.agx_saturation = if is_pbr { 1.10f32 } else { 1.0f32 }
 	pbr.bloom_threshold = 1.0f32
 	pbr.bloom_knee = 0.5f32
+	// A highlight on polished metal glows no more than a lamp does.
+	pbr.bloom_max = 2.0f32
 	pbr.bloom_strength = if is_pbr { 0.32f32 } else { 0.0f32 }
 	pbr.ao_radius = std.f32.clamp(radius * 0.08f32, 0.01f32, 0.5f32)
 	pbr.ao_intensity = 1.0f32
@@ -1235,7 +1318,8 @@ pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: mode
 	pbr.fxaa = true
 	pbr.vignette = 0.06f32
 	pbr.csm_split_dist = std.f32.max(radius * 4.0f32, 4.0f32)
-	pbr.shadow_center = target
+	pbr.shadow_center = center
+	pbr.shadow_map_size = 4096u32
 	pbr.shadow_bounds_radius = std.f32.max(radius, 0.05f32)
 	if is_pbr {
 		let floor_radiance = if view.cyclorama {
@@ -1256,21 +1340,21 @@ pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: mode
 	let intensity_scale = light_r * light_r * (if is_pbr { 0.36f32 } else { 0.52f32 })
 	// Fill light (cool soft fill opposite key)
 	pbr.add_light(render.PointLight {
-		pos: target.add(spatial.Vec3.new(light_r * 0.95f32, light_r * 0.45f32, light_r * 0.65f32)),
+		pos: center.add(spatial.Vec3.new(light_r * 0.95f32, light_r * 0.45f32, light_r * 0.65f32)),
 		color: render.Color.rgb(0.82f32, 0.90f32, 1.0f32),
 		intensity: intensity_scale * 0.65f32,
 		radius: light_reach,
 	})
 	// Rim/back light (crisp silhouette separation)
 	pbr.add_light(render.PointLight {
-		pos: target.add(spatial.Vec3.new(light_r * 0.35f32, light_r * 0.85f32, -light_r * 1.15f32)),
+		pos: center.add(spatial.Vec3.new(light_r * 0.35f32, light_r * 0.85f32, -light_r * 1.15f32)),
 		color: render.Color.rgb(0.95f32, 0.97f32, 1.0f32),
 		intensity: intensity_scale * 1.15f32,
 		radius: light_reach,
 	})
 	// Soft studio bounce / under-fill light
 	pbr.add_light(render.PointLight {
-		pos: target.add(spatial.Vec3.new(-light_r * 0.5f32, -light_r * 0.35f32, light_r * 0.85f32)),
+		pos: center.add(spatial.Vec3.new(-light_r * 0.5f32, -light_r * 0.35f32, light_r * 0.85f32)),
 		color: render.Color.rgb(0.92f32, 0.90f32, 0.88f32),
 		intensity: intensity_scale * 0.12f32,
 		radius: light_reach,
@@ -1298,6 +1382,17 @@ pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: mode
 			pids.push(pbr.register_mesh(parts[pi].mesh.clone()))
 		}
 		reg_mesh_part_ids.push(move pids)
+	}
+
+	let texture_ids: Vec<u32> = []
+	for i in 0..sc.materials.len() {
+		let id = 0u32
+		if view.shading == "pbr" {
+			if sc.pictures[i] is .Some(picture) {
+				if picture.image is .Some(image) { id = pbr.register_hashed_texture(image.clone(), picture.image_hash) }
+			}
+		}
+		texture_ids.push(id)
 	}
 
 	// 4. Optional curved studio cyclorama backdrop (linear neutral mid-grey)
@@ -1407,8 +1502,10 @@ pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: mode
 			} else {
 				// Default "pbr" (unconditionally linear albedo + clearcoat + HDR emissive)
 				let cc = std.f32.clamp(src_mat.clearcoat, 0.0f32, 1.0f32)
+				let texture = if resolved_mat_idx.to_u64() < texture_ids.len() { texture_ids[resolved_mat_idx.to_u64()] } else { 0u32 }
 				render.PbrMaterial {
-					albedo: modeler.hex_to_linear_color(src_mat.base_hex, 1.0f32),
+					albedo: if texture > 0u32 { render.Color.rgb(1.0f32,1.0f32,1.0f32) } else { modeler.hex_to_linear_color(src_mat.base_hex, 1.0f32) },
+					tex_id: texture,
 					metallic: std.f32.clamp(src_mat.metallic, 0.0f32, 1.0f32),
 					roughness: std.f32.clamp(src_mat.roughness, 0.045f32, 1.0f32),
 					emissive: modeler.hex_to_linear_color(src_mat.emissive_hex, src_mat.emissive_strength),
@@ -1423,7 +1520,7 @@ pub fn modeler.EvaluatedScene.framed_scene(sc: modeler.EvaluatedScene, rig: mode
 				let mesh_id = pbr.register_skinned_mesh(render.skinned_mesh_from_gltf_primitive(part.primitive()))
 				pbr.add_skinned_draw(render.SkinnedDraw3D {
 					mesh_id: mesh_id, palette_id: palette_id, material: pbr_mat, model: spatial.Mat4.identity(),
-					posed_center: target, bounding_radius: radius,
+					posed_center: center, bounding_radius: radius,
 					debug_mode: debug_mode,
 					debug_bone: if joint >= 0i32 { joint.to_u32() } else { 65536u32 },
 				})

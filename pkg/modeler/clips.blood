@@ -77,31 +77,60 @@ priv fn mirror_value(rig: modeler.EvaluatedRig, src: u64, dst: u64, value: Dof) 
 	v
 }
 
-priv fn validate_dof(mut rig: modeler.EvaluatedRig, b: u64, v: Dof, scale: f32) {
+priv fn joint_sample(rig: modeler.EvaluatedRig, b: u64, v: Dof) -> spatial.Vec3 {
 	let limit = rig.limits[b]
-	let id = rig.skeleton.names[b]
-	let degrees = 180.0f32 / std.f32.PI
-	let value = v.angle
-	let factor = degrees
-	if limit.kind == 3u32 {
-		value = rig.skeleton.rest_poses[b].rot.rotate_vec3(limit.axis).dot(v.offset)
-		factor = 1.0f32 / scale
-	}
-	if limit.kind == 1u32 || limit.kind == 3u32 {
-		if value < limit.min - 0.000001f32 || value > limit.max + 0.000001f32 {
-			rig.issues.push(modeler.rig_error("pose_limits", "${id} value ${value * factor} outside [${limit.min * factor}, ${limit.max * factor}]"))
-		}
-	} else if limit.kind == 2u32 {
-		let (swing, twist) = anim.swing_twist(v.rot, limit.twist_axis)
-		let cone = 2.0f32 * std.f32.acos(std.f32.min(1.0f32, std.f32.abs(swing.w)))
-		let angle = anim.hinge_angle(twist, limit.twist_axis)
-		if cone > limit.swing + 0.00001f32 || angle < limit.twist_min - 0.00001f32 || angle > limit.twist_max + 0.00001f32 {
-			rig.issues.push(modeler.rig_error("pose_limits", "${id} swing ${cone * degrees} limit ${limit.swing * degrees}, twist ${angle * degrees} limits [${limit.twist_min * degrees}, ${limit.twist_max * degrees}] degrees"))
+	if limit.kind == 3u32 { return spatial.Vec3 { x: rig.skeleton.rest_poses[b].rot.rotate_vec3(limit.axis).dot(v.offset) } }
+	if limit.kind != 2u32 { return spatial.Vec3 { x: v.angle } }
+	let (swing, twist) = anim.swing_twist(v.rot, limit.twist_axis)
+	let s = limit.swing_of(swing)
+	spatial.Vec3.new(s.x, s.y, anim.hinge_angle(twist, limit.twist_axis))
+}
+
+priv fn in_limits(limit: anim.JointLimit, s: spatial.Vec3) -> bool {
+	if limit.kind != 2u32 { return s.x >= limit.min - 0.000001f32 && s.x <= limit.max + 0.000001f32 }
+	let swing = spatial.Vec2.new(s.x, s.y)
+	let nearest = limit.clamp_swing(swing)
+	let beyond = std.f32.max(std.f32.abs(s.x - nearest.x), std.f32.abs(s.y - nearest.y))
+	beyond <= 0.00002f32 && s.z >= limit.twist_min - 0.00001f32 && s.z <= limit.twist_max + 0.00001f32
+}
+
+/// Records a keyed value and whether the limits hold it. `place` names the pose, or the clip and time.
+priv fn validate_dof(mut rig: modeler.EvaluatedRig, b: u64, v: Dof, place: str) {
+	let limit = rig.limits[b]
+	if limit.kind == 0u32 || limit.kind == 4u32 { return () }
+	let s = joint_sample(rig, b, v)
+	rig.joint_use[b].samples.push(s)
+	if in_limits(limit, s) { return () }
+	if rig.joint_use[b].outside == 0u64 { rig.joint_use[b].first_outside = place.clone() }
+	rig.joint_use[b].outside += 1u64
+}
+
+priv fn keys_outside(rig: modeler.EvaluatedRig) -> u64 {
+	let sum = 0u64
+	for used in rig.joint_use { sum += used.outside }
+	sum
+}
+
+/// Records where splines, IK and foot plants take each joint between the keys.
+priv fn record_samples(samples: [Sample], mut rig: modeler.EvaluatedRig) {
+	for b in 0..rig.limits.len() {
+		let limit = rig.limits[b]
+		// Root travel is not a joint angle. A hinge that turns past a full circle has no single angle.
+		if rig.skeleton.parents[b] < 0i32 || limit.kind == 0u32 || limit.kind == 4u32 || (limit.kind == 1u32 && limit.max - limit.min >= std.f32.TAU) { continue }
+		let rest = rig.skeleton.rest_poses[b]
+		for sample in samples {
+			let v = Dof { rot: rest.rot.inverse().mul(sample.local[b].rot), offset: sample.local[b].pos.sub(rest.pos) }
+			if limit.kind == 1u32 {
+				let angle = anim.hinge_angle(v.rot, limit.axis)
+				let center = (limit.min + limit.max) * 0.5f32
+				v.angle = angle + std.f32.round((center - angle) / std.f32.TAU) * std.f32.TAU
+			}
+			rig.joint_use[b].samples.push(joint_sample(rig, b, v))
 		}
 	}
 }
 
-priv fn overlay(mut rig: modeler.EvaluatedRig, mut pose: SparsePose, joints: [modeler.JointValueSpec], scale: f32) {
+priv fn overlay(mut rig: modeler.EvaluatedRig, mut pose: SparsePose, joints: [modeler.JointValueSpec], scale: f32, place: str) {
 	for joint in joints {
 		let index = rig.bone(joint.joint)
 		if index < 0i32 {
@@ -115,7 +144,7 @@ priv fn overlay(mut rig: modeler.EvaluatedRig, mut pose: SparsePose, joints: [mo
 		if limit.kind == 2u32 || limit.kind == 4u32 { v.rot = modeler.quat_from_deg_xyz(joint.rot_deg) }
 		if limit.kind == 3u32 { v.offset = rig.skeleton.rest_poses[b].rot.rotate_vec3(limit.axis).scale(joint.offset.x * scale) }
 		if limit.kind == 4u32 { v.offset = joint.offset.scale(scale) }
-		validate_dof(mut rig, b, v, scale)
+		validate_dof(mut rig, b, v, place)
 		pose.values[b] = v
 	}
 }
@@ -141,13 +170,13 @@ priv fn resolve_poses(doc: modeler.ModelDocument, scale: f32, pairs: [u64], mut 
 			let base = pose_index(poses.view_of(), spec.base)
 			if base < 0i32 { continue }
 			let pose = SparsePose { name: spec.name.clone(), values: poses[base.to_u64()].values.clone() }
-			overlay(mut rig, mut pose, spec.joints.view_of(), scale)
+			overlay(mut rig, mut pose, spec.joints.view_of(), scale, "pose ${spec.name}")
 			if spec.mirror {
 				for i in 0..pairs.len() {
 					let j = pairs[i]
 					if !pose.values[i].keyed || pose.values[i].reset || (pose.values[j].keyed && !pose.values[j].reset) { continue }
 					let v = mirror_value(rig, i, j, pose.values[i])
-					validate_dof(mut rig, j, v, scale)
+					validate_dof(mut rig, j, v, "pose ${spec.name}")
 					pose.values[j] = v
 				}
 			}
@@ -160,11 +189,35 @@ priv fn resolve_poses(doc: modeler.ModelDocument, scale: f32, pairs: [u64], mut 
 	poses
 }
 
+/// A socket moves with the joint above its node. On a skinned mesh that joint must also move the skin,
+/// or the socket stays behind while the mesh bends.
+priv fn socket_follows_skin(rig: modeler.EvaluatedRig, node: u64) -> bool {
+	let s = rig.skin_index(node)
+	if s < 0i32 { return true }
+	let bone = rig.node_to_bone[node]
+	if bone < 0i32 { return false }
+	let joint = rig.bone_to_skin_joint[bone.to_u64()]
+	for part in rig.skins[s.to_u64()].parts {
+		for i in 0..part.weights.len() {
+			let w = part.weights[i]
+			let j = part.joints[i]
+			let values: [f32;4] = [w.x,w.y,w.z,w.w]
+			let ids: [u16;4] = [j.j0,j.j1,j.j2,j.j3]
+			for k in 0..4u64 { if values[k] > 0.0f32 && ids[k].to_i32() == joint { return true } }
+		}
+	}
+	false
+}
+
 priv fn resolve_contacts(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, mut rig: modeler.EvaluatedRig) -> modeler.EvaluatedClipMeta {
 	let meta = modeler.EvaluatedClipMeta { name: spec.name.clone(), source_fps: spec.fps }
 	for task in spec.ik {
-		if modeler.resolve_fitting(sc, task.tip).is_none() {
+		let .Some(tip) = modeler.resolve_fitting(sc, task.tip) else {
 			rig.issues.push(modeler.rig_error("ik_tip", "Missing IK tip ${task.tip}"))
+			continue
+		}
+		if !socket_follows_skin(rig, tip.node_idx.to_u64()) {
+			rig.issues.push(modeler.rig_error("ik_tip", "IK tip ${task.tip} sits on a skinned mesh and does not move with it. Put the socket on a joint."))
 			continue
 		}
 		let ik = task.clone()
@@ -174,6 +227,10 @@ priv fn resolve_contacts(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, mut
 	for c in spec.contacts {
 		let .Some(node) = modeler.resolve_fitting(sc, c.node) else {
 			rig.issues.push(modeler.rig_error("contact_node", "Unknown contact node ${c.node}"))
+			continue
+		}
+		if !socket_follows_skin(rig, node.node_idx.to_u64()) {
+			rig.issues.push(modeler.rig_error("contact_node", "Contact node ${c.node} is a skinned mesh and its sockets do not move with it. Put the socket on the foot joint and list the mesh in sole_nodes."))
 			continue
 		}
 		if c.socket.is_empty() { rig.issues.push(modeler.rig_error("contact_socket", "Missing contact socket on ${c.node}")) }
@@ -246,7 +303,7 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 			continue
 		}
 		let pose = SparsePose { name: key.pose.clone(), values: poses[base.to_u64()].values.clone() }
-		overlay(mut rig, mut pose, key.joints.view_of(), scale)
+		overlay(mut rig, mut pose, key.joints.view_of(), scale, "${spec.name} at ${key.t} s")
 		let mode = if direct { "linear" } else if key.ease.is_empty() { spec.interp } else { key.ease }
 		let interp: KeyMode = match mode {
 			"linear" => .Linear, "ease" => .Ease, "spline" => .Spline, "step" => .Step,
@@ -280,7 +337,7 @@ priv fn expand_keys(spec: modeler.ClipSpec, scale: f32, poses: [SparsePose], pai
 				}
 				let v = mirror_value(rig, i, j, key.values[i])
 				v.mode = key.values[i].mode
-				validate_dof(mut rig, j, v, scale)
+				validate_dof(mut rig, j, v, "${spec.name} at ${t} s")
 				keys[k].values[j] = v
 			}
 		}
@@ -439,12 +496,19 @@ priv fn resolve_chains(sc: modeler.EvaluatedScene, meta: modeler.EvaluatedClipMe
 		let end = probe_at(rig, b.to_u64(), origin(rig.rest_world[i].mul(f.local)))
 		let chain = chain_for(rig, end, count, task.kind == "aim")
 		if chain.bones.len() != count.to_u64() { rig.issues.push(modeler.rig_error("ik_chain", "Too few joints above ${task.tip}")) }
+		if task.targets[0].rot_deg.is_some() && (task.kind == "aim" || end.point.len_sq() > 0.0000000001f32) {
+			rig.issues.push(modeler.rig_error("ik_turn", "Only a joint can hold a target rotation. ${task.tip} is a socket or aims at its target."))
+		}
 		let previous = -1.0f32
 		for target in task.targets {
 			if !std.f32.is_finite(target.t) || target.t <= previous || target.t < 0.0f32 || target.t > duration {
 				rig.issues.push(modeler.rig_error("ik_time", "Invalid IK time ${target.t} on ${task.tip}"))
 			}
 			previous = target.t
+			if target.rot_deg.is_some() != task.targets[0].rot_deg.is_some() {
+				rig.issues.push(modeler.rig_error("ik_turn", "Give every target of ${task.tip} a rotation, or none"))
+				break
+			}
 		}
 		chains.push(move chain)
 	}
@@ -461,14 +525,75 @@ pub fn modeler.ik_target(targets: [modeler.TargetKeySpec], t: f32) -> spatial.Ve
 	targets[targets.len()-1u64].pos
 }
 
-priv fn solve_pair(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.Mat4], target: spatial.Vec3, pole: spatial.Vec3, mut local: Vec<anim.BoneTransform>) {
+/// World rotation that the targets ask of the tip joint.
+priv fn ik_turn(rig: modeler.EvaluatedRig, chain: IkChain, targets: [modeler.TargetKeySpec], t: f32) -> Option<spatial.Quat> {
+	let turn = modeler.quat_from_deg_xyz(targets[0].rot_deg?)
+	for i in 1..targets.len() {
+		let a = targets[i-1u64]
+		let b = targets[i]
+		if t <= a.t { break }
+		let start = modeler.quat_from_deg_xyz(a.rot_deg?)
+		turn = start.slerp(modeler.quat_from_deg_xyz(b.rot_deg?), std.f32.min((t - a.t) / (b.t - a.t), 1.0f32))
+	}
+	.Some(turn.mul(spatial.Quat.from_mat4(rig.rest_world[rig.bone_to_node[chain.end.bone].to_u64()])))
+}
+
+/// Leg or arm with a ball joint above a hinge. The hinge angle follows from the distance to the target.
+/// The ball joint then aims the tip and turns the middle joint toward `pole`, or keeps its side without one.
+priv fn solve_hinged(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.Mat4], target: spatial.Vec3, pole: Option<spatial.Vec3>, mut local: Vec<anim.BoneTransform>) -> bool {
+	let a = chain.bones[0].to_u64()
+	let b = chain.bones[1].to_u64()
+	let limit = rig.limits[b]
+	if limit.kind != 1u32 || (rig.limits[a].kind != 2u32 && rig.limits[a].kind != 4u32) { return false }
+	let axis = modeler.xform_dir(world[b], limit.axis).normalize()
+	let root = origin(world[a])
+	let upper = root.sub(origin(world[b]))
+	let lower = probe_pos(chain.end, world).sub(origin(world[b]))
+	let before = lower.sub(upper).normalize()
+	let shift = lower.dot(axis) - upper.dot(axis)
+	upper = upper.sub(axis.scale(upper.dot(axis)))
+	lower = lower.sub(axis.scale(lower.dot(axis)))
+	let size = 2.0f32 * upper.len() * lower.len()
+	let span = target.sub(root)
+	if size < 0.0000000001f32 || span.len_sq() < 0.0000000001f32 { return false }
+	let ratio = (upper.len_sq() + lower.len_sq() + shift * shift - span.len_sq()) / size
+	let open = std.f32.acos(std.f32.max(-1.0f32, std.f32.min(ratio, 1.0f32)))
+	let rest = rig.skeleton.rest_poses[b].rot
+	let now = anim.hinge_angle(rest.inverse().mul(local[b].rot), limit.axis) - std.f32.atan2(upper.cross(lower).dot(axis), upper.dot(lower))
+	// The hinge can bend to either side. Its limits pick the side.
+	let center = (limit.min + limit.max) * 0.5f32
+	let side = 1.0f32
+	let angle = 0.0f32
+	let best = 1.0e9f32
+	for s in [1.0f32, -1.0f32] {
+		let q = now + s * open
+		q += std.f32.round((center - q) / std.f32.TAU) * std.f32.TAU
+		let cost = std.f32.max(std.f32.max(limit.min - q, q - limit.max), 0.0f32) * 1000.0f32 + std.f32.abs(q - center)
+		if cost < best { best = cost; side = s; angle = q }
+	}
+	local[b].rot = rest.mul(spatial.Quat.from_axis_angle(limit.axis, std.f32.max(limit.min, std.f32.min(angle, limit.max))))
+	let bent = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+	let line = span.normalize()
+	let turn = spatial.Quat.from_rotation_arc(probe_pos(chain.end, bent.view_of()).sub(root).normalize(), line)
+	let hint = pole ?? axis.cross(before).scale(side)
+	hint = hint.sub(line.scale(hint.dot(line)))
+	let knee = turn.rotate_vec3(axis).cross(line).scale(side)
+	if hint.len_sq() > 0.000001f32 && knee.len_sq() > 0.000001f32 {
+		turn = spatial.Quat.from_axis_angle(line, std.f32.atan2(knee.cross(hint).dot(line), knee.dot(hint))).mul(turn)
+	}
+	local[a].rot = spatial.Quat.from_mat4(parent_mat(rig, world, a)).inverse().mul(turn).mul(spatial.Quat.from_mat4(world[a])).normalize()
+	true
+}
+
+priv fn solve_pair(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.Mat4], target: spatial.Vec3, pole: Option<spatial.Vec3>, mut local: Vec<anim.BoneTransform>) {
+	if solve_hinged(rig, chain, world, target, pole, mut local) { return () }
 	let a = chain.bones[0].to_u64()
 	let b = chain.bones[1].to_u64()
 	let root = origin(world[a])
 	let mid = origin(world[b])
 	let tip = probe_pos(chain.end, world)
 	let goal = target
-	let hint = pole
+	let hint = pole ?? spatial.Vec3 { z: 1.0f32 }
 	if rig.limits[a].kind == 1u32 && rig.limits[b].kind == 1u32 {
 		let axis = modeler.xform_dir(world[a], rig.limits[a].axis).normalize()
 		let knee = modeler.xform_dir(world[b], rig.limits[b].axis).normalize()
@@ -509,7 +634,7 @@ priv fn solve_tasks(rig: modeler.EvaluatedRig, tasks: [modeler.IkSpec], chains: 
 			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
 			if ik_error(chain, world.view_of(), target, task.kind == "aim") < 0.00002f32 { break }
 			if task.kind == "two_bone" {
-				solve_pair(rig, chain, world.view_of(), target, task.pole, mut local)
+				solve_pair(rig, chain, world.view_of(), target, .Some(task.pole), mut local)
 			} else if task.kind == "fabrik" {
 				let positions: Vec<spatial.Vec3> = []
 				for b in chain.bones { positions.push(origin(world[b.to_u64()])) }
@@ -523,6 +648,11 @@ priv fn solve_tasks(rig: modeler.EvaluatedRig, tasks: [modeler.IkSpec], chains: 
 				let deltas: Vec<spatial.Quat> = [delta]
 				anim.apply_ik_to_pose(rig.skeleton, mut local, chain.bones.view_of(), deltas.view_of(), 1.0f32)
 			}
+			anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
+		}
+		if ik_turn(rig, chain, task.targets.view_of(), t) is .Some(turn) {
+			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+			local[chain.end.bone].rot = spatial.Quat.from_mat4(parent_mat(rig, world.view_of(), chain.end.bone)).inverse().mul(turn)
 			anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
 		}
 		if task.weight < 1.0f32 { local = anim.blend_poses(start.view_of(), local.view_of(), task.weight) }
@@ -581,7 +711,7 @@ priv fn solve_plant(rig: modeler.EvaluatedRig, plant: Plant, motion: anim.AnimCl
 		let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
 		if !plant.flat { q = spatial.Quat.from_mat4(world[tip]) }
 		let ankle = socket.sub(q.rotate_vec3(plant.tip_to_socket))
-		solve_pair(rig, plant.chain, world.view_of(), ankle, spatial.Vec3 { z: 1.0f32 }, mut local)
+		solve_pair(rig, plant.chain, world.view_of(), ankle, .None, mut local)
 		anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
 		let solved = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
 		if plant.flat {
@@ -618,7 +748,7 @@ priv struct Bake {
 
 priv fn authored_pose(rig: modeler.EvaluatedRig, bake: Bake, t: f32) -> Vec<anim.BoneTransform> {
 	let local = sample_keys(rig, bake.keys.view_of(), bake.motion.looping, t)
-	if !bake.direct { solve_tasks(rig, bake.meta.ik.view_of(), bake.chains.view_of(), t, mut local) }
+	solve_tasks(rig, bake.meta.ik.view_of(), bake.chains.view_of(), t, mut local)
 	local
 }
 
@@ -794,7 +924,17 @@ priv fn validate_sample(mut rig: modeler.EvaluatedRig, bake: Bake, sample: Sampl
 		if error > 0.002f32 {
 			warned[i] = true
 			rig.issues.push(modeler.AuditCheck { name: "ik_residual", severity: "warning", passed: false,
-				detail: "${task.tip} misses by ${error * 1000.0f32} mm at ${sample.t} s on ${bake.motion.name}" })
+				detail: "${task.tip} misses by ${error * 1000.0f32} mm at ${sample.t} s on ${bake.motion.name}. It is out of reach or a joint limit stops it." })
+			continue
+		}
+		let .Some(turn) = ik_turn(rig, bake.chains[i], task.targets.view_of(), sample.t) else { continue }
+		if bake.bake_root { turn = travel(bake.motion, sample.t).rot.mul(turn) }
+		let off = spatial.Quat.from_mat4(world[bake.chains[i].end.bone]).inverse().mul(turn)
+		let angle = 2.0f32 * std.f32.acos(std.f32.min(std.f32.abs(off.w), 1.0f32)) * 180.0f32 / std.f32.PI
+		if angle > 1.0f32 && task.weight >= 1.0f32 {
+			warned[i] = true
+			rig.issues.push(modeler.AuditCheck { name: "ik_turn", severity: "warning", passed: false,
+				detail: "The limits of ${task.tip} stop it ${angle} degrees short of its target rotation at ${sample.t} s on ${bake.motion.name}" })
 		}
 	}
 	true
@@ -989,6 +1129,7 @@ priv fn bake_one(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, poses: [Spa
 		return ()
 	}
 	let before = rig.issues.len()
+	let outside = keys_outside(rig)
 	let steps: Vec<StepChannels> = []
 	let keys = expand_keys(spec, sc.unit_scale, poses, pairs, mut rig, mut steps)
 	let bake = Bake {
@@ -1000,8 +1141,9 @@ priv fn bake_one(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, poses: [Spa
 		direct: !spec.baked_frames.is_empty(), bake_root: spec.bake_root_motion,
 		frames: std.f32.max(1.0f32, std.f32.round(spec.duration * spec.fps.to_f32())).to_u64(),
 	}
-	if !bake.direct { bake.chains = resolve_chains(sc, bake.meta, spec.duration, mut rig) }
+	bake.chains = resolve_chains(sc, bake.meta, spec.duration, mut rig)
 	for i in before..rig.issues.len() { if rig.issues[i].severity == "error" { return () } }
+	if keys_outside(rig) > outside { return () }
 	if !bake.direct {
 		let first_issue = rig.issues.len()
 		prepare_plants(sc, mut rig, mut bake)
@@ -1020,12 +1162,15 @@ priv fn bake_one(sc: modeler.EvaluatedScene, spec: modeler.ClipSpec, poses: [Spa
 	}
 	bake.probes = reduction_probes(sc, rig)
 	if !refine_samples(sc, mut rig, bake, mut samples, mut warned) { return () }
+	record_samples(samples.view_of(), mut rig)
 	let clip = emit_clip(rig, bake, samples.view_of())
 	rig.clips.push(move clip)
 	rig.clip_meta.push(move bake.meta)
 }
 
 pub fn modeler.bake_clips(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig) {
+	rig.joint_use = []
+	for _ in rig.limits { rig.joint_use.push(modeler.JointUse {}) }
 	let pairs = mirror_map(doc.rig, rig)
 	let poses = resolve_poses(doc, sc.unit_scale, pairs.view_of(), mut rig)
 	let names = Set.new<str>()
@@ -1036,4 +1181,5 @@ pub fn modeler.bake_clips(doc: modeler.ModelDocument, sc: modeler.EvaluatedScene
 		}
 		bake_one(sc, spec, poses.view_of(), pairs.view_of(), mut rig)
 	}
+	report_joint_limits(sc.unit_scale, mut rig)
 }

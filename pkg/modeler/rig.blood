@@ -43,6 +43,8 @@ pub struct modeler.EvaluatedRig {
 	pub clips: Vec<anim.AnimClip> = []
 	pub clip_meta: Vec<modeler.EvaluatedClipMeta> = []
 	pub poses: Vec<modeler.NamedPose> = []
+	/// What poses and clips ask of each joint, in joint order.
+	pub joint_use: Vec<modeler.JointUse> = []
 	pub issues: Vec<modeler.AuditCheck> = []
 	pub binding_issues: u64 = 0u64
 }
@@ -87,6 +89,8 @@ pub struct modeler.ResolvedHoseDriver {
 	pub helpers: Vec<u32> = []
 	pub helper_anchors: Vec<f32>
 	pub rest_frames: Vec<anim.BoneTransform> = []
+	/// Length that the hose keeps in every pose. Zero gives the default curve.
+	pub length: f32 = 0.0f32
 }
 
 pub struct modeler.ResolvedPistonDriver {
@@ -95,6 +99,16 @@ pub struct modeler.ResolvedPistonDriver {
 	pub sleeve_anchor: modeler.Fitting
 	pub rod_anchor: modeler.Fitting
 	pub axis: spatial.Vec3
+}
+
+/// Whether bones `a` and `b` are the rod and the sleeve of one piston.
+pub fn modeler.telescopes(rig: modeler.EvaluatedRig, a: i32, b: i32) -> bool {
+	for p in rig.piston_drivers {
+		let sleeve = p.sleeve_bone.to_i32()
+		let rod = p.rod_bone.to_i32()
+		if (a == sleeve && b == rod) || (a == rod && b == sleeve) { return true }
+	}
+	false
 }
 
 pub fn modeler.EvaluatedRig.empty() -> modeler.EvaluatedRig {
@@ -136,7 +150,8 @@ priv fn resolve_limit(j: modeler.JointSpec) -> anim.JointLimit {
 		axis: j.axis.normalize(),
 		min: if j.kind == "slide" { j.min } else { modeler.deg_to_rad(j.min_deg) },
 		max: if j.kind == "slide" { j.max } else { modeler.deg_to_rad(j.max_deg) },
-		swing: modeler.deg_to_rad(j.swing_deg),
+		swing_min: j.swing_min_deg.scale(modeler.deg_to_rad(1.0f32)),
+		swing_max: j.swing_max_deg.scale(modeler.deg_to_rad(1.0f32)),
 		twist_min: modeler.deg_to_rad(j.twist_min_deg),
 		twist_max: modeler.deg_to_rad(j.twist_max_deg),
 		twist_axis: j.twist_axis.normalize(),
@@ -144,15 +159,11 @@ priv fn resolve_limit(j: modeler.JointSpec) -> anim.JointLimit {
 }
 
 priv fn collect_bones(sc: modeler.EvaluatedScene, root: str, mut rig: modeler.EvaluatedRig) {
-	let seen = Set.new<str>()
 	let order = sc.root_nodes.clone()
 	for i in 0..sc.nodes.len() {
 		let node = sc.nodes[i]
 		rig.rest_world.push(node.world_mat)
 		rig.node_to_bone.push(-1i32)
-		if !seen.insert(node.id.clone()) {
-			rig.issues.push(modeler.rig_error("duplicate_id", "Duplicate node id ${node.id}"))
-		}
 		if node.id == root { rig.root_node = i.to_i32() }
 		let sockets = Set.new<str>()
 		for socket in node.sockets {
@@ -192,7 +203,7 @@ priv fn collect_bones(sc: modeler.EvaluatedScene, root: str, mut rig: modeler.Ev
 		let limit = resolve_limit(j)
 		if limit.kind > 4u32 || j.min_deg > j.max_deg || limit.min > limit.max ||
 			((limit.kind == 1u32 || limit.kind == 3u32) && (limit.min > 0.0f32 || limit.max < 0.0f32 || j.axis.len_sq() < 0.000001f32)) ||
-			(limit.kind == 2u32 && (limit.swing < 0.0f32 || limit.twist_min > 0.0f32 || limit.twist_max < 0.0f32 || j.twist_axis.len_sq() < 0.000001f32)) {
+			(limit.kind == 2u32 && (limit.swing_min.x > 0.0f32 || limit.swing_min.y > 0.0f32 || limit.swing_max.x < 0.0f32 || limit.swing_max.y < 0.0f32 || limit.twist_min > 0.0f32 || limit.twist_max < 0.0f32 || j.twist_axis.len_sq() < 0.000001f32)) {
 			rig.issues.push(modeler.rig_error("joint_limits", "Invalid ${j.kind} axis or limits on ${n.id}. Include zero in the range."))
 		}
 		let local = if parent < 0i32 { n.world_mat } else { rig.skeleton.inv_bind[parent.to_u64()].mul(n.world_mat) }
@@ -234,7 +245,10 @@ priv fn resolve_hose(sc: modeler.EvaluatedScene, h: modeler.HoseDriverSpec, mut 
 		}
 		driver.helpers.push(bone.to_u32())
 	}
-	driver.rest_frames = modeler.hose_frames(driver, rig.rest_world[a.node_idx.to_u64()].mul(a.local), rig.rest_world[b.node_idx.to_u64()].mul(b.local))
+	let start = rig.rest_world[a.node_idx.to_u64()].mul(a.local)
+	let end = rig.rest_world[b.node_idx.to_u64()].mul(b.local)
+	driver.length = curve_length(hose_curve(driver, start, end, 1.0f32)) * (1.0f32 + std.f32.max(h.slack, 0.0f32))
+	driver.rest_frames = modeler.hose_frames(driver, start, end)
 	rig.hose_drivers.push(move driver)
 }
 
@@ -285,16 +299,48 @@ priv fn hermite(c: Centerline, t: f32) -> (spatial.Vec3, spatial.Vec3) {
 	(point, tangent.normalize())
 }
 
-/// Invert normalized arc length on a sampled polyline, then evaluate the cubic
-/// and its derivative at each anchor. Transport the fitting frame without roll.
-pub fn modeler.hose_frames(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Vec<anim.BoneTransform> {
+/// Cubic between two fittings. `pull` scales the end tangents, so a larger value gives a longer bow.
+priv fn hose_curve(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4, pull: f32) -> Centerline {
 	let delta = origin(end).sub(origin(start))
-	let d = delta.len()
-	let c = Centerline {
+	let d = delta.len()*pull
+	Centerline {
 		a: origin(start), delta: delta,
 		m0: modeler.xform_dir(start, h.start_tangent).normalize().scale(d),
 		m1: modeler.xform_dir(end, h.end_tangent).normalize().scale(d),
 	}
+}
+
+priv fn curve_length(c: Centerline) -> f32 {
+	let sum = 0.0f32
+	let prev = c.a
+	for k in 1..65u64 {
+		let (point, _) = hermite(c, k.to_f32() / 64.0f32)
+		sum += point.sub(prev).len()
+		prev = point
+	}
+	sum
+}
+
+/// Finds the bow that keeps the hose at its length. Fittings further apart than that pull the hose straight.
+priv fn fitted_curve(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Centerline {
+	if h.length <= 0.0f32 { return hose_curve(h, start, end, 1.0f32) }
+	let lo = 0.4f32
+	// A curve with a stronger pull along the line between the fittings folds back on itself.
+	let c = hose_curve(h, start, end, 1.0f32)
+	let along = std.f32.max(c.m0.dot(c.delta), c.m1.dot(c.delta)) / std.f32.max(c.delta.len_sq(), 0.000000001f32)
+	let hi = 2.5f32 / std.f32.max(along, 0.4f32)
+	if curve_length(hose_curve(h, start, end, lo)) >= h.length { return hose_curve(h, start, end, lo) }
+	for _ in 0..16u64 {
+		let mid = (lo+hi)*0.5f32
+		if curve_length(hose_curve(h, start, end, mid)) < h.length { lo = mid } else { hi = mid }
+	}
+	hose_curve(h, start, end, hi)
+}
+
+/// Invert normalized arc length on a sampled polyline, then evaluate the cubic
+/// and its derivative at each anchor. Transport the fitting frame without roll.
+pub fn modeler.hose_frames(h: modeler.ResolvedHoseDriver, start: spatial.Mat4, end: spatial.Mat4) -> Vec<anim.BoneTransform> {
+	let c = fitted_curve(h, start, end)
 	let lengths: Vec<f32> = [0.0f32]
 	let prev = c.a
 	for k in 1..65u64 {

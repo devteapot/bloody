@@ -821,7 +821,6 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 	}
 	let edge_counts = Map.new<PosEdgeKey, u32>()
 	let open_edges = 0u32
-	let non_manifold = false
 	let tris: Vec<modeler.AuditTri> = []
 	let bvh = spatial.Bvh3D.new()
 	let part = 0u64
@@ -837,9 +836,20 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 		let a = local_verts[i0]
 		let b = local_verts[i1]
 		let c = local_verts[i2]
+		// A tiny triangle still closes the surface, so count its edges before the size test.
+		let keys: [PosKey; 3] = [qkeys[i0], qkeys[i1], qkeys[i2]]
+		for k in 0u64..3u64 {
+			let edge = make_pos_edge_key(keys[k], keys[(k + 1u64) % 3u64])
+			let count = edge_counts.lookup(edge) ?? 0u32
+			// The inside test counts surface crossings, so it needs an even number of faces on every edge.
+			if count%2u32 == 0u32 { open_edges += 1u32 } else { open_edges -= 1u32 }
+			let _ = edge_counts.insert(edge, count + 1u32)
+		}
 		let area2 = b.sub(a).cross(c.sub(a)).len()
 		if area2 <= 0.000000001f32 {
-			degen += 1u32
+			// A small facet of a fine bevel is fine. A sliver is a defect.
+			let longest = std.f32.max(b.sub(a).len_sq(), std.f32.max(c.sub(b).len_sq(), a.sub(c).len_sq()))
+			if area2 <= longest * 0.001f32 { degen += 1u32 }
 			continue
 		}
 		let at = make_audit_tri(a, b, c)
@@ -855,19 +865,6 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 
 		uf_union(mut parent, i0, i1)
 		uf_union(mut parent, i1, i2)
-		let keys: [PosKey; 3] = [qkeys[i0], qkeys[i1], qkeys[i2]]
-		for k in 0u64..3u64 {
-			let edge = make_pos_edge_key(keys[k], keys[(k + 1u64) % 3u64])
-			let count = edge_counts.lookup(edge) ?? 0u32
-			if count == 0u32 {
-				open_edges += 1u32
-			} else if count == 1u32 {
-				open_edges -= 1u32
-			} else {
-				non_manifold = true
-			}
-			let _ = edge_counts.insert(edge, count + 1u32)
-		}
 	}
 	bvh.rebuild()
 
@@ -894,7 +891,7 @@ priv fn build_mesh_tri_index(emesh: modeler.EvaluatedMesh) -> MeshTriIndex {
 		component_sources: component_sources,
 		component_points: component_points,
 		bvh: bvh,
-		closed: !empty && non_finite == 0u32 && open_edges == 0u32 && !non_manifold,
+		closed: !empty && non_finite == 0u32 && open_edges == 0u32,
 		non_finite: non_finite,
 		degen: degen,
 		open_edges: open_edges,
@@ -935,86 +932,47 @@ priv fn refit_mesh_tri_index(mut idx: MeshTriIndex, points: [spatial.Vec3]) {
 	}
 }
 
-/// Finds the exact closest point on `idx`'s surface to `p_local` using expanding BVH box queries.
+/// Squared distance from `p` to a box. Zero inside.
+priv fn box_dist_sq(b: spatial.Aabb3D, p: spatial.Vec3) -> f64 {
+	let px = p.x.to_f64()
+	let py = p.y.to_f64()
+	let pz = p.z.to_f64()
+	let x = if px < b.min_x { b.min_x - px } else if px > b.max_x { px - b.max_x } else { 0.0 }
+	let y = if py < b.min_y { b.min_y - py } else if py > b.max_y { py - b.max_y } else { 0.0 }
+	let z = if pz < b.min_z { b.min_z - pz } else if pz > b.max_z { pz - b.max_z } else { 0.0 }
+	x * x + y * y + z * z
+}
+
+/// Finds the exact closest point on `idx`'s surface to `p_local`. Visits near boxes first and skips those
+/// further away than the best point so far.
 priv fn closest_surface_point(idx: MeshTriIndex, p_local: spatial.Vec3) -> Option<spatial.Vec3> {
-	if idx.tris.is_empty() || idx.bvh.nodes.is_empty() {
-		return .None
-	}
-	let root_b = idx.bvh.nodes[0u64].bounds
-	let rx = root_b.max_x - root_b.min_x
-	let ry = root_b.max_y - root_b.min_y
-	let rz = root_b.max_z - root_b.min_z
-	let root_diag = std.f64.sqrt(rx * rx + ry * ry + rz * rz).to_f32()
-	let max_r = std.f32.max(root_diag * 4.0f32, 1.0f32)
-
-	let r = 0.001f32
-	let cands: Vec<ecs.Entity> = []
-	let iters: u32 = 0u32
-	while cands.is_empty() && iters < 32u32 {
-		let rd = r.to_f64()
-		let qbox = spatial.Aabb3D {
-			min_x: p_local.x.to_f64() - rd,
-			min_y: p_local.y.to_f64() - rd,
-			min_z: p_local.z.to_f64() - rd,
-			max_x: p_local.x.to_f64() + rd,
-			max_y: p_local.y.to_f64() + rd,
-			max_z: p_local.z.to_f64() + rd,
-		}
-		cands = idx.bvh.query_box(qbox)
-		if cands.is_empty() {
-			if r >= max_r {
-				cands = idx.bvh.query_box(expand_aabb(root_b, 0.001))
-				break
+	if idx.tris.is_empty() || idx.bvh.nodes.is_empty() { return .None }
+	let best = 1.0e30
+	let found: Option<spatial.Vec3> = .None
+	let stack = Vec.with_capacity<(u64, f64)>(64u64)
+	stack.push((0u64, 0.0))
+	while !stack.is_empty() {
+		let (at, away) = stack[stack.len() - 1u64]
+		stack.truncate(stack.len() - 1u64)
+		if away >= best { continue }
+		let node = idx.bvh.nodes[at]
+		let first = node.left_or_first.to_u64()
+		if node.count > 0u32 {
+			for i in first..(first + node.count.to_u64()) {
+				if box_dist_sq(idx.bvh.entries[i].bounds, p_local) >= best { continue }
+				let t = idx.tris[idx.bvh.entries[i].entity.index.to_u64()]
+				let near = closest_pt_on_tri(p_local, t.a, t.b, t.c)
+				let d = p_local.sub(near).len_sq().to_f64()
+				if d < best { best = d; found = .Some(near) }
 			}
-			r = r * 2.0f32
+			continue
 		}
-		iters += 1u32
+		let right = node.right.to_u64()
+		let l = box_dist_sq(idx.bvh.nodes[first].bounds, p_local)
+		let r = box_dist_sq(idx.bvh.nodes[right].bounds, p_local)
+		if l < r { stack.push((right, r)); stack.push((first, l)) } else { stack.push((first, l)); stack.push((right, r)) }
 	}
-	if cands.is_empty() {
-		return .None
-	}
-
-	let best_d_sq = 1_000_000_000.0f32
-	let best_cp = p_local
-	for ci in 0u64..cands.len() {
-		let ti = cands[ci].index.to_u64()
-		if ti < idx.tris.len() {
-			let t = idx.tris[ti]
-			let cp = closest_pt_on_tri(p_local, t.a, t.b, t.c)
-			let d_sq = p_local.sub(cp).len_sq()
-			if d_sq < best_d_sq {
-				best_d_sq = d_sq
-				best_cp = cp
-			}
-		}
-	}
-
-	let d_best = std.f32.sqrt(std.f32.max(best_d_sq, 0.0f32))
-	if d_best > r {
-		let rd2 = (d_best + 0.00001f32).to_f64()
-		let qbox2 = spatial.Aabb3D {
-			min_x: p_local.x.to_f64() - rd2,
-			min_y: p_local.y.to_f64() - rd2,
-			min_z: p_local.z.to_f64() - rd2,
-			max_x: p_local.x.to_f64() + rd2,
-			max_y: p_local.y.to_f64() + rd2,
-			max_z: p_local.z.to_f64() + rd2,
-		}
-		let cands2 = idx.bvh.query_box(qbox2)
-		for ci in 0u64..cands2.len() {
-			let ti = cands2[ci].index.to_u64()
-			if ti < idx.tris.len() {
-				let t = idx.tris[ti]
-				let cp = closest_pt_on_tri(p_local, t.a, t.b, t.c)
-				let d_sq = p_local.sub(cp).len_sq()
-				if d_sq < best_d_sq {
-					best_d_sq = d_sq
-					best_cp = cp
-				}
-			}
-		}
-	}
-	.Some(best_cp)
+	found
 }
 
 priv fn update_inside_sample(
@@ -1980,16 +1938,17 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 				set_a, set_b, contact_tol, 0.0f32, true,
 				mesh_indices, node_mesh_ids, node_world_mats, node_inv_mats, node_bounds,
 			)
-			let ok = max_d <= 0.0f32 || (m.depth_known && m.depth <= max_d)
+			// Two open meshes have no measurable depth, so the approval alone decides.
+			let ok = max_d > 0.0f32 && (!m.depth_known || m.depth <= max_d)
 			let meas_doc = m.depth / scale
 			let lim_doc = max_d / scale
 			pair_checks.push(modeler.AuditCheck {
 				name: check_name,
 				passed: ok,
-				detail: "depth=${fmt_f1(meas_doc)} ${doc_unit_lbl} (limit=${fmt_f1(lim_doc)} ${doc_unit_lbl})",
+				detail: if m.depth_known { "depth=${fmt_f1(meas_doc)} ${doc_unit_lbl} (limit=${fmt_f1(lim_doc)} ${doc_unit_lbl})" } else { "depth unknown because both meshes are open" },
 				measured: meas_doc,
 				limit: lim_doc,
-				measured_kind: "exact",
+				measured_kind: if m.depth_known { "exact" } else { "unknown" },
 			})
 		}
 	}
@@ -2090,10 +2049,17 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 	}
 
 	let bad_pens = 0u32
+	let mounted = 0u32
+	let deepest = -1i32
 	let worst: Vec<u64> = []
 	for pi in 0u64..pairs.len() {
 		let pr = pairs[pi]
 		if pr.relation != "penetration" || (pr.depth_known && pr.penetration_depth <= max_pen) || seated_pairs.contains(pair_slots[pi]) {
+			continue
+		}
+		if links[pi].is_mounted() {
+			mounted += 1u32
+			if deepest < 0i32 || pr.penetration_depth > pairs[deepest.to_u64()].penetration_depth { deepest = pi.to_i32() }
 			continue
 		}
 		bad_pens += 1u32
@@ -2115,16 +2081,20 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 		} else {
 			box_push(node_bounds[slots.a], node_bounds[slots.b])
 		}
-		let depth = if pr.depth_known { "${fmt_f1(mm)} mm" } else { "unknown (open meshes, using bounds)" }
-		pen_hints.push("${pr.node_a} and ${pr.node_b} have depth ${depth}, axis ${fmt_vec(axis)}. Suggested push vector for ${pr.node_a} is ${fmt_vec(axis.scale(mm))} mm.")
+		let depth = if pr.depth_known { "${fmt_f1(mm)} mm" } else { "unknown because both meshes are open (${mesh_indices[node_mesh_ids[slots.a]].open_edges} and ${mesh_indices[node_mesh_ids[slots.b]].open_edges} unpaired edges), using bounds" }
+		pen_hints.push("${pr.node_a} and ${pr.node_b} have depth ${depth}, axis ${fmt_vec(axis)}. Suggested push vector for ${pr.node_a} is ${fmt_vec(axis.scale(mm))} mm. ${links[pi].joint_a} and ${links[pi].joint_b} are ${links[pi].movable} moving joints apart.")
 	}
 	let pen_ok = bad_pens == 0u32
 	let max_pen_mm = max_pen * 1000.0f32
+	let fits = if deepest < 0i32 { "" } else {
+		let pr = pairs[deepest.to_u64()]
+		", mounted=${mounted}, deepest ${pr.node_a} and ${pr.node_b} by ${fmt_f1(pr.penetration_depth_mm)} mm"
+	}
 	checks.push(modeler.AuditCheck {
 		name: "penetration_limit",
 		passed: pen_ok,
 		hint: join_hints(pen_hints, "\n"),
-		detail: "excess_penetrations=${bad_pens} (max_penetration=${fmt_f1(max_pen_mm)} mm)",
+		detail: "excess_penetrations=${bad_pens} (max_penetration=${fmt_f1(max_pen_mm)} mm)${fits}",
 		measured: bad_pens.to_f32(),
 		limit: max_pen / scale,
 		measured_kind: "exact",
@@ -2233,6 +2203,7 @@ pub fn modeler.audit_scene_with_rig(sc: modeler.EvaluatedScene, rig: modeler.Eva
 
 @derive(ecs.CanonicalEq, std.Show, std.Json)
 pub struct modeler.PairLink {
+	/// Joints that own the two parts. For skinned parts, the two that lie nearest each other.
 	pub node_a: str
 	pub node_b: str
 	pub joint_a: str
@@ -2263,23 +2234,35 @@ priv fn movable_distance(rig: modeler.EvaluatedRig, a: i32, b: i32) -> u32 {
 	count
 }
 
+/// Parts on one joint, or on joints next to each other, count as mounted in each other and may overlap at rest.
+pub fn modeler.PairLink.is_mounted(l: modeler.PairLink) -> bool { l.movable <= 1u32 }
+
 pub fn modeler.pair_link(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, a: u64, b: u64, allowed: bool) -> modeler.PairLink {
 	let link = modeler.PairLink {
 		node_a: sc.nodes[a].id.clone(), node_b: sc.nodes[b].id.clone(),
-		joint_a: "", joint_b: "", movable: 0u32, kind: "attached",
+		joint_a: "", joint_b: "", movable: 4294967295u32, kind: "attached",
 	}
 	let left = owners(rig, a)
 	let right = owners(rig, b)
-	// Use the most mobile pair so a shared influence cannot hide relative motion.
+	// Two skins that share a joint move together there, however far their other joints reach.
 	for x in left {
 		for y in right {
+			// The rod slides inside the sleeve, however far apart their joints sit.
+			if modeler.telescopes(rig, x, y) {
+				link.movable = 0u32
+				link.kind = "telescoping"
+				link.joint_a = rig.skeleton.names[x.to_u64()].clone()
+				link.joint_b = rig.skeleton.names[y.to_u64()].clone()
+				return link
+			}
 			let count = movable_distance(rig, x, y)
-			if count < link.movable { continue }
+			if count >= link.movable { continue }
 			link.movable = count
 			link.joint_a = if x < 0i32 { "scene" } else { rig.skeleton.names[x.to_u64()].clone() }
 			link.joint_b = if y < 0i32 { "scene" } else { rig.skeleton.names[y.to_u64()].clone() }
 		}
 	}
+	if left.is_empty() || right.is_empty() { link.movable = 0u32 }
 	if !allowed && link.movable > 0u32 { link.kind = if link.movable == 1u32 { "articulated" } else { "separate" } }
 	link
 }

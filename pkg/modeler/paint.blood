@@ -1,0 +1,910 @@
+namespace modeler;
+
+// ---------------------------------------------------------------------------
+// Painted materials: chart unwrapping, atlas packing, texel tables and baked shadows
+// ---------------------------------------------------------------------------
+
+/// Decoded colour picture and unwrapped layout of one painted material.
+@derive(std.Show)
+pub struct modeler.Picture {
+	pub size: u32
+	/// Hash of the texture coordinates. A stored picture is valid only for the same hash.
+	pub layout: str
+	pub charts: u64 = 0u64
+	/// Texels per metre at the scale of the first node that uses each mesh.
+	pub density: f32 = 0.0f32
+	pub png: Vec<u8> = []
+	pub image: Option<assets.TextureData> = .None
+	pub image_hash: u64 = 0u64
+}
+
+/// One mesh part in an atlas. Nodes that share a mesh share its texels.
+@derive(Copy)
+priv struct PaintedPart {
+	pub mesh: u64
+	pub part: u64
+	pub node: u64
+	pub scale: f32
+}
+
+priv struct Chart {
+	pub part: u64
+	pub tris: Vec<u32> = []
+	/// Projected corners, three per triangle, in metres from the chart's lower corner.
+	pub corners: Vec<spatial.Vec2> = []
+	pub w: f32 = 0.0f32
+	pub h: f32 = 0.0f32
+	pub x: u32 = 0u32
+	pub y: u32 = 0u32
+}
+
+/// Material index used by part `part` of node `n`.
+priv fn part_material(node: modeler.EvaluatedNode, part: modeler.MeshPart, names: Map<str, u32>) -> u32 {
+	if part.material.is_empty() { return node.material_idx }
+	names.lookup(part.material) ?? node.material_idx
+}
+
+priv fn material_names(materials: Vec<modeler.ModelMaterial>) -> Map<str, u32> {
+	let out = Map.new<str, u32>()
+	for i in 0..materials.len() {
+		if !materials[i].name.is_empty() { let _ = out.insert(materials[i].name.clone(),i.to_u32()) }
+	}
+	out
+}
+
+priv fn painted_parts(meshes: Vec<modeler.EvaluatedMesh>, nodes: Vec<modeler.EvaluatedNode>, materials: Vec<modeler.ModelMaterial>, target: u32, mut issues: Vec<modeler.AuditCheck>) -> Vec<PaintedPart> {
+	let names = material_names(materials)
+	let out: Vec<PaintedPart> = []
+	let owners = Map.new<EdgeKey, u32>()
+	for i in 0..nodes.len() {
+		if !nodes[i].visible { continue }
+		let .Some(mid) = nodes[i].mesh_idx else { continue }
+		let mesh = meshes[mid.to_u64()]
+		for k in 0..mesh.parts.len() {
+			let used = part_material(nodes[i],mesh.parts[k],names)
+			if materials[used.to_u64()].paint.is_none() { continue }
+			let key = EdgeKey { a: mid, b: k.to_u32() }
+			if owners.lookup(key) is .Some(first) {
+				if first != used && used == target {
+					issues.push(modeler.rig_error("paint_shared","${nodes[i].id} shares its mesh with a node that uses the painted material ${materials[first.to_u64()].name}. Build a separate mesh for it."))
+				}
+				continue
+			}
+			let _ = owners.insert(key,used)
+			if used != target { continue }
+			let m = nodes[i].world_mat.m
+			let det = m[0]*(m[5]*m[10]-m[6]*m[9]) - m[4]*(m[1]*m[10]-m[2]*m[9]) + m[8]*(m[1]*m[6]-m[2]*m[5])
+			let scale = std.f32.pow(std.f32.max(std.f32.abs(det),1e-18f32),1.0f32/3.0f32)
+			out.push(PaintedPart { mesh: mid.to_u64(), part: k, node: i, scale: scale })
+		}
+	}
+	out
+}
+
+priv fn vertex_pos(mesh: assets.MeshData, i: u32) -> spatial.Vec3 {
+	let v = mesh.vertices[i.to_u64()]
+	spatial.Vec3.new(v.px,v.py,v.pz)
+}
+
+/// Splits a part into charts whose triangles face within about 55 degrees of the chart direction.
+priv fn grow_charts(part: modeler.MeshPart, owner: u64, scale: f32, mut charts: Vec<Chart>) {
+	let mesh = part.mesh
+	let count = mesh.indices.len()/3u64
+	let normals: Vec<spatial.Vec3> = []
+	let areas: Vec<f32> = []
+	let edges = Map.new<EdgeKey, u32>()
+	// Up to three neighbours per triangle, joined through source vertices because sharp edges split vertices.
+	let next: Vec<u32> = []
+	let none = 4294967295u32
+	for t in 0..count {
+		let a = vertex_pos(mesh,mesh.indices[t*3u64])
+		let raw = vertex_pos(mesh,mesh.indices[t*3u64+1u64]).sub(a).cross(vertex_pos(mesh,mesh.indices[t*3u64+2u64]).sub(a))
+		let len = raw.len()
+		areas.push(len*0.5f32)
+		normals.push(if len > 1e-14f32 { raw.scale(1.0f32/len) } else { spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 } })
+		for k in 0..3u64 {
+			next.push(none)
+			let u = part.source_vertex_ids[mesh.indices[t*3u64+k].to_u64()]
+			let v = part.source_vertex_ids[mesh.indices[t*3u64+(k+1u64)%3u64].to_u64()]
+			let key = make_edge_key(u,v)
+			if edges.lookup(key) is .Some(half) {
+				if next[half.to_u64()] == none {
+					next[half.to_u64()] = t.to_u32()
+					next[t*3u64+k] = half/3u32
+				}
+			} else { let _ = edges.insert(key,(t*3u64+k).to_u32()) }
+		}
+	}
+	let taken: Vec<bool> = []
+	let queued: Vec<u32> = []
+	for _ in 0..count { taken.push(false); queued.push(0u32) }
+	let round = 0u32
+	for seed in 0..count {
+		// The second pass collects triangles that turned away from their chart's final direction.
+		while !taken[seed] {
+			round += 1u32
+			let members: Vec<u32> = [seed.to_u32()]
+			let sum = normals[seed].scale(std.f32.max(areas[seed],1e-14f32))
+			let head = 0u64
+			queued[seed] = round
+			while head < members.len() {
+				let t = members[head].to_u64()
+				head += 1u64
+				let dir = sum.normalize()
+				for k in 0..3u64 {
+					let o = next[t*3u64+k]
+					if o == none || taken[o.to_u64()] || queued[o.to_u64()] == round { continue }
+					let n = normals[o.to_u64()]
+					if areas[o.to_u64()] > 1e-14f32 && (n.dot(dir) < 0.6f32 || n.dot(normals[seed]) < 0.42f32) { continue }
+					queued[o.to_u64()] = round
+					members.push(o)
+					sum = sum.add(n.scale(areas[o.to_u64()]))
+				}
+			}
+			let dir = sum.normalize()
+			if dir.len_sq() < 0.5f32 { dir = spatial.Vec3.new(0.0f32,1.0f32,0.0f32) }
+			let facing: Vec<u32> = []
+			for t in members {
+				if t.to_u64() != seed && areas[t.to_u64()] > 1e-14f32 && normals[t.to_u64()].dot(dir) < 0.25f32 { continue }
+				facing.push(t)
+			}
+			let chart = Chart { part: owner, tris: drop_overlaps(mesh,dir,facing) }
+			for t in chart.tris { taken[t.to_u64()] = true }
+			project_chart(mesh,dir,scale,mut chart)
+			charts.push(move chart)
+		}
+	}
+}
+
+/// Picture axes of a chart that faces `dir`. Rows run downwards in the picture.
+priv fn chart_axes(dir: spatial.Vec3) -> (spatial.Vec3, spatial.Vec3) {
+	let ref_v = if std.f32.abs(dir.y) < 0.9f32 { spatial.Vec3.new(0.0f32,1.0f32,0.0f32) } else { spatial.Vec3.new(1.0f32,0.0f32,0.0f32) }
+	let ax = ref_v.cross(dir).normalize()
+	(ax,ax.cross(dir))
+}
+
+/// True when two triangles share an area wider than `slack`. `a` and `b` index the first corners in `flat`.
+priv fn corners_overlap(flat: [spatial.Vec2], a: u64, b: u64, slack: f32) -> bool {
+	for (owner,_) in [(a,b),(b,a)] {
+		for k in 0..3u64 {
+			let p = flat[owner+k]
+			let q = flat[owner+(k+1u64)%3u64]
+			let nx = q.y-p.y
+			let ny = p.x-q.x
+			let len = std.f32.sqrt(nx*nx+ny*ny)
+			if len <= 0.0f32 { continue }
+			let lo_a = std.f32.INFINITY
+			let hi_a = -std.f32.INFINITY
+			let lo_b = std.f32.INFINITY
+			let hi_b = -std.f32.INFINITY
+			for i in 0..3u64 {
+				let u = (flat[a+i].x*nx+flat[a+i].y*ny)/len
+				let v = (flat[b+i].x*nx+flat[b+i].y*ny)/len
+				lo_a = std.f32.min(lo_a,u)
+				hi_a = std.f32.max(hi_a,u)
+				lo_b = std.f32.min(lo_b,v)
+				hi_b = std.f32.max(hi_b,v)
+			}
+			if std.f32.min(hi_a,hi_b)-std.f32.max(lo_a,lo_b) <= slack { return false }
+		}
+	}
+	true
+}
+
+/// Keeps the triangles of `tris` that do not cover an earlier one when seen along `dir`.
+/// A surface that folds over itself would otherwise put two places on the same texels.
+priv fn drop_overlaps(mesh: assets.MeshData, dir: spatial.Vec3, tris: Vec<u32>) -> Vec<u32> {
+	let (ax,ay) = chart_axes(dir)
+	let origin = vertex_pos(mesh,mesh.indices[tris[0].to_u64()*3u64])
+	let flat: Vec<spatial.Vec2> = []
+	let lo = spatial.Vec2.new(std.f32.INFINITY,std.f32.INFINITY)
+	let hi = spatial.Vec2.new(-std.f32.INFINITY,-std.f32.INFINITY)
+	let extent = 0.0f32
+	let boxes: Vec<(spatial.Vec2, spatial.Vec2)> = []
+	for t in tris {
+		let a = spatial.Vec2.new(std.f32.INFINITY,std.f32.INFINITY)
+		let b = spatial.Vec2.new(-std.f32.INFINITY,-std.f32.INFINITY)
+		for k in 0..3u64 {
+			let p = vertex_pos(mesh,mesh.indices[t.to_u64()*3u64+k]).sub(origin)
+			let q = spatial.Vec2.new(p.dot(ax),p.dot(ay))
+			a = spatial.Vec2.new(std.f32.min(a.x,q.x),std.f32.min(a.y,q.y))
+			b = spatial.Vec2.new(std.f32.max(b.x,q.x),std.f32.max(b.y,q.y))
+			flat.push(q)
+		}
+		boxes.push((a,b))
+		extent += std.f32.max(b.x-a.x,b.y-a.y)
+		lo = spatial.Vec2.new(std.f32.min(lo.x,a.x),std.f32.min(lo.y,a.y))
+		hi = spatial.Vec2.new(std.f32.max(hi.x,b.x),std.f32.max(hi.y,b.y))
+	}
+	let span = std.f32.max(hi.x-lo.x,hi.y-lo.y)
+	if span <= 0.0f32 { return tris.clone() }
+	// Neighbours touch along edges, so ignore an overlap far below one texel.
+	let slack = span*0.00001f32
+	let cell = std.f32.max(extent*2.0f32/tris.len().to_f32(),span/256.0f32)
+	let cols = ((hi.x-lo.x)/cell).to_u64()+1u64
+	let rows = ((hi.y-lo.y)/cell).to_u64()+1u64
+	// Each grid cell holds a linked list of the kept triangles that touch it.
+	let none = 4294967295u32
+	let heads: Vec<u32> = []
+	for _ in 0..cols*rows { heads.push(none) }
+	let entry_tri: Vec<u32> = []
+	let entry_next: Vec<u32> = []
+	let out: Vec<u32> = []
+	for i in 0..tris.len() {
+		let (a,b) = boxes[i]
+		let x0 = ((a.x-lo.x)/cell).to_u64()
+		let x1 = ((b.x-lo.x)/cell).to_u64()
+		let y0 = ((a.y-lo.y)/cell).to_u64()
+		let y1 = ((b.y-lo.y)/cell).to_u64()
+		let clear = true
+		for y in y0..=y1 {
+			for x in x0..=x1 {
+				let e = heads[y*cols+x]
+				while clear && e != none {
+					let j = entry_tri[e.to_u64()].to_u64()
+					e = entry_next[e.to_u64()]
+					let (c,d) = boxes[j]
+					if c.x >= b.x || d.x <= a.x || c.y >= b.y || d.y <= a.y { continue }
+					if corners_overlap(flat.view_of(),i*3u64,j*3u64,slack) { clear = false }
+				}
+			}
+		}
+		if !clear { continue }
+		out.push(tris[i])
+		for y in y0..=y1 {
+			for x in x0..=x1 {
+				entry_next.push(heads[y*cols+x])
+				heads[y*cols+x] = entry_tri.len().to_u32()
+				entry_tri.push(i.to_u32())
+			}
+		}
+	}
+	out
+}
+
+/// Projects a chart along `dir` and turns it to the angle with the smallest bounding box.
+priv fn project_chart(mesh: assets.MeshData, dir: spatial.Vec3, scale: f32, mut chart: Chart) {
+	let (ax,ay) = chart_axes(dir)
+	let flat: Vec<spatial.Vec2> = []
+	for t in chart.tris {
+		for k in 0..3u64 {
+			let p = vertex_pos(mesh,mesh.indices[t.to_u64()*3u64+k]).scale(scale)
+			flat.push(spatial.Vec2.new(p.dot(ax),p.dot(ay)))
+		}
+	}
+	let best = std.f32.INFINITY
+	for step in 0..6u64 {
+		let angle = step.to_f32()*std.f32.PI/12.0f32
+		let c = std.f32.cos(angle)
+		let s = std.f32.sin(angle)
+		let lo = spatial.Vec2.new(std.f32.INFINITY,std.f32.INFINITY)
+		let hi = spatial.Vec2.new(-std.f32.INFINITY,-std.f32.INFINITY)
+		let turned: Vec<spatial.Vec2> = []
+		for p in flat {
+			let q = spatial.Vec2.new(c*p.x-s*p.y,s*p.x+c*p.y)
+			lo = spatial.Vec2.new(std.f32.min(lo.x,q.x),std.f32.min(lo.y,q.y))
+			hi = spatial.Vec2.new(std.f32.max(hi.x,q.x),std.f32.max(hi.y,q.y))
+			turned.push(q)
+		}
+		let w = hi.x-lo.x
+		let h = hi.y-lo.y
+		if w*h >= best*0.98f32 { continue }
+		best = w*h
+		// Wide charts pack into flat rows.
+		let swap = h > w
+		chart.w = if swap { h } else { w }
+		chart.h = if swap { w } else { h }
+		for q in mut turned { q = if swap { spatial.Vec2.new(hi.y-q.y,q.x-lo.x) } else { spatial.Vec2.new(q.x-lo.x,q.y-lo.y) } }
+		chart.corners = move turned
+	}
+	if chart.corners.is_empty() { chart.corners = flat }
+}
+
+@derive(Copy)
+priv struct SkylineStep {
+	pub x: u32
+	pub y: u32
+	pub w: u32
+}
+
+priv fn chart_texels(length: f32, density: f32, gutter: u32) -> u32 {
+	std.f32.ceil(length*density).to_u32() + 1u32 + gutter*2u32
+}
+
+/// Places every chart on a skyline, tallest first. Returns false when one does not fit.
+priv fn pack_charts(mut charts: Vec<Chart>, order: Vec<u64>, density: f32, size: u32, gutter: u32) -> bool {
+	let line: Vec<SkylineStep> = [SkylineStep { x: 0u32, y: 0u32, w: size }]
+	for id in order {
+		let w = chart_texels(charts[id].w,density,gutter)
+		let h = chart_texels(charts[id].h,density,gutter)
+		let best_y = size + 1u32
+		let best = 0u64
+		for i in 0..line.len() {
+			if line[i].x + w > size { break }
+			let y = 0u32
+			let covered = 0u32
+			let j = i
+			while covered < w {
+				y = std.num.max(y,line[j].y)
+				covered += line[j].w
+				j += 1u64
+			}
+			if y + h <= size && y < best_y { best_y = y; best = i }
+		}
+		if best_y > size { return false }
+		let x = line[best].x
+		charts[id].x = x + gutter
+		charts[id].y = best_y + gutter
+		let next: Vec<SkylineStep> = []
+		for i in 0..best { next.push(line[i]) }
+		next.push(SkylineStep { x: x, y: best_y+h, w: w })
+		for i in best..line.len() {
+			let end = line[i].x + line[i].w
+			if end <= x+w { continue }
+			let start = std.num.max(line[i].x,x+w)
+			next.push(SkylineStep { x: start, y: line[i].y, w: end-start })
+		}
+		line = move next
+	}
+	true
+}
+
+priv fn atlas_gutter(size: u32) -> u32 { std.num.max(2u32,size/512u32) }
+
+@overflow(wrap)
+priv fn mix_hash(h: u64, v: u32) -> u64 { (h ^ v.to_u64()) * 1099511628211u64 }
+
+/// Unwraps every part of one painted material into a shared square and splits vertices at chart borders.
+priv fn unwrap_material(mut meshes: Vec<modeler.EvaluatedMesh>, parts: Vec<PaintedPart>, size: u32) -> Option<modeler.Picture> {
+	let charts: Vec<Chart> = []
+	let area = 0.0f32
+	for i in 0..parts.len() {
+		grow_charts(meshes[parts[i].mesh].parts[parts[i].part],i,parts[i].scale,mut charts)
+	}
+	let order: Vec<u64> = []
+	for i in 0..charts.len() {
+		order.push(i)
+		area += charts[i].w*charts[i].h
+	}
+	order.sort_by() { a, b =>
+		if charts[a].h > charts[b].h { std.Ordering.Less }
+		else if charts[a].h < charts[b].h { std.Ordering.Greater }
+		else if a < b { std.Ordering.Less } else { std.Ordering.Greater }
+	}
+	let gutter = atlas_gutter(size)
+	let density = size.to_f32()/std.f32.sqrt(std.f32.max(area,1e-12f32))
+	let fits = for _ in 0..120u64 {
+		if pack_charts(mut charts,order,density,size,gutter) { break true }
+		density *= 0.95f32
+	} else { false }
+	if !fits { return .None }
+
+	let hash = mix_hash(14695981039346656037u64,size)
+	let at = 0u64
+	for i in 0..parts.len() {
+		let old = meshes[parts[i].mesh].parts[parts[i].part].mesh.clone()
+		let sources = meshes[parts[i].mesh].parts[parts[i].part].source_vertex_ids.clone()
+		let out = assets.MeshData { vertices: [], indices: old.indices.clone() }
+		let ids: Vec<u32> = []
+		// Vertex already emitted for the current chart.
+		let seen: Vec<u64> = []
+		let emitted: Vec<u32> = []
+		for _ in 0..old.vertices.len() { seen.push(0u64); emitted.push(0u32) }
+		while at < charts.len() && charts[at].part == i {
+			let chart = charts[at]
+			at += 1u64
+			for t in 0..chart.tris.len() {
+				for k in 0..3u64 {
+					let corner = chart.tris[t].to_u64()*3u64+k
+					let v = old.indices[corner].to_u64()
+					if seen[v] != at {
+						seen[v] = at
+						emitted[v] = out.vertices.len().to_u32()
+						let vertex = old.vertices[v]
+						let q = chart.corners[t*3u64+k]
+						vertex.u = (chart.x.to_f32()+0.5f32+q.x*density)/size.to_f32()
+						vertex.v = (chart.y.to_f32()+0.5f32+q.y*density)/size.to_f32()
+						hash = mix_hash(mix_hash(hash,std.f32.to_bits(vertex.u)),std.f32.to_bits(vertex.v))
+						out.vertices.push(vertex)
+						ids.push(sources[v])
+					}
+					out.indices[corner] = emitted[v]
+				}
+			}
+		}
+		for index in out.indices { hash = mix_hash(hash,index) }
+		meshes[parts[i].mesh].parts[parts[i].part].mesh = move out
+		meshes[parts[i].mesh].parts[parts[i].part].source_vertex_ids = move ids
+	}
+	.Some(modeler.Picture { size: size, layout: "$hash", charts: charts.len(), density: density })
+}
+
+/// Unwraps the painted materials and decodes their pictures. The result has one entry per material.
+priv fn evaluate_pictures(mut meshes: Vec<modeler.EvaluatedMesh>, nodes: Vec<modeler.EvaluatedNode>, mut materials: Vec<modeler.ModelMaterial>, mut issues: Vec<modeler.AuditCheck>) -> Vec<Option<modeler.Picture>> {
+	let out: Vec<Option<modeler.Picture>> = []
+	for i in 0..materials.len() {
+		let .Some(spec) = materials[i].paint.clone() else { out.push(.None); continue }
+		let name = materials[i].name.clone()
+		// The decoded picture lives in the scene. Clones of the material stay small.
+		materials[i].paint = .Some(modeler.PaintSpec { size: spec.size, layout: spec.layout.clone() })
+		if spec.size < 64u32 || spec.size > 8192u32 {
+			issues.push(modeler.rig_error("paint_size","Material ${name} needs a picture size between 64 and 8192"))
+			out.push(.None)
+			continue
+		}
+		let parts = painted_parts(meshes,nodes,materials,i.to_u32(),mut issues)
+		if parts.is_empty() { out.push(.None); continue }
+		let .Some(picture) = unwrap_material(mut meshes,parts,spec.size) else {
+			issues.push(modeler.rig_error("paint_size","The meshes of material ${name} do not fit in ${spec.size} texels. Raise the size or merge small parts."))
+			out.push(.None)
+			continue
+		}
+		if !spec.png.is_empty() {
+			if spec.layout != picture.layout {
+				issues.push(modeler.rig_error("paint_stale","The meshes of material ${name} changed after it was painted. Paint it again."))
+			} else {
+				picture.png = assets.decode_base64(std.bytes.of_str(spec.png).view_of()) ?? []
+				picture.image = assets.decode_png_rgba8(picture.png.view_of())
+				let valid = if picture.image is .Some(image) { image.width == spec.size && image.height == spec.size } else { false }
+				if picture.image is .Some(image) { picture.image_hash = render.hash_texture_data(image) }
+				if !valid {
+					picture.image = .None
+					issues.push(modeler.rig_error("paint_png","Material ${name} needs an 8-bit PNG of ${spec.size} by ${spec.size} pixels"))
+				}
+			}
+		}
+		out.push(.Some(move picture))
+	}
+	out
+}
+
+// ---------------------------------------------------------------------------
+// Texel tables for the painter
+// ---------------------------------------------------------------------------
+
+/// Everything a painter needs to colour one material. Positions are world rest positions in metres.
+pub struct modeler.PaintTable {
+	pub material: str
+	pub size: u32
+	pub layout: str
+	pub charts: u64
+	pub density: f32
+	/// Texel index (row * size + column), triangle and weights of its second and third corner.
+	pub texels: Vec<u32> = []
+	pub texel_tris: Vec<u32> = []
+	pub weight_b: Vec<f32> = []
+	pub weight_c: Vec<f32> = []
+	pub tris: Vec<u32> = []
+	pub positions: Vec<spatial.Vec3> = []
+	pub normals: Vec<spatial.Vec3> = []
+	/// Index into `node_ids`.
+	pub vertex_nodes: Vec<u32> = []
+	pub vertex_sources: Vec<u32> = []
+	/// Share of the sky that nearby surfaces hide at each texel, between 0 and 1.
+	pub shade: Vec<f32> = []
+	pub node_ids: Vec<str> = []
+	pub node_sources: Vec<u64> = []
+}
+
+const NO_TEXEL: u32 = 4294967295u32
+
+/// Assigns texels to triangles. Returns the row of every texel in the table, or NO_TEXEL.
+priv fn rasterize(mut table: modeler.PaintTable, uvs: Vec<spatial.Vec2>) -> Vec<u32> {
+	let size = table.size.to_i32()
+	let owner = Vec.with_capacity<u32>(table.size.to_u64()*table.size.to_u64())
+	for _ in 0..table.size.to_u64()*table.size.to_u64() { owner.push(NO_TEXEL) }
+	for t in 0..table.tris.len()/3u64 {
+		let a = uvs[table.tris[t*3u64].to_u64()]
+		let b = uvs[table.tris[t*3u64+1u64].to_u64()]
+		let c = uvs[table.tris[t*3u64+2u64].to_u64()]
+		let det = (b.x-a.x)*(c.y-a.y)-(c.x-a.x)*(b.y-a.y)
+		if std.f32.abs(det) < 1e-9f32 { continue }
+		let x0 = std.num.max(0i32,std.f32.floor(std.f32.min(a.x,std.f32.min(b.x,c.x))-0.5f32).to_i32())
+		let x1 = std.num.min(size-1i32,std.f32.ceil(std.f32.max(a.x,std.f32.max(b.x,c.x))-0.5f32).to_i32())
+		let y0 = std.num.max(0i32,std.f32.floor(std.f32.min(a.y,std.f32.min(b.y,c.y))-0.5f32).to_i32())
+		let y1 = std.num.min(size-1i32,std.f32.ceil(std.f32.max(a.y,std.f32.max(b.y,c.y))-0.5f32).to_i32())
+		for y in y0..=y1 {
+			for x in x0..=x1 {
+				let px = x.to_f32()+0.5f32-a.x
+				let py = y.to_f32()+0.5f32-a.y
+				let u = (px*(c.y-a.y)-(c.x-a.x)*py)/det
+				let v = ((b.x-a.x)*py-px*(b.y-a.y))/det
+				if u < -0.0001f32 || v < -0.0001f32 || u+v > 1.0001f32 { continue }
+				let at = (y*size+x).to_u64()
+				if owner[at] != NO_TEXEL { continue }
+				owner[at] = table.texels.len().to_u32()
+				table.texels.push(at.to_u32())
+				table.texel_tris.push(t.to_u32())
+				table.weight_b.push(u)
+				table.weight_c.push(v)
+			}
+		}
+	}
+	owner
+}
+
+/// Grows each chart by the gutter, so that bilinear filtering never reads an empty texel.
+priv fn grow_gutter(mut table: modeler.PaintTable, mut owner: Vec<u32>) {
+	let size = table.size.to_i32()
+	let start = 0u64
+	for _ in 0u32..atlas_gutter(table.size) {
+		let end = table.texels.len()
+		for i in start..end {
+			let x = (table.texels[i]%table.size).to_i32()
+			let y = (table.texels[i]/table.size).to_i32()
+			for dy in -1i32..=1i32 {
+				for dx in -1i32..=1i32 {
+					let nx = x+dx
+					let ny = y+dy
+					if nx < 0i32 || ny < 0i32 || nx >= size || ny >= size { continue }
+					let at = (ny*size+nx).to_u64()
+					if owner[at] != NO_TEXEL { continue }
+					owner[at] = i.to_u32()
+					table.texels.push(at.to_u32())
+					table.texel_tris.push(table.texel_tris[i])
+					table.weight_b.push(table.weight_b[i])
+					table.weight_c.push(table.weight_c[i])
+					table.shade.push(table.shade[i])
+				}
+			}
+		}
+		start = end
+	}
+}
+
+@derive(Copy)
+priv struct ShadeTri {
+	pub a: spatial.Vec3
+	pub e1: spatial.Vec3
+	pub e2: spatial.Vec3
+}
+
+@derive(Copy)
+priv struct ShadeBox {
+	pub lo: spatial.Vec3
+	pub hi: spatial.Vec3
+}
+
+/// Balanced tree over triangles in Morton order. Node k has children 2k+1 and 2k+2.
+priv struct ShadeTree {
+	pub tris: Vec<ShadeTri> = []
+	pub boxes: Vec<ShadeBox> = []
+	pub leaves: u64 = 1u64
+}
+
+@derive(Copy)
+priv struct MortonTri {
+	pub code: u64
+	pub index: u64
+}
+
+priv fn spread_bits(v: u64) -> u64 {
+	let x = v & 1023u64
+	x = (x | (x << 16u64)) & 50331903u64
+	x = (x | (x << 8u64)) & 50393103u64
+	x = (x | (x << 4u64)) & 51130563u64
+	(x | (x << 2u64)) & 153391689u64
+}
+
+priv fn min_vec(a: spatial.Vec3, b: spatial.Vec3) -> spatial.Vec3 {
+	spatial.Vec3.new(std.f32.min(a.x,b.x),std.f32.min(a.y,b.y),std.f32.min(a.z,b.z))
+}
+
+priv fn max_vec(a: spatial.Vec3, b: spatial.Vec3) -> spatial.Vec3 {
+	spatial.Vec3.new(std.f32.max(a.x,b.x),std.f32.max(a.y,b.y),std.f32.max(a.z,b.z))
+}
+
+priv fn build_shade_tree(sc: modeler.EvaluatedScene) -> ShadeTree {
+	let tris: Vec<ShadeTri> = []
+	let order: Vec<MortonTri> = []
+	let b = sc.scene_bounds
+	let lo = spatial.Vec3.new(b.min_x.to_f32(),b.min_y.to_f32(),b.min_z.to_f32())
+	let span = std.f32.max((b.max_x-b.min_x).to_f32(),std.f32.max((b.max_y-b.min_y).to_f32(),(b.max_z-b.min_z).to_f32()))
+	let grid = 1023.0f32/std.f32.max(span,1e-9f32)
+	for node in sc.nodes {
+		if !node.visible { continue }
+		let .Some(mid) = node.mesh_idx else { continue }
+		for part in sc.meshes[mid.to_u64()].parts {
+			let world: Vec<spatial.Vec3> = []
+			for v in part.mesh.vertices { world.push(modeler.xform_point(node.world_mat,spatial.Vec3.new(v.px,v.py,v.pz))) }
+			for t in 0..part.mesh.indices.len()/3u64 {
+				let p = world[part.mesh.indices[t*3u64].to_u64()]
+				let q = world[part.mesh.indices[t*3u64+1u64].to_u64()]
+				let r = world[part.mesh.indices[t*3u64+2u64].to_u64()]
+				let c = p.add(q).add(r).scale(1.0f32/3.0f32).sub(lo).scale(grid)
+				let code = spread_bits(std.f32.max(c.x,0.0f32).to_u64())
+					| (spread_bits(std.f32.max(c.y,0.0f32).to_u64()) << 1u64)
+					| (spread_bits(std.f32.max(c.z,0.0f32).to_u64()) << 2u64)
+				order.push(MortonTri { code: code, index: tris.len() })
+				tris.push(ShadeTri { a: p, e1: q.sub(p), e2: r.sub(p) })
+			}
+		}
+	}
+	order.sort_by() { x, y =>
+		if x.code < y.code || (x.code == y.code && x.index < y.index) { std.Ordering.Less } else { std.Ordering.Greater }
+	}
+	let tree = ShadeTree {}
+	for o in order { tree.tris.push(tris[o.index]) }
+	while tree.leaves*4u64 < tree.tris.len() { tree.leaves *= 2u64 }
+	let far = std.f32.INFINITY
+	let empty = ShadeBox { lo: spatial.Vec3.new(far,far,far), hi: spatial.Vec3.new(-far,-far,-far) }
+	for _ in 0..tree.leaves*2u64-1u64 { tree.boxes.push(empty) }
+	for leaf in 0..tree.leaves {
+		let box_ = empty
+		for i in leaf*tree.tris.len()/tree.leaves..(leaf+1u64)*tree.tris.len()/tree.leaves {
+			let t = tree.tris[i]
+			for p in [t.a,t.a.add(t.e1),t.a.add(t.e2)] { box_ = ShadeBox { lo: min_vec(box_.lo,p), hi: max_vec(box_.hi,p) } }
+		}
+		tree.boxes[tree.leaves-1u64+leaf] = box_
+	}
+	let k = tree.leaves-1u64
+	while k > 0u64 {
+		k -= 1u64
+		let l = tree.boxes[2u64*k+1u64]
+		let r = tree.boxes[2u64*k+2u64]
+		tree.boxes[k] = ShadeBox { lo: min_vec(l.lo,r.lo), hi: max_vec(l.hi,r.hi) }
+	}
+	tree
+}
+
+/// Distance at which a ray enters the box, or `best` when it misses. Plain comparisons run several times
+/// faster here than std.f32.min and max, which also handle NaN.
+priv fn box_entry(b: ShadeBox, o: spatial.Vec3, inv: spatial.Vec3, best: f32) -> f32 {
+	let near = 0.0f32
+	let far = best
+	let x0 = (b.lo.x-o.x)*inv.x
+	let x1 = (b.hi.x-o.x)*inv.x
+	if x0 < x1 {
+		if x0 > near { near = x0 }
+		if x1 < far { far = x1 }
+	} else {
+		if x1 > near { near = x1 }
+		if x0 < far { far = x0 }
+	}
+	let y0 = (b.lo.y-o.y)*inv.y
+	let y1 = (b.hi.y-o.y)*inv.y
+	if y0 < y1 {
+		if y0 > near { near = y0 }
+		if y1 < far { far = y1 }
+	} else {
+		if y1 > near { near = y1 }
+		if y0 < far { far = y0 }
+	}
+	let z0 = (b.lo.z-o.z)*inv.z
+	let z1 = (b.hi.z-o.z)*inv.z
+	if z0 < z1 {
+		if z0 > near { near = z0 }
+		if z1 < far { far = z1 }
+	} else {
+		if z1 > near { near = z1 }
+		if z0 < far { far = z0 }
+	}
+	if near > far { best } else { near }
+}
+
+/// Distance to the nearest triangle along the ray, or `reach` when nothing is closer.
+priv fn nearest_hit(tree: ShadeTree, o: spatial.Vec3, d: spatial.Vec3, reach: f32) -> f32 {
+	let best = reach
+	let ix = 1.0f32/(if std.f32.abs(d.x) < 1e-8f32 { 1e-8f32 } else { d.x })
+	let iy = 1.0f32/(if std.f32.abs(d.y) < 1e-8f32 { 1e-8f32 } else { d.y })
+	let iz = 1.0f32/(if std.f32.abs(d.z) < 1e-8f32 { 1e-8f32 } else { d.z })
+	let inv = spatial.Vec3.new(ix,iy,iz)
+	// Each entry keeps the distance at which the ray enters its box, so that a later hit can discard it.
+	let stack: [u32; 64] = [0u32; 64]
+	let enter: [f32; 64] = [0.0f32; 64]
+	enter[0] = box_entry(tree.boxes[0],o,inv,best)
+	let depth = 1u64
+	while depth > 0u64 {
+		depth -= 1u64
+		if enter[depth] >= best { continue }
+		let k = stack[depth].to_u64()
+		if k+1u64 < tree.leaves {
+			let l = box_entry(tree.boxes[2u64*k+1u64],o,inv,best)
+			let r = box_entry(tree.boxes[2u64*k+2u64],o,inv,best)
+			// The nearer box goes on top.
+			for right in if l < r { [true,false] } else { [false,true] } {
+				let near = if right { r } else { l }
+				if near >= best { continue }
+				stack[depth] = (2u64*k+(if right { 2u64 } else { 1u64 })).to_u32()
+				enter[depth] = near
+				depth += 1u64
+			}
+			continue
+		}
+		let leaf = k+1u64-tree.leaves
+		for i in leaf*tree.tris.len()/tree.leaves..(leaf+1u64)*tree.tris.len()/tree.leaves {
+			let t = tree.tris[i]
+			let h = d.cross(t.e2)
+			let det = t.e1.dot(h)
+			if std.f32.abs(det) < 1e-16f32 { continue }
+			let s = o.sub(t.a)
+			let u = s.dot(h)/det
+			if u < 0.0f32 || u > 1.0f32 { continue }
+			let q = s.cross(t.e1)
+			let v = d.dot(q)/det
+			if v < 0.0f32 || u+v > 1.0f32 { continue }
+			let dist = t.e2.dot(q)/det
+			if dist > 0.0f32 && dist < best { best = dist }
+		}
+	}
+	best
+}
+
+/// Cosine-weighted share of `rays` directions that hit a surface within `reach`. Closer hits count more.
+priv fn hidden_share(tree: ShadeTree, p: spatial.Vec3, n: spatial.Vec3, rays: u32, reach: f32) -> f32 {
+	let ref_v = if std.f32.abs(n.y) < 0.9f32 { spatial.Vec3.new(0.0f32,1.0f32,0.0f32) } else { spatial.Vec3.new(1.0f32,0.0f32,0.0f32) }
+	let ax = ref_v.cross(n).normalize()
+	let ay = n.cross(ax)
+	let start = p.add(n.scale(reach*0.002f32))
+	let sum = 0.0f32
+	for i in 0u32..rays {
+		let r2 = (i.to_f32()+0.5f32)/rays.to_f32()
+		let angle = i.to_f32()*2.3999632f32
+		let r = std.f32.sqrt(r2)
+		let d = ax.scale(r*std.f32.cos(angle)).add(ay.scale(r*std.f32.sin(angle))).add(n.scale(std.f32.sqrt(1.0f32-r2)))
+		let near = 1.0f32-nearest_hit(tree,start,d,reach)/reach
+		sum += near*(2.0f32-near)
+	}
+	sum/rays.to_f32()
+}
+
+/// Baked shadow settings for one painted material. `rays` of zero skips the shadow.
+/// `reach` is the longest shadow distance in metres.
+@derive(Copy)
+pub struct modeler.ShadeSpec {
+	pub rays: u32 = 0u32
+	pub reach: f32 = 0.0f32
+}
+
+/// Lists the texels of every painted material. `shades` has one entry per material of the scene.
+pub fn modeler.paint_tables(sc: modeler.EvaluatedScene, shades: [modeler.ShadeSpec]) -> Vec<Option<modeler.PaintTable>> needs { std.tasks.Tasks } {
+	let shaded = for s in shades { if s.rays > 0u32 && s.reach > 0.0f32 { break true } } else { false }
+	let tree = if shaded { build_shade_tree(sc) } else { ShadeTree {} }
+	let out: Vec<Option<modeler.PaintTable>> = []
+	for i in 0..sc.materials.len() { out.push(paint_table(sc,i,shades[i].rays,shades[i].reach,tree)) }
+	out
+}
+
+priv fn paint_table(sc: modeler.EvaluatedScene, index: u64, rays: u32, reach: f32, tree: ShadeTree) -> Option<modeler.PaintTable> needs { std.tasks.Tasks } {
+	let .Some(picture) = sc.pictures[index].clone() else { return .None }
+	let table = modeler.PaintTable { material: sc.materials[index].name.clone(), size: picture.size, layout: picture.layout.clone(),
+		charts: picture.charts, density: picture.density }
+	let ignored: Vec<modeler.AuditCheck> = []
+	let uvs: Vec<spatial.Vec2> = []
+	for painted in painted_parts(sc.meshes,sc.nodes,sc.materials,index.to_u32(),mut ignored) {
+		let node = sc.nodes[painted.node]
+		let part = sc.meshes[painted.mesh].parts[painted.part]
+		let slot = table.node_ids.len()
+		if slot > 0u64 && table.node_ids[slot-1u64] == node.id { slot -= 1u64 } else {
+			table.node_ids.push(node.id.clone())
+			table.node_sources.push(sc.meshes[painted.mesh].source_positions.len())
+		}
+		let base = table.positions.len().to_u32()
+		let inverse = node.world_mat.inverse() ?? spatial.Mat4.identity()
+		for i in 0..part.mesh.vertices.len() {
+			let v = part.mesh.vertices[i]
+			table.positions.push(modeler.xform_point(node.world_mat,spatial.Vec3.new(v.px,v.py,v.pz)))
+			// Normals transform by the inverse transpose.
+			let m = inverse.m
+			table.normals.push(spatial.Vec3.new(m[0]*v.nx+m[1]*v.ny+m[2]*v.nz,m[4]*v.nx+m[5]*v.ny+m[6]*v.nz,m[8]*v.nx+m[9]*v.ny+m[10]*v.nz).normalize())
+			table.vertex_nodes.push(slot.to_u32())
+			table.vertex_sources.push(part.source_vertex_ids[i])
+			uvs.push(spatial.Vec2.new(v.u*picture.size.to_f32(),v.v*picture.size.to_f32()))
+		}
+		for k in part.mesh.indices { table.tris.push(base+k) }
+	}
+	let owner = rasterize(mut table,uvs)
+	table.shade = if rays > 0u32 && reach > 0.0f32 { texel_shade(table,owner.view_of(),rays,reach,tree) } else { zeros(table.texels.len()) }
+	grow_gutter(mut table,mut owner)
+	.Some(move table)
+}
+
+priv fn zeros(n: u64) -> Vec<f32> {
+	let out = Vec.with_capacity<f32>(n)
+	for _ in 0..n { out.push(0.0f32) }
+	out
+}
+
+/// Mix of the three corner values of a texel.
+priv fn texel_mix(table: modeler.PaintTable, row: u64, values: [f32]) -> f32 {
+	let t = table.texel_tris[row].to_u64()*3u64
+	let b = table.weight_b[row]
+	let c = table.weight_c[row]
+	values[table.tris[t].to_u64()]*(1.0f32-b-c)+values[table.tris[t+1u64].to_u64()]*b+values[table.tris[t+2u64].to_u64()]*c
+}
+
+priv fn texel_vector(table: modeler.PaintTable, row: u64, values: Vec<spatial.Vec3>) -> spatial.Vec3 {
+	let t = table.texel_tris[row].to_u64()*3u64
+	let b = table.weight_b[row]
+	let c = table.weight_c[row]
+	values[table.tris[t].to_u64()].scale(1.0f32-b-c)
+		.add(values[table.tris[t+1u64].to_u64()].scale(b)).add(values[table.tris[t+2u64].to_u64()].scale(c))
+}
+
+priv fn hidden_shares(tree: ShadeTree, points: Vec<spatial.Vec3>, normals: Vec<spatial.Vec3>, rays: u32, reach: f32) -> Vec<f32> needs { std.tasks.Tasks } {
+	let out = zeros(points.len())
+	std.tasks.par_for_chunks_mut(mut out.items.slice_mut(0u64,points.len()),512u64) { idx, mut chunk =>
+		for i in 0..chunk.len() {
+			let at = idx*512u64+i
+			chunk[i] = hidden_share(tree,points[at],normals[at],rays,reach)
+		}
+	}
+	out
+}
+
+/// Most texels that trace their own rays. The others mix the values around them.
+const SHADE_SAMPLES: u64 = 400000u64
+
+/// Shadow of every texel. Rays start at a grid of texels and at the vertices of charts too narrow for that grid.
+/// Long thin triangles therefore do not stretch the shadow of a corner across a panel.
+priv fn texel_shade(table: modeler.PaintTable, owner: [u32], rays: u32, reach: f32, tree: ShadeTree) -> Vec<f32> needs { std.tasks.Tasks } {
+	let count = table.texels.len()
+	let step = std.num.max(1u32,std.f64.ceil(std.f64.sqrt(count.to_f64()/SHADE_SAMPLES.to_f64())).to_u32())
+	let points: Vec<spatial.Vec3> = []
+	let normals: Vec<spatial.Vec3> = []
+	// Row of each texel in the samples.
+	let sample = Vec.with_capacity<u32>(count)
+	for row in 0..count {
+		let x = table.texels[row]%table.size
+		let y = table.texels[row]/table.size
+		if x%step == 0u32 && y%step == 0u32 {
+			sample.push(points.len().to_u32())
+			points.push(texel_vector(table,row,table.positions))
+			normals.push(texel_vector(table,row,table.normals).normalize())
+		} else { sample.push(NO_TEXEL) }
+	}
+	let known = hidden_shares(tree,points,normals,rays,reach)
+	let out = Vec.with_capacity<f32>(count)
+	let lonely: Vec<u64> = []
+	// A corner of the grid can lie on another chart. Its place in the scene tells.
+	let near = 3.0f32*step.to_f32()/std.f32.max(table.density,1e-9f32)
+	for row in 0..count {
+		if sample[row] != NO_TEXEL { out.push(known[sample[row].to_u64()]); continue }
+		let x = table.texels[row]%table.size
+		let y = table.texels[row]/table.size
+		let fx = (x%step).to_f32()/step.to_f32()
+		let fy = (y%step).to_f32()/step.to_f32()
+		let place = texel_vector(table,row,table.positions)
+		let sum = 0.0f32
+		let total = 0.0f32
+		for k in 0u32..4u32 {
+			let cx = x-x%step+(k%2u32)*step
+			let cy = y-y%step+(k/2u32)*step
+			if cx >= table.size || cy >= table.size { continue }
+			let other = owner[cy.to_u64()*table.size.to_u64()+cx.to_u64()]
+			if other == NO_TEXEL { continue }
+			let s = sample[other.to_u64()].to_u64()
+			let gap = points[s].sub(place)
+			if gap.dot(gap) > near*near { continue }
+			let w = (if k%2u32 == 0u32 { 1.0f32-fx } else { fx })*(if k/2u32 == 0u32 { 1.0f32-fy } else { fy })
+			sum += w*known[s]
+			total += w
+		}
+		if total > 0.02f32 { out.push(sum/total) } else {
+			lonely.push(row)
+			out.push(0.0f32)
+		}
+	}
+	if !lonely.is_empty() {
+		let index = Vec.with_capacity<u32>(table.positions.len())
+		for _ in 0..table.positions.len() { index.push(NO_TEXEL) }
+		let vertices: Vec<u32> = []
+		points = []
+		normals = []
+		for row in lonely {
+			for k in 0..3u64 {
+				let v = table.tris[table.texel_tris[row].to_u64()*3u64+k]
+				if index[v.to_u64()] != NO_TEXEL { continue }
+				index[v.to_u64()] = 0u32
+				vertices.push(v)
+				points.push(table.positions[v.to_u64()])
+				normals.push(table.normals[v.to_u64()])
+			}
+		}
+		let at_vertices = zeros(table.positions.len())
+		let found = hidden_shares(tree,points,normals,rays,reach)
+		for i in 0..vertices.len() { at_vertices[vertices[i].to_u64()] = found[i] }
+		for row in lonely { out[row] = texel_mix(table,row,at_vertices.view_of()) }
+	}
+	out
+}
