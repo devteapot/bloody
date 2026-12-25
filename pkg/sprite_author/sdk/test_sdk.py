@@ -1375,6 +1375,94 @@ class TestSpriteSdkHelpers(unittest.TestCase):
             self.assertAlmostEqual(got[0], exp[0], places=12)
             self.assertAlmostEqual(got[1], exp[1], places=12)
 
+    def test_damped_spring_chain_wind_interpolation_from_frame0(self) -> None:
+        anchors = [(0.0, 0.0)] * 4
+        lengths = [10.0, 12.0]
+        gravity = (0.0, 220.0)
+
+        # Constant tuple wind matches constant sequence and callable wind identically.
+        const_tuple = bs.damped_spring_chain(
+            anchors, lengths, dt=0.08, gravity=gravity, wind=(500.0, 0.0)
+        )
+        const_seq = bs.damped_spring_chain(
+            anchors, lengths, dt=0.08, gravity=gravity, wind=[(500.0, 0.0)] * 4
+        )
+        const_fn = bs.damped_spring_chain(
+            anchors, lengths, dt=0.08, gravity=gravity, wind=lambda _fi: (500.0, 0.0)
+        )
+        self.assertEqual(const_tuple, const_seq)
+        self.assertEqual(const_tuple, const_fn)
+
+        zero_wind = bs.damped_spring_chain(
+            anchors, lengths, dt=0.08, gravity=gravity, wind=(0.0, 0.0)
+        )
+
+        # Frame-0 wind pulse (wind[0] != 0, wind[1:] == 0) moves the chain on frame 1
+        # for both sequence and callable wind, interpolated below full constant wind.
+        pulse_seq = bs.damped_spring_chain(
+            anchors,
+            lengths,
+            dt=0.08,
+            gravity=gravity,
+            wind=[(500.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        )
+        pulse_fn = bs.damped_spring_chain(
+            anchors,
+            lengths,
+            dt=0.08,
+            gravity=gravity,
+            wind=lambda fi: (500.0, 0.0) if fi == 0 else (0.0, 0.0),
+        )
+        self.assertEqual(pulse_seq, pulse_fn)
+        self.assertGreater(pulse_seq[1][-1][0], zero_wind[1][-1][0] + 0.1)
+        self.assertLess(pulse_seq[1][-1][0], const_tuple[1][-1][0])
+
+        # Ramping up from wind[0] == 0 to wind[1] == 500 stays between zero and constant wind on frame 1.
+        ramp_seq = bs.damped_spring_chain(
+            anchors,
+            lengths,
+            dt=0.08,
+            gravity=gravity,
+            wind=[(0.0, 0.0), (500.0, 0.0), (500.0, 0.0), (500.0, 0.0)],
+        )
+        self.assertGreater(ramp_seq[1][-1][0], zero_wind[1][-1][0] + 0.1)
+        self.assertLess(ramp_seq[1][-1][0], const_tuple[1][-1][0])
+
+        for chain in (const_tuple, pulse_seq, ramp_seq):
+            for pose in chain:
+                for i in range(1, len(pose)):
+                    self.assertAlmostEqual(
+                        math.hypot(pose[i][0] - pose[i - 1][0], pose[i][1] - pose[i - 1][1]),
+                        lengths[i - 1],
+                        places=5,
+                    )
+
+    def test_run_cli_temp_doc_filename_safe_and_fallback(self) -> None:
+        fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout='{"ok": true}', stderr="")
+
+        def _captured_doc_name(sprite_name: str) -> str:
+            sp = bs.Sprite(sprite_name, 32, 32, (16.0, 28.0))
+            sp.clip("idle").frame(100)
+            captured: list[str] = []
+
+            def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                captured.append(cmd[2])
+                self.assertTrue(Path(cmd[2]).is_file())
+                return fake_proc
+
+            with (
+                mock.patch.object(bs, "resolve_binary", return_value=Path("/fake/sprite_author_native")),
+                mock.patch.object(subprocess, "run", side_effect=_fake_run),
+            ):
+                sp.validate()
+            return Path(captured[0]).name
+
+        for safe in ("hero", "pixel_knight-v1.2", "A0"):
+            self.assertEqual(_captured_doc_name(safe), f"{safe}.sprite.json")
+
+        for unsafe in ("../bad", "a..b", "dir/name", "dir\\name", "", ".hidden", "_leading", "bad name", "hero\n"):
+            self.assertEqual(_captured_doc_name(unsafe), "_tmp_doc.sprite.json")
+
     def test_validate_and_build_forward_v8_cli_flags(self) -> None:
         sp = bs.Sprite("cli_flags", 32, 32, (16.0, 28.0))
         sp.clip("idle").frame(100)

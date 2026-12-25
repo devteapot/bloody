@@ -17,6 +17,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -27,6 +28,13 @@ from typing import Any, Callable, Literal, Mapping, Sequence, overload
 SCHEMA = "bloody.sprite/1"
 
 _PRE_AUDIT_STAGES = frozenset({"usage", "io", "parse", "validate", "cli"})
+_SAFE_DOC_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+
+
+def _temp_doc_filename(name: str) -> str:
+    if isinstance(name, str) and _SAFE_DOC_NAME_RE.match(name) and ".." not in name:
+        return f"{name}.sprite.json"
+    return "_tmp_doc.sprite.json"
 
 
 class SpriteError(RuntimeError):
@@ -806,9 +814,9 @@ def damped_spring_chain(
     Starts frame 0 from `initial_pose` if provided, projecting each segment from `anchors[0]`
     through the exact segment-length, `max_bend_deg`, and `floor_y` clamps, or from the
     gravity-aligned rest pose hanging from `anchors[0]` (clamped by `max_bend_deg` and
-    `floor_y` when set). For each subsequent frame, interpolates the anchor across `substeps`
-    substeps and steps the spring chain forward. Pass `return_vel=True` to return
-    `(poses, velocities)`.
+    `floor_y` when set). For each subsequent frame, interpolates the anchor and per-frame
+    wind linearly from frame `i - 1` to frame `i` across `substeps` substeps and steps the
+    spring chain forward. Pass `return_vel=True` to return `(poses, velocities)`.
     """
     max_bend_rad, floor_y_f = _validate_spring_clamps(max_bend_deg, floor_y)
     n_frames = len(anchors)
@@ -874,11 +882,14 @@ def damped_spring_chain(
         h = frame_dt / float(substeps_i)
         prev_ax, prev_ay = float(anchors[fi - 1][0]), float(anchors[fi - 1][1])
         next_ax, next_ay = float(anchors[fi][0]), float(anchors[fi][1])
-        wx, wy = _wind_at(fi)
+        prev_wx, prev_wy = _wind_at(fi - 1)
+        next_wx, next_wy = _wind_at(fi)
         for sub in range(1, substeps_i + 1):
             frac = sub / float(substeps_i)
             pos[0] = (prev_ax + (next_ax - prev_ax) * frac, prev_ay + (next_ay - prev_ay) * frac)
             vel[0] = (0.0, 0.0)
+            wx = prev_wx + (next_wx - prev_wx) * frac
+            wy = prev_wy + (next_wy - prev_wy) * frac
             _step_spring_chain(
                 pos,
                 vel,
@@ -2121,7 +2132,7 @@ class Sprite:
     ) -> tuple[int, dict[str, Any]]:
         binary = resolve_binary(bin_path)
         with tempfile.TemporaryDirectory(prefix="bloody_sprite_") as tmp:
-            doc_file = Path(tmp) / "_tmp_doc.sprite.json"
+            doc_file = Path(tmp) / _temp_doc_filename(self.name)
             self.save(doc_file, compact=True)
             cmd = [str(binary), subcmd, str(doc_file), *extra_args]
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
