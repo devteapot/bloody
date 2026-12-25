@@ -4,7 +4,16 @@ namespace scene;
 priv fn merged(before: str, after: str, now: str) -> str fails { std.json.Bad, std.Malformed } {
 	let new = js(after)
 	let out = std.bytes.Bytes.new()
-	push_merged(std.json.Cursor.new(js(before)), std.json.Cursor.new(new), std.json.Cursor.new(new), std.json.Cursor.new(js(now)), mut out)?
+	let causes: Vec<str> = []
+	push_merged(
+		std.json.Cursor.new(js(before)),
+		std.json.Cursor.new(new),
+		std.json.Cursor.new(js(now)),
+		"row",
+		Map.new<str, ecs.Entity>(),
+		mut causes,
+		mut out,
+	)?
 	out.to_str()?.replace("\"", "'")
 }
 
@@ -214,5 +223,83 @@ test "a live edit leaves the same ID in another scene alone" {
 		assert(game.w.positions.get(game.set.entity("dock", TRUCK) ?? ecs.ENTITY_INVALID) == .Some(TestPos { x: 3.0 }))
 		assert(game.w.positions.get(handle(game, TRUCK)) == bench.w.positions.get(handle(bench, TRUCK)))
 		assert(game.w.positions.get(handle(game, TRUCK)) != .Some(TestPos { x: 3.0 }))
+	}
+}
+
+test "a live edit preserves simulated defaulted fields omitted from the scene file" {
+	provide { std.sys.MemFs } {
+		let source = scene.Source { name: "yard", files: [
+			entity_file("crate-0000000a", js("{'aims':{'slot':{'index':3}},'positions':{'x':3}}")),
+			entity_file("hook-00000002", "{}"),
+		] }
+		let bench = open_bench([source])?
+		let game = Bench { set: bench.set.clone(), w: bench.w.clone() }
+		let crate_e = handle(game, "crate-0000000a")
+		let hook_e = handle(game, "hook-00000002")
+		// Live simulation modifies defaulted fields that were omitted from the file.
+		game.w.positions.insert(crate_e, TestPos { x: 3.0, y: 9.0, yaw: 0.8f32 }, 5u64)
+		game.w.aims.insert(crate_e, TestAim { target: hook_e, route: [hook_e], slot: TestSlot { index: 3u32, gen: 42u32 } }, 5u64)
+
+		// Editing x and slot.index expands defaults in delta.after via tidy_rows, but must not clobber live defaults.
+		assert(edit_live(mut bench, mut game, [
+			set_row("crate-0000000a", "positions", "{'x':3}", "{'x':5}"),
+			set_row("crate-0000000a", "aims", "{'slot':{'index':3}}", "{'slot':{'index':4}}"),
+		])?)
+		assert(game.w.positions.get(crate_e) == .Some(TestPos { x: 5.0, y: 9.0, yaw: 0.8f32 }))
+		assert(game.w.aims.get_cloned(crate_e) == .Some(TestAim { target: hook_e, route: [hook_e], slot: TestSlot { index: 4u32, gen: 42u32 } }))
+
+		// Undoing restores x and slot.index to the un-tidied row while still keeping live defaulted fields.
+		assert(undo_live(mut bench, mut game)?)
+		assert(game.w.positions.get(crate_e) == .Some(TestPos { x: 3.0, y: 9.0, yaw: 0.8f32 }))
+		assert(game.w.aims.get_cloned(crate_e) == .Some(TestAim { target: hook_e, route: [hook_e], slot: TestSlot { index: 3u32, gen: 42u32 } }))
+	}
+}
+
+test "a live edit applies when an unchanged field references a despawned entity" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let game = Bench { set: bench.set.clone(), w: bench.w.clone() }
+		let truck = handle(game, TRUCK)
+		let crane = handle(game, CRANE)
+		// The running game despawns `truck`, which `crane.aims` references in `target` and `route`.
+		assert(ecs.Reflect.despawn_entity(mut game.w, truck, 5u64))
+
+		// Editing only `slot.gen` must succeed and preserve the live values of `target` and `route`.
+		let edited_aim = "{'route':[{'$$ref':'truck-00000003'},{'$$ref':null}],'slot':{'gen':8,'index':3},'target':{'$$ref':'truck-00000003'}}"
+		assert(edit_live(mut bench, mut game, [set_row(CRANE, "aims", CRANE_AIM, edited_aim)])?)
+		assert(game.w.aims.get_cloned(crane) == .Some(TestAim { target: truck, route: [truck, ecs.ENTITY_INVALID], slot: TestSlot { index: 3u32, gen: 8u32 } }))
+
+		// Editing a field to point at the despawned entity still skips that row.
+		let changed_ref = "{'route':[{'$$ref':'truck-00000003'}],'slot':{'gen':8,'index':3},'target':{'$$ref':'truck-00000003'}}"
+		assert(!edit_live(mut bench, mut game, [set_row(CRANE, "aims", edited_aim, changed_ref)])?)
+		assert((game.w.aims.get_cloned(crane) ?? TestAim {}).route == [truck, ecs.ENTITY_INVALID])
+	}
+}
+
+test "undoing a delete of a non-canonical file preserves exact bytes in live SceneSet" {
+	provide { std.sys.MemFs } {
+		let source = harbor()
+		source.files[0] = entity_file("bolt-00000004", js("{ 'positions':{'x':3}, 'attached_to':[{'$$ref':'crew-00000002'}] }"))
+		let bench = open_bench([source.clone()])?
+		let game = Bench { set: bench.set.clone(), w: bench.w.clone() }
+
+		assert(edit_live(mut bench, mut game, [delete("ship-00000001")])?)
+		assert(undo_live(mut bench, mut game)?)
+		let .Some(at) = find_scene(game.set, "yard") else { assert(false); return () }
+		let .Some(i) = find_entity(game.set.scenes[at], "bolt-00000004") else { assert(false); return () }
+		assert(game.set.scenes[at].entities[i].bytes == source.files[0].bytes)
+
+		// If a row of a restored non-canonical entity fails to apply (referencing a despawned entity),
+		// the restored entity does not claim exact file equality.
+		let partial_source = scene.Source { name: "yard", files: [
+			entity_file("a-00000001", js("{ 'positions':{'x':3}, 'targeting':[{'$$ref':'b-00000002'}] }")),
+			entity_file("b-00000002", "{}"),
+		] }
+		std.sys.Fs.remove_tree(ROOT)?
+		let bench2 = open_bench([partial_source])?
+		let game2 = Bench { set: bench2.set.clone(), w: bench2.w.clone() }
+		assert(edit_live(mut bench2, mut game2, [delete("a-00000001")])?)
+		assert(ecs.Reflect.despawn_entity(mut game2.w, handle(game2, "b-00000002"), 5u64))
+		assert(!undo_live(mut bench2, mut game2)?)
 	}
 }

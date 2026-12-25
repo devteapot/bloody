@@ -471,11 +471,15 @@ test "an edit keeps live rows that it does not change, and brings back a despawn
 		let bench = open_bench([harbor()])?
 		let mine = scene.History.new()
 		let .Some(ship) = bench.set.entity("yard", "ship-00000001") else { assert(false); return () }
+		let .Some(deck) = bench.set.entity("yard", "deck-00000003") else { assert(false); return () }
 		let .Some(gull) = bench.set.entity("yard", "gull-00000005") else { assert(false); return () }
 		let drifted = scene.TestPos { x: 5.0 }
 		bench.w.positions.insert(ship, drifted, 1u64)
 		bench.w.positions.insert(gull, drifted, 1u64)
-		let _ = scene.edit(mut mine, mut bench.set, mut bench.w, ROOT, [set_row("ship-00000001", "attached_to", "", "[{'$$ref':'gull-00000005'}]")], 2u64)?
+		let _ = scene.edit(mut mine, mut bench.set, mut bench.w, ROOT, [
+			set_row("ship-00000001", "attached_to", "", "[{'$$ref':'gull-00000005'}]"),
+			set_row("deck-00000003", "aims", "", "{'target':{'$$ref':'gull-00000005'}}"),
+		], 2u64)?
 		assert(bench.w.positions.get(ship) == .Some(drifted))
 		assert(bench.w.positions.get(gull) == .Some(drifted))
 		assert(row_in_file("ship-00000001", "positions")? == js("{'x':100000000.125,'y':2.5,'yaw':0.1}"))
@@ -486,6 +490,11 @@ test "an edit keeps live rows that it does not change, and brings back a despawn
 		assert(back != gull)
 		assert(bench.w.positions.get(back) == .Some(scene.TestPos { x: 1.0 }))
 		assert(bench.w.targeting.objects_of(back) == [ship])
+		// Incoming relations and component references on untouched entities point to the revived handle,
+		// while unrelated drifted live rows stay intact.
+		assert(bench.w.attached_to.objects_of(ship) == [back])
+		assert((bench.w.aims.get_cloned(deck) ?? TestAim {}).target == back)
+		assert(bench.w.positions.get(ship) == .Some(drifted))
 	}
 }
 
@@ -618,8 +627,10 @@ priv fn several_file_cases() -> Vec<scene.Case> {
 	let swap: Vec<scene.Change> = [
 		remove_row("a-00000001", "attached_to", "[{'$$ref':'b-00000002'}]"),
 		set_row("a-00000001", "stored_in", "", "[{'$$ref':'b-00000002'}]"),
+		set_row("a-00000001", "positions", "{'x':1.0,'y':2.5,'yaw':0.1}", "{'x':9.0}"),
 		remove_row("b-00000002", "stored_in", "[{'$$ref':'a-00000001'}]"),
 		set_row("b-00000002", "attached_to", "", "[{'$$ref':'a-00000001'}]"),
+		set_row("b-00000002", "positions", "{'x':2.0,'y':2.5,'yaw':0.1}", "{'x':8.0}"),
 	]
 	[
 		// Deleting `ship` takes four files, and one more write because `ship` and `crew` refer to each other.
@@ -696,5 +707,104 @@ test "a small move far from the origin is exact in the file and in the live row"
 		assert(row_in_file("truck-00000003", "positions")? == js("{'x':100000000.375,'y':-0.0,'yaw':0.3}"))
 		let .Some(pos) = bench.w.positions.get(bench.set.entity("yard", "truck-00000003") ?? ecs.ENTITY_INVALID) else { assert(false); return () }
 		assert(pos.x - 100000000.125 == 0.25)
+	}
+}
+
+test "deletes and parent edits verify untouched files in the scene on disk" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([harbor()])?
+		let mine = scene.History.new()
+		// External writer modifies an untouched file to refer to the deleted entity.
+		let gull_path = "${ROOT}/yard/gull-00000005.json"
+		let orig_gull = std.sys.Fs.read(gull_path)?
+		std.sys.Fs.write(gull_path, entity_file("gull-00000005", js("{'targeting':[{'$$ref':'ship-00000001'}]}")).bytes)?
+		assert(run(mut bench, mut mine, .Edit([delete("ship-00000001")]))? == ["disk changed: ${gull_path}"])
+		std.sys.Fs.write(gull_path, orig_gull)?
+
+		// External writer adds a brand-new file in the scene directory before a delete.
+		let stray_path = "${ROOT}/yard/stray-00000009.json"
+		std.sys.Fs.write(stray_path, entity_file("stray-00000009", js("{'targeting':[{'$$ref':'ship-00000001'}]}")).bytes)?
+		assert(run(mut bench, mut mine, .Edit([delete("ship-00000001")]))? == ["disk changed: ${stray_path}"])
+		std.sys.Fs.remove(stray_path)?
+
+		// External writer modifies an untouched file to add a ChildOf link that would form a cycle.
+		std.sys.Fs.write(gull_path, entity_file("gull-00000005", js("{'attached_to':[{'$$ref':'ship-00000001'}]}")).bytes)?
+		assert(run(mut bench, mut mine, .Edit([set_row("ship-00000001", "attached_to", "", "[{'$$ref':'gull-00000005'}]")]))? == ["disk changed: ${gull_path}"])
+		std.sys.Fs.write(gull_path, orig_gull)?
+		assert(run(mut bench, mut mine, .Edit([set_row("ship-00000001", "attached_to", "", "[{'$$ref':'gull-00000005'}]")]))? == Vec.new<str>())
+	}
+}
+
+/// Mutates `target` right after it is read the first time, simulating a concurrent writer during staging.
+priv layer scene.MutateAfterFirstReadFs(target: str, replacement: Vec<u8>): std.sys.Fs needs { std.sys.Fs } {
+	let reads: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+	fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+		let bytes = std.sys.Fs.read(path)?
+		if path == target {
+			let n = std.sync.Shared.with(reads) { c => c.fetch_add(1u64, .SeqCst) }
+			if n == 0u64 {
+				std.sys.Fs.write(target, replacement)?
+			}
+		}
+		bytes
+	}
+	..
+}
+
+test "a file modified during staging is caught before writing" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let mine = scene.History.new()
+		let truck = "${ROOT}/yard/truck-00000003.json"
+		let external = std.bytes.of_str("external\n")
+		let set_before = bench.set.clone()
+		let w_before = bench.w.clone()
+		let changed: Vec<str> = []
+		provide { scene.MutateAfterFirstReadFs(truck, external.clone()), std.sys.Random.Fixed } {
+			try {
+				let _ = scene.edit(mut mine, mut bench.set, mut bench.w, ROOT, [
+					set_row("truck-00000003", "positions", TRUCK_POS, "{'x':9.0}"),
+				], 2u64)?
+				assert(false)
+			} catch {
+				scene.DiskChanged { paths } => changed = paths.clone()
+				scene.Refused { .. } => assert(false)
+				scene.DiskFailed { .. } => assert(false)
+			}
+		}
+		assert(changed == [truck.clone()])
+		assert(std.sys.Fs.read(truck)? == external)
+		assert(bench.set == set_before && bench.w == w_before && mine == scene.History.new())
+	}
+}
+
+/// Lets the first rename succeed, replaces `victim` with external bytes, and fails the second rename.
+priv layer scene.RaceRollbackFs(victim: str, external: Vec<u8>): std.sys.Fs needs { std.sys.Fs } {
+	let renames: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(0u64)
+	fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+		let n = std.sync.Shared.with(renames) { c => c.fetch_add(1u64, .SeqCst) }
+		if n == 1u64 {
+			std.sys.Fs.write(victim, external)?
+			fail std.sys.IoError { kind: std.sys.IoKind.Denied, path: "" }
+		}
+		std.sys.Fs.rename_os(from, to)?
+	}
+	..
+}
+
+test "rollback does not overwrite a file modified by another writer" {
+	provide { std.sys.MemFs } {
+		let bench = open_bench([yard()])?
+		let mine = scene.History.new()
+		let truck = "${ROOT}/yard/truck-00000003.json"
+		let external = std.bytes.of_str("external\n")
+		let left = provide { scene.RaceRollbackFs(truck, external.clone()), std.sys.Random.Fixed } {
+			interrupted(mut bench, mut mine, .Edit([
+				set_row("truck-00000003", "positions", TRUCK_POS, "{'x':9.0}"),
+				set_row("hook-00000002", "positions", "", "{'x':4.0}"),
+			]))
+		}
+		assert(left == .Some([truck.clone()]))
+		assert(std.sys.Fs.read(truck)? == external)
 	}
 }
