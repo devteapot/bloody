@@ -1,6 +1,3 @@
-// Bloody WebInput: Keyboard (256-bit USB HID), pointer + pointer-lock, gamepad + rumble,
-// blur key-release reset, DOM overlay guards, canvas DPR observer, save persistence driver, and frame loop.
-
 const BTN_LMB = 1;
 const BTN_RMB = 2;
 const BTN_MMB = 4;
@@ -63,7 +60,6 @@ function mouseButtonBit(button) {
   return 0;
 }
 
-// Elements that take typed text or arrow keys. They own every key while focused.
 const TEXT_ENTRY_SELECTOR =
   'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
 const BUTTON_SELECTOR = "button";
@@ -72,7 +68,6 @@ function isInside(node, selector) {
   return !!node && typeof node.closest === "function" && node.closest(selector) !== null;
 }
 
-/** True when the event started inside `selector`, including inside an open shadow root. */
 function eventInside(e, selector) {
   const inner = typeof e.composedPath === "function" ? e.composedPath()[0] : null;
   return isInside(inner, selector) || isInside(e.target, selector);
@@ -92,7 +87,6 @@ export function attachWebInput(canvas, handlers = {}) {
   const keyOwnerSelector = overlaySelector ? `${TEXT_ENTRY_SELECTOR}, ${overlaySelector}` : TEXT_ENTRY_SELECTOR;
   const controlSelector = `${keyOwnerSelector}, ${BUTTON_SELECTOR}`;
   const keysDown = new Set();
-  // 8 x u32 = 256 bits (words 0..3 as [lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3])
   const hidU32 = new Uint32Array(8);
   let pointerX = 0;
   let pointerY = 0;
@@ -104,7 +98,6 @@ export function attachWebInput(canvas, handlers = {}) {
   let gamepadsSeen = false;
   let pointerLocked = false;
 
-  // Multi-touch (up to 10 concurrent contacts), 2-finger pinch/rotate deltas, and IME composition state.
   const activeTouches = new Map();
   let prevTwoFingerDist = 0;
   let prevTwoFingerAngle = 0;
@@ -181,7 +174,7 @@ export function attachWebInput(canvas, handlers = {}) {
     mouseDx = 0;
     mouseDy = 0;
     for (const t of activeTouches.values()) {
-      t.phase = 3; // Cancelled
+      t.phase = 3;
     }
     hadTwoFingers = false;
     imeActive = false;
@@ -223,7 +216,6 @@ export function attachWebInput(canvas, handlers = {}) {
   }
 
   function onKeyUp(e) {
-    // A key pressed in the game is released even if focus has moved to a DOM control.
     if (!keysDown.has(e.code) && isDomKey(e)) return;
     keysDown.delete(e.code);
     setHidBit(domCodeToHid(e.code), false);
@@ -490,7 +482,6 @@ export function attachWebInput(canvas, handlers = {}) {
       if (typeof exp.bloody_wasm_pointer_add_delta === "function" && (ptr.dx !== 0 || ptr.dy !== 0)) {
         exp.bloody_wasm_pointer_add_delta(ptr.dx, ptr.dy);
       }
-      // Push active multi-touch contacts
       if (typeof exp.bloody_wasm_touch_set === "function") {
         if (typeof exp.bloody_wasm_touch_clear_ended === "function") {
           exp.bloody_wasm_touch_clear_ended();
@@ -501,12 +492,10 @@ export function attachWebInput(canvas, handlers = {}) {
           exp.bloody_wasm_touch_set(t.id >>> 0, t.x, t.y, t.phase >>> 0);
         }
       }
-      // Push 2-finger pinch & rotate gesture deltas
       const gest = this.getGestures();
       if (typeof exp.bloody_wasm_gesture_add === "function" && (gest.pinchDelta !== 0 || gest.rotateDelta !== 0)) {
         exp.bloody_wasm_gesture_add(gest.pinchDelta, gest.rotateDelta);
       }
-      // Push IME composition preedit & committed UTF-8 strings
       const ime = this.getIme();
       if (typeof exp.bloody_wasm_ime_set_active === "function") {
         exp.bloody_wasm_ime_set_active(ime.active ? 1 : 0);
@@ -690,7 +679,6 @@ export function createIndexedDbStorage({ dbName = "bloody_saves_v1", storeName =
       };
     });
     dbPromise = opening;
-    // Forget a failed open so the next attempt opens the database again.
     opening.catch(() => { if (dbPromise === opening) dbPromise = null; });
     return opening;
   }
@@ -744,9 +732,9 @@ export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", 
 
   let flushedGen = 0;
   let loadFailed = false;
-  let pending = null;      // settles, and never rejects, after the last started or queued operation
-  let activeFlush = null;  // { gen, promise } of the flush now waiting on the backend
-  let queuedFlush = null;  // promise of the flush waiting for `pending`
+  let pending = null;
+  let activeFlush = null;
+  let queuedFlush = null;
 
   function backend() {
     if (storageBackend) return storageBackend;
@@ -842,7 +830,6 @@ export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", 
       });
       return queuedFlush;
     },
-    /** Deletes the stored save and empties the Wasm save buffer. */
     clear() {
       return serialize(() => {
         const empty = () => { putInWasm(new Uint8Array(0)); };

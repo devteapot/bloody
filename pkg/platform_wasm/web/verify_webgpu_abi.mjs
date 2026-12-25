@@ -1,6 +1,3 @@
-// Check that wasm_smoke has no host imports and that the ECS pool matches serial execution.
-// Validate the WebGPU commands against a strict mock GPUDevice.
-
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
@@ -340,7 +337,6 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm") {
   return { device, ctx, log };
 }
 
-// 1. Load compiled wasm_smoke.wasm and verify 0 Wasm imports
 const wasmPath = process.argv[2] ?? path.resolve(import.meta.dirname, "wasm_smoke.wasm");
 const wasmBytes = fs.readFileSync(wasmPath);
 const wasmMod = new WebAssembly.Module(wasmBytes);
@@ -351,10 +347,8 @@ const instance = new WebAssembly.Instance(wasmMod, {});
 const exp = instance.exports;
 if (typeof exp.__wasm_call_ctors === "function") exp.__wasm_call_ctors();
 
-// 2. Blood runs PoolTasks inline on wasm32, without pthread imports.
 assert.equal(exp.verify_ecs_pool(), 1, "the single-threaded ECS pool must match serial integration");
 
-// 3. Execute unified 3D + shadow + bind-group + compute frame from Wasm
 const ok = exp.run_unified_3d_compute_frame() >>> 0;
 assert.equal(ok, 1, "run_unified_3d_compute_frame() must return 1");
 
@@ -366,7 +360,6 @@ const { device, ctx, log } = createStrictMockGpuDevice("bgra8unorm");
 const executor = createBloodyWebGpuExecutor(device, ctx, "bgra8unorm");
 executor.execute(exp.memory, ptr, len);
 
-// 4. Strict assertions on every WebGPU resource and pass
 assert.equal(log.shaders.length, 3, "expected 3 shaders (shadow, 3D lit, compute)");
 assert.equal(log.buffers.length, 5, "expected 5 buffers (vertex, index, uniform, storage in, storage out)");
 assert.equal(log.writeBuffers.length, 4, "expected 4 writeBuffer calls");
@@ -401,10 +394,8 @@ assert.equal(log.submits, 1, "expected 1 queue.submit");
 assert.equal(log.destroyedBuffers, 5, "all 5 buffers must be destroyed cleanly by defer");
 assert.equal(log.destroyedTextures, 4, "all 4 textures must be destroyed cleanly by defer");
 
-// 5. Verify legacy 2D opcodes (CLEAR + WRITE_BUF + DRAW + SUBMIT) also run cleanly on the same executor
 const legacyMock = createStrictMockGpuDevice("bgra8unorm");
 const legacyExec = createBloodyWebGpuExecutor(legacyMock.device, legacyMock.ctx, "bgra8unorm");
-// One draw per blend code, plus a leading draw before any SET_BLEND that must use BLEND_ALPHA.
 const legacyWords = [];
 const f32Word = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
 const emit = (op, words) => legacyWords.push(op, words.length * 4, ...words);
@@ -437,19 +428,17 @@ for (const p of legacyMock.log.renderPipelines) {
 legacyExec.destroy();
 executor.destroy();
 
-// 6. The simple, EX, and MRT pipeline opcodes must decode every blend code.
 const pipeMock = createStrictMockGpuDevice("bgra8unorm");
 const pipeExec = createBloodyWebGpuExecutor(pipeMock.device, pipeMock.ctx, "bgra8unorm");
 {
   const words = [];
   const cmd = (op, payload) => words.push(op, payload.length * 4, ...payload);
-  const entry = [4, 0x6e69616d]; // length-prefixed "main"
-  const attr = [0, 0, 1]; // location 0, offset 0, float32x3
+  const entry = [4, 0x6e69616d];
+  const attr = [0, 0, 1];
   cmd(WASM_OP.COMPILE_SHADER, [1, 4, 0x6e69616d]);
   let id = 10;
   for (const code of BLEND_CODES) {
     cmd(WASM_OP.CREATE_RENDER_PIPELINE, [id++, 1, 0, 0, 2, 0, code, 12, 1, ...attr, ...entry, ...entry]);
-    // depth_compare = 4 (GreaterEqual) sits between depth_only and the vertex stride
     cmd(WASM_OP.CREATE_RENDER_PIPELINE_EX, [id++, 1, 0, 1, 2, code, 0, 0, 0, 1, 1, 0, 4, 12, 1, ...attr, ...entry, ...entry]);
     cmd(WASM_OP.CREATE_RENDER_PIPELINE_MRT, [id++, 1, 2, 0, 3, 0, 2, code, 0, 0, 1, 0, 12, 1, ...attr, ...entry, ...entry]);
   }
@@ -465,7 +454,6 @@ pipeMock.log.renderPipelines.forEach((p, i) => {
 });
 pipeExec.destroy();
 
-// 7. The 2D shader, vertex layout, and blend tables must match the Blood and C sources.
 const repo = path.resolve(import.meta.dirname, "../../..");
 const readSource = (rel) => fs.readFileSync(path.join(repo, rel), "utf8");
 const section = (src, start, end) => {
@@ -506,7 +494,6 @@ assert.deepEqual(
   "quadFragmentEntry must match render.quad_fragment_entry",
 );
 
-// WebGL2 blend calls must use the same factors as the WebGPU blend states.
 const glFactor = { "one": "ONE", "dst": "DST_COLOR", "src-alpha": "SRC_ALPHA", "one-minus-src-alpha": "ONE_MINUS_SRC_ALPHA" };
 const glNames = new Proxy({}, { get: (_, k) => k });
 for (const code of BLEND_CODES) {

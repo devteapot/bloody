@@ -11,24 +11,6 @@
 #include <android/input.h>
 #endif
 
-/*
- * Cross-platform mobile platform bridge (iOS CAMetalLayer/UIKit & Android ANativeWindow/AInputEvent)
- * with desktop-compilable lifecycle, surface, and multi-touch simulation hooks.
- *
- * Lifecycle codes (matching platform_native.MobileLifecycle):
- *   0 = Active
- *   1 = Paused
- *   2 = Resumed
- *   3 = LowMemory
- *   4 = Terminated
- *
- * Touch phases (matching input.TouchPhase):
- *   0 = Started
- *   1 = Moved
- *   2 = Ended
- *   3 = Cancelled
- */
-
 #define BPN_MOBILE_MAX_TOUCHES 10u
 
 #define BPN_MOBILE_PLATFORM_DESKTOP_SIM 0u
@@ -191,12 +173,6 @@ void bpn_mobile_clear_ended_touches(void) {
 }
 
 #if defined(__APPLE__) && TARGET_OS_IPHONE
-/*
- * iOS UIKit / CAMetalLayer integration hooks called by the Swift/ObjC UIViewController host:
- *   - Attach CAMetalLayer pointer and backing drawable size/scale.
- *   - Forward UITouch coordinates, normalized force, and UITouchPhase.
- *   - Forward UIApplication lifecycle notifications.
- */
 void bpn_mobile_ios_attach_metal_layer(void *ca_metal_layer, uint32_t width, uint32_t height, float content_scale) {
     bpn_mobile_set_surface((uint64_t)(uintptr_t)ca_metal_layer, width, height, content_scale);
 }
@@ -213,15 +189,9 @@ void bpn_mobile_ios_handle_touch(uint64_t touch_id, float x, float y, float forc
 void bpn_mobile_ios_lifecycle_event(uint32_t state) {
     bpn_mobile_set_lifecycle(state);
 }
-#endif /* defined(__APPLE__) && TARGET_OS_IPHONE */
+#endif
 
 #if defined(__ANDROID__)
-/*
- * Android NativeActivity / GameActivity integration hooks:
- *   - Attach ANativeWindow* surface handle and dimensions.
- *   - Extract multi-touch contacts from AInputEvent* motion events.
- *   - Map Android Activity lifecycle transitions.
- */
 void bpn_mobile_android_attach_window(ANativeWindow *win, float density) {
     if (!win) {
         bpn_mobile_set_surface(0ULL, 0u, 0u, 1.0f);
@@ -267,4 +237,4 @@ int32_t bpn_mobile_android_handle_input(const AInputEvent *ev) {
 void bpn_mobile_android_lifecycle_event(uint32_t state) {
     bpn_mobile_set_lifecycle(state);
 }
-#endif /* defined(__ANDROID__) */
+#endif

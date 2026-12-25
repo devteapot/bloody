@@ -1,7 +1,3 @@
-// Bloody WebFont: Canvas2D proportional font atlas builder.
-// Rasterizes ASCII 32..126 + middle dot into a 16x6 atlas and packs the
-// 800-byte LE descriptor consumed by render.FontAtlas.from_wasm_desc.
-
 const GLYPH_COUNT = 96;
 const ATLAS_COLS = 16;
 const ATLAS_ROWS = 6;
@@ -116,9 +112,6 @@ export function buildWebFontAtlas({
   };
 }
 
-/**
- * Write an 800-byte font descriptor into Wasm linear memory.
- */
 export function writeFontDescToWasm(memory, ptr, desc, texId) {
   const u8 = new Uint8Array(memory.buffer);
   u8.set(desc, ptr);

@@ -42,23 +42,6 @@
 #include <AudioToolbox/AudioQueue.h>
 #endif
 
-/*
- * Cross-platform real-time polyphonic native audio backend for Bloody.
- * Backends:
- *   0 = headless (software mix_block only)
- *   1 = Linux PipeWire / PulseAudio (runtime-loaded libpulse-simple.so.0)
- *   2 = Linux ALSA (snd_pcm)
- *   3 = macOS CoreAudio (Audio Queue Services)
- *   4 = Windows WinMM (waveOut)
- *   5 = Windows WASAPI
- *
- * Implements audio_api.Audio with 64 voices, oldest/quietest voice stealing,
- * sampled PCM clips (up to 256 clips with unload), live voice controls
- * (pause/resume/seek/fade/params), streaming PCM ring buffers, persistent
- * per-bus looping tracks (set_track), linear pitch resampling, stereo panning,
- * ADSR envelopes, 4 bus volumes, and per-bus DSP effects (low-pass, delay).
- */
-
 #define BAN_MAX_VOICES 64
 #define BAN_MAX_CLIPS 256
 #define BAN_MAX_BUSES 4
@@ -95,7 +78,6 @@ static void ban_mutex_unlock(BanMutex *m) { pthread_mutex_unlock(m); }
 #endif
 
 #ifdef __linux__
-/* Minimal PulseAudio simple API ABI (compatible with PipeWire pipewire-pulse). */
 typedef struct ban_pa_simple ban_pa_simple;
 
 typedef struct ban_pa_sample_spec {
@@ -129,11 +111,9 @@ typedef struct BanPulseApi {
 } BanPulseApi;
 #endif
 
-/* Clip readiness codes. They match audio_api.ClipReadiness.to_u32. */
 #define BAN_CLIP_MISSING 0u
 #define BAN_CLIP_READY 2u
 
-/* Ended voice ids kept between ban_drain_ended_voices calls. Matches audio_api.MAX_ENDED_VOICES. */
 #define BAN_MAX_ENDED 1024u
 
 typedef struct BanClip {
@@ -145,7 +125,6 @@ typedef struct BanClip {
     float *samples;
 } BanClip;
 
-/* Readiness reported through ban_register_host_clip. It overrides the uploaded clip table. */
 typedef struct BanHostClip {
     uint32_t id;
     uint32_t readiness;
@@ -158,7 +137,7 @@ typedef struct BanVoice {
     uint32_t is_clip;
     uint32_t sound_id;
     uint32_t clip_id;
-    uint32_t bus; /* 0 = sfx, 1 = music, 2 = voice, 3 = ambient */
+    uint32_t bus;
     uint64_t start_seq;
     float freq_hz;
     float gain;
@@ -167,10 +146,10 @@ typedef struct BanVoice {
     float duration_sec;
     float elapsed_sec;
     double playhead_frames;
-    size_t region_start; /* clip voices play frames [region_start, region_end) */
+    size_t region_start;
     size_t region_end;
     uint32_t looping;
-    uint32_t wave_kind; /* 0 = tri, 1 = sine, 2 = saw, 3 = square */
+    uint32_t wave_kind;
     uint32_t fade_active;
     float fade_start_gain;
     float fade_target_gain;
@@ -216,7 +195,6 @@ typedef struct BanDevice {
     pthread_t thread;
 #else
     HANDLE thread;
-    /* WASAPI shared-mode event-driven state */
     IMMDeviceEnumerator *wasapi_enum;
     IMMDevice *wasapi_dev;
     IAudioClient *wasapi_client;
@@ -225,7 +203,6 @@ typedef struct BanDevice {
     UINT32 wasapi_buf_frames;
     int wasapi_started;
     int wasapi_com_init;
-    /* WinMM waveOut fallback state */
     HANDLE wave_event;
     HWAVEOUT wave_out;
     WAVEHDR wave_hdrs[3];
@@ -256,7 +233,7 @@ typedef struct BanDevice {
     BanHostClip *host_clips;
     size_t host_clip_count;
     size_t host_clip_cap;
-    uint32_t ended[BAN_MAX_ENDED]; /* ring of voices that ended without ban_stop */
+    uint32_t ended[BAN_MAX_ENDED];
     uint32_t ended_head;
     uint32_t ended_count;
 } BanDevice;
@@ -280,7 +257,6 @@ static BanClip *ban_find_clip(BanDevice *d, uint32_t clip_id) {
     return NULL;
 }
 
-/* Deactivates a voice and queues its id. The oldest id is dropped when the ring is full. */
 static void ban_end_voice_locked(BanDevice *d, BanVoice *v) {
     v->active = 0u;
     d->ended[(d->ended_head + d->ended_count) % BAN_MAX_ENDED] = v->id;
@@ -300,17 +276,12 @@ static void ban_remove_host_clip_locked(BanDevice *d, uint32_t clip_id) {
     }
 }
 
-/* Converts clip seconds to the nearest frame, clamped to [0, num_frames]. */
 static size_t ban_sec_to_frame(float sec, const BanClip *clip) {
     if (!(sec > 0.0f)) return 0u;
     double f = (double)sec * (double)clip->sample_rate + 0.5;
     return f >= (double)clip->num_frames ? clip->num_frames : (size_t)f;
 }
 
-/*
- * Selects a free voice slot, or steals the quietest active voice (tie-broken
- * by oldest start_seq, preferring non-looping voices over looping voices).
- */
 static int ban_alloc_voice_slot_locked(BanDevice *d) {
     for (int i = 0; i < BAN_MAX_VOICES; ++i) {
         if (!d->voices[i].active) return i;
@@ -319,12 +290,10 @@ static int ban_alloc_voice_slot_locked(BanDevice *d) {
     for (int i = 1; i < BAN_MAX_VOICES; ++i) {
         const BanVoice *cand = &d->voices[i];
         const BanVoice *cur = &d->voices[best];
-        /* Prefer stealing non-looping voices over looping voices. */
         if (cand->looping != cur->looping) {
             if (!cand->looping) best = i;
             continue;
         }
-        /* Next prefer strictly quieter voices (epsilon avoids float noise). */
         if (cand->gain + 0.001f < cur->gain) {
             best = i;
             continue;
@@ -332,7 +301,6 @@ static int ban_alloc_voice_slot_locked(BanDevice *d) {
         if (cur->gain + 0.001f < cand->gain) {
             continue;
         }
-        /* Tie-break: evict the oldest active voice. */
         if (cand->start_seq < cur->start_seq) {
             best = i;
         }
@@ -341,7 +309,6 @@ static int ban_alloc_voice_slot_locked(BanDevice *d) {
     return best;
 }
 
-/* Samples inside [start, end). The caller guarantees start < end <= num_frames. */
 static void ban_sample_clip_frame(const BanClip *clip, double ph, size_t start, size_t end, uint32_t looping, float *out_l, float *out_r) {
     size_t i0 = (size_t)ph;
     if (i0 >= end) i0 = end - 1u;
@@ -386,7 +353,6 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
             memset(bus_r[b], 0, (size_t)chunk * sizeof(float));
         }
 
-        /* Mix active one-shot / looping voices */
         for (int i = 0; i < BAN_MAX_VOICES; ++i) {
             BanVoice *v = &d->voices[i];
             if (!v->active || v->paused) continue;
@@ -479,7 +445,6 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
             }
         }
 
-        /* Mix persistent per-bus tracks (uploaded clip loop or procedural harmonic bed) */
         for (int b = 0; b < BAN_MAX_BUSES; ++b) {
             BanTrack *tr = &d->tracks[b];
             if (!tr->active || tr->track_id == 0u || tr->gain <= 0.0f) continue;
@@ -520,7 +485,6 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
             }
         }
 
-        /* Mix streaming PCM ring buffers into BUS_MUSIC (bus 1) */
         for (int si = 0; si < BAN_MAX_STREAMS; ++si) {
             BanStream *st = &d->streams[si];
             if (!st->in_use || st->count == 0u || !st->ring_l || !st->ring_r) continue;
@@ -549,7 +513,6 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
             st->frac_pos = fp;
         }
 
-        /* Apply per-bus gain + DSP effect chain and sum to master stereo output */
         for (int b = 0; b < BAN_MAX_BUSES; ++b) {
             float bg = d->bus_gain[b] * d->master_gain;
             BanBusFx *fx = &d->bus_fx[b];
@@ -872,7 +835,6 @@ static int ban_wasapi_init(BanDevice *d) {
     wfxe.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
     wfxe.SubFormat = BAN_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 
-    /* 20 ms shared-mode buffer (in 100-ns REFERENCE_TIME units). */
     REFERENCE_TIME hns_duration = 200000;
     DWORD stream_flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
@@ -915,7 +877,6 @@ static int ban_wasapi_init(BanDevice *d) {
         return 0;
     }
 
-    /* Prime the endpoint buffer with silence before starting playback. */
     BYTE *init_data = NULL;
     hr = IAudioRenderClient_GetBuffer(d->wasapi_render, d->wasapi_buf_frames, &init_data);
     if (SUCCEEDED(hr) && init_data) {
@@ -985,10 +946,9 @@ uint64_t ban_init(uint32_t open_hw) {
 
     if (open_hw) {
 #ifdef __linux__
-        /* Prefer PipeWire / PulseAudio via runtime-loaded libpulse-simple.so.0 */
         if (ban_should_try_pulse() && ban_load_pulse_api(&d->pa)) {
             ban_pa_sample_spec ss;
-            ss.format = 3; /* PA_SAMPLE_S16LE */
+            ss.format = 3;
             ss.rate = BAN_SAMPLE_RATE;
             ss.channels = 2u;
             ban_pa_buffer_attr attr;
@@ -999,7 +959,7 @@ uint64_t ban_init(uint32_t open_hw) {
             attr.fragsize = (uint32_t)-1;
             int err = 0;
             d->pa_stream = d->pa.simple_new(
-                NULL, "Bloody", 1 /* PA_STREAM_PLAYBACK */, NULL, "Audio",
+                NULL, "Bloody", 1, NULL, "Audio",
                 &ss, NULL, &attr, &err);
             if (d->pa_stream) {
                 d->has_hw = 1;
@@ -1018,7 +978,6 @@ uint64_t ban_init(uint32_t open_hw) {
                 memset(&d->pa, 0, sizeof(d->pa));
             }
         }
-        /* Fallback to ALSA if PipeWire/PulseAudio was unavailable */
         if (!d->has_hw) {
             snd_pcm_t *pcm = NULL;
             if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) == 0) {
@@ -1048,7 +1007,6 @@ uint64_t ban_init(uint32_t open_hw) {
         }
 
 #elif defined(_WIN32)
-        /* Prefer event-driven shared-mode WASAPI; fall back to WinMM waveOut on failure. */
         if (!ban_wasapi_init(d)) {
             WAVEFORMATEX wfx;
             memset(&wfx, 0, sizeof(wfx));
@@ -1204,7 +1162,6 @@ uint32_t ban_play_bus(uint64_t dev_h, uint32_t sound_id, float freq_hz, float ga
     return id;
 }
 
-/* Legacy 7-argument entry point kept for backwards compatibility (e.g. tests/macos.m). */
 uint32_t ban_play(uint64_t dev_h, uint32_t sound_id, float freq_hz, float gain, float pan, float duration_sec, uint32_t looping) {
     uint32_t inferred_bus = sound_id >= 200u ? 1u : (sound_id >= 100u ? 2u : 0u);
     return ban_play_bus(dev_h, sound_id, freq_hz, gain, pan, duration_sec, looping, inferred_bus);
@@ -1271,7 +1228,6 @@ void ban_unload_clip(uint64_t dev_h, uint32_t clip_id) {
     free(old_samples);
 }
 
-/* Moves up to out_len ended voice ids, oldest first, into out. Returns the number written. */
 uint64_t ban_drain_ended_voices(uint64_t dev_h, uint32_t *out, size_t out_len) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d || !out) return 0u;
@@ -1301,16 +1257,13 @@ uint32_t ban_clip_readiness(uint64_t dev_h, uint32_t clip_id) {
     return readiness;
 }
 
-/* Returns 1 when stored, or 0 for clip id 0 or a failed allocation. */
 uint32_t ban_register_host_clip(uint64_t dev_h, uint32_t clip_id, uint32_t readiness) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d || clip_id == 0u) return 0u;
     uint32_t ok = 1u;
     ban_mutex_lock(&d->mu);
-    /* Later uploads must not reuse an id the host picked. */
     if (clip_id >= d->next_clip && clip_id < UINT32_MAX) d->next_clip = clip_id + 1u;
     ban_remove_host_clip_locked(d, clip_id);
-    /* An uploaded clip keeps an explicit MISSING entry, because its default is READY. */
     if (readiness != BAN_CLIP_MISSING || ban_find_clip(d, clip_id)) {
         if (d->host_clip_count == d->host_clip_cap) {
             size_t cap = d->host_clip_cap ? d->host_clip_cap * 2u : 16u;
@@ -1504,7 +1457,6 @@ void ban_push_stream_pcm(uint64_t dev_h, uint32_t stream_id, const float *sample
     size_t in_frames = sample_len / (size_t)channels;
     if (in_frames == 0u) return;
 
-    /* Speculatively check if we need ring buffers before holding mutex. */
     float *new_l = NULL;
     float *new_r = NULL;
     int need_alloc = 1;

@@ -1,6 +1,3 @@
-// Bloody WebAudio: Pull-ABI event ring consumer for Audio.Wasm.
-// Drains binary events from Wasm memory and executes them on WebAudio nodes.
-
 export const AUDIO_OP = Object.freeze({
   PLAY_TONE: 1,
   PLAY_CLIP: 2,
@@ -19,7 +16,6 @@ export const AUDIO_OP = Object.freeze({
   PUSH_STREAM_PCM: 15,
 });
 
-// Matches audio_api.ClipReadiness.to_u32.
 export const CLIP_READINESS = Object.freeze({
   MISSING: 0,
   LOADING: 1,
@@ -35,7 +31,6 @@ const BUS_COUNT = 4;
 
 export const MAX_POLYPHONY = 64;
 const PAN_CLAMP = 0.8;
-// Matches audio_api.MAX_ENDED_VOICES.
 const MAX_ENDED_VOICES = 1024;
 
 export class BloodyWebAudio {
@@ -44,25 +39,24 @@ export class BloodyWebAudio {
     this.masterGain = null;
     this.compressor = null;
     this.buses = [];
-    this.busInputs = [];   // per-bus input node; all voices and tracks feed through it
-    this.busDry = [];      // per-bus dry path gain (input -> dry -> bus)
+    this.busInputs = [];
+    this.busDry = [];
     this.busFilters = [];
     this.busDelays = [];
-    this.busDelayAux = []; // { fb, wet } nodes paired with busDelays[bus]
-    this.voices = new Map(); // voice_id -> voice record (insertion order = oldest first)
-    this.clips = new Map();  // clip_id -> AudioBuffer
-    this.tracks = new Map(); // track_id -> AudioBuffer registered via registerTrack
-    this.busTracks = new Map(); // bus -> active track handle
-    this.streams = new Map(); // stream_id -> { nextTime, sources: Set<AudioBufferSourceNode> }
-    this.endedVoices = []; // voice ids that ended without STOP_VOICE, oldest first
-    this.decodes = new Map(); // clip_id -> token of the newest decodeClipFromBytes call
+    this.busDelayAux = [];
+    this.voices = new Map();
+    this.clips = new Map();
+    this.tracks = new Map();
+    this.busTracks = new Map();
+    this.streams = new Map();
+    this.endedVoices = [];
+    this.decodes = new Map();
     this.onClipReadiness = null;
     this.muted = false;
     this.unlocked = false;
     this.polyphony = 0;
     this._visibilityHooked = false;
 
-    // Cached views over Wasm memory
     this._cachedBuffer = null;
     this._cachedDV = null;
   }
@@ -77,11 +71,6 @@ export class BloodyWebAudio {
     if (this.ctx.state === "suspended") await this.ctx.resume();
   }
 
-  /**
-   * Creates the AudioContext and the bus graph once. Decoding clips and setting gains work before
-   * unlock() because they do not need a running context.
-   * @returns {boolean} false when the environment has no WebAudio
-   */
   _ensureContext() {
     if (this.ctx) return true;
     const AC = globalThis.window?.AudioContext || globalThis.window?.webkitAudioContext;
@@ -106,8 +95,6 @@ export class BloodyWebAudio {
       g.gain.value = 1.0;
       g.connect(this.masterGain);
       this.buses.push(g);
-      // Voices and tracks connect to the bus input, never directly to the bus
-      // gain, so bus FX applies to them and FX changes catch playing voices.
       const input = this.ctx.createGain();
       input.gain.value = 1.0;
       const dry = this.ctx.createGain();
@@ -219,16 +206,12 @@ export class BloodyWebAudio {
       prev.stop(now);
     }
     if (trackId === 0 || clampedGain <= 0) return;
-    // Fall back to clips uploaded via Audio.upload_clip if not registered via registerTrack.
     const buffer = this.tracks.get(trackId) || this.clips.get(trackId);
     if (!buffer) return;
     const track = this._startBufferTrack(bus, trackId, buffer, clampedGain, now);
     this.busTracks.set(bus, track);
   }
 
-  /**
-   * Creates an HRTF 3D spatial PannerNode configured for game distance attenuation.
-   */
   createSpatialPanner({ refDistance = 1, maxDistance = 50, rolloffFactor = 1, distanceModel = "inverse" } = {}) {
     if (!this.ctx || typeof this.ctx.createPanner !== "function") return null;
     const p = this.ctx.createPanner();
@@ -240,9 +223,6 @@ export class BloodyWebAudio {
     return p;
   }
 
-  /**
-   * Updates the WebAudio 3D listener position and orientation.
-   */
   setListenerPosition(x, y, z, fwdX = 0, fwdY = 0, fwdZ = -1, upX = 0, upY = 1, upZ = 0) {
     if (!this.ctx || !this.ctx.listener) return;
     const l = this.ctx.listener;
@@ -310,7 +290,6 @@ export class BloodyWebAudio {
   _stealOldestVoiceIfFull() {
     if (this.polyphony < MAX_POLYPHONY) return;
     let victimId = null;
-    // Prefer stealing the oldest non-looping voice; fall back to oldest overall.
     for (const [id, v] of this.voices) {
       if (!v.looping) {
         victimId = id;
@@ -349,7 +328,6 @@ export class BloodyWebAudio {
     this.endedVoices.push(voiceId);
   }
 
-  /** Untracks a voice that ended without STOP_VOICE and queues its id for the host. */
   _endVoice(voiceId) {
     if (!this.voices.has(voiceId)) return;
     this._untrackVoice(voiceId);
@@ -425,10 +403,6 @@ export class BloodyWebAudio {
     });
   }
 
-  /**
-   * Starts a source at offsetSec of clip time, kept inside the voice's region.
-   * rec.durationSec is 0 when the region runs to the end of the clip.
-   */
   _startClipSource(rec, offsetSec) {
     const ctx = this.ctx;
     const src = ctx.createBufferSource();
@@ -597,7 +571,6 @@ export class BloodyWebAudio {
     }
     if (v.kind === "clip") {
       if (!v.paused) {
-        // Pause computes its offset from one pitch, so count the time played at the old pitch now.
         v.startOffset += (now - v.startTime) * v.pitch;
         v.startTime = now;
       }

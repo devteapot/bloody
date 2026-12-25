@@ -1,7 +1,3 @@
-// Browser & Node-testable WebGPU Pull-ABI Executor + Gamepad API Bridge for Bloody Engine (`Gpu.Wasm` -> WebGPU)
-// Executes BOTH legacy 2D opcodes (1..12) and unified 3D/PBR/shadow/depth/bind-group/compute opcodes (13..36)
-// emitted into Wasm linear memory, polls up to 4 connected gamepads via `navigator.getGamepads()`, and drives dual-rumble haptics.
-
 import {
   BLEND_ALPHA,
   BLEND_CODES,
@@ -161,11 +157,11 @@ function storeOpFromCode(code) {
 
 export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
   const buffers = new Map();
-  const textures = new Map(); // id -> { texture, width, height, format }
+  const textures = new Map();
   const shaders = new Map();
   const renderPipelines = new Map();
   const computePipelines = new Map();
-  const bindGroupSpecs = new Map(); // id -> { entries, cached: Map<string, GPUBindGroup> }
+  const bindGroupSpecs = new Map();
   const querySets = new Map();
 
   const samplers = new Map();
@@ -194,7 +190,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     return getSamplerByMode(linear ? 2 : 3);
   }
 
-  // Lazy legacy 2D resources (only allocated when legacy opcodes 1..12 execute)
   let legacy2d = null;
   function ensureLegacy2D() {
     if (legacy2d) return legacy2d;
@@ -207,7 +202,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     });
     const pipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bgLayout] });
 
-    // Indexed by blend code
     const pipelines = BLEND_CODES.map((code) => device.createRenderPipeline({
       layout: pipeLayout,
       vertex: {
@@ -343,7 +337,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     let off = startOff;
     const end = startOff + byteLen;
 
-    // Unified command encoder & active pass state
     let encoder = null;
     let activeRenderPass = null;
     let activeRenderPipe = null;
@@ -354,7 +347,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     let activeComputePipeId = 0;
     let pendingComputeBindGroups = [];
 
-    // Legacy 2D pass state
     let legacyPassActive = false;
     let legacyRtView = null;
     let legacyClear = { r: 0, g: 0, b: 0, a: 1 };
@@ -420,7 +412,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
       }
 
       switch (op) {
-        // ---- Legacy 2D opcodes (1..12) & shared ops ----
         case WASM_OP.CLEAR_PASS: {
           ensureLegacy2D();
           legacyPassActive = true;
@@ -628,7 +619,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           break;
         }
 
-        // ---- Unified 3D/PBR/shadow/depth/bind-group/compute opcodes (13..37) ----
         case WASM_OP.CREATE_BUFFER: {
           const id = dv.getUint32(off, true);
           const size = readU64Le(dv, off + 4);
@@ -688,7 +678,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         }
         case WASM_OP.COMPILE_SHADER: {
           const id = dv.getUint32(off, true);
-          // format_code at off + 4 (0 = WGSL)
           const codeLen = dv.getUint32(off + 8, true);
           const code = textDecoder.decode(u8.subarray(off + 12, off + 12 + codeLen));
           const mod = device.createShaderModule({ code });

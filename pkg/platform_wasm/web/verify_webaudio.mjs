@@ -1,6 +1,3 @@
-// Check bloody_webaudio.js against a mock AudioContext: clip sub-region decoding, ended-voice
-// reports, and decodeClipFromBytes readiness. Run with: node verify_webaudio.mjs
-
 import assert from "node:assert/strict";
 import { AUDIO_OP, BloodyWebAudio, CLIP_READINESS, MAX_POLYPHONY } from "./bloody_webaudio.js";
 
@@ -84,7 +81,6 @@ const playClip = (voice, clip, { loop = false, start = 0, dur = 0, pitch = 1 } =
 const playTone = (voice) => [AUDIO_OP.PLAY_TONE, u(1), f(440), f(0.5), f(0), f(0.1), u(0), u(voice), u(0)];
 const voiceOp = (op, voice) => [op, u(voice)];
 
-/** Returns an unlocked host whose clip 1 lasts 4 seconds. */
 async function newAudio() {
   const audio = new BloodyWebAudio();
   await audio.unlock();
@@ -93,7 +89,6 @@ async function newAudio() {
 }
 const lastSource = (audio) => audio.ctx.sources.at(-1);
 
-// Sub-region decoding
 {
   const audio = await newAudio();
   send(audio, playClip(1, 1));
@@ -106,21 +101,17 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   const loop = lastSource(audio);
   assert.deepEqual([loop.starts, loop.loop, loop.loopStart, loop.loopEnd], [[[0, 0.5]], true, 0.5, 1.75]);
 
-  // Pause and resume play only the rest of the region
   audio.ctx.currentTime = 0.25;
   send(audio, voiceOp(AUDIO_OP.PAUSE_VOICE, 3), voiceOp(AUDIO_OP.RESUME_VOICE, 3));
   assert.deepEqual(lastSource(audio).starts, [[0, 0.75, 1]]);
-  // Looping resume wraps inside the region: 0.5 + 2.0 % 1.25 = 1.25
   audio.ctx.currentTime = 2;
   send(audio, voiceOp(AUDIO_OP.PAUSE_VOICE, 4), voiceOp(AUDIO_OP.RESUME_VOICE, 4));
   assert.deepEqual(lastSource(audio).starts, [[0, 1.25]]);
-  // Seek before the region clamps to its start
   send(audio, [AUDIO_OP.SEEK_VOICE, u(3), u(0), u(0)]);
   assert.deepEqual(lastSource(audio).starts, [[0, 0.5, 1.25]]);
   assert.deepEqual(audio.drainEndedVoices(), []);
 }
 
-// A pitch change mid-play keeps the pause offset correct: 1 s at 1x plus 1 s at 2x
 {
   const audio = await newAudio();
   send(audio, playClip(1, 1));
@@ -131,7 +122,6 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.deepEqual(lastSource(audio).starts, [[0, 3]]);
 }
 
-// Ended voices: natural end, missing clip, empty loop region, unload, and explicit stop
 {
   const audio = await newAudio();
   send(audio, playClip(1, 1), playTone(2));
@@ -153,7 +143,6 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.equal(audio.voices.size, 0);
 }
 
-// Voice steal at the polyphony cap evicts the oldest one-shot, not the older loop
 {
   const audio = await newAudio();
   send(audio, playClip(1, 1, { loop: true }));
@@ -164,7 +153,6 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.equal(audio.voices.size, MAX_POLYPHONY);
 }
 
-// Before unlock(): plays are reported as ended, but uploaded clips and gains are kept
 {
   const audio = new BloodyWebAudio();
   send(audio,
@@ -179,7 +167,6 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.deepEqual([...audio.voices.keys()], [3]);
 }
 
-// decodeClipFromBytes: success before unlock, failure, unload while decoding, and re-decode
 {
   const audio = new BloodyWebAudio();
   const { LOADING, READY, FAILED } = CLIP_READINESS;
@@ -232,7 +219,6 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.deepEqual(own, [[8, LOADING], [8, LOADING], [8, READY]]);
 }
 
-// Without WebAudio, voices still end and decoding reports FAILED
 {
   globalThis.window = {};
   const audio = new BloodyWebAudio();

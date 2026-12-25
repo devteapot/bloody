@@ -1,6 +1,3 @@
-// Bloody WebHost: loads a Bloody Wasm module and connects it to a canvas, input, audio, assets,
-// save storage, and a frame loop. Every part except the canvas and the module is optional.
-
 import { attachWebInput, autoFitCanvas, createFrameLoop, createStorageDriver } from "./bloody_webinput.js";
 
 // Browsers accept different events as a user gesture. Touch, for example, counts at touchend.
@@ -25,7 +22,6 @@ export async function instantiateWasm(source, imports = {}) {
     try {
       return (await WebAssembly.instantiateStreaming(response.clone(), imports)).instance;
     } catch (_) {
-      // The buffered path below reports the error if the module itself is invalid.
     }
   }
   return (await WebAssembly.instantiate(await response.arrayBuffer(), imports)).instance;
@@ -242,7 +238,6 @@ export class BloodyWebHost {
       }
       if (options.onFrame) options.onFrame(this, dtSec, nowMs);
     } catch (err) {
-      // The "error" reason keeps a trapped module stopped when the page is hidden and shown again.
       this._pauseReasons.add("error");
       this._loop.stop();
       this._report(err, "frame");
@@ -257,12 +252,10 @@ export class BloodyWebHost {
     try {
       await this.storage.load();
     } catch (err) {
-      // The game still runs. The driver refuses to overwrite the unreadable save until it is cleared.
       this._report(err, "storage-load");
     }
   }
 
-  /** Frame flushes wait for the interval, an active flush, and the retry delay. `force` skips them. */
   _flushSave(force) {
     if (!this.storage) return;
     if (!force && (this._flushPromise || this._retryTimer !== null || performance.now() < this._nextFlushAt)) return;

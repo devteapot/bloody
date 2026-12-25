@@ -1,22 +1,3 @@
-// Game-agnostic browser host for Bloody Wasm modules that emit the SKY3 v2 binary
-// Pull-ABI frame (procedural sky dome + depth-tested 3D + 2D HUD runs).
-// Renders on WebGPU when available and falls back to WebGL2 otherwise.
-// Also provides pointer-lock mouse-look, keyboard, and gamepad input bridging.
-//
-// SKY3 v2 frame layout (all little-endian):
-//   Header (48 bytes, 12 x u32):
-//     [0]  magic = 0x33594B53 ("SKY3")
-//     [4]  version = 2
-//     [8]  width, [12] height
-//     [16] opaque_vcount, [20] translucent_vcount, [24] additive_vcount (48B per vertex)
-//     [28] hud_vcount (68B per vertex), [32] hud_run_count (16B per run)
-//     [36] flags, [40] reserved0, [44] reserved1
-//   Body (from byte 48):
-//     [48..240]   SkyUniforms (12 x vec4<f32>, 192B)
-//     [240..416]  Scene3DUniforms (mat4x4 view_proj + 7 x vec4<f32>, 176B)
-//     opaque 3D vertices, then translucent, then additive (pre-sorted back-to-front)
-//     2D HUD vertices, then HUD runs { first_vert, vert_count, tex_id, blend_code }
-
 import {
   BLEND_ADDITIVE,
   BLEND_ALPHA,
@@ -64,8 +45,6 @@ const PAD_DPAD_DOWN = 1 << 11;
 const PAD_DPAD_LEFT = 1 << 12;
 const PAD_DPAD_RIGHT = 1 << 13;
 
-// WGSL sources mirror render.SHADER_SKY_DOME_WGSL, render.SHADER_COLOR_3D_WGSL,
-// and render.SHADER_2D_WGSL from pkg/render so both backends shade identically.
 const SHADER_SKY_DOME_WGSL = `
 struct SkyUniforms {
 	cam_right_tanx: vec4<f32>,
@@ -608,7 +587,6 @@ void main() {
 }
 `;
 
-// HUD textures keep straight alpha, so the outputs match the entry points of QUAD2D_WGSL.
 const HUD_FS_GLSL = QUAD2D_GLSL_FRAG_COMMON + `
 uniform int u_blend;
 void main() {
@@ -780,7 +758,6 @@ async function createWebGpuBackend(canvas, options) {
     depthStencil: depthStencil(false),
   });
 
-  // Indexed by blend code
   const hudPipelines = BLEND_CODES.map((code) => device.createRenderPipeline({
     layout: layoutHud,
     vertex: { module: hudModule, entryPoint: "vs_2d", buffers: [{ arrayStride: SKY3_VERTHUD_BYTES, attributes: VERT_ATTRIBUTES }] },
@@ -929,7 +906,6 @@ async function createWebGpuBackend(canvas, options) {
         depthClearValue: 1.0,
       },
     });
-    // 1. Opaque 3D first (writes depth so sky dome skips occluded pixels via early-Z)
     if (drawStatic || f.opaqueVCount > 0) {
       pass3d.setPipeline(pipe3dOpaque);
       pass3d.setBindGroup(0, bgScene);
@@ -942,11 +918,9 @@ async function createWebGpuBackend(canvas, options) {
         pass3d.draw(f.opaqueVCount, 1, 0, 0);
       }
     }
-    // 2. Depth-tested procedural sky dome (shades only unoccluded sky pixels!)
     pass3d.setPipeline(skyPipeline);
     pass3d.setBindGroup(0, bgSky);
     pass3d.draw(3);
-    // 3. Translucent & additive 3D passes blended over both opaque 3D and sky dome
     if (f.translucentVCount > 0 || f.additiveVCount > 0) {
       pass3d.setVertexBuffer(0, vbuf3d);
       pass3d.setBindGroup(0, bgScene);
@@ -1154,14 +1128,12 @@ function createWebGl2Backend(canvas, options) {
       vbo3dSize = uploadArrayBuffer(vbo3d, vbo3dSize, bytes, f.opaqueOff, total3dBytes);
     }
 
-    // Clear color + depth once
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LESS);
     gl.depthMask(true);
     gl.clearColor(clearR, clearG, clearB, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
-    // 1. Opaque 3D first (writes depth so sky dome skips occluded pixels via early-Z)
     if (drawStatic || total3d > 0) {
       gl.useProgram(prog3d);
       readFloats(viewProjFloats, bytes, f.sceneUniformsOff, 64);
@@ -1182,7 +1154,6 @@ function createWebGl2Backend(canvas, options) {
       }
     }
 
-    // 2. Depth-tested procedural sky dome (LEQUAL at z=0.998 skips ~65% of occluded pixels!)
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(false);
     gl.disable(gl.BLEND);
@@ -1192,7 +1163,6 @@ function createWebGl2Backend(canvas, options) {
     gl.bindVertexArray(vaoSky);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // 3. Translucent & additive 3D passes blended over both opaque 3D and sky dome
     if (f.translucentVCount > 0 || f.additiveVCount > 0) {
       gl.depthFunc(gl.LESS);
       gl.depthMask(false);
@@ -1267,7 +1237,6 @@ function uploadFontAtlas(renderer, exports) {
   const h = exports.font_atlas_height() >>> 0;
   if (ptr === 0 || w === 0 || h === 0) return false;
   const bytes = new Uint8Array(exports.memory.buffer, ptr, w * h * 4);
-  // The native renderer samples the font atlas with a nearest filter.
   renderer.uploadTexture(TEX_FONT, w, h, bytes, true);
   return true;
 }

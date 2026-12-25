@@ -20,14 +20,6 @@
 #define BPN_HAVE_FREETYPE 1
 #endif
 
-/*
- * Native TrueType font rasterizer for Bloody using dynamically loaded FreeType.
- * Rasterizes ASCII 32..126 plus U+00B7 (middle dot) at slot 95 into a 16x6 grid of 72x72 RGBA8 cells:
- * - Standard mode (`bpn_font_load`): smooth anti-aliased glyphs with optional circular dark outline + drop shadow.
- * - SDF mode (`bpn_font_raster_sdf`): signed distance field stored in the alpha channel (0.5 = edge).
- * - Kerning table (`bpn_font_kerning_px`): precomputed via FT_Get_Kerning for O(1) pair lookup.
- */
-
 enum {
     BPN_FONT_COLS = 16,
     BPN_FONT_ROWS = 6,
@@ -113,7 +105,6 @@ static void ensure_ft_loaded(void) {
     g_ft_done_freetype = (FtDoneFreeTypeFn)(void *)GetProcAddress(h, "FT_Done_FreeType");
 #else
 #ifdef __APPLE__
-    /* Probe default loader / DYLD_LIBRARY_PATH first, then Apple Silicon and Intel Homebrew paths. */
     void *h = dlopen("libfreetype.6.dylib", RTLD_LAZY);
     if (!h) h = dlopen("libfreetype.dylib", RTLD_LAZY);
     if (!h) h = dlopen("/opt/homebrew/opt/freetype/lib/libfreetype.dylib", RTLD_LAZY);
@@ -291,7 +282,6 @@ static uint64_t bpn_font_load_internal(const uint8_t *path_bytes, size_t path_le
                     }
                     float dist = bpn_sqrtf((float)min_d2);
                     float signed_d = inside ? dist : -dist;
-                    /* Sub-pixel edge refinement on anti-aliased boundary pixels. */
                     if (min_d2 <= 1) {
                         signed_d = (fa - 0.5f);
                     }
@@ -369,7 +359,7 @@ static uint64_t bpn_font_load_internal(const uint8_t *path_bytes, size_t path_le
     g_ft_done_freetype(lib);
     return (uint64_t)(uintptr_t)font;
 }
-#endif /* BPN_HAVE_FREETYPE */
+#endif
 
 uint64_t bpn_font_load(const uint8_t *path_bytes, size_t path_len, uint32_t pixel_size, uint32_t outline_px) {
 #ifdef BPN_HAVE_FREETYPE

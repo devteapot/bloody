@@ -1,9 +1,4 @@
-// Checks bloody_webinput.js and bloody_webhost.js in Node.js against a fake DOM and a fake Wasm module.
-// Usage: node pkg/platform_wasm/web/verify_webhost.mjs
-
 import assert from "node:assert/strict";
-
-// ---- Fake DOM ----
 
 class FakeTarget {
   constructor() { this.listeners = new Map(); }
@@ -90,9 +85,6 @@ const { attachWebInput, clampFrameDt, createIndexedDbStorage, createStorageDrive
 const { BloodyWebHost, createBloodyWebHost } = await import("./bloody_webhost.js");
 const { AUDIO_OP, BloodyWebAudio, CLIP_READINESS } = await import("./bloody_webaudio.js");
 
-// ---- Fake Wasm module and storage backends ----
-
-/** Follows the storage rules in platform_wasm.blood. `storage_prepare_load` always grows memory. */
 function fakeWasm({ maxBytes = 1 << 20, ...extra } = {}) {
   const memory = new WebAssembly.Memory({ initial: 4 });
   const st = { ptr: 1024, len: 0, dirty: 0, flushed: 0 };
@@ -142,7 +134,6 @@ function memoryStorage() {
   };
 }
 
-/** Async backend whose writes finish only when the test settles them. */
 function deferredStorage() {
   const writes = [];
   const items = new Map();
@@ -164,8 +155,6 @@ function pattern(n, seed = 7) {
 
 const checks = [];
 function check(name, fn) { checks.push([name, fn]); }
-
-// ---- Input guards ----
 
 check("keys typed into DOM controls never reach the game", () => {
   const canvas = new FakeElement("canvas");
@@ -192,7 +181,6 @@ check("keys typed into DOM controls never reach the game", () => {
   }
   assert.equal(win.fire("keydown", { code: "KeyW", target: body }).defaultPrevented, false);
   assert.equal(input.keysDown.size, 3);
-  // A key held in the game is released even when focus has moved to a text field.
   win.fire("keyup", { code: "KeyW", target: owners[0] });
   assert.ok(!input.keysDown.has("KeyW"));
   input.detach();
@@ -223,20 +211,16 @@ check("pointer, wheel, and touch events on DOM controls are not captured", () =>
   assert.deepEqual(input.getPointer(), { x: 0, y: 0, dx: 0, dy: 0, buttons: 0, wheel: 0, wheelX: 0 });
   assert.equal(input.getTouches().length, 0);
 
-  // The first canvas click counts even though the browser has not yet moved focus off a control.
   doc.activeElement = new FakeElement("button");
   canvas.fire("pointerdown", { button: 0, pointerId: 2, clientX: 9, clientY: 8 });
   doc.activeElement = body;
   assert.deepEqual(canvas.captured, [2]);
   assert.equal(input.getPointer().buttons, 1);
-  // Releasing over an overlay still clears the held button.
   canvas.fire("pointerup", { target: new FakeElement("button"), button: 0, clientX: 9, clientY: 8 });
   assert.equal(input.getPointer().buttons, 0);
   input.detach();
   assert.equal(win.listenerCount + doc.listenerCount + canvas.listenerCount, 0);
 });
-
-// ---- Storage driver ----
 
 check("a 64 KiB save round-trips through localStorage strings", () => {
   const store = memoryStorage();
@@ -386,11 +370,8 @@ check("frame deltas are clamped", () => {
     [0.016, 0.1, 0, 0, 0.25]);
 });
 
-// ---- Web host ----
-
 const EMPTY_WASM = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
 
-/** Starts a host whose module is `exports` instead of a compiled binary. */
 async function startHost(exports, options) {
   const original = WebAssembly.instantiate;
   WebAssembly.instantiate = async () => ({ instance: { exports } });
@@ -446,7 +427,6 @@ check("the host runs load, init, ended voices, step, audio events, and flush in 
   tick(5000);
   assert.deepEqual(log.splice(0), [["step", 100], ["events", 64, 8], ["frame", 2]]);
 
-  // Audio unlock retries on the next gesture, then stops listening.
   win.fire("pointerdown");
   await settle();
   win.fire("keydown", { code: "KeyA", target: body });
@@ -455,7 +435,6 @@ check("the host runs load, init, ended voices, step, audio events, and flush in 
   assert.deepEqual(log.splice(0), ["unlock", "unlock"]);
   assert.deepEqual(errors.splice(0), ["audio"]);
 
-  // A failed frame flush retries from a timer without retrying every frame.
   store.failures = 2;
   wasm.write(pattern(6000));
   tick(); tick(); tick();
@@ -467,7 +446,6 @@ check("the host runs load, init, ended voices, step, audio events, and flush in 
   assert.equal(wasm.isDirty, false);
   assert.equal(atob(store.getItem("slot")).length, 6000);
 
-  // Hiding the page pauses the loop and flushes a write made inside the flush interval.
   log.length = 0;
   wasm.write(pattern(7000));
   tick();
@@ -490,7 +468,6 @@ check("the host runs load, init, ended voices, step, audio events, and flush in 
   win.fire("pagehide");
   assert.equal(wasm.isDirty, false);
 
-  // destroy flushes once more and leaves no listeners, frames, or timers.
   wasm.write(pattern(11));
   host.destroy();
   host.destroy();
@@ -590,26 +567,25 @@ check("streaming falls back to buffered instantiation, and a failed start leaves
 check("the host integrates end-to-end with BloodyWebAudio drainEvents, ended voices, and readiness", async () => {
   const endedIds = [];
   const readinessEvents = [];
-  let eventLen = 44; // 8-byte header + 36-byte PLAY_CLIP payload
+  let eventLen = 44;
   const wasm = hostWasm([], {
     audio_mark_voice_ended(id) { endedIds.push(id); },
     audio_set_clip_readiness(clipId, status) { readinessEvents.push([clipId, status]); },
     audio_event_ptr() { return 64; },
     audio_event_len() { const n = eventLen; eventLen = 0; return n; },
   });
-  // Write one PLAY_CLIP event (op=AUDIO_OP.PLAY_CLIP, plen=36) for missing clip 9, voice 77.
   const dv = new DataView(wasm.memory.buffer, 64, 44);
   dv.setUint32(0, AUDIO_OP.PLAY_CLIP, true);
   dv.setUint32(4, 36, true);
-  dv.setUint32(8, 9, true); // clip_id
-  dv.setFloat32(12, 1.0, true); // gain
-  dv.setFloat32(16, 0.0, true); // pan
-  dv.setFloat32(20, 1.0, true); // pitch
-  dv.setUint32(24, 0, true); // bus
-  dv.setUint32(28, 0, true); // looping
-  dv.setUint32(32, 77, true); // voice_id (off + 24)
-  dv.setFloat32(36, 0.0, true); // start_sec
-  dv.setFloat32(40, 0.0, true); // duration_sec
+  dv.setUint32(8, 9, true);
+  dv.setFloat32(12, 1.0, true);
+  dv.setFloat32(16, 0.0, true);
+  dv.setFloat32(20, 1.0, true);
+  dv.setUint32(24, 0, true);
+  dv.setUint32(28, 0, true);
+  dv.setUint32(32, 77, true);
+  dv.setFloat32(36, 0.0, true);
+  dv.setFloat32(40, 0.0, true);
 
   const param = () => ({ value: 0, setValueAtTime() {}, setTargetAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} });
   const node = (extra) => ({ connect() {}, disconnect() {}, gain: param(), ...extra });
@@ -628,9 +604,7 @@ check("the host integrates end-to-end with BloodyWebAudio drainEvents, ended voi
     const host = await startHost(wasm, { audio });
     await audio.decodeClipFromBytes(42, new ArrayBuffer(8));
     assert.deepEqual(readinessEvents, [[42, CLIP_READINESS.LOADING], [42, CLIP_READINESS.READY]]);
-    // Frame 1 drains PLAY_CLIP (before unlock, or missing clip) -> queues voice 77 as ended.
     tick();
-    // Frame 2 forwards voice 77 to audio_mark_voice_ended before step_frame.
     tick();
     assert.deepEqual(endedIds, [77]);
     host.destroy();

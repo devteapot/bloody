@@ -1,5 +1,3 @@
-// Bloody WebAssets: fetch() + IndexedDB persistent asset loader with in-memory cache fallback.
-
 const DEFAULT_DB_NAME = "bloody_web_assets_v1";
 const STORE_NAME = "blobs";
 
@@ -8,7 +6,7 @@ export class BloodyWebAssets {
     this.baseUrl = baseUrl.endsWith("/") || baseUrl === "" ? baseUrl : `${baseUrl}/`;
     this.dbName = dbName;
     this._fetch = fetchImpl || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
-    this._memCache = new Map(); // path -> Uint8Array
+    this._memCache = new Map();
     this._dbPromise = null;
   }
 

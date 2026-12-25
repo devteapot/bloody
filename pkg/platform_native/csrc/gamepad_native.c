@@ -26,18 +26,8 @@
 #include <IOKit/hid/IOHIDUsageTables.h>
 #endif
 
-/*
- * Cross-platform Gamepad driver for Bloody platform_native.
- * - Linux: evdev hot-plug scanning of /dev/input/event0..event63, per-axis
- *   EVIOCGABS normalization, standard button mapping, and FF_RUMBLE force feedback.
- * - Windows: XInput (XInputGetState + XInputSetState rumble with duration timer) for slots 0..3.
- * - macOS: IOKit HID Manager (`IOHIDManager`) real hot-plug controller polling for slots 0..3,
- *   plus synthetic injection support for headless tests.
- */
-
 #define BPN_MAX_PADS 4
 
-/* Button bit indices matching pkg/input/hid.blood PAD_* constants */
 #define BPN_PAD_SOUTH      (1u << 0)
 #define BPN_PAD_EAST       (1u << 1)
 #define BPN_PAD_WEST       (1u << 2)
@@ -121,26 +111,25 @@ static float norm_trigger(int32_t raw, const BpnAxisCal *cal) {
 }
 
 static void apply_evdev_event(BpnPadSlot *s, uint16_t type, uint16_t code, int32_t value) {
-    /* Linux EV_KEY = 1, EV_ABS = 3 */
     if (type == 1u) {
         uint32_t bit = 0u;
         switch (code) {
-            case 304: /* BTN_SOUTH / BTN_A */     bit = BPN_PAD_SOUTH; break;
-            case 305: /* BTN_EAST  / BTN_B */     bit = BPN_PAD_EAST; break;
-            case 307: /* BTN_NORTH / BTN_X* */    bit = BPN_PAD_NORTH; break;
-            case 308: /* BTN_WEST  / BTN_Y* */    bit = BPN_PAD_WEST; break;
-            case 310: /* BTN_TL    / LB */        bit = BPN_PAD_LB; break;
-            case 311: /* BTN_TR    / RB */        bit = BPN_PAD_RB; break;
-            case 312: /* BTN_TL2   / digital LT */ s->lt = value ? 1.0f : 0.0f; return;
-            case 313: /* BTN_TR2   / digital RT */ s->rt = value ? 1.0f : 0.0f; return;
-            case 314: /* BTN_SELECT */            bit = BPN_PAD_SELECT; break;
-            case 315: /* BTN_START */             bit = BPN_PAD_START; break;
-            case 317: /* BTN_THUMBL */            bit = BPN_PAD_LSTICK; break;
-            case 318: /* BTN_THUMBR */            bit = BPN_PAD_RSTICK; break;
-            case 544: /* BTN_DPAD_UP */           bit = BPN_PAD_DPAD_UP; break;
-            case 545: /* BTN_DPAD_DOWN */         bit = BPN_PAD_DPAD_DOWN; break;
-            case 546: /* BTN_DPAD_LEFT */         bit = BPN_PAD_DPAD_LEFT; break;
-            case 547: /* BTN_DPAD_RIGHT */        bit = BPN_PAD_DPAD_RIGHT; break;
+            case 304: bit = BPN_PAD_SOUTH; break;
+            case 305: bit = BPN_PAD_EAST; break;
+            case 307: bit = BPN_PAD_NORTH; break;
+            case 308: bit = BPN_PAD_WEST; break;
+            case 310: bit = BPN_PAD_LB; break;
+            case 311: bit = BPN_PAD_RB; break;
+            case 312: s->lt = value ? 1.0f : 0.0f; return;
+            case 313: s->rt = value ? 1.0f : 0.0f; return;
+            case 314: bit = BPN_PAD_SELECT; break;
+            case 315: bit = BPN_PAD_START; break;
+            case 317: bit = BPN_PAD_LSTICK; break;
+            case 318: bit = BPN_PAD_RSTICK; break;
+            case 544: bit = BPN_PAD_DPAD_UP; break;
+            case 545: bit = BPN_PAD_DPAD_DOWN; break;
+            case 546: bit = BPN_PAD_DPAD_LEFT; break;
+            case 547: bit = BPN_PAD_DPAD_RIGHT; break;
             default: break;
         }
         if (bit != 0u) {
@@ -149,18 +138,18 @@ static void apply_evdev_event(BpnPadSlot *s, uint16_t type, uint16_t code, int32
         }
     } else if (type == 3u) {
         switch (code) {
-            case 0:  /* ABS_X */     s->lx = norm_stick(value, &s->ax_lx); break;
-            case 1:  /* ABS_Y */     s->ly = norm_stick(value, &s->ax_ly); break;
-            case 2:  /* ABS_Z (LT)*/ s->lt = norm_trigger(value, &s->ax_lt); break;
-            case 3:  /* ABS_RX */    s->rx = norm_stick(value, &s->ax_rx); break;
-            case 4:  /* ABS_RY */    s->ry = norm_stick(value, &s->ax_ry); break;
-            case 5:  /* ABS_RZ (RT)*/s->rt = norm_trigger(value, &s->ax_rt); break;
-            case 16: /* ABS_HAT0X */
+            case 0: s->lx = norm_stick(value, &s->ax_lx); break;
+            case 1: s->ly = norm_stick(value, &s->ax_ly); break;
+            case 2: s->lt = norm_trigger(value, &s->ax_lt); break;
+            case 3: s->rx = norm_stick(value, &s->ax_rx); break;
+            case 4: s->ry = norm_stick(value, &s->ax_ry); break;
+            case 5: s->rt = norm_trigger(value, &s->ax_rt); break;
+            case 16:
                 s->buttons &= ~(BPN_PAD_DPAD_LEFT | BPN_PAD_DPAD_RIGHT);
                 if (value < 0) s->buttons |= BPN_PAD_DPAD_LEFT;
                 else if (value > 0) s->buttons |= BPN_PAD_DPAD_RIGHT;
                 break;
-            case 17: /* ABS_HAT0Y */
+            case 17:
                 s->buttons &= ~(BPN_PAD_DPAD_UP | BPN_PAD_DPAD_DOWN);
                 if (value < 0) s->buttons |= BPN_PAD_DPAD_UP;
                 else if (value > 0) s->buttons |= BPN_PAD_DPAD_DOWN;
@@ -404,13 +393,11 @@ static void bpn_hid_input_value(void *ctx, IOReturn res, void *sender, IOHIDValu
                 CFIndex dir = ival - lmin;
                 if (ival >= lmin && ival <= lmax) {
                     if (lmax - lmin == 7) {
-                        /* 8-direction hat: 0=N, 1=NE, 2=E, 3=SE, 4=S, 5=SW, 6=W, 7=NW */
                         if (dir == 0 || dir == 1 || dir == 7) s->buttons |= BPN_PAD_DPAD_UP;
                         if (dir == 1 || dir == 2 || dir == 3) s->buttons |= BPN_PAD_DPAD_RIGHT;
                         if (dir == 3 || dir == 4 || dir == 5) s->buttons |= BPN_PAD_DPAD_DOWN;
                         if (dir == 5 || dir == 6 || dir == 7) s->buttons |= BPN_PAD_DPAD_LEFT;
                     } else if (lmax - lmin == 3) {
-                        /* 4-direction hat: 0=N, 1=E, 2=S, 3=W */
                         if (dir == 0) s->buttons |= BPN_PAD_DPAD_UP;
                         else if (dir == 1) s->buttons |= BPN_PAD_DPAD_RIGHT;
                         else if (dir == 2) s->buttons |= BPN_PAD_DPAD_DOWN;
@@ -731,7 +718,6 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
 #endif
 }
 
-/* Synthetic test hook: connects a virtual slot and injects raw Linux evdev events. */
 void bpn_pad_inject_evdev(uint64_t mgr_h, uint32_t slot, uint32_t connected, uint32_t ev_type, uint32_t ev_code, int32_t ev_value) {
     BpnGamepadMgr *m = (BpnGamepadMgr *)(uintptr_t)mgr_h;
     if (!m || slot >= BPN_MAX_PADS) return;
