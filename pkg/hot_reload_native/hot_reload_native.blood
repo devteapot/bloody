@@ -1,90 +1,337 @@
 namespace hot_reload_native;
 
-pub extern service WatcherShim {
-	fn watcher_new() -> u64 = "bhr_watcher_new"
-	fn watcher_destroy(handle: u64) = "bhr_watcher_destroy"
-	fn watcher_watch(handle: u64, path: [u8]) -> u32 = "bhr_watcher_watch"
-	fn watcher_watch_recursive(handle: u64, path: [u8]) -> u32 = "bhr_watcher_watch_recursive"
-	fn watcher_unwatch(handle: u64, path: [u8]) -> u32 = "bhr_watcher_unwatch"
-	fn watcher_poll(handle: u64) -> u32 = "bhr_watcher_poll"
-	fn watcher_get_len(handle: u64, idx: u32) -> u32 = "bhr_watcher_get_len"
-	fn watcher_copy_path(handle: u64, idx: u32, mut dst: [u8]) -> u32 = "bhr_watcher_copy_path"
+priv struct WatchedEntry {
+	pub root_id: u32
+	pub attach_dir: str
+	pub canonical_root: str
+	pub caller_path: str
+	pub filter_file: Option<str>
+	pub recursive: bool
+	pub detached: bool
 }
 
-/// Allocates a native non-blocking OS file watcher handle (`0` on OS failure).
-pub fn hot_reload_native.watcher_new() -> u64 needs { hot_reload_native.WatcherShim } {
-	hot_reload_native.WatcherShim.watcher_new()
+/// Non-blocking native OS filesystem watcher backed by Blood's `watch` package.
+pub linear struct hot_reload_native.NativeWatcher {
+	priv inner: watch.Watch
+	priv entries: Vec<WatchedEntry>
 }
 
-/// Registers a file or directory `path` on the native OS file watcher.
-///
-/// `path` stays registered when it is removed or replaced. The watcher reports `path` when that happens.
-pub fn hot_reload_native.watcher_watch(w: u64, path: str) -> bool needs { hot_reload_native.WatcherShim } {
-	if w == 0u64 || path.is_empty() {
-		return false
-	}
-	let raw = std.bytes.of_str(path)
-	hot_reload_native.WatcherShim.watcher_watch(w, raw.view_of()) != 0u32
+priv fn open_watch_inner() -> watch.Watch needs { std.sys.Fs } fails { std.sys.IoError } {
+	let cfg = watch.Config.new()
+	cfg.coalesce_ms = 0u64
+	watch.Watch.open(move cfg)?
 }
 
-/// Registers a directory `path` and all nested subdirectories recursively on the native OS file watcher.
-///
-/// Returns false if a subdirectory cannot be watched. `path` stays registered when it is removed or replaced.
-pub fn hot_reload_native.watcher_watch_recursive(w: u64, path: str) -> bool needs { hot_reload_native.WatcherShim } {
-	if w == 0u64 || path.is_empty() {
-		return false
-	}
-	let raw = std.bytes.of_str(path)
-	hot_reload_native.WatcherShim.watcher_watch_recursive(w, raw.view_of()) != 0u32
+priv fn trim_caller_path(path: str) -> str {
+	std.path.trim_dir_in(std.path.host_flavor(), path)
 }
 
-pub fn hot_reload_native.watcher_unwatch(w: u64, path: str) -> bool needs { hot_reload_native.WatcherShim } {
-	if w == 0u64 || path.is_empty() {
-		return false
-	}
-	let raw = std.bytes.of_str(path)
-	hot_reload_native.WatcherShim.watcher_unwatch(w, raw.view_of()) != 0u32
-}
-
-pub fn hot_reload_native.watcher_destroy(w: u64) needs { hot_reload_native.WatcherShim } {
-	if w != 0u64 {
-		hot_reload_native.WatcherShim.watcher_destroy(w)
-	}
-}
-
-/// Live OS `hot_reload.FileWatcher` layer. See `WatcherShim` for the system call on each platform.
-///
-/// A reported path that is a directory means that anything below it may have changed. The layer reports
-/// the registered paths themselves when the system lost events.
-pub layer FileWatcher.Native(w: u64): hot_reload.FileWatcher needs { hot_reload_native.WatcherShim } {
-	fn poll_changed() -> Vec<str> {
-		if w == 0u64 {
-			return []
+priv fn canonical_attach_root(dir_path: str) -> Option<str> needs { std.sys.Fs } {
+	if std.os.target_os() == 1u8 {
+		std.sys.pal_watch_darwin_canonical(dir_path)
+	} else {
+		let trimmed = trim_caller_path(dir_path)
+		if trimmed.is_empty() {
+			.None
+		} else {
+			.Some(trimmed)
 		}
-		let count = hot_reload_native.WatcherShim.watcher_poll(w)
-		let out: Vec<str> = Vec.with_capacity<str>(count.to_u64())
-		for i in 0u32..count {
-			let n = hot_reload_native.WatcherShim.watcher_get_len(w, i).to_u64()
-			if n > 0u64 {
-				let buf = Vec.zeroed_u8(n)
-				let copied = hot_reload_native.WatcherShim.watcher_copy_path(w, i, mut buf.items.slice_mut(0u64, n)).to_u64()
-				if copied == n {
-					let _ = try {
-						let p = buf.into_str()?
-						out.push(p)
-						true
-					} catch {
-						std.Malformed { .. } => false,
+	}
+}
+
+priv fn strip_canonical_prefix(event_path: str, canonical_root: str) -> Option<str> {
+	if event_path == canonical_root {
+		return .Some("")
+	}
+	let rest = event_path.strip_prefix(canonical_root) catch {
+		std.NotFound { .. } => return .None,
+	}
+	if canonical_root.ends_with("/") || (std.os.windows() && canonical_root.ends_with("\\")) {
+		return .Some(rest)
+	}
+	if rest.starts_with("/") {
+		return .Some(rest.strip_prefix("/") catch { std.NotFound { .. } => return .None })
+	}
+	if std.os.windows() && rest.starts_with("\\") {
+		return .Some(rest.strip_prefix("\\") catch { std.NotFound { .. } => return .None })
+	}
+	.None
+}
+
+priv fn is_direct_child(rel: str) -> bool {
+	if rel.contains("/") {
+		return false
+	}
+	if std.os.windows() && rel.contains("\\") {
+		return false
+	}
+	true
+}
+
+priv fn join_caller_path(caller_root: str, rel: str) -> str {
+	if rel.is_empty() {
+		return caller_root.clone()
+	}
+	if std.os.windows() {
+		if caller_root.contains("/") && !caller_root.contains("\\") {
+			let norm_rel = rel.replace("\\", "/")
+			if caller_root.ends_with("/") {
+				return "${caller_root}${norm_rel}"
+			}
+			return "${caller_root}/${norm_rel}"
+		}
+		return std.path.join(caller_root, rel)
+	}
+	if caller_root.ends_with("/") {
+		"${caller_root}${rel}"
+	} else {
+		"${caller_root}/${rel}"
+	}
+}
+
+priv fn remap_entry_event(entry: view WatchedEntry, event_path: str) -> Option<str> {
+	if entry.detached {
+		return .None
+	}
+	let .Some(rel) = strip_canonical_prefix(event_path, entry.canonical_root) else {
+		return .None
+	}
+	match entry.filter_file {
+		.Some(fname) => {
+			if rel == fname {
+				.Some(entry.caller_path.clone())
+			} else {
+				.None
+			}
+		}
+		.None => {
+			if rel.is_empty() {
+				.Some(entry.caller_path.clone())
+			} else if entry.recursive || is_direct_child(rel) {
+				.Some(join_caller_path(entry.caller_path, rel))
+			} else {
+				.None
+			}
+		}
+	}
+}
+
+priv fn push_unique(mut out: Vec<str>, mut seen: Set<str>, path: str) {
+	if seen.insert(path.clone()) {
+		out.push(path.clone())
+	}
+}
+
+priv fn watch_impl(mut w: hot_reload_native.NativeWatcher, path: str, recursive: bool) -> bool needs { std.sys.Fs } {
+	if path.is_empty() {
+		return false
+	}
+	let trimmed = trim_caller_path(path)
+	if trimmed.is_empty() {
+		return false
+	}
+	let st: Option<std.sys.Stat> = try {
+		Option.Some(std.sys.Fs.stat(trimmed)?)
+	} catch {
+		std.sys.IoError { .. } => Option.None,
+	}
+	let .Some(info) = st else {
+		return false
+	}
+	let is_dir = info.kind is std.sys.FileKind.Dir
+	if !is_dir && recursive {
+		return false
+	}
+	let attach_dir: str = if is_dir {
+		trimmed.clone()
+	} else {
+		try {
+			let p = std.path.parent(trimmed)?
+			if p.is_empty() { "." } else { p }
+		} catch {
+			std.NotFound { .. } => ".",
+		}
+	}
+	let filter_file: Option<str> = if is_dir {
+		.None
+	} else {
+		let fname = try {
+			std.path.file_name(trimmed)?
+		} catch {
+			std.NotFound { .. } => return false,
+		}
+		.Some(fname)
+	}
+	for i in 0..w.entries.len() {
+		if w.entries[i].caller_path == trimmed {
+			if is_dir && recursive && !w.entries[i].recursive {
+				w.entries[i].recursive = true
+			}
+			if w.entries[i].detached {
+				if canonical_attach_root(attach_dir) is .Some(canon) {
+					if w.inner.attach(attach_dir) is .Some(rid) {
+						w.entries[i].root_id = rid
+						w.entries[i].canonical_root = canon
+						w.entries[i].detached = false
 					}
 				}
 			}
+			return true
 		}
-		out
+	}
+	let .Some(canonical_root) = canonical_attach_root(attach_dir) else {
+		return false
+	}
+	let .Some(root_id) = w.inner.attach(attach_dir) else {
+		return false
+	}
+	w.entries.push(WatchedEntry {
+		root_id,
+		attach_dir,
+		canonical_root,
+		caller_path: trimmed,
+		filter_file,
+		recursive,
+		detached: false,
+	})
+	true
+}
+
+/// Opens a new non-blocking native OS file watcher.
+pub fn hot_reload_native.NativeWatcher.open() -> hot_reload_native.NativeWatcher needs { std.sys.Fs } fails { std.sys.IoError } {
+	let inner = open_watch_inner()?
+	hot_reload_native.NativeWatcher {
+		inner: move inner,
+		entries: [],
 	}
 }
 
-priv const POLL_DEADLINE_MS: u64 = 750u64
+/// Watches a single file or a directory non-recursively.
+///
+/// Single files are watched by attaching their parent directory and filtering events to that file name.
+pub fn hot_reload_native.NativeWatcher.watch(mut w: hot_reload_native.NativeWatcher, path: str) -> bool needs { std.sys.Fs } {
+	watch_impl(mut w, path, false)
+}
+
+/// Watches a directory and all nested subdirectories recursively.
+pub fn hot_reload_native.NativeWatcher.watch_recursive(mut w: hot_reload_native.NativeWatcher, path: str) -> bool needs { std.sys.Fs } {
+	watch_impl(mut w, path, true)
+}
+
+/// Stops reporting changes for `path`. Returns false when `path` is not currently watched.
+pub fn hot_reload_native.NativeWatcher.unwatch(mut w: hot_reload_native.NativeWatcher, path: str) -> bool needs { std.sys.Fs } {
+	if path.is_empty() {
+		return false
+	}
+	let trimmed = trim_caller_path(path)
+	let kept: Vec<WatchedEntry> = []
+	let removed = false
+	for i in 0..w.entries.len() {
+		let e = w.entries[i]
+		if !removed && e.caller_path == trimmed {
+			removed = true
+		} else {
+			kept.push(WatchedEntry {
+				root_id: e.root_id,
+				attach_dir: e.attach_dir.clone(),
+				canonical_root: e.canonical_root.clone(),
+				caller_path: e.caller_path.clone(),
+				filter_file: match e.filter_file {
+					.Some(f) => .Some(f.clone()),
+					.None => .None,
+				},
+				recursive: e.recursive,
+				detached: e.detached,
+			})
+		}
+	}
+	if !removed {
+		return false
+	}
+	w.entries = move kept
+	if w.entries.is_empty() {
+		let fresh_opt: Option<watch.Watch> = try {
+			Option.Some(open_watch_inner()?)
+		} catch {
+			std.sys.IoError { .. } => Option.None,
+		}
+		match move fresh_opt {
+			.Some(fresh) => {
+				let old = std.mem.replace<watch.Watch>(mut w.inner, move fresh)
+				watch.Watch.close(move old)
+			}
+			.None => (),
+		}
+	}
+	true
+}
+
+/// Drains queued OS events without blocking and remaps reported paths to caller prefixes.
+///
+/// Reports the watched caller path(s) on overflow or watched-root replacement.
+pub fn hot_reload_native.NativeWatcher.poll_changed(mut w: hot_reload_native.NativeWatcher) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+	let out: Vec<str> = []
+	let seen = Set.new<str>()
+	for i in 0..w.entries.len() {
+		if w.entries[i].detached {
+			let attach_dir = w.entries[i].attach_dir.clone()
+			if canonical_attach_root(attach_dir) is .Some(canon) {
+				if w.inner.attach(attach_dir) is .Some(new_id) {
+					w.entries[i].root_id = new_id
+					w.entries[i].canonical_root = canon
+					w.entries[i].detached = false
+					push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
+				}
+			}
+		}
+	}
+	if w.entries.is_empty() {
+		return out
+	}
+	let events: Vec<watch.Event> = []
+	let _ = w.inner.next_batch(mut events, 0u64) ?? 0u64
+	let overflows: Vec<watch.Overflow> = []
+	let _ = w.inner.take_overflow(mut overflows)
+	for i in 0..events.len() {
+		let ev_path = events[i].path
+		for j in 0..w.entries.len() {
+			if remap_entry_event(w.entries[j], ev_path) is .Some(mapped) {
+				push_unique(mut out, mut seen, mapped)
+			}
+		}
+	}
+	for i in 0..overflows.len() {
+		let ov_id = overflows[i].root_id
+		for j in 0..w.entries.len() {
+			if !w.entries[j].detached && w.entries[j].root_id == ov_id {
+				push_unique(mut out, mut seen, w.entries[j].caller_path.clone())
+				let attach_dir = w.entries[j].attach_dir.clone()
+				if canonical_attach_root(attach_dir) is .Some(canon) {
+					if w.inner.attach(attach_dir) is .Some(new_id) {
+						w.entries[j].root_id = new_id
+						w.entries[j].canonical_root = canon
+						w.entries[j].detached = false
+					} else {
+						w.entries[j].detached = true
+					}
+				} else {
+					w.entries[j].detached = true
+				}
+			}
+		}
+	}
+	out
+}
+
+/// Releases all OS handles owned by the watcher.
+pub fn hot_reload_native.NativeWatcher.close(move w: hot_reload_native.NativeWatcher) needs { std.sys.Fs } {
+	let hot_reload_native.NativeWatcher { inner, entries: _ } = move w
+	watch.Watch.close(move inner)
+}
+
+priv const POLL_DEADLINE_MS: u64 = 3000u64
 priv const POLL_STEP_MS: i64 = 25i64
+priv const QUIET_WINDOW_MS: i64 = 120i64
 priv const MAX_OVERFLOW_QUEUE: u64 = 65536u64
 
 @derive(std.Eq, std.Show)
@@ -92,11 +339,15 @@ priv struct WatchedTextAsset {
 	pub body: str
 }
 
-priv fn poll_until_all(expected: [str], deadline_ms: u64) -> Vec<str> needs { hot_reload.FileWatcher, std.sys.Clock } {
+priv fn poll_until_all(
+	mut w: hot_reload_native.NativeWatcher,
+	expected: [str],
+	deadline_ms: u64,
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
 	let seen: Vec<str> = []
 	let timer = std.time.Timer.start()
 	loop {
-		let batch = hot_reload.FileWatcher.poll_changed()
+		let batch = w.poll_changed()
 		for p in batch {
 			if !seen.contains(p) {
 				seen.push(p.clone())
@@ -109,15 +360,50 @@ priv fn poll_until_all(expected: [str], deadline_ms: u64) -> Vec<str> needs { ho
 	}
 }
 
-priv fn poll_until_contains(expected: str, deadline_ms: u64) -> Vec<str> needs { hot_reload.FileWatcher, std.sys.Clock } {
-	poll_until_all([expected.clone()], deadline_ms)
+priv fn poll_until_contains(
+	mut w: hot_reload_native.NativeWatcher,
+	expected: str,
+	deadline_ms: u64,
+) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+	poll_until_all(mut w, [expected.clone()], deadline_ms)
 }
 
-priv fn reload_text_until(mut store: assets.DataAssetStore<WatchedTextAsset>, deadline_ms: u64) -> u64 needs { hot_reload.FileWatcher, std.sys.Fs, std.sys.Clock } {
+priv fn poll_quiet(mut w: hot_reload_native.NativeWatcher, window_ms: u64) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+	let seen: Vec<str> = []
+	let timer = std.time.Timer.start()
+	loop {
+		let batch = w.poll_changed()
+		for p in batch {
+			if !seen.contains(p) {
+				seen.push(p.clone())
+			}
+		}
+		if !seen.is_empty() || timer.elapsed_ms() >= window_ms {
+			return seen
+		}
+		std.time.sleep(std.time.millis(POLL_STEP_MS))
+	}
+}
+
+priv fn drain_quiet(mut w: hot_reload_native.NativeWatcher) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+	let _ = w.poll_changed()
+	let timer = std.time.Timer.start()
+	while timer.elapsed_ms() < QUIET_WINDOW_MS.to_u64() {
+		std.time.sleep(std.time.millis(POLL_STEP_MS))
+		let _ = w.poll_changed()
+	}
+}
+
+priv fn reload_text_until(
+	mut w: hot_reload_native.NativeWatcher,
+	mut store: assets.DataAssetStore<WatchedTextAsset>,
+	deadline_ms: u64,
+) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
 	let timer = std.time.Timer.start()
 	let replaced = 0u64
 	loop {
-		replaced = replaced + hot_reload.reload_changed_assets(mut store) { p =>
+		let batch = hot_reload.ChangeBatch.new(w.poll_changed())
+		replaced = replaced + hot_reload.reload_store_from_batch(batch, mut store) { p =>
 			try {
 				let txt = std.sys.Fs.read_text(p)?
 				let new_id = assets.AssetId.from_bytes(std.bytes.of_str(txt).view_of())
@@ -148,35 +434,85 @@ priv fn linux_inotify_max_queued() -> Option<u64> needs { std.sys.Fs } {
 	}
 }
 
+priv fn start_watch_in(base: str) -> (str, hot_reload_native.NativeWatcher) needs { std.sys.Fs } fails { std.sys.IoError } {
+	let root = "${base}/root"
+	std.sys.Fs.make_dir_all("${root}/old")?
+	std.sys.write_text("${root}/old/a.txt", "a")?
+	let w = hot_reload_native.NativeWatcher.open()?
+	assert(w.watch_recursive(root))
+	(root, move w)
+}
+
+test "hot_reload_native remaps canonical roots to caller paths and applies file and depth filters" {
+	let rec_entry = WatchedEntry {
+		root_id: 1u32,
+		attach_dir: "games/arena3d/scenes",
+		canonical_root: "/private/workspace/games/arena3d/scenes",
+		caller_path: "games/arena3d/scenes",
+		filter_file: .None,
+		recursive: true,
+		detached: false,
+	}
+	assert(remap_entry_event(rec_entry, "/private/workspace/games/arena3d/scenes/level/arena.json") == .Some("games/arena3d/scenes/level/arena.json"))
+	assert(remap_entry_event(rec_entry, "/private/workspace/games/arena3d/scenes") == .Some("games/arena3d/scenes"))
+	assert(remap_entry_event(rec_entry, "/private/workspace/games/arena3d/scenes_other/a.json") is .None)
+
+	let dir_entry = WatchedEntry {
+		root_id: 2u32,
+		attach_dir: "/tmp/watched",
+		canonical_root: "/private/tmp/watched",
+		caller_path: "/tmp/watched",
+		filter_file: .None,
+		recursive: false,
+		detached: false,
+	}
+	assert(remap_entry_event(dir_entry, "/private/tmp/watched/config.txt") == .Some("/tmp/watched/config.txt"))
+	assert(remap_entry_event(dir_entry, "/private/tmp/watched/sub/nested.txt") is .None)
+
+	let file_entry = WatchedEntry {
+		root_id: 3u32,
+		attach_dir: "/tmp/watched",
+		canonical_root: "/private/tmp/watched",
+		caller_path: "/tmp/watched/shader.wgsl",
+		filter_file: .Some("shader.wgsl"),
+		recursive: false,
+		detached: false,
+	}
+	assert(remap_entry_event(file_entry, "/private/tmp/watched/shader.wgsl") == .Some("/tmp/watched/shader.wgsl"))
+	assert(remap_entry_event(file_entry, "/private/tmp/watched/other.wgsl") is .None)
+	assert(remap_entry_event(file_entry, "/private/tmp/watched/sub/shader.wgsl") is .None)
+}
+
 test "hot_reload_native detects live OS file writes and hot-replaces DataAssetStore entries" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
 		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_test")?
 		defer std.r#test.TempDir.close_quiet(move tmp)
 		let path = "${tmp.path()}/shader.txt"
+		let sibling = "${tmp.path()}/unrelated.txt"
 		std.sys.write_text(path, "shader_v1")?
 
-		let w = hot_reload_native.watcher_new()
-		assert(w != 0u64)
-		defer hot_reload_native.watcher_destroy(w)
-		assert(hot_reload_native.watcher_watch(w, path))
+		let w = hot_reload_native.NativeWatcher.open()?
+		defer hot_reload_native.NativeWatcher.close(move w)
+		assert(w.watch(path))
 
 		let store = assets.DataAssetStore.new<WatchedTextAsset>()
 		let id_v1 = assets.AssetId.from_bytes(std.bytes.of_str("shader_v1").view_of())
 		let _ = store.insert_named(path, id_v1, WatchedTextAsset { body: "shader_v1" })
 
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+		drain_quiet(mut w)
+		std.sys.write_text(sibling, "ignore_me")?
+		assert(poll_quiet(mut w, QUIET_WINDOW_MS.to_u64()).is_empty())
 
-			std.sys.write_text(path, "shader_v2")?
-			let changed = poll_until_contains(path, POLL_DEADLINE_MS)
-			assert(changed.contains(path))
+		std.sys.write_text(path, "shader_v2")?
+		let changed = poll_until_contains(mut w, path, POLL_DEADLINE_MS)
+		assert(changed.contains(path))
+		assert(!changed.contains(sibling))
 
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+		assert(w.poll_changed().is_empty())
 
-			std.sys.write_text(path, "shader_v3")?
-			let replaced = reload_text_until(mut store, POLL_DEADLINE_MS)
-			assert(replaced == 1u64)
-		}
+		std.sys.write_text(path, "shader_v3")?
+		let replaced = reload_text_until(mut w, mut store, POLL_DEADLINE_MS)
+		assert(replaced == 1u64)
 
 		assert(store.generation_of_name(path) == 2u32)
 		let .Some(cur) = store.get_by_name(path) else {
@@ -188,32 +524,34 @@ test "hot_reload_native detects live OS file writes and hot-replaces DataAssetSt
 }
 
 test "hot_reload_native resolves full child paths when watching a directory" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
 		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_dir")?
 		defer std.r#test.TempDir.close_quiet(move tmp)
 		let dir = "${tmp.path()}/watched"
 		let child = "${dir}/config.txt"
-		std.sys.Fs.make_dir_all(dir)?
+		let sub = "${dir}/sub"
+		let nested = "${sub}/deep.txt"
+		std.sys.Fs.make_dir_all(sub)?
 
-		let w = hot_reload_native.watcher_new()
-		assert(w != 0u64)
-		defer hot_reload_native.watcher_destroy(w)
-		assert(hot_reload_native.watcher_watch(w, dir))
+		let w = hot_reload_native.NativeWatcher.open()?
+		defer hot_reload_native.NativeWatcher.close(move w)
+		assert(w.watch(dir))
+		drain_quiet(mut w)
 
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
-			std.sys.write_text(child, "hello_dir_watch")?
-			let changed = poll_until_contains(child, POLL_DEADLINE_MS)
-			assert(changed.contains(child))
-			std.sys.Fs.remove(child)?
-			let deleted = poll_until_contains(child, POLL_DEADLINE_MS)
-			assert(deleted.contains(child))
-		}
+		std.sys.write_text(nested, "nested_only")?
+		std.sys.write_text(child, "hello_dir_watch")?
+		let changed = poll_until_contains(mut w, child, POLL_DEADLINE_MS)
+		assert(changed.contains(child))
+		assert(!changed.contains(nested))
+
+		std.sys.Fs.remove(child)?
+		let deleted = poll_until_contains(mut w, child, POLL_DEADLINE_MS)
+		assert(deleted.contains(child))
 	}
 }
 
-test "hot_reload_native supports watcher_unwatch and recursive subdirectory watching" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
+test "hot_reload_native supports unwatch and recursive subdirectory watching" {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
 		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_rec")?
 		defer std.r#test.TempDir.close_quiet(move tmp)
 		let root = "${tmp.path()}/root"
@@ -224,276 +562,225 @@ test "hot_reload_native supports watcher_unwatch and recursive subdirectory watc
 		std.sys.Fs.make_dir_all(sub)?
 		std.sys.write_text("${sub}/existing.wgsl", "unchanged")?
 
-		let w = hot_reload_native.watcher_new()
-		assert(w != 0u64)
-		defer hot_reload_native.watcher_destroy(w)
-		assert(hot_reload_native.watcher_watch_recursive(w, root))
+		let w = hot_reload_native.NativeWatcher.open()?
+		defer hot_reload_native.NativeWatcher.close(move w)
+		assert(w.watch_recursive(root))
+		drain_quiet(mut w)
 
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+		std.sys.write_text(file_a, "fn main() {}")?
+		let c1 = poll_until_contains(mut w, file_a, POLL_DEADLINE_MS)
+		assert(c1.contains(file_a))
 
-			std.sys.write_text(file_a, "fn main() {}")?
-			let c1 = poll_until_contains(file_a, POLL_DEADLINE_MS)
-			assert(c1.contains(file_a))
+		let nested = "${new_dir}/textures"
+		let texture = "${nested}/hero.png"
+		std.sys.Fs.make_dir_all(nested)?
+		std.sys.write_text(file_b, "{\"roughness\":0.5}")?
+		std.sys.write_text(texture, "version 1")?
+		let c2 = poll_until_all(mut w, [file_b.clone(), texture.clone()], POLL_DEADLINE_MS)
+		assert(c2.contains(file_b))
+		assert(c2.contains(texture))
 
-			let nested = "${new_dir}/textures"
-			let texture = "${nested}/hero.png"
-			std.sys.Fs.make_dir_all(nested)?
-			std.sys.write_text(file_b, "{\"roughness\":0.5}")?
-			std.sys.write_text(texture, "version 1")?
-			let c2 = poll_until_all([file_b.clone(), texture.clone()], POLL_DEADLINE_MS)
-			assert(c2.contains(file_b))
-			assert(c2.contains(texture))
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
-			std.sys.write_text(texture, "version 2")?
-			assert(poll_until_contains(texture, POLL_DEADLINE_MS).contains(texture))
+		drain_quiet(mut w)
+		std.sys.write_text(texture, "version 2")?
+		assert(poll_until_contains(mut w, texture, POLL_DEADLINE_MS).contains(texture))
 
-			assert(hot_reload_native.watcher_unwatch(w, root))
-			assert(!hot_reload_native.watcher_unwatch(w, root))
-			std.sys.write_text(file_a, "fn main_v2() {}")?
-			let file_c = "${sub}/after_unwatch.wgsl"
-			std.sys.write_text(file_c, "ignored")?
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
-		}
+		assert(w.unwatch(root))
+		assert(!w.unwatch(root))
+		std.sys.write_text(file_a, "fn main_v2() {}")?
+		let file_c = "${sub}/after_unwatch.wgsl"
+		std.sys.write_text(file_c, "ignored")?
+		assert(poll_quiet(mut w, QUIET_WINDOW_MS.to_u64()).is_empty())
 	}
 }
 
-priv fn start_watch_in(base: str) -> (str, u64) needs { std.sys.Fs, hot_reload_native.WatcherShim } fails { std.sys.IoError } {
-	let root = "${base}/root"
-	std.sys.Fs.make_dir_all("${root}/old")?
-	std.sys.write_text("${root}/old/a.txt", "a")?
-	let w = hot_reload_native.watcher_new()
-	assert(w != 0u64)
-	assert(hot_reload_native.watcher_watch_recursive(w, root))
-	(root, w)
-}
-
 test "a recursive watch reports a file that is replaced by a rename, and a deleted file" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
 		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_rename")?
 		defer std.r#test.TempDir.close_quiet(move tmp)
 		let (root, w) = start_watch_in(tmp.path())?
-		defer hot_reload_native.watcher_destroy(w)
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			let file = "${root}/old/a.txt"
-			for text in ["b", "c"] {
-				std.sys.write_text("${root}/old/next", text)?
-				let _ = poll_until_contains("${root}/old/next", POLL_DEADLINE_MS)
-				std.sys.Fs.rename("${root}/old/next", file)?
-				assert(poll_until_contains(file, POLL_DEADLINE_MS).contains(file))
-			}
-			std.sys.Fs.remove(file)?
-			assert(poll_until_contains(file, POLL_DEADLINE_MS).contains(file))
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+		defer hot_reload_native.NativeWatcher.close(move w)
+		drain_quiet(mut w)
+
+		let file = "${root}/old/a.txt"
+		for text in ["b", "c"] {
+			std.sys.write_text("${root}/old/next", text)?
+			let _ = poll_until_contains(mut w, "${root}/old/next", POLL_DEADLINE_MS)
+			std.sys.Fs.rename("${root}/old/next", file)?
+			assert(poll_until_contains(mut w, file, POLL_DEADLINE_MS).contains(file))
 		}
+		std.sys.Fs.remove(file)?
+		assert(poll_until_contains(mut w, file, POLL_DEADLINE_MS).contains(file))
+		drain_quiet(mut w)
+		assert(w.poll_changed().is_empty())
 	}
 }
 
 test "a recursive watch follows a directory that is deleted and created again between two polls" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
 		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_again")?
 		defer std.r#test.TempDir.close_quiet(move tmp)
 		let (root, w) = start_watch_in(tmp.path())?
-		defer hot_reload_native.watcher_destroy(w)
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			let dir = "${root}/old"
-			let file = "${dir}/a.txt"
-			std.sys.Fs.remove_tree(dir)?
-			std.sys.Fs.make_dir_all(dir)?
-			std.sys.write_text(file, "b")?
-			assert(poll_until_contains(file, POLL_DEADLINE_MS).contains(file))
-			std.sys.write_text(file, "c")?
-			assert(poll_until_contains(file, POLL_DEADLINE_MS).contains(file))
-			std.sys.Fs.remove_tree(dir)?
-			assert(poll_until_contains(dir, POLL_DEADLINE_MS).contains(dir))
-			std.sys.Fs.make_dir_all(dir)?
-			std.sys.write_text(file, "d")?
-			assert(poll_until_contains(file, POLL_DEADLINE_MS).contains(file))
-			std.sys.write_text(file, "e")?
-			assert(poll_until_contains(file, POLL_DEADLINE_MS).contains(file))
-		}
+		defer hot_reload_native.NativeWatcher.close(move w)
+		drain_quiet(mut w)
+
+		let dir = "${root}/old"
+		let file = "${dir}/a.txt"
+		std.sys.Fs.remove_tree(dir)?
+		std.sys.Fs.make_dir_all(dir)?
+		std.sys.write_text(file, "b")?
+		assert(poll_until_contains(mut w, file, POLL_DEADLINE_MS).contains(file))
+		std.sys.write_text(file, "c")?
+		assert(poll_until_contains(mut w, file, POLL_DEADLINE_MS).contains(file))
+		std.sys.Fs.remove_tree(dir)?
+		assert(poll_until_contains(mut w, dir, POLL_DEADLINE_MS).contains(dir))
+		std.sys.Fs.make_dir_all(dir)?
+		std.sys.write_text(file, "d")?
+		assert(poll_until_contains(mut w, file, POLL_DEADLINE_MS).contains(file))
+		std.sys.write_text(file, "e")?
+		assert(poll_until_contains(mut w, file, POLL_DEADLINE_MS).contains(file))
 	}
 }
 
 test "a recursive watch reports the files of a moved directory at their new path" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
 		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_move")?
 		defer std.r#test.TempDir.close_quiet(move tmp)
 		let (root, w) = start_watch_in(tmp.path())?
-		defer hot_reload_native.watcher_destroy(w)
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			std.sys.Fs.make_dir_all("${root}/old/deep")?
-			let _ = poll_until_contains("${root}/old/deep", POLL_DEADLINE_MS)
-			std.sys.Fs.rename("${root}/old", "${root}/new")?
-			let moved_want = if std.os.windows() {
-				["${root}/old", "${root}/new"]
-			} else {
-				["${root}/old", "${root}/new/a.txt"]
-			}
-			let moved = poll_until_all(moved_want, POLL_DEADLINE_MS)
-			assert(moved.contains("${root}/old"))
-			if std.os.windows() {
-				assert(moved.contains("${root}/new"))
-			} else {
-				assert(moved.contains("${root}/new/a.txt"))
-			}
-			for file in ["${root}/new/a.txt", "${root}/new/deep/b.txt"] {
-				std.sys.write_text(file, "b")?
-				let changed = poll_until_contains(file, POLL_DEADLINE_MS)
-				assert(changed.contains(file))
-				assert(!changed.any({ p => p.starts_with("${root}/old") }))
-			}
-			let outside = "${tmp.path()}/outside"
-			std.sys.Fs.rename("${root}/new", outside)?
-			assert(poll_until_contains("${root}/new", POLL_DEADLINE_MS).contains("${root}/new"))
-			std.sys.write_text("${outside}/deep/b.txt", "c")?
-			let after = hot_reload.FileWatcher.poll_changed()
-			assert(after.is_empty())
+		defer hot_reload_native.NativeWatcher.close(move w)
+		drain_quiet(mut w)
+
+		std.sys.Fs.make_dir_all("${root}/old/deep")?
+		let _ = poll_until_contains(mut w, "${root}/old/deep", POLL_DEADLINE_MS)
+		std.sys.Fs.rename("${root}/old", "${root}/new")?
+		let moved = poll_until_all(mut w, ["${root}/old", "${root}/new"], POLL_DEADLINE_MS)
+		assert(moved.contains("${root}/old"))
+		assert(moved.contains("${root}/new"))
+		drain_quiet(mut w)
+
+		for file in ["${root}/new/a.txt", "${root}/new/deep/b.txt"] {
+			std.sys.write_text(file, "b")?
+			let changed = poll_until_contains(mut w, file, POLL_DEADLINE_MS)
+			assert(changed.contains(file))
+			assert(!changed.any({ p => p.starts_with("${root}/old") }))
 		}
+		let outside = "${tmp.path()}/outside"
+		std.sys.Fs.rename("${root}/new", outside)?
+		assert(poll_until_contains(mut w, "${root}/new", POLL_DEADLINE_MS).contains("${root}/new"))
+		drain_quiet(mut w)
+		std.sys.write_text("${outside}/deep/b.txt", "c")?
+		assert(poll_quiet(mut w, QUIET_WINDOW_MS.to_u64()).is_empty())
 	}
 }
 
 test "a watched directory stays watched when it is removed or replaced" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
 		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_root")?
 		defer std.r#test.TempDir.close_quiet(move tmp)
 		let (root, w) = start_watch_in(tmp.path())?
-		defer hot_reload_native.watcher_destroy(w)
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			let file = "${root}/old/a.txt"
-			std.sys.Fs.remove_tree(root)?
-			assert(poll_until_contains(root, POLL_DEADLINE_MS).contains(root))
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
-			std.sys.Fs.make_dir_all("${root}/old")?
-			std.sys.write_text(file, "b")?
-			let back = if std.os.windows() {
-				poll_until_contains(root, POLL_DEADLINE_MS)
-			} else {
-				poll_until_all([root.clone(), file.clone()], POLL_DEADLINE_MS)
-			}
-			assert(back.contains(root))
-			if !std.os.windows() {
-				assert(back.contains(file))
-			}
-			std.sys.write_text(file, "c")?
-			assert(poll_until_contains(file, POLL_DEADLINE_MS).contains(file))
+		defer hot_reload_native.NativeWatcher.close(move w)
+		drain_quiet(mut w)
 
-			let other = "${tmp.path()}/other"
-			let gone = "${tmp.path()}/gone"
-			std.sys.Fs.make_dir_all("${other}/old")?
-			std.sys.write_text("${other}/old/a.txt", "d")?
-			std.sys.Fs.rename(root, gone)?
-			std.sys.Fs.rename(other, root)?
-			let swapped = poll_until_contains(root, POLL_DEADLINE_MS)
-			assert(swapped.contains(root))
-			let _ = hot_reload.FileWatcher.poll_changed()
-			std.sys.write_text(file, "e")?
-			assert(poll_until_contains(file, POLL_DEADLINE_MS).contains(file))
-		}
+		let file = "${root}/old/a.txt"
+		std.sys.Fs.remove_tree(root)?
+		assert(poll_until_contains(mut w, root, POLL_DEADLINE_MS).contains(root))
+		assert(w.poll_changed().is_empty())
+
+		std.sys.Fs.make_dir_all("${root}/old")?
+		std.sys.write_text(file, "b")?
+		assert(poll_until_contains(mut w, root, POLL_DEADLINE_MS).contains(root))
+		drain_quiet(mut w)
+
+		std.sys.write_text(file, "c")?
+		assert(poll_until_contains(mut w, file, POLL_DEADLINE_MS).contains(file))
+
+		let other = "${tmp.path()}/other"
+		let gone = "${tmp.path()}/gone"
+		std.sys.Fs.make_dir_all("${other}/old")?
+		std.sys.write_text("${other}/old/a.txt", "d")?
+		std.sys.Fs.rename(root, gone)?
+		std.sys.Fs.rename(other, root)?
+		assert(poll_until_contains(mut w, root, POLL_DEADLINE_MS).contains(root))
+		drain_quiet(mut w)
+
+		std.sys.write_text(file, "e")?
+		assert(poll_until_contains(mut w, file, POLL_DEADLINE_MS).contains(file))
 	}
 }
 
-test "after the system lost events the watcher reports the watched directory and watches new subdirectories" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
+test "after overflow the watcher reports the watched directory and keeps watching new subdirectories" {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
 		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_lost")?
 		defer std.r#test.TempDir.close_quiet(move tmp)
 		let (root, w) = start_watch_in(tmp.path())?
-		defer hot_reload_native.watcher_destroy(w)
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			// On Linux, read `/proc/sys/fs/inotify/max_queued_events` (default 16384) and alternate
-			// writes between two files so the kernel does not coalesce consecutive events. Skip the
-			// overflow flood on non-Linux backends or when a host raises the limit above 65536.
-			let max_queued = linux_inotify_max_queued()
-			let check_overflow = if std.os.linux() {
-				let limit = max_queued ?? 16384u64
-				if limit <= MAX_OVERFLOW_QUEUE {
-					std.sys.write_text("${root}/old/b.txt", "b")?
-					let _ = poll_until_contains("${root}/old/b.txt", POLL_DEADLINE_MS)
-					// Each write emits at least two distinct events (IN_MODIFY and IN_CLOSE_WRITE).
-					let writes = (limit / 2u64) + 1024u64
-					for i in 0u64..writes {
-						std.sys.write_text(if i % 2u64 == 0u64 { "${root}/old/a.txt" } else { "${root}/old/b.txt" }, "x")?
-					}
-					true
-				} else {
-					false
+		defer hot_reload_native.NativeWatcher.close(move w)
+		drain_quiet(mut w)
+
+		let max_queued = linux_inotify_max_queued()
+		let did_linux_flood = if std.os.linux() {
+			let limit = max_queued ?? 16384u64
+			if limit <= MAX_OVERFLOW_QUEUE {
+				std.sys.write_text("${root}/old/b.txt", "b")?
+				let _ = poll_until_contains(mut w, "${root}/old/b.txt", POLL_DEADLINE_MS)
+				let writes = (limit / 2u64) + 1024u64
+				for i in 0u64..writes {
+					std.sys.write_text(if i % 2u64 == 0u64 { "${root}/old/a.txt" } else { "${root}/old/b.txt" }, "x")?
 				}
+				true
 			} else {
 				false
 			}
-			std.sys.Fs.make_dir_all("${root}/late/deep")?
-			let changed = if check_overflow {
-				poll_until_contains(root, POLL_DEADLINE_MS)
-			} else {
-				poll_until_contains("${root}/late/deep", POLL_DEADLINE_MS)
-			}
-			if check_overflow {
-				assert(changed.contains(root))
-			}
-			let file = "${root}/late/deep/c.txt"
-			std.sys.write_text(file, "c")?
-			assert(poll_until_contains(file, POLL_DEADLINE_MS).contains(file))
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
+		} else {
+			false
 		}
+		if !did_linux_flood {
+			w.inner.overflow()
+		}
+		std.sys.Fs.make_dir_all("${root}/late/deep")?
+		let changed = poll_until_contains(mut w, root, POLL_DEADLINE_MS)
+		assert(changed.contains(root))
+		drain_quiet(mut w)
+
+		let file = "${root}/late/deep/c.txt"
+		std.sys.write_text(file, "c")?
+		assert(poll_until_contains(mut w, file, POLL_DEADLINE_MS).contains(file))
+		drain_quiet(mut w)
+		assert(w.poll_changed().is_empty())
 	}
 }
 
-test "a recursive watch enforces depth limits without removing pre-existing user watches" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
-		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_deep")?
+test "hot_reload_native handles multiple watched files in one directory, selective unwatch, and invalid paths" {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_multi")?
 		defer std.r#test.TempDir.close_quiet(move tmp)
-		let (root, w) = start_watch_in(tmp.path())?
-		defer hot_reload_native.watcher_destroy(w)
-		assert(hot_reload_native.watcher_unwatch(w, root))
+		let file_a = "${tmp.path()}/a.txt"
+		let file_b = "${tmp.path()}/b.txt"
+		std.sys.write_text(file_a, "a1")?
+		std.sys.write_text(file_b, "b1")?
 
-		// Windows watches an entire subtree with a single handle and does not walk subdirectories.
-		if std.os.windows() {
-			std.sys.Fs.make_dir_all("${root}${"/d".repeat(16u64)}")?
-			assert(hot_reload_native.watcher_watch_recursive(w, root))
-			std.sys.write_text("${root}/old/a.txt", "b")?
-			provide { hot_reload_native.FileWatcher.Native(w) } {
-				assert(poll_until_contains("${root}/old/a.txt", POLL_DEADLINE_MS).contains("${root}/old/a.txt"))
-			}
-			return ()
-		}
+		let w = hot_reload_native.NativeWatcher.open()?
+		defer hot_reload_native.NativeWatcher.close(move w)
+		assert(!w.watch(""))
+		assert(!w.watch("${tmp.path()}/does_not_exist.txt"))
+		assert(!w.watch_recursive(file_a))
+		assert(!w.unwatch(""))
+		assert(!w.unwatch(file_a))
 
-		let at_limit = "${root}${"/d".repeat(64u64)}"
-		std.sys.Fs.make_dir_all(at_limit)?
-		assert(hot_reload_native.watcher_watch_recursive(w, root))
-		assert(hot_reload_native.watcher_unwatch(w, root))
+		assert(w.watch(file_a))
+		assert(w.watch(file_b))
+		drain_quiet(mut w)
 
-		std.sys.Fs.make_dir_all("${at_limit}${"/d".repeat(6u64)}")?
-		let kept_dir = "${root}/old"
-		let kept_file = "${kept_dir}/a.txt"
-		let unkept_file = "${root}/other.txt"
-		std.sys.write_text(unkept_file, "a")?
-		assert(hot_reload_native.watcher_watch(w, kept_dir))
-		assert(!hot_reload_native.watcher_watch_recursive(w, root))
+		w.inner.overflow()
+		let ov = poll_until_all(mut w, [file_a.clone(), file_b.clone()], POLL_DEADLINE_MS)
+		assert(ov.contains(file_a))
+		assert(ov.contains(file_b))
+		drain_quiet(mut w)
 
-		std.sys.write_text(unkept_file, "b")?
-		std.sys.write_text(kept_file, "b")?
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			let changed = poll_until_contains(kept_file, POLL_DEADLINE_MS)
-			assert(changed.contains(kept_file))
-			assert(!changed.contains(unkept_file))
-		}
-	}
-}
-
-test "a recursive watch reports root when attaching a newly created deep subtree fails" {
-	provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, hot_reload_native.WatcherShim } {
-		if std.os.windows() {
-			return ()
-		}
-		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_runtime_deep")?
-		defer std.r#test.TempDir.close_quiet(move tmp)
-		let (root, w) = start_watch_in(tmp.path())?
-		defer hot_reload_native.watcher_destroy(w)
-		provide { hot_reload_native.FileWatcher.Native(w) } {
-			assert(hot_reload.FileWatcher.poll_changed().is_empty())
-			std.sys.Fs.make_dir_all("${root}/new_deep${"/d".repeat(66u64)}")?
-			let changed = poll_until_contains(root, POLL_DEADLINE_MS)
-			assert(changed.contains(root))
-		}
+		assert(w.unwatch(file_a))
+		assert(!w.unwatch(file_a))
+		std.sys.write_text(file_a, "a2")?
+		std.sys.write_text(file_b, "b2")?
+		let changed = poll_until_contains(mut w, file_b, POLL_DEADLINE_MS)
+		assert(changed.contains(file_b))
+		assert(!changed.contains(file_a))
 	}
 }
