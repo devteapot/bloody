@@ -134,9 +134,68 @@ static int bpn_mobile_id_in_events(uint64_t id) {
 void bpn_mobile_inject_touch(uint64_t id, float x, float y, float pressure, uint32_t phase) {
     if (phase > 3u) phase = 3u;
 
-    /* Coalesce consecutive Moved events for the same touch id without overwriting phase transitions. */
-    int coalesced = 0;
-    if (phase == 1u) {
+    int slot = -1;
+    uint32_t active_count = 0u;
+    for (uint32_t i = 0u; i < BPN_MOBILE_MAX_TOUCHES; ++i) {
+        if (g_mobile.touches[i].active) {
+            active_count++;
+            if (g_mobile.touches[i].id == id) {
+                slot = (int)i;
+            }
+        }
+    }
+
+    if (phase >= 2u) {
+        if (slot < 0) return;
+        g_mobile.touches[slot].active = 0u;
+        if (g_mobile.event_count >= BPN_MOBILE_MAX_TOUCH_EVENTS) {
+            for (uint32_t i = g_mobile.event_count; i > 0u; --i) {
+                if (g_mobile.events[i - 1u].phase == 1u) {
+                    memmove(&g_mobile.events[i - 1u], &g_mobile.events[i],
+                            (size_t)(g_mobile.event_count - i) * sizeof(BpnMobileTouchEvent));
+                    g_mobile.event_count--;
+                    break;
+                }
+            }
+        }
+        if (g_mobile.event_count < BPN_MOBILE_MAX_TOUCH_EVENTS) {
+            BpnMobileTouchEvent *ev = &g_mobile.events[g_mobile.event_count++];
+            ev->id = id;
+            ev->x = x;
+            ev->y = y;
+            ev->pressure = pressure;
+            ev->phase = phase;
+        }
+        return;
+    }
+
+    int free_slot = slot;
+    if (free_slot < 0) {
+        for (uint32_t i = 0u; i < BPN_MOBILE_MAX_TOUCHES; ++i) {
+            if (!g_mobile.touches[i].active) {
+                free_slot = (int)i;
+                break;
+            }
+        }
+    }
+
+    if (phase == 0u) {
+        if (free_slot < 0) return;
+        /* Reserve one queue slot per active touch so Ended/Cancelled is never dropped. */
+        uint32_t next_active = (slot >= 0) ? active_count : (active_count + 1u);
+        if (g_mobile.event_count + 1u + next_active > BPN_MOBILE_MAX_TOUCH_EVENTS) {
+            return;
+        }
+        BpnMobileTouchEvent *ev = &g_mobile.events[g_mobile.event_count++];
+        ev->id = id;
+        ev->x = x;
+        ev->y = y;
+        ev->pressure = pressure;
+        ev->phase = 0u;
+    } else {
+        if (slot < 0) return;
+        /* Coalesce consecutive Moved events for the same touch without overwriting Started/Ended/Cancelled. */
+        int coalesced = 0;
         for (uint32_t i = g_mobile.event_count; i > 0u; --i) {
             if (g_mobile.events[i - 1u].id == id) {
                 if (g_mobile.events[i - 1u].phase == 1u) {
@@ -148,44 +207,22 @@ void bpn_mobile_inject_touch(uint64_t id, float x, float y, float pressure, uint
                 break;
             }
         }
-    }
-    if (!coalesced && g_mobile.event_count < BPN_MOBILE_MAX_TOUCH_EVENTS) {
-        BpnMobileTouchEvent *ev = &g_mobile.events[g_mobile.event_count++];
-        ev->id = id;
-        ev->x = x;
-        ev->y = y;
-        ev->pressure = pressure;
-        ev->phase = phase;
+        if (!coalesced && g_mobile.event_count + 1u + active_count <= BPN_MOBILE_MAX_TOUCH_EVENTS) {
+            BpnMobileTouchEvent *ev = &g_mobile.events[g_mobile.event_count++];
+            ev->id = id;
+            ev->x = x;
+            ev->y = y;
+            ev->pressure = pressure;
+            ev->phase = 1u;
+        }
     }
 
-    int slot = -1;
-    for (uint32_t i = 0u; i < BPN_MOBILE_MAX_TOUCHES; ++i) {
-        if (g_mobile.touches[i].active && g_mobile.touches[i].id == id) {
-            slot = (int)i;
-            break;
-        }
-    }
-    if (phase >= 2u) {
-        if (slot >= 0) {
-            g_mobile.touches[slot].active = 0u;
-        }
-        return;
-    }
-    if (slot < 0) {
-        for (uint32_t i = 0u; i < BPN_MOBILE_MAX_TOUCHES; ++i) {
-            if (!g_mobile.touches[i].active) {
-                slot = (int)i;
-                break;
-            }
-        }
-    }
-    if (slot < 0) return;
-    g_mobile.touches[slot].active = 1u;
-    g_mobile.touches[slot].id = id;
-    g_mobile.touches[slot].x = x;
-    g_mobile.touches[slot].y = y;
-    g_mobile.touches[slot].pressure = pressure;
-    g_mobile.touches[slot].phase = 1u;
+    g_mobile.touches[free_slot].active = 1u;
+    g_mobile.touches[free_slot].id = id;
+    g_mobile.touches[free_slot].x = x;
+    g_mobile.touches[free_slot].y = y;
+    g_mobile.touches[free_slot].pressure = pressure;
+    g_mobile.touches[free_slot].phase = 1u;
 }
 
 uint32_t bpn_mobile_touch_count(void) {

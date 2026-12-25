@@ -12,6 +12,7 @@
 typedef struct BgnTexture {
     WGPUTexture texture;
     WGPUTextureView view;
+    WGPUTextureView sample_view;
     WGPUTextureView render_view;
     uint32_t width;
     uint32_t height;
@@ -21,6 +22,11 @@ typedef struct BgnTexture {
 static WGPUTextureView bgn_attachment_view(const BgnTexture *t) {
     if (!t) return NULL;
     return t->render_view ? t->render_view : t->view;
+}
+
+static WGPUTextureView bgn_binding_view(const BgnTexture *t) {
+    if (!t) return NULL;
+    return t->sample_view ? t->sample_view : t->view;
 }
 
 typedef struct BgnSurfaceSlot {
@@ -110,13 +116,15 @@ typedef struct BgnBindGroup {
 typedef struct BgnRenderPass {
     BgnEncoder *enc;
     WGPURenderPassEncoder pass;
-    BgnRenderPipeline *active_pipe;
+    WGPURenderPipeline active_pipe;
+    uint64_t active_pipe_id;
 } BgnRenderPass;
 
 typedef struct BgnComputePass {
     BgnEncoder *enc;
     WGPUComputePassEncoder pass;
-    BgnComputePipeline *active_pipe;
+    WGPUComputePipeline active_pipe;
+    uint64_t active_pipe_id;
 } BgnComputePass;
 
 typedef struct BgnReadback {
@@ -908,6 +916,23 @@ static WGPUTextureView bgn_create_render_view(WGPUTexture tex, WGPUTextureFormat
     return wgpuTextureCreateView(tex, &rdesc);
 }
 
+static WGPUTextureView bgn_create_depth_sample_view(
+    WGPUTexture tex,
+    WGPUTextureViewDimension dimension,
+    uint32_t mip_levels,
+    uint32_t array_layers)
+{
+    WGPUTextureViewDescriptor sdesc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
+    sdesc.format = WGPUTextureFormat_Undefined;
+    sdesc.dimension = dimension;
+    sdesc.baseMipLevel = 0u;
+    sdesc.mipLevelCount = mip_levels;
+    sdesc.baseArrayLayer = 0u;
+    sdesc.arrayLayerCount = array_layers;
+    sdesc.aspect = WGPUTextureAspect_DepthOnly;
+    return wgpuTextureCreateView(tex, &sdesc);
+}
+
 uint64_t bgn_create_texture(uint64_t dev_h, uint32_t width, uint32_t height, uint32_t fmt, uint64_t usage, uint32_t mip_levels, uint32_t sample_count) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
     if (!d || width == 0 || height == 0) return 0;
@@ -920,25 +945,47 @@ uint64_t bgn_create_texture(uint64_t dev_h, uint32_t width, uint32_t height, uin
     desc.format = map_tex_format(fmt);
     desc.mipLevelCount = mip_levels > 0u ? mip_levels : 1u;
     desc.sampleCount = sample_count > 0u ? sample_count : 1u;
+
+    bgn_push_validation_scope(d);
     WGPUTexture tex = wgpuDeviceCreateTexture(d->device, &desc);
-    if (!tex) return 0;
+    int err = bgn_pop_validation_scope(d);
+    if (err || !tex) {
+        if (tex) wgpuTextureRelease(tex);
+        return 0;
+    }
+
+    int need_sample_view = (fmt == 10u && (desc.usage & WGPUTextureUsage_TextureBinding)) ? 1 : 0;
+    int need_render_view = (desc.mipLevelCount > 1u && (desc.usage & WGPUTextureUsage_RenderAttachment)) ? 1 : 0;
+    bgn_push_validation_scope(d);
     WGPUTextureView view = wgpuTextureCreateView(tex, NULL);
-    if (!view) {
+    WGPUTextureView sample_view = NULL;
+    WGPUTextureView render_view = NULL;
+    if (view && need_sample_view) {
+        sample_view = bgn_create_depth_sample_view(tex, WGPUTextureViewDimension_2D, desc.mipLevelCount, 1u);
+    }
+    if (view && need_render_view) {
+        render_view = bgn_create_render_view(tex, desc.format);
+    }
+    err = bgn_pop_validation_scope(d);
+    if (err || !view || (need_sample_view && !sample_view) || (need_render_view && !render_view)) {
+        if (render_view) wgpuTextureViewRelease(render_view);
+        if (sample_view) wgpuTextureViewRelease(sample_view);
+        if (view) wgpuTextureViewRelease(view);
         wgpuTextureRelease(tex);
         return 0;
     }
-    WGPUTextureView render_view = NULL;
-    if (desc.mipLevelCount > 1u && (desc.usage & WGPUTextureUsage_RenderAttachment)) {
-        render_view = bgn_create_render_view(tex, desc.format);
-        if (!render_view) {
-            wgpuTextureViewRelease(view);
-            wgpuTextureRelease(tex);
-            return 0;
-        }
-    }
+
     BgnTexture *t = (BgnTexture *)calloc(1, sizeof(BgnTexture));
+    if (!t) {
+        if (render_view) wgpuTextureViewRelease(render_view);
+        if (sample_view) wgpuTextureViewRelease(sample_view);
+        wgpuTextureViewRelease(view);
+        wgpuTextureRelease(tex);
+        return 0;
+    }
     t->texture = tex;
     t->view = view;
+    t->sample_view = sample_view;
     t->render_view = render_view;
     t->width = width;
     t->height = height;
@@ -971,8 +1018,14 @@ uint64_t bgn_create_texture_array(
     desc.format = map_tex_format(fmt);
     desc.mipLevelCount = mip_levels > 0u ? mip_levels : 1u;
     desc.sampleCount = sample_count > 0u ? sample_count : 1u;
+
+    bgn_push_validation_scope(d);
     WGPUTexture tex = wgpuDeviceCreateTexture(d->device, &desc);
-    if (!tex) return 0;
+    int err = bgn_pop_validation_scope(d);
+    if (err || !tex) {
+        if (tex) wgpuTextureRelease(tex);
+        return 0;
+    }
 
     WGPUTextureViewDescriptor vdesc = WGPU_TEXTURE_VIEW_DESCRIPTOR_INIT;
     vdesc.format = desc.format;
@@ -989,23 +1042,38 @@ uint64_t bgn_create_texture_array(
     vdesc.arrayLayerCount = layers;
     vdesc.aspect = WGPUTextureAspect_All;
 
+    int need_sample_view = (fmt == 10u && (desc.usage & WGPUTextureUsage_TextureBinding)) ? 1 : 0;
+    int need_render_view = ((desc.mipLevelCount > 1u || layers > 1u) && (desc.usage & WGPUTextureUsage_RenderAttachment)) ? 1 : 0;
+    bgn_push_validation_scope(d);
     WGPUTextureView view = wgpuTextureCreateView(tex, &vdesc);
-    if (!view) {
+    WGPUTextureView sample_view = NULL;
+    WGPUTextureView render_view = NULL;
+    if (view && need_sample_view) {
+        sample_view = bgn_create_depth_sample_view(tex, vdesc.dimension, desc.mipLevelCount, layers);
+    }
+    if (view && need_render_view) {
+        render_view = bgn_create_render_view(tex, desc.format);
+    }
+    err = bgn_pop_validation_scope(d);
+    if (err || !view || (need_sample_view && !sample_view) || (need_render_view && !render_view)) {
+        if (render_view) wgpuTextureViewRelease(render_view);
+        if (sample_view) wgpuTextureViewRelease(sample_view);
+        if (view) wgpuTextureViewRelease(view);
         wgpuTextureRelease(tex);
         return 0;
     }
-    WGPUTextureView render_view = NULL;
-    if ((desc.mipLevelCount > 1u || layers > 1u) && (desc.usage & WGPUTextureUsage_RenderAttachment)) {
-        render_view = bgn_create_render_view(tex, desc.format);
-        if (!render_view) {
-            wgpuTextureViewRelease(view);
-            wgpuTextureRelease(tex);
-            return 0;
-        }
-    }
+
     BgnTexture *t = (BgnTexture *)calloc(1, sizeof(BgnTexture));
+    if (!t) {
+        if (render_view) wgpuTextureViewRelease(render_view);
+        if (sample_view) wgpuTextureViewRelease(sample_view);
+        wgpuTextureViewRelease(view);
+        wgpuTextureRelease(tex);
+        return 0;
+    }
     t->texture = tex;
     t->view = view;
+    t->sample_view = sample_view;
     t->render_view = render_view;
     t->width = width;
     t->height = height;
@@ -1016,6 +1084,7 @@ uint64_t bgn_create_texture_array(
 void bgn_destroy_texture(uint64_t tex_h) {
     BgnTexture *t = (BgnTexture *)(uintptr_t)tex_h;
     if (!t) return;
+    if (t->sample_view) wgpuTextureViewRelease(t->sample_view);
     if (t->render_view) wgpuTextureViewRelease(t->render_view);
     if (t->view) wgpuTextureViewRelease(t->view);
     if (t->texture) wgpuTextureRelease(t->texture);
@@ -1512,7 +1581,7 @@ void bgn_bg_bind_texture(uint64_t bg_h, uint32_t binding, uint64_t tex_h) {
     BgnBgEntry *e = bgn_bg_push(bg);
     if (!e) return;
     BgnTexture *t = (BgnTexture *)(uintptr_t)tex_h;
-    WGPUTextureView view = t ? t->view : NULL;
+    WGPUTextureView view = bgn_binding_view(t);
     if (view) wgpuTextureViewAddRef(view);
     e->binding = binding;
     e->kind = 2;
@@ -1867,7 +1936,10 @@ void bgn_set_render_pipeline(uint64_t pass_h, uint64_t pipe_h) {
     BgnRenderPass *rp = (BgnRenderPass *)(uintptr_t)pass_h;
     BgnRenderPipeline *pl = (BgnRenderPipeline *)(uintptr_t)pipe_h;
     if (!rp || !rp->pass || !pl || !pl->pipe) return;
-    rp->active_pipe = pl;
+    wgpuRenderPipelineAddRef(pl->pipe);
+    if (rp->active_pipe) wgpuRenderPipelineRelease(rp->active_pipe);
+    rp->active_pipe = pl->pipe;
+    rp->active_pipe_id = pl->id;
     wgpuRenderPassEncoderSetPipeline(rp->pass, pl->pipe);
 }
 
@@ -1878,7 +1950,7 @@ void bgn_set_render_bind_group(uint64_t dev_h, uint64_t pass_h, uint32_t index, 
     if (!d || !rp || !rp->pass || !rp->active_pipe || !bg) return;
 
     bgn_push_validation_scope(d);
-    WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(rp->active_pipe->pipe, index);
+    WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(rp->active_pipe, index);
     int err = bgn_pop_validation_scope(d);
     if (err || !layout) {
         if (layout) wgpuBindGroupLayoutRelease(layout);
@@ -1886,7 +1958,7 @@ void bgn_set_render_bind_group(uint64_t dev_h, uint64_t pass_h, uint32_t index, 
         return;
     }
     bgn_push_validation_scope(d);
-    WGPUBindGroup wbg = ensure_bg(d, bg, layout, rp->active_pipe->id, index);
+    WGPUBindGroup wbg = ensure_bg(d, bg, layout, rp->active_pipe_id, index);
     err = bgn_pop_validation_scope(d);
     wgpuBindGroupLayoutRelease(layout);
     if (err || !wbg) {
@@ -1954,6 +2026,10 @@ uint64_t bgn_end_render(uint64_t pass_h) {
     BgnRenderPass *rp = (BgnRenderPass *)(uintptr_t)pass_h;
     if (!rp) return 0;
     BgnEncoder *enc = rp->enc;
+    if (rp->active_pipe) {
+        wgpuRenderPipelineRelease(rp->active_pipe);
+        rp->active_pipe = NULL;
+    }
     if (rp->pass) {
         if (enc && enc->dev) bgn_push_validation_scope(enc->dev);
         wgpuRenderPassEncoderEnd(rp->pass);
@@ -1985,7 +2061,10 @@ void bgn_set_compute_pipeline(uint64_t pass_h, uint64_t pipe_h) {
     BgnComputePass *cp = (BgnComputePass *)(uintptr_t)pass_h;
     BgnComputePipeline *pl = (BgnComputePipeline *)(uintptr_t)pipe_h;
     if (!cp || !cp->pass || !pl || !pl->pipe) return;
-    cp->active_pipe = pl;
+    wgpuComputePipelineAddRef(pl->pipe);
+    if (cp->active_pipe) wgpuComputePipelineRelease(cp->active_pipe);
+    cp->active_pipe = pl->pipe;
+    cp->active_pipe_id = pl->id;
     wgpuComputePassEncoderSetPipeline(cp->pass, pl->pipe);
 }
 
@@ -1996,7 +2075,7 @@ void bgn_set_compute_bind_group(uint64_t dev_h, uint64_t pass_h, uint32_t index,
     if (!d || !cp || !cp->pass || !cp->active_pipe || !bg) return;
 
     bgn_push_validation_scope(d);
-    WGPUBindGroupLayout layout = wgpuComputePipelineGetBindGroupLayout(cp->active_pipe->pipe, index);
+    WGPUBindGroupLayout layout = wgpuComputePipelineGetBindGroupLayout(cp->active_pipe, index);
     int err = bgn_pop_validation_scope(d);
     if (err || !layout) {
         if (layout) wgpuBindGroupLayoutRelease(layout);
@@ -2004,7 +2083,7 @@ void bgn_set_compute_bind_group(uint64_t dev_h, uint64_t pass_h, uint32_t index,
         return;
     }
     bgn_push_validation_scope(d);
-    WGPUBindGroup wbg = ensure_bg(d, bg, layout, cp->active_pipe->id, index);
+    WGPUBindGroup wbg = ensure_bg(d, bg, layout, cp->active_pipe_id, index);
     err = bgn_pop_validation_scope(d);
     wgpuBindGroupLayoutRelease(layout);
     if (err || !wbg) {
@@ -2029,6 +2108,10 @@ uint64_t bgn_end_compute(uint64_t pass_h) {
     BgnComputePass *cp = (BgnComputePass *)(uintptr_t)pass_h;
     if (!cp) return 0;
     BgnEncoder *enc = cp->enc;
+    if (cp->active_pipe) {
+        wgpuComputePipelineRelease(cp->active_pipe);
+        cp->active_pipe = NULL;
+    }
     if (cp->pass) {
         if (enc && enc->dev) bgn_push_validation_scope(enc->dev);
         wgpuComputePassEncoderEnd(cp->pass);

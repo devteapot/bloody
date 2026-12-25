@@ -1361,18 +1361,15 @@ test "gpu_native preserves adjacent bytes on unaligned write_buffer, renders to 
 		defer gpu_native.device_shutdown(err_dev)
 		provide { gpu_native.Gpu.Native(err_dev) } {
 			assert(gpu_api.Gpu.poll_error().is_none())
-			let _ = try {
-				let big = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-					width: 20000u32,
-					height: 20000u32,
-					format: .Rgba8Unorm,
-					usage: gpu_api.TEX_RENDER_ATTACHMENT,
-				})?
-				gpu_api.Gpu.destroy_texture(move big)
-				true
-			} catch {
-				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
-			}
+			let no_dst_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32,
+				height: 4u32,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_SAMPLED,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move no_dst_tex)
+			let rgba = Vec.zeroed_u8(64u64)
+			gpu_api.Gpu.write_texture_rgba8(mut no_dst_tex, 4u32, 4u32, rgba.view_of())
 			assert(gpu_api.Gpu.poll_error().is_some())
 			assert(gpu_api.Gpu.poll_error().is_none())
 			let ok_enc = gpu_api.Gpu.begin_encoder()
@@ -1381,5 +1378,196 @@ test "gpu_native preserves adjacent bytes on unaligned write_buffer, renders to 
 			gpu_api.Gpu.release_fence(move ok_f)
 			assert(gpu_api.Gpu.poll_error().is_none())
 		}
+	}
+}
+
+test "gpu_native retains active pipelines across mid-pass destroy, rejects invalid textures, and samples Depth24PlusStencil8" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let cs_wgsl = r#"
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@compute @workgroup_size(1)
+fn main() { out_buf[0] = 42u; }
+"#
+			let cs_sh = gpu_api.Gpu.compile_shader(.Wgsl, cs_wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move cs_sh)
+
+			let out_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64,
+				usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move out_buf)
+			let rb_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64,
+				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move rb_buf)
+
+			let cbgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_buffer(mut cbgb, 0u32, out_buf, 0u64, 16u64)
+			let cbg = gpu_api.Gpu.build_bind_group(move cbgb)
+			defer gpu_api.Gpu.destroy_bind_group(move cbg)
+
+			let cs_pipe = gpu_api.Gpu.create_compute_pipeline(cs_sh, "main")?
+			let ce = gpu_api.Gpu.begin_encoder()
+			let cp = gpu_api.Gpu.begin_compute(move ce)
+			gpu_api.Gpu.set_compute_pipeline(mut cp, cs_pipe)
+			gpu_api.Gpu.destroy_compute_pipeline(move cs_pipe)
+			gpu_api.Gpu.set_compute_bind_group(mut cp, 0u32, cbg)
+			gpu_api.Gpu.dispatch(mut cp, 1u32, 1u32, 1u32)
+			let ce2 = gpu_api.Gpu.end_compute(move cp)
+			gpu_api.Gpu.copy_buffer(mut ce2, out_buf, 0u64, rb_buf, 0u64, 16u64)
+			let cc = gpu_api.Gpu.finish(move ce2)
+			let cf = gpu_api.Gpu.submit(move cc)?
+			gpu_api.Gpu.release_fence(move cf)
+
+			let ct = gpu_api.Gpu.request_readback(rb_buf, 0u64, 16u64)?
+			let cout = Vec.zeroed_u8(16u64)
+			let cpl = gpu_api.Gpu.poll_readback(move ct, mut cout.items.slice_mut(0u64, 16u64))
+			let _ = gpu_api.readback_finish(move cpl)
+			assert(std.bytes.load_u32_le(cout.view_of(), 0u64) == 42u32)
+
+			let invalid_descs: Vec<gpu_api.TextureDesc> = [
+				gpu_api.TextureDesc {
+					width: 100000u32, height: 100000u32, format: .Rgba8Unorm,
+					usage: gpu_api.TEX_RENDER_ATTACHMENT,
+				},
+				gpu_api.TextureDesc {
+					width: 64u32, height: 64u32, format: .Rgba8Unorm,
+					usage: gpu_api.TEX_SAMPLED, mip_levels: 20u32,
+				},
+				gpu_api.TextureDesc {
+					width: 16u32, height: 16u32, format: .Rgba8Unorm,
+					usage: 0u64,
+				},
+				gpu_api.TextureDesc {
+					width: 16u32, height: 16u32, format: .Rgba8Unorm,
+					usage: gpu_api.TEX_RENDER_ATTACHMENT, sample_count: 3u32,
+				},
+				gpu_api.TextureDesc {
+					width: 6u32, height: 6u32, format: .Bc1RgbaUnorm,
+					usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+				},
+			]
+			for i in 0u64..invalid_descs.len() {
+				let ok = try {
+					let bad = gpu_api.Gpu.create_texture(invalid_descs[i])?
+					gpu_api.Gpu.destroy_texture(move bad)
+					true
+				} catch {
+					gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+				}
+				assert(!ok)
+			}
+			let bad_arr_ok = try {
+				let bad_arr = gpu_api.Gpu.create_texture_array(gpu_api.TextureArrayDesc {
+					width: 16u32, height: 16u32, format: .Rgba8Unorm,
+					usage: 0u64, array_layers: 2u32, dimension: .D2Array,
+				})?
+				gpu_api.Gpu.destroy_texture(move bad_arr)
+				true
+			} catch {
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(!bad_arr_ok)
+
+			let depth_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32,
+				height: 4u32,
+				format: .Depth24PlusStencil8,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move depth_tex)
+
+			let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32,
+				height: 4u32,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move color_tex)
+
+			let sample_depth_wgsl = r#"
+@group(0) @binding(0) var dtex: texture_depth_2d;
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0)
+	);
+	return vec4<f32>(pos[vi], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+	let d = textureLoad(dtex, vec2<i32>(1, 1), 0);
+	return vec4<f32>(d, 0.0, 0.0, 1.0);
+}
+"#
+			let r_sh = gpu_api.Gpu.compile_shader(.Wgsl, sample_depth_wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move r_sh)
+
+			let dbgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_texture(mut dbgb, 0u32, depth_tex)
+			let dbg = gpu_api.Gpu.build_bind_group(move dbgb)
+			defer gpu_api.Gpu.destroy_bind_group(move dbg)
+
+			let px_rb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 256u64 * 4u64,
+				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move px_rb)
+
+			let r_pipe = gpu_api.Gpu.create_render_pipeline(
+				r_sh,
+				"vs",
+				"fs",
+				gpu_api.RenderPipelineDesc {
+					color_format: .Rgba8Unorm,
+					depth_format: .None,
+					depth_write: false,
+				},
+			)?
+
+			let re = gpu_api.Gpu.begin_encoder()
+			let dp = gpu_api.Gpu.begin_render(move re, gpu_api.RenderPassDesc {
+				color: color_tex.target(),
+				depth: .Some(gpu_api.DepthAttachment {
+					target: depth_tex.target(),
+					load: .Clear,
+					store: .Store,
+					clear: 0.5f32,
+				}),
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				depth_only: true,
+			})
+			let re2 = gpu_api.Gpu.end_render(move dp)
+			let rp = gpu_api.Gpu.begin_render(move re2, gpu_api.RenderPassDesc {
+				color: color_tex.target(),
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			})
+			gpu_api.Gpu.set_render_pipeline(mut rp, r_pipe)
+			gpu_api.Gpu.destroy_render_pipeline(move r_pipe)
+			gpu_api.Gpu.set_render_bind_group(mut rp, 0u32, dbg)
+			gpu_api.Gpu.draw(mut rp, 3u32, 1u32, 0u32, 0u32)
+			let re3 = gpu_api.Gpu.end_render(move rp)
+			gpu_api.Gpu.copy_tex_to_buf(
+				mut re3,
+				color_tex,
+				px_rb,
+				gpu_api.RowLayout { offset: 0u64, bytes_per_row: 256u32, rows_per_image: 4u32 },
+			)
+			let rc = gpu_api.Gpu.finish(move re3)
+			let rf = gpu_api.Gpu.submit(move rc)?
+			gpu_api.Gpu.release_fence(move rf)
+
+			let rt = gpu_api.Gpu.request_readback(px_rb, 0u64, 4u64)?
+			let px = Vec.zeroed_u8(4u64)
+			let rpl = gpu_api.Gpu.poll_readback(move rt, mut px.items.slice_mut(0u64, 4u64))
+			let _ = gpu_api.readback_finish(move rpl)
+			assert(px[0] >= 126u8 && px[0] <= 129u8 && px[3] == 255u8)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
 	}
 }
