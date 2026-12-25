@@ -8,7 +8,7 @@ Bloody is a zero-unsafe, agent-first game engine written in [Blood](https://bloo
 
 ## Core design
 
-- **Compile-time SoA ECS.** `@derive(ecs.Columns)` and `@derive(ecs.World)` generate typed contiguous columns, generational entity IDs, 256-bit component masks, O(1) indexed relations, singleton resources (`@ecs.World(kind: "resource")`), and `ecs.Reflect` JSON and binary codecs without `unsafe` or runtime `Any`.
+- **Compile-time SoA ECS.** `@derive(ecs.Columns)` and `@derive(ecs.World)` generate typed contiguous columns, generational entity IDs, 256-bit component masks, O(1) indexed relations, singleton resources (`ecs.Resource<T>`), and `ecs.Reflect` JSON and binary codecs without `unsafe` or runtime `Any`.
 - **Whole-world value semantics and determinism.** Every `World` clones, compares with NaN-normalizing `ecs.CanonicalEq`, snapshots to JSON or `bind.Pack`, and runs the same code under `Serial`, `Tasks.Deterministic`, and `PoolTasks`.
 - **Linear GPU typestates and swappable layers.** `service Gpu` enforces leak-free resource lifetimes across 15 `linear` handle types, with `Gpu.Sim` for headless tests, `Gpu.Native` over `wgpu-native` v29 (Vulkan, Metal, and D3D12), and a zero-import `Gpu.Wasm` pull ABI supporting 2D batching and unified 3D, PBR, shadow, and compute WebGPU commands for `wasm32-unknown-unknown`.
 - **64-bit large-world coordinates.** `spatial.WorldPos` stores `f64` coordinates and projects camera-relative `f32` matrices during render extraction.
