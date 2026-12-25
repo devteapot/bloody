@@ -623,11 +623,15 @@ pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
 	(srv.requests_served - served, pending_out_bytes)
 }
 
-/// Blocking TCP JSON-RPC client used by Bloody Studio and remote inspection scripts.
+/// TCP JSON-RPC client of Bloody Studio, `inspect_cli` and scripts. It blocks until `set_nonblocking` is called.
 pub linear struct agent_native.RpcClient {
 	pub fd: std.os.Fd
 	pub next_id: u64
+	/// The requests that the socket has not taken yet.
+	priv send_buf: std.bytes.Bytes
 	pub recv_buf: std.bytes.Bytes
+	/// The start of `recv_buf` up to here holds no end of a line.
+	priv scan_from: u64
 	pub bearer_token: str
 	pub broken: bool
 }
@@ -638,7 +642,9 @@ pub fn agent_native.RpcClient.connect(host: str, port: u16) -> agent_native.RpcC
 	agent_native.RpcClient {
 		fd: move fd,
 		next_id: 1u64,
+		send_buf: std.bytes.Bytes.new(),
 		recv_buf: std.bytes.Bytes.with_capacity(4096u64),
+		scan_from: 0u64,
 		bearer_token: "",
 		broken: false,
 	}
@@ -657,108 +663,107 @@ pub fn agent_native.RpcClient.close(move cli: agent_native.RpcClient) needs { st
 	std.sys.Net.close_quiet(move fd)
 }
 
-priv fn send_all_blocking(fd: std.os.Fd, buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-	let total = buf.len()
-	let at: u64 = 0u64
-	while at < total {
-		let step_n: i64 = try {
-			let n = std.sys.Net.send_from(fd, buf, at)?
-			if n == 0u64 { -1i64 } else { n.to_i64() }
-		} catch {
-			err => match err.kind {
-				.Other(code) => if code == std.os.EINTR { 0i64 } else { -1i64 },
-				_ => -1i64,
-			},
-		}
-		if step_n > 0i64 {
-			at += step_n.to_u64()
-		} else if step_n < 0i64 {
-			return false
-		}
-	}
-	true
+/// Makes `send` and `take_response` return at once when the socket is not ready. Do not use `call` afterwards.
+pub fn agent_native.RpcClient.set_nonblocking(mut cli: agent_native.RpcClient) needs { std.sys.Net } fails { std.sys.IoError } {
+	std.sys.Net.set_nonblocking(cli.fd, true)?
 }
 
-/// Sends one JSON-RPC request and reads the matching newline-delimited response.
-pub fn agent_native.RpcClient.call(mut cli: agent_native.RpcClient, method: str, params_json: str) -> Option<agent.RpcResponse> needs { std.sys.Net } {
-	if cli.broken { return .None }
+/// Marks the connection as lost. What has arrived but was not taken goes away.
+priv fn break_connection(mut cli: agent_native.RpcClient) {
+	cli.send_buf.clear()
+	cli.recv_buf.clear()
+	cli.scan_from = 0u64
+	cli.broken = true
+}
+
+/// Sends a request and returns its ID, which its response carries too. `take_response` sends what the socket does not take now.
+pub fn agent_native.RpcClient.send(mut cli: agent_native.RpcClient, method: str, params_json: str) -> u64 needs { std.sys.Net } {
 	let id = cli.next_id
 	cli.next_id += 1u64
-	let req = std.json.encode(agent.RpcRequest {
+	if cli.broken { return id }
+	cli.send_buf.push_str(std.json.encode(agent.RpcRequest {
 		jsonrpc: "2.0",
 		id: id,
 		method: method.clone(),
 		params_json: params_json.clone(),
 		auth_token: cli.bearer_token.clone(),
-	})
-	let wire = std.bytes.Bytes.with_capacity(req.len() + 1u64)
-	wire.push_str(req)
-	wire.push_byte('\n')
-	if !send_all_blocking(cli.fd, wire) {
-		cli.recv_buf.clear()
-		cli.broken = true
-		return .None
-	}
+	}))
+	cli.send_buf.push_byte('\n')
+	flush_requests(mut cli)
+	id
+}
 
-	let scan_from: u64 = 0u64
-	loop {
-		let len = cli.recv_buf.len()
-		let nl = std.bytes.find_byte(cli.recv_buf, scan_from, len, '\n')
-		if nl < len {
-			let end = if nl > 0u64 && cli.recv_buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
-			let span = std.bytes.Span { off: 0u32, len: end.to_u32() }
-			let line_opt: Option<str> = try {
-				Option.Some(std.bytes.to_str(cli.recv_buf.view_span(span))?)
-			} catch {
-				std.Malformed { .. } => Option.None,
-			}
-			cli.recv_buf.consume(nl + 1u64)
-			scan_from = 0u64
-			let .Some(line) = line_opt else {
-				cli.recv_buf.clear()
-				cli.broken = true
-				return .None
-			}
-			let parsed: Option<agent.RpcResponse> = try {
-				Option.Some(std.json.decode<agent.RpcResponse>(line)?)
-			} catch {
-				std.json.Bad { .. } => Option.None,
-			}
-			let .Some(resp) = parsed else {
-				cli.recv_buf.clear()
-				cli.broken = true
-				return .None
-			}
-			if resp.id == id {
-				return .Some(resp)
-			}
-			if resp.id < id {
-				continue
-			}
-			cli.recv_buf.clear()
-			cli.broken = true
-			return .None
-		}
-		if len >= RPC_CLIENT_MAX_RESP {
-			cli.recv_buf.clear()
-			cli.broken = true
-			return .None
-		}
-		scan_from = len
-		let remaining = RPC_CLIENT_MAX_RESP - len
-		let to_read = if remaining < RPC_CLIENT_READ_CHUNK { remaining } else { RPC_CLIENT_READ_CHUNK }
-		let step_n: i64 = try {
-			let n = std.sys.Net.recv_upto(cli.fd, mut cli.recv_buf, to_read)?
+priv fn flush_requests(mut cli: agent_native.RpcClient) needs { std.sys.Net } {
+	let at: u64 = 0u64
+	while !cli.broken && at < cli.send_buf.len() {
+		let sent: i64 = try {
+			let n = std.sys.Net.send_from(cli.fd, cli.send_buf, at)?
 			if n == 0u64 { -1i64 } else { n.to_i64() }
 		} catch {
 			err => match err.kind {
-				.Other(code) => if code == std.os.EINTR { 0i64 } else { -1i64 },
+				.WouldBlock => 0i64,
+				.Other(code) => if code == std.os.EINTR { continue } else { -1i64 },
 				_ => -1i64,
 			},
 		}
-		if step_n < 0i64 {
-			cli.recv_buf.clear()
-			cli.broken = true
+		if sent == 0i64 { break }
+		if sent < 0i64 {
+			break_connection(mut cli)
+			return ()
+		}
+		at += sent.to_u64()
+	}
+	cli.send_buf.consume(at)
+}
+
+/// Takes the next response. The server answers the requests of one connection in their order.
+/// It returns `.None` while no complete response has arrived, and when the connection is lost, which sets `broken`.
+pub fn agent_native.RpcClient.take_response(mut cli: agent_native.RpcClient) -> Option<agent.RpcResponse> needs { std.sys.Net } {
+	flush_requests(mut cli)
+	while !cli.broken {
+		let len = cli.recv_buf.len()
+		let nl = std.bytes.find_byte(cli.recv_buf, cli.scan_from, len, '\n')
+		if nl < len {
+			let parsed: Option<agent.RpcResponse> = try {
+				.Some(std.json.decode<agent.RpcResponse>(std.bytes.to_str(cli.recv_buf.view_range(0u64, nl))?)?)
+			} catch {
+				std.Malformed { .. } => .None,
+				std.json.Bad { .. } => .None,
+			}
+			cli.recv_buf.consume(nl + 1u64)
+			cli.scan_from = 0u64
+			if parsed.is_none() { break_connection(mut cli) }
+			return parsed
+		}
+		cli.scan_from = len
+		if len >= RPC_CLIENT_MAX_RESP {
+			break_connection(mut cli)
+			return .None
+		}
+		let arrived: i64 = try {
+			let n = std.sys.Net.recv_upto(cli.fd, mut cli.recv_buf, RPC_CLIENT_READ_CHUNK)?
+			if n == 0u64 { -1i64 } else { n.to_i64() }
+		} catch {
+			err => match err.kind {
+				.WouldBlock => 0i64,
+				.Other(code) => if code == std.os.EINTR { continue } else { -1i64 },
+				_ => -1i64,
+			},
+		}
+		if arrived == 0i64 { return .None }
+		if arrived < 0i64 { break_connection(mut cli) }
+	}
+	.None
+}
+
+/// Sends a request and waits for its response. It returns `.None` if the connection is lost.
+pub fn agent_native.RpcClient.call(mut cli: agent_native.RpcClient, method: str, params_json: str) -> Option<agent.RpcResponse> needs { std.sys.Net } {
+	let id = cli.send(method, params_json)
+	loop {
+		let .Some(resp) = cli.take_response() else { return .None }
+		if resp.id == id { return .Some(resp) }
+		if resp.id > id {
+			break_connection(mut cli)
 			return .None
 		}
 	}
@@ -1011,7 +1016,7 @@ test "agent_native RpcServer supports configurable bind address, bearer token au
 	}
 }
 
-test "agent_native studio.media_catalog RPC serves MediaCatalog with bearer auth and RpcClient.fetch_media_catalog" {
+test "agent_native studio.media_catalog RPC serves MediaCatalog with bearer auth" {
 	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "MediaStudioGame")?
 		defer agent_native.RpcServer.close(move srv)
@@ -1038,29 +1043,24 @@ test "agent_native studio.media_catalog RPC serves MediaCatalog with bearer auth
 		let r1 = std.json.decode<agent.RpcResponse>(b1.to_str()?.trim())?
 		assert(!r1.ok && r1.error == "unauthorized")
 
-		// 2. Authorized studio.media_catalog request returns the full catalog via RpcClient.fetch_media_catalog
-		let auth_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.media_catalog", auth_token: "Bearer media-secret" })}\n"
-		std.sys.Net.send(cli.fd, auth_req)?
+		// 2. An authorized studio.media_catalog request returns the full catalog. A non-blocking client waits for it without stopping the server.
+		cli.set_nonblocking()?
+		cli.set_bearer_token("media-secret")
+		assert(cli.take_response().is_none() && !cli.broken)
+		let id = cli.send("studio.media_catalog", "{}")
+		let answer: Option<agent.RpcResponse> = .None
 		for _ in 0u32..4096u32 {
 			let _ = srv.poll_once(mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
-			if srv.requests_served >= 2u64 { break }
+			answer = cli.take_response()
+			if answer.is_some() { break }
 		}
-		cli.set_bearer_token("media-secret")
-		let .Some(fetched) = cli.fetch_media_catalog() else {
-			assert(false)
-			return ()
-		}
+		let .Some(resp) = answer else { assert(false); return () }
+		assert(resp.ok && resp.id == id && srv.requests_served == 2u64)
+		let fetched = std.json.decode<assets.MediaCatalog>(resp.result_json)?
 		assert(fetched == catalog)
 		assert(fetched.count_by_kind(assets.MediaKind.Model) >= 4u64)
 		assert(fetched.count_by_kind(assets.MediaKind.Audio) >= 3u64)
 		assert(fetched.count_by_kind(assets.MediaKind.Video) >= 1u64)
-
-		// Drain the follow-up request sent by fetch_media_catalog
-		for _ in 0u32..4096u32 {
-			let _ = srv.poll_once(mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
-			if srv.requests_served >= 3u64 { break }
-		}
-		assert(srv.requests_served == 3u64)
 	}
 }
 
