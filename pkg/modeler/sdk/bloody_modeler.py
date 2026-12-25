@@ -56,10 +56,6 @@ Vec2Like = Sequence[float]
 Vec3Like = Sequence[float]
 
 
-# ---------------------------------------------------------------------------
-# Coordinate & Vector Helpers
-# ---------------------------------------------------------------------------
-
 
 def _vec2(v: Vec2Like) -> dict[str, float]:
     return {"x": float(v[0]), "y": float(v[1])}
@@ -146,16 +142,11 @@ def _between_transform(
     if abs(_v_dot(ref, up_y)) > 0.96:
         ref = (0.0, 0.0, 1.0) if abs(up_y[2]) < 0.9 else (1.0, 0.0, 0.0)
 
-    # Right-handed frame: right x up_y = fwd (det = +1)
     right = _v_norm(_v_cross(up_y, ref))
     fwd = _v_norm(_v_cross(right, up_y))
     rot_deg = _basis_to_euler_deg_yxz(right, up_y, fwd)
     return (pa, rot_deg, length)
 
-
-# ---------------------------------------------------------------------------
-# 2D Profile Builders (`modeler.Profile2D`)
-# ---------------------------------------------------------------------------
 
 
 def rrect(w: float, h: float, r: float, segs: int = 10) -> dict[str, Any]:
@@ -218,10 +209,6 @@ def polygon(pts: Sequence[Vec2Like], closed: bool = True) -> dict[str, Any]:
         "closed": bool(closed),
     }
 
-
-# ---------------------------------------------------------------------------
-# SDF Primitive Constructors (`modeler.SdfPrim`)
-# ---------------------------------------------------------------------------
 
 
 def sdf_sphere(
@@ -459,10 +446,6 @@ def _normalize_loft_section(sec: Any) -> dict[str, Any]:
     )
 
 
-# ---------------------------------------------------------------------------
-# Binary Discovery & Live TCP JSON-RPC Helpers
-# ---------------------------------------------------------------------------
-
 
 def _resolve_bin(bin_path: str | os.PathLike[str] | None = None) -> str:
     if bin_path is not None:
@@ -470,7 +453,6 @@ def _resolve_bin(bin_path: str | os.PathLike[str] | None = None) -> str:
     env_bin = os.environ.get("BLOODY_MODELER_BIN")
     if env_bin and os.path.isfile(env_bin):
         return env_bin
-    # Walk up from SDK file and CWD looking for target/modeler_native
     sdk_dir = pathlib.Path(__file__).resolve().parent
     candidates = [
         pathlib.Path.cwd() / "target" / "modeler_native",
@@ -496,7 +478,6 @@ def _run_cli_json(cmd: list[str]) -> dict[str, Any]:
         raise RuntimeError(f"modeler_native failed ({proc.returncode}): {msg}")
     if not stdout:
         return {"ok": True}
-    # Parse last JSON line in case of extra logs
     last_line = stdout.splitlines()[-1]
     return json.loads(last_line)
 
@@ -542,10 +523,6 @@ def send_studio_command(
     line = buf.decode("utf-8").strip().splitlines()[0]
     return json.loads(line)
 
-
-# ---------------------------------------------------------------------------
-# Shared Builder Mixin (Model & NodeHandle)
-# ---------------------------------------------------------------------------
 
 
 class _BuilderMixin:
@@ -1159,10 +1136,6 @@ class _BuilderMixin:
         )
 
 
-# ---------------------------------------------------------------------------
-# NodeHandle (Fluent Modifiers, Sockets, Bone Binding & Child Authoring)
-# ---------------------------------------------------------------------------
-
 
 class NodeHandle(_BuilderMixin):
     """Reference to an authored node supporting child builders and fluent modifiers."""
@@ -1272,10 +1245,6 @@ class NodeHandle(_BuilderMixin):
         self._data["bind_bone"] = str(bone_name)
         return self
 
-
-# ---------------------------------------------------------------------------
-# Top-Level Model Document Builder
-# ---------------------------------------------------------------------------
 
 
 class Model(_BuilderMixin):
@@ -1412,8 +1381,6 @@ class Model(_BuilderMixin):
         self._prototypes.append(spec)
         return str(name)
 
-    # Audit expectations
-
     def _pair(self, a: Any, b: Any, kind: str, distance: float) -> "Model":
         self._audit["pair_expectations"].append({
             "a": str(getattr(a, "id", a)),
@@ -1437,8 +1404,6 @@ class Model(_BuilderMixin):
         self._audit["floating_allowed"].append(str(getattr(a, "id", a)))
         return self
 
-    # Serialization
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "schema_version": 1,
@@ -1460,8 +1425,6 @@ class Model(_BuilderMixin):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(self.to_json(indent=indent), encoding="utf-8")
         return out
-
-    # CLI & Studio Execution Helpers
 
     def validate(self, bin_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
         binary = _resolve_bin(bin_path)
