@@ -38,6 +38,14 @@ pub struct agent_native.Instance<A, W> {
 	priv session: agent.AgentSession
 	/// The viewport shows an older state than the last app in `apps`.
 	priv is_frame_old: bool
+	/// Why the last load of the files failed. A load that succeeds empties it.
+	priv problems: Vec<scene.Problem>
+	/// The files changed outside the server, and the edit app has not been compared with them since.
+	priv is_recheck_due: bool
+	/// How long the files have been left alone, in seconds. It counts only while `is_recheck_due` is set.
+	priv quiet_s: f32
+	/// What the server wrote since it last asked the watcher, as `<scene>/<file>`.
+	priv own_writes: Vec<str>
 	/// The server registry shows an older state than the last app in `apps`.
 	priv are_panels_old: bool
 	pub frame_us: u64
@@ -84,6 +92,10 @@ pub fn agent_native.Instance.open<A: plugin.AppRunner + agent_native.Game<W>, W:
 		files_newer: false,
 		world_seq: 1u64,
 		session: agent.AgentSession.new(),
+		problems: [],
+		is_recheck_due: false,
+		quiet_s: 0.0f32,
+		own_writes: [],
 		is_frame_old: true,
 		are_panels_old: true,
 		frame_us: 0u64,
@@ -94,7 +106,9 @@ priv fn is_playing<A, W>(inst: agent_native.Instance<A, W>) -> bool {
 	inst.apps.len() > 1u64
 }
 
-/// Advances the Play app by `dt` seconds of real time, and then answers the requests that have arrived.
+/// Loads the scene files again if they changed outside the server. Then it advances the Play app by `dt` seconds of
+/// real time and answers the requests that have arrived. `hot_reload.FileWatcher` must watch the directory that was
+/// passed to `Instance.open`. A game without a watcher provides `hot_reload.FileWatcher.Null`.
 /// `draw` is called only for a viewport request after something changed.
 /// It returns false if there was nothing to do, so the caller can sleep.
 pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
@@ -102,7 +116,8 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 	mut srv: agent_native.RpcServer,
 	dt: f32,
 	draw: (A, plugin.AppLoop) -> Option<agent_native.Frame>,
-) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher } {
+	let checked = check_files(mut inst, mut srv, dt)
 	let steps: u32 = 0u32
 	if is_playing(inst) && !srv.paused {
 		let frame_input = inst.apps[1].lp.ctx.input.clone()
@@ -131,7 +146,7 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 		reply(mut srv, at, response)
 	}
 	let _ = finish_poll(mut srv)
-	steps > 0u32 || srv.requests_served > served
+	checked || steps > 0u32 || srv.requests_served > served
 }
 
 priv fn mark_changed<A, W>(mut inst: agent_native.Instance<A, W>) {
@@ -375,6 +390,8 @@ priv fn instance_status<A: ecs.Reflect, W>(inst: agent_native.Instance<A, W>, sr
 		live: inst.live,
 		files_newer: inst.files_newer,
 		world_seq: inst.world_seq,
+		problems: inst.problems.clone(),
+		scenes_dir: inst.root.clone(),
 		..studio_status(srv, inst.session, inst.apps[shown].app, inst.apps[shown].lp.ctx.tick, inst.frame_us)
 	}
 }
@@ -399,6 +416,13 @@ priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, 
 			let reloaded = details.reloaded && problems.is_empty()
 			fail Failure { code: code.clone(), details_json: std.json.encode(agent_native.DiskDetails { reloaded: reloaded, problems: problems, ..details.clone() }) }
 		}
+	}
+	for delta in done {
+		inst.own_writes.push(delta.path())
+	}
+	if !inst.problems.is_empty() {
+		// The edit may have removed the cause.
+		request_recheck(mut inst)
 	}
 	if inst.live {
 		let play_tick = inst.apps[1].lp.ctx.tick
@@ -457,7 +481,79 @@ priv fn files_changed<A, W>(mut inst: agent_native.Instance<A, W>) {
 	inst.files_newer = is_playing(inst) && !inst.apps[0].set.same_files(inst.apps[1].set)
 }
 
-/// Replaces the edit app with one that is built from the files. On failure it changes nothing and returns every problem.
+// ---------------------------------------------------------------------------
+// Changes from outside the server
+// ---------------------------------------------------------------------------
+
+/// How long the files must be left alone before they are loaded, so a `git checkout` is loaded once and as a whole.
+priv const QUIET_S: f32 = 0.1f32
+
+priv fn request_recheck<A, W>(mut inst: agent_native.Instance<A, W>) {
+	if !inst.is_recheck_due {
+		inst.is_recheck_due = true
+		inst.quiet_s = 0.0f32
+	}
+}
+
+/// Asks the watcher what changed, and loads the files again once they have been quiet for `QUIET_S`.
+/// It returns true if it compared all files.
+priv fn check_files<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+	dt: f32,
+) -> bool needs { std.sys.Fs, hot_reload.FileWatcher } {
+	inst.quiet_s += dt
+	for path in hot_reload.FileWatcher.poll_changed() {
+		if is_outside_change(inst, path) {
+			inst.is_recheck_due = true
+			inst.quiet_s = 0.0f32
+		}
+	}
+	inst.own_writes.clear()
+	if !inst.is_recheck_due || inst.quiet_s < QUIET_S {
+		return false
+	}
+	recheck(mut inst, mut srv)
+	true
+}
+
+/// Tells whether the files under `path` may differ from what the edit app holds.
+/// For one file it compares the bytes, so a write by the server itself does not count.
+priv fn is_outside_change<A, W>(inst: agent_native.Instance<A, W>, path: str) -> bool needs { std.sys.Fs } {
+	let rest = path.strip_prefix(inst.root) catch { std.NotFound { .. } => return false }
+	if !rest.is_empty() && !rest.starts_with("/") && !inst.root.ends_with("/") {
+		return false
+	}
+	let parts = [part.clone() for part in rest.split("/") if !part.is_empty()]
+	if parts.any({ part => part.starts_with(".") }) {
+		// `scene.read_dir` skips these names.
+		return false
+	}
+	if parts.len() < 2u64 {
+		// A scene directory came or went, or the watcher lost events.
+		return true
+	}
+	if !inst.apps[0].set.same_file(inst.root, parts[0], parts[1]) {
+		return true
+	}
+	// While other files differ, an equal file can be a part of the same change from outside.
+	(inst.is_recheck_due || !inst.problems.is_empty()) && !inst.own_writes.contains("${parts[0]}/${parts[1]}")
+}
+
+/// Compares all files with the edit app, and loads them again if they differ.
+priv fn recheck<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+) needs { std.sys.Fs } {
+	inst.is_recheck_due = false
+	if inst.apps[0].set.same_dir(inst.root) {
+		inst.problems = []
+	} else {
+		let _ = reload(mut inst, mut srv)
+	}
+}
+
+/// Replaces the edit app with one that is built from the files. On failure it keeps the edit app and returns every problem.
 priv fn reload<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
 	mut inst: agent_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
@@ -467,8 +563,12 @@ priv fn reload<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.
 		inst.apps[0].lp.shutdown(mut inst.apps[0].app)
 		inst.apps[0] = move next
 	} catch {
-		scene.Refused { problems } => return problems.clone()
+		scene.Refused { problems } => {
+			inst.problems = problems.clone()
+			return problems.clone()
+		}
 	}
+	inst.problems = []
 	files_changed(mut inst)
 	if !is_playing(inst) {
 		show_other_app(mut inst, mut srv)
@@ -492,8 +592,12 @@ priv fn start_play<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + 
 	let play = try {
 		build_app<A, W>(inst.create, inst.root)?
 	} catch {
-		scene.Refused { problems } => fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) }
+		scene.Refused { problems } => {
+			inst.problems = problems.clone()
+			fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) }
+		}
 	}
+	inst.problems = []
 	inst.apps.push(move play)
 	inst.live = live
 	files_changed(mut inst)
