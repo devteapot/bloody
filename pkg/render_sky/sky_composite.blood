@@ -698,9 +698,13 @@ pub fn render.sky_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
 	out.push_u32_le(std.f32.to_bits(v))
 }
 
-pub fn render.sky_align_bpr(width: u32) -> u32 {
-	let raw = width * 4u32
-	((raw + 255u32) / 256u32) * 256u32
+pub fn render.sky_align_bpr(width: u32) -> u32 fails { gpu_api.Error } {
+	let raw = width.to_u64() * 4u64
+	let aligned = ((raw + 255u64) / 256u64) * 256u64
+	if aligned > 0xFFFF_FFFFu64 {
+		fail gpu_api.Error.BadState
+	}
+	aligned.to_u32()
 }
 
 pub fn render.sky_strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
@@ -735,8 +739,9 @@ pub fn render.sky_resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> a
 }
 
 pub fn render_sky.sky_pack_verts(verts: Vec<render_sky.ColorVert3D>) -> Vec<u8> {
-	let out = std.bytes.Bytes.with_capacity(verts.len() * 48u64)
-	for i in 0..verts.len() {
+	let n_verts = (verts.len() / 3u64) * 3u64
+	let out = std.bytes.Bytes.with_capacity(n_verts * 48u64)
+	for i in 0..n_verts {
 		let v = verts[i]
 		render.sky_push_f32_le(mut out, v.px); render.sky_push_f32_le(mut out, v.py); render.sky_push_f32_le(mut out, v.pz)
 		render.sky_push_f32_le(mut out, v.nx); render.sky_push_f32_le(mut out, v.ny); render.sky_push_f32_le(mut out, v.nz)
@@ -749,14 +754,17 @@ pub fn render_sky.sky_pack_verts(verts: Vec<render_sky.ColorVert3D>) -> Vec<u8> 
 @derive(Copy, std.Eq, std.Show)
 priv struct SkyTriKey {
 	pub tri_idx: u64
-	pub dist_sq_bits: i64
+	pub dist_sq_bits: u32
 }
 
 /// Sorts triangles back-to-front relative to `eye` so overlapping translucent and additive
 /// surfaces blend in exact painter's order even when depth writes are enabled.
 pub fn render_sky.sky_pack_verts_sorted(verts: Vec<render_sky.ColorVert3D>, eye: spatial.Vec3) -> Vec<u8> {
 	let n_tris = verts.len() / 3u64
-	if n_tris <= 1u64 {
+	if n_tris == 0u64 {
+		return []
+	}
+	if n_tris == 1u64 {
 		return render_sky.sky_pack_verts(verts)
 	}
 	let keys: Vec<SkyTriKey> = Vec.with_capacity<SkyTriKey>(n_tris)
@@ -767,7 +775,8 @@ pub fn render_sky.sky_pack_verts_sorted(verts: Vec<render_sky.ColorVert3D>, eye:
 		let cy = (v0.py + v1.py + v2.py) * 0.3333333f32 - eye.y
 		let cz = (v0.pz + v1.pz + v2.pz) * 0.3333333f32 - eye.z
 		let d2 = cx * cx + cy * cy + cz * cz
-		keys.push(SkyTriKey { tri_idx: ti, dist_sq_bits: (d2 * 1000.0f32).to_i64() })
+		let bits = if std.f32.is_nan(d2) || d2 < 0.0f32 { 0u32 } else { std.f32.to_bits(d2) }
+		keys.push(SkyTriKey { tri_idx: ti, dist_sq_bits: bits })
 	}
 	keys.sort_by { a, b =>
 		if a.dist_sq_bits > b.dist_sq_bits {
@@ -792,10 +801,35 @@ pub fn render_sky.sky_pack_verts_sorted(verts: Vec<render_sky.ColorVert3D>, eye:
 	std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn render_sky.sky_pack_dome_uniforms(sky: render_sky.SkyConfig, cam: render.Camera3D, aspect: f32) -> Vec<u8> {
-	let fwd = cam.target.sub(cam.eye).normalize()
-	let right = fwd.cross(cam.up).normalize()
+priv fn sky_camera_basis(cam: render.Camera3D) -> (spatial.Vec3, spatial.Vec3, spatial.Vec3) {
+	let diff = cam.target.sub(cam.eye)
+	let fwd = if diff.len_sq() > 1e-12f32 {
+		diff.normalize()
+	} else {
+		spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+	}
+	let up_in = if cam.up.len_sq() > 1e-12f32 {
+		cam.up.normalize()
+	} else {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+	let raw_right = fwd.cross(up_in)
+	let right = if raw_right.len_sq() > 1e-8f32 {
+		raw_right.normalize()
+	} else {
+		let alt_up = if std.f32.abs(fwd.z) < 0.9f32 {
+			spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+		} else {
+			spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		}
+		fwd.cross(alt_up).normalize()
+	}
 	let up = right.cross(fwd).normalize()
+	(fwd, right, up)
+}
+
+pub fn render_sky.sky_pack_dome_uniforms(sky: render_sky.SkyConfig, cam: render.Camera3D, aspect: f32) -> Vec<u8> {
+	let (fwd, right, up) = sky_camera_basis(cam)
 	let half_fov = cam.fov_y_rad * 0.5f32
 	let tan_y = std.f32.sin(half_fov) / std.f32.cos(half_fov)
 	let tan_x = tan_y * aspect
@@ -917,9 +951,9 @@ priv fn sky_encode_scene_into(
 	let op_bytes = render_sky.sky_pack_verts(scene.opaque.verts)
 	let tr_bytes = render_sky.sky_pack_verts_sorted(scene.translucent.verts, scene.camera.eye)
 	let ad_bytes = render_sky.sky_pack_verts_sorted(scene.additive.verts, scene.camera.eye)
-	let op_vcount = scene.opaque.verts.len().to_u32()
-	let tr_vcount = (scene.translucent.verts.len() / 3u64 * 3u64).to_u32()
-	let ad_vcount = (scene.additive.verts.len() / 3u64 * 3u64).to_u32()
+	let op_vcount = (op_bytes.len() / 48u64).to_u32()
+	let tr_vcount = (tr_bytes.len() / 48u64).to_u32()
+	let ad_vcount = (ad_bytes.len() / 48u64).to_u32()
 	let total_3d_bytes = op_bytes.len() + tr_bytes.len() + ad_bytes.len()
 	let vb3d_size = if total_3d_bytes > 0u64 { total_3d_bytes } else { 48u64 }
 
@@ -945,6 +979,10 @@ priv fn sky_encode_scene_into(
 
 	let run_tex_slot: Vec<u64> = []
 	let run_blend: Vec<gpu_api.BlendMode> = []
+	let run_sx: Vec<u32> = []
+	let run_sy: Vec<u32> = []
+	let run_sw: Vec<u32> = []
+	let run_sh: Vec<u32> = []
 	let run_first_v: Vec<u32> = []
 	let run_vcount: Vec<u32> = []
 
@@ -973,11 +1011,20 @@ priv fn sky_encode_scene_into(
 			cached_bg.push_linear(move bg)
 		}
 		let n_runs = run_tex_slot.len()
-		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_blend[n_runs - 1u64] == q.blend_mode {
+		let same_sc = n_runs > 0u64
+			&& run_sx[n_runs - 1u64] == q.scissor_x
+			&& run_sy[n_runs - 1u64] == q.scissor_y
+			&& run_sw[n_runs - 1u64] == q.scissor_w
+			&& run_sh[n_runs - 1u64] == q.scissor_h
+		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_blend[n_runs - 1u64] == q.blend_mode && same_sc {
 			run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
 		} else {
 			run_tex_slot.push(slot)
 			run_blend.push(q.blend_mode)
+			run_sx.push(q.scissor_x)
+			run_sy.push(q.scissor_y)
+			run_sw.push(q.scissor_w)
+			run_sh.push(q.scissor_h)
 			run_first_v.push((i * 6u64).to_u32())
 			run_vcount.push(6u32)
 		}
@@ -1053,8 +1100,34 @@ priv fn sky_encode_scene_into(
 			},
 		)
 		gpu_api.Gpu.set_vertex_buffer(mut pass_hud, 0u32, vbuf_2d, 0u64, vb2d_size)
+		let cur_sc_on = false
+		let cur_sx: u32 = 0u32
+		let cur_sy: u32 = 0u32
+		let cur_sw: u32 = 0u32
+		let cur_sh: u32 = 0u32
 		for r_i in 0..run_tex_slot.len() {
 			pipes_hud.bind(mut pass_hud, run_blend[r_i])
+			let sx = run_sx[r_i]
+			let sy = run_sy[r_i]
+			let sw = run_sw[r_i]
+			let sh = run_sh[r_i]
+			if sw > 0u32 && sh > 0u32 {
+				if !cur_sc_on || sx != cur_sx || sy != cur_sy || sw != cur_sw || sh != cur_sh {
+					let cx = if sx < width { sx } else { width }
+					let cy = if sy < height { sy } else { height }
+					let max_w = width - cx
+					let max_h = height - cy
+					let cw = if sw < max_w { sw } else { max_w }
+					let ch = if sh < max_h { sh } else { max_h }
+					gpu_api.Gpu.set_scissor(mut pass_hud, gpu_api.DeviceBox { x: cx, y: cy, width: cw, height: ch })
+					cur_sc_on = true
+					cur_sx = sx; cur_sy = sy; cur_sw = sw; cur_sh = sh
+				}
+			} else if cur_sc_on {
+				gpu_api.Gpu.set_scissor(mut pass_hud, gpu_api.DeviceBox { x: 0u32, y: 0u32, width: width, height: height })
+				cur_sc_on = false
+				cur_sx = 0u32; cur_sy = 0u32; cur_sw = 0u32; cur_sh = 0u32
+			}
 			let bg_ref = cached_bg[run_tex_slot[r_i]]
 			gpu_api.Gpu.set_render_bind_group(mut pass_hud, 0u32, bg_ref)
 			gpu_api.Gpu.draw(mut pass_hud, run_vcount[r_i], 1u32, run_first_v[r_i], 0u32)
@@ -1069,7 +1142,7 @@ priv fn sky_encode_scene_into(
 }
 
 pub fn render_sky.render_sky_scene_offscreen(scene: render_sky.SkyScene, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let bpr = render.sky_align_bpr(width)
+	let bpr = render.sky_align_bpr(width)?
 	let buf_size = bpr.to_u64() * height.to_u64()
 
 	let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
@@ -1119,18 +1192,24 @@ pub fn render_sky.render_sky_grid_offscreen(
 	for _ in 0..(width.to_u64() * height.to_u64()) {
 		out.push(24u8); out.push(22u8); out.push(36u8); out.push(255u8)
 	}
-	let gap: u32 = 2u32
-	let cell_w = (width - gap * (c + 1u32)) / c
-	let cell_h = (height - gap * (r + 1u32)) / r
+	let gap: u64 = 2u64
+	let pad_w = gap * (c.to_u64() + 1u64)
+	let pad_h = gap * (r.to_u64() + 1u64)
+	if width == 0u32 || height == 0u32 || width.to_u64() <= pad_w || height.to_u64() <= pad_h {
+		return out
+	}
+	let cell_w = ((width.to_u64() - pad_w) / c.to_u64()).to_u32()
+	let cell_h = ((height.to_u64() - pad_h) / r.to_u64()).to_u32()
 	if cell_w == 0u32 || cell_h == 0u32 { return out }
+	let gap_u32: u32 = 2u32
 
 	for idx in 0..scenes.len() {
 		let col = (idx.to_u32()) % c
 		let row = (idx.to_u32()) / c
 		if row >= r { break }
 		let panel = render_sky.render_sky_scene_offscreen(scenes[idx], cell_w, cell_h)?
-		let ox = gap + col * (cell_w + gap)
-		let oy = gap + row * (cell_h + gap)
+		let ox = gap_u32 + col * (cell_w + gap_u32)
+		let oy = gap_u32 + row * (cell_h + gap_u32)
 		for py in 0..cell_h {
 			let dst_row = ((oy + py).to_u64() * width.to_u64() + ox.to_u64()) * 4u64
 			let src_row = (py.to_u64() * cell_w.to_u64()) * 4u64

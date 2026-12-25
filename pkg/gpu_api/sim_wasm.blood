@@ -2,6 +2,17 @@ namespace gpu_api;
 
 pub const gpu_api.ISSUER_SIM: u64 = 0x5349_4D47_5055_0001u64
 pub const gpu_api.ISSUER_WASM: u64 = 0x5741_534D_5055_0002u64
+pub const gpu_api.SIM_MAX_TEXTURE_DIM: u32 = 8192u32
+pub const gpu_api.SIM_MAX_BUFFER_SIZE: u64 = 268435456u64
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.SimCopyOp {
+	pub src: u64
+	pub src_off: u64
+	pub dst: u64
+	pub dst_off: u64
+	pub len: u64
+}
 
 pub struct gpu_api.SimReadback {
 	pub data: Vec<u8>
@@ -18,6 +29,7 @@ pub struct gpu_api.GpuSimState {
 	pub bind_groups: Set<u64>
 	pub encoders: Set<u64>
 	pub cmds: Set<u64>
+	pub pending_copies: Map<u64, Vec<gpu_api.SimCopyOp>>
 	pub fences: Set<u64>
 	pub readbacks: Map<u64, gpu_api.SimReadback>
 	pub query_sets: Map<u64, Vec<u64>>
@@ -42,6 +54,7 @@ pub fn gpu_api.sim_state_new() -> u64 {
 		bind_groups: Set.new<u64>(),
 		encoders: Set.new<u64>(),
 		cmds: Set.new<u64>(),
+		pending_copies: Map.new<u64, Vec<gpu_api.SimCopyOp>>(),
 		fences: Set.new<u64>(),
 		readbacks: Map.new<u64, gpu_api.SimReadback>(),
 		query_sets: Map.new<u64, Vec<u64>>(),
@@ -123,6 +136,9 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 	}
 
 	fn create_buffer(desc: gpu_api.BufferDesc) -> gpu_api.Buffer fails { gpu_api.Error } {
+		if desc.size > gpu_api.SIM_MAX_BUFFER_SIZE {
+			fail gpu_api.Error.DeviceError("buffer size exceeds Gpu.Sim limit")
+		}
 		let (id, gen) = std.hot.with_box_mut<gpu_api.GpuSimState, (u64, u64)>(box_id) { mut st =>
 			let id = sim_alloc_id(mut st)
 			let buf: Vec<u8> = Vec.with_capacity<u8>(desc.size)
@@ -144,7 +160,7 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 		let p = gpu_api.buffer_parts(b)
 		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
 			if st.buffers.lookup(p.raw) is .Some(data) {
-				if offset + bytes.len() <= data.len() {
+				if offset <= data.len() && bytes.len() <= data.len() - offset {
 					for i in 0..bytes.len() {
 						data[offset + i] = bytes[i]
 					}
@@ -160,7 +176,10 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 	}
 
 	fn create_texture(desc: gpu_api.TextureDesc) -> gpu_api.Texture fails { gpu_api.Error } {
-		if desc.width == 0u32 || desc.height == 0u32 || desc.mip_levels == 0u32 || desc.sample_count == 0u32 {
+		if desc.width == 0u32 || desc.height == 0u32
+			|| desc.width > gpu_api.SIM_MAX_TEXTURE_DIM || desc.height > gpu_api.SIM_MAX_TEXTURE_DIM
+			|| desc.mip_levels == 0u32 || desc.sample_count == 0u32
+		{
 			fail gpu_api.Error.BadState
 		}
 		let (id, gen) = std.hot.with_box_mut<gpu_api.GpuSimState, (u64, u64)>(box_id) { mut st =>
@@ -171,7 +190,10 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 		gpu_api.make_texture(id, gpu_api.ISSUER_SIM, gen)
 	}
 	fn create_texture_array(desc: gpu_api.TextureArrayDesc) -> gpu_api.Texture fails { gpu_api.Error } {
-		if desc.width == 0u32 || desc.height == 0u32 || desc.array_layers == 0u32 || desc.mip_levels == 0u32 || desc.sample_count == 0u32 {
+		if desc.width == 0u32 || desc.height == 0u32
+			|| desc.width > gpu_api.SIM_MAX_TEXTURE_DIM || desc.height > gpu_api.SIM_MAX_TEXTURE_DIM
+			|| desc.array_layers == 0u32 || desc.mip_levels == 0u32 || desc.sample_count == 0u32
+		{
 			fail gpu_api.Error.BadState
 		}
 		if desc.dimension == .Cube && desc.array_layers != 6u32 {
@@ -338,21 +360,36 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 		}
 		gpu_api.make_encoder(id, gpu_api.ISSUER_SIM, gen)
 	}
-	fn copy_buffer(mut _e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, dst: gpu_api.Buffer, dst_off: u64, len: u64) {
+	fn copy_buffer(mut e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, dst: gpu_api.Buffer, dst_off: u64, len: u64) {
+		let ep = gpu_api.encoder_parts(e)
 		let sp = gpu_api.buffer_parts(src)
 		let dp = gpu_api.buffer_parts(dst)
 		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
 			if st.buffers.lookup(sp.raw) is .Some(sdata) {
 				if st.buffers.lookup(dp.raw) is .Some(ddata) {
-					if src_off + len <= sdata.len() && dst_off + len <= ddata.len() {
-						for i in 0..len {
-							ddata[dst_off + i] = sdata[src_off + i]
+					if src_off <= sdata.len() && len <= sdata.len() - src_off
+						&& dst_off <= ddata.len() && len <= ddata.len() - dst_off
+					{
+						let ops = match st.pending_copies.remove(ep.raw) {
+							.Some(v) => v,
+							.None => Vec.new<gpu_api.SimCopyOp>(),
 						}
-						st.buffers.insert(dp.raw, move ddata)
+						ops.push(gpu_api.SimCopyOp {
+							src: sp.raw,
+							src_off: src_off,
+							dst: dp.raw,
+							dst_off: dst_off,
+							len: len,
+						})
+						st.pending_copies.insert(ep.raw, move ops)
 					} else {
 						st.last_error = .Some(gpu_api.Error.BadState)
 					}
+				} else {
+					st.last_error = .Some(gpu_api.Error.BadState)
 				}
+			} else {
+				st.last_error = .Some(gpu_api.Error.BadState)
 			}
 			0u64
 		}
@@ -451,7 +488,7 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 		let bp = gpu_api.buffer_parts(indirect_buf)
 		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
 			if st.buffers.lookup(bp.raw) is .Some(data) {
-				if indirect_offset + 16u64 <= data.len() {
+				if indirect_offset <= data.len() && 16u64 <= data.len() - indirect_offset {
 					st.draw_calls += 1u64
 				} else {
 					st.last_error = .Some(gpu_api.Error.BadState)
@@ -466,7 +503,7 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 		let bp = gpu_api.buffer_parts(indirect_buf)
 		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, u64>(box_id) { mut st =>
 			if st.buffers.lookup(bp.raw) is .Some(data) {
-				if indirect_offset + 20u64 <= data.len() {
+				if indirect_offset <= data.len() && 20u64 <= data.len() - indirect_offset {
 					st.draw_calls += 1u64
 				} else {
 					st.last_error = .Some(gpu_api.Error.BadState)
@@ -506,12 +543,14 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 	fn discard_encoder(move e: gpu_api.Encoder) {
 		let p = gpu_api.take_encoder(move e)
 		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			let _ = st.pending_copies.remove(p.raw)
 			st.encoders.remove(p.raw)
 		}
 	}
 	fn discard_commands(move cmd: gpu_api.CommandBuffer) {
 		let p = gpu_api.take_command_buffer(move cmd)
 		let _ = std.hot.with_box_mut<gpu_api.GpuSimState, bool>(box_id) { mut st =>
+			let _ = st.pending_copies.remove(p.raw)
 			st.cmds.remove(p.raw)
 		}
 	}
@@ -520,15 +559,51 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 		let p = gpu_api.take_command_buffer(move cmd)
 		let res = std.hot.with_box_mut<gpu_api.GpuSimState, Result<(u64, u64), gpu_api.Error>>(box_id) { mut st =>
 			let _ = st.cmds.remove(p.raw)
+			let copies_opt = st.pending_copies.remove(p.raw)
 			let err_opt = st.last_error.clone()
 			if err_opt is .Some(err) {
 				st.last_error = .None
 				.Err(err)
 			} else {
-				let fid = sim_alloc_id(mut st)
-				let _ = st.fences.insert(fid)
-				st.submit_count += 1u64
-				.Ok((fid, st.device_gen))
+				let copy_err: Option<gpu_api.Error> = .None
+				if copies_opt is .Some(ops) {
+					for ci in 0..ops.len() {
+						let op = ops[ci]
+						if st.buffers.lookup(op.src) is .Some(sdata) {
+							if st.buffers.lookup(op.dst) is .Some(ddata) {
+								if op.src_off <= sdata.len() && op.len <= sdata.len() - op.src_off
+									&& op.dst_off <= ddata.len() && op.len <= ddata.len() - op.dst_off
+								{
+									let tmp: Vec<u8> = Vec.with_capacity<u8>(op.len)
+									for i in 0..op.len {
+										tmp.push(sdata[op.src_off + i])
+									}
+									for i in 0..op.len {
+										ddata[op.dst_off + i] = tmp[i]
+									}
+									st.buffers.insert(op.dst, move ddata)
+								} else {
+									copy_err = .Some(gpu_api.Error.BadState)
+									break
+								}
+							} else {
+								copy_err = .Some(gpu_api.Error.BadState)
+								break
+							}
+						} else {
+							copy_err = .Some(gpu_api.Error.BadState)
+							break
+						}
+					}
+				}
+				if copy_err is .Some(ce) {
+					.Err(ce)
+				} else {
+					let fid = sim_alloc_id(mut st)
+					let _ = st.fences.insert(fid)
+					st.submit_count += 1u64
+					.Ok((fid, st.device_gen))
+				}
 			}
 		}
 		match res {
@@ -549,26 +624,26 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 	}
 	fn request_readback(b: gpu_api.Buffer, offset: u64, len: u64) -> gpu_api.ReadbackTicket fails { gpu_api.Error } {
 		let p = gpu_api.buffer_parts(b)
-		let res = std.hot.with_box_mut<gpu_api.GpuSimState, Option<(u64, u64)>>(box_id) { mut st =>
+		let res = std.hot.with_box_mut<gpu_api.GpuSimState, Result<(u64, u64), gpu_api.Error>>(box_id) { mut st =>
 			if st.buffers.lookup(p.raw) is .Some(data) {
-				if offset + len <= data.len() {
+				if offset <= data.len() && len <= data.len() - offset {
 					let slice: Vec<u8> = Vec.with_capacity<u8>(len)
 					for i in 0..len {
 						slice.push(data[offset + i])
 					}
 					let tid = sim_alloc_id(mut st)
 					st.readbacks.insert(tid, gpu_api.SimReadback { data: slice })
-					.Some((tid, st.device_gen))
+					.Ok((tid, st.device_gen))
 				} else {
-					.None
+					.Err(gpu_api.Error.BadState)
 				}
 			} else {
-				.None
+				.Err(gpu_api.Error.InvalidHandle)
 			}
 		}
 		match res {
-			.Some((tid, gen)) => gpu_api.make_readback_ticket(tid, gpu_api.ISSUER_SIM, gen),
-			.None => fail gpu_api.Error.InvalidHandle,
+			.Ok((tid, gen)) => gpu_api.make_readback_ticket(tid, gpu_api.ISSUER_SIM, gen),
+			.Err(e) => fail e,
 		}
 	}
 	fn poll_readback(move ticket: gpu_api.ReadbackTicket, mut dst: [u8]) -> gpu_api.ReadbackPoll {
@@ -641,7 +716,10 @@ pub layer Gpu.Sim(box_id: u64): gpu_api.Gpu {
 				if st.buffers.lookup(dp.raw) is .Some(data) {
 					let start_q = first_query.to_u64()
 					let cnt = query_count.to_u64()
-					if start_q + cnt <= slots.len() && dst_offset + cnt * 8u64 <= data.len() {
+					let byte_len = cnt * 8u64
+					if start_q <= slots.len() && cnt <= slots.len() - start_q
+						&& dst_offset <= data.len() && byte_len <= data.len() - dst_offset
+					{
 						for i in 0..cnt {
 							let ts = slots[start_q + i]
 							let off = dst_offset + i * 8u64
@@ -678,6 +756,15 @@ pub struct gpu_api.WasmBindEntry {
 	pub size: u64
 }
 
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.WasmEncoderMark {
+	pub cmd_off: u64
+	pub draw_count: u64
+	pub active_rt: bool
+	pub cur_blend: u32
+	pub cur_tex: u32
+}
+
 pub struct gpu_api.WasmGpuState {
 	pub device_gen: u64
 	pub next_id: u64
@@ -689,6 +776,11 @@ pub struct gpu_api.WasmGpuState {
 	pub bg_textures: Map<u64, u32>
 	pub bg_builders: Map<u64, Vec<gpu_api.WasmBindEntry>>
 	pub rt_textures: Map<u64, (u32, u32)>
+	pub hinted_tex_ids: Set<u64>
+	pub auto_tex_ids: Set<u64>
+	pub encoder_marks: Map<u64, gpu_api.WasmEncoderMark>
+	pub cmd_marks: Map<u64, gpu_api.WasmEncoderMark>
+	pub last_error: Option<gpu_api.Error>
 	pub active_rt: bool
 	pub cur_blend: u32
 	pub cur_tex: u32
@@ -703,7 +795,7 @@ priv fn wasm_state_make(unified: bool) -> u64 {
 	let st = gpu_api.WasmGpuState {
 		device_gen: 1u64,
 		next_id: 1u64,
-		next_tex_id: 1000u64,
+		next_tex_id: 65536u64,
 		cmd_buf: std.bytes.Bytes.with_capacity(4096u64),
 		frame_count: 0u64,
 		draw_count: 0u64,
@@ -711,6 +803,11 @@ priv fn wasm_state_make(unified: bool) -> u64 {
 		bg_textures: Map.new<u64, u32>(),
 		bg_builders: Map.new<u64, Vec<gpu_api.WasmBindEntry>>(),
 		rt_textures: Map.new<u64, (u32, u32)>(),
+		hinted_tex_ids: Set.new<u64>(),
+		auto_tex_ids: Set.new<u64>(),
+		encoder_marks: Map.new<u64, gpu_api.WasmEncoderMark>(),
+		cmd_marks: Map.new<u64, gpu_api.WasmEncoderMark>(),
+		last_error: .None,
 		active_rt: false,
 		cur_blend: 0xFFFF_FFFFu32,
 		cur_tex: 0xFFFF_FFFFu32,
@@ -721,6 +818,32 @@ priv fn wasm_state_make(unified: bool) -> u64 {
 		swapchain_fmt: .Bgra8Unorm,
 	}
 	std.hot.box_new<gpu_api.WasmGpuState>(move st)
+}
+
+priv fn wasm_truncate_cmd_buf(mut st: gpu_api.WasmGpuState, new_len: u64) {
+	let cur_len = st.cmd_buf.len()
+	if new_len >= cur_len {
+		return ()
+	}
+	let cap = if new_len > 4096u64 { new_len } else { 4096u64 }
+	let kept = std.bytes.Bytes.with_capacity(cap)
+	if new_len > 0u64 {
+		let view = st.cmd_buf.view_of()
+		for i in 0u64..new_len {
+			kept.push_byte(view[i])
+		}
+	}
+	st.cmd_buf = kept
+}
+
+priv fn wasm_alloc_auto_tex_id(mut st: gpu_api.WasmGpuState) -> u64 {
+	while st.hinted_tex_ids.contains(st.next_tex_id) || st.auto_tex_ids.contains(st.next_tex_id) {
+		st.next_tex_id += 1u64
+	}
+	let id = st.next_tex_id
+	st.next_tex_id += 1u64
+	let _ = st.auto_tex_ids.insert(id)
+	id
 }
 
 pub fn gpu_api.wasm_state_new() -> u64 {
@@ -741,6 +864,8 @@ pub fn gpu_api.wasm_state_set_unified(box_id: u64, on: bool) {
 pub fn gpu_api.wasm_state_begin_frame(box_id: u64) {
 	let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
 		st.cmd_buf.clear()
+		st.encoder_marks.clear()
+		st.cmd_marks.clear()
 		st.active_rt = false
 		st.cur_blend = 0xFFFF_FFFFu32
 		st.cur_tex = 0xFFFF_FFFFu32
@@ -906,7 +1031,13 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 			}
 		}
 	}
-	fn poll_error() -> Option<gpu_api.Error> { .None }
+	fn poll_error() -> Option<gpu_api.Error> {
+		std.hot.with_box_mut<gpu_api.WasmGpuState, Option<gpu_api.Error>>(box_id) { mut st =>
+			let err = st.last_error.clone()
+			st.last_error = .None
+			err
+		}
+	}
 	fn configure_swapchain(desc: gpu_api.SwapchainDesc) fails { gpu_api.Error } {
 		if desc.width == 0u32 || desc.height == 0u32 {
 			fail gpu_api.Error.BadState
@@ -952,6 +1083,10 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 	fn write_buffer(mut b: gpu_api.Buffer, offset: u64, bytes: [u8]) {
 		let p = gpu_api.buffer_parts(b)
 		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			if offset > 0xFFFF_FFFFu64 || bytes.len() > 0xFFFF_FFFFu64 - 12u64 {
+				st.last_error = .Some(gpu_api.Error.BadState)
+				return st.cmd_buf.len()
+			}
 			let payload_len = (12u64 + bytes.len()).to_u32()
 			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_WRITE_BUF)
 			st.cmd_buf.push_u32_le(payload_len)
@@ -966,13 +1101,16 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 		if desc.width == 0u32 || desc.height == 0u32 || desc.mip_levels == 0u32 || desc.sample_count == 0u32 {
 			fail gpu_api.Error.BadState
 		}
-		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+		let id_res = std.hot.with_box_mut<gpu_api.WasmGpuState, Result<u64, gpu_api.Error>>(box_id) { mut st =>
 			let i = if desc.slot_hint != 0u32 {
-				desc.slot_hint.to_u64()
+				let hint = desc.slot_hint.to_u64()
+				if st.auto_tex_ids.contains(hint) {
+					return .Err(gpu_api.Error.BadState)
+				}
+				let _ = st.hinted_tex_ids.insert(hint)
+				hint
 			} else {
-				let n = st.next_tex_id
-				st.next_tex_id += 1u64
-				n
+				wasm_alloc_auto_tex_id(mut st)
 			}
 			if st.unified_abi {
 				st.cmd_buf.push_u32_le(gpu_api.WASM_OP_CREATE_TEXTURE_FULL)
@@ -993,9 +1131,12 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 				st.cmd_buf.push_u32_le(desc.width)
 				st.cmd_buf.push_u32_le(desc.height)
 			}
-			i
+			.Ok(i)
 		}
-		gpu_api.make_texture(id, gpu_api.ISSUER_WASM, 1u64)
+		match id_res {
+			.Ok(id) => gpu_api.make_texture(id, gpu_api.ISSUER_WASM, 1u64),
+			.Err(e) => fail e,
+		}
 	}
 	fn create_texture_array(desc: gpu_api.TextureArrayDesc) -> gpu_api.Texture fails { gpu_api.Error } {
 		if desc.width == 0u32 || desc.height == 0u32 || desc.array_layers == 0u32 || desc.mip_levels == 0u32 || desc.sample_count == 0u32 {
@@ -1005,8 +1146,7 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 			fail gpu_api.Error.BadState
 		}
 		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
-			let i = st.next_tex_id
-			st.next_tex_id += 1u64
+			let i = wasm_alloc_auto_tex_id(mut st)
 			if st.unified_abi {
 				st.cmd_buf.push_u32_le(gpu_api.WASM_OP_CREATE_TEXTURE_ARRAY)
 				st.cmd_buf.push_u32_le(40u32)
@@ -1027,6 +1167,7 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 	fn destroy_texture(move t: gpu_api.Texture) {
 		let p = gpu_api.take_texture(move t)
 		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, bool>(box_id) { mut st =>
+			let _ = st.auto_tex_ids.remove(p.raw)
 			let removed = st.rt_textures.remove(p.raw).is_some()
 			if st.unified_abi {
 				st.cmd_buf.push_u32_le(gpu_api.WASM_OP_DESTROY_TEXTURE)
@@ -1444,7 +1585,24 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 		}
 	}
 
-	fn begin_encoder() -> gpu_api.Encoder { gpu_api.make_encoder(1u64, gpu_api.ISSUER_WASM, 1u64) }
+	fn begin_encoder() -> gpu_api.Encoder {
+		let id = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			let i = st.next_id
+			st.next_id += 1u64
+			st.encoder_marks.insert(
+				i,
+				gpu_api.WasmEncoderMark {
+					cmd_off: st.cmd_buf.len(),
+					draw_count: st.draw_count,
+					active_rt: st.active_rt,
+					cur_blend: st.cur_blend,
+					cur_tex: st.cur_tex,
+				},
+			)
+			i
+		}
+		gpu_api.make_encoder(id, gpu_api.ISSUER_WASM, 1u64)
+	}
 	fn copy_buffer(mut _e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, dst: gpu_api.Buffer, dst_off: u64, len: u64) {
 		let sp = gpu_api.buffer_parts(src)
 		let dp = gpu_api.buffer_parts(dst)
@@ -1461,8 +1619,18 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 			st.cmd_buf.len()
 		}
 	}
-	fn copy_buf_to_tex(mut _e: gpu_api.Encoder, _src: gpu_api.Buffer, _src_off: u64, _layout: gpu_api.RowLayout, _dst: gpu_api.Texture) {}
-	fn copy_tex_to_buf(mut _e: gpu_api.Encoder, _src: gpu_api.Texture, _dst: gpu_api.Buffer, _layout: gpu_api.RowLayout) {}
+	fn copy_buf_to_tex(mut _e: gpu_api.Encoder, _src: gpu_api.Buffer, _src_off: u64, _layout: gpu_api.RowLayout, _dst: gpu_api.Texture) {
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			st.last_error = .Some(gpu_api.Error.DeviceError("copy_buf_to_tex is unsupported on Gpu.Wasm"))
+			0u64
+		}
+	}
+	fn copy_tex_to_buf(mut _e: gpu_api.Encoder, _src: gpu_api.Texture, _dst: gpu_api.Buffer, _layout: gpu_api.RowLayout) {
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			st.last_error = .Some(gpu_api.Error.DeviceError("copy_tex_to_buf is unsupported on Gpu.Wasm"))
+			0u64
+		}
+	}
 
 	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass {
 		let p = gpu_api.take_encoder(move e)
@@ -1504,7 +1672,7 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 				st.cur_blend = 0xFFFF_FFFFu32
 				st.cur_tex = 0xFFFF_FFFFu32
 				st.cmd_buf.push_u32_le(gpu_api.WASM_OP_BEGIN_RT)
-				st.cmd_buf.push_u32_le(28u32)
+				st.cmd_buf.push_u32_le(32u32)
 				st.cmd_buf.push_u32_le(tp.raw.to_u32())
 				st.cmd_buf.push_u32_le(rt_w)
 				st.cmd_buf.push_u32_le(rt_h)
@@ -1512,6 +1680,7 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.g))
 				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.b))
 				st.cmd_buf.push_u32_le(std.f32.to_bits(desc.clear.a))
+				st.cmd_buf.push_u32_le(wasm_load_op_code(desc.load))
 			} else if desc.load == gpu_api.LoadOp.Clear {
 				st.active_rt = false
 				st.cur_blend = 0xFFFF_FFFFu32
@@ -1570,8 +1739,13 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 	fn begin_render_mrt(move e: gpu_api.Encoder, desc: gpu_api.MrtPassDesc) -> gpu_api.RenderPass {
 		let p = gpu_api.take_encoder(move e)
 		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			let target_count = desc.color_targets.len()
+			if target_count == 0u64 || target_count > 4u64 {
+				st.last_error = .Some(gpu_api.Error.BadState)
+				return st.cmd_buf.len()
+			}
 			if st.unified_abi {
-				let count = if desc.color_targets.len() > 4u64 { 4u64 } else { desc.color_targets.len() }
+				let count = target_count
 				let has_depth: u32 = 0u32
 				let depth_tex_id: u32 = 0u32
 				let depth_load: u32 = 0u32
@@ -1829,22 +2003,65 @@ pub layer Gpu.Wasm(box_id: u64): gpu_api.Gpu {
 		gpu_api.make_encoder(parts.raw, parts.issuer, parts.device_gen)
 	}
 
-	fn finish(move e: gpu_api.Encoder) -> gpu_api.CommandBuffer { let p = gpu_api.take_encoder(move e); gpu_api.make_command_buffer(p.raw, p.issuer, p.device_gen) }
-	fn discard_encoder(move e: gpu_api.Encoder) { let _ = gpu_api.take_encoder(move e) }
-	fn discard_commands(move cmd: gpu_api.CommandBuffer) { let _ = gpu_api.take_command_buffer(move cmd) }
-	fn submit(move cmd: gpu_api.CommandBuffer) -> gpu_api.Fence fails { gpu_api.Error } {
-		let _ = gpu_api.take_command_buffer(move cmd)
+	fn finish(move e: gpu_api.Encoder) -> gpu_api.CommandBuffer {
+		let p = gpu_api.take_encoder(move e)
 		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
-			st.cmd_buf.push_u32_le(gpu_api.WASM_OP_SUBMIT)
-			st.cmd_buf.push_u32_le(0u32)
+			if st.encoder_marks.remove(p.raw) is .Some(mark) {
+				st.cmd_marks.insert(p.raw, mark)
+			}
+			0u64
+		}
+		gpu_api.make_command_buffer(p.raw, p.issuer, p.device_gen)
+	}
+	fn discard_encoder(move e: gpu_api.Encoder) {
+		let p = gpu_api.take_encoder(move e)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			if st.encoder_marks.remove(p.raw) is .Some(mark) {
+				wasm_truncate_cmd_buf(mut st, mark.cmd_off)
+				st.draw_count = mark.draw_count
+				st.active_rt = mark.active_rt
+				st.cur_blend = mark.cur_blend
+				st.cur_tex = mark.cur_tex
+			}
 			st.cmd_buf.len()
+		}
+	}
+	fn discard_commands(move cmd: gpu_api.CommandBuffer) {
+		let p = gpu_api.take_command_buffer(move cmd)
+		let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+			if st.cmd_marks.remove(p.raw) is .Some(mark) {
+				wasm_truncate_cmd_buf(mut st, mark.cmd_off)
+				st.draw_count = mark.draw_count
+				st.active_rt = mark.active_rt
+				st.cur_blend = mark.cur_blend
+				st.cur_tex = mark.cur_tex
+			}
+			st.cmd_buf.len()
+		}
+	}
+	fn submit(move cmd: gpu_api.CommandBuffer) -> gpu_api.Fence fails { gpu_api.Error } {
+		let p = gpu_api.take_command_buffer(move cmd)
+		let err_opt = std.hot.with_box_mut<gpu_api.WasmGpuState, Option<gpu_api.Error>>(box_id) { mut st =>
+			let _ = st.cmd_marks.remove(p.raw)
+			let e = st.last_error.clone()
+			if e.is_some() {
+				st.last_error = .None
+				e
+			} else {
+				st.cmd_buf.push_u32_le(gpu_api.WASM_OP_SUBMIT)
+				st.cmd_buf.push_u32_le(0u32)
+				.None
+			}
+		}
+		if err_opt is .Some(err) {
+			fail err
 		}
 		gpu_api.make_fence(1u64, gpu_api.ISSUER_WASM, 1u64)
 	}
 	fn poll_fence(_fence: gpu_api.Fence) -> gpu_api.FenceState { .Signaled }
 	fn release_fence(move fence: gpu_api.Fence) { let _ = gpu_api.take_fence(move fence) }
 	fn request_readback(_b: gpu_api.Buffer, _offset: u64, _len: u64) -> gpu_api.ReadbackTicket fails { gpu_api.Error } {
-		gpu_api.make_readback_ticket(1u64, gpu_api.ISSUER_WASM, 1u64)
+		fail gpu_api.Error.DeviceError("request_readback is unsupported on Gpu.Wasm")
 	}
 	fn poll_readback(move ticket: gpu_api.ReadbackTicket, mut _dst: [u8]) -> gpu_api.ReadbackPoll {
 		let _ = gpu_api.take_readback_ticket(move ticket)
@@ -2895,4 +3112,319 @@ test "gpu sim and wasm validate compressed formats, write_texture_mip, MRT up to
 		0u64
 	}
 	assert(saw_mip && saw_pipe_mrt && saw_pass_mrt && saw_ts_create && saw_ts_write && saw_ts_resolve && saw_ts_destroy)
+}
+
+test "gpu wasm reports unsupported texture copy and readback errors (S4-37)" {
+	let wasm_id = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(wasm_id)
+	gpu_api.wasm_state_begin_frame(wasm_id)
+	provide { gpu_api.Gpu.Wasm(wasm_id) } {
+		let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_COPY_SRC | gpu_api.TEX_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move tex)
+		let buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+			size: 1024u64, usage: gpu_api.BUF_COPY_DST | gpu_api.BUF_COPY_SRC | gpu_api.BUF_MAP_READ,
+		})?
+		defer gpu_api.Gpu.destroy_buffer(move buf)
+
+		let enc = gpu_api.Gpu.begin_encoder()
+		gpu_api.Gpu.copy_tex_to_buf(mut enc, tex, buf, gpu_api.RowLayout { offset: 0u64, bytes_per_row: 256u32, rows_per_image: 4u32 })
+		assert(gpu_api.Gpu.poll_error().is_some())
+		gpu_api.Gpu.copy_buf_to_tex(mut enc, buf, 0u64, gpu_api.RowLayout { offset: 0u64, bytes_per_row: 256u32, rows_per_image: 4u32 }, tex)
+		let cmd = gpu_api.Gpu.finish(move enc)
+		let submit_failed = try {
+			let f = gpu_api.Gpu.submit(move cmd)?
+			gpu_api.Gpu.release_fence(move f)
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			_ => ?,
+		}
+		assert(submit_failed)
+
+		let rb_failed = try {
+			let tk = gpu_api.Gpu.request_readback(buf, 0u64, 16u64)?
+			gpu_api.Gpu.discard_readback(move tk)
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			_ => ?,
+		}
+		assert(rb_failed)
+	}
+}
+
+test "gpu wasm discard_encoder and discard_commands truncate recorded stream bytes (S4-38)" {
+	let wasm_id = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(wasm_id)
+	gpu_api.wasm_state_begin_frame(wasm_id)
+	provide { gpu_api.Gpu.Wasm(wasm_id) } {
+		let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 8u32, height: 8u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move tex)
+		let len_before = gpu_api.wasm_state_cmd_len(wasm_id)
+
+		// Record a pass and discard the encoder: bytes must rewind cleanly
+		let enc = gpu_api.Gpu.begin_encoder()
+		let pass = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc {
+				color: tex.target(),
+				clear: gpu_api.ClearColor { r: 1.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+		gpu_api.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)
+		let enc2 = gpu_api.Gpu.end_render(move pass)
+		assert(gpu_api.wasm_state_cmd_len(wasm_id) > len_before)
+		gpu_api.Gpu.discard_encoder(move enc2)
+		assert(gpu_api.wasm_state_cmd_len(wasm_id) == len_before)
+
+		// Record a pass, finish, then discard_commands: bytes must rewind cleanly
+		let enc3 = gpu_api.Gpu.begin_encoder()
+		let pass3 = gpu_api.Gpu.begin_render(
+			move enc3,
+			gpu_api.RenderPassDesc {
+				color: tex.target(),
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 1.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+		gpu_api.Gpu.draw(mut pass3, 3u32, 1u32, 0u32, 0u32)
+		let enc4 = gpu_api.Gpu.end_render(move pass3)
+		let cmd = gpu_api.Gpu.finish(move enc4)
+		assert(gpu_api.wasm_state_cmd_len(wasm_id) > len_before)
+		gpu_api.Gpu.discard_commands(move cmd)
+		assert(gpu_api.wasm_state_cmd_len(wasm_id) == len_before)
+
+		// Submit an empty encoder: stream should have only the SUBMIT record added
+		let enc5 = gpu_api.Gpu.begin_encoder()
+		let cmd5 = gpu_api.Gpu.finish(move enc5)
+		let fence = gpu_api.Gpu.submit(move cmd5)?
+		gpu_api.Gpu.release_fence(move fence)
+		assert(gpu_api.wasm_state_cmd_len(wasm_id) == len_before + 8u32)
+	}
+}
+
+test "gpu sim defers copy_buffer until submit and discards on discard_encoder (S4-39, S4-44)" {
+	let sim_id = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_id)
+	provide { gpu_api.Gpu.Sim(sim_id) } {
+		let src = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 4u64, usage: gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move src)
+		let dst = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 4u64, usage: gpu_api.BUF_COPY_DST | gpu_api.BUF_MAP_READ })?
+		defer gpu_api.Gpu.destroy_buffer(move dst)
+		gpu_api.Gpu.write_buffer(mut src, 0u64, [7u8, 7u8, 7u8, 7u8])
+
+		// Record a copy and discard encoder: dst must remain zeros
+		let enc1 = gpu_api.Gpu.begin_encoder()
+		gpu_api.Gpu.copy_buffer(mut enc1, src, 0u64, dst, 0u64, 4u64)
+		gpu_api.Gpu.discard_encoder(move enc1)
+
+		let tk1 = gpu_api.Gpu.request_readback(dst, 0u64, 4u64)?
+		let out1: Vec<u8> = [9u8, 9u8, 9u8, 9u8]
+		let pl1 = gpu_api.Gpu.poll_readback(move tk1, mut out1.items.slice_mut(0u64, 4u64))
+		let _ = gpu_api.readback_finish(move pl1)
+		assert(out1[0] == 0u8 && out1[3] == 0u8)
+
+		// Record a copy and submit: dst must now contain [7,7,7,7]
+		let enc2 = gpu_api.Gpu.begin_encoder()
+		gpu_api.Gpu.copy_buffer(mut enc2, src, 0u64, dst, 0u64, 4u64)
+		let cmd2 = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd2)?
+		gpu_api.Gpu.release_fence(move fence)
+
+		let tk2 = gpu_api.Gpu.request_readback(dst, 0u64, 4u64)?
+		let out2: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+		let pl2 = gpu_api.Gpu.poll_readback(move tk2, mut out2.items.slice_mut(0u64, 4u64))
+		let _ = gpu_api.readback_finish(move pl2)
+		assert(out2[0] == 7u8 && out2[3] == 7u8)
+
+		// S4-44: unknown buffer handle in copy_buffer sets BadState
+		let bogus = gpu_api.make_buffer(999999u64, gpu_api.ISSUER_SIM, 1u64)
+		let enc3 = gpu_api.Gpu.begin_encoder()
+		gpu_api.Gpu.copy_buffer(mut enc3, src, 0u64, bogus, 0u64, 4u64)
+		gpu_api.Gpu.discard_encoder(move enc3)
+		let _ = gpu_api.take_buffer(move bogus)
+		assert(gpu_api.Gpu.poll_error() == .Some(gpu_api.Error.BadState))
+	}
+}
+
+test "gpu sim range checks do not overflow on huge offsets (S4-40)" {
+	let sim_id = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_id)
+	provide { gpu_api.Gpu.Sim(sim_id) } {
+		let a = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST | gpu_api.BUF_INDIRECT | gpu_api.BUF_MAP_READ })?
+		defer gpu_api.Gpu.destroy_buffer(move a)
+		let b = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_COPY_DST | gpu_api.BUF_QUERY_RESOLVE })?
+		defer gpu_api.Gpu.destroy_buffer(move b)
+		let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT })?
+		defer gpu_api.Gpu.destroy_texture(move tex)
+		let qset = gpu_api.Gpu.create_timestamp_query_set(2u32)?
+		defer gpu_api.Gpu.destroy_timestamp_query_set(move qset)
+
+		let huge: u64 = 0xFFFF_FFFF_FFFF_FFF8u64
+
+		gpu_api.Gpu.write_buffer(mut a, huge, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8])
+		assert(gpu_api.Gpu.poll_error() == .Some(gpu_api.Error.BadState))
+
+		let enc = gpu_api.Gpu.begin_encoder()
+		gpu_api.Gpu.copy_buffer(mut enc, a, huge, b, 0u64, 16u64)
+		assert(gpu_api.Gpu.poll_error() == .Some(gpu_api.Error.BadState))
+		gpu_api.Gpu.resolve_timestamps(mut enc, qset, 0u32, 2u32, b, huge)
+		assert(gpu_api.Gpu.poll_error() == .Some(gpu_api.Error.BadState))
+		let pass = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc {
+				color: tex.target(),
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+		gpu_api.Gpu.draw_indirect(mut pass, a, huge)
+		assert(gpu_api.Gpu.poll_error() == .Some(gpu_api.Error.BadState))
+		gpu_api.Gpu.draw_indexed_indirect(mut pass, a, huge)
+		assert(gpu_api.Gpu.poll_error() == .Some(gpu_api.Error.BadState))
+		let enc2 = gpu_api.Gpu.end_render(move pass)
+		gpu_api.Gpu.discard_encoder(move enc2)
+
+		let rb_err = try {
+			let tk = gpu_api.Gpu.request_readback(a, huge, 16u64)?
+			gpu_api.Gpu.discard_readback(move tk)
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			_ => ?,
+		}
+		assert(rb_err)
+	}
+}
+
+test "gpu wasm validates write_buffer offset, texture slot hint collisions, legacy BEGIN_RT LoadOp, and MRT counts (S4-41, S4-42, S4-43, S4-45)" {
+	// S4-41, S4-42, S4-45 on unified Wasm
+	let wasm_id = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(wasm_id)
+	gpu_api.wasm_state_begin_frame(wasm_id)
+	provide { gpu_api.Gpu.Wasm(wasm_id) } {
+		let buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move buf)
+		let before_write = gpu_api.wasm_state_cmd_len(wasm_id)
+		gpu_api.Gpu.write_buffer(mut buf, 0x1_0000_0004u64, [1u8, 2u8, 3u8, 4u8])
+		assert(gpu_api.Gpu.poll_error() == .Some(gpu_api.Error.BadState))
+		assert(gpu_api.wasm_state_cmd_len(wasm_id) == before_write)
+
+		// S4-42: slot_hint 1000 must never collide with automatic texture ids
+		let t_hint = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED, slot_hint: 1000u32,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move t_hint)
+		let t_auto = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move t_auto)
+		assert(t_hint.id() == 1000u32)
+		assert(t_auto.id() != t_hint.id())
+
+		// S4-45: 0 and 5 MRT color targets set BadState and emit no MRT pass opcode
+		let len_pre_mrt = gpu_api.wasm_state_cmd_len(wasm_id)
+		let enc0 = gpu_api.Gpu.begin_encoder()
+		let p0 = gpu_api.Gpu.begin_render_mrt(move enc0, gpu_api.MrtPassDesc { color_targets: [] })
+		assert(gpu_api.Gpu.poll_error() == .Some(gpu_api.Error.BadState))
+		let enc0_end = gpu_api.Gpu.end_render(move p0)
+		gpu_api.Gpu.discard_encoder(move enc0_end)
+		assert(gpu_api.wasm_state_cmd_len(wasm_id) == len_pre_mrt)
+
+		let enc5 = gpu_api.Gpu.begin_encoder()
+		let p5 = gpu_api.Gpu.begin_render_mrt(
+			move enc5,
+			gpu_api.MrtPassDesc {
+				color_targets: [t_auto.target(), t_auto.target(), t_auto.target(), t_auto.target(), t_auto.target()],
+			},
+		)
+		assert(gpu_api.Gpu.poll_error() == .Some(gpu_api.Error.BadState))
+		let enc5_end = gpu_api.Gpu.end_render(move p5)
+		gpu_api.Gpu.discard_encoder(move enc5_end)
+		assert(gpu_api.wasm_state_cmd_len(wasm_id) == len_pre_mrt)
+	}
+
+	// S4-43: Legacy Wasm BEGIN_RT encodes LoadOp distinctly (0 = Clear, 1 = Load)
+	let leg_id = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(leg_id)
+	gpu_api.wasm_state_begin_frame(leg_id)
+	provide { gpu_api.Gpu.Wasm(leg_id) } {
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		let enc = gpu_api.Gpu.begin_encoder()
+		let p_clear = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc {
+				color: rt.target(),
+				load: .Clear,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+		let enc2 = gpu_api.Gpu.end_render(move p_clear)
+		let p_load = gpu_api.Gpu.begin_render(
+			move enc2,
+			gpu_api.RenderPassDesc {
+				color: rt.target(),
+				load: .Load,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			},
+		)
+		let enc3 = gpu_api.Gpu.end_render(move p_load)
+		let cmd = gpu_api.Gpu.finish(move enc3)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+	}
+	let load_ops: Vec<u32> = []
+	let _ = std.hot.with_box<gpu_api.WasmGpuState, u64>(leg_id) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let off: u64 = 0u64
+		while off + 8u64 <= bytes.len() {
+			let op = read_u32_le(bytes, off)
+			let plen = read_u32_le(bytes, off + 4u64).to_u64()
+			off += 8u64
+			if op == gpu_api.WASM_OP_BEGIN_RT {
+				assert(plen == 32u64)
+				load_ops.push(read_u32_le(bytes, off + 28u64))
+			}
+			off += plen
+		}
+		assert(off == bytes.len())
+		0u64
+	}
+	assert(load_ops == [0u32, 1u32])
+}
+
+test "gpu sim enforces texture dimension and buffer size limits (S4-46)" {
+	let sim_id = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_id)
+	provide { gpu_api.Gpu.Sim(sim_id) } {
+		let tex_err = try {
+			let t = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 8193u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+			})?
+			gpu_api.Gpu.destroy_texture(move t)
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			_ => ?,
+		}
+		assert(tex_err)
+
+		let buf_err = try {
+			let b = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 0x4000_0000_0000_0000u64, usage: gpu_api.BUF_STORAGE,
+			})?
+			gpu_api.Gpu.destroy_buffer(move b)
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			_ => ?,
+		}
+		assert(buf_err)
+	}
 }
