@@ -1,5 +1,3 @@
-"""Run from the repository root after building target/modeler_native."""
-
 import base64
 import json
 import math
@@ -189,7 +187,6 @@ class AuthoringTests(unittest.TestCase):
                 axis = sdk._v_cross(bone, tuple((1 if side[0] == "+" else -1) * float(side[1] == a) for a in "xyz"))
                 axis = sdk._v_norm(axis)
                 for angle, allowed in ((limit - 0.5, True), (limit + 0.5, False)):
-                    # Read the YXZ angles from the matrix of a turn around `axis`.
                     c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
                     x, y, z = axis
                     turn = [math.degrees(v) for v in (
@@ -387,7 +384,6 @@ class AuthoringTests(unittest.TestCase):
 @unittest.skipUnless(np, "run with: uv run --with numpy")
 class FieldAndPaintTests(unittest.TestCase):
     def assert_closed(self, vertices, faces):
-        """Every directed edge has one opposite, and the faces around each vertex form one fan."""
         size = len(vertices)
         ahead = np.concatenate([(f * size + np.roll(f, -1, axis=1)).ravel() for f in faces])
         back = np.concatenate([(np.roll(f, -1, axis=1) * size + f).ravel() for f in faces])
@@ -426,7 +422,6 @@ class FieldAndPaintTests(unittest.TestCase):
         self.assertGreater(coarse[0], 0.6)
         self.assertLess(fine[0], 0.3)
         self.assertLess(fine[1], 5 * coarse[1])
-        # Cells away from the groove stay whole.
         away = [np.sum(np.abs(r[2][:, 1]) > 12) for r in (coarse, fine)]
         self.assertEqual(*away)
 
@@ -493,7 +488,6 @@ class FieldAndPaintTests(unittest.TestCase):
                         points = np.array([[p[k] for k in "xyz"] for p in geometry["positions"]])
                         faces = [[f for f in geometry["faces"] if len(f) == n] for n in (4, 3)]
                         self.assert_closed(points, [np.array(f, dtype=np.int64).reshape(-1, n) for f, n in zip(faces, (4, 3))])
-                        # Every face above the bottom looks up or sideways.
                         for face in geometry["faces"]:
                             a, b, c, d = (points[i] for i in (face + face[-1:])[:4])
                             if max(a[2], b[2], c[2]) > 0.01:
@@ -532,7 +526,6 @@ class FieldAndPaintTests(unittest.TestCase):
         m.pose("far", {"Head": {"offset": (0, 25, 0)}})
         result = m.validate()
         self.assertTrue(result["ok"], result)
-        # The tube starts and ends at the centres of the collars, which the engine places.
         path = [[p[k] for k in "xyz"] for p in hose._data["geometry"]["path"]]
         for collar, end in (("FeedStartCollar.L", path[0]), ("FeedEndCollar.L", path[-1])):
             corners = np.array(m.node(collar).vertices())
@@ -564,7 +557,6 @@ class FieldAndPaintTests(unittest.TestCase):
         for name, fn in shapes.items():
             with self.subTest(name):
                 vertices, *faces = sdk._mesh_field(fn, (-48,) * 3, (48,) * 3, 3, name, 1)
-                # Sampling every point must find the same number of crossings.
                 inside = np.pad((fn(points) < 0).reshape(33, 33, 33), 1)
                 self.assertEqual(len(faces[0]), sum(np.count_nonzero(np.diff(inside, axis=a)) for a in range(3)))
                 self.assertEqual(len(faces[1]), 0)
@@ -577,7 +569,6 @@ class FieldAndPaintTests(unittest.TestCase):
         m.joint("A", kind="fixed").joint("B", (0, 100, 0))
         m.rig(root="A")
         skin = m.material("skin")
-        # Two strips lie 1 unit apart but share no edge.
         points = [(x, 10 * i, z) for z in (0, 1) for i in range(11) for x in (0, 10)]
         faces = [[k + 2 * i, k + 2 * i + 1, k + 2 * i + 3, k + 2 * i + 2] for k in (0, 22) for i in range(10)]
         strips = m.mesh("Strips", points, faces, skin)
@@ -606,7 +597,7 @@ class FieldAndPaintTests(unittest.TestCase):
         def stripes(s):
             return np.stack([np.sin(s.pos[:, 0]) / 2 + 0.5, sdk.value_noise(s.pos, 9), s.shade], axis=1)
 
-        def height(s):  # Depends on all points at once.
+        def height(s):
             y = s.pos[:, 1]
             return np.repeat(((y - y.min()) / (y.max() - y.min()))[:, None], 3, axis=1)
 
@@ -725,7 +716,6 @@ class FieldAndPaintTests(unittest.TestCase):
             failed = subprocess.run([binary, "audit", str(broken), "--out", str(report)], capture_output=True, check=False)
             self.assertNotEqual(failed.returncode, 0)
             self.assertFalse(report.exists())
-            # A command never removes its own input.
             subprocess.run([binary, "audit", str(doc), "--out", str(doc)], capture_output=True, check=False)
             self.assertTrue(doc.exists())
             m.paint("Fur", lambda s: [[1, 1]])
@@ -865,7 +855,6 @@ class LiveInspectionTests(unittest.TestCase):
                     server.terminate()
 
     def check_viewport(self, capture, path):
-        # The RPC comparison above runs even on SDK installations without Pillow.
         try:
             from PIL import Image, ImageChops, ImageStat
         except ImportError:

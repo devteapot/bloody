@@ -79,11 +79,6 @@ Vec2Like = Sequence[float]
 Vec3Like = Sequence[float]
 
 
-# ---------------------------------------------------------------------------
-# Coordinate & Vector Helpers
-# ---------------------------------------------------------------------------
-
-
 def _vec2(v: Vec2Like) -> dict[str, float]:
     return {"x": float(v[0]), "y": float(v[1])}
 
@@ -129,9 +124,6 @@ def _basis_to_euler_deg_yxz(
     up_y: tuple[float, float, float],
     fwd: tuple[float, float, float],
 ) -> tuple[float, float, float]:
-    """Decomposes right-handed basis columns [right, up_y, fwd] into (rx, ry, rz) degrees
-    matching `spatial.Quat.from_euler(yaw=ry, pitch=rx, roll=rz)` = Ry(ry) * Rx(rx) * Rz(rz).
-    """
     m00, m01, m02 = right[0], up_y[0], fwd[0]
     m10, m11, m12 = right[1], up_y[1], fwd[1]
     m20, m21, m22 = right[2], up_y[2], fwd[2]
@@ -153,7 +145,6 @@ def _between_transform(
     b: Vec3Like,
     up: Vec3Like | None = None,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float], float]:
-    """Computes (pos, rot_deg, length) placing local origin at `a` with local +Y along `b - a`."""
     pa = (float(a[0]), float(a[1]), float(a[2]))
     pb = (float(b[0]), float(b[1]), float(b[2]))
     delta = _v_sub(pb, pa)
@@ -169,20 +160,13 @@ def _between_transform(
     if abs(_v_dot(ref, up_y)) > 0.96:
         ref = (0.0, 0.0, 1.0) if abs(up_y[2]) < 0.9 else (1.0, 0.0, 0.0)
 
-    # Right-handed frame: right x up_y = fwd (det = +1)
     right = _v_norm(_v_cross(up_y, ref))
     fwd = _v_norm(_v_cross(right, up_y))
     rot_deg = _basis_to_euler_deg_yxz(right, up_y, fwd)
     return (pa, rot_deg, length)
 
 
-# ---------------------------------------------------------------------------
-# 2D Profile Builders (`modeler.Profile2D`)
-# ---------------------------------------------------------------------------
-
-
 def rrect(w: float, h: float, r: float, segs: int = 10) -> dict[str, Any]:
-    """Rounded rectangle 2D cross-section profile."""
     return {
         "kind": "rrect",
         "w": float(w),
@@ -196,7 +180,6 @@ rr = rrect
 
 
 def circle(r: float, segs: int = 32) -> dict[str, Any]:
-    """Circular 2D cross-section profile."""
     return {
         "kind": "circle",
         "radius": float(r),
@@ -205,7 +188,6 @@ def circle(r: float, segs: int = 32) -> dict[str, Any]:
 
 
 def ellipse(rx: float, ry: float, segs: int = 32) -> dict[str, Any]:
-    """Elliptical 2D cross-section profile."""
     return {
         "kind": "ellipse",
         "rx": float(rx),
@@ -215,7 +197,6 @@ def ellipse(rx: float, ry: float, segs: int = 32) -> dict[str, Any]:
 
 
 def ngon(r: float, sides: int) -> dict[str, Any]:
-    """Regular n-gon 2D cross-section profile."""
     return {
         "kind": "ngon",
         "radius": float(r),
@@ -224,7 +205,6 @@ def ngon(r: float, sides: int) -> dict[str, Any]:
 
 
 def stadium(w: float, h: float, segs: int = 16) -> dict[str, Any]:
-    """Stadium / capsule 2D cross-section profile."""
     return {
         "kind": "stadium",
         "w": float(w),
@@ -242,11 +222,6 @@ def polygon(pts: Sequence[Vec2Like], closed: bool = True) -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------------------
-# SDF Primitive Constructors (`modeler.SdfPrim`)
-# ---------------------------------------------------------------------------
-
-
 def sdf_sphere(
     pos: Vec3Like,
     radius: float,
@@ -255,7 +230,6 @@ def sdf_sphere(
     mirror_x: bool = False,
     material: str | None = None,
 ) -> dict[str, Any]:
-    """Signed-distance sphere primitive."""
     return {
         "shape": "sphere",
         "op": str(op),
@@ -276,7 +250,6 @@ def sdf_ellipsoid(
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
     material: str | None = None,
 ) -> dict[str, Any]:
-    """Signed-distance ellipsoid primitive."""
     if isinstance(radii, (int, float)):
         r3 = (float(radii), float(radii), float(radii))
     else:
@@ -304,7 +277,6 @@ def sdf_capsule(
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
     material: str | None = None,
 ) -> dict[str, Any]:
-    """Signed-distance capsule from point `a` to point `b` with constant radius."""
     return {
         "shape": "capsule",
         "op": str(op),
@@ -331,7 +303,6 @@ def sdf_cone(
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
     material: str | None = None,
 ) -> dict[str, Any]:
-    """Signed-distance round cone from `a` (radius `r1`) to `b` (radius `r2`)."""
     return {
         "shape": "round_cone",
         "op": str(op),
@@ -405,7 +376,6 @@ def sdf_chain(
     rot_deg: Vec3Like = (0.0, 0.0, 0.0),
     material: str | None = None,
 ) -> dict[str, Any]:
-    """Signed-distance Catmull-Rom chain of smooth-joined round cones."""
     return {
         "shape": "chain",
         "op": str(op),
@@ -430,7 +400,6 @@ def sdf_paint(prim: dict[str, Any], material: str) -> dict[str, Any]:
 
 
 def _normalize_loft_section(sec: Any) -> dict[str, Any]:
-    """Accepts compact tuples or full dicts and returns a canonical `LoftSection` dict."""
     if isinstance(sec, dict):
         out: dict[str, Any] = {
             "offset": float(sec.get("offset", 0.0)),
@@ -482,18 +451,12 @@ def _normalize_loft_section(sec: Any) -> dict[str, Any]:
     )
 
 
-# ---------------------------------------------------------------------------
-# Binary Discovery & Live TCP JSON-RPC Helpers
-# ---------------------------------------------------------------------------
-
-
 def _resolve_bin(bin_path: str | os.PathLike[str] | None = None) -> str:
     if bin_path is not None:
         return str(bin_path)
     env_bin = os.environ.get("BLOODY_MODELER_BIN")
     if env_bin and os.path.isfile(env_bin):
         return env_bin
-    # Walk up from SDK file and CWD looking for target/modeler_native
     sdk_dir = pathlib.Path(__file__).resolve().parent
     candidates = [
         pathlib.Path.cwd() / "target" / "modeler_native",
@@ -512,7 +475,6 @@ def _resolve_bin(bin_path: str | os.PathLike[str] | None = None) -> str:
 
 
 def _run_cli_json(cmd: list[str], failed_ok: bool = False) -> dict[str, Any]:
-    """Run a command and return its report. With `failed_ok`, return the report of a failed check too."""
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     stdout = proc.stdout.strip()
     if proc.returncode != 0 and not (failed_ok and stdout):
@@ -520,7 +482,6 @@ def _run_cli_json(cmd: list[str], failed_ok: bool = False) -> dict[str, Any]:
         raise RuntimeError(f"modeler_native failed ({proc.returncode}): {msg}")
     if not stdout:
         return {"ok": True}
-    # Parse last JSON line in case of extra logs
     last_line = stdout.splitlines()[-1]
     return json.loads(last_line)
 
@@ -537,8 +498,6 @@ def _encode_video(directory: pathlib.Path, frames: list[pathlib.Path], fps: int,
     ffmpeg = shutil.which("ffmpeg") or shutil.which("/opt/homebrew/bin/ffmpeg")
     if not ffmpeg:
         raise FileNotFoundError("Install ffmpeg to encode video. The PNG frames are in " + str(directory))
-    # Infer the native sequence prefix, padding and starting number. Limit the
-    # input to this run, even if an earlier render left extra frames behind.
     match = re.fullmatch(r"(.*?)([0-9]+)", min(frames).stem) if frames else None
     if not match:
         raise RuntimeError(f"No numbered PNG sequence found in {directory}")
@@ -596,13 +555,7 @@ def send_studio_command(
     return json.loads(line)
 
 
-# ---------------------------------------------------------------------------
-# Rigging, skin weights and clips
-# ---------------------------------------------------------------------------
-
-
 def _swing_ranges(swing_deg: float | dict[str, float], twist_axis: Vec3Like, axis: Vec3Like) -> tuple[Vec3Like, Any, Any]:
-    """Return the first swing axis and the lowest and highest angle around the two swing axes."""
     if not isinstance(swing_deg, dict):
         cone = float(swing_deg)
         return axis, (-cone, -cone), (cone, cone)
@@ -621,7 +574,6 @@ def _swing_ranges(swing_deg: float | dict[str, float], twist_axis: Vec3Like, axi
         sides.append(_v_norm(flat))
     if abs(_v_dot(*sides)) > 0.35:
         raise ValueError(f"Tilts toward {letters[0]} and {letters[1]} nearly coincide for this twist_axis. Use another pair of axes")
-    # A turn around bone x side tilts the bone toward that side. The second swing axis is bone x first axis.
     first = _v_cross(bone, sides[0])
     a, b = letters
     high, low = ("+", "-") if _v_dot(sides[1], first) > 0 else ("-", "+")
@@ -718,7 +670,6 @@ def centerline_gaussian_weights(
 
         distances = [(t - anchor) ** 2 for anchor in bone_anchors]
         indices = sorted(range(len(distances)), key=distances.__getitem__)[:4]
-        # Shift the nearest Gaussian to a unit peak to avoid underflow.
         peak = distances[indices[0]]
         row = [math.exp(-0.5 * (distances[i] - peak) / sigma / sigma) for i in indices]
         norm = sum(row)
@@ -1099,7 +1050,6 @@ class _BuilderMixin:
         name: str | None = None,
         role: str = "",
     ) -> "NodeHandle":
-        """Creates a spanned cylinder running directly from point `p` to point `q`."""
         node: dict[str, Any] = {
             "id": str(id),
             "name": str(name if name is not None else id),
@@ -1555,7 +1505,6 @@ class _BuilderMixin:
             far = float(reach)
 
         def lift(points: Any, height: float) -> Any:
-            """Move outline points to the outermost place where the surface distance equals `height`."""
             n = len(points)
             place = np.zeros((n, 3))
             place[:, across], place[:, along] = (points + middle).T
@@ -1581,12 +1530,10 @@ class _BuilderMixin:
             return place[row]
 
         def stray(a: Any, b: Any) -> float:
-            """Largest distance between the surface and straight lines from `a` to `b`."""
             on_a, on_b = lift(a, top), lift(b, top)
             return max(float(np.linalg.norm(lift(a + (b - a) * k, top) - on_a - (on_b - on_a) * k, axis=1).max())
                        for k in (0.25, 0.5, 0.75))
 
-        # Halve the spacing until the edges and the spokes of the top follow the curved surface.
         step = float(spacing) if spacing else size
         while not spacing and step > size / 48:
             base = _outline_points(outline, step, error / 4)
@@ -1623,7 +1570,6 @@ class _BuilderMixin:
             ring(0, bottom)
             for q in turn:
                 ring(bevel * (math.cos(q) - 1), top - bevel + bevel * math.sin(q))
-            # Smaller copies of the outline carry the top across the curved surface.
             copies = 1
             while copies < 16:
                 spokes = [heart + (last - heart) * k for k in np.linspace(1, 0, copies + 1)]
@@ -1642,7 +1588,6 @@ class _BuilderMixin:
                 face = [int(v) for k, v in enumerate(quad) if v != quad[k - 1]]
                 if len(set(face)) > 2:
                     faces.append(face)
-        # The projection mirrors some axes, so turn the faces outward by the sign of the volume.
         shifted = positions - positions.mean(axis=0)
         volume = sum(np.dot(shifted[f[0]], np.cross(shifted[f[k]], shifted[f[k + 1]])) for f in faces for k in range(1, len(f) - 1))
         if volume < 0:
@@ -1651,13 +1596,7 @@ class _BuilderMixin:
                          parent=parent, name=name, role=role)
 
 
-# ---------------------------------------------------------------------------
-# NodeHandle (Fluent Modifiers, Sockets, Bone Binding & Child Authoring)
-# ---------------------------------------------------------------------------
-
-
 class NodeHandle(_BuilderMixin):
-    """Reference to an authored node supporting child builders and fluent modifiers."""
 
     def __init__(self, model: "Model", data: dict[str, Any]) -> None:
         self._model = model
@@ -1854,11 +1793,6 @@ class NodeHandle(_BuilderMixin):
         return self
 
 
-# ---------------------------------------------------------------------------
-# Shape fields and painting (numpy)
-# ---------------------------------------------------------------------------
-
-
 def _numpy() -> Any:
     try:
         import numpy
@@ -1876,7 +1810,6 @@ def rgb(color: str) -> Any:
 
 
 def smoothstep(low: Any, high: Any, x: Any) -> Any:
-    """Return 0 at or below `low`, 1 at or above `high`, and a smooth ramp between them."""
     t = _numpy().clip((x - low) / (high - low), 0, 1)
     return t * t * (3 - 2 * t)
 
@@ -1915,16 +1848,10 @@ def smooth_min(a: Any, b: Any, k: float) -> Any:
 
 
 def _outline_points(outline: dict[str, Any], spacing: float, error: float = 0.0) -> Any:
-    """Points along a profile, counterclockwise and at most `spacing` apart, with every corner kept.
-
-    Round parts use the segment count of the profile. With `error` they use as few segments as keep the polygon
-    that close to the arc.
-    """
     np = _numpy()
     kind = outline["kind"]
 
     def arc_segments(radius: float, given: float) -> int:
-        """Segments for a quarter turn."""
         if error <= 0 or radius <= 0:
             return max(1, math.ceil(given))
         return max(2, math.ceil(math.pi / 4 / math.acos(max(0.0, 1 - error / radius))))
@@ -1959,7 +1886,6 @@ def _outline_points(outline: dict[str, Any], spacing: float, error: float = 0.0)
 
 
 def _outline_heart(points: Any, name: str) -> Any:
-    """The point inside an outline that keeps the largest distance to the line through every edge."""
     np = _numpy()
     edge = np.roll(points, -1, axis=0) - points
     keep = np.linalg.norm(edge, axis=1) > 1e-9 * np.abs(points).max()
@@ -1980,11 +1906,6 @@ def _outline_heart(points: Any, name: str) -> Any:
 
 
 def _offset_outline(points: Any, amount: float) -> tuple[Any, Any]:
-    """Move a counterclockwise outline outward by `amount`, or inward when it is negative.
-
-    Return the remaining corners and the corner that each input point became. Edges that shrink to nothing on the
-    way are merged, so the outline never crosses itself at a sharp or a round corner.
-    """
     np = _numpy()
     corners, owner, left = points.copy(), np.arange(len(points)), abs(float(amount))
     outward = 1.0 if amount > 0 else -1.0
@@ -1993,7 +1914,6 @@ def _offset_outline(points: Any, amount: float) -> tuple[Any, Any]:
         length = np.maximum(np.linalg.norm(edge, axis=1, keepdims=True), 1e-300)
         normal = np.stack([edge[:, 1], -edge[:, 0]], axis=1) / length
         move = np.roll(normal, 1, axis=0) + normal
-        # An outward corner sharper than about 40 degrees is blunted. An inward one needs its full travel.
         before = np.roll(normal, 1, axis=0)
         grows = ((before[:, 0] * normal[:, 1] - before[:, 1] * normal[:, 0]) >= 0) == (amount > 0)
         reach = np.sum(move * normal, axis=1)
@@ -2005,7 +1925,6 @@ def _offset_outline(points: Any, amount: float) -> tuple[Any, Any]:
         gone = shrink * step > 0.9999
         if not gone.any() or gone.all():
             break
-        # Each vanished edge joins its end to its start.
         number = np.cumsum(~np.roll(gone, 1)) - 1
         number[number < 0] = number.max()
         corners, owner = corners[~np.roll(gone, 1)], number[owner]
@@ -2039,7 +1958,6 @@ def outline_distance(outline: dict[str, Any], u: Any, v: Any) -> Any:
 
 
 def _smooth_rows(rows: Any, points: Any, triangles: Sequence[int], passes: int) -> Any:
-    """Average each row with its neighbours in the mesh. Vertices at the same place count as one."""
     np = _numpy()
     size = max(float(np.ptp(points, axis=0).max()), 1e-12)
     _, first, place = np.unique(np.round(points / size * 1e6), axis=0, return_index=True, return_inverse=True)
@@ -2062,14 +1980,6 @@ def _threads() -> int:
 
 @functools.lru_cache(maxsize=None)
 def _cell_sheets() -> tuple[Any, Any, Any]:
-    """Tell which cell edges belong to one surface sheet, for each of the 256 corner sign patterns.
-
-    Corner i sits at (i & 1, i >> 1 & 1, i >> 2 & 1). Edge `axis * 4 + du + 2 * dv` runs along `axis` from the
-    corner offset by du and dv on the next two axes. The first array has shape (2, 256, 12) and holds the
-    sheet of each edge. The second has shape (2, 256) and holds the sheet count. The third holds the face,
-    `axis * 2 + side`, through which one sheet passes twice, or -1. Two cells that meet at such a face would
-    share an edge among four quads. They use row 1, which joins the inside corners across the face.
-    """
     np = _numpy()
     sheets = np.zeros((2, 256, 12), dtype=np.int64)
     counts = np.zeros((2, 256), dtype=np.int64)
@@ -2112,10 +2022,6 @@ def _cell_sheets() -> tuple[Any, Any, Any]:
 
 def _mesh_field(fn: Callable[[Any], Any], lo: Vec3Like, hi: Vec3Like, voxel: float, name: str,
                 detail: int) -> tuple[Any, Any, Any]:
-    """Mesh the zero level of `fn` by dual contouring. Return vertices, outward quads and outward triangles.
-
-    Every edge belongs to exactly two faces. A cell that holds several surface sheets gets one vertex per sheet.
-    """
     np = _numpy()
     low, high = np.asarray(lo, dtype=np.float64), np.asarray(hi, dtype=np.float64)
     if voxel <= 0 or np.any(high <= low):
@@ -2139,8 +2045,6 @@ def _mesh_field(fn: Callable[[Any], Any], lo: Vec3Like, hi: Vec3Like, voxel: flo
             blocks = [points[at:at + (1 << 16)] for at in range(0, len(points), 1 << 16)]
             return np.concatenate(list(pool.map(evaluate, blocks))) if blocks else np.zeros(0)
 
-        # Sample the corners of blocks of 8 voxels first. A block is skipped when its corners lie further
-        # from the surface than the block can reach, given the steepest change between nearby corners.
         size = 8
         blocks = np.maximum(1, np.ceil((shape - 1) / size).astype(int))
         ticks = [np.minimum(np.arange(n + 1) * size, s - 1) for n, s in zip(blocks, shape)]
@@ -2153,7 +2057,6 @@ def _mesh_field(fn: Callable[[Any], Any], lo: Vec3Like, hi: Vec3Like, voxel: flo
             change = np.abs(np.diff(np.moveaxis(coarse, axis, 0), axis=0)) / gap
             along[:-1] = np.maximum(along[:-1], change)
             along[1:] = np.maximum(along[1:], change)
-        # Neighbouring corners count as well, so a block next to a steep area is sampled.
         for axis in range(3):
             along = np.moveaxis(steep, axis, 0)
             wide = along.copy()
@@ -2170,7 +2073,6 @@ def _mesh_field(fn: Callable[[Any], Any], lo: Vec3Like, hi: Vec3Like, voxel: flo
         wanted = ~(np.all(around > reach, axis=0) | np.all(around < -reach, axis=0))
         fill = np.where(around[0] < 0, -reach, reach)
         owner = [np.minimum(np.arange(s) // size, n - 1) for s, n in zip(shape, blocks)]
-        # A layer of outside samples closes the mesh at the box.
         grid = np.full(shape + 2, float(voxel))
         core = grid[1:-1, 1:-1, 1:-1]
         core[...] = fill[np.ix_(*owner)]
@@ -2183,7 +2085,6 @@ def _mesh_field(fn: Callable[[Any], Any], lo: Vec3Like, hi: Vec3Like, voxel: flo
             done |= wanted
             wanted = np.zeros_like(done)
             inside = core < 0
-            # A surface that runs into a skipped block means the skip was wrong there.
             for axis in range(3):
                 first = np.take(inside, range(0, shape[axis] - 1), axis=axis)
                 cut = np.argwhere(first != np.take(inside, range(1, shape[axis]), axis=axis))
@@ -2202,11 +2103,6 @@ def _mesh_field(fn: Callable[[Any], Any], lo: Vec3Like, hi: Vec3Like, voxel: flo
 
 
 def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, detail: int) -> tuple[Any, Any]:
-    """Dual contouring over grid cells. Cells near a bend are split into `detail` cells per side.
-
-    A split cell and a whole cell share the crossings on their common face, so the mesh has no cracks. Whole
-    cells that cannot follow such a crossing are split as well.
-    """
     np = _numpy()
     inside = grid < 0
     cells = tuple(n - 1 for n in grid.shape)
@@ -2220,10 +2116,8 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
         return rows / np.maximum(np.linalg.norm(rows, axis=1, keepdims=True), 1e-12)
 
     def crossings(start: Any, axis: Any, size: Any, va: Any, vb: Any) -> tuple[Any, Any]:
-        """Find where the surface crosses edges, and its slope there."""
         t = va / (va - vb)
         row = np.arange(len(start))
-        # One correction for formulas that do not grow linearly along the edge.
         point = start.copy()
         point[row, axis] += t * size
         vt = sample(point)
@@ -2250,7 +2144,6 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
     points, slopes = crossings(low + (edges - 1) * voxel, edge_axis, voxel, va, vb)
 
     def around(base: Any, axis: Any) -> Any:
-        """The four cells that share each edge, in turning order. Shape (N, 4, 3)."""
         out = np.repeat(base[:, None], 4, axis=1)
         row = np.arange(len(base))
         for k, (du, dv) in enumerate(ring):
@@ -2259,7 +2152,6 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
         return out
 
     def bends(cell: Any, slope: Any) -> Any:
-        """Mark cells with two surface sheets, or where the surface turns by more than 20 degrees from its mean."""
         flat, turn = np.ravel_multi_index(tuple(cell.T), cells), unit(slope)
         mean = unit(np.stack([np.bincount(flat, turn[:, k], case.size) for k in range(3)], axis=1))
         out = counts[0, case] > 1
@@ -2267,18 +2159,12 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
         return out
 
     def widen(marked: Any) -> Any:
-        """Marked cells with all their neighbors."""
         near = np.zeros(np.array(cells) + 2, dtype=bool)
         for step in np.ndindex(3, 3, 3):
             near[tuple((np.argwhere(marked) + step).T)] = True
         return near[1:-1, 1:-1, 1:-1]
 
     def overlooked() -> Any:
-        """Mark cells that hold a groove or a rib which passes between the grid points.
-
-        Halfway between the grid points the function should follow the values around it. The search starts at the
-        surface and follows each find along its length.
-        """
         halves = tuple(2 * n + 1 for n in cells)
         margin = 0.1 * voxel * float(np.median(np.linalg.norm(slopes, axis=1)))
         steps = np.array([step for step in np.ndindex(3, 3, 3) if 1 in step])
@@ -2312,7 +2198,6 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
     lattice = np.stack(np.meshgrid(*[np.arange(detail + 1)] * 3, indexing="ij"), axis=-1).reshape(-1, 3)
     trimmed = detail == 1
     while True:
-        # Sample the corners of the small cells, and list their edges that the surface crosses.
         parts = np.argwhere(split)
         slot = np.full(cells, -1, dtype=np.int64)
         slot[tuple(parts.T)] = np.arange(len(parts))
@@ -2350,16 +2235,13 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
         small_points, small_slopes = crossings(low + (small_edges / detail - 1) * voxel, small_axis, voxel / detail,
                                                small_a, small_b)
         if not trimmed:
-            # Keep the splits that found a bend, and undo the others.
             trimmed = True
             split = split & bends(owner[owner_split], np.repeat(small_slopes[:, None], 4, axis=1)[owner_split])
             continue
 
         more = np.zeros(cells, dtype=bool)
-        # A whole cell must have one surface sheet wherever a small edge next to it crosses the surface.
         whole = owner[~owner_split]
         more[tuple(whole.T)] = counts[0, case[tuple(whole.T)]] != 1
-        # Number the vertices: first the whole cells, then the small ones.
         active = np.argwhere((case > 0) & (case < 255) & ~split)
         tiny = np.argwhere((small > 0) & (small < 255))
         tiny_at = parts[tiny[:, 0]] * detail + tiny[:, 1:]
@@ -2369,7 +2251,6 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
         tiny_lookup[tuple(tiny.T)] = np.arange(len(tiny))
 
         def tiny_index(at: Any) -> Any:
-            """Rows of small cells given by position, or -1 where the cell is whole."""
             home = slot[tuple((at // detail).T)]
             return np.where(home < 0, -1, tiny_lookup[(np.maximum(home, 0), *(at % detail).T)])
 
@@ -2411,7 +2292,6 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
         backwards = np.concatenate([va[plain], small_a]) >= 0
         faces[backwards] = faces[backwards][:, ::-1]
         point, slope_at = np.concatenate([points[plain], small_points]), np.concatenate([slopes[plain], small_slopes])
-        # Two small cells beside one whole cell share its vertex, which leaves a triangle.
         again = faces == np.roll(faces, 1, axis=1)
         cut = again.any(axis=1)
         quads, triangles = faces[~cut], faces[cut][~again[cut]].reshape(-1, 3)
@@ -2432,17 +2312,14 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
     normal = unit(slope_at)
     number_of = np.bincount(target, minlength=len(home))
     center = total(point - origin[target]) / number_of[:, None]
-    # Each vertex minimizes its distance to the tangent planes, which puts it on edges and corners.
     offset = np.sum(normal * (point - origin[target] - center[target]), axis=1, keepdims=True)
     strength, axes = np.linalg.eigh(total(normal[:, :, None] * normal[:, None, :]))
     inverse = np.where(strength > 0.1 * strength[:, 2:3], 1 / np.maximum(strength, 1e-12), 0)
     shift = np.einsum("nij,nj,nkj,nk->ni", axes, inverse, axes, total(normal * offset))
-    # Sheets in one cell stay near their own crossings, so that they never touch.
     single = number[home] == 1
     length = np.linalg.norm(shift, axis=1, keepdims=True)
     shift = np.where(single[:, None], shift, shift * np.minimum(1, side * 0.1 / np.maximum(length, 1e-12)))
     vertices = origin + np.clip(center + shift, -side * 0.05, side * 1.05)
-    # On smooth areas a Newton step puts the vertex on the function itself.
     place = np.concatenate([active, tiny_at // detail])[home]
     smooth = single & np.all((place > 0) & (place < np.array(cells) - 1), axis=1)
     smooth &= np.linalg.norm(total(normal), axis=1) > 0.95 * number_of
@@ -2453,19 +2330,16 @@ def _contour(sample: Callable[[Any], Any], grid: Any, low: Any, voxel: float, de
 
 
 def _torn_vertices(quads: Any, triangles: Any, count: int) -> Any:
-    """List vertices whose faces do not form one closed fan."""
     np = _numpy()
     before = np.concatenate([np.roll(f, 1, axis=1).ravel() for f in (quads, triangles)])
     here = np.concatenate([f.ravel() for f in (quads, triangles)])
     after = np.concatenate([np.roll(f, -1, axis=1).ravel() for f in (quads, triangles)])
-    # In a closed fan the edges that enter a vertex are the edges that leave it, each once.
     out, order = np.unique(here * count + after, return_index=True)
     into, back = np.unique(here * count + before, return_index=True)
     if len(out) != len(here) or len(into) != len(here) or np.any(out != into):
         both = np.concatenate([np.setxor1d(out, into), *[k[1:][k[1:] == k[:-1]] for k in
                                (np.sort(here * count + after), np.sort(here * count + before))]])
         return np.unique(np.concatenate([both // count, both % count]))
-    # Walk from face to face around each vertex until every fan carries one label.
     following = back[np.searchsorted(into, here * count + after)]
     label, hop = np.arange(len(here)), following
     while np.any(label != label[following]):
@@ -2496,7 +2370,6 @@ class PaintPoints:
         return len(self.pos)
 
     def on(self, *nodes: Any) -> Any:
-        """Return a mask of the points that lie on the given nodes."""
         np = _numpy()
         ids = [str(getattr(n, "id", n)) for n in nodes]
         for name in ids:
@@ -2523,12 +2396,10 @@ class PaintPoints:
         return out
 
 
-#: Points per paint call when a picture is painted on several threads.
 _PAINT_BLOCK = 1 << 17
 
 
 def _paint_colors(entry: dict[str, Any], table: list[Any], painter: dict[str, Any], pool: Any) -> Any:
-    """Run a paint function over the points of one picture and darken the result by the baked shadow."""
     np = _numpy()
     tris, b, c, shade, faces, positions, normals, owners, sources = table
     n = len(tris)
@@ -2550,15 +2421,13 @@ def _paint_colors(entry: dict[str, Any], table: list[Any], painter: dict[str, An
         return color, color * (1 - painter["shadow"] * s.shade)[:, None]
 
     if n > _PAINT_BLOCK:
-        # Colour a spread sample first. When the blocks agree with it, each point is independent of the others.
-        # A function that measures all of its points, or draws random numbers, gets them in one call below.
         picks = np.linspace(0, n - 1, 4096).astype(np.int64)
         try:
             probe = paint(picks)[0]
             blocks = list(pool.map(paint, [slice(at, at + _PAINT_BLOCK) for at in range(0, n, _PAINT_BLOCK)]))
             if np.abs(np.concatenate([plain for plain, _ in blocks])[picks] - probe).max() < 1e-6:
                 return np.concatenate([dark for _, dark in blocks])
-        except Exception:  # The call below repeats a real error with every point.
+        except Exception:
             pass
     return paint(slice(0, n))[1]
 
@@ -2566,7 +2435,6 @@ def _paint_colors(entry: dict[str, Any], table: list[Any], painter: dict[str, An
 def _encode_png(pixels: Any) -> bytes:
     np = _numpy()
     height, width, _ = pixels.shape
-    # Each row stores the difference from the row above, which compresses smooth pictures well.
     delta = pixels.copy()
     delta[1:] = pixels[1:] - pixels[:-1]
     rows = np.concatenate([np.full((height, 1), 2, dtype=np.uint8), delta.reshape(height, -1)], axis=1)
@@ -2578,13 +2446,7 @@ def _encode_png(pixels: Any) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows.tobytes(), 6)) + chunk(b"IEND", b"")
 
 
-# ---------------------------------------------------------------------------
-# Top-Level Model Document Builder
-# ---------------------------------------------------------------------------
-
-
 class Model(_BuilderMixin):
-    """Declarative `bloody.model/2` 3D model builder and CLI/Studio driver."""
 
     def __init__(
         self,
@@ -2690,7 +2552,6 @@ class Model(_BuilderMixin):
         emissive_strength: float = 0.0,
         double_sided: bool = False,
     ) -> str:
-        """Registers a PBR material and returns its name for direct reuse."""
         self._materials.append({
             "name": str(name),
             "base_hex": str(color),
@@ -2734,7 +2595,6 @@ class Model(_BuilderMixin):
         smooth: bool = True,
         auto_smooth_deg: float = 35.0,
     ) -> str:
-        """Registers a reusable instanced geometry prototype and returns its id."""
         spec: dict[str, Any] = {
             "id": str(name),
             "geometry": dict(geometry),
@@ -2745,8 +2605,6 @@ class Model(_BuilderMixin):
         }
         self._prototypes.append(spec)
         return str(name)
-
-    # Audit expectations
 
     def audit_config(
         self, *, floor_tol: float | None = None, max_penetration: float | None = None,
@@ -2848,7 +2706,6 @@ class Model(_BuilderMixin):
         return self
 
     def _fitting(self, name: str) -> tuple[NodeHandle, NodeHandle]:
-        """Resolve `Node` or `Node/socket`. Return the node and the joint that carries it."""
         node = joint = self.node(name.partition("/")[0])
         while "joint" not in joint._data:
             if not joint._data.get("parent"):
@@ -2861,7 +2718,6 @@ class Model(_BuilderMixin):
         np = _numpy()
 
         def matrix(data: dict[str, Any]) -> Any:
-            """Translation, then turns about y, x and z, then scale."""
             zero, one = {"x": 0, "y": 0, "z": 0}, {"x": 1, "y": 1, "z": 1}
             a, b, c = (math.radians(data.get("rot_deg", zero)[k]) for k in "xyz")
             turn_x = np.array([[1, 0, 0], [0, math.cos(a), -math.sin(a)], [0, math.sin(a), math.cos(a)]])
@@ -2912,7 +2768,6 @@ class Model(_BuilderMixin):
                       - directions[1] * gap * pull * t * t * (1 - t))
             return points, np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
 
-        # The engine finds the bow in the same way. See fitted_curve in rig.blood.
         low, high = 1.0, 2.5 / max(0.4, *(float(d @ delta) / gap for d in directions))
         length = curve(1.0)[1][-1] * (1 + max(slack, 0))
         for _ in range(24 if slack > 0 else 0):
@@ -2977,10 +2832,7 @@ class Model(_BuilderMixin):
         self._clips.append(data)
         return ClipHandle(self, data)
 
-    # Painting
-
     def _paint(self, bin_path: str | os.PathLike[str] | None = None) -> None:
-        """Paint every registered material unless the meshes are unchanged since the last run."""
         if not self._painters:
             return
         shapes = {**self._plain_dict(), "poses": [], "clips": [], "rig": {}, "audit": {},
@@ -3032,7 +2884,6 @@ class Model(_BuilderMixin):
         self._painted_key = key
 
     def _vertices(self, ids: Sequence[str], bin_path: str | os.PathLike[str] | None = None) -> dict[str, dict[str, Any]]:
-        """Evaluate only the named nodes. Other nodes keep their transforms and lose their shapes."""
         wanted = set(ids)
         wanted |= {n["mirror_of"] for n in self._nodes if n["id"] in wanted and n.get("mirror_of")}
         nodes = []
@@ -3048,10 +2899,7 @@ class Model(_BuilderMixin):
             result = _run_cli_json([binary, "vertices", str(path), *(a for i in ids for a in ("--node", i))])
         return {entry["node"]: entry for entry in result["nodes"]}
 
-    # Serialization
-
     def _plain_dict(self) -> dict[str, Any]:
-        """The document without pictures, for commands that do not draw colours."""
         doc = self.to_dict()
         doc["materials"] = [{**m, "paint": {"size": m["paint"]["size"]}} if "paint" in m else m for m in self._materials]
         return doc
@@ -3083,8 +2931,6 @@ class Model(_BuilderMixin):
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(self.to_json(indent=indent), encoding="utf-8")
         return out
-
-    # CLI & Studio Execution Helpers
 
     def _cli(
         self, command: str, args: Sequence[str] = (), bin_path: str | os.PathLike[str] | None = None,
@@ -3122,7 +2968,6 @@ class Model(_BuilderMixin):
         for last in (False, False, True):
             info = self._cli("rig-info", bin_path=bin_path, failed_ok=True)
             errors = [i for i in info["issues"] if i["severity"] == "error" and not i["passed"]]
-            # A clip that leaves its limits is not solved yet, so its feet and hands have no samples. Widen first.
             widen = any(i["name"] == "pose_limits" for i in errors)
             if errors and (last or not widen):
                 raise RuntimeError("Fix these before fitting limits: " + " ".join(i["detail"] for i in errors))
@@ -3370,7 +3215,6 @@ class Model(_BuilderMixin):
         host: str = "127.0.0.1",
         timeout: float = 5.0,
     ) -> dict[str, Any]:
-        """Pushes this document to a running `modeler_native serve` instance via JSON-RPC."""
         self._paint()
         return send_studio_command(
             "load_document",
