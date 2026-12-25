@@ -708,6 +708,96 @@ const section = (src, start, end) => {
   assert.ok(from >= 0, `source section not found: ${start}`);
   return src.slice(from, src.indexOf(end, from));
 };
+
+// Full GPU opcode parity check: every WASM_OP_* constant in pkg/gpu_api/ vs bloody_webgpu.js.
+function verifyWasmOpcodeParity() {
+  const gpuApiDir = path.join(repo, "pkg/gpu_api");
+  const bloodFiles = fs.readdirSync(gpuApiDir).filter((f) => f.endsWith(".blood")).sort();
+  const bloodOps = new Map();
+  const bloodByVal = new Map();
+  const constRe = /^\s*pub\s+const\s+gpu_api\.WASM_OP_([A-Z0-9_]+)\s*:\s*u32\s*=\s*(0x[0-9a-fA-F]+|\d+)u32\b/;
+
+  for (const file of bloodFiles) {
+    const src = fs.readFileSync(path.join(gpuApiDir, file), "utf8");
+    for (const rawLine of src.split("\n")) {
+      const line = rawLine.replace(/\/\/.*$/, "");
+      const m = line.match(constRe);
+      if (!m) continue;
+      const name = m[1];
+      const val = Number(m[2]);
+      assert.ok(!bloodOps.has(name), `Duplicate Blood opcode constant gpu_api.WASM_OP_${name} in ${file}`);
+      assert.ok(!bloodByVal.has(val), `Duplicate Blood opcode value ${val} (${bloodByVal.get(val)} vs ${name}) in ${file}`);
+      bloodOps.set(name, val);
+      bloodByVal.set(val, name);
+    }
+  }
+  assert.ok(bloodOps.size >= 49, `Expected at least 49 GPU opcodes in pkg/gpu_api/, found ${bloodOps.size}`);
+
+  const webgpuSrc = readSource("pkg/platform_wasm/web/bloody_webgpu.js");
+  const jsBlock = section(webgpuSrc, "export const WASM_OP = Object.freeze({", "});");
+  const jsOps = new Map();
+  const jsByVal = new Map();
+  for (const rawLine of jsBlock.split("\n").slice(1)) {
+    const line = rawLine.replace(/\/\/.*$/, "").trim();
+    if (!line) continue;
+    const m = line.match(/^([A-Z0-9_]+)\s*:\s*(0x[0-9a-fA-F]+|\d+)\s*,?$/);
+    assert.ok(m, `Unexpected entry in bloody_webgpu.js WASM_OP table: "${line}"`);
+    const name = m[1];
+    const val = Number(m[2]);
+    assert.ok(!jsOps.has(name), `Duplicate JS opcode key WASM_OP.${name} in bloody_webgpu.js`);
+    assert.ok(!jsByVal.has(val), `Duplicate JS opcode value ${val} (${jsByVal.get(val)} vs ${name}) in bloody_webgpu.js`);
+    jsOps.set(name, val);
+    jsByVal.set(val, name);
+  }
+
+  const runtimeEntries = Object.entries(WASM_OP);
+  assert.equal(runtimeEntries.length, jsOps.size, "Runtime WASM_OP export count must match bloody_webgpu.js source");
+  for (const [k, v] of runtimeEntries) {
+    assert.equal(jsOps.get(k), v, `Runtime WASM_OP.${k} (${v}) must match parsed source (${jsOps.get(k)})`);
+  }
+
+  const diffs = [];
+  for (const [name, bVal] of bloodOps) {
+    if (!jsOps.has(name)) {
+      const sameVal = jsByVal.get(bVal);
+      diffs.push(
+        sameVal
+          ? `renamed/missing opcode: pkg/gpu_api has WASM_OP_${name}=${bVal}, bloody_webgpu.js has ${sameVal}=${bVal}`
+          : `missing in bloody_webgpu.js: WASM_OP_${name}=${bVal}`,
+      );
+    } else if (jsOps.get(name) !== bVal) {
+      diffs.push(`value mismatch for ${name}: pkg/gpu_api=${bVal}, bloody_webgpu.js=${jsOps.get(name)}`);
+    }
+  }
+  for (const [name, jVal] of jsOps) {
+    if (!bloodOps.has(name)) {
+      const sameVal = bloodByVal.get(jVal);
+      if (!sameVal || jsOps.has(sameVal)) {
+        diffs.push(`extra in bloody_webgpu.js: WASM_OP.${name}=${jVal} (not declared in pkg/gpu_api/)`);
+      }
+    }
+  }
+
+  // Verify every declared opcode has a switch case in bloody_webgpu.js and no unknown case exists.
+  const handledCases = new Set(
+    [...webgpuSrc.matchAll(/\bcase\s+WASM_OP\.([A-Z0-9_]+)\s*:/g)].map((m) => m[1]),
+  );
+  for (const name of bloodOps.keys()) {
+    if (!handledCases.has(name)) {
+      diffs.push(`unhandled opcode in bloody_webgpu.js executor switch: WASM_OP.${name}`);
+    }
+  }
+  for (const name of handledCases) {
+    if (!jsOps.has(name)) {
+      diffs.push(`switch case references unknown opcode in bloody_webgpu.js: WASM_OP.${name}`);
+    }
+  }
+
+  assert.equal(diffs.length, 0, `GPU opcode parity failed between pkg/gpu_api/ and bloody_webgpu.js:\n  - ${diffs.join("\n  - ")}`);
+  return bloodOps.size;
+}
+
+const verifiedOpcodeCount = verifyWasmOpcodeParity();
 const renderSrc = readSource("pkg/render/render.blood");
 const wgslMarker = 'pub const render.SHADER_2D_WGSL: str = r#"';
 assert.equal(QUAD2D_WGSL, section(renderSrc, wgslMarker, '"#').slice(wgslMarker.length),
@@ -2185,4 +2275,5 @@ console.log(JSON.stringify({
   legacy2dVerified: true,
   blendModesVerified: BLEND_CODES.length,
   shader2dParityVerified: true,
+  opcodesVerified: verifiedOpcodeCount,
 }, null, 2));
