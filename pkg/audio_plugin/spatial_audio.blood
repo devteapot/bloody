@@ -249,9 +249,25 @@ priv fn spatial_state_remove(mut state: audio_plugin.SpatialAudioState, ent: ecs
 	}
 }
 
+@derive(Copy)
+priv struct SpatialCandidate {
+	pub row: u64
+	pub ent: ecs.Entity
+	pub cid: u32
+	pub vid: u32
+	pub gain: f32
+	pub pan: f32
+	pub pitch: f32
+	pub prio: f32
+	pub bus: u32
+	pub looping: bool
+	pub playing: bool
+}
+
 /// Steps all 3D spatial audio sources in `sources` relative to `listener`, auto-starting
-/// inactive voices when `clip_id != 0`, restarting stolen looping voices, stopping voices
-/// for removed sources or changed clips, and updating live gain, pan, and Doppler pitch.
+/// inactive voices when `clip_id != 0`, keeping the loudest `MAX_VOICES` audible sources
+/// playing without thrashing, deactivating out-of-range one-shots, stopping voices for
+/// removed sources or changed clips, and updating live gain, pan, and Doppler pitch.
 pub fn audio_plugin.step_spatial_audio(
 	mut sources: audio_plugin.AudioSource3D.Columns,
 	listener: audio_plugin.AudioListener3D,
@@ -276,6 +292,7 @@ pub fn audio_plugin.step_spatial_audio(
 	let lvel = spatial.Vec3.new(listener.vx, listener.vy, listener.vz)
 	let lright = spatial.Vec3.new(listener.right_x, listener.right_y, listener.right_z)
 	let sos = listener.speed_of_sound
+	let candidates: Vec<SpatialCandidate> = []
 
 	for i in 0..sources.len() {
 		let ent = sources.entities[i]
@@ -357,28 +374,90 @@ pub fn audio_plugin.step_spatial_audio(
 			}
 		}
 
-		if vid == 0u32 {
-			if cid != 0u32 && eff_gain > 0.0f32 {
-				let started = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
-					clip_id: cid,
-					gain: eff_gain,
-					pan: eff_pan,
-					pitch: eff_pitch,
-					bus: sources.bus[i],
-					looping: sources.looping[i],
-				})
-				sources.voice_id[i] = started
-				if started != 0u32 {
-					spatial_state_set(mut state, ent, started, cid)
+		if eff_gain <= 0.0f32 {
+			if vid == 0u32 {
+				if cid != 0u32 && !sources.looping[i] {
+					sources.active[i] = false
 				}
+			} else if sources.looping[i] {
+				audio_api.Audio.stop(audio_api.VoiceId { id: vid })
+				sources.voice_id[i] = 0u32
+				spatial_state_remove(mut state, ent)
+			} else {
+				audio_api.Audio.set_voice_params(vid, 0.0f32, eff_pan, eff_pitch)
+				spatial_state_set(mut state, ent, vid, cid)
 			}
-		} else if eff_gain <= 0.0f32 && sources.looping[i] {
-			audio_api.Audio.stop(audio_api.VoiceId { id: vid })
-			sources.voice_id[i] = 0u32
-			spatial_state_remove(mut state, ent)
-		} else {
-			audio_api.Audio.set_voice_params(vid, eff_gain, eff_pan, eff_pitch)
-			spatial_state_set(mut state, ent, vid, cid)
+			continue
+		}
+
+		if cid == 0u32 {
+			continue
+		}
+
+		let playing = vid != 0u32
+		candidates.push(SpatialCandidate {
+			row: i,
+			ent: ent,
+			cid: cid,
+			vid: vid,
+			gain: eff_gain,
+			pan: eff_pan,
+			pitch: eff_pitch,
+			prio: eff_gain + (if playing { 0.001f32 } else { 0.0f32 }),
+			bus: sources.bus[i],
+			looping: sources.looping[i],
+			playing: playing,
+		})
+	}
+
+	let limit = candidates.len()
+	if candidates.len() > audio_api.MAX_VOICES {
+		candidates.sort_by() { a, b =>
+			if a.prio > b.prio { std.Ordering.Less }
+			else if a.prio < b.prio { std.Ordering.Greater }
+			else if a.playing && !b.playing { std.Ordering.Less }
+			else if !a.playing && b.playing { std.Ordering.Greater }
+			else if a.row < b.row { std.Ordering.Less }
+			else if a.row > b.row { std.Ordering.Greater }
+			else { std.Ordering.Equal }
+		}
+		limit = audio_api.MAX_VOICES
+		for k in limit..candidates.len() {
+			let c = candidates[k]
+			if c.vid != 0u32 {
+				audio_api.Audio.stop(audio_api.VoiceId { id: c.vid })
+				sources.voice_id[c.row] = 0u32
+				spatial_state_remove(mut state, c.ent)
+			} else if !c.looping {
+				sources.active[c.row] = false
+			}
+		}
+	}
+
+	for k in 0..limit {
+		let c = candidates[k]
+		if c.vid != 0u32 {
+			audio_api.Audio.set_voice_params(c.vid, c.gain, c.pan, c.pitch)
+			spatial_state_set(mut state, c.ent, c.vid, c.cid)
+		}
+	}
+	for k in 0..limit {
+		let c = candidates[k]
+		if c.vid == 0u32 {
+			let started = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+				clip_id: c.cid,
+				gain: c.gain,
+				pan: c.pan,
+				pitch: c.pitch,
+				bus: c.bus,
+				looping: c.looping,
+			})
+			sources.voice_id[c.row] = started
+			if started != 0u32 {
+				spatial_state_set(mut state, c.ent, started, c.cid)
+			} else if !c.looping {
+				sources.active[c.row] = false
+			}
 		}
 	}
 }
@@ -689,5 +768,73 @@ test "regression R4-S7-3: out-of-range silent looping sources do not steal audib
 		sources.px[0] = 1000.0
 		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
 		assert(sources.voice_id[0] == 0u32 && audio_api.Audio.active_voices() == 0u64)
+	}
+}
+
+test "regression R5-S7-2 and R5-S7-4: out-of-range one-shots expire and >64 audible loops do not thrash" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+	provide { audio_api.Audio.Sim(box_id) } {
+		// R5-S7-2: out-of-range 0.1 s one-shot at 100 m (max_dist 50) deactivates and stays silent on later arrival
+		let oneshot_clip: Vec<f32> = Vec.with_capacity<f32>(4800u64)
+		for _ in 0u64..4800u64 { oneshot_clip.push(0.5f32) }
+		let c_one = audio_api.Audio.upload_clip(oneshot_clip.view_of(), 48000u32, 1u16)
+		let ents = ecs.Entities.new()
+		let sources = audio_plugin.AudioSource3D.Columns.new()
+		let e_far = ents.spawn()
+		sources.insert(e_far, audio_plugin.AudioSource3D {
+			px: 100.0, max_dist: 50.0f32, clip_id: c_one, looping: false,
+		}, 1u64)
+		let listener = audio_plugin.AudioListener3D {}
+		let state = audio_plugin.SpatialAudioState.new()
+		let pcm: Vec<f32> = Vec.with_capacity<f32>(1024u64)
+		for _ in 0u64..1024u64 { pcm.push(0.0f32) }
+		for _ in 0u32..60u32 {
+			audio_plugin.step_spatial_audio(mut sources, listener, mut state)
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 1024u64))
+		}
+		assert(!sources.active[0] && sources.voice_id[0] == 0u32 && audio_api.Audio.active_voices() == 0u64)
+		listener.px = 98.0
+		audio_plugin.step_spatial_audio(mut sources, listener, mut state)
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 1024u64))
+		let arrive_peak = 0.0f32
+		for i in 0u64..1024u64 {
+			if std.f32.abs(pcm[i]) > arrive_peak { arrive_peak = std.f32.abs(pcm[i]) }
+		}
+		assert(arrive_peak == 0.0f32 && audio_api.Audio.active_voices() == 0u64)
+
+		// R5-S7-4: 65 audible loops with 800 silent intro frames keep the 64 voices playing with zero restarts
+		let delayed_clip: Vec<f32> = Vec.with_capacity<f32>(2048u64)
+		for i in 0u64..2048u64 { delayed_clip.push(if i < 800u64 { 0.0f32 } else { 0.25f32 }) }
+		let c_loop = audio_api.Audio.upload_clip(delayed_clip.view_of(), 48000u32, 1u16)
+		let loop_sources = audio_plugin.AudioSource3D.Columns.new()
+		let loop_state = audio_plugin.SpatialAudioState.new()
+		listener.px = 0.0
+		for _ in 0u32..65u32 {
+			let e = ents.spawn()
+			loop_sources.insert(e, audio_plugin.AudioSource3D {
+				px: 2.0, max_dist: 50.0f32, clip_id: c_loop, gain: 1.0f32, looping: true,
+			}, 1u64)
+		}
+		let played_before = audio_api.sim_total_played(box_id)
+		let peak = 0.0f32
+		for _ in 0u32..60u32 {
+			audio_plugin.step_spatial_audio(mut loop_sources, listener, mut loop_state)
+			let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 1024u64))
+			for i in 0u64..1024u64 {
+				if std.f32.abs(pcm[i]) > peak { peak = std.f32.abs(pcm[i]) }
+			}
+		}
+		assert(audio_api.sim_total_played(box_id) - played_before == audio_api.MAX_VOICES)
+		assert(audio_api.Audio.active_voices() == audio_api.MAX_VOICES)
+		assert(peak > 0.5f32)
+
+		// Moving the 65th source closer promotes it once without causing subsequent thrashing
+		loop_sources.px[64] = 0.5
+		for _ in 0u32..5u32 {
+			audio_plugin.step_spatial_audio(mut loop_sources, listener, mut loop_state)
+		}
+		assert(loop_sources.voice_id[64] != 0u32)
+		assert(audio_api.sim_total_played(box_id) - played_before == audio_api.MAX_VOICES + 1u64)
 	}
 }
