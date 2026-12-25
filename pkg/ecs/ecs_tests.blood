@@ -835,9 +835,12 @@ test "apply_commands writes resource tables via ENTITY_INVALID and Entities.writ
 
 	let snap = ecs.Reflect.snapshot_json(w)
 	let w2 = make_test_tracked_world()
+	let e2_seq0 = ecs.Reflect.entities_write_seq(w2)
 	assert(ecs.Reflect.restore_json(mut w2, snap, 6u64))
 	assert(w2.entities == w.entities)
-	assert(ecs.Reflect.entities_write_seq(w2) > e_seq2)
+	assert(ecs.Reflect.entities_write_seq(w2) > e2_seq0)
+	assert(ecs.Reflect.restore_json(mut w, snap, 7u64))
+	assert(ecs.Reflect.entities_write_seq(w) > e_seq2)
 }
 
 priv fn meta_field(name: str, ty: u64, kind: str) -> std.meta.Field {
@@ -1376,7 +1379,6 @@ test "world restore_json rejects malformed Entities snapshots" {
 		"{\"entities\":{\"gens\":[2],\"alive\":[false],\"free\":[0,0],\"live_count\":0,\"write_seq\":1},\"tables\":[]}",
 		"{\"entities\":{\"gens\":[0],\"alive\":[true],\"free\":[],\"live_count\":1,\"write_seq\":1},\"tables\":[]}",
 		"{\"entities\":{\"gens\":[1],\"alive\":[true],\"free\":[],\"live_count\":2,\"write_seq\":1},\"tables\":[]}",
-		"{\"entities\":{\"gens\":[],\"alive\":[],\"free\":[],\"live_count\":0,\"write_seq\":18446744073709551615},\"tables\":[]}",
 	]
 	for i in 0..bad_snaps.len() {
 		assert(!ecs.Reflect.restore_json(mut w, bad_snaps[i], 2u64))
@@ -1801,4 +1803,67 @@ test "rewrite_json_objects rejects trailing garbage and empty input" {
 	}
 	let ok_ws = ecs.rewrite_json_objects("  {\"a\" : [ 1 , {} ] }  ") { _cur, mut _out => false }?
 	assert(ok_ws == "{\"a\":[1,{}]}")
+}
+
+test "R3-S2-1 R3-S2-3 R3-S2-4 R3-S2-11 snapshot write_seq isolation, relation idempotency and entity_at order, and CommandBuffer saturation" {
+	// R3-S2-1: snapshot write_seq at u64::MAX - 1 or u64::MAX does not poison dst.write_seq or trap spawn_entity.
+	let w = make_test_pong_world()
+	let _ = ecs.Reflect.spawn_entity(mut w)
+	let snap = ecs.Reflect.snapshot_json(w)
+	let near_max = snap.replace("\"write_seq\":1", "\"write_seq\":18446744073709551614")
+	let at_max = snap.replace("\"write_seq\":1", "\"write_seq\":18446744073709551615")
+	assert(ecs.Reflect.restore_json(mut w, near_max, 2u64))
+	let s1 = ecs.Reflect.spawn_entity(mut w)
+	assert(ecs.Reflect.is_entity_alive(w, s1))
+	assert(ecs.Reflect.restore_json(mut w, at_max, 3u64))
+	let s2 = ecs.Reflect.spawn_entity(mut w)
+	assert(ecs.Reflect.is_entity_alive(w, s2))
+
+	// R3-S2-3: writing a relation row's own JSON back does not reorder siblings or alter pack bytes and hashes.
+	let lw = ecs.TestLinkWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Dense.new<ecs.TestLinkTarget>(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		targeting: ecs.Relation.new<ecs.Targeting>(),
+	}
+	let p = ecs.Reflect.spawn_entity(mut lw)
+	let a = ecs.Reflect.spawn_entity(mut lw)
+	let b = ecs.Reflect.spawn_entity(mut lw)
+	assert(lw.child_of.set_parent(a, p, 1u64))
+	assert(lw.child_of.set_parent(b, p, 1u64))
+	let pack_before = ecs.Reflect.pack_table(lw, 1u64)
+	let hash_before = ecs.Reflect.table_chunk_hash(lw, 1u64, 0u64)
+	let .Some(a_json) = ecs.Reflect.get_json(lw, 1u64, a) else { assert(false); return () }
+	assert(ecs.Reflect.set_json(mut lw, 1u64, a, a_json, 1u64))
+	assert(lw.child_of.subjects_of(p) == [a, b])
+	assert(ecs.Reflect.pack_table(lw, 1u64) == pack_before)
+	assert(ecs.Reflect.table_chunk_hash(lw, 1u64, 0u64) == hash_before)
+	let dup_p: Vec<ecs.Entity> = [p, p]
+	assert(ecs.Reflect.set_json(mut lw, 1u64, a, std.json.encode(dup_p), 1u64))
+	assert(lw.child_of.subjects_of(p) == [a, b])
+
+	// R3-S2-4: Relation.entity_at indexes in canonical order so equal worlds agree after remove and restore.
+	let c = ecs.Reflect.spawn_entity(mut lw)
+	assert(lw.child_of.set_parent(c, p, 2u64))
+	assert(lw.child_of.clear_parent(a, 2u64))
+	let lw2 = ecs.TestLinkWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Dense.new<ecs.TestLinkTarget>(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		targeting: ecs.Relation.new<ecs.Targeting>(),
+	}
+	assert(ecs.Reflect.restore_json(mut lw2, ecs.Reflect.snapshot_json(lw), 3u64))
+	assert(lw == lw2)
+	assert(ecs.Reflect.entity_at(lw, 1u64, 0u64) == .Some(b) && ecs.Reflect.entity_at(lw2, 1u64, 0u64) == .Some(b))
+	assert(ecs.Reflect.entity_at(lw, 1u64, 1u64) == .Some(c) && ecs.Reflect.entity_at(lw2, 1u64, 1u64) == .Some(c))
+	assert(ecs.Reflect.entity_at(lw, 1u64, 2u64).is_none() && ecs.Reflect.entity_at(lw2, 1u64, 2u64).is_none())
+
+	// R3-S2-11: decoded CommandBuffer at next_placeholder == u32::MAX saturates without trapping.
+	let cmd_max = std.json.decode<ecs.CommandBuffer>("{\"commands\":[],\"next_placeholder\":4294967295}")?
+	assert(cmd_max.spawn() == ecs.ENTITY_INVALID)
+	assert(cmd_max.next_placeholder == ecs.NONE_SLOT && cmd_max.is_empty())
+	let cmd_near = std.json.decode<ecs.CommandBuffer>("{\"commands\":[],\"next_placeholder\":4294967294}")?
+	let valid_ph = cmd_near.spawn()
+	assert(valid_ph == ecs.Entity { index: 4294967294u32, gen: 0u32 })
+	assert(cmd_near.spawn() == ecs.ENTITY_INVALID)
 }
