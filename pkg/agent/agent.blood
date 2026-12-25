@@ -39,29 +39,10 @@ pub fn agent.remove_component_row<W: ecs.Reflect>(
 		return false
 	}
 	if info.storage == "relation" {
+		// `remove_row` would also remove pairs that point at `entity`, such as its children.
 		return ecs.Reflect.set_json(mut w, table_idx, entity, "[]", tick)
 	}
-	let packed = ecs.Reflect.pack_table(w, table_idx)
-	let .Some(pt) = ecs.packed_table_decode(packed.view_of()) else {
-		return false
-	}
-	let ents: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(pt.entities.len())
-	let blobs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(pt.blobs.len())
-	let removed = false
-	for i in 0u64..pt.entities.len() {
-		if pt.entities[i] == entity {
-			removed = true
-		} else {
-			ents.push(pt.entities[i])
-			blobs.push(pt.blobs[i].clone())
-		}
-	}
-	if !removed {
-		return false
-	}
-	let next_epoch = if tick > pt.epoch { tick } else { pt.epoch + 1u64 }
-	let repacked = ecs.packed_table_encode(next_epoch, ents, blobs)
-	ecs.Reflect.unpack_table(mut w, table_idx, repacked.view_of(), tick)
+	ecs.Reflect.remove_row(mut w, table_idx, entity, tick)
 }
 
 /// Applies one change to `w`. A change that is refused leaves `w` as it was.
@@ -73,6 +54,11 @@ pub fn agent.apply_transaction<W: ecs.Reflect>(mut w: W, tx: agent.Transaction, 
 			agent.TxResult { ok: ok, message: if ok { "despawned" } else { "not_found" } }
 		}
 		agent.Transaction.SetComponent { table_idx, entity, json } => {
+			if ecs.Reflect.table_info(w, table_idx) is .Some(info) {
+				if info.storage != "resource" && !ecs.Reflect.is_entity_alive(w, entity) {
+					return agent.TxResult { ok: false, message: "dead_entity" }
+				}
+			}
 			let ok = ecs.Reflect.set_json(mut w, table_idx, entity, json, tick)
 			agent.TxResult { ok: ok, message: if ok { "updated" } else { "invalid_table_or_json" } }
 		}
@@ -83,6 +69,11 @@ pub fn agent.apply_transaction<W: ecs.Reflect>(mut w: W, tx: agent.Transaction, 
 			agent.apply_transaction(mut w, agent.Transaction.SetComponent { table_idx: table_idx, entity: entity, json: json.clone() }, tick)
 		}
 		agent.Transaction.RemoveComponent { table_idx, entity } => {
+			if ecs.Reflect.table_info(w, table_idx) is .Some(info) {
+				if info.storage != "resource" && !ecs.Reflect.is_entity_alive(w, entity) {
+					return agent.TxResult { ok: false, message: "dead_entity" }
+				}
+			}
 			if ecs.Reflect.get_json(w, table_idx, entity).is_none() {
 				return agent.TxResult { ok: false, message: "not_found" }
 			}
@@ -109,6 +100,7 @@ pub struct agent.RpcRequest {
 	pub method: str
 	pub params_json: str = "{}"
 	pub auth_token: str = ""
+	pub world_seq: Option<u64> = .None
 }
 
 @derive(std.Eq, std.Show, std.Json)
@@ -480,8 +472,8 @@ pub fn agent.pick_entity_world<W: ecs.Reflect>(w: W, p: agent.PickEntityParams) 
 	}
 }
 
-/// Returns true for the requests that change the world or the simulation.
-/// List every such method of `agent.dispatch_request` here, because a host can refuse them.
+/// Returns true for requests that change the world or the simulation.
+/// Covers both `agent.dispatch_request` methods and host-handled `studio.pause` and `studio.resume` requests, because a host can refuse them.
 pub fn agent.changes_world(method: str) -> bool {
 	match method {
 		"world.spawn" | "world.despawn" | "world.set" | "world.set_by_name" => true,
@@ -649,13 +641,6 @@ pub struct agent.TraceFile {
 	pub expected_final_snapshot_json: str = ""
 }
 
-@derive(std.Eq, std.Show, std.Json)
-pub struct agent.InvariantViolation {
-	pub tick: u64
-	pub name: str
-	pub detail: str
-}
-
 // ---- Unit tests ----
 
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
@@ -800,4 +785,32 @@ test "studio.apply_transform keeps a small move of an f64 position far from the 
 	let shrink = "{\"entity\":${std.json.encode(near)},\"table_name\":\"transforms\",\"mode\":\"scale\",\"dx\":-9.0}"
 	let _ = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { method: "studio.apply_transform", params_json: shrink }), 3u64)
 	assert(w.transforms.get_cloned(near) == .Some(AgentXform { px: 0.11f32, py: 0.0f32, pz: -0.01f32, scale: 0.05f32 }))
+}
+
+test "apply_transaction rejects SetComponent and RemoveComponent on stale entity generations" {
+	let w = AgentTestWorld { entities: ecs.Entities.new(), tags: ecs.Sparse.new<AgentTag>() }
+	let first = ecs.Reflect.spawn_entity(mut w)
+	w.tags.insert(first, AgentTag { hp: 10i32 }, 1u64)
+	assert(ecs.Reflect.despawn_entity(mut w, first, 2u64))
+
+	let second = ecs.Reflect.spawn_entity(mut w)
+	assert(second.index == first.index && second.gen != first.gen)
+	w.tags.insert(second, AgentTag { hp: 200i32 }, 3u64)
+
+	let set_res = agent.apply_transaction(
+		mut w,
+		agent.Transaction.SetComponent { table_idx: 0u64, entity: first, json: "{\"hp\":999}" },
+		4u64,
+	)
+	assert(!set_res.ok && set_res.message == "dead_entity")
+	assert(w.tags.len() == 1u64 && w.tags.get_cloned(second) == .Some(AgentTag { hp: 200i32 }))
+	assert(w.tags.get_cloned(first).is_none())
+
+	let rm_res = agent.apply_transaction(
+		mut w,
+		agent.Transaction.RemoveComponent { table_idx: 0u64, entity: first },
+		5u64,
+	)
+	assert(!rm_res.ok && rm_res.message == "dead_entity")
+	assert(w.tags.len() == 1u64 && w.tags.get_cloned(second) == .Some(AgentTag { hp: 200i32 }))
 }
