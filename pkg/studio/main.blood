@@ -321,6 +321,9 @@ priv fn media_kind_to_asset_cat(kind: assets.MediaKind) -> u32 {
 	}
 }
 
+/// Sentinel `AssetItem.ref_idx` when a remote entry has no local preview buffer.
+priv const NO_ASSET_REF: u64 = 0xffff_ffff_ffff_ffffu64
+
 /// Shows the media of the server next to the local files. Items that the server no longer has go away.
 priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalog) {
 	let selected = match st.assets_ws.items.get_cloned(st.assets_ws.selected_item) {
@@ -328,7 +331,21 @@ priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalo
 		.None => ("", "")
 	}
 	let old_items = std.mem.take(mut st.assets_ws.items)
-	st.assets_ws.items = [item.clone() for item in old_items if !item.is_remote]
+	let old_clips = std.mem.take(mut st.assets_ws.audio_clips)
+	let local_items: Vec<studio.AssetItem> = []
+	let local_clips: Vec<studio.AudioAssetData> = []
+	for item in old_items {
+		if item.is_remote { continue }
+		if item.category == studio.ASSET_CAT_AUDIO && item.ref_idx < old_clips.len() {
+			let next_idx = local_clips.len()
+			local_clips.push(old_clips[item.ref_idx].clone())
+			local_items.push(studio.AssetItem { ref_idx: next_idx, ..item.clone() })
+		} else {
+			local_items.push(item.clone())
+		}
+	}
+	st.assets_ws.items = local_items
+	st.assets_ws.audio_clips = local_clips
 	for entry in cat.entries {
 		if st.assets_ws.items.any({ item => item.name == entry.name || (!entry.path.is_empty() && item.path == entry.path) }) { continue }
 		let category = media_kind_to_asset_cat(entry.kind)
@@ -343,11 +360,12 @@ priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalo
 		} else {
 			"${entry.byte_size}B"
 		}
-		let ref_idx: u64 = 0u64
+		let ref_idx: u64 = NO_ASSET_REF
 		if category == studio.ASSET_CAT_AUDIO && !entry.waveform_peaks.is_empty() {
 			let peak = 0.0f32
 			for p in entry.waveform_peaks { peak = std.f32.max(peak, p) }
-			let audio = studio.AudioAssetData {
+			ref_idx = st.assets_ws.audio_clips.len()
+			st.assets_ws.audio_clips.push(studio.AudioAssetData {
 				name: entry.name.clone(),
 				clip: assets.AudioClipData {
 					sample_rate: if entry.sample_rate > 0u32 { entry.sample_rate } else { 48000u32 },
@@ -357,13 +375,7 @@ priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalo
 				peaks: entry.waveform_peaks.clone(),
 				duration_sec: if entry.duration_s > 0.0f32 { entry.duration_s } else { 1.0f32 },
 				peak_amp: peak,
-			}
-			// The other items hold positions in this list, so a clip keeps its place.
-			ref_idx = st.assets_ws.audio_clips.len()
-			for item in old_items {
-				if item.is_remote && item.category == category && item.name == entry.name { ref_idx = item.ref_idx }
-			}
-			if ref_idx < st.assets_ws.audio_clips.len() { st.assets_ws.audio_clips[ref_idx] = move audio } else { st.assets_ws.audio_clips.push(move audio) }
+			})
 		}
 		st.assets_ws.items.push(studio.AssetItem {
 			name: entry.name.clone(),
@@ -391,13 +403,28 @@ priv fn decode_picture(format: str, width: u32, height: u32, data_b64: str) -> O
 	.Some(assets.TextureData { width: width, height: height, rgba: move raw })
 }
 
-/// Puts the pictures that have arrived into the window. It returns true if there was one.
+/// Puts the pictures that have arrived into the window and clears any removed pictures. Returns true if anything changed.
 priv fn show_pictures(mut st: studio.State, mut win: ui.Window) -> bool needs { ui.WindowHost, platform_native.WindowShim } {
 	let any = false
+	if std.mem.replace(mut st.clear_picture, false) {
+		let had_picture = !st.viewport_image.is_none() || !st.viewport_label.is_empty()
+		if !st.viewport_image.is_none() {
+			win.release_image(st.viewport_image)
+			st.viewport_image = ui.ImageId.none()
+		}
+		st.viewport_label = ""
+		if had_picture { any = true }
+	}
 	if std.mem.take(mut st.new_picture) is .Some(p) {
 		if decode_picture(p.format, p.width, p.height, p.data_b64) is .Some(td) {
 			st.viewport_image = win.replace_image(st.viewport_image, td.rgba.view_of(), td.width.to_u64(), td.height.to_u64())
 			st.viewport_label = if p.seq > 0u64 { "Picture ${p.seq}, ${td.width}x${td.height}" } else { "Static frame ${td.width}x${td.height}" }
+			any = true
+		}
+	}
+	for key in std.mem.take(mut st.cleared_previews) {
+		if st.plugin_previews.remove(key) is .Some(old) {
+			if !old.is_none() { win.release_image(old) }
 			any = true
 		}
 	}
@@ -454,6 +481,125 @@ priv fn render_native_ui_png(mut st: studio.State, mut cache: render.GpuCache, o
 	sh.screenshot(out_path)
 }
 
+priv const CLI_USAGE: str = "Usage:\n  studio demo [out.png] [--workspace <name>] [--assets-dir <dir>]\n  studio attach [port] [--viewport <png>] [--out <png>] [--2d] [--workspace <name>] [--assets-dir <dir>]\n\nOptions:\n  -h, --help            Show this help message\n  --workspace <name>    scene, animation, models, textures, assets, or plugin:<id>\n  --assets-dir <dir>    Scan an additional directory for local assets\n  --viewport <png>      Initial viewport image for attach mode\n  --out <png>           Render one headless frame to a PNG instead of opening a window\n  --2d                  Use 2D gizmo mode in attach mode\n"
+
+@derive(std.Eq, std.Show)
+priv enum CliAction {
+	Help
+	Error { message: str }
+	Demo { out_path: str, ws_id: u32, plugin_ws_id: str, assets_dir: str }
+	Attach { port: u16, vp_path: str, out_path: str, is_3d: bool, ws_id: u32, plugin_ws_id: str, assets_dir: str }
+}
+
+priv fn parse_cli(args: Vec<str>) -> CliAction {
+	if args.any({ a => a == "-h" || a == "--help" }) {
+		return CliAction.Help
+	}
+	if args.is_empty() {
+		return CliAction.Demo {
+			out_path: "/tmp/bloody-proofs/studio_native_ui_pbr.png",
+			ws_id: studio.WS_SCENE,
+			plugin_ws_id: "",
+			assets_dir: "",
+		}
+	}
+	let cmd = args[0]
+	if cmd == "help" {
+		return CliAction.Help
+	}
+	if cmd.starts_with("--") || cmd.starts_with("-") {
+		return CliAction.Error { message: "Unknown flag: ${cmd}" }
+	}
+	if cmd == "attach" {
+		let port_u64: u64 = 7777u64
+		let i: u64 = 1u64
+		if args.len() > 1u64 && !args[1].starts_with("-") {
+			port_u64 = try {
+				std.num.parse_u64(args[1])?
+			} catch {
+				std.Malformed => return CliAction.Error { message: "Invalid port: ${args[1]}" }
+				std.Overflow => return CliAction.Error { message: "Invalid port: ${args[1]}" }
+			}
+			if port_u64 > 65535u64 {
+				return CliAction.Error { message: "Invalid port: ${args[1]}" }
+			}
+			i = 2u64
+		}
+		let vp_path = ""
+		let out_path = ""
+		let is_3d = true
+		let ws_id: u32 = studio.WS_SCENE
+		let plugin_ws_id = ""
+		let assets_dir = ""
+		while i < args.len() {
+			let a = args[i]
+			if a == "--viewport" {
+				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --viewport" } }
+				vp_path = args[i + 1u64].clone()
+				i += 2u64
+			} else if a == "--out" {
+				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --out" } }
+				out_path = args[i + 1u64].clone()
+				i += 2u64
+			} else if a == "--workspace" {
+				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --workspace" } }
+				let (wid, pid) = parse_ws_arg(args[i + 1u64])
+				ws_id = wid
+				plugin_ws_id = pid
+				i += 2u64
+			} else if a == "--assets-dir" {
+				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --assets-dir" } }
+				assets_dir = args[i + 1u64].clone()
+				i += 2u64
+			} else if a == "--2d" {
+				is_3d = false
+				i += 1u64
+			} else if a.starts_with("--") || a.starts_with("-") {
+				return CliAction.Error { message: "Unknown flag: ${a}" }
+			} else {
+				return CliAction.Error { message: "Unexpected argument: ${a}" }
+			}
+		}
+		return CliAction.Attach {
+			port: port_u64.to_u16(),
+			vp_path: vp_path,
+			out_path: out_path,
+			is_3d: is_3d,
+			ws_id: ws_id,
+			plugin_ws_id: plugin_ws_id,
+			assets_dir: assets_dir,
+		}
+	}
+	if cmd != "demo" {
+		return CliAction.Error { message: "Unknown command: ${cmd}" }
+	}
+	let out_path = "/tmp/bloody-proofs/studio_native_ui_pbr.png"
+	let ws_id: u32 = studio.WS_SCENE
+	let plugin_ws_id = ""
+	let assets_dir = ""
+	let ai: u64 = 1u64
+	while ai < args.len() {
+		let a = args[ai]
+		if a == "--workspace" {
+			if ai + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --workspace" } }
+			let (wid, pid) = parse_ws_arg(args[ai + 1u64])
+			ws_id = wid
+			plugin_ws_id = pid
+			ai += 2u64
+		} else if a == "--assets-dir" {
+			if ai + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --assets-dir" } }
+			assets_dir = args[ai + 1u64].clone()
+			ai += 2u64
+		} else if a.starts_with("--") || a.starts_with("-") {
+			return CliAction.Error { message: "Unknown flag: ${a}" }
+		} else {
+			out_path = a.clone()
+			ai += 1u64
+		}
+	}
+	CliAction.Demo { out_path: out_path, ws_id: ws_id, plugin_ws_id: plugin_ws_id, assets_dir: assets_dir }
+}
+
 pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 	provide { std.sys.Host } {
 		provide { std.sys.Net.Live } {
@@ -461,35 +607,17 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 				provide { gpu_native.NativeShim } {
 					provide { platform_native.WindowShim } {
 						provide { audio_native.AudioShim } {
-							let args = std.os.args()
-							let cmd = if args.len() > 0u64 { args[0] } else { "demo" }
-
-							if cmd == "attach" {
-								let port_u64 = if args.len() > 1u64 {
-									try { std.num.parse_u64(args[1])? } catch { std.Malformed => 7777u64, std.Overflow => 7777u64 }
-								} else { 7777u64 }
-								let port = port_u64.to_u16()
-								let vp_path = ""
-								let out_path = ""
-								let is_3d = true
-								let ws_id: u32 = studio.WS_SCENE
-								let plugin_ws_id = ""
-								let assets_dir = ""
-								let i: u64 = 2u64
-								while i < args.len() {
-									if args[i] == "--viewport" && i + 1u64 < args.len() { vp_path = args[i + 1u64]; i += 2u64 }
-									else if args[i] == "--out" && i + 1u64 < args.len() { out_path = args[i + 1u64]; i += 2u64 }
-									else if args[i] == "--workspace" && i + 1u64 < args.len() {
-										let (wid, pid) = parse_ws_arg(args[i + 1u64])
-										ws_id = wid
-										plugin_ws_id = pid
-										i += 2u64
-									}
-									else if args[i] == "--assets-dir" && i + 1u64 < args.len() { assets_dir = args[i + 1u64].clone(); i += 2u64 }
-									else if args[i] == "--2d" { is_3d = false; i += 1u64 }
-									else { i += 1u64 }
+							let action = parse_cli(std.os.args())
+							match action {
+								.Help => {
+									std.sys.Stdio.write_out(CLI_USAGE)?
+									return 0u8
 								}
-
+								.Error { message } => {
+									std.sys.Stdio.eprintln("${message}\n${CLI_USAGE}")
+									return 2u8
+								}
+								.Attach { port, vp_path, out_path, is_3d, ws_id, plugin_ws_id, assets_dir } => {
 								let s = studio.Session.open(port)?
 								defer s.close()
 
@@ -544,6 +672,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 												for msg in queued {
 													s.handle(mut st, msg.clone())
 												}
+												let had_plugin_events = s.flush_plugin_events(mut st)
 												if st.assets_ws.rescan_requested {
 													scan_assets_dir(mut st)
 												}
@@ -582,7 +711,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 												let is_moving = studio.step_workspaces_tick(mut st, 0.016f32)
 												let has_news = s.step(mut st, clock.elapsed_ms())
 												let has_pictures = show_pictures(mut st, mut win)
-												if !queued.is_empty() || st.is_typing != was_typing || is_moving || has_news || has_pictures { sc.invalidate() }
+												if !queued.is_empty() || had_plugin_events || st.is_typing != was_typing || is_moving || has_news || has_pictures { sc.invalidate() }
 											}
 										}
 										return 0u8
@@ -609,30 +738,8 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								}
 								std.sys.Stdio.write_out("bloody_studio_native_ui: mode=attach workspace=${ws_disp} port=${port} title=${st.status.title} state=${studio.play_label(st)} entities=${st.status.entity_count} tables=${st.schema.tables.len()} contributions=${st.contributions.len()} tick=${st.status.tick} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
 								if errs == 0u32 && ok { return 0u8 } else { return 1u8 }
-							}
-
-							// Default "demo" mode: live loopback TCP RpcServer + live GPU workspace preview
-							let out_path = "/tmp/bloody-proofs/studio_native_ui_pbr.png"
-							let ws_id: u32 = studio.WS_SCENE
-							let plugin_ws_id = ""
-							let assets_dir = ""
-							let ai: u64 = 1u64
-							while ai < args.len() {
-								if args[ai] == "--workspace" && ai + 1u64 < args.len() {
-									let (wid, pid) = parse_ws_arg(args[ai + 1u64])
-									ws_id = wid
-									plugin_ws_id = pid
-									ai += 2u64
-								} else if args[ai] == "--assets-dir" && ai + 1u64 < args.len() {
-									assets_dir = args[ai + 1u64].clone()
-									ai += 2u64
-								} else if !args[ai].starts_with("--") {
-									out_path = args[ai]
-									ai += 1u64
-								} else {
-									ai += 1u64
 								}
-							}
+								.Demo { out_path, ws_id, plugin_ws_id, assets_dir } => {
 
 							let w = StudioSandboxWorld {
 								entities: ecs.Entities.new(),
@@ -728,6 +835,8 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 							}
 							std.sys.Stdio.write_out("bloody_studio_native_ui: mode=demo workspace=${ws_disp} port=${port} contributions=${st.contributions.len()} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
 							if errs == 0u32 && ok { 0u8 } else { 1u8 }
+								}
+							}
 						}
 					}
 				}
@@ -795,4 +904,47 @@ test "glTF clip duration falls back only when no channel has a usable end time" 
 	}
 	ga.samplers[1].input_times = [0.5f32]
 	assert(gltf_clip_duration(ga, 2u64) == 0.5f32)
+}
+
+test "parse_cli handles help, valid demo/attach args, and rejects unknown flags" {
+	assert(parse_cli(["-h"]) == CliAction.Help)
+	assert(parse_cli(["--help"]) == CliAction.Help)
+	assert(parse_cli(["demo", "--help"]) == CliAction.Help)
+	assert(parse_cli(["attach", "-h"]) == CliAction.Help)
+	assert(parse_cli(["--bogus"]) is CliAction.Error { .. })
+	assert(parse_cli(["demo", "--bogus"]) is CliAction.Error { .. })
+	assert(parse_cli(["attach", "7777", "--bogus"]) is CliAction.Error { .. })
+	assert(parse_cli(["attach", "--bogus"]) is CliAction.Error { .. })
+	assert(parse_cli(["demo", "--workspace"]) is CliAction.Error { .. })
+	assert(parse_cli(["attach", "notaport"]) is CliAction.Error { .. })
+	assert(parse_cli([]) == CliAction.Demo {
+		out_path: "/tmp/bloody-proofs/studio_native_ui_pbr.png",
+		ws_id: studio.WS_SCENE,
+		plugin_ws_id: "",
+		assets_dir: "",
+	})
+	assert(parse_cli(["demo", "out.png", "--workspace", "models", "--assets-dir", "/a"]) == CliAction.Demo {
+		out_path: "out.png",
+		ws_id: studio.WS_MODELS,
+		plugin_ws_id: "",
+		assets_dir: "/a",
+	})
+	assert(parse_cli(["attach", "8080", "--2d", "--out", "cap.png", "--workspace", "plugin:nav"]) == CliAction.Attach {
+		port: 8080u16,
+		vp_path: "",
+		out_path: "cap.png",
+		is_3d: false,
+		ws_id: studio.WS_PLUGIN,
+		plugin_ws_id: "nav",
+		assets_dir: "",
+	})
+	assert(parse_cli(["attach", "--out", "cap.png"]) == CliAction.Attach {
+		port: 7777u16,
+		vp_path: "",
+		out_path: "cap.png",
+		is_3d: true,
+		ws_id: studio.WS_SCENE,
+		plugin_ws_id: "",
+		assets_dir: "",
+	})
 }
