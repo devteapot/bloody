@@ -1,0 +1,270 @@
+namespace audio_plugin;
+
+// ---------------------------------------------------------------------------
+// 3D spatial audio: emitter and listener ECS columns, distance attenuation,
+// stereo pan, Doppler pitch, and the per-tick voice update.
+// ---------------------------------------------------------------------------
+
+pub const audio_plugin.ROLLOFF_INVERSE: u32 = 0u32
+pub const audio_plugin.ROLLOFF_LINEAR: u32 = 1u32
+pub const audio_plugin.ROLLOFF_EXPONENTIAL: u32 = 2u32
+
+/// ECS 3D spatial sound emitter component stored in Structure-of-Arrays columns.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct audio_plugin.AudioSource3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub vz: f32 = 0.0f32
+	pub clip_id: u32 = 0u32
+	pub voice_id: u32 = 0u32
+	pub bus: u32 = 0u32
+	pub ref_dist: f32 = 1.0f32
+	pub max_dist: f32 = 50.0f32
+	pub rolloff_mode: u32 = 0u32
+	pub rolloff_factor: f32 = 1.0f32
+	pub doppler_factor: f32 = 1.0f32
+	pub gain: f32 = 1.0f32
+	pub pitch: f32 = 1.0f32
+	pub looping: bool = false
+	pub active: bool = true
+}
+
+/// ECS 3D spatial audio listener component stored in Structure-of-Arrays columns.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+pub struct audio_plugin.AudioListener3D {
+	pub px: f64 = 0.0
+	pub py: f64 = 0.0
+	pub pz: f64 = 0.0
+	pub vx: f32 = 0.0f32
+	pub vy: f32 = 0.0f32
+	pub vz: f32 = 0.0f32
+	pub right_x: f32 = 1.0f32
+	pub right_y: f32 = 0.0f32
+	pub right_z: f32 = 0.0f32
+	pub fwd_x: f32 = 0.0f32
+	pub fwd_y: f32 = 0.0f32
+	pub fwd_z: f32 = -1.0f32
+	pub speed_of_sound: f32 = 343.0f32
+}
+
+/// Computes `(attenuation_gain, stereo_pan)` for a 3D sound source relative to a listener.
+pub fn audio_plugin.compute_spatial_3d(
+	listener_pos: spatial.WorldPos,
+	listener_right: spatial.Vec3,
+	source_pos: spatial.WorldPos,
+	ref_dist: f32,
+	max_dist: f32,
+) -> (f32, f32) {
+	let rel = source_pos.to_camera_relative(listener_pos)
+	let dist = rel.len()
+	let r_ref = if ref_dist < 0.001f32 { 0.001f32 } else { ref_dist }
+	let r_max = if max_dist <= r_ref { r_ref + 1.0f32 } else { max_dist }
+
+	let gain = if dist <= r_ref {
+		1.0f32
+	} else if dist >= r_max {
+		0.0f32
+	} else {
+		let t = (dist - r_ref) / (r_max - r_ref)
+		std.f32.clamp((r_ref / dist) * (1.0f32 - t), 0.0f32, 1.0f32)
+	}
+
+	let pan = if dist <= 0.0001f32 {
+		0.0f32
+	} else {
+		let dir = rel.scale(1.0f32 / dist)
+		let right_n = listener_right.normalize()
+		std.f32.clamp(dir.dot(right_n), -1.0f32, 1.0f32)
+	}
+
+	(gain, pan)
+}
+
+/// Computes `(attenuation_gain, stereo_pan, doppler_pitch)` with inverse, linear, or exponential
+/// rolloff and relative-velocity Doppler shift.
+pub fn audio_plugin.compute_spatial_3d_ex(
+	listener_pos: spatial.WorldPos,
+	listener_vel: spatial.Vec3,
+	listener_right: spatial.Vec3,
+	source_pos: spatial.WorldPos,
+	source_vel: spatial.Vec3,
+	ref_dist: f32,
+	max_dist: f32,
+	rolloff_mode: u32,
+	rolloff_factor: f32,
+	doppler_factor: f32,
+	speed_of_sound: f32,
+) -> (f32, f32, f32) {
+	let rel = source_pos.to_camera_relative(listener_pos)
+	let dist = rel.len()
+	let r_ref = if ref_dist < 0.001f32 { 0.001f32 } else { ref_dist }
+	let r_max = if max_dist <= r_ref { r_ref + 1.0f32 } else { max_dist }
+	let rf = if rolloff_factor < 0.0f32 { 0.0f32 } else { rolloff_factor }
+
+	let gain = if dist <= r_ref {
+		1.0f32
+	} else if dist >= r_max {
+		0.0f32
+	} else if rolloff_mode == audio_plugin.ROLLOFF_LINEAR {
+		let t = (dist - r_ref) / (r_max - r_ref)
+		std.f32.clamp(1.0f32 - rf * t, 0.0f32, 1.0f32)
+	} else if rolloff_mode == audio_plugin.ROLLOFF_EXPONENTIAL {
+		let norm_d = (dist - r_ref) / r_ref
+		std.f32.clamp(std.f32.exp(-rf * norm_d), 0.0f32, 1.0f32)
+	} else {
+		let denom = r_ref + rf * (dist - r_ref)
+		if denom <= 0.0001f32 { 1.0f32 } else { std.f32.clamp(r_ref / denom, 0.0f32, 1.0f32) }
+	}
+
+	let pan = if dist <= 0.0001f32 {
+		0.0f32
+	} else {
+		let dir = rel.scale(1.0f32 / dist)
+		let right_n = listener_right.normalize()
+		std.f32.clamp(dir.dot(right_n), -1.0f32, 1.0f32)
+	}
+
+	let c = if speed_of_sound < 1.0f32 { 343.0f32 } else { speed_of_sound }
+	let doppler = if dist <= 0.0001f32 || doppler_factor <= 0.0f32 {
+		1.0f32
+	} else {
+		let dir = rel.scale(1.0f32 / dist)
+		let max_v = c * 0.9f32
+		let v_l = std.f32.clamp(listener_vel.dot(dir), -max_v, max_v)
+		let v_s = std.f32.clamp(source_vel.dot(dir), -max_v, max_v)
+		let df = std.f32.clamp(doppler_factor, 0.0f32, 4.0f32)
+		let num = c + df * v_l
+		let den = c + df * v_s
+		if den <= 0.01f32 { 4.0f32 } else { std.f32.clamp(num / den, 0.25f32, 4.0f32) }
+	}
+
+	(gain, pan, doppler)
+}
+
+/// Steps all 3D spatial audio sources in `sources` relative to `listener`, auto-starting
+/// inactive voices when `clip_id != 0` and updating live gain, pan, and Doppler pitch.
+pub fn audio_plugin.step_spatial_audio(
+	mut sources: audio_plugin.AudioSource3D.Columns,
+	listener: audio_plugin.AudioListener3D,
+) needs { audio_api.Audio } {
+	let lpos = spatial.WorldPos.new(listener.px, listener.py, listener.pz)
+	let lvel = spatial.Vec3.new(listener.vx, listener.vy, listener.vz)
+	let lright = spatial.Vec3.new(listener.right_x, listener.right_y, listener.right_z)
+	let sos = listener.speed_of_sound
+
+	for i in 0..sources.len() {
+		if !sources.active[i] {
+			let vid = sources.voice_id[i]
+			if vid != 0u32 {
+				audio_api.Audio.stop(audio_api.VoiceId { id: vid })
+				sources.voice_id[i] = 0u32
+			}
+			continue
+		}
+		let spos = spatial.WorldPos.new(sources.px[i], sources.py[i], sources.pz[i])
+		let svel = spatial.Vec3.new(sources.vx[i], sources.vy[i], sources.vz[i])
+		let (atten, pan, doppler) = audio_plugin.compute_spatial_3d_ex(
+			lpos,
+			lvel,
+			lright,
+			spos,
+			svel,
+			sources.ref_dist[i],
+			sources.max_dist[i],
+			sources.rolloff_mode[i],
+			sources.rolloff_factor[i],
+			sources.doppler_factor[i],
+			sos,
+		)
+		let eff_gain = sources.gain[i] * atten
+		let eff_pitch = std.f32.clamp(sources.pitch[i] * doppler, 0.05f32, 4.0f32)
+
+		let vid = sources.voice_id[i]
+		if vid == 0u32 {
+			let cid = sources.clip_id[i]
+			if cid != 0u32 {
+				let started = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+					clip_id: cid,
+					gain: eff_gain,
+					pan: pan,
+					pitch: eff_pitch,
+					bus: sources.bus[i],
+					looping: sources.looping[i],
+				})
+				sources.voice_id[i] = started
+			}
+		} else {
+			audio_api.Audio.set_voice_params(vid, eff_gain, pan, eff_pitch)
+		}
+	}
+}
+
+test "audio_plugin compute_spatial_3d pans left and right and attenuates by distance" {
+	// 3D spatialization left/right pan and distance attenuation
+	let listener = spatial.WorldPos.new(0.0, 0.0, 0.0)
+	let right = spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	let (g_right, p_right) = audio_plugin.compute_spatial_3d(listener, right, spatial.WorldPos.new(5.0, 0.0, 0.0), 2.0f32, 20.0f32)
+	let (g_left, p_left) = audio_plugin.compute_spatial_3d(listener, right, spatial.WorldPos.new(-5.0, 0.0, 0.0), 2.0f32, 20.0f32)
+	let (g_far, _) = audio_plugin.compute_spatial_3d(listener, right, spatial.WorldPos.new(25.0, 0.0, 0.0), 2.0f32, 20.0f32)
+	assert(p_right > 0.9f32 && p_left < -0.9f32)
+	assert(g_right > 0.1f32 && g_right < 0.8f32 && g_left == g_right)
+	assert(g_far == 0.0f32)
+}
+
+test "audio_plugin rolloff modes, Doppler shift, and step_spatial_audio voice updates" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+
+	provide { audio_api.Audio.Sim(box_id) } {
+		let dc_clip: Vec<f32> = Vec.with_capacity<f32>(128u64)
+		for _ in 0..128u32 { dc_clip.push(0.5f32) }
+		let tid = audio_api.Audio.upload_clip(dc_clip.view_of(), 48000u32, 1u16)
+		let pcm: Vec<f32> = Vec.with_capacity<f32>(512u64)
+		for _ in 0..512u64 { pcm.push(0.0f32) }
+
+		let lpos = spatial.WorldPos.new(0.0, 0.0, 0.0)
+		let lvel = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		let lright = spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		let spos = spatial.WorldPos.new(10.0, 0.0, 0.0)
+		let (g_inv, p_inv, d_approach) = audio_plugin.compute_spatial_3d_ex(
+			lpos, lvel, lright, spos, spatial.Vec3.new(-34.3f32, 0.0f32, 0.0f32),
+			2.0f32, 50.0f32, audio_plugin.ROLLOFF_INVERSE, 1.0f32, 1.0f32, 343.0f32,
+		)
+		let (g_lin, _, d_recede) = audio_plugin.compute_spatial_3d_ex(
+			lpos, lvel, lright, spos, spatial.Vec3.new(34.3f32, 0.0f32, 0.0f32),
+			2.0f32, 50.0f32, audio_plugin.ROLLOFF_LINEAR, 1.0f32, 1.0f32, 343.0f32,
+		)
+		let (g_exp, _, _) = audio_plugin.compute_spatial_3d_ex(
+			lpos, lvel, lright, spos, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+			2.0f32, 50.0f32, audio_plugin.ROLLOFF_EXPONENTIAL, 1.0f32, 1.0f32, 343.0f32,
+		)
+		assert(p_inv > 0.99f32)
+		assert(g_inv > 0.1f32 && g_inv < 0.3f32)
+		assert(g_lin > 0.8f32 && g_lin < 0.9f32)
+		assert(g_exp > 0.01f32 && g_exp < 0.05f32)
+		assert(d_approach > 1.05f32 && d_recede < 0.95f32)
+
+		let ents = ecs.Entities.new()
+		let e1 = ents.spawn()
+		let sources = audio_plugin.AudioSource3D.Columns.new()
+		sources.insert(e1, audio_plugin.AudioSource3D {
+			px: 5.0, py: 0.0, pz: 0.0,
+			vx: -20.0f32, vy: 0.0f32, vz: 0.0f32,
+			clip_id: tid,
+			ref_dist: 1.0f32, max_dist: 20.0f32,
+			looping: true,
+		}, 1u64)
+		let listener = audio_plugin.AudioListener3D { px: 0.0, py: 0.0, pz: 0.0 }
+		audio_plugin.step_spatial_audio(mut sources, listener)
+		assert(sources.voice_id[0] > 0u32)
+		assert(audio_api.Audio.voice_is_playing(sources.voice_id[0]))
+		// Moving source to left updates live voice pan cleanly
+		sources.px[0] = -5.0
+		audio_plugin.step_spatial_audio(mut sources, listener)
+		let _ = audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 512u64))
+		assert(std.f32.abs(pcm[0]) > std.f32.abs(pcm[1]) * 3.0f32)
+	}
+}
