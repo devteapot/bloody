@@ -750,10 +750,19 @@ priv fn rewrite_wire_to_local_entities<W: ecs.Reflect>(
 	}
 }
 
+priv struct net.PendingWireRow {
+	pub table_idx: u64
+	pub net_id: net.NetId
+	pub row_json: str
+}
+
 /// Builds a binary `InterestDeltaBin` for `client_id` using `NetEntityMap` remapping
 /// (including embedded `ecs.Entity` references rewritten to `NetId` wire refs),
 /// `ReplicateMode.Owner` enforcement, ack + in-flight pending baseline diffing,
 /// per-component row tombstones, and `despawned` tombstones.
+/// Only relevant entities with at least one replicated row visible to `client_id` receive an
+/// active wire `NetId`, so references to currently rowless targets re-hash and resend automatically
+/// once the target gains its first replicated row.
 /// The confirmed baseline only advances when `baseline.ack(tick)` is called.
 pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 	w: W,
@@ -769,6 +778,7 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 	let alive_relevant: Vec<ecs.Entity> = []
 	let active_net_ids: Vec<u64> = []
 	let active_net_by_entity = Map.new<ecs.Entity, u64>()
+	let raw_rows: Vec<net.PendingWireRow> = []
 	let next_rows: Vec<net.RowTombstone> = []
 	let next_hashes = Map.new<u64, u64>()
 	let base_tick = baseline.acked_tick
@@ -777,11 +787,6 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 		let e = relevant_entities[ei]
 		if ecs.Reflect.is_entity_alive(w, e) && !entity_in_list(alive_relevant, e) {
 			alive_relevant.push(e)
-			let nid = net_map.register(e)
-			active_net_by_entity.insert(e, nid.id)
-			if !u64_in_list(active_net_ids, nid.id) {
-				active_net_ids.push(nid.id)
-			}
 		}
 	}
 
@@ -797,20 +802,35 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 				if mode == .Owner && !owners.is_owned_by(e, client_id) { continue }
 				let .Some(row_json) = ecs.Reflect.get_json(w, ti, e) else { continue }
 				let nid = net_map.register(e)
-				let wire_json = rewrite_entities_to_wire(row_json, active_net_by_entity)
-				let rbytes = std.bytes.of_str(wire_json)
-				let rhash = hash_row_bytes(ti, nid.id, rbytes.view_of())
-				let rkey = baseline_row_key(ti, nid.id)
-				next_rows.push(net.RowTombstone { table_idx: ti, net_id: nid })
-				next_hashes.insert(rkey, rhash)
-				if !row_matches_all_baselines(baseline, rkey, rhash) {
-					rows.push(net.BinRowDelta {
-						table_idx: ti,
-						net_id: nid,
-						row_bytes: move rbytes,
-					})
+				if active_net_by_entity.lookup(e).is_none() {
+					active_net_by_entity.insert(e, nid.id)
+					if !u64_in_list(active_net_ids, nid.id) {
+						active_net_ids.push(nid.id)
+					}
 				}
+				raw_rows.push(net.PendingWireRow {
+					table_idx: ti,
+					net_id: nid,
+					row_json: row_json,
+				})
 			}
+		}
+	}
+
+	for ri in 0u64..raw_rows.len() {
+		let raw = raw_rows[ri]
+		let wire_json = rewrite_entities_to_wire(raw.row_json, active_net_by_entity)
+		let rbytes = std.bytes.of_str(wire_json)
+		let rhash = hash_row_bytes(raw.table_idx, raw.net_id.id, rbytes.view_of())
+		let rkey = baseline_row_key(raw.table_idx, raw.net_id.id)
+		next_rows.push(net.RowTombstone { table_idx: raw.table_idx, net_id: raw.net_id })
+		next_hashes.insert(rkey, rhash)
+		if !row_matches_all_baselines(baseline, rkey, rhash) {
+			rows.push(net.BinRowDelta {
+				table_idx: raw.table_idx,
+				net_id: raw.net_id,
+				row_bytes: move rbytes,
+			})
 		}
 	}
 
@@ -2487,4 +2507,114 @@ test "regression R4-S6-10 embedded ecs.Entity references remap through NetId acr
 	assert(net.apply_interest_delta_bin(mut cli, forged, mut cli_map) == 1u64)
 	let .Some(link_b3) = cli.links.get_cloned(cli_b) else { assert(false); return () }
 	assert(link_b3.target == ecs.ENTITY_INVALID)
+}
+
+@derive(ecs.World)
+priv struct net.LateRowRefWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub links: ecs.Sparse<net.RefLink>
+	@ecs.World(policy: "replicate=interest")
+	pub pos: net.InterestPos.Columns
+	@ecs.World(policy: "replicate=owner")
+	pub secrets: net.OwnerSecret.Columns
+}
+
+test "regression R5-S6-2 entity references converge when rowless target gains a row, loses a row, transfers ownership, or despawns" {
+	let srv = net.LateRowRefWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Sparse.new<net.RefLink>(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let cli = net.LateRowRefWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Sparse.new<net.RefLink>(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let srv_a = srv.entities.spawn()
+	let srv_b = srv.entities.spawn()
+	let srv_c = srv.entities.spawn()
+	let srv_d = srv.entities.spawn()
+
+	// A references B (rowless), C (stays rowless), and D (owner-only owned by another client).
+	srv.links.insert(srv_a, net.RefLink { target: srv_b, label: 1u32, peers: [srv_c, srv_d] }, 1u64)
+	srv.secrets.insert(srv_d, net.OwnerSecret { gold: 55u32 }, 1u64)
+
+	let owners = net.OwnerMap.new()
+	owners.set_owner(srv_d, 2u64)
+	let srv_map = net.NetEntityMap.new()
+	let cli_map = net.NetEntityMap.new()
+	let baseline = net.ClientBaseline.new()
+
+	// Tick 1: B, C, and D have no replicated rows visible to client 1.
+	let d1 = net.build_interest_delta_bin(srv, 1u32, 1u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d1.rows.len() == 1u64)
+	assert(net.apply_interest_delta_bin(mut cli, d1, mut cli_map) == 1u64)
+	assert(baseline.ack(1u64))
+	let .Some(nid_a) = srv_map.net_of(srv_a) else { assert(false); return () }
+	let .Some(cli_a) = cli_map.local_of(nid_a) else { assert(false); return () }
+	assert(cli.entities.live_count == 1u64)
+	let .Some(la1) = cli.links.get_cloned(cli_a) else { assert(false); return () }
+	assert(la1.target == ecs.ENTITY_INVALID && la1.peers.len() == 2u64)
+	assert(la1.peers[0] == ecs.ENTITY_INVALID && la1.peers[1] == ecs.ENTITY_INVALID)
+
+	// Tick 2: B gains its first replicated row (pos). A's row must re-hash and resend so A.target converges to cli_b.
+	srv.pos.insert(srv_b, net.InterestPos { x: 12.0f32, y: 34.0f32 }, 2u64)
+	let d2 = net.build_interest_delta_bin(srv, 1u32, 2u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d2.rows.len() == 2u64)
+	assert(net.apply_interest_delta_bin(mut cli, d2, mut cli_map) == 2u64)
+	assert(baseline.ack(2u64))
+
+	// Steady ticks 3..5: no redundant resends; A.target points to cli_b and C stays invalid/unspawned.
+	for t in 3u64..6u64 {
+		let dt = net.build_interest_delta_bin(srv, 1u32, t, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+		assert(dt.rows.is_empty() && dt.removed_rows.is_empty() && dt.despawned.is_empty())
+		assert(net.apply_interest_delta_bin(mut cli, dt, mut cli_map) == 0u64)
+		assert(baseline.ack(t))
+	}
+	let .Some(nid_b) = srv_map.net_of(srv_b) else { assert(false); return () }
+	let .Some(cli_b) = cli_map.local_of(nid_b) else { assert(false); return () }
+	assert(cli.pos.get(cli_b) == .Some(net.InterestPos { x: 12.0f32, y: 34.0f32 }))
+	let .Some(la5) = cli.links.get_cloned(cli_a) else { assert(false); return () }
+	assert(la5.target == cli_b && la5.peers[0] == ecs.ENTITY_INVALID && la5.peers[1] == ecs.ENTITY_INVALID)
+
+	// Tick 6: transfer ownership of D to client 1 -> D materializes and A.peers[1] converges to cli_d.
+	owners.set_owner(srv_d, 1u64)
+	let d6 = net.build_interest_delta_bin(srv, 1u32, 6u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d6.rows.len() == 2u64)
+	assert(net.apply_interest_delta_bin(mut cli, d6, mut cli_map) == 2u64)
+	assert(baseline.ack(6u64))
+	let .Some(nid_d) = srv_map.net_of(srv_d) else { assert(false); return () }
+	let .Some(cli_d) = cli_map.local_of(nid_d) else { assert(false); return () }
+	assert(cli.secrets.get(cli_d) == .Some(net.OwnerSecret { gold: 55u32 }))
+	let .Some(la6) = cli.links.get_cloned(cli_a) else { assert(false); return () }
+	assert(la6.target == cli_b && la6.peers[1] == cli_d)
+
+	// Tick 7: remove B's only replicated row while B stays alive and relevant -> B despawns on client and A.target clears.
+	assert(srv.pos.remove(srv_b, 7u64))
+	let d7 = net.build_interest_delta_bin(srv, 1u32, 7u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d7.despawned.len() == 1u64 && d7.despawned[0] == nid_b.id)
+	assert(net.apply_interest_delta_bin(mut cli, d7, mut cli_map) == 1u64)
+	assert(cli_map.local_of(nid_b).is_none())
+	assert((cli.links.get_cloned(cli_a) ?? net.RefLink { target: ecs.ENTITY_INVALID }).target == ecs.ENTITY_INVALID)
+
+	// Tick 8 (with tick 7 unacked!): B regains its pos row -> resends both B and A so A.target points to new cli_b2.
+	srv.pos.insert(srv_b, net.InterestPos { x: 12.0f32, y: 34.0f32 }, 8u64)
+	let d8 = net.build_interest_delta_bin(srv, 1u32, 8u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d8, mut cli_map) == 2u64)
+	assert(baseline.ack(8u64))
+	let .Some(cli_b2) = cli_map.local_of(nid_b) else { assert(false); return () }
+	assert((cli.links.get_cloned(cli_a) ?? net.RefLink { target: ecs.ENTITY_INVALID }).target == cli_b2)
+
+	// Tick 9: despawn both B (with row) and C (rowless) on server -> B despawns cleanly, A.target becomes invalid.
+	assert(srv.entities.despawn(srv_b))
+	assert(srv.entities.despawn(srv_c))
+	let d9 = net.build_interest_delta_bin(srv, 1u32, 9u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d9.despawned.len() == 1u64 && d9.despawned[0] == nid_b.id)
+	assert(net.apply_interest_delta_bin(mut cli, d9, mut cli_map) == 1u64)
+	assert(baseline.ack(9u64))
+	assert(cli_map.local_of(nid_b).is_none())
+	assert((cli.links.get_cloned(cli_a) ?? net.RefLink { target: ecs.ENTITY_INVALID }).target == ecs.ENTITY_INVALID)
 }
