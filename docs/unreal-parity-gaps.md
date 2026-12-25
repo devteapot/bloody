@@ -1,6 +1,6 @@
 # Unreal Engine 5 (5.4 and 5.5) vs. Bloody feature parity gap analysis
 
-This report compares the 41 Bloody packages under `pkg/` (`ls -1 pkg`) against Unreal Engine 5.4 and 5.5, focusing on AAA 3D worlds and MMO scale.
+This report compares the 42 Bloody packages under `pkg/` (`ls -1 pkg`) against Unreal Engine 5.4 and 5.5, focusing on AAA 3D worlds and MMO scale.
 
 ## 1. Unreal Engine 5 vs. Bloody parity matrix
 
@@ -24,7 +24,7 @@ This report compares the 41 Bloody packages under `pkg/` (`ls -1 pkg`) against U
 | Audio | MetaSounds procedural DSP graph, sampled asset streaming, 3D spatialization, occlusion, submixes. | `Audio.Sim`, `Audio.Wasm` (64 voices with HRTF helpers), native PipeWire, ALSA, CoreAudio, and WASAPI backends (`pkg/audio_native`), per-bus DSP effects, streaming PCM ring, 3D attenuation and Doppler, and WAV, FLAC, OGG, and QOA decoders. No node-based MetaSounds DSP graph or acoustic occlusion raycasting. | Partial |
 | MMO replication and replay | Iris Replication System (spatial grid filtering, prioritization, dormancy, quantization, fast-array deltas) and DemoNetDriver replay. | `@ecs.World(policy: "replicate=...")`, `NetEntityMap`, `WorldDelta`, binary `InterestDeltaBin`, `MultiZoneServer<W>`, `Transport.UdpReliablePeer`, and `agent.TraceFile` input replay (`pkg/net`, `pkg/server_native`). Missing Iris-style dormancy and priority budgets, bit-packed quantization, unreliable QUIC datagrams, and raw packet replay. | Partial |
 | Profiling and diagnostics | Unreal Insights binary trace profiler (CPU, GPU, memory, network); Gameplay Debugger HUD. | `diagnostics.Profiler`, `DiagnosticsStore`, Chrome Trace JSON export, `TimestampQuerySet` GPU timing, 2D and 3D `DebugGizmos`, and Studio profiler UI (`pkg/diagnostics`, `pkg/studio`). No streaming binary trace viewer like Unreal Insights. | Partial |
-| Live coding, scripting, editor | Live Coding C++ hot reload, Blueprint visual scripting, full 3D Unreal Editor. | `hot_reload.ReloadSession` with `schema_abi_hash` and `hot_reload_native` (`inotify` and `kqueue`), `pkg/scripting` text VM, `@derive(plugin.App)` and `pkg/plugin_native` plugins, `pkg/agent` JSON-RPC, `pkg/scene` edits with undo and redo, `pkg/editor` 3D gizmos, and standalone Bloody Studio (`pkg/studio`). No node-based Blueprint visual scripting. | Ahead on agent RPC and hot reload, partial on visual scripting |
+| Live coding, scripting, editor | Live Coding C++ hot reload, Blueprint visual scripting, full 3D Unreal Editor. | `hot_reload.ReloadSession` with `schema_abi_hash` and `hot_reload_native` (`inotify`, `FSEvents`, and `ReadDirectoryChangesExW`), `pkg/scripting` text VM, `@derive(plugin.App)` and `pkg/plugin_native` plugins, `pkg/agent` JSON-RPC, `pkg/scene` edits with undo and redo, `pkg/editor` 3D gizmos, and standalone Bloody Studio (`pkg/studio`). No node-based Blueprint visual scripting. | Ahead on agent RPC and hot reload, partial on visual scripting |
 | Automated testing and verification | Functional Tests, Automation Tool, Gauntlet multi-process soak testing. | `pkg/test_runner`, `verify.spec` formal proofs, `verify.compare`, `agent.TraceFile` deterministic replay, `pkg/inspect_cli`, and the workspace test suite (`blood test --all-reaching`). No multi-node Gauntlet soak orchestrator. | Ahead on formal proofs and determinism |
 
 ## 2. Remaining UE5 and AAA-MMO gaps

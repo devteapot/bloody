@@ -1,6 +1,6 @@
 # Bloody vs. Bevy (0.15 and 0.16) feature parity audit
 
-This document compares the 41 Bloody packages under `pkg/` (`ls -1 pkg`) against Bevy 0.15 and 0.16.
+This document compares the 42 Bloody packages under `pkg/` (`ls -1 pkg`) against Bevy 0.15 and 0.16.
 
 ## 1. Subsystem parity matrix
 
