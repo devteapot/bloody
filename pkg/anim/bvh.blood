@@ -1,0 +1,593 @@
+namespace anim;
+
+/// Explicit safety caps for BVH motion-capture parsing.
+pub const anim.BVH_MAX_JOINTS: u64 = 1024u64
+pub const anim.BVH_MAX_FRAMES: u64 = 100_000u64
+pub const anim.BVH_MAX_DEPTH: u64 = 128u64
+pub const anim.BVH_MAX_CHANNELS: u64 = 6144u64
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.BvhError {
+	pub detail: str
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum anim.BvhAxis {
+	X
+	Y
+	Z
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub enum anim.BvhChannelKind {
+	Position
+	Rotation
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct anim.BvhChannel {
+	pub axis: anim.BvhAxis
+	pub kind: anim.BvhChannelKind
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.BvhJoint {
+	pub name: str
+	pub parent: i32
+	pub offset: spatial.Vec3
+	pub channels: Vec<anim.BvhChannel>
+	pub end_site_offset: Option<spatial.Vec3> = .None
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.BvhClipData {
+	pub joints: Vec<anim.BvhJoint>
+	pub frame_time: f32
+	pub frame_count: u64
+	pub channel_count: u64
+	pub data: Vec<f32>
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.BvhImportOptions {
+	pub scale: f32 = 1.0f32
+	pub clip_name: str = "bvh"
+	pub looping: bool = true
+	pub max_joints: u64 = anim.BVH_MAX_JOINTS
+	pub max_frames: u64 = anim.BVH_MAX_FRAMES
+	pub max_depth: u64 = anim.BVH_MAX_DEPTH
+	pub max_channels: u64 = anim.BVH_MAX_CHANNELS
+}
+
+pub struct anim.BvhAsset {
+	pub skeleton: anim.SkeletonAsset
+	pub clip: anim.AnimClip
+	pub frame_time: f32
+	pub frame_count: u64
+}
+
+priv fn bvh_err(detail: str) -> anim.BvhError {
+	anim.BvhError { detail: detail.clone() }
+}
+
+priv fn bvh_parse_f32(raw: str) -> f32 fails { anim.BvhError } {
+	let v = try {
+		std.num.parse_f64(raw.trim())?
+	} catch {
+		_ => fail bvh_err("invalid BVH float")
+	}
+	let f = v.to_f32()
+	if !v.is_finite() || !f.is_finite() {
+		fail bvh_err("non-finite BVH float")
+	}
+	f
+}
+
+priv fn bvh_parse_u64(raw: str) -> u64 fails { anim.BvhError } {
+	try {
+		std.num.parse_u64(raw.trim())?
+	} catch {
+		_ => fail bvh_err("invalid BVH integer")
+	}
+}
+
+priv fn bvh_parse_channel(tok: str) -> anim.BvhChannel fails { anim.BvhError } {
+	if tok == "Xposition" {
+		anim.BvhChannel { axis: .X, kind: .Position }
+	} else if tok == "Yposition" {
+		anim.BvhChannel { axis: .Y, kind: .Position }
+	} else if tok == "Zposition" {
+		anim.BvhChannel { axis: .Z, kind: .Position }
+	} else if tok == "Xrotation" {
+		anim.BvhChannel { axis: .X, kind: .Rotation }
+	} else if tok == "Yrotation" {
+		anim.BvhChannel { axis: .Y, kind: .Rotation }
+	} else if tok == "Zrotation" {
+		anim.BvhChannel { axis: .Z, kind: .Rotation }
+	} else {
+		fail bvh_err("unknown BVH channel")
+	}
+}
+
+priv fn bvh_axis_vec(axis: anim.BvhAxis) -> spatial.Vec3 {
+	match axis {
+		.X => spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+		.Y => spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+		.Z => spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+	}
+}
+
+/// Converts intrinsic BVH Euler rotations in the listed channel order (degrees) to a unit quaternion.
+pub fn anim.bvh_euler_to_quat(axes: [anim.BvhAxis], degrees: [f32]) -> spatial.Quat {
+	let n = if axes.len() < degrees.len() { axes.len() } else { degrees.len() }
+	let deg_to_rad = std.f32.PI / 180.0f32
+	let q = spatial.Quat.identity()
+	for i in 0..n {
+		let d = degrees[i]
+		let angle = if d.is_finite() { d * deg_to_rad } else { 0.0f32 }
+		let qa = spatial.Quat.from_axis_angle(bvh_axis_vec(axes[i]), angle)
+		q = q.mul(qa)
+	}
+	q.normalize()
+}
+
+priv fn bvh_split_tokens(line: str) -> Vec<str> {
+	let out: Vec<str> = []
+	let bytes = std.bytes.of_str(line)
+	let n = bytes.len()
+	let i = 0u64
+	while i < n {
+		let b = bytes[i]
+		if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+			i += 1u64
+			continue
+		}
+		if b == 123u8 {
+			out.push("{")
+			i += 1u64
+			continue
+		}
+		if b == 125u8 {
+			out.push("}")
+			i += 1u64
+			continue
+		}
+		let start = i
+		while i < n {
+			let c = bytes[i]
+			if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 || c == 123u8 || c == 125u8 {
+				break
+			}
+			i += 1u64
+		}
+		out.push(line[start..i].clone())
+	}
+	out
+}
+
+/// Parses BVH text with default joint, frame, depth, and channel limits.
+pub fn anim.parse_bvh(text: str) -> anim.BvhClipData fails { anim.BvhError } {
+	anim.parse_bvh_with_options(text, anim.BvhImportOptions {})?
+}
+
+/// Parses BVH `HIERARCHY` and `MOTION` sections with explicit limits and strict brace validation.
+pub fn anim.parse_bvh_with_options(
+	text: str,
+	options: anim.BvhImportOptions,
+) -> anim.BvhClipData fails { anim.BvhError } {
+	let max_joints = if options.max_joints > 0u64 { options.max_joints } else { anim.BVH_MAX_JOINTS }
+	let max_frames = if options.max_frames > 0u64 { options.max_frames } else { anim.BVH_MAX_FRAMES }
+	let max_depth = if options.max_depth > 0u64 { options.max_depth } else { anim.BVH_MAX_DEPTH }
+	let max_channels = if options.max_channels > 0u64 { options.max_channels } else { anim.BVH_MAX_CHANNELS }
+
+	let joints: Vec<anim.BvhJoint> = []
+	let offsets_ok: Vec<bool> = []
+	let channels_ok: Vec<bool> = []
+	let stack: Vec<i32> = []
+	let end_site_offset_ok = false
+	let expect_open_brace = false
+	let total_channels = 0u64
+	let frame_count = 0u64
+	let frame_time = 0.0f32
+	let rows_read = 0u64
+	let data: Vec<f32> = []
+	// 0 = before HIERARCHY, 1 = HIERARCHY, 2 = expect Frames, 3 = expect Frame Time, 4 = frame rows
+	let mode = 0u32
+
+	let lines = text.lines()
+	for li in 0..lines.len() {
+		let line = lines[li]
+		if mode < 2u32 {
+			let toks = bvh_split_tokens(line)
+			if toks.is_empty() { continue }
+			if mode == 0u32 {
+				if toks.len() == 1u64 && toks[0] == "HIERARCHY" {
+					mode = 1u32
+					continue
+				}
+				fail bvh_err("BVH must start with HIERARCHY")
+			}
+			let ti = 0u64
+			while ti < toks.len() {
+				let head = toks[ti]
+				if head == "MOTION" {
+					if ti != 0u64 || toks.len() != 1u64 {
+						fail bvh_err("unexpected tokens on MOTION line")
+					}
+					if expect_open_brace || !stack.is_empty() {
+						fail bvh_err("unclosed hierarchy block before MOTION")
+					}
+					if joints.is_empty() {
+						fail bvh_err("BVH hierarchy has no joints")
+					}
+					mode = 2u32
+					break
+				} else if head == "{" {
+					if !expect_open_brace {
+						fail bvh_err("unexpected '{' in BVH hierarchy")
+					}
+					expect_open_brace = false
+					ti += 1u64
+				} else if head == "}" {
+					if expect_open_brace {
+						fail bvh_err("expected '{' before '}'")
+					}
+					if stack.is_empty() {
+						fail bvh_err("unbalanced '}' in BVH hierarchy")
+					}
+					let top = stack.pop() catch { std.NotFound {} => -1i32 }
+					if top >= 0i32 {
+						if !offsets_ok[top.to_u64()] {
+							fail bvh_err("joint missing OFFSET before '}'")
+						}
+					} else if top == -2i32 {
+						if !end_site_offset_ok {
+							fail bvh_err("End Site missing OFFSET before '}'")
+						}
+						end_site_offset_ok = false
+					}
+					ti += 1u64
+				} else if head == "ROOT" || head == "JOINT" {
+					if expect_open_brace {
+						fail bvh_err("expected '{' before joint declaration")
+					}
+					if ti + 1u64 >= toks.len() {
+						fail bvh_err("joint declaration missing name")
+					}
+					let jname = toks[ti + 1u64]
+					if jname == "{" || jname == "}" {
+						fail bvh_err("invalid joint name")
+					}
+					if head == "ROOT" {
+						if !stack.is_empty() {
+							fail bvh_err("ROOT must appear at top level")
+						}
+					} else {
+						if stack.is_empty() {
+							fail bvh_err("JOINT must appear inside a parent joint")
+						}
+						if stack[stack.len() - 1u64] < 0i32 {
+							fail bvh_err("JOINT cannot be nested inside End Site")
+						}
+					}
+					if joints.len() >= max_joints {
+						fail bvh_err("BVH joint count exceeds limit")
+					}
+					if stack.len() >= max_depth {
+						fail bvh_err("BVH hierarchy depth exceeds limit")
+					}
+					let parent = if stack.is_empty() { -1i32 } else { stack[stack.len() - 1u64] }
+					let idx = joints.len().to_i32()
+					joints.push(anim.BvhJoint {
+						name: jname.clone(),
+						parent: parent,
+						offset: spatial.Vec3 {},
+						channels: [],
+						end_site_offset: .None,
+					})
+					offsets_ok.push(false)
+					channels_ok.push(false)
+					stack.push(idx)
+					expect_open_brace = true
+					ti += 2u64
+				} else if head == "End" {
+					if expect_open_brace {
+						fail bvh_err("expected '{' before End Site")
+					}
+					if ti + 1u64 >= toks.len() || toks[ti + 1u64] != "Site" {
+						fail bvh_err("expected 'Site' after 'End'")
+					}
+					if stack.is_empty() || stack[stack.len() - 1u64] < 0i32 {
+						fail bvh_err("End Site must appear inside a joint")
+					}
+					if stack.len() >= max_depth {
+						fail bvh_err("BVH hierarchy depth exceeds limit")
+					}
+					stack.push(-2i32)
+					end_site_offset_ok = false
+					expect_open_brace = true
+					ti += 2u64
+				} else if head == "OFFSET" {
+					if expect_open_brace || stack.is_empty() {
+						fail bvh_err("OFFSET outside open block")
+					}
+					if ti + 3u64 >= toks.len() {
+						fail bvh_err("OFFSET requires 3 numeric components")
+					}
+					let ox = bvh_parse_f32(toks[ti + 1u64])?
+					let oy = bvh_parse_f32(toks[ti + 2u64])?
+					let oz = bvh_parse_f32(toks[ti + 3u64])?
+					let off = spatial.Vec3.new(ox, oy, oz)
+					let top = stack[stack.len() - 1u64]
+					if top >= 0i32 {
+						let ji = top.to_u64()
+						if offsets_ok[ji] {
+							fail bvh_err("duplicate OFFSET on joint")
+						}
+						joints[ji].offset = off
+						offsets_ok[ji] = true
+					} else {
+						if end_site_offset_ok || stack.len() < 2u64 {
+							fail bvh_err("duplicate or orphan OFFSET on End Site")
+						}
+						let p = stack[stack.len() - 2u64]
+						if p >= 0i32 {
+							joints[p.to_u64()].end_site_offset = .Some(off)
+						}
+						end_site_offset_ok = true
+					}
+					ti += 4u64
+				} else if head == "CHANNELS" {
+					if expect_open_brace || stack.is_empty() {
+						fail bvh_err("CHANNELS outside open joint block")
+					}
+					let top = stack[stack.len() - 1u64]
+					if top < 0i32 {
+						fail bvh_err("CHANNELS not allowed inside End Site")
+					}
+					let ji = top.to_u64()
+					if channels_ok[ji] {
+						fail bvh_err("duplicate CHANNELS on joint")
+					}
+					if ti + 1u64 >= toks.len() {
+						fail bvh_err("CHANNELS missing count")
+					}
+					let ch_count = bvh_parse_u64(toks[ti + 1u64])?
+					if ch_count > 6u64 {
+						fail bvh_err("joint CHANNELS count exceeds 6")
+					}
+					if ti + 2u64 + ch_count > toks.len() {
+						fail bvh_err("CHANNELS count does not match listed names")
+					}
+					if total_channels + ch_count > max_channels {
+						fail bvh_err("BVH total channel count exceeds limit")
+					}
+					for k in 0..ch_count {
+						let ch = bvh_parse_channel(toks[ti + 2u64 + k])?
+						joints[ji].channels.push(ch)
+					}
+					total_channels += ch_count
+					channels_ok[ji] = true
+					ti += 2u64 + ch_count
+				} else {
+					fail bvh_err("unexpected token in BVH hierarchy")
+				}
+			}
+		} else if mode == 2u32 {
+			let words = std.text.split_whitespace(line)
+			if words.is_empty() { continue }
+			if words[0] == "Frames:" {
+				if words.len() != 2u64 {
+					fail bvh_err("malformed Frames header")
+				}
+				frame_count = bvh_parse_u64(words[1])?
+			} else if words.len() == 1u64 && words[0].starts_with("Frames:") {
+				frame_count = bvh_parse_u64(words[0][7u64..words[0].len()])?
+			} else {
+				fail bvh_err("expected Frames: header in MOTION section")
+			}
+			if frame_count == 0u64 || frame_count > max_frames {
+				fail bvh_err("BVH frame count out of valid range")
+			}
+			mode = 3u32
+		} else if mode == 3u32 {
+			let words = std.text.split_whitespace(line)
+			if words.is_empty() { continue }
+			if words.len() == 3u64 && words[0] == "Frame" && words[1] == "Time:" {
+				frame_time = bvh_parse_f32(words[2])?
+			} else if words.len() == 2u64 && words[0] == "Frame" && words[1].starts_with("Time:") {
+				frame_time = bvh_parse_f32(words[1][5u64..words[1].len()])?
+			} else {
+				fail bvh_err("expected Frame Time: header in MOTION section")
+			}
+			if !frame_time.is_finite() || frame_time <= 0.0f32 {
+				fail bvh_err("BVH Frame Time must be positive and finite")
+			}
+			let total_vals = std.u64.saturating_mul(frame_count, total_channels)
+			data = Vec.with_capacity<f32>(total_vals)
+			mode = 4u32
+		} else {
+			let words = std.text.split_whitespace(line)
+			if words.is_empty() { continue }
+			if rows_read >= frame_count {
+				fail bvh_err("BVH motion has more frame rows than declared")
+			}
+			if words.len() != total_channels {
+				fail bvh_err("BVH motion row channel count mismatch")
+			}
+			for k in 0..words.len() {
+				data.push(bvh_parse_f32(words[k])?)
+			}
+			rows_read += 1u64
+		}
+	}
+
+	if mode < 4u32 {
+		fail bvh_err("incomplete BVH file (missing HIERARCHY or MOTION headers)")
+	}
+	if rows_read != frame_count {
+		fail bvh_err("BVH frame row count does not match Frames header")
+	}
+
+	anim.BvhClipData {
+		joints: joints,
+		frame_time: frame_time,
+		frame_count: frame_count,
+		channel_count: total_channels,
+		data: data,
+	}
+}
+
+/// Converts parsed `BvhClipData` into Bloody's `anim.SkeletonAsset` and `anim.AnimClip`.
+pub fn anim.bvh_to_anim(
+	rig: anim.BvhClipData,
+	options: anim.BvhImportOptions,
+) -> anim.BvhAsset fails { anim.BvhError } {
+	if !options.scale.is_finite() || options.scale <= 0.0f32 {
+		fail bvh_err("BVH import scale must be positive and finite")
+	}
+	let nj = rig.joints.len()
+	let nf = rig.frame_count
+	if nj == 0u64 || nf == 0u64 {
+		fail bvh_err("empty BVH clip data")
+	}
+	if !rig.frame_time.is_finite() || rig.frame_time <= 0.0f32 {
+		fail bvh_err("invalid BVH frame_time")
+	}
+	if rig.data.len() != std.u64.saturating_mul(nf, rig.channel_count) {
+		fail bvh_err("BVH frame table length mismatch")
+	}
+
+	let skel = anim.SkeletonAsset.new()
+	let world_rest = Vec.with_capacity<spatial.Mat4>(nj)
+	for i in 0..nj {
+		let j = rig.joints[i]
+		let rest = anim.BoneTransform {
+			pos: j.offset.scale(options.scale),
+			rot: spatial.Quat.identity(),
+			scale: spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+		}
+		let local_m = rest.to_mat4()
+		let w = if j.parent >= 0i32 && j.parent.to_u64() < world_rest.len() {
+			world_rest[j.parent.to_u64()].mul(local_m)
+		} else {
+			local_m
+		}
+		world_rest.push(w)
+		let inv_bind = w.inverse() ?? spatial.Mat4.identity()
+		let _ = skel.add_bone(j.name, j.parent, rest, inv_bind)
+	}
+
+	let times = Vec.with_capacity<f32>(nf)
+	for f in 0..nf {
+		times.push((f.to_f64() * rig.frame_time.to_f64()).to_f32())
+	}
+	let duration = if nf > 1u64 { times[nf - 1u64] } else { 0.0f32 }
+
+	let tracks: Vec<anim.BoneTrack> = []
+	let col_offset = 0u64
+	let rot_axes = Vec.with_capacity<anim.BvhAxis>(6u64)
+	let rot_degs = Vec.with_capacity<f32>(6u64)
+
+	for i in 0..nj {
+		let j = rig.joints[i]
+		let nch = j.channels.len()
+		if nch == 0u64 { continue }
+
+		let has_pos = false
+		let has_rot = false
+		for k in 0..nch {
+			if j.channels[k].kind == .Position {
+				has_pos = true
+			} else {
+				has_rot = true
+			}
+		}
+
+		let pos_vals = if has_pos { Vec.with_capacity<spatial.Vec3>(nf) } else { [] }
+		let rot_vals = if has_rot { Vec.with_capacity<spatial.Quat>(nf) } else { [] }
+		let prev_q = spatial.Quat.identity()
+
+		for f in 0..nf {
+			let base = f * rig.channel_count + col_offset
+			let tx = 0.0f32
+			let ty = 0.0f32
+			let tz = 0.0f32
+			rot_axes.clear()
+			rot_degs.clear()
+			for k in 0..nch {
+				let ch = j.channels[k]
+				let v = rig.data[base + k]
+				if ch.kind == .Position {
+					match ch.axis {
+						.X => tx = v
+						.Y => ty = v
+						.Z => tz = v
+					}
+				} else {
+					rot_axes.push(ch.axis)
+					rot_degs.push(v)
+				}
+			}
+			if has_pos {
+				let total_pos = j.offset.add(spatial.Vec3.new(tx, ty, tz)).scale(options.scale)
+				pos_vals.push(total_pos)
+			}
+			if has_rot {
+				let q = anim.bvh_euler_to_quat(rot_axes.view_of(), rot_degs.view_of())
+				if f > 0u64 && prev_q.dot(q) < 0.0f32 {
+					q = spatial.Quat.new(-q.x, -q.y, -q.z, -q.w)
+				}
+				prev_q = q
+				rot_vals.push(q)
+			}
+		}
+
+		let track = anim.BoneTrack { bone_index: i.to_u32() }
+		if has_pos {
+			track.translation = anim.Vec3Curve {
+				times: times.clone(),
+				values: move pos_vals,
+				interp: .Linear,
+			}
+		}
+		if has_rot {
+			track.rotation = anim.QuatCurve {
+				times: times.clone(),
+				values: move rot_vals,
+				interp: .Linear,
+			}
+		}
+		tracks.push(move track)
+		col_offset += nch
+	}
+
+	let clip = anim.AnimClip {
+		name: options.clip_name.clone(),
+		duration: duration,
+		looping: options.looping,
+		tracks: move tracks,
+		root_motion_baked: true,
+	}
+
+	anim.BvhAsset {
+		skeleton: move skel,
+		clip: move clip,
+		frame_time: rig.frame_time,
+		frame_count: nf,
+	}
+}
+
+/// Parses and imports a BVH text clip using default options.
+pub fn anim.import_bvh(text: str) -> anim.BvhAsset fails { anim.BvhError } {
+	anim.import_bvh_with_options(text, anim.BvhImportOptions {})?
+}
+
+/// Parses and imports a BVH text clip using explicit import options and parser limits.
+pub fn anim.import_bvh_with_options(
+	text: str,
+	options: anim.BvhImportOptions,
+) -> anim.BvhAsset fails { anim.BvhError } {
+	let rig = anim.parse_bvh_with_options(text, options)?
+	anim.bvh_to_anim(rig, options)?
+}

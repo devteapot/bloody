@@ -1,0 +1,240 @@
+namespace anim;
+
+/// Persistent triangle-index + barycentric mesh surface attachment.
+/// `bary_u` weights vertex `b` and `bary_v` weights vertex `c`; vertex `a` weight is `1 - bary_u - bary_v`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.SurfaceAttachment {
+	pub triangle_index: u32 = 0u32
+	pub bary_u: f32 = 0.0f32
+	pub bary_v: f32 = 0.0f32
+	pub normal_offset: f32 = 0.0f32
+	pub local_rot: spatial.Quat = spatial.Quat.identity()
+}
+
+/// Orthonormal right-handed surface frame evaluated at a `SurfaceAttachment`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct anim.SurfaceFrame {
+	pub pos: spatial.Vec3
+	pub tangent: spatial.Vec3
+	pub bitangent: spatial.Vec3
+	pub normal: spatial.Vec3
+	pub rot: spatial.Quat
+}
+
+pub fn anim.SurfaceFrame.to_local_transform_3d(frame: anim.SurfaceFrame) -> spatial.LocalTransform3D {
+	spatial.LocalTransform3D.from_trs(
+		spatial.WorldPos.new(frame.pos.x.to_f64(), frame.pos.y.to_f64(), frame.pos.z.to_f64()),
+		frame.rot,
+		spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+	)
+}
+
+pub fn anim.SurfaceFrame.to_bone_transform(frame: anim.SurfaceFrame) -> anim.BoneTransform {
+	anim.BoneTransform {
+		pos: frame.pos,
+		rot: frame.rot,
+		scale: spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32),
+	}
+}
+
+pub fn anim.SurfaceFrame.to_mat4(frame: anim.SurfaceFrame) -> spatial.Mat4 {
+	spatial.Mat4.from_trs(frame.pos, frame.rot, spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32))
+}
+
+priv fn surface_vec3_is_finite(v: spatial.Vec3) -> bool {
+	v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+priv fn surface_bary_pos(a: spatial.Vec3, b: spatial.Vec3, c: spatial.Vec3, u: f32, v: f32) -> spatial.Vec3 {
+	let w0 = 1.0f32 - u - v
+	a.scale(w0).add(b.scale(u)).add(c.scale(v))
+}
+
+priv fn surface_along_edge(a: spatial.Vec3, b: spatial.Vec3, x: spatial.Vec3) -> f32 {
+	let d = b.sub(a)
+	let denom = d.dot(d)
+	if !denom.is_finite() || denom <= 1.0e-24f32 {
+		return 0.0f32
+	}
+	std.f32.clamp(x.sub(a).dot(d) / denom, 0.0f32, 1.0f32)
+}
+
+/// Orthogonal projection onto triangle `(a, b, c)` clamped to the closed triangle.
+/// Returns `(bary_u, bary_v)` where `p = (1 - u - v)*a + u*b + v*c`, or `.None` if degenerate.
+priv fn surface_closest_bary(
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	x: spatial.Vec3,
+) -> Option<(f32, f32)> {
+	let e1 = b.sub(a)
+	let e2 = c.sub(a)
+	let n = e1.cross(e2)
+	let d = n.dot(n)
+	if !d.is_finite() || d <= 1.0e-20f32 {
+		return .None
+	}
+	let p = x.sub(a)
+	let u = p.cross(e2).dot(n) / d
+	let v = e1.cross(p).dot(n) / d
+	if u.is_finite() && v.is_finite() && u >= 0.0f32 && v >= 0.0f32 && u + v <= 1.0f32 {
+		return .Some((u, v))
+	}
+
+	// Outside triangle interior: minimize squared distance across the three closed edges.
+	let t_ab = surface_along_edge(a, b, x)
+	let best_u = t_ab
+	let best_v = 0.0f32
+	let best_d2 = surface_bary_pos(a, b, c, best_u, best_v).sub(x).len_sq()
+
+	let t_bc = surface_along_edge(b, c, x)
+	let bc_u = 1.0f32 - t_bc
+	let bc_v = t_bc
+	let bc_d2 = surface_bary_pos(a, b, c, bc_u, bc_v).sub(x).len_sq()
+	if bc_d2 < best_d2 {
+		best_u = bc_u
+		best_v = bc_v
+		best_d2 = bc_d2
+	}
+
+	let t_ca = surface_along_edge(c, a, x)
+	let ca_u = 0.0f32
+	let ca_v = 1.0f32 - t_ca
+	let ca_d2 = surface_bary_pos(a, b, c, ca_u, ca_v).sub(x).len_sq()
+	if ca_d2 < best_d2 {
+		best_u = ca_u
+		best_v = ca_v
+	}
+
+	.Some((best_u, best_v))
+}
+
+/// Binds `world_point` to the nearest non-degenerate triangle in `(positions, indices)` with
+/// clamped barycentric weights and signed normal offset.
+pub fn anim.bind_surface_attachment(
+	positions: [spatial.Vec3],
+	indices: [u32],
+	world_point: spatial.Vec3,
+) -> Option<anim.SurfaceAttachment> {
+	if !surface_vec3_is_finite(world_point) || indices.len() < 3u64 || indices.len() % 3u64 != 0u64 {
+		return .None
+	}
+	let tri_count = indices.len() / 3u64
+	let pos_len = positions.len()
+	let best_d2 = 0.0f32
+	let result: Option<anim.SurfaceAttachment> = .None
+
+	for ti in 0..tri_count {
+		let base = ti * 3u64
+		let i0 = indices[base].to_u64()
+		let i1 = indices[base + 1u64].to_u64()
+		let i2 = indices[base + 2u64].to_u64()
+		if i0 >= pos_len || i1 >= pos_len || i2 >= pos_len { continue }
+		let a = positions[i0]
+		let b = positions[i1]
+		let c = positions[i2]
+		if !surface_vec3_is_finite(a) || !surface_vec3_is_finite(b) || !surface_vec3_is_finite(c) {
+			continue
+		}
+		let .Some((u, v)) = surface_closest_bary(a, b, c, world_point) else { continue }
+		let closest = surface_bary_pos(a, b, c, u, v)
+		let diff = world_point.sub(closest)
+		let d2 = diff.len_sq()
+		if !d2.is_finite() { continue }
+		if result.is_none() || d2 < best_d2 {
+			let n = b.sub(a).cross(c.sub(a)).unit()
+			if n.len_sq() <= 0.5f32 { continue }
+			best_d2 = d2
+			result = .Some(anim.SurfaceAttachment {
+				triangle_index: ti.to_u32(),
+				bary_u: u,
+				bary_v: v,
+				normal_offset: diff.dot(n),
+				local_rot: spatial.Quat.identity(),
+			})
+		}
+	}
+	result
+}
+
+/// Evaluates `att` on `deformed_positions` and returns the world position and orthonormal
+/// right-handed `(tangent, bitangent, normal)` frame with `att.local_rot` composed.
+pub fn anim.evaluate_surface_frame(
+	att: anim.SurfaceAttachment,
+	deformed_positions: [spatial.Vec3],
+	indices: [u32],
+) -> Option<anim.SurfaceFrame> {
+	if indices.len() < 3u64 || indices.len() % 3u64 != 0u64 {
+		return .None
+	}
+	let tri_count = indices.len() / 3u64
+	let ti = att.triangle_index.to_u64()
+	if ti >= tri_count {
+		return .None
+	}
+	if !att.bary_u.is_finite() || !att.bary_v.is_finite() || !att.normal_offset.is_finite() {
+		return .None
+	}
+	if att.bary_u < -0.0001f32 || att.bary_v < -0.0001f32 || att.bary_u + att.bary_v > 1.0001f32 {
+		return .None
+	}
+	let base = ti * 3u64
+	let i0 = indices[base].to_u64()
+	let i1 = indices[base + 1u64].to_u64()
+	let i2 = indices[base + 2u64].to_u64()
+	let pos_len = deformed_positions.len()
+	if i0 >= pos_len || i1 >= pos_len || i2 >= pos_len {
+		return .None
+	}
+	let a = deformed_positions[i0]
+	let b = deformed_positions[i1]
+	let c = deformed_positions[i2]
+	if !surface_vec3_is_finite(a) || !surface_vec3_is_finite(b) || !surface_vec3_is_finite(c) {
+		return .None
+	}
+
+	let e1 = b.sub(a)
+	let e2 = c.sub(a)
+	let raw_n = e1.cross(e2)
+	if !raw_n.len_sq().is_finite() || raw_n.len_sq() <= 1.0e-20f32 || e1.len_sq() <= 1.0e-20f32 {
+		return .None
+	}
+	let normal = raw_n.unit()
+	let t_orth = e1.sub(normal.scale(e1.dot(normal)))
+	if t_orth.len_sq() <= 1.0e-20f32 {
+		return .None
+	}
+	let tangent = t_orth.unit()
+	let bitangent = normal.cross(tangent).unit()
+
+	let basis_mat = spatial.Mat4 {
+		m: [
+			tangent.x, tangent.y, tangent.z, 0.0f32,
+			bitangent.x, bitangent.y, bitangent.z, 0.0f32,
+			normal.x, normal.y, normal.z, 0.0f32,
+			0.0f32, 0.0f32, 0.0f32, 1.0f32,
+		],
+	}
+	let frame_rot = spatial.Quat.from_mat4(basis_mat)
+	let rot = frame_rot.mul(att.local_rot.normalize()).normalize()
+	let pos = surface_bary_pos(a, b, c, att.bary_u, att.bary_v).add(normal.scale(att.normal_offset))
+
+	.Some(anim.SurfaceFrame {
+		pos: pos,
+		tangent: tangent,
+		bitangent: bitangent,
+		normal: normal,
+		rot: rot,
+	})
+}
+
+/// Evaluates `att` on `deformed_positions` and returns an orthonormal `spatial.LocalTransform3D`
+/// carrying full 3D position and unit-quaternion orientation (tangent/bitangent/normal + `local_rot`).
+pub fn anim.evaluate_surface_attachment(
+	att: anim.SurfaceAttachment,
+	deformed_positions: [spatial.Vec3],
+	indices: [u32],
+) -> Option<spatial.LocalTransform3D> {
+	let frame = anim.evaluate_surface_frame(att, deformed_positions, indices)?
+	.Some(frame.to_local_transform_3d())
+}

@@ -1,0 +1,1156 @@
+namespace anim;
+
+pub const anim.HUMANOID_SLOT_COUNT: u64 = 17u64
+
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.RetargetError {
+	pub detail: str
+}
+
+/// Canonical humanoid rig slots for skeleton-agnostic retargeting.
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+pub enum anim.HumanoidSlot {
+	Hips
+	Spine
+	Chest
+	Neck
+	Head
+	LeftUpperArm
+	LeftLowerArm
+	LeftHand
+	RightUpperArm
+	RightLowerArm
+	RightHand
+	LeftUpperLeg
+	LeftLowerLeg
+	LeftFoot
+	RightUpperLeg
+	RightLowerLeg
+	RightFoot
+}
+
+pub fn anim.HumanoidSlot.index(slot: anim.HumanoidSlot) -> u64 {
+	match slot {
+		.Hips => 0u64
+		.Spine => 1u64
+		.Chest => 2u64
+		.Neck => 3u64
+		.Head => 4u64
+		.LeftUpperArm => 5u64
+		.LeftLowerArm => 6u64
+		.LeftHand => 7u64
+		.RightUpperArm => 8u64
+		.RightLowerArm => 9u64
+		.RightHand => 10u64
+		.LeftUpperLeg => 11u64
+		.LeftLowerLeg => 12u64
+		.LeftFoot => 13u64
+		.RightUpperLeg => 14u64
+		.RightLowerLeg => 15u64
+		.RightFoot => 16u64
+	}
+}
+
+/// Maps humanoid slots to bone indices in any `anim.SkeletonAsset` (`-1` means unmapped).
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct anim.HumanoidBoneMap {
+	pub bones: [i32; 17]
+}
+
+pub fn anim.HumanoidBoneMap.new() -> anim.HumanoidBoneMap {
+	anim.HumanoidBoneMap {
+		bones: [
+			-1i32, -1i32, -1i32, -1i32, -1i32,
+			-1i32, -1i32, -1i32, -1i32, -1i32,
+			-1i32, -1i32, -1i32, -1i32, -1i32,
+			-1i32, -1i32,
+		],
+	}
+}
+
+pub fn anim.HumanoidBoneMap.set(mut m: anim.HumanoidBoneMap, slot: anim.HumanoidSlot, bone_index: u32) {
+	m.bones[slot.index()] = bone_index.to_i32()
+}
+
+pub fn anim.HumanoidBoneMap.get(m: anim.HumanoidBoneMap, slot: anim.HumanoidSlot) -> Option<u32> {
+	let idx = m.bones[slot.index()]
+	if idx >= 0i32 { .Some(idx.to_u32()) } else { .None }
+}
+
+pub fn anim.HumanoidBoneMap.set_by_name(
+	mut m: anim.HumanoidBoneMap,
+	skel: anim.SkeletonAsset,
+	slot: anim.HumanoidSlot,
+	bone_name: str,
+) -> bool {
+	for i in 0..skel.names.len() {
+		if skel.names[i] == bone_name {
+			m.bones[slot.index()] = i.to_i32()
+			return true
+		}
+	}
+	false
+}
+
+/// Precompiled, flat-indexed retarget mapping between a source and target skeleton.
+pub struct anim.CompiledRetargetMap {
+	pub source_skel: anim.SkeletonAsset
+	pub target_skel: anim.SkeletonAsset
+	pub source_order: Vec<u32>
+	pub target_order: Vec<u32>
+	pub target_bone_to_source: Vec<i32>
+	pub target_bone_rot_delta: Vec<spatial.Quat>
+	pub source_rest_wpos: Vec<spatial.Vec3>
+	pub target_rest_wpos: Vec<spatial.Vec3>
+	pub source_hips: u32
+	pub target_hips: u32
+	pub source_left_foot: i32
+	pub source_right_foot: i32
+	pub target_left_upper_leg: i32
+	pub target_left_lower_leg: i32
+	pub target_left_foot: i32
+	pub target_right_upper_leg: i32
+	pub target_right_lower_leg: i32
+	pub target_right_foot: i32
+	pub has_left_leg_ik: bool
+	pub has_right_leg_ik: bool
+	pub source_leg_length: f32
+	pub target_leg_length: f32
+	pub leg_scale: f32
+	pub source_hip_height: f32
+	pub target_hip_height: f32
+	pub hip_height_scale: f32
+	pub target_rest_left_foot_y: f32
+	pub target_rest_right_foot_y: f32
+}
+
+/// Options controlling retarget sampling, floor clamping, and foot-contact 2-bone IK.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.RetargetOptions {
+	pub sample_fps: f32 = 30.0f32
+	pub floor_y: f32 = 0.0f32
+	pub enable_foot_ik: bool = true
+	pub clamp_floor: bool = true
+	pub contact_height_threshold: f32 = 0.05f32
+	pub contact_release_height: f32 = 0.08f32
+	pub contact_speed_threshold: f32 = 0.35f32
+	pub ik_blend_frames: u32 = 2u32
+}
+
+/// Retarget quality summary returned by `anim.measure_retarget_quality`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct anim.RetargetQuality {
+	pub max_bone_length_error: f32 = 0.0f32
+	pub max_floor_penetration: f32 = 0.0f32
+	pub foot_contact_slide: f32 = 0.0f32
+	pub left_foot_slide: f32 = 0.0f32
+	pub right_foot_slide: f32 = 0.0f32
+	pub sample_count: u32 = 0u32
+}
+
+priv fn retarget_err(detail: str) -> anim.RetargetError {
+	anim.RetargetError { detail: detail.clone() }
+}
+
+priv fn retarget_topological_order(parents: [i32], bone_count: u64) -> Vec<u32> {
+	let order = Vec.with_capacity<u32>(bone_count)
+	let resolved = Vec.with_capacity<bool>(bone_count)
+	let in_stack = Vec.with_capacity<bool>(bone_count)
+	for _ in 0..bone_count {
+		resolved.push(false)
+		in_stack.push(false)
+	}
+	let stack: Vec<u64> = []
+	for i in 0..bone_count {
+		if resolved[i] { continue }
+		stack.clear()
+		let cur = i
+		let hops = 0u64
+		while cur < bone_count && !resolved[cur] && !in_stack[cur] && hops < bone_count {
+			stack.push(cur)
+			in_stack[cur] = true
+			if cur >= parents.len() { break }
+			let p = parents[cur]
+			if p < 0i32 || p.to_u64() >= bone_count { break }
+			cur = p.to_u64()
+			hops += 1u64
+		}
+		while !stack.is_empty() {
+			let b = stack.pop() catch { std.NotFound {} => 0u64 }
+			in_stack[b] = false
+			if !resolved[b] {
+				resolved[b] = true
+				order.push(b.to_u32())
+			}
+		}
+	}
+	order
+}
+
+priv fn retarget_world_pos_rot(
+	parents: [i32],
+	order: [u32],
+	local: [anim.BoneTransform],
+) -> (Vec<spatial.Vec3>, Vec<spatial.Quat>) {
+	let n = local.len()
+	let wpos = Vec.with_capacity<spatial.Vec3>(n)
+	let wrot = Vec.with_capacity<spatial.Quat>(n)
+	let wscale = Vec.with_capacity<spatial.Vec3>(n)
+	for _ in 0..n {
+		wpos.push(spatial.Vec3 {})
+		wrot.push(spatial.Quat.identity())
+		wscale.push(spatial.Vec3.new(1.0f32, 1.0f32, 1.0f32))
+	}
+	for oi in 0..order.len() {
+		let b = order[oi].to_u64()
+		if b >= n { continue }
+		let lt = local[b]
+		let lq = lt.rot.normalize()
+		let p = if b < parents.len() { parents[b] } else { -1i32 }
+		if p >= 0i32 && p.to_u64() < n {
+			let pu = p.to_u64()
+			let ps = wscale[pu]
+			let scaled_pos = spatial.Vec3.new(lt.pos.x * ps.x, lt.pos.y * ps.y, lt.pos.z * ps.z)
+			wpos[b] = wpos[pu].add(wrot[pu].rotate_vec3(scaled_pos))
+			wrot[b] = wrot[pu].mul(lq).normalize()
+			wscale[b] = spatial.Vec3.new(ps.x * lt.scale.x, ps.y * lt.scale.y, ps.z * lt.scale.z)
+		} else {
+			wpos[b] = lt.pos
+			wrot[b] = lq
+			wscale[b] = lt.scale
+		}
+	}
+	(wpos, wrot)
+}
+
+priv fn retarget_validate_bone_map(
+	skel: anim.SkeletonAsset,
+	map: anim.HumanoidBoneMap,
+) fails { anim.RetargetError } {
+	let n = skel.bone_count()
+	if n == 0u64 {
+		fail retarget_err("skeleton has no bones")
+	}
+	let hips = map.bones[anim.HumanoidSlot.Hips.index()]
+	if hips < 0i32 || hips.to_u64() >= n {
+		fail retarget_err("HumanoidBoneMap must map Hips to a valid bone index")
+	}
+	let used = Vec.with_capacity<bool>(n)
+	for _ in 0..n { used.push(false) }
+	for s in 0..anim.HUMANOID_SLOT_COUNT {
+		let bi = map.bones[s]
+		if bi < 0i32 { continue }
+		let bu = bi.to_u64()
+		if bu >= n {
+			fail retarget_err("HumanoidBoneMap contains out-of-range bone index")
+		}
+		if used[bu] {
+			fail retarget_err("HumanoidBoneMap maps duplicate bone index to multiple slots")
+		}
+		used[bu] = true
+	}
+}
+
+priv fn retarget_is_descendant(parents: [i32], child: i32, ancestor: i32, max_hops: u64) -> bool {
+	if child < 0i32 || ancestor < 0i32 || child == ancestor { return false }
+	let cur = child
+	for _ in 0..max_hops {
+		let cu = cur.to_u64()
+		if cu >= parents.len() { return false }
+		let p = parents[cu]
+		if p == ancestor { return true }
+		if p < 0i32 { return false }
+		cur = p
+	}
+	false
+}
+
+priv fn retarget_leg_length(
+	wpos: [spatial.Vec3],
+	upper: i32,
+	lower: i32,
+	foot: i32,
+) -> f32 {
+	let n = wpos.len()
+	if upper < 0i32 || lower < 0i32 || foot < 0i32 { return 0.0f32 }
+	let u = upper.to_u64()
+	let l = lower.to_u64()
+	let f = foot.to_u64()
+	if u >= n || l >= n || f >= n { return 0.0f32 }
+	let l1 = wpos[l].sub(wpos[u]).len()
+	let l2 = wpos[f].sub(wpos[l]).len()
+	if l1.is_finite() && l2.is_finite() && l1 > 0.0001f32 && l2 > 0.0001f32 {
+		l1 + l2
+	} else {
+		0.0f32
+	}
+}
+
+priv fn retarget_avg_leg_length(wpos: [spatial.Vec3], map: anim.HumanoidBoneMap) -> f32 {
+	let left = retarget_leg_length(
+		wpos,
+		map.bones[anim.HumanoidSlot.LeftUpperLeg.index()],
+		map.bones[anim.HumanoidSlot.LeftLowerLeg.index()],
+		map.bones[anim.HumanoidSlot.LeftFoot.index()],
+	)
+	let right = retarget_leg_length(
+		wpos,
+		map.bones[anim.HumanoidSlot.RightUpperLeg.index()],
+		map.bones[anim.HumanoidSlot.RightLowerLeg.index()],
+		map.bones[anim.HumanoidSlot.RightFoot.index()],
+	)
+	if left > 0.0f32 && right > 0.0f32 {
+		(left + right) * 0.5f32
+	} else if left > 0.0f32 {
+		left
+	} else {
+		right
+	}
+}
+
+priv fn retarget_hip_height(wpos: [spatial.Vec3], map: anim.HumanoidBoneMap) -> f32 {
+	let hips = map.bones[anim.HumanoidSlot.Hips.index()].to_u64()
+	let hip_y = wpos[hips].y
+	let lf = map.bones[anim.HumanoidSlot.LeftFoot.index()]
+	let rf = map.bones[anim.HumanoidSlot.RightFoot.index()]
+	let has_foot = false
+	let min_foot_y = hip_y
+	if lf >= 0i32 && lf.to_u64() < wpos.len() {
+		min_foot_y = wpos[lf.to_u64()].y
+		has_foot = true
+	}
+	if rf >= 0i32 && rf.to_u64() < wpos.len() {
+		let ry = wpos[rf.to_u64()].y
+		if !has_foot || ry < min_foot_y {
+			min_foot_y = ry
+		}
+		has_foot = true
+	}
+	if has_foot {
+		let h = hip_y - min_foot_y
+		if h.is_finite() && h > 0.0001f32 { h } else { 0.0f32 }
+	} else if hip_y.is_finite() && std.f32.abs(hip_y) > 0.0001f32 {
+		std.f32.abs(hip_y)
+	} else {
+		0.0f32
+	}
+}
+
+/// Validates source and target bone maps and precomputes rest-pose rotation deltas and proportion scale ratios.
+pub fn anim.compile_retarget_map(
+	source_skel: anim.SkeletonAsset,
+	source_map: anim.HumanoidBoneMap,
+	target_skel: anim.SkeletonAsset,
+	target_map: anim.HumanoidBoneMap,
+) -> anim.CompiledRetargetMap fails { anim.RetargetError } {
+	retarget_validate_bone_map(source_skel, source_map)?
+	retarget_validate_bone_map(target_skel, target_map)?
+
+	let src_n = source_skel.bone_count()
+	let tgt_n = target_skel.bone_count()
+	let src_order = retarget_topological_order(source_skel.parents.view_of(), src_n)
+	let tgt_order = retarget_topological_order(target_skel.parents.view_of(), tgt_n)
+
+	let (src_wpos, src_wrot) = retarget_world_pos_rot(
+		source_skel.parents.view_of(),
+		src_order.view_of(),
+		source_skel.rest_poses.view_of(),
+	)
+	let (tgt_wpos, tgt_wrot) = retarget_world_pos_rot(
+		target_skel.parents.view_of(),
+		tgt_order.view_of(),
+		target_skel.rest_poses.view_of(),
+	)
+
+	let target_bone_to_source = Vec.with_capacity<i32>(tgt_n)
+	let target_bone_rot_delta = Vec.with_capacity<spatial.Quat>(tgt_n)
+	for _ in 0..tgt_n {
+		target_bone_to_source.push(-1i32)
+		target_bone_rot_delta.push(spatial.Quat.identity())
+	}
+
+	for s in 0..anim.HUMANOID_SLOT_COUNT {
+		let sb = source_map.bones[s]
+		let tb = target_map.bones[s]
+		if sb >= 0i32 && tb >= 0i32 {
+			let sbu = sb.to_u64()
+			let tbu = tb.to_u64()
+			target_bone_to_source[tbu] = sb
+			target_bone_rot_delta[tbu] = src_wrot[sbu].conjugate().mul(tgt_wrot[tbu]).normalize()
+		}
+	}
+
+	let src_leg = retarget_avg_leg_length(src_wpos.view_of(), source_map)
+	let tgt_leg = retarget_avg_leg_length(tgt_wpos.view_of(), target_map)
+	let leg_scale = if src_leg > 0.0001f32 && tgt_leg > 0.0001f32 {
+		tgt_leg / src_leg
+	} else {
+		1.0f32
+	}
+
+	let src_hip_h = retarget_hip_height(src_wpos.view_of(), source_map)
+	let tgt_hip_h = retarget_hip_height(tgt_wpos.view_of(), target_map)
+	let hip_height_scale = if src_hip_h > 0.0001f32 && tgt_hip_h > 0.0001f32 {
+		tgt_hip_h / src_hip_h
+	} else {
+		leg_scale
+	}
+
+	let t_lu = target_map.bones[anim.HumanoidSlot.LeftUpperLeg.index()]
+	let t_ll = target_map.bones[anim.HumanoidSlot.LeftLowerLeg.index()]
+	let t_lf = target_map.bones[anim.HumanoidSlot.LeftFoot.index()]
+	let t_ru = target_map.bones[anim.HumanoidSlot.RightUpperLeg.index()]
+	let t_rl = target_map.bones[anim.HumanoidSlot.RightLowerLeg.index()]
+	let t_rf = target_map.bones[anim.HumanoidSlot.RightFoot.index()]
+
+	let left_len = retarget_leg_length(tgt_wpos.view_of(), t_lu, t_ll, t_lf)
+	let right_len = retarget_leg_length(tgt_wpos.view_of(), t_ru, t_rl, t_rf)
+	let has_left_leg_ik = left_len > 0.0001f32
+		&& retarget_is_descendant(target_skel.parents.view_of(), t_ll, t_lu, tgt_n)
+		&& retarget_is_descendant(target_skel.parents.view_of(), t_lf, t_ll, tgt_n)
+	let has_right_leg_ik = right_len > 0.0001f32
+		&& retarget_is_descendant(target_skel.parents.view_of(), t_rl, t_ru, tgt_n)
+		&& retarget_is_descendant(target_skel.parents.view_of(), t_rf, t_rl, tgt_n)
+
+	let tgt_rest_lf_y = if t_lf >= 0i32 && t_lf.to_u64() < tgt_n { tgt_wpos[t_lf.to_u64()].y } else { 0.0f32 }
+	let tgt_rest_rf_y = if t_rf >= 0i32 && t_rf.to_u64() < tgt_n { tgt_wpos[t_rf.to_u64()].y } else { 0.0f32 }
+
+	anim.CompiledRetargetMap {
+		source_skel: anim.SkeletonAsset {
+			names: source_skel.names.clone(),
+			parents: source_skel.parents.clone(),
+			rest_poses: source_skel.rest_poses.clone(),
+			inv_bind: source_skel.inv_bind.clone(),
+		},
+		target_skel: anim.SkeletonAsset {
+			names: target_skel.names.clone(),
+			parents: target_skel.parents.clone(),
+			rest_poses: target_skel.rest_poses.clone(),
+			inv_bind: target_skel.inv_bind.clone(),
+		},
+		source_order: move src_order,
+		target_order: move tgt_order,
+		target_bone_to_source: move target_bone_to_source,
+		target_bone_rot_delta: move target_bone_rot_delta,
+		source_rest_wpos: move src_wpos,
+		target_rest_wpos: move tgt_wpos,
+		source_hips: source_map.bones[anim.HumanoidSlot.Hips.index()].to_u32(),
+		target_hips: target_map.bones[anim.HumanoidSlot.Hips.index()].to_u32(),
+		source_left_foot: source_map.bones[anim.HumanoidSlot.LeftFoot.index()],
+		source_right_foot: source_map.bones[anim.HumanoidSlot.RightFoot.index()],
+		target_left_upper_leg: t_lu,
+		target_left_lower_leg: t_ll,
+		target_left_foot: t_lf,
+		target_right_upper_leg: t_ru,
+		target_right_lower_leg: t_rl,
+		target_right_foot: t_rf,
+		has_left_leg_ik: has_left_leg_ik,
+		has_right_leg_ik: has_right_leg_ik,
+		source_leg_length: src_leg,
+		target_leg_length: tgt_leg,
+		leg_scale: leg_scale,
+		source_hip_height: src_hip_h,
+		target_hip_height: tgt_hip_h,
+		hip_height_scale: hip_height_scale,
+		target_rest_left_foot_y: tgt_rest_lf_y,
+		target_rest_right_foot_y: tgt_rest_rf_y,
+	}
+}
+
+priv fn retarget_xz_dist(a: spatial.Vec3, b: spatial.Vec3) -> f32 {
+	let dx = a.x - b.x
+	let dz = a.z - b.z
+	std.f32.sqrt(dx * dx + dz * dz)
+}
+
+priv fn retarget_set_hip_world_pos(
+	skel: anim.SkeletonAsset,
+	hips_u: u64,
+	desired_wpos: spatial.Vec3,
+	mut local: Vec<anim.BoneTransform>,
+) {
+	let p = if hips_u < skel.parents.len() { skel.parents[hips_u] } else { -1i32 }
+	if p >= 0i32 && p.to_u64() < local.len() {
+		let world = anim.compute_world_matrices(skel.parents.view_of(), local.view_of())
+		let inv_p = world[p.to_u64()].inverse() ?? spatial.Mat4.identity()
+		let lv = inv_p.mul_vec4(spatial.Vec4 { x: desired_wpos.x, y: desired_wpos.y, z: desired_wpos.z, w: 1.0f32 })
+		local[hips_u].pos = spatial.Vec3.new(lv.x, lv.y, lv.z)
+	} else {
+		local[hips_u].pos = desired_wpos
+	}
+}
+
+priv fn retarget_shift_hip_world_y(
+	skel: anim.SkeletonAsset,
+	order: [u32],
+	hips_u: u64,
+	dy: f32,
+	mut local: Vec<anim.BoneTransform>,
+) {
+	if !dy.is_finite() || std.f32.abs(dy) <= 1.0e-7f32 { return () }
+	let (wpos, _) = retarget_world_pos_rot(skel.parents.view_of(), order, local.view_of())
+	let cur = wpos[hips_u]
+	retarget_set_hip_world_pos(skel, hips_u, spatial.Vec3.new(cur.x, cur.y + dy, cur.z), mut local)
+}
+
+priv fn retarget_detect_contacts(
+	src_foot: [spatial.Vec3],
+	src_min_y: f32,
+	leg_scale: f32,
+	dt: f32,
+	options: anim.RetargetOptions,
+) -> Vec<bool> {
+	let nf = src_foot.len()
+	let contacts = Vec.with_capacity<bool>(nf)
+	let in_contact = false
+	for f in 0..nf {
+		let h = (src_foot[f].y - src_min_y) * leg_scale
+		let speed = if nf <= 1u64 || dt <= 1.0e-6f32 {
+			0.0f32
+		} else if f == 0u64 {
+			retarget_xz_dist(src_foot[1], src_foot[0]) * leg_scale / dt
+		} else if f + 1u64 == nf {
+			retarget_xz_dist(src_foot[f], src_foot[f - 1u64]) * leg_scale / dt
+		} else {
+			let sp_prev = retarget_xz_dist(src_foot[f], src_foot[f - 1u64]) * leg_scale / dt
+			let sp_next = retarget_xz_dist(src_foot[f + 1u64], src_foot[f]) * leg_scale / dt
+			std.f32.min(sp_prev, sp_next)
+		}
+		if !in_contact {
+			if h <= options.contact_height_threshold && speed <= options.contact_speed_threshold {
+				in_contact = true
+			}
+		} else {
+			if h > options.contact_release_height || speed > options.contact_speed_threshold * 1.5f32 {
+				in_contact = false
+			}
+		}
+		contacts.push(in_contact)
+	}
+	contacts
+}
+
+priv fn retarget_build_foot_targets(
+	raw_foot: [spatial.Vec3],
+	contacts: [bool],
+	rest_foot_y: f32,
+	options: anim.RetargetOptions,
+) -> (Vec<spatial.Vec3>, Vec<f32>) {
+	let nf = raw_foot.len()
+	let targets = Vec.with_capacity<spatial.Vec3>(nf)
+	let weights = Vec.with_capacity<f32>(nf)
+	for f in 0..nf {
+		targets.push(raw_foot[f])
+		weights.push(0.0f32)
+	}
+	let contact_y = std.f32.max(options.floor_y, rest_foot_y)
+	let blend_n = options.ik_blend_frames.to_u64()
+
+	// Lock each contiguous stance span to a single persistent anchor point.
+	let f = 0u64
+	while f < nf {
+		if !contacts[f] {
+			f += 1u64
+			continue
+		}
+		let start = f
+		while f < nf && contacts[f] {
+			f += 1u64
+		}
+		let end = f - 1u64
+		let span_len = (end - start + 1u64).to_f32()
+		let sum_x = 0.0f32
+		let sum_z = 0.0f32
+		for k in start..(end + 1u64) {
+			sum_x += raw_foot[k].x
+			sum_z += raw_foot[k].z
+		}
+		let anchor = spatial.Vec3.new(sum_x / span_len, contact_y, sum_z / span_len)
+		for k in start..(end + 1u64) {
+			targets[k] = anchor
+			weights[k] = 1.0f32
+		}
+		// Smoothly release the anchor over `ik_blend_frames` after liftoff.
+		if blend_n > 0u64 {
+			for b in 1..(blend_n + 1u64) {
+				let idx = end + b
+				if idx >= nf || contacts[idx] { break }
+				let w = 1.0f32 - b.to_f32() / (blend_n + 1u64).to_f32()
+				let r = raw_foot[idx]
+				let blended = spatial.Vec3.new(
+					std.f32.lerp(r.x, anchor.x, w),
+					std.f32.max(r.y, anchor.y),
+					std.f32.lerp(r.z, anchor.z, w),
+				)
+				if w > weights[idx] {
+					targets[idx] = blended
+					weights[idx] = w
+				}
+			}
+		}
+	}
+
+	if options.clamp_floor {
+		for k in 0..nf {
+			if targets[k].y < options.floor_y {
+				targets[k] = spatial.Vec3.new(targets[k].x, options.floor_y, targets[k].z)
+				if weights[k] < 1.0f32 {
+					weights[k] = 1.0f32
+				}
+			}
+		}
+	}
+	(targets, weights)
+}
+
+priv fn retarget_default_pole_local(
+	wpos_frames: [Vec<spatial.Vec3>],
+	wrot_frames: [Vec<spatial.Quat>],
+	hips_u: u64,
+	upper_u: u64,
+	lower_u: u64,
+	foot_u: u64,
+) -> spatial.Vec3 {
+	let acc = spatial.Vec3 {}
+	let count = 0u64
+	for f in 0..wpos_frames.len() {
+		let hp = wpos_frames[f][upper_u]
+		let kp = wpos_frames[f][lower_u]
+		let fp = wpos_frames[f][foot_u]
+		let axis = fp.sub(hp)
+		let axis_len = axis.len()
+		if axis_len <= 0.0001f32 { continue }
+		let dir = axis.scale(1.0f32 / axis_len)
+		let to_knee = kp.sub(hp)
+		let perp = to_knee.sub(dir.scale(to_knee.dot(dir)))
+		if perp.len() > 0.01f32 * axis_len {
+			let local_perp = wrot_frames[f][hips_u].conjugate().rotate_vec3(perp.normalize())
+			acc = acc.add(local_perp)
+			count += 1u64
+		}
+	}
+	if count > 0u64 && acc.len_sq() > 1.0e-6f32 {
+		acc.normalize()
+	} else {
+		spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+	}
+}
+
+priv fn retarget_clamp_target_to_reach(
+	hip_pos: spatial.Vec3,
+	target: spatial.Vec3,
+	max_reach: f32,
+	floor_y: f32,
+	clamp_floor: bool,
+) -> spatial.Vec3 {
+	let out = target
+	if clamp_floor && out.y < floor_y {
+		out.y = floor_y
+	}
+	let dy = out.y - hip_pos.y
+	let avail_sq = max_reach * max_reach - dy * dy
+	if avail_sq <= 0.0f32 {
+		return spatial.Vec3.new(hip_pos.x, out.y, hip_pos.z)
+	}
+	let dx = out.x - hip_pos.x
+	let dz = out.z - hip_pos.z
+	let h_dist = std.f32.sqrt(dx * dx + dz * dz)
+	let max_h = std.f32.sqrt(avail_sq) * 0.995f32
+	if h_dist > max_h && h_dist > 1.0e-6f32 {
+		let s = max_h / h_dist
+		out.x = hip_pos.x + dx * s
+		out.z = hip_pos.z + dz * s
+	}
+	out
+}
+
+priv fn retarget_needed_hip_drop(
+	hip_pos: spatial.Vec3,
+	target: spatial.Vec3,
+	max_reach: f32,
+) -> f32 {
+	let d = target.sub(hip_pos).len()
+	if !d.is_finite() || d <= max_reach { return 0.0f32 }
+	let dx = target.x - hip_pos.x
+	let dz = target.z - hip_pos.z
+	let h_sq = dx * dx + dz * dz
+	if h_sq >= max_reach * max_reach { return 0.0f32 }
+	let max_dy = std.f32.sqrt(max_reach * max_reach - h_sq)
+	let want_hip_y = target.y + max_dy
+	let drop = hip_pos.y - want_hip_y
+	if drop > 0.0f32 { drop } else { 0.0f32 }
+}
+
+priv fn retarget_solve_leg_ik(
+	skel: anim.SkeletonAsset,
+	order: [u32],
+	hips_u: u64,
+	upper_i: i32,
+	lower_i: i32,
+	foot_i: i32,
+	target: spatial.Vec3,
+	pole_local: spatial.Vec3,
+	desired_foot_wrot: spatial.Quat,
+	floor_y: f32,
+	clamp_floor: bool,
+	mut local: Vec<anim.BoneTransform>,
+) {
+	let upper_u = upper_i.to_u64()
+	let lower_u = lower_i.to_u64()
+	let foot_u = foot_i.to_u64()
+	let (wpos, wrot) = retarget_world_pos_rot(skel.parents.view_of(), order, local.view_of())
+	let hp = wpos[upper_u]
+	let kp = wpos[lower_u]
+	let fp = wpos[foot_u]
+	let l1 = kp.sub(hp).len()
+	let l2 = fp.sub(kp).len()
+	if l1 <= 0.0001f32 || l2 <= 0.0001f32 { return () }
+
+	let max_reach = (l1 + l2) * 0.998f32
+	let safe_target = retarget_clamp_target_to_reach(hp, target, max_reach, floor_y, clamp_floor)
+
+	let axis = fp.sub(hp)
+	let axis_len = axis.len()
+	let pole_dir = wrot[hips_u].rotate_vec3(pole_local)
+	if axis_len > 0.0001f32 {
+		let dir = axis.scale(1.0f32 / axis_len)
+		let to_knee = kp.sub(hp)
+		let perp = to_knee.sub(dir.scale(to_knee.dot(dir)))
+		if perp.len() > 0.02f32 * axis_len {
+			let cur_dir = perp.normalize()
+			// Keep knee pole aligned with consistent anatomical bend direction.
+			if cur_dir.dot(pole_dir) >= -0.25f32 {
+				pole_dir = cur_dir
+			}
+		}
+	}
+	let pole = hp.add(pole_dir.scale(l1 + l2))
+
+	let ik = anim.solve_two_bone_ik(hp, kp, fp, safe_target, pole)
+	let chain: Vec<u32> = [upper_i.to_u32(), lower_i.to_u32()]
+	let deltas: Vec<spatial.Quat> = [ik.root_delta_rot, ik.mid_delta_rot]
+	anim.apply_ik_to_pose(skel, mut local, chain.view_of(), deltas.view_of(), 1.0f32)
+
+	// Keep foot world orientation coherent with the retargeted ankle rotation.
+	let (_, post_wrot) = retarget_world_pos_rot(skel.parents.view_of(), order, local.view_of())
+	let fp_parent = skel.parents[foot_u]
+	if fp_parent >= 0i32 && fp_parent.to_u64() < post_wrot.len() {
+		local[foot_u].rot = post_wrot[fp_parent.to_u64()].conjugate().mul(desired_foot_wrot).normalize()
+	} else {
+		local[foot_u].rot = desired_foot_wrot.normalize()
+	}
+}
+
+/// Retargets `source_clip` onto `compiled.target_skel` with rest-pose rotation normalization,
+/// proportion-scaled root translation, and optional floor-contact 2-bone leg IK stabilization.
+pub fn anim.retarget_clip(
+	compiled: anim.CompiledRetargetMap,
+	source_clip: anim.AnimClip,
+	options: anim.RetargetOptions,
+) -> anim.AnimClip {
+	let src_skel = compiled.source_skel
+	let tgt_skel = compiled.target_skel
+	let tgt_n = tgt_skel.bone_count()
+	let fps = if options.sample_fps.is_finite() && options.sample_fps > 0.0f32 {
+		options.sample_fps
+	} else {
+		30.0f32
+	}
+	let dur = if source_clip.duration.is_finite() && source_clip.duration > 0.0f32 {
+		source_clip.duration
+	} else {
+		0.0f32
+	}
+	let steps = if dur <= 0.0f32 {
+		0u64
+	} else {
+		let s = std.f64.round(dur.to_f64() * fps.to_f64()).to_i64()
+		if s < 1i64 { 1u64 } else { s.to_u64() }
+	}
+	let nf = steps + 1u64
+	let dt = if steps > 0u64 { (dur.to_f64() / steps.to_f64()).to_f32() } else { 0.0f32 }
+
+	let times = Vec.with_capacity<f32>(nf)
+	for f in 0..nf {
+		let t = if f == steps { dur } else { (f.to_f64() * dur.to_f64() / steps.to_f64()).to_f32() }
+		times.push(t)
+	}
+
+	let src_hips_u = compiled.source_hips.to_u64()
+	let tgt_hips_u = compiled.target_hips.to_u64()
+	let raw_poses = Vec.with_capacity<Vec<anim.BoneTransform>>(nf)
+	let tgt_wpos_frames = Vec.with_capacity<Vec<spatial.Vec3>>(nf)
+	let tgt_wrot_frames = Vec.with_capacity<Vec<spatial.Quat>>(nf)
+	let src_lf_pos = Vec.with_capacity<spatial.Vec3>(nf)
+	let src_rf_pos = Vec.with_capacity<spatial.Vec3>(nf)
+	let tgt_lf_pos = Vec.with_capacity<spatial.Vec3>(nf)
+	let tgt_rf_pos = Vec.with_capacity<spatial.Vec3>(nf)
+	let src_min_foot_y = 1.0e30f32
+	let has_src_min_y = false
+
+	let tgt_order_view = compiled.target_order.view_of()
+	let src_order_view = compiled.source_order.view_of()
+	let tgt_parents_view = tgt_skel.parents.view_of()
+	let src_parents_view = src_skel.parents.view_of()
+
+	// Pass 1: Rest-pose-normalized rotation transfer and scaled hip translation.
+	for f in 0..nf {
+		let src_local = anim.sample_clip(source_clip, src_skel, times[f])
+		let (src_wpos, src_wrot) = retarget_world_pos_rot(src_parents_view, src_order_view, src_local.view_of())
+
+		let tgt_local = tgt_skel.rest_poses.clone()
+		let tgt_wrot = Vec.with_capacity<spatial.Quat>(tgt_n)
+		for _ in 0..tgt_n { tgt_wrot.push(spatial.Quat.identity()) }
+
+		for oi in 0..tgt_order_view.len() {
+			let tb = tgt_order_view[oi].to_u64()
+			let p = if tb < tgt_parents_view.len() { tgt_parents_view[tb] } else { -1i32 }
+			let parent_wrot = if p >= 0i32 && p.to_u64() < tgt_n {
+				tgt_wrot[p.to_u64()]
+			} else {
+				spatial.Quat.identity()
+			}
+			let sb = compiled.target_bone_to_source[tb]
+			if sb >= 0i32 {
+				let desired_wrot = src_wrot[sb.to_u64()].mul(compiled.target_bone_rot_delta[tb]).normalize()
+				tgt_local[tb].rot = parent_wrot.conjugate().mul(desired_wrot).normalize()
+				tgt_wrot[tb] = desired_wrot
+			} else {
+				tgt_wrot[tb] = parent_wrot.mul(tgt_local[tb].rot).normalize()
+			}
+		}
+
+		let hip_delta = src_wpos[src_hips_u].sub(compiled.source_rest_wpos[src_hips_u])
+		let tgt_hip_wpos = compiled.target_rest_wpos[tgt_hips_u].add(hip_delta.scale(compiled.hip_height_scale))
+		retarget_set_hip_world_pos(tgt_skel, tgt_hips_u, tgt_hip_wpos, mut tgt_local)
+
+		let (cur_wpos, cur_wrot) = retarget_world_pos_rot(tgt_parents_view, tgt_order_view, tgt_local.view_of())
+
+		if compiled.source_left_foot >= 0i32 {
+			let p = src_wpos[compiled.source_left_foot.to_u64()]
+			src_lf_pos.push(p)
+			if !has_src_min_y || p.y < src_min_foot_y { src_min_foot_y = p.y; has_src_min_y = true }
+		} else {
+			src_lf_pos.push(spatial.Vec3 {})
+		}
+		if compiled.source_right_foot >= 0i32 {
+			let p = src_wpos[compiled.source_right_foot.to_u64()]
+			src_rf_pos.push(p)
+			if !has_src_min_y || p.y < src_min_foot_y { src_min_foot_y = p.y; has_src_min_y = true }
+		} else {
+			src_rf_pos.push(spatial.Vec3 {})
+		}
+
+		if compiled.target_left_foot >= 0i32 {
+			tgt_lf_pos.push(cur_wpos[compiled.target_left_foot.to_u64()])
+		} else {
+			tgt_lf_pos.push(spatial.Vec3 {})
+		}
+		if compiled.target_right_foot >= 0i32 {
+			tgt_rf_pos.push(cur_wpos[compiled.target_right_foot.to_u64()])
+		} else {
+			tgt_rf_pos.push(spatial.Vec3 {})
+		}
+
+		tgt_wpos_frames.push(move cur_wpos)
+		tgt_wrot_frames.push(move cur_wrot)
+		raw_poses.push(move tgt_local)
+	}
+
+	// Pass 2: Conservative floor-contact detection, persistent foot anchoring, and 2-bone leg IK.
+	let do_left_ik = options.enable_foot_ik && compiled.has_left_leg_ik && compiled.source_left_foot >= 0i32
+	let do_right_ik = options.enable_foot_ik && compiled.has_right_leg_ik && compiled.source_right_foot >= 0i32
+
+	if do_left_ik || do_right_ik || options.clamp_floor {
+		let left_targets: Vec<spatial.Vec3> = []
+		let left_weights: Vec<f32> = []
+		let right_targets: Vec<spatial.Vec3> = []
+		let right_weights: Vec<f32> = []
+		let left_pole = spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+		let right_pole = spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+
+		if do_left_ik {
+			let lc = retarget_detect_contacts(src_lf_pos.view_of(), src_min_foot_y, compiled.leg_scale, dt, options)
+			let (lt, lw) = retarget_build_foot_targets(tgt_lf_pos.view_of(), lc.view_of(), compiled.target_rest_left_foot_y, options)
+			left_targets = move lt
+			left_weights = move lw
+			left_pole = retarget_default_pole_local(
+				tgt_wpos_frames.view_of(),
+				tgt_wrot_frames.view_of(),
+				tgt_hips_u,
+				compiled.target_left_upper_leg.to_u64(),
+				compiled.target_left_lower_leg.to_u64(),
+				compiled.target_left_foot.to_u64(),
+			)
+		}
+		if do_right_ik {
+			let rc = retarget_detect_contacts(src_rf_pos.view_of(), src_min_foot_y, compiled.leg_scale, dt, options)
+			let (rt, rw) = retarget_build_foot_targets(tgt_rf_pos.view_of(), rc.view_of(), compiled.target_rest_right_foot_y, options)
+			right_targets = move rt
+			right_weights = move rw
+			right_pole = retarget_default_pole_local(
+				tgt_wpos_frames.view_of(),
+				tgt_wrot_frames.view_of(),
+				tgt_hips_u,
+				compiled.target_right_upper_leg.to_u64(),
+				compiled.target_right_lower_leg.to_u64(),
+				compiled.target_right_foot.to_u64(),
+			)
+		}
+
+		let left_max_reach = if do_left_ik {
+			retarget_leg_length(
+				compiled.target_rest_wpos.view_of(),
+				compiled.target_left_upper_leg,
+				compiled.target_left_lower_leg,
+				compiled.target_left_foot,
+			) * 0.998f32
+		} else {
+			0.0f32
+		}
+		let right_max_reach = if do_right_ik {
+			retarget_leg_length(
+				compiled.target_rest_wpos.view_of(),
+				compiled.target_right_upper_leg,
+				compiled.target_right_lower_leg,
+				compiled.target_right_foot,
+			) * 0.998f32
+		} else {
+			0.0f32
+		}
+
+		for f in 0..nf {
+			let wpos_f = tgt_wpos_frames[f]
+			let wrot_f = tgt_wrot_frames[f]
+
+			// Lower hips slightly if an anchored foot target would over-extend a leg.
+			let drop = 0.0f32
+			if do_left_ik && left_weights[f] > 0.0f32 {
+				let d = retarget_needed_hip_drop(wpos_f[compiled.target_left_upper_leg.to_u64()], left_targets[f], left_max_reach)
+				if d > drop { drop = d }
+			}
+			if do_right_ik && right_weights[f] > 0.0f32 {
+				let d = retarget_needed_hip_drop(wpos_f[compiled.target_right_upper_leg.to_u64()], right_targets[f], right_max_reach)
+				if d > drop { drop = d }
+			}
+			if drop > 0.0f32 {
+				retarget_shift_hip_world_y(tgt_skel, tgt_order_view, tgt_hips_u, -drop, mut raw_poses[f])
+			}
+
+			if do_left_ik && left_weights[f] > 0.0f32 {
+				retarget_solve_leg_ik(
+					tgt_skel,
+					tgt_order_view,
+					tgt_hips_u,
+					compiled.target_left_upper_leg,
+					compiled.target_left_lower_leg,
+					compiled.target_left_foot,
+					left_targets[f],
+					left_pole,
+					wrot_f[compiled.target_left_foot.to_u64()],
+					options.floor_y,
+					options.clamp_floor,
+					mut raw_poses[f],
+				)
+			}
+			if do_right_ik && right_weights[f] > 0.0f32 {
+				retarget_solve_leg_ik(
+					tgt_skel,
+					tgt_order_view,
+					tgt_hips_u,
+					compiled.target_right_upper_leg,
+					compiled.target_right_lower_leg,
+					compiled.target_right_foot,
+					right_targets[f],
+					right_pole,
+					wrot_f[compiled.target_right_foot.to_u64()],
+					options.floor_y,
+					options.clamp_floor,
+					mut raw_poses[f],
+				)
+			}
+
+			// Final conservative floor guarantee if either foot still sits below floor_y.
+			if options.clamp_floor {
+				let (post_wpos, _) = retarget_world_pos_rot(tgt_parents_view, tgt_order_view, raw_poses[f].view_of())
+				let min_y = options.floor_y
+				if compiled.target_left_foot >= 0i32 {
+					let ly = post_wpos[compiled.target_left_foot.to_u64()].y
+					if ly < min_y { min_y = ly }
+				}
+				if compiled.target_right_foot >= 0i32 {
+					let ry = post_wpos[compiled.target_right_foot.to_u64()].y
+					if ry < min_y { min_y = ry }
+				}
+				if min_y < options.floor_y {
+					retarget_shift_hip_world_y(tgt_skel, tgt_order_view, tgt_hips_u, options.floor_y - min_y, mut raw_poses[f])
+				}
+			}
+		}
+	}
+
+	// Pass 3: Bake retargeted tracks into an anim.AnimClip.
+	let tracks: Vec<anim.BoneTrack> = []
+	for b in 0..tgt_n {
+		let bi = b.to_i32()
+		let is_hips = b == tgt_hips_u
+		let is_mapped = compiled.target_bone_to_source[b] >= 0i32
+		let is_left_ik = do_left_ik
+			&& (bi == compiled.target_left_upper_leg || bi == compiled.target_left_lower_leg || bi == compiled.target_left_foot)
+		let is_right_ik = do_right_ik
+			&& (bi == compiled.target_right_upper_leg || bi == compiled.target_right_lower_leg || bi == compiled.target_right_foot)
+		if !is_hips && !is_mapped && !is_left_ik && !is_right_ik { continue }
+
+		let track = anim.BoneTrack { bone_index: b.to_u32() }
+		if is_hips {
+			let pos_vals = Vec.with_capacity<spatial.Vec3>(nf)
+			for f in 0..nf {
+				pos_vals.push(raw_poses[f][b].pos)
+			}
+			track.translation = anim.Vec3Curve {
+				times: times.clone(),
+				values: move pos_vals,
+				interp: .Linear,
+			}
+		}
+
+		let rot_vals = Vec.with_capacity<spatial.Quat>(nf)
+		let prev_q = spatial.Quat.identity()
+		for f in 0..nf {
+			let q = raw_poses[f][b].rot.normalize()
+			if f > 0u64 && prev_q.dot(q) < 0.0f32 {
+				q = spatial.Quat.new(-q.x, -q.y, -q.z, -q.w)
+			}
+			prev_q = q
+			rot_vals.push(q)
+		}
+		track.rotation = anim.QuatCurve {
+			times: times.clone(),
+			values: move rot_vals,
+			interp: .Linear,
+		}
+		tracks.push(move track)
+	}
+
+	let events = Vec.with_capacity<anim.AnimEvent>(source_clip.events.len())
+	for i in 0..source_clip.events.len() {
+		let ev = source_clip.events[i]
+		events.push(anim.AnimEvent {
+			time: ev.time,
+			name: ev.name.clone(),
+			payload: ev.payload.clone(),
+		})
+	}
+
+	anim.AnimClip {
+		name: source_clip.name.clone(),
+		duration: dur,
+		looping: source_clip.looping,
+		tracks: move tracks,
+		root_motion: source_clip.root_motion.scale(compiled.hip_height_scale),
+		root_yaw_rad: source_clip.root_yaw_rad,
+		root_motion_baked: true,
+		events: move events,
+	}
+}
+
+/// Measures bone-length preservation, maximum floor penetration, and foot-contact slide for a clip.
+pub fn anim.measure_retarget_quality(
+	skel: anim.SkeletonAsset,
+	clip: anim.AnimClip,
+	left_foot: u32,
+	right_foot: u32,
+	floor_y: f32,
+) -> anim.RetargetQuality {
+	let n = skel.bone_count()
+	if n == 0u64 {
+		return anim.RetargetQuality {}
+	}
+	let order = retarget_topological_order(skel.parents.view_of(), n)
+	let parents_view = skel.parents.view_of()
+	let (rest_wpos, _) = retarget_world_pos_rot(parents_view, order.view_of(), skel.rest_poses.view_of())
+	let rest_lens = Vec.with_capacity<f32>(n)
+	for b in 0..n {
+		let p = if b < parents_view.len() { parents_view[b] } else { -1i32 }
+		if p >= 0i32 && p.to_u64() < n {
+			rest_lens.push(rest_wpos[b].sub(rest_wpos[p.to_u64()]).len())
+		} else {
+			rest_lens.push(0.0f32)
+		}
+	}
+
+	let dur = if clip.duration.is_finite() && clip.duration > 0.0f32 { clip.duration } else { 0.0f32 }
+	let steps = if dur <= 0.0f32 {
+		0u64
+	} else {
+		let raw = std.f64.ceil(dur.to_f64() * 60.0).to_i64()
+		if raw < 2i64 { 2u64 } else if raw > 600i64 { 600u64 } else { raw.to_u64() }
+	}
+	let nf = steps + 1u64
+	let lf_u = left_foot.to_u64()
+	let rf_u = right_foot.to_u64()
+	let contact_tol = 0.01f32
+
+	let max_bone_err = 0.0f32
+	let max_pen = 0.0f32
+	let left_slide = 0.0f32
+	let right_slide = 0.0f32
+	let prev_lf = spatial.Vec3 {}
+	let prev_rf = spatial.Vec3 {}
+	let prev_lf_contact = false
+	let prev_rf_contact = false
+
+	for f in 0..nf {
+		let t = if steps == 0u64 {
+			0.0f32
+		} else if f == steps {
+			dur
+		} else {
+			(f.to_f64() * dur.to_f64() / steps.to_f64()).to_f32()
+		}
+		let local = anim.sample_clip(clip, skel, t)
+		let (wpos, _) = retarget_world_pos_rot(parents_view, order.view_of(), local.view_of())
+
+		for b in 0..n {
+			let p = if b < parents_view.len() { parents_view[b] } else { -1i32 }
+			if p >= 0i32 && p.to_u64() < n {
+				let cur_len = wpos[b].sub(wpos[p.to_u64()]).len()
+				let err = std.f32.abs(cur_len - rest_lens[b])
+				if err > max_bone_err { max_bone_err = err }
+			}
+		}
+
+		if lf_u < n {
+			let lp = wpos[lf_u]
+			let pen = floor_y - lp.y
+			if pen > max_pen { max_pen = pen }
+			let in_contact = lp.y <= floor_y + contact_tol
+			if f > 0u64 && prev_lf_contact && in_contact {
+				left_slide += retarget_xz_dist(lp, prev_lf)
+			}
+			prev_lf = lp
+			prev_lf_contact = in_contact
+		}
+
+		if rf_u < n {
+			let rp = wpos[rf_u]
+			let pen = floor_y - rp.y
+			if pen > max_pen { max_pen = pen }
+			let in_contact = rp.y <= floor_y + contact_tol
+			if f > 0u64 && prev_rf_contact && in_contact {
+				right_slide += retarget_xz_dist(rp, prev_rf)
+			}
+			prev_rf = rp
+			prev_rf_contact = in_contact
+		}
+	}
+
+	anim.RetargetQuality {
+		max_bone_length_error: max_bone_err,
+		max_floor_penetration: max_pen,
+		foot_contact_slide: left_slide + right_slide,
+		left_foot_slide: left_slide,
+		right_foot_slide: right_slide,
+		sample_count: nf.to_u32(),
+	}
+}
