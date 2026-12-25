@@ -317,18 +317,25 @@ def _foot_local_to_world(
     return (ankle[0] + lx * c - ly * s, ankle[1] + lx * s + ly * c)
 
 
-def _ankle_from_contact(
+def ankle_from_contact(
     contact_xy: tuple[float, float],
     pitch_deg: float,
     contact_lx: float,
     contact_ly: float,
 ) -> tuple[float, float]:
-    # contact = ankle + R(pitch) * (contact_lx, contact_ly)
-    rad = math.radians(pitch_deg)
+    """Solves the world-space ankle position from a planted contact point and foot pitch.
+
+    In canvas coordinates (+X right, +Y down), a local foot contact offset
+    `(contact_lx, contact_ly)` transforms to world space as
+    `contact = ankle + R(pitch_deg) * (contact_lx, contact_ly)`.
+    This function inverts that rigid transform to return `(ankle_x, ankle_y)`.
+    """
+    rad = math.radians(float(pitch_deg))
     c, s = math.cos(rad), math.sin(rad)
+    lx, ly = float(contact_lx), float(contact_ly)
     return (
-        contact_xy[0] - (contact_lx * c - contact_ly * s),
-        contact_xy[1] - (contact_lx * s + contact_ly * c),
+        float(contact_xy[0]) - (lx * c - ly * s),
+        float(contact_xy[1]) - (lx * s + ly * c),
     )
 
 
@@ -371,7 +378,7 @@ def foot_roll_pose(
             u = p / max(heel_phase, 1e-6)
             pitch_deg = heel_strike_deg * (1.0 - u)
             heel = (stance_x - heel_offset, ground_y)
-            ankle = _ankle_from_contact(heel, pitch_deg, -heel_offset, ankle_height)
+            ankle = ankle_from_contact(heel, pitch_deg, -heel_offset, ankle_height)
             toe = _foot_local_to_world(ankle, pitch_deg, toe_offset, ankle_height)
             contact = "heel"
         elif p <= toe_phase:
@@ -384,14 +391,14 @@ def foot_roll_pose(
             u = (p - toe_phase) / max(stance_end - toe_phase, 1e-6)
             pitch_deg = toe_off_deg * u
             toe = (stance_x + toe_offset, ground_y)
-            ankle = _ankle_from_contact(toe, pitch_deg, toe_offset, ankle_height)
+            ankle = ankle_from_contact(toe, pitch_deg, toe_offset, ankle_height)
             heel = _foot_local_to_world(ankle, pitch_deg, -heel_offset, ankle_height)
             contact = "toe"
     else:
         u = (p - stance_end) / max(1.0 - stance_end, 1e-6)
         s = 0.5 - 0.5 * math.cos(math.pi * u)
-        ankle_toe_off = _ankle_from_contact((end_x + toe_offset, ground_y), toe_off_deg, toe_offset, ankle_height)
-        ankle_heel_strike = _ankle_from_contact((start_x - heel_offset, ground_y), heel_strike_deg, -heel_offset, ankle_height)
+        ankle_toe_off = ankle_from_contact((end_x + toe_offset, ground_y), toe_off_deg, toe_offset, ankle_height)
+        ankle_heel_strike = ankle_from_contact((start_x - heel_offset, ground_y), heel_strike_deg, -heel_offset, ankle_height)
         ax = ankle_toe_off[0] + (ankle_heel_strike[0] - ankle_toe_off[0]) * s
         ay = ankle_toe_off[1] + (ankle_heel_strike[1] - ankle_toe_off[1]) * s - lift_px * math.sin(math.pi * u)
         pitch_deg = toe_off_deg * (1.0 - s) + heel_strike_deg * s
@@ -415,6 +422,95 @@ def foot_roll_pose(
     }
 
 
+def _validate_spring_clamps(
+    max_bend_deg: float | None,
+    floor_y: float | None,
+) -> tuple[float | None, float | None]:
+    max_bend_rad: float | None = None
+    if max_bend_deg is not None:
+        mb = float(max_bend_deg)
+        if not math.isfinite(mb) or mb < 0.0 or mb > 180.0:
+            raise ValueError(f"max_bend_deg must be finite and in [0, 180], got {max_bend_deg}")
+        max_bend_rad = math.radians(mb)
+    floor_y_f: float | None = None
+    if floor_y is not None:
+        floor_y_f = float(floor_y)
+        if not math.isfinite(floor_y_f):
+            raise ValueError(f"floor_y must be finite, got {floor_y}")
+    return max_bend_rad, floor_y_f
+
+
+def _clamp_chain_segment(
+    pos: Sequence[tuple[float, float]],
+    i: int,
+    rx: float,
+    ry: float,
+    length: float,
+    dx0: float,
+    dy0: float,
+    max_bend_rad: float | None,
+    floor_y: float | None,
+) -> tuple[float, float]:
+    px, py = pos[i - 1]
+    rlen = math.hypot(rx, ry)
+    if rlen > 1e-12:
+        dir_x = rx / rlen
+        dir_y = ry / rlen
+    else:
+        dir_x = dx0
+        dir_y = dy0
+
+    if max_bend_rad is not None:
+        if i == 1:
+            ref_x, ref_y = dx0, dy0
+        else:
+            sx = px - pos[i - 2][0]
+            sy = py - pos[i - 2][1]
+            slen = math.hypot(sx, sy)
+            if slen > 1e-12:
+                ref_x, ref_y = sx / slen, sy / slen
+            else:
+                ref_x, ref_y = dx0, dy0
+        delta = math.atan2(ref_x * dir_y - ref_y * dir_x, ref_x * dir_x + ref_y * dir_y)
+        if abs(delta) > max_bend_rad:
+            clamped = math.copysign(max_bend_rad, delta)
+            c, s = math.cos(clamped), math.sin(clamped)
+            dir_x = ref_x * c - ref_y * s
+            dir_y = ref_x * s + ref_y * c
+
+    nx = px + dir_x * length
+    ny = py + dir_y * length
+
+    if floor_y is not None and ny > floor_y:
+        if py <= floor_y:
+            dy_clamped = floor_y - py
+            dx_mag = math.sqrt(max(0.0, length * length - dy_clamped * dy_clamped))
+            if nx - px > 1e-9:
+                sign = 1.0
+            elif nx - px < -1e-9:
+                sign = -1.0
+            else:
+                sign = 1.0 if dx0 > 1e-9 else -1.0
+            nx = px + sign * dx_mag
+            ny = floor_y
+        elif py - floor_y <= length:
+            dy_up = py - floor_y
+            dx_mag = math.sqrt(max(0.0, length * length - dy_up * dy_up))
+            if nx - px > 1e-9:
+                sign = 1.0
+            elif nx - px < -1e-9:
+                sign = -1.0
+            else:
+                sign = 1.0 if dx0 > 1e-9 else -1.0
+            nx = px + sign * dx_mag
+            ny = floor_y
+        else:
+            nx = px
+            ny = py - length
+
+    return (nx, ny)
+
+
 def _step_spring_chain(
     pos: list[tuple[float, float]],
     vel: list[tuple[float, float]],
@@ -428,24 +524,34 @@ def _step_spring_chain(
     wx: float,
     wy: float,
     h: float,
+    max_bend_rad: float | None = None,
+    floor_y: float | None = None,
 ) -> None:
     inv_h = 1.0 / max(h, 1e-6)
     for i in range(1, len(lengths) + 1):
         old_x, old_y = pos[i]
         vx, vy = vel[i]
-        tx = pos[i - 1][0] + dx0 * lengths[i - 1]
-        ty = pos[i - 1][1] + dy0 * lengths[i - 1]
+        seg_len = float(lengths[i - 1])
+        px, py = pos[i - 1]
+        tx = px + dx0 * seg_len
+        ty = py + dy0 * seg_len
         fx = stiffness * (tx - old_x) - damping * vx + gx + wx
         fy = stiffness * (ty - old_y) - damping * vy + gy + wy
         vx += fx * h
         vy += fy * h
-        px = old_x + vx * h
-        py = old_y + vy * h
-        rx = px - pos[i - 1][0]
-        ry = py - pos[i - 1][1]
-        rlen = math.hypot(rx, ry) or 1e-6
-        nx = pos[i - 1][0] + (rx / rlen) * lengths[i - 1]
-        ny = pos[i - 1][1] + (ry / rlen) * lengths[i - 1]
+        cand_x = old_x + vx * h
+        cand_y = old_y + vy * h
+        nx, ny = _clamp_chain_segment(
+            pos,
+            i,
+            cand_x - px,
+            cand_y - py,
+            seg_len,
+            dx0,
+            dy0,
+            max_bend_rad,
+            floor_y,
+        )
         pos[i] = (nx, ny)
         vel[i] = ((nx - old_x) * inv_h, (ny - old_y) * inv_h)
 
@@ -461,19 +567,29 @@ def periodic_spring_chain(
     wind_fn: Callable[[float], tuple[float, float]] | None = None,
     warmup_cycles: int = 8,
     substeps: int = 6,
+    max_bend_deg: float | None = None,
+    floor_y: float | None = None,
 ) -> list[list[tuple[float, float]]]:
     """Integrates a damped spring chain over `warmup_cycles` full periods so the returned
     `n_frames` poses wrap smoothly from frame `n_frames - 1` back to frame `0`.
+
+    Optional `max_bend_deg` clamps each joint bend angle in `[0, 180]` degrees while
+    preserving exact segment lengths. Optional `floor_y` keeps nodes at `y <= floor_y`
+    in Y-down canvas coordinates while preserving exact segment lengths.
     """
+    max_bend_rad, floor_y_f = _validate_spring_clamps(max_bend_deg, floor_y)
     ax0, ay0 = anchor_fn(0.0)
     gx, gy = float(gravity[0]), float(gravity[1])
     glen = math.hypot(gx, gy)
     dx0, dy0 = (gx / glen, gy / glen) if glen > 1e-6 else (0.0, 1.0)
     pos = [(float(ax0), float(ay0))]
     vel = [(0.0, 0.0)]
-    for length in lengths:
-        px, py = pos[-1]
-        pos.append((px + dx0 * float(length), py + dy0 * float(length)))
+    for idx, length in enumerate(lengths, start=1):
+        seg_len = float(length)
+        nx, ny = _clamp_chain_segment(
+            pos, idx, dx0 * seg_len, dy0 * seg_len, seg_len, dx0, dy0, max_bend_rad, floor_y_f
+        )
+        pos.append((nx, ny))
         vel.append((0.0, 0.0))
 
     substeps_i = max(1, int(substeps))
@@ -489,7 +605,22 @@ def periodic_spring_chain(
         pos[0] = (float(ax), float(ay))
         vel[0] = (0.0, 0.0)
         wx, wy = wind_fn(phase) if wind_fn is not None else (0.0, 0.0)
-        _step_spring_chain(pos, vel, lengths, dx0, dy0, stiffness, damping, gx, gy, float(wx), float(wy), h)
+        _step_spring_chain(
+            pos,
+            vel,
+            lengths,
+            dx0,
+            dy0,
+            stiffness,
+            damping,
+            gx,
+            gy,
+            float(wx),
+            float(wy),
+            h,
+            max_bend_rad=max_bend_rad,
+            floor_y=floor_y_f,
+        )
         if step >= record_start and (step - record_start) % substeps_i == 0:
             recorded.append(list(pos))
 
@@ -507,13 +638,17 @@ def damped_spring_chain(
     initial_pose: Sequence[tuple[float, float]] | None = None,
     initial_vel: Sequence[tuple[float, float]] | None = None,
     substeps: int = 6,
+    max_bend_deg: float | None = None,
+    floor_y: float | None = None,
 ) -> list[list[tuple[float, float]]]:
     """Forward-integrates a damped spring chain across non-looping frames.
 
     Starts frame 0 from `initial_pose` if provided, or from the gravity-aligned rest pose
-    hanging from `anchors[0]`. For each subsequent frame, interpolates the anchor across
-    `substeps` substeps and steps the spring chain forward.
+    hanging from `anchors[0]` (clamped by `max_bend_deg` and `floor_y` when set). For each
+    subsequent frame, interpolates the anchor across `substeps` substeps and steps the spring
+    chain forward.
     """
+    max_bend_rad, floor_y_f = _validate_spring_clamps(max_bend_deg, floor_y)
     n_frames = len(anchors)
     if n_frames == 0:
         return []
@@ -530,9 +665,12 @@ def damped_spring_chain(
         pos[0] = (ax0, ay0)
     else:
         pos = [(ax0, ay0)]
-        for length in lengths:
-            px, py = pos[-1]
-            pos.append((px + dx0 * float(length), py + dy0 * float(length)))
+        for idx, length in enumerate(lengths, start=1):
+            seg_len = float(length)
+            nx, ny = _clamp_chain_segment(
+                pos, idx, dx0 * seg_len, dy0 * seg_len, seg_len, dx0, dy0, max_bend_rad, floor_y_f
+            )
+            pos.append((nx, ny))
 
     if initial_vel is not None:
         if len(initial_vel) != m + 1:
@@ -570,7 +708,22 @@ def damped_spring_chain(
             frac = sub / float(substeps_i)
             pos[0] = (prev_ax + (next_ax - prev_ax) * frac, prev_ay + (next_ay - prev_ay) * frac)
             vel[0] = (0.0, 0.0)
-            _step_spring_chain(pos, vel, lengths, dx0, dy0, stiffness, damping, gx, gy, wx, wy, h)
+            _step_spring_chain(
+                pos,
+                vel,
+                lengths,
+                dx0,
+                dy0,
+                stiffness,
+                damping,
+                gx,
+                gy,
+                wx,
+                wy,
+                h,
+                max_bend_rad=max_bend_rad,
+                floor_y=floor_y_f,
+            )
         recorded.append(list(pos))
 
     return recorded
@@ -1270,6 +1423,7 @@ class Sprite:
         mode: str = "pixel",
         supersample: int | None = None,
         light_dir: tuple[float, float] = (-0.6, -0.8),
+        fill_pinholes: bool = False,
     ) -> None:
         self.name = name
         self.width = int(width)
@@ -1278,6 +1432,7 @@ class Sprite:
         self.mode = mode
         self.supersample = int(supersample) if supersample is not None else (1 if mode == "pixel" else 8)
         self.light_dir = (float(light_dir[0]), float(light_dir[1]))
+        self.fill_pinholes = bool(fill_pinholes)
         self._palette: dict[str, str] = {}
         self._materials: list[dict[str, Any]] = []
         self._bones: list[dict[str, Any]] = []
@@ -1353,7 +1508,7 @@ class Sprite:
         self._sockets.append(entry)
         return name
 
-    def _add_part(
+    def part(
         self,
         id: str,
         shape: dict[str, Any],
@@ -1366,11 +1521,12 @@ class Sprite:
         trim_orphans: bool = False,
         visible: bool = True,
     ) -> str:
+        """Adds a part using any shape dict from `shape_poly`, `shape_stroke`, `shape_ellipse`, or `shape_stamp`."""
         p: dict[str, Any] = {
             "id": id,
             "order": int(order),
             "visible": bool(visible),
-            "shape": shape,
+            "shape": dict(shape),
         }
         if bone:
             p["bone"] = bone
@@ -1401,7 +1557,7 @@ class Sprite:
         trim_orphans: bool = False,
         visible: bool = True,
     ) -> str:
-        return self._add_part(
+        return self.part(
             id,
             shape_poly(points, normal=normal),
             material,
@@ -1427,7 +1583,7 @@ class Sprite:
         trim_orphans: bool = False,
         visible: bool = True,
     ) -> str:
-        return self._add_part(
+        return self.part(
             id,
             shape_stroke(points),
             material,
@@ -1455,7 +1611,7 @@ class Sprite:
         trim_orphans: bool = False,
         visible: bool = True,
     ) -> str:
-        return self._add_part(
+        return self.part(
             id,
             shape_ellipse(center, radii, rot_deg),
             material,
@@ -1481,7 +1637,7 @@ class Sprite:
         visible: bool = True,
         upright: bool = False,
     ) -> str:
-        return self._add_part(
+        return self.part(
             id,
             shape_stamp(at, rows, legend, upright=upright),
             "",
@@ -1530,6 +1686,8 @@ class Sprite:
             "parts": list(self._parts),
             "clips": list(self._clips),
         }
+        if self.fill_pinholes:
+            doc["fill_pinholes"] = True
         if self._allow:
             doc["allow"] = list(self._allow)
         return doc

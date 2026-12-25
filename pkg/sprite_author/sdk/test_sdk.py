@@ -577,6 +577,225 @@ class TestSpriteSdkHelpers(unittest.TestCase):
             self.assertEqual(json.loads(compact_text), json.loads(default_text))
             self.assertEqual(json.loads(compact_text), s.to_dict())
 
+    def test_ankle_from_contact_public_and_exact_inverse(self) -> None:
+        self.assertFalse(hasattr(bs, "_ankle_from_contact"))
+        self.assertTrue(callable(bs.ankle_from_contact))
+
+        for contact_xy, pitch_deg, lx, ly in (
+            ((120.0, 224.0), -16.0, -8.0, 10.0),
+            ((140.5, 224.0), 22.0, 12.0, 10.0),
+            ((64.0, 100.0), 0.0, -4.0, 6.0),
+            ((80.0, 90.0), 90.0, 5.0, 12.0),
+        ):
+            ankle = bs.ankle_from_contact(contact_xy, pitch_deg, lx, ly)
+            recovered = _foot_local_to_world(ankle, pitch_deg, lx, ly)
+            self.assertAlmostEqual(recovered[0], contact_xy[0], places=6)
+            self.assertAlmostEqual(recovered[1], contact_xy[1], places=6)
+
+        # Matches foot_roll_pose during heel-strike, flat-stance, and toe-off
+        ground = 224.0
+        heel_off = 8.0
+        toe_off = 12.0
+        ankle_h = 10.0
+        for ph in (0.05, 0.25, 0.45):
+            pose = bs.foot_roll_pose(128.0, ground, ph, 64.0, 15.0, heel_off, toe_off, ankle_h)
+            if pose["contact"] == "heel":
+                inv = bs.ankle_from_contact(pose["heel"], pose["pitch_deg"], -heel_off, ankle_h)
+            else:
+                inv = bs.ankle_from_contact(pose["toe"], pose["pitch_deg"], toe_off, ankle_h)
+            self.assertAlmostEqual(inv[0], pose["ankle"][0], places=6)
+            self.assertAlmostEqual(inv[1], pose["ankle"][1], places=6)
+
+    def test_sprite_part_public_and_fill_pinholes_serialization(self) -> None:
+        self.assertFalse(hasattr(bs.Sprite, "_add_part"))
+
+        default_sprite = bs.Sprite("pinhole_default", 32, 32, (16, 28), mode="pixel")
+        self.assertFalse(default_sprite.fill_pinholes)
+        self.assertNotIn("fill_pinholes", default_sprite.to_dict())
+
+        explicit_false = bs.Sprite("pinhole_false", 32, 32, (16, 28), mode="pixel", fill_pinholes=False)
+        self.assertNotIn("fill_pinholes", explicit_false.to_dict())
+
+        s = bs.Sprite("part_and_pinholes", 32, 32, (16, 28), mode="pixel", fill_pinholes=True)
+        self.assertTrue(s.fill_pinholes)
+        self.assertTrue(s.to_dict().get("fill_pinholes"))
+
+        poly_shape = bs.shape_poly([(4, 4), (12, 4), (12, 12), (4, 12)])
+        stroke_shape = bs.shape_stroke([(4, 16, 1.5), (14, 16, 1.0)])
+        ellipse_shape = bs.shape_ellipse((16, 16), (4, 3), rot_deg=15.0)
+        stamp_shape = bs.shape_stamp((20, 8), ["AA", "AA"], {"A": "accent"}, upright=True)
+
+        self.assertEqual(
+            s.part(
+                "p_poly",
+                poly_shape,
+                material="m",
+                bone="root",
+                order=1,
+                outline=bs.outline(1.0, "ink"),
+                shade=bs.shade(1.0, 1.0),
+                trim_orphans=True,
+            ),
+            "p_poly",
+        )
+        self.assertEqual(s.part("p_stroke", stroke_shape, material="m", order=2), "p_stroke")
+        self.assertEqual(s.part("p_ellipse", ellipse_shape, material="m", order=3, visible=False), "p_ellipse")
+        self.assertEqual(s.part("p_stamp", stamp_shape, order=4, clip_to="p_poly"), "p_stamp")
+
+        # Mutating caller shape dict after Sprite.part does not mutate stored part
+        poly_shape["kind"] = "mutated"
+
+        parts = {p["id"]: p for p in s.to_dict()["parts"]}
+        self.assertEqual(parts["p_poly"]["shape"]["kind"], "poly")
+        self.assertEqual(parts["p_poly"]["bone"], "root")
+        self.assertEqual(parts["p_poly"]["material"], "m")
+        self.assertEqual(parts["p_poly"]["outline"], {"width": 1.0, "color": "ink"})
+        self.assertEqual(parts["p_poly"]["shade"], {"lit_depth": 1.0, "shade_depth": 1.0})
+        self.assertTrue(parts["p_poly"]["trim_orphans"])
+        self.assertEqual(parts["p_stroke"]["shape"]["kind"], "stroke")
+        self.assertEqual(parts["p_ellipse"]["shape"]["kind"], "ellipse")
+        self.assertFalse(parts["p_ellipse"]["visible"])
+        self.assertEqual(parts["p_stamp"]["shape"]["kind"], "stamp")
+        self.assertEqual(parts["p_stamp"]["clip_to"], "p_poly")
+        self.assertNotIn("material", parts["p_stamp"])
+
+    def test_spring_chains_max_bend_deg_clamping_and_validation(self) -> None:
+        lengths = [10.0, 12.0, 14.0]
+        gravity = (0.0, 220.0)
+        dx0, dy0 = 0.0, 1.0
+
+        def _max_joint_bend_deg(frames: list[list[tuple[float, float]]]) -> float:
+            worst = 0.0
+            for pose in frames:
+                for i in range(1, len(pose)):
+                    sx = pose[i][0] - pose[i - 1][0]
+                    sy = pose[i][1] - pose[i - 1][1]
+                    slen = math.hypot(sx, sy)
+                    self.assertAlmostEqual(slen, lengths[i - 1], places=5)
+                    dir_x, dir_y = sx / slen, sy / slen
+                    if i == 1:
+                        ref_x, ref_y = dx0, dy0
+                    else:
+                        px = pose[i - 1][0] - pose[i - 2][0]
+                        py = pose[i - 1][1] - pose[i - 2][1]
+                        plen = math.hypot(px, py)
+                        ref_x, ref_y = px / plen, py / plen
+                    delta = abs(
+                        math.degrees(
+                            math.atan2(ref_x * dir_y - ref_y * dir_x, ref_x * dir_x + ref_y * dir_y)
+                        )
+                    )
+                    worst = max(worst, delta)
+            return worst
+
+        # Periodic spring chain: strong wind exceeds 20 deg unclamped, stays <= 20 deg clamped
+        wind_fn = lambda p: (650.0 * math.sin(2.0 * math.pi * p), -80.0 * math.cos(2.0 * math.pi * p))
+        anchor_fn = lambda p: (50.0 + 8.0 * math.cos(2.0 * math.pi * p), 40.0 + 4.0 * math.sin(2.0 * math.pi * p))
+
+        unclamped_p = bs.periodic_spring_chain(
+            anchor_fn, lengths, n_frames=8, dt=0.08, gravity=gravity, wind_fn=wind_fn
+        )
+        self.assertGreater(_max_joint_bend_deg(unclamped_p), 25.0)
+
+        clamped_p = bs.periodic_spring_chain(
+            anchor_fn, lengths, n_frames=8, dt=0.08, gravity=gravity, wind_fn=wind_fn, max_bend_deg=20.0
+        )
+        self.assertEqual(len(clamped_p), 8)
+        self.assertLessEqual(_max_joint_bend_deg(clamped_p), 20.0 + 1e-6)
+        seam_dist = math.hypot(clamped_p[-1][-1][0] - clamped_p[0][-1][0], clamped_p[-1][-1][1] - clamped_p[0][-1][1])
+        interior_max = max(
+            math.hypot(clamped_p[i + 1][-1][0] - clamped_p[i][-1][0], clamped_p[i + 1][-1][1] - clamped_p[i][-1][1])
+            for i in range(7)
+        )
+        self.assertLessEqual(seam_dist, interior_max * 1.5 + 0.5)
+
+        # Damped spring chain: sharp lunge + strong wind clamped to 15 deg
+        anchors = [(20.0, 20.0), (50.0, 20.0), (80.0, 20.0), (80.0, 20.0), (80.0, 20.0)]
+        unclamped_d = bs.damped_spring_chain(
+            anchors, lengths, dt=0.08, gravity=gravity, wind=(-500.0, 0.0)
+        )
+        self.assertGreater(_max_joint_bend_deg(unclamped_d), 20.0)
+
+        clamped_d = bs.damped_spring_chain(
+            anchors, lengths, dt=0.08, gravity=gravity, wind=(-500.0, 0.0), max_bend_deg=15.0
+        )
+        self.assertEqual(len(clamped_d), len(anchors))
+        self.assertLessEqual(_max_joint_bend_deg(clamped_d), 15.0 + 1e-6)
+
+        # Boundary values: 0 deg locks chain straight along gravity; 180 deg succeeds
+        zero_bend = bs.damped_spring_chain(
+            anchors, lengths, dt=0.08, gravity=gravity, wind=(-500.0, 0.0), max_bend_deg=0.0
+        )
+        self.assertLessEqual(_max_joint_bend_deg(zero_bend), 1e-6)
+        full_bend = bs.periodic_spring_chain(
+            anchor_fn, lengths, n_frames=4, dt=0.08, gravity=gravity, max_bend_deg=180.0
+        )
+        self.assertEqual(len(full_bend), 4)
+
+        # Invalid max_bend_deg values raise ValueError
+        for bad in (-0.1, 180.1, float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                bs.periodic_spring_chain(anchor_fn, lengths, n_frames=4, max_bend_deg=bad)
+            with self.assertRaises(ValueError):
+                bs.damped_spring_chain(anchors, lengths, max_bend_deg=bad)
+            with self.assertRaises(ValueError):
+                bs.damped_spring_chain([], lengths, max_bend_deg=bad)
+
+    def test_spring_chains_floor_y_clamping_and_validation(self) -> None:
+        lengths = [15.0, 15.0, 15.0]
+        floor_y = 60.0
+        gravity = (-60.0, 260.0)
+
+        # Periodic spring chain near floor: unclamped goes below floor_y, clamped stays <= floor_y
+        anchor_fn = lambda p: (50.0, 48.0 + 3.0 * math.sin(2.0 * math.pi * p))
+        unclamped_p = bs.periodic_spring_chain(anchor_fn, lengths, n_frames=8, dt=0.08, gravity=gravity)
+        self.assertTrue(any(pt[1] > floor_y + 10.0 for pose in unclamped_p for pt in pose))
+
+        clamped_p = bs.periodic_spring_chain(
+            anchor_fn, lengths, n_frames=8, dt=0.08, gravity=gravity, floor_y=floor_y
+        )
+        self.assertEqual(len(clamped_p), 8)
+        for pose in clamped_p:
+            for pt in pose:
+                self.assertLessEqual(pt[1], floor_y + 1e-6)
+            for i in range(1, len(pose)):
+                seg_len = math.hypot(pose[i][0] - pose[i - 1][0], pose[i][1] - pose[i - 1][1])
+                self.assertAlmostEqual(seg_len, lengths[i - 1], places=5)
+
+        # Damped spring chain: frame 0 (auto rest pose) and all frames obey floor_y with exact lengths
+        anchors = [(50.0, 50.0), (58.0, 52.0), (66.0, 54.0), (66.0, 50.0)]
+        clamped_d = bs.damped_spring_chain(
+            anchors, lengths, dt=0.08, gravity=gravity, floor_y=floor_y
+        )
+        self.assertEqual(len(clamped_d), len(anchors))
+        for pose in clamped_d:
+            for pt in pose:
+                self.assertLessEqual(pt[1], floor_y + 1e-6)
+            for i in range(1, len(pose)):
+                seg_len = math.hypot(pose[i][0] - pose[i - 1][0], pose[i][1] - pose[i - 1][1])
+                self.assertAlmostEqual(seg_len, lengths[i - 1], places=5)
+
+        # Anchor already below floor_y: within L reaches floor_y, beyond L points straight up
+        below_near = bs.damped_spring_chain([(50.0, 68.0), (50.0, 68.0)], [15.0], gravity=(0.0, 220.0), floor_y=60.0)
+        self.assertAlmostEqual(below_near[0][1][1], 60.0, places=5)
+        self.assertAlmostEqual(
+            math.hypot(below_near[0][1][0] - 50.0, below_near[0][1][1] - 68.0), 15.0, places=5
+        )
+        below_far = bs.damped_spring_chain([(50.0, 90.0), (50.0, 90.0)], [15.0], gravity=(0.0, 220.0), floor_y=60.0)
+        self.assertAlmostEqual(below_far[0][1][0], 50.0, places=5)
+        self.assertAlmostEqual(below_far[0][1][1], 75.0, places=5)
+        self.assertAlmostEqual(below_far[1][1][0], 50.0, places=5)
+        self.assertAlmostEqual(below_far[1][1][1], 75.0, places=5)
+
+        # Non-finite floor_y raises ValueError
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                bs.periodic_spring_chain(anchor_fn, lengths, n_frames=4, floor_y=bad)
+            with self.assertRaises(ValueError):
+                bs.damped_spring_chain(anchors, lengths, floor_y=bad)
+            with self.assertRaises(ValueError):
+                bs.damped_spring_chain([], lengths, floor_y=bad)
+
 
 class TestReferenceKnightsAndCli(unittest.TestCase):
     def _require_binary(self) -> Path:
@@ -813,7 +1032,7 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
             self.assertEqual(brep["audit_warnings"], 0)
             self.assertTrue(Path(brep["png"]).is_file())
 
-    def test_strict_audit_and_build_fail_on_warnings_and_preserve_existing_atlas(self) -> None:
+    def test_strict_audit_and_build_fail_on_warnings_and_clean_stale_outputs(self) -> None:
         binary = self._require_binary()
 
         def _make_sprite(color_hex: str, boxes: list[dict[str, object]] | None = None) -> bs.Sprite:
@@ -854,11 +1073,17 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
             self.assertEqual(cli_normal.returncode, 0)
             self.assertEqual(cli_strict.returncode, 1)
 
-            # Build a clean atlas first, then verify failing builds do not clobber the existing atlas PNG.
+            # Build a clean atlas first, then verify failing builds remove stale outputs while preserving unrelated files.
             out = tmp_path / "out"
             ok_rep = clean.build(out, audit=True, bin_path=binary)
             atlas_path = Path(ok_rep["png"])
-            orig_atlas_bytes = atlas_path.read_bytes()
+            manifest_path = Path(ok_rep["manifest"])
+            apng_path = Path(ok_rep["apng"])
+            sheet_path = Path(ok_rep["sheet"])
+            clip_apng_path = Path(ok_rep["clip_apngs"][0])
+            unrelated = out / "other_sprite.png"
+            unrelated.write_bytes(b"keep")
+            self.assertTrue(atlas_path.is_file())
 
             with self.assertRaises(bs.SpriteError) as ctx_strict:
                 warn_only.build(out, audit=True, strict=True, bin_path=binary)
@@ -866,16 +1091,23 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
             self.assertTrue(ctx_strict.exception.report.get("strict_failed"))
             self.assertGreaterEqual(ctx_strict.exception.report.get("audit_warnings", 0), 1)
             self.assertIn("[boxes]", str(ctx_strict.exception))
-            self.assertEqual(atlas_path.read_bytes(), orig_atlas_bytes)
+            for stale in (atlas_path, manifest_path, apng_path, sheet_path, clip_apng_path):
+                self.assertFalse(stale.exists(), f"stale build artifact was not removed: {stale}")
+            self.assertEqual(unrelated.read_bytes(), b"keep")
             # Written audit.json must also reflect passed == False on strict failure.
             strict_audit_json = json.loads(Path(ctx_strict.exception.report["audit_path"]).read_text(encoding="utf-8"))
             self.assertFalse(strict_audit_json["passed"])
 
+            # Rebuild cleanly, then verify hard audit errors also remove stale build outputs.
+            clean.build(out, audit=True, bin_path=binary)
+            self.assertTrue(atlas_path.is_file())
             with self.assertRaises(bs.SpriteError) as ctx_err:
                 hard_err.build(out, audit=True, bin_path=binary)
             self.assertEqual(ctx_err.exception.stage, "audit")
             self.assertFalse(ctx_err.exception.report.get("audit_passed", True))
-            self.assertEqual(atlas_path.read_bytes(), orig_atlas_bytes)
+            for stale in (atlas_path, manifest_path, apng_path, sheet_path, clip_apng_path):
+                self.assertFalse(stale.exists(), f"stale build artifact was not removed on audit error: {stale}")
+            self.assertEqual(unrelated.read_bytes(), b"keep")
 
             # Validation warnings (custom box tag) also fail BOTH audit --strict and build --strict consistently.
             val_warn_only = _make_sprite("#336699", boxes=[bs.box("push", 12, 12, 8, 8)])
@@ -900,6 +1132,61 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
         self.assertEqual(ctx_audit_raise.exception.stage, "audit")
         self.assertFalse(ctx_audit_raise.exception.report["passed"])
         self.assertIn("[boxes]", str(ctx_audit_raise.exception))
+
+    def test_v6_fill_pinholes_structured_specks_and_manifest_contacts_cli(self) -> None:
+        binary = self._require_binary()
+
+        def _make_pinhole_sprite(fill_pinholes: bool) -> bs.Sprite:
+            sp = bs.Sprite("v6_cli", 32, 32, (16, 24), mode="pixel", fill_pinholes=fill_pinholes)
+            sp.palette("A", "#4477AA")
+            sp.material("m", base="A")
+            sp.socket("foot", at=(16, 24))
+            # Ring stamp around a 1-px pinhole at (16, 16) resting cleanly on y = 24.
+            sp.part(
+                "body",
+                bs.shape_stamp(
+                    (12, 12),
+                    [
+                        "AAAAAAAA",
+                        "AAAAAAAA",
+                        "AAAAAAAA",
+                        "AAAAAAAA",
+                        "AAAA.AAA",
+                        "AAAAAAAA",
+                        "AAAAAAAA",
+                        "AAAAAAAA",
+                        "AAAAAAAA",
+                        "AAAAAAAA",
+                        "AAAAAAAA",
+                        "AAAAAAAA",
+                    ],
+                ),
+            )
+            cl = sp.clip("idle", loop=True)
+            cl.frame(100)
+            cl.contact("foot", 0, 0, 24.0, part="body")
+            return sp
+
+        # Without fill_pinholes, audit reports structured speck coordinates.
+        raw_rep = _make_pinhole_sprite(False).audit(strict=False, bin_path=binary)
+        speck_findings = [w for w in raw_rep["warnings"] if w["check"] == "specks"]
+        self.assertEqual(len(speck_findings), 1)
+        self.assertEqual(
+            speck_findings[0]["specks"],
+            [{"x": 16, "y": 16, "kind": "pinhole", "size": 1}],
+        )
+
+        # With fill_pinholes=True, build --strict passes and exports clip contacts in the manifest.
+        with tempfile.TemporaryDirectory(prefix="bloody_v6_cli_") as tmp:
+            brep = _make_pinhole_sprite(True).build(Path(tmp), audit=True, strict=True, bin_path=binary)
+            self.assertTrue(brep["ok"])
+            self.assertTrue(brep["audit_passed"])
+            self.assertEqual(brep["audit_warnings"], 0)
+            manifest = json.loads(Path(brep["manifest"]).read_text(encoding="utf-8"))
+            self.assertEqual(
+                manifest["clips"][0]["contacts"],
+                [{"socket": "foot", "part": "body", "start_frame": 0, "end_frame": 0, "ground_y": 24}],
+            )
 
     def test_stamp_omitted_legend_uses_single_char_palette_keys(self) -> None:
         binary = self._require_binary()
