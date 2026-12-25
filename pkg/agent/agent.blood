@@ -319,27 +319,21 @@ priv fn json_get_f32(raw: str, key: str) -> Option<f32> {
 
 /// Adds `delta` to the number at the top-level field `key`, or returns `.None` if there is no such number.
 /// The sum is an `f64`, so an `f64` field keeps small moves far from the origin. An `f32` field rounds it when the row is stored.
-priv fn json_add(raw: str, key: str, delta: f64) -> Option<str> {
-	json_add_from(raw, key, delta, std.f64.NEG_INFINITY)
-}
-
-/// Like `json_add`, but the result is at least `lowest`.
+/// The result is at least `lowest`.
 priv fn json_add_from(raw: str, key: str, delta: f64, lowest: f64) -> Option<str> {
 	let .Some((s, e)) = json_find_top_value_span(raw, key) else { return .None }
 	let cur = try { std.json.decode<f64>(raw[s..e].clone())? } catch { std.json.Bad { .. } => return .None }
 	.Some("${raw[0u64..s]}${std.json.encode(std.f64.max(lowest, cur + delta))}${raw[e..raw.len()]}")
 }
 
-/// Extracts parent/child `ChildOf` links across relation tables in any `W: ecs.Reflect` world.
+/// Lists the parent of each entity, from the tables whose relation is `ecs.ChildOf`.
 pub fn agent.extract_hierarchy<W: ecs.Reflect>(w: W) -> Vec<agent.HierarchyLink> {
 	let out: Vec<agent.HierarchyLink> = []
 	let n = ecs.Reflect.table_count(w)
 	let ents = ecs.Reflect.live_entities(w)
 	for ti in 0u64..n {
 		let .Some(info) = ecs.Reflect.table_info(w, ti) else { continue }
-		if info.storage != "relation" && !info.name.contains("child") && !info.name.contains("parent") {
-			continue
-		}
+		if info.relation != "ecs.ChildOf" { continue }
 		for ei in 0u64..ents.len() {
 			let child = ents[ei]
 			let .Some(j) = ecs.Reflect.get_json(w, ti, child) else { continue }
@@ -355,14 +349,42 @@ pub fn agent.extract_hierarchy<W: ecs.Reflect>(w: W) -> Vec<agent.HierarchyLink>
 	out
 }
 
-/// Applies a translate, rotate, or scale transform delta to an entity's transform/position table
-/// through a `SetComponentByName` transaction.
+/// Reports whether a row of `table` holds the position of its entity.
+pub fn agent.is_transform_row(table: str, json: str) -> bool {
+	json_get_f32(json, "px").is_some() || json_get_f32(json, "x").is_some() || table.contains("transform") || table.contains("pos")
+}
+
+/// Adds a translate, rotate or scale delta to a transform row. Returns `.None` if the row has no matching field.
+pub fn agent.moved_row(json: str, mode: str, dx: f64, dy: f64, dz: f64) -> Option<str> {
+	let lowest = if mode == "scale" { 0.05 } else { std.f64.NEG_INFINITY }
+	let uniform = if dx != 0.0 { dx } else if dy != 0.0 { dy } else { dz }
+	// The first group with a field of the row decides.
+	let groups: Vec<Vec<(str, f64)>> = match mode {
+		"scale" => [[("sx", dx), ("sy", dy), ("sz", dz)], [("scale", uniform)]],
+		"rotate" => [[("yaw", dy), ("pitch", dx), ("roll", dz)], [("rx", dx), ("ry", dy), ("rz", dz)], [("rot", dy + dx)]],
+		_ => [[("px", dx), ("py", dy), ("pz", dz)], [("x", dx), ("y", dy), ("z", dz)]],
+	}
+	for group in groups {
+		if add_fields(json, group, lowest) is .Some(row) { return .Some(row) }
+	}
+	.None
+}
+
+/// Adds each delta to its field, and skips the fields that the row does not have.
+priv fn add_fields(json: str, deltas: [(str, f64)], lowest: f64) -> Option<str> {
+	let out: Option<str> = .None
+	for (key, delta) in deltas {
+		if json_add_from(out ?? json, key, delta, lowest) is .Some(next) { out = .Some(next) }
+	}
+	out
+}
+
+/// Moves, rotates or scales an entity through a `SetComponentByName` transaction on its transform table.
 pub fn agent.apply_transform_delta<W: ecs.Reflect>(
 	mut w: W,
 	p: agent.ApplyTransformParams,
 	tick: u64,
 ) -> agent.TxResult {
-	let tcount = ecs.Reflect.table_count(w)
 	let target_name = p.table_name.clone()
 	let cur_json = ""
 	if !target_name.is_empty() {
@@ -374,10 +396,10 @@ pub fn agent.apply_transform_delta<W: ecs.Reflect>(
 		}
 		cur_json = j
 	} else {
-		for ti in 0u64..tcount {
+		for ti in 0u64..ecs.Reflect.table_count(w) {
 			let .Some(info) = ecs.Reflect.table_info(w, ti) else { continue }
 			let .Some(j) = ecs.Reflect.get_json(w, ti, p.entity) else { continue }
-			if json_get_f32(j, "px").is_some() || json_get_f32(j, "x").is_some() || info.name.contains("transform") || info.name.contains("pos") {
+			if agent.is_transform_row(info.name, j) {
 				target_name = info.name
 				cur_json = j
 				break
@@ -387,44 +409,12 @@ pub fn agent.apply_transform_delta<W: ecs.Reflect>(
 	if target_name.is_empty() || cur_json.is_empty() {
 		return agent.TxResult { ok: false, spawned: .None, message: "no_transform_component" }
 	}
-	let patched = cur_json.clone()
-	let changed = false
-	if p.mode == "scale" {
-		if json_add_from(patched, "sx", p.dx, 0.05) is .Some(s1) { patched = s1; changed = true }
-		if json_add_from(patched, "sy", p.dy, 0.05) is .Some(s2) { patched = s2; changed = true }
-		if json_add_from(patched, "sz", p.dz, 0.05) is .Some(s3) { patched = s3; changed = true }
-		if !changed {
-			let uniform = if p.dx != 0.0 { p.dx } else if p.dy != 0.0 { p.dy } else { p.dz }
-			if json_add_from(patched, "scale", uniform, 0.05) is .Some(s4) { patched = s4; changed = true }
-		}
-	} else if p.mode == "rotate" {
-		if json_add(patched, "yaw", p.dy) is .Some(r1) { patched = r1; changed = true }
-		if json_add(patched, "pitch", p.dx) is .Some(r2) { patched = r2; changed = true }
-		if json_add(patched, "roll", p.dz) is .Some(r3) { patched = r3; changed = true }
-		if !changed {
-			if json_add(patched, "rx", p.dx) is .Some(r4) { patched = r4; changed = true }
-			if json_add(patched, "ry", p.dy) is .Some(r5) { patched = r5; changed = true }
-			if json_add(patched, "rz", p.dz) is .Some(r6) { patched = r6; changed = true }
-		}
-		if !changed {
-			if json_add(patched, "rot", p.dy + p.dx) is .Some(r7) { patched = r7; changed = true }
-		}
-	} else {
-		if json_add(patched, "px", p.dx) is .Some(t1) { patched = t1; changed = true }
-		if json_add(patched, "py", p.dy) is .Some(t2) { patched = t2; changed = true }
-		if json_add(patched, "pz", p.dz) is .Some(t3) { patched = t3; changed = true }
-		if !changed {
-			if json_add(patched, "x", p.dx) is .Some(t4) { patched = t4; changed = true }
-			if json_add(patched, "y", p.dy) is .Some(t5) { patched = t5; changed = true }
-			if json_add(patched, "z", p.dz) is .Some(t6) { patched = t6; changed = true }
-		}
-	}
-	if !changed {
+	let .Some(moved) = agent.moved_row(cur_json, p.mode, p.dx, p.dy, p.dz) else {
 		return agent.TxResult { ok: false, spawned: .None, message: "no_matching_transform_fields" }
 	}
 	agent.apply_transaction(
 		mut w,
-		agent.Transaction.SetComponentByName { table_name: target_name, entity: p.entity, json: patched },
+		agent.Transaction.SetComponentByName { table_name: target_name, entity: p.entity, json: moved },
 		tick,
 	)
 }
@@ -724,13 +714,18 @@ priv struct StudioRpcTestWorld {
 	pub entities: ecs.Entities
 	pub transforms: ecs.Sparse<AgentXform>
 	pub child_of: ecs.Relation<ecs.ChildOf>
+	pub child_targets: ecs.Relation<AgentTargets>
 }
+
+@derive(Copy)
+priv struct AgentTargets {}
 
 test "agent studio.hierarchy, studio.apply_transform, studio.pick_entity, and studio.remove_component" {
 	let w = StudioRpcTestWorld {
 		entities: ecs.Entities.new(),
 		transforms: ecs.Sparse.new<AgentXform>(),
 		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		child_targets: ecs.Relation.new<AgentTargets>(),
 	}
 
 	// 1. Spawn returns the new entity
@@ -744,7 +739,8 @@ test "agent studio.hierarchy, studio.apply_transform, studio.pick_entity, and st
 	w.transforms.insert(child, AgentXform { px: 4.0f32, py: 0.0f32, pz: -5.0f32, scale: 1.0f32 }, 4u64)
 	let _ = w.child_of.add(child, p_ent, 4u64)
 
-	// 2. studio.hierarchy returns ChildOf link
+	// 2. studio.hierarchy returns the ChildOf link and no link of another relation
+	let _ = w.child_targets.add(p_ent, child, 4u64)
 	let h_out = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 10u64, method: "studio.hierarchy" }), 5u64)
 	let h_resp = std.json.decode<agent.RpcResponse>(h_out.response_json)?
 	assert(h_resp.ok)
