@@ -23,8 +23,6 @@ pub struct agent_native.StudioStatus {
 	pub world_seq: u64 = 0u64
 	/// A client holds the scenes, so `scene.edit`, `scene.undo`, `scene.redo` and `play.start` fail with `held`.
 	pub held: bool = false
-	/// Why the scene files do not load. The scenes hold what they held before, until a load succeeds.
-	pub problems: Vec<scene.Problem> = []
 	pub scenes_dir: str = ""
 }
 
@@ -37,18 +35,16 @@ pub struct agent_native.EntityRowJson {
 
 priv const RPC_READ_CHUNK: u64 = 65536u64
 priv const RPC_MAX_READ_PER_FRAME: u64 = 1048576u64
-priv const RPC_MAX_INBOX_LINE: u64 = 8388608u64
+pub const agent_native.RPC_MAX_INBOX_LINE: u64 = 8388608u64
 priv const RPC_CLIENT_READ_CHUNK: u64 = 262144u64
 priv const RPC_CLIENT_MAX_RESP: u64 = 67108864u64
 
 pub linear struct agent_native.RpcPeer {
+	pub peer_id: u64
 	pub fd: std.os.Fd
 	pub inbox: std.bytes.Bytes
 	pub outbox: std.bytes.Bytes
 	pub scan_from: u64
-	/// The scene edits of this client. They go away with the connection.
-	pub history: scene.History
-	pub is_holding: bool
 	priv waiting: Option<EventWait>
 	/// The client sends nothing more. The connection closes once the complete lines that arrived are answered.
 	/// It also closes if one of them has to wait for a change, because the server cannot tell this client from one that is gone.
@@ -61,6 +57,7 @@ pub linear struct agent_native.RpcServer {
 	pub listen_addr: str
 	pub port: u16
 	pub peers: Vec<agent_native.RpcPeer>
+	priv next_peer_id: u64
 	pub app_title: str
 	pub paused: bool
 	pub requests_served: u64
@@ -102,6 +99,7 @@ pub fn agent_native.RpcServer.bind(listen_addr: str, port: u16, app_title: str) 
 		listen_addr: ip.text(),
 		port: bound,
 		peers: Vec.new_linear<agent_native.RpcPeer>(),
+		next_peer_id: 1u64,
 		app_title: app_title.clone(),
 		paused: false,
 		requests_served: 0u64,
@@ -129,7 +127,7 @@ pub fn agent_native.RpcServer.set_bearer_token(mut srv: agent_native.RpcServer, 
 	srv.bearer_token = token.clone()
 }
 
-priv fn set_viewport_png(
+pub fn agent_native.RpcServer.set_viewport_png(
 	mut srv: agent_native.RpcServer,
 	width: u32,
 	height: u32,
@@ -157,7 +155,7 @@ pub fn agent_native.RpcServer.publish_preview_png(
 	height: u32,
 	png_bytes: [u8],
 ) {
-	let b64 = set_viewport_png(mut srv, width, height, png_bytes, true)
+	let b64 = srv.set_viewport_png(width, height, png_bytes, true)
 	if !image_key.is_empty() {
 		srv.extensions.set_plugin_preview(image_key, "png", width, height, b64)
 	}
@@ -194,6 +192,16 @@ pub fn agent_native.RpcServer.register_contribution(mut srv: agent_native.RpcSer
 	}
 	srv.extensions.upsert_contribution(move contrib)
 	note_plugins_changed(mut srv)
+}
+
+pub fn agent_native.RpcServer.active_peer_ids(srv: agent_native.RpcServer) -> Set<u64> {
+	let ids = Set.new<u64>()
+	let at: u64 = 0u64
+	while at < srv.peers.len() {
+		let _ = ids.insert(srv.peers[at].peer_id)
+		at += 1u64
+	}
+	ids
 }
 
 pub fn agent_native.RpcServer.pending_out_bytes(srv: agent_native.RpcServer) -> u64 {
@@ -268,7 +276,7 @@ priv fn flush_peer_outbox(mut peer: agent_native.RpcPeer) -> bool needs { std.sy
 
 priv fn recv_peer_inbox(mut peer: agent_native.RpcPeer) -> bool needs { std.sys.Net } {
 	let read_this_frame: u64 = 0u64
-	while read_this_frame < RPC_MAX_READ_PER_FRAME && peer.inbox.len() <= RPC_MAX_INBOX_LINE {
+	while read_this_frame < RPC_MAX_READ_PER_FRAME && peer.inbox.len() <= agent_native.RPC_MAX_INBOX_LINE {
 		let step_n: i64 = try {
 			let n = std.sys.Net.recv_upto(peer.fd, mut peer.inbox, RPC_READ_CHUNK)?
 			peer.at_eof = n == 0u64
@@ -298,13 +306,13 @@ priv fn pop_peer_line(mut peer: agent_native.RpcPeer) -> PeerLine {
 	let len = peer.inbox.len()
 	let nl = std.bytes.find_byte(peer.inbox, peer.scan_from, len, '\n')
 	if nl == len {
-		if len > RPC_MAX_INBOX_LINE {
+		if len > agent_native.RPC_MAX_INBOX_LINE {
 			return PeerLine.TooLarge
 		}
 		peer.scan_from = len
 		return PeerLine.Incomplete
 	}
-	if nl > RPC_MAX_INBOX_LINE {
+	if nl > agent_native.RPC_MAX_INBOX_LINE {
 		return PeerLine.TooLarge
 	}
 	let end = if nl > 0u64 && peer.inbox.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
@@ -322,17 +330,18 @@ priv fn pop_peer_line(mut peer: agent_native.RpcPeer) -> PeerLine {
 	}
 }
 
-priv fn start_poll(mut srv: agent_native.RpcServer) needs { std.sys.Net } {
+pub fn agent_native.RpcServer.start_poll(mut srv: agent_native.RpcServer) needs { std.sys.Net } {
 	for _ in 0u32..8u32 {
 		let accepted = try {
 			let peer_fd = std.sys.Net.accept_nonblocking(srv.listener)?
+			let peer_id = srv.next_peer_id
+			srv.next_peer_id += 1u64
 			srv.peers.push_linear(agent_native.RpcPeer {
+				peer_id: peer_id,
 				fd: move peer_fd,
 				inbox: std.bytes.Bytes.with_capacity(512u64),
 				outbox: std.bytes.Bytes.with_capacity(512u64),
 				scan_from: 0u64,
-				history: scene.History.new(),
-				is_holding: false,
 				waiting: .None,
 				at_eof: false,
 				closing: false,
@@ -356,18 +365,18 @@ priv fn start_poll(mut srv: agent_native.RpcServer) needs { std.sys.Net } {
 /// Returns the next request that has arrived and the index of its peer. It skips a peer that still waits for an answer.
 /// It answers a line that is not a request itself and closes that connection. A web page can send an HTTP request
 /// to this port, and the body may hold a line that is a valid request. The server must not reach that line.
-priv fn next_request(mut srv: agent_native.RpcServer) -> Option<(u64, agent.RpcRequest)> needs { std.sys.Net } {
+pub fn agent_native.RpcServer.next_request(mut srv: agent_native.RpcServer) -> Option<(u64, agent.RpcRequest)> needs { std.sys.Net } {
 	for at in 0u64..srv.peers.len() {
 		while !srv.peers[at].closing && srv.peers[at].outbox.len() == 0u64 && srv.peers[at].waiting is .None {
 			let line = match pop_peer_line(mut srv.peers[at]) {
 				PeerLine.Incomplete => break,
 				PeerLine.TooLarge => {
-					reply(mut srv, at, agent.error_response(0u64, "request_too_large", ""))
+					srv.reply(at, agent.error_response(0u64, "request_too_large", ""))
 					srv.peers[at].closing = true
 					break
 				}
 				PeerLine.InvalidUtf8 => {
-					reply(mut srv, at, agent.error_response(0u64, "invalid_rpc_json", ""))
+					srv.reply(at, agent.error_response(0u64, "invalid_rpc_json", ""))
 					srv.peers[at].closing = true
 					break
 				}
@@ -380,7 +389,7 @@ priv fn next_request(mut srv: agent_native.RpcServer) -> Option<(u64, agent.RpcR
 				std.json.decode<agent.RpcRequest>(line)?
 			} catch {
 				std.json.Bad { .. } => {
-					reply(mut srv, at, agent.error_response(0u64, "invalid_rpc_json", ""))
+					srv.reply(at, agent.error_response(0u64, "invalid_rpc_json", ""))
 					srv.peers[at].closing = true
 					break
 				}
@@ -388,13 +397,13 @@ priv fn next_request(mut srv: agent_native.RpcServer) -> Option<(u64, agent.RpcR
 			if bearer_matches(srv.bearer_token, req.auth_token) {
 				return .Some((at, req))
 			}
-			reply(mut srv, at, agent.error_response(req.id, "unauthorized", ""))
+			srv.reply(at, agent.error_response(req.id, "unauthorized", ""))
 		}
 	}
 	.None
 }
 
-priv fn reply(mut srv: agent_native.RpcServer, at: u64, response_json: str) needs { std.sys.Net } {
+pub fn agent_native.RpcServer.reply(mut srv: agent_native.RpcServer, at: u64, response_json: str) needs { std.sys.Net } {
 	srv.peers[at].outbox.push_str(response_json)
 	srv.peers[at].outbox.push_byte('\n')
 	if !flush_peer_outbox(mut srv.peers[at]) {
@@ -403,14 +412,14 @@ priv fn reply(mut srv: agent_native.RpcServer, at: u64, response_json: str) need
 	srv.requests_served += 1u64
 }
 
-priv fn finish_poll(mut srv: agent_native.RpcServer) -> u64 needs { std.sys.Net } {
+pub fn agent_native.RpcServer.finish_poll(mut srv: agent_native.RpcServer) -> u64 needs { std.sys.Net } {
 	let any_closing = false
 	let at: u64 = 0u64
 	while at < srv.peers.len() {
 		if srv.peers[at].at_eof && srv.peers[at].outbox.len() == 0u64 {
 			srv.peers[at].closing = true
 		}
-		if srv.peers[at].waiting is .Some(_) && srv.peers[at].inbox.len() > RPC_MAX_INBOX_LINE {
+		if srv.peers[at].waiting is .Some(_) && srv.peers[at].inbox.len() > agent_native.RPC_MAX_INBOX_LINE {
 			srv.peers[at].closing = true
 		}
 		any_closing = any_closing || srv.peers[at].closing
@@ -436,7 +445,7 @@ priv fn finish_poll(mut srv: agent_native.RpcServer) -> u64 needs { std.sys.Net 
 	srv.pending_out_bytes()
 }
 
-priv fn studio_status<W: ecs.Reflect>(
+pub fn agent_native.RpcServer.studio_status<W: ecs.Reflect>(
 	srv: agent_native.RpcServer,
 	w: W,
 	tick: u64,
@@ -453,7 +462,7 @@ priv fn studio_status<W: ecs.Reflect>(
 	}
 }
 
-priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
+pub fn agent_native.RpcServer.dispatch_studio_or_agent<W: ecs.Reflect>(
 	mut srv: agent_native.RpcServer,
 	mut w: W,
 	req: agent.RpcRequest,
@@ -466,7 +475,7 @@ priv fn dispatch_studio_or_agent<W: ecs.Reflect>(
 	let result: Option<str> = match req.method {
 		"studio.viewport_frame" => .Some(std.json.encode(viewport_frame(srv, req.params_json))),
 		"studio.media_catalog" => .Some(std.json.encode(srv.media_catalog)),
-		"studio.status" => .Some(std.json.encode(studio_status(srv, w, tick, frame_us))),
+		"studio.status" => .Some(std.json.encode(srv.studio_status(w, tick, frame_us))),
 		"studio.pause" => {
 			if !srv.paused {
 				srv.paused = true
@@ -530,7 +539,7 @@ priv fn entity_rows<W: ecs.Reflect>(w: W, entity: ecs.Entity) -> Vec<agent_nativ
 	rows
 }
 
-priv fn sync_app_studio<A: plugin.AppRunner>(
+pub fn agent_native.RpcServer.sync_app_studio<A: plugin.AppRunner>(
 	mut srv: agent_native.RpcServer,
 	app: A,
 	lp: plugin.AppLoop,
@@ -555,7 +564,7 @@ priv fn poll_app_prefix<A: plugin.AppRunner + ecs.Reflect>(
 	frame_us: u64,
 ) -> (u64, u64, u64, bool) needs { std.sys.Net } {
 	let query = agent.StudioQuery { tick: lp.ctx.tick, paused: srv.paused }
-	sync_app_studio(mut srv, app, lp, query)
+	srv.sync_app_studio(app, lp, query)
 
 	let before_tick = lp.ctx.tick
 	let tick_counter = before_tick
@@ -592,12 +601,12 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 	}
 	if handled > 0u64 || had_evs || pending_steps > 0u64 {
 		let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
-		sync_app_studio(mut srv, app, lp, post_q)
+		srv.sync_app_studio(app, lp, post_q)
 		let post_served = srv.requests_served
 		note_host_events(mut srv, app)
-		if answer_events(mut srv) {
+		if srv.answer_events() {
 			handled += srv.requests_served - post_served
-			pending_out_bytes = finish_poll(mut srv)
+			pending_out_bytes = srv.finish_poll()
 		}
 	}
 	(handled, pending_out_bytes)
@@ -625,24 +634,24 @@ pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
 	frame_us: u64,
 	on_control: (mut W, move agent.ControlAction, mut u64) -> (),
 ) -> (u64, u64) needs { std.sys.Net } {
-	start_poll(mut srv)
+	srv.start_poll()
 	let served = srv.requests_served
 	loop {
-		while next_request(mut srv) is .Some((at, req)) {
+		while srv.next_request() is .Some((at, req)) {
 			if req.method == "events.next" {
-				start_wait(mut srv, at, req, w, false)
+				srv.start_wait(at, req, w, false)
 				continue
 			}
-			let out = dispatch_studio_or_agent(mut srv, mut w, req, tick, frame_us)
+			let out = srv.dispatch_studio_or_agent(mut w, req, tick, frame_us)
 			if out.control is .Some(ctrl) {
 				on_control(mut w, move ctrl, mut tick)
 			}
-			reply(mut srv, at, out.response_json)
+			srv.reply(at, out.response_json)
 		}
 		note_host_events(mut srv, w)
-		if !answer_events(mut srv) { break }
+		if !srv.answer_events() { break }
 	}
-	let pending_out_bytes = finish_poll(mut srv)
+	let pending_out_bytes = srv.finish_poll()
 	(srv.requests_served - served, pending_out_bytes)
 }
 
@@ -885,7 +894,7 @@ test "agent_native live non-blocking TCP JSON-RPC server and client attach" {
 		assert(srv.requests_served == 4u64)
 		assert(tick == 15u64)
 		assert(ecs.Reflect.get_json(w, 0u64, e0) == .Some("{\"x\":42,\"y\":99}"))
-		let status = studio_status(srv, w, tick, 0u64)
+		let status = srv.studio_status(w, tick, 0u64)
 		assert(status.tx_count == 2u64 && status.undo_depth == 0u64 && status.redo_depth == 0u64)
 	}
 }

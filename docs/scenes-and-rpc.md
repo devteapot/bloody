@@ -1,6 +1,6 @@
 # Scene and RPC reference
 
-This reference describes the `pkg/scene` entity file schema, the `pkg/agent_native` JSON-RPC protocol, the `inspect_cli` command-line client, and multi-client behavior in `pkg/studio`.
+This reference describes the `pkg/scene` entity file schema, the `pkg/agent_native` and `pkg/scene_native` JSON-RPC protocol, the `inspect_cli` command-line client, and multi-client behavior in `pkg/studio`.
 
 ## Entity file schema
 
@@ -29,7 +29,7 @@ Example from `games/arena3d/scenes/station/satellite-75121b53.json`:
 
 ### Validation rules
 
-`scene.load`, `scene.load_dir`, and `scene.check` validate all scenes atomically. On any error, the loader leaves the world and `scene.SceneSet` unchanged and returns every `scene.Problem`.
+`scene.load`, `scene.load_dir`, and `scene_native.check` validate all scenes atomically. On any error, the loader leaves the world and `scene.SceneSet` unchanged and returns every `scene.Problem`.
 
 The loader rejects:
 
@@ -42,11 +42,11 @@ The loader rejects:
 - Fields with the wrong type, missing required fields, or unknown fields ignored by the table decoder.
 - `ecs.ChildOf` relation rows with more than one parent or any cycle in `ecs.ChildOf` parent links.
 
-Running `<game> check` invokes `scene.check`. It prints one `<path>: <cause>` line per problem and exits with status `1` if any problem exists, or `0` when all scenes load.
+Running `<game> check` invokes `scene_native.check`. It prints one `<path>: <cause>` line per problem and exits with status `1` if any problem exists, or `0` when all scenes load.
 
 ## JSON-RPC wire format
 
-`agent_native.serve` binds a non-blocking TCP JSON-RPC 2.0 listener on `127.0.0.1`. Pass `--port <0-65535>` to pick a port, or omit `--port` to bind an OS-assigned free port. When startup succeeds, the server prints `<title> listens on 127.0.0.1:<port>` on stdout. If initial scene loading fails, the server prints every problem and exits with status `1`.
+`scene_native.serve` binds a non-blocking TCP JSON-RPC 2.0 listener on `127.0.0.1`. Pass `--port <0-65535>` to pick a port, or omit `--port` to bind an OS-assigned free port. When startup succeeds, the server prints `<title> listens on 127.0.0.1:<port>` on stdout. If initial scene loading fails, the server prints every problem and exits with status `1`.
 
 ### Request and response envelopes
 
@@ -82,7 +82,7 @@ Example request line:
 ### Ordering, trust model, and CSRF protection
 
 - **Per-connection ordering.** The server answers requests on one TCP connection in strict arrival order. Any request queued behind an active `events.next` waits until `events.next` completes. Clients that subscribe to events open a second TCP connection for other requests.
-- **Local loopback trust model.** `agent_native.serve` binds `127.0.0.1` with no bearer token by default. Any local process able to connect to that loopback port can read and edit scene files and control the running game. Servers that require authentication configure a token with `RpcServer.set_bearer_token`.
+- **Local loopback trust model.** `scene_native.serve` binds `127.0.0.1` with no bearer token by default. Any local process able to connect to that loopback port can read and edit scene files and control the running game. Servers that require authentication configure a token with `RpcServer.set_bearer_token`.
 - **Invalid-first-line CSRF closure.** If a connection sends a line that is not valid `RpcRequest` JSON or exceeds 8 MiB, the server replies with `invalid_rpc_json` or `request_too_large` and closes the connection immediately. Closing the connection prevents a browser HTTP request sent to a loopback port from reaching a JSON-RPC payload on a later line.
 
 ## RPC methods
@@ -131,7 +131,7 @@ Reversible `SetRow` example for `games/arena3d/scenes/station/satellite-75121b53
 
 ### `studio.status` fields
 
-`studio.status` accepts `{}` and returns `agent_native.StudioStatus`:
+`studio.status` accepts `{}` and returns `scene_native.StudioStatus` on scene hosts, or `agent_native.StudioStatus` (without `problems`) on scene-free hosts:
 
 | Field | Type | Description |
 | :--- | :--- | :--- |
@@ -195,7 +195,7 @@ Each TCP connection owns an independent `scene.History`. Closing the connection 
 
 ### File watcher debounce
 
-The server polls `hot_reload.FileWatcher` on every loop iteration. When external file changes occur outside the server (such as `git checkout`), the server waits until no further external changes arrive for 0.1 s, then compares and reloads the scene directory once.
+The server calls the `poll_changed` callback on every loop iteration. When external file changes occur outside the server (such as `git checkout`), the server waits until no further external changes arrive for 0.1 s, then compares and reloads the scene directory once.
 
 Reloads preserve all client undo histories. If a reload fails, the previously loaded scenes remain active, `studio.status` lists the errors in `problems` until a reload succeeds, and valid entity files remain editable. A successful reload while the game is stopped increments `world_seq` and invalidates prior live entity handles.
 
@@ -295,7 +295,7 @@ Run `inspect_cli --help` for the full list of world, simulation, transform, pick
 
 ### Host integration
 
-Games expose the `serve` command by calling `agent_native.serve` with an `agent_native.Game` implementation that exposes the world inside the game's app struct. See `games/arena3d/main.blood`. Provide `hot_reload_native.FileWatcher.Native` to watch scene files automatically, or `hot_reload.FileWatcher.Null` to detect external file changes only on edit and hold release.
+Games expose the `serve` command by calling `scene_native.serve` with a `scene_native.Game` implementation that exposes the world inside the game's app struct, a `poll_changed` callback for external file changes, and an `on_fixed_step` callback for per-fixed-tick kernels or service bridges. See `games/arena3d/main.blood`. Return `[]` from `poll_changed` to detect external file changes only on edit and hold release.
 
 ## Studio multi-client behavior
 

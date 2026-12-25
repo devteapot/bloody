@@ -463,10 +463,16 @@ pub fn arena3d.ArenaApp.new() -> arena3d.ArenaApp {
 	}
 }
 
-impl agent_native.Game<arena3d.World> for arena3d.ArenaApp {
+impl scene_native.Game<arena3d.World> for arena3d.ArenaApp {
 	fn with_world(mut app: arena3d.ArenaApp, use_world: (mut arena3d.World) -> ()) {
 		use_world(mut app.world)
 	}
+}
+
+priv fn serve_app() -> arena3d.ArenaApp {
+	let app = arena3d.ArenaApp.new()
+	app.nav_mod.auto_serial_step = false
+	app
 }
 
 priv fn draw_png(app: arena3d.ArenaApp, lp: plugin.AppLoop, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
@@ -482,6 +488,7 @@ priv fn serve(args: Vec<str>) -> u8 needs {
 	std.sys.Clock,
 	std.sys.Net,
 	std.sys.Random,
+	std.tasks.Tasks,
 	gpu_native.NativeShim,
 	hot_reload_native.WatcherShim,
 } fails { std.sys.IoError } {
@@ -491,7 +498,9 @@ priv fn serve(args: Vec<str>) -> u8 needs {
 		std.sys.Stdio.eprintln("cannot watch ${arena3d.SCENES_DIR}, so changes from outside are not loaded by themselves")
 	}
 	provide { hot_reload_native.FileWatcher.Native(watcher) } {
-		serve_scenes(args)?
+		provide { nav.CrowdAvoidKern.Pool } {
+			serve_scenes(args)?
+		}
 	}
 }
 
@@ -503,18 +512,34 @@ priv fn serve_scenes(args: Vec<str>) -> u8 needs {
 	std.sys.Random,
 	gpu_native.NativeShim,
 	hot_reload.FileWatcher,
+	nav.CrowdAvoidKern,
 } fails { std.sys.IoError } {
 	let dev = gpu_native.device_init(false) catch {
 		_ => {
 			std.sys.Stdio.eprintln("no GPU device is available, so clients get no viewport")
-			return agent_native.serve<arena3d.ArenaApp, arena3d.World>(args, "Arena3D", arena3d.ArenaApp.new, arena3d.SCENES_DIR) { _, _ => .None }?
+			return scene_native.serve<arena3d.ArenaApp, arena3d.World>(
+				args,
+				"Arena3D",
+				serve_app,
+				arena3d.SCENES_DIR,
+				|| hot_reload.FileWatcher.poll_changed(),
+				{ mut a, step_tick, step_dt => a.nav_mod.step_with_kern_synced(mut a.world, step_dt, step_tick) },
+				{ _, _ => .None },
+			)?
 		}
 	}
 	defer gpu_native.device_shutdown(dev)
 	provide { gpu_native.Gpu.Native(dev) } {
-		agent_native.serve<arena3d.ArenaApp, arena3d.World>(args, "Arena3D", arena3d.ArenaApp.new, arena3d.SCENES_DIR) { app, lp =>
+		scene_native.serve<arena3d.ArenaApp, arena3d.World>(
+			args,
+			"Arena3D",
+			serve_app,
+			arena3d.SCENES_DIR,
+			|| hot_reload.FileWatcher.poll_changed(),
+			{ mut a, step_tick, step_dt => a.nav_mod.step_with_kern_synced(mut a.world, step_dt, step_tick) },
+		) { app, lp =>
 			try {
-				.Some(agent_native.Frame { width: 640u32, height: 360u32, png: draw_png(app, lp, 640u32, 360u32)? })
+				.Some(scene_native.Frame { width: 640u32, height: 360u32, png: draw_png(app, lp, 640u32, 360u32)? })
 			} catch {
 				gpu_api.Error.InvalidHandle | gpu_api.Error.BadState | gpu_api.Error.SwapchainOutdated | gpu_api.Error.DeviceError(_) => .None
 			}
@@ -589,10 +614,12 @@ pub fn arena3d.main() -> u8 {
 					return 2u8
 				}
 				CliAction.Check => {
-					return scene.check(arena3d.new_world(), arena3d.SCENES_DIR) ?? 1u8
+					return scene_native.check(arena3d.new_world(), arena3d.SCENES_DIR) ?? 1u8
 				}
 				CliAction.Serve => {
-					return serve(args) catch {
+					return try {
+						provide { std.tasks.PoolTasks } { serve(args)? }
+					} catch {
 						std.sys.IoError { kind, .. } => {
 							std.sys.Stdio.eprintln("cannot serve: ${kind}")
 							1u8
@@ -752,7 +779,7 @@ test "arena3d advances the same way when its scene files load in another order" 
 test "arena3d check passes on the scene files and fails on a broken copy" {
 	let problems: Vec<scene.Problem> = []
 	let sources = provide { std.sys.SystemFs, std.sys.Stdio.Capture } {
-		assert(scene.check(arena3d.new_world(), arena3d.SCENES_DIR)? == 0u8)
+		assert(scene_native.check(arena3d.new_world(), arena3d.SCENES_DIR)? == 0u8)
 		assert(std.sys.Stdio.Capture.stdout_text()? == "games/arena3d/scenes: 2 scenes and 12 entities are valid\n")
 		scene.read_dir(arena3d.SCENES_DIR, mut problems)
 	}
@@ -763,10 +790,10 @@ test "arena3d check passes on the scene files and fails on a broken copy" {
 				std.sys.Fs.write("copy/${source.name}/${f.name}", f.bytes)?
 			}
 		}
-		assert(scene.check(arena3d.new_world(), "copy")? == 0u8)
+		assert(scene_native.check(arena3d.new_world(), "copy")? == 0u8)
 		std.sys.Stdio.Capture.clear_stdout()
 		std.sys.Fs.remove("copy/station/${arena3d.TEST_CORE}.json")?
-		assert(scene.check(arena3d.new_world(), "copy")? == 1u8)
+		assert(scene_native.check(arena3d.new_world(), "copy")? == 1u8)
 		let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
 		assert(lines.len() == 8u64)
 		for line in lines {
@@ -782,14 +809,14 @@ test "arena3d plays and edits a copy of its scenes over a loopback connection" {
 		let problems: Vec<scene.Problem> = []
 		sources = scene.read_dir(arena3d.SCENES_DIR, mut problems)
 	}
-	provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+	provide { std.sys.MemFs, std.sys.Net.Live, std.sys.Random.Fixed } {
 		for source in sources {
 			std.sys.Fs.make_dir_all("copy/${source.name}")?
 			for f in source.files {
 				std.sys.Fs.write("copy/${source.name}/${f.name}", f.bytes)?
 			}
 		}
-		let inst = agent_native.Instance.open<arena3d.ArenaApp, arena3d.World>(arena3d.ArenaApp.new, "copy")?
+		let inst = scene_native.Instance.open<arena3d.ArenaApp, arena3d.World>(arena3d.ArenaApp.new, "copy")?
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "Arena3D")?
 		defer agent_native.RpcServer.close(move srv)
 		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
@@ -803,7 +830,7 @@ test "arena3d plays and edits a copy of its scenes over a loopback connection" {
 		]]
 		std.sys.Net.send(cli.fd, "${std.text.join(lines, "\n")}\n")?
 		while srv.requests_served < 4u64 {
-			let _ = inst.poll(mut srv, 0.0f32) { _, _ => .None }
+			let _ = inst.poll(mut srv, 0.0f32, || [], { mut _a, _t, _dt => {} }) { _, _ => .None }
 		}
 		let answers = std.bytes.Bytes.new()
 		while !answers.to_str()?.ends_with("\n") || answers.to_str()?.lines().len() < 4u64 {
@@ -814,7 +841,7 @@ test "arena3d plays and edits a copy of its scenes over a loopback connection" {
 			assert(r.error == "")
 		}
 		assert(std.json.decode<Vec<scene.Delta>>(responses[1].result_json)?.len() == 9u64)
-		let status = std.json.decode<agent_native.StudioStatus>(responses[3].result_json)?
+		let status = std.json.decode<scene_native.StudioStatus>(responses[3].result_json)?
 		assert(status.playing && status.live && !status.files_newer && status.redo_depth == 1u64)
 		for source in sources {
 			for f in source.files {

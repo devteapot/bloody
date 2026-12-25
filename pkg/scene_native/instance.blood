@@ -1,31 +1,67 @@
-namespace agent_native;
+namespace scene_native;
 
-/// Gives `agent_native.Instance` the world `W` inside an app, because `pkg/scene` clones the world but an app may not be cloneable.
-pub trait agent_native.Game<W> {
+/// Gives `scene_native.Instance` the world `W` inside an app, because `pkg/scene` clones the world but an app may not be cloneable.
+pub trait scene_native.Game<W> {
 	fn with_world(mut app: Self, use_world: (mut W) -> ());
 }
 
-priv struct agent_native.LoadedApp<A> {
+@derive(std.Eq, std.Show, std.Json)
+pub struct scene_native.StudioStatus {
+	pub title: str = ""
+	pub tick: u64 = 0u64
+	pub paused: bool = false
+	pub entity_count: u64 = 0u64
+	pub table_count: u64 = 0u64
+	/// How many `world.*` and `studio.*` requests changed the world that answers them.
+	pub tx_count: u64 = 0u64
+	/// The scene edits that the asking client can undo and redo. They stay 0 on a host without scenes.
+	pub undo_depth: u64 = 0u64
+	pub redo_depth: u64 = 0u64
+	pub frame_us: u64 = 0u64
+	/// The fields below stay at their defaults on a host that serves one world without scenes.
+	pub playing: bool = false
+	pub live: bool = false
+	/// The scene files hold something that the running game does not.
+	pub files_newer: bool = false
+	/// Increases each time another world starts to answer `world.*` requests.
+	/// A live handle from an earlier world can name a different entity.
+	pub world_seq: u64 = 0u64
+	/// A client holds the scenes, so `scene.edit`, `scene.undo`, `scene.redo` and `play.start` fail with `held`.
+	pub held: bool = false
+	/// Why the scene files do not load. The scenes hold what they held before, until a load succeeds.
+	pub problems: Vec<scene.Problem> = []
+	pub scenes_dir: str = ""
+}
+
+priv struct scene_native.LoadedApp<A> {
 	app: A
 	lp: plugin.AppLoop
 	set: scene.SceneSet
 }
 
-pub struct agent_native.Frame {
+pub struct scene_native.Frame {
 	pub width: u32
 	pub height: u32
 	pub png: Vec<u8>
 }
 
-priv struct agent_native.OwnWrite {
+priv struct scene_native.OwnWrite {
 	path: str
 	age_s: f32
 }
 
-pub struct agent_native.Instance<A, W> {
+@derive(Copy, std.Eq, std.Show)
+priv struct scene_native.AliveAt {
+	world_seq: u64
+	entities_seq: u64
+}
+
+pub struct scene_native.Instance<A, W> {
 	priv create: fn() -> A
 	priv root: str
 	priv apps: Vec<LoadedApp<A>>
+	priv histories: Map<u64, scene.History>
+	priv holders: Set<u64>
 	priv live: bool
 	priv files_newer: bool
 	priv world_seq: u64
@@ -39,13 +75,13 @@ pub struct agent_native.Instance<A, W> {
 	priv picture_seq: u64
 	priv scenes_seq: u64
 	priv alive: Vec<bool>
-	priv alive_at: Option<EventState>
+	priv alive_at: Option<AliveAt>
 	priv edit_world_backup: Vec<W>
 	priv edit_world_backup_seqs: Vec<u64>
 	pub frame_us: u64
 }
 
-priv fn build_app<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+priv fn build_app<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
 	create: fn() -> A,
 	root: str,
 ) -> LoadedApp<A> needs { std.sys.Fs } fails { scene.Refused } {
@@ -57,7 +93,7 @@ priv fn build_app<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + s
 	}
 	let set = scene.SceneSet.new()
 	let problems: Vec<scene.Problem> = []
-	agent_native.Game.with_world(mut app) { mut w =>
+	scene_native.Game.with_world(mut app) { mut w =>
 		try {
 			scene.load_dir<W>(mut set, mut w, root, 0u64)?
 		} catch {
@@ -71,14 +107,16 @@ priv fn build_app<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + s
 	LoadedApp<A> { app: move app, lp: move lp, set: move set }
 }
 
-pub fn agent_native.Instance.open<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+pub fn scene_native.Instance.open<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
 	create: fn() -> A,
 	root: str,
-) -> agent_native.Instance<A, W> needs { std.sys.Fs } fails { scene.Refused } {
-	agent_native.Instance<A, W> {
+) -> scene_native.Instance<A, W> needs { std.sys.Fs } fails { scene.Refused } {
+	scene_native.Instance<A, W> {
 		create: create,
 		root: root.clone(),
 		apps: [build_app<A, W>(create, root)?],
+		histories: Map.new<u64, scene.History>(),
+		holders: Set.new<u64>(),
 		live: false,
 		files_newer: false,
 		world_seq: 1u64,
@@ -99,29 +137,31 @@ pub fn agent_native.Instance.open<A: plugin.AppRunner + agent_native.Game<W>, W:
 	}
 }
 
-priv fn is_playing<A, W>(inst: agent_native.Instance<A, W>) -> bool {
+priv fn is_playing<A, W>(inst: scene_native.Instance<A, W>) -> bool {
 	inst.apps.len() > 1u64
 }
 
 /// Loads the scene files again if they changed outside the server. Then it advances the Play app by `dt` seconds of
-/// real time and answers the requests that have arrived. `hot_reload.FileWatcher` must watch the directory that was
-/// passed to `Instance.open`. A game without a watcher provides `hot_reload.FileWatcher.Null`.
+/// real time and answers the requests that have arrived. `poll_changed` returns paths reported changed under the root
+/// passed to `Instance.open`. `on_fixed_step` runs after each fixed tick in both `step_frame_with` and `sim.step`.
 /// `draw` is called only for a viewport request after something changed.
 /// It returns false if there was nothing to do, so the caller can sleep.
-pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+pub fn scene_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 	dt: f32,
-	draw: (A, plugin.AppLoop) -> Option<agent_native.Frame>,
-) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher } {
-	let checked = check_files(mut inst, mut srv, dt)
+	poll_changed: () -> Vec<str>,
+	on_fixed_step: (mut A, u64, f32) -> (),
+	draw: (A, plugin.AppLoop) -> Option<scene_native.Frame>,
+) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random } {
+	let checked = check_files(mut inst, mut srv, dt, poll_changed)
 	let steps: u32 = 0u32
 	if is_playing(inst) {
 		inst.apps[1].lp.ctx.paused = srv.paused
 		if !srv.paused {
 			let frame_input = inst.apps[1].lp.ctx.input.clone()
 			let hid = inst.apps[1].lp.ctx.hid
-			steps = inst.apps[1].lp.step_frame(mut inst.apps[1].app, dt, frame_input, hid)
+			steps = inst.apps[1].lp.step_frame_with(mut inst.apps[1].app, dt, frame_input, hid, on_fixed_step)
 			if steps > 0u32 {
 				mark_changed(mut inst)
 			} else {
@@ -130,13 +170,13 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 			}
 		}
 	}
-	start_poll(mut srv)
+	srv.start_poll()
 	let served = srv.requests_served
 	loop {
-		while next_request(mut srv) is .Some((at, req)) {
+		while srv.next_request() is .Some((at, req)) {
 			if req.method == "events.next" {
 				let shown = inst.apps.len() - 1u64
-				start_wait(mut srv, at, req, inst.apps[shown].app, true)
+				srv.start_wait(at, req, inst.apps[shown].app, true)
 				continue
 			}
 			if inst.are_panels_old {
@@ -145,61 +185,77 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 			if req.method == "studio.viewport_frame" && inst.is_frame_old {
 				let shown = inst.apps.len() - 1u64
 				if draw(inst.apps[shown].app, inst.apps[shown].lp) is .Some(frame) {
-					let _ = set_viewport_png(mut srv, frame.width, frame.height, frame.png, false)
+					let _ = srv.set_viewport_png(frame.width, frame.height, frame.png, false)
 				} else {
 					srv.viewport_data_b64 = ""
 				}
 				inst.is_frame_old = false
 			}
-			let response = answer(mut inst, mut srv, at, req)
-			reply(mut srv, at, response)
+			let peer_id = srv.peers[at].peer_id
+			let response = answer(mut inst, mut srv, peer_id, req, on_fixed_step)
+			srv.reply(at, response)
 		}
 		note_events(mut inst, mut srv)
-		if !answer_events(mut srv) { break }
+		if !srv.answer_events() { break }
 	}
-	let _ = finish_poll(mut srv)
+	let _ = srv.finish_poll()
+	prune_peers(mut inst, srv)
 	if end_hold(mut inst, mut srv) {
 		checked = true
 		note_events(mut inst, mut srv)
-		if answer_events(mut srv) {
-			let _ = finish_poll(mut srv)
+		if srv.answer_events() {
+			let _ = srv.finish_poll()
+			prune_peers(mut inst, srv)
 		}
 	}
 	checked || steps > 0u32 || srv.requests_served > served
 }
 
-priv fn mark_changed<A, W>(mut inst: agent_native.Instance<A, W>) {
+priv fn prune_peers<A, W>(mut inst: scene_native.Instance<A, W>, srv: agent_native.RpcServer) {
+	if inst.histories.is_empty() && inst.holders.is_empty() {
+		return ()
+	}
+	let active = srv.active_peer_ids()
+	let stale_histories: Vec<u64> = []
+	for pid in inst.histories.keys() {
+		if !active.contains(pid) {
+			stale_histories.push(pid)
+		}
+	}
+	for pid in stale_histories {
+		let _ = inst.histories.remove(pid)
+	}
+	let stale_holders: Vec<u64> = []
+	for pid in inst.holders.items_view() {
+		if !active.contains(pid) {
+			stale_holders.push(pid)
+		}
+	}
+	for pid in stale_holders {
+		let _ = inst.holders.remove(pid)
+	}
+}
+
+priv fn mark_changed<A, W>(mut inst: scene_native.Instance<A, W>) {
 	inst.is_frame_old = true
 	inst.are_panels_old = true
 	inst.picture_seq += 1u64
 }
 
-priv fn note_events<A: plugin.AppRunner + ecs.Reflect, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
-	let shown = inst.apps.len() - 1u64
-	for i in 0u64..srv.events.keys.len() {
-		if !is_awaited(srv, i) {
-			continue
-		}
-		let key = srv.events.keys[i].key
-		if inst.are_panels_old && (key == EventKey.Plugins || key == EventKey.Media) {
-			sync_panels(mut inst, mut srv)
-		}
-		let state = match key {
-			EventKey.Scenes => {
-				note_alive(mut inst)
-				EventState { a: inst.world_seq, b: inst.scenes_seq }
-			}
-			EventKey.Play => EventState { a: inst.world_seq, b: srv.events.play_seq },
-			EventKey.Viewport => EventState { a: inst.picture_seq, b: srv.events.host_viewport_seq },
-			_ => host_state(srv, inst.apps[shown].app, inst.world_seq, key),
-		}
-		note_state(mut srv.events, i, state)
+priv fn note_events<A: plugin.AppRunner + ecs.Reflect, W>(mut inst: scene_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
+	if inst.are_panels_old && (srv.is_event_key_awaited("plugins") || srv.is_event_key_awaited("media")) {
+		sync_panels(mut inst, mut srv)
 	}
+	if srv.is_event_key_awaited("scenes") {
+		note_alive(mut inst)
+	}
+	let shown = inst.apps.len() - 1u64
+	srv.note_events(inst.apps[shown].app, inst.world_seq, inst.scenes_seq, inst.picture_seq)
 }
 
-priv fn note_alive<A: ecs.Reflect, W>(mut inst: agent_native.Instance<A, W>) {
+priv fn note_alive<A: ecs.Reflect, W>(mut inst: scene_native.Instance<A, W>) {
 	let shown = inst.apps.len() - 1u64
-	let now = EventState { a: inst.world_seq, b: ecs.Reflect.entities_write_seq(inst.apps[shown].app) }
+	let now = AliveAt { world_seq: inst.world_seq, entities_seq: ecs.Reflect.entities_write_seq(inst.apps[shown].app) }
 	if inst.alive_at == .Some(now) {
 		return
 	}
@@ -216,42 +272,43 @@ priv fn note_alive<A: ecs.Reflect, W>(mut inst: agent_native.Instance<A, W>) {
 	}
 }
 
-priv fn set_problems<A, W>(mut inst: agent_native.Instance<A, W>, problems: Vec<scene.Problem>) {
+priv fn set_problems<A, W>(mut inst: scene_native.Instance<A, W>, problems: Vec<scene.Problem>) {
 	if inst.problems != problems {
 		inst.problems = problems.clone()
 		inst.scenes_seq += 1u64
 	}
 }
 
-priv fn sync_panels<A: plugin.AppRunner, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
+priv fn sync_panels<A: plugin.AppRunner, W>(mut inst: scene_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
 	let shown = inst.apps.len() - 1u64
 	let query = agent.StudioQuery { tick: inst.apps[shown].lp.ctx.tick, paused: srv.paused }
-	sync_app_studio(mut srv, inst.apps[shown].app, inst.apps[shown].lp, query)
+	srv.sync_app_studio(inst.apps[shown].app, inst.apps[shown].lp, query)
 	inst.are_panels_old = false
 }
 
-priv fn show_other_app<A, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
+priv fn show_other_app<A, W>(mut inst: scene_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
 	inst.world_seq += 1u64
 	srv.tx_count = 0u64
 	if srv.paused {
 		srv.paused = false
-		srv.events.play_seq += 1u64
+		srv.bump_play_seq()
 	}
 	srv.extensions.clear()
 	srv.media_catalog = assets.MediaCatalog.new()
 	mark_changed(mut inst)
 }
 
-priv struct agent_native.Failure {
+priv struct scene_native.Failure {
 	code: str
 	details_json: str = ""
 }
 
-priv fn answer<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+priv fn answer<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
-	at: u64,
+	peer_id: u64,
 	req: agent.RpcRequest,
+	on_fixed_step: (mut A, u64, f32) -> (),
 ) -> str needs { std.sys.Fs, std.sys.Random } {
 	try {
 		if inst.is_held && (req.method == "scene.edit" || req.method == "scene.undo" || req.method == "scene.redo" || req.method == "play.start") {
@@ -260,43 +317,42 @@ priv fn answer<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.
 		let result: str = match req.method {
 			"scene.list" => std.json.encode(list_scenes(inst)),
 			"scene.get" => {
-				let p = params<agent_native.SceneGetParams>(req)?
+				let p = params<scene_native.SceneGetParams>(req)?
 				let .Some(rows) = inst.apps[0].set.rows(p.scene, p.id) else { fail Failure { code: "unknown_entity" } }
-				std.json.encode(agent_native.SceneEntityRows { scene: p.scene.clone(), id: p.id.clone(), rows: rows })
+				std.json.encode(scene_native.SceneEntityRows { scene: p.scene.clone(), id: p.id.clone(), rows: rows })
 			}
 			"scene.edit" => {
-				let p = params<agent_native.SceneEditParams>(req)?
-				std.json.encode(change_scenes(mut inst, mut srv, at, SceneStep.Edit(p.changes.clone()))?)
+				let p = params<scene_native.SceneEditParams>(req)?
+				std.json.encode(change_scenes(mut inst, mut srv, peer_id, SceneStep.Edit(p.changes.clone()))?)
 			}
-			"scene.undo" => std.json.encode(change_scenes(mut inst, mut srv, at, SceneStep.Undo)?),
-			"scene.redo" => std.json.encode(change_scenes(mut inst, mut srv, at, SceneStep.Redo)?),
+			"scene.undo" => std.json.encode(change_scenes(mut inst, mut srv, peer_id, SceneStep.Undo)?),
+			"scene.redo" => std.json.encode(change_scenes(mut inst, mut srv, peer_id, SceneStep.Redo)?),
 			"scene.hold" => {
-				srv.peers[at].is_holding = true
+				let _ = inst.holders.insert(peer_id)
 				if !inst.is_held {
 					inst.is_held = true
 					inst.scenes_seq += 1u64
 				}
-				std.json.encode(instance_status(inst, srv, at))
+				std.json.encode(instance_status(inst, srv, peer_id))
 			}
 			"scene.release" => {
-				if !srv.peers[at].is_holding {
+				if !inst.holders.remove(peer_id) {
 					fail Failure { code: "not_held" }
 				}
-				srv.peers[at].is_holding = false
 				let _ = end_hold(mut inst, mut srv)
-				std.json.encode(instance_status(inst, srv, at))
+				std.json.encode(instance_status(inst, srv, peer_id))
 			}
 			"play.start" => {
-				let p = params<agent_native.PlayParams>(req)?
+				let p = params<scene_native.PlayParams>(req)?
 				start_play(mut inst, mut srv, p.live)?
-				std.json.encode(instance_status(inst, srv, at))
+				std.json.encode(instance_status(inst, srv, peer_id))
 			}
 			"play.stop" => {
 				stop_play(mut inst, mut srv)?
-				std.json.encode(instance_status(inst, srv, at))
+				std.json.encode(instance_status(inst, srv, peer_id))
 			}
-			"studio.status" => std.json.encode(instance_status(inst, srv, at)),
-			_ => return answer_from_world(mut inst, mut srv, req)?,
+			"studio.status" => std.json.encode(instance_status(inst, srv, peer_id)),
+			_ => return answer_from_world(mut inst, mut srv, req, on_fixed_step)?,
 		}
 		agent.ok_response(req.id, result)
 	} catch {
@@ -312,10 +368,11 @@ priv fn params<P: std.Json>(req: agent.RpcRequest) -> P fails { Failure } {
 	}
 }
 
-priv fn answer_from_world<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+priv fn answer_from_world<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 	req: agent.RpcRequest,
+	on_fixed_step: (mut A, u64, f32) -> (),
 ) -> str fails { Failure } {
 	if req.world_seq is .Some(expected) && expected != inst.world_seq {
 		fail Failure { code: "world_changed" }
@@ -327,9 +384,9 @@ priv fn answer_from_world<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<
 	let shown = inst.apps.len() - 1u64
 	let tick = inst.apps[shown].lp.ctx.tick
 	let before_paused = srv.paused
-	let out = dispatch_studio_or_agent(mut srv, mut inst.apps[shown].app, req, tick, inst.frame_us)
+	let out = srv.dispatch_studio_or_agent(mut inst.apps[shown].app, req, tick, inst.frame_us)
 	match out.control {
-		.Some(agent.ControlAction.Step { ticks }) => inst.apps[shown].lp.step_fixed_n(mut inst.apps[shown].app, ticks),
+		.Some(agent.ControlAction.Step { ticks }) => inst.apps[shown].lp.step_fixed_n_with(mut inst.apps[shown].app, ticks, on_fixed_step),
 		.Some(agent.ControlAction.InjectInput { frame }) => inst.apps[shown].lp.ctx.input = frame.clone(),
 		.None => {}
 	}
@@ -348,7 +405,7 @@ priv fn answer_from_world<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<
 // The lowering step of Blood 0.0.22 refuses `with_world` on an element of `inst.apps` if the function uses `inst` again.
 // The functions that take a `mut app` exist for that reason.
 
-priv fn clear_edit_world_backup<A, W>(mut inst: agent_native.Instance<A, W>) {
+priv fn clear_edit_world_backup<A, W>(mut inst: scene_native.Instance<A, W>) {
 	inst.edit_world_backup.clear()
 	inst.edit_world_backup_seqs.clear()
 }
@@ -382,9 +439,9 @@ priv fn any_plugin_targeted<A: plugin.AppRunner>(app: A, events: [agent.PluginEv
 	false
 }
 
-priv fn copy_world<A: agent_native.Game<W>, W: std.Clone + std.Storable>(mut app: A) -> Vec<W> {
+priv fn copy_world<A: scene_native.Game<W>, W: std.Clone + std.Storable>(mut app: A) -> Vec<W> {
 	let out: Vec<W> = []
-	agent_native.Game.with_world(mut app) { mut w: W =>
+	scene_native.Game.with_world(mut app) { mut w: W =>
 		// The checker takes the clone of a generic value for a view of it, so this keeps the original and leaves the clone.
 		let copy = w.clone()
 		out.push(std.mem.replace(mut w, move copy))
@@ -392,9 +449,9 @@ priv fn copy_world<A: agent_native.Game<W>, W: std.Clone + std.Storable>(mut app
 	out
 }
 
-priv fn restore_world<A: agent_native.Game<W>, W: std.Storable>(mut app: A, mut saved: Vec<W>) -> bool {
+priv fn restore_world<A: scene_native.Game<W>, W: std.Storable>(mut app: A, mut saved: Vec<W>) -> bool {
 	let restored = false
-	agent_native.Game.with_world(mut app) { mut w: W =>
+	scene_native.Game.with_world(mut app) { mut w: W =>
 		restored = try {
 			let before = saved.pop()?
 			let _ = std.mem.replace(mut w, move before)
@@ -406,8 +463,8 @@ priv fn restore_world<A: agent_native.Game<W>, W: std.Storable>(mut app: A, mut 
 	restored
 }
 
-priv fn send_panel_events<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+priv fn send_panel_events<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 ) {
 	let events = srv.drain_plugin_events()
@@ -437,52 +494,52 @@ priv fn send_panel_events<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<
 }
 
 @derive(std.Eq, std.Show, std.Json)
-pub struct agent_native.SceneGetParams {
+pub struct scene_native.SceneGetParams {
 	pub scene: str
 	pub id: str
 }
 
 @derive(std.Eq, std.Show, std.Json)
-pub struct agent_native.SceneEntityRows {
+pub struct scene_native.SceneEntityRows {
 	pub scene: str
 	pub id: str
 	pub rows: Vec<scene.Row>
 }
 
 @derive(std.Eq, std.Show, std.Json)
-pub struct agent_native.SceneEditParams {
+pub struct scene_native.SceneEditParams {
 	pub changes: Vec<scene.Change>
 }
 
 @derive(Copy, std.Eq, std.Show, std.Json)
-pub struct agent_native.PlayParams {
+pub struct scene_native.PlayParams {
 	/// Also apply accepted scene edits to the running game.
 	pub live: bool = false
 }
 
 @derive(std.Eq, std.Show, std.Json)
-pub struct agent_native.ListedEntity {
+pub struct scene_native.ListedEntity {
 	pub id: str
 	/// The handle in the world that answers `world.*` requests. It is null if that world no longer has the entity.
 	pub entity: Option<ecs.Entity>
 }
 
 @derive(std.Eq, std.Show, std.Json)
-pub struct agent_native.ListedScene {
+pub struct scene_native.ListedScene {
 	pub name: str
-	pub entities: Vec<agent_native.ListedEntity>
+	pub entities: Vec<scene_native.ListedEntity>
 }
 
 /// The loaded scenes. The handles are valid while `world_seq` in the status stays the same.
 @derive(std.Eq, std.Show, std.Json)
-pub struct agent_native.SceneListing {
+pub struct scene_native.SceneListing {
 	pub world_seq: u64
-	pub scenes: Vec<agent_native.ListedScene>
+	pub scenes: Vec<scene_native.ListedScene>
 }
 
 /// The details of `disk_changed` and `disk_failed`. `kind` and `not_restored` are empty for `disk_changed`.
 @derive(std.Eq, std.Show, std.Json)
-pub struct agent_native.DiskDetails {
+pub struct scene_native.DiskDetails {
 	pub paths: Vec<str>
 	pub kind: str = ""
 	pub not_restored: Vec<str> = []
@@ -492,13 +549,13 @@ pub struct agent_native.DiskDetails {
 	pub problems: Vec<scene.Problem>
 }
 
-priv enum agent_native.SceneStep {
+priv enum scene_native.SceneStep {
 	Edit(Vec<scene.Change>)
 	Undo
 	Redo
 }
 
-priv fn list_scenes<A: ecs.Reflect, W>(inst: agent_native.Instance<A, W>) -> agent_native.SceneListing {
+priv fn list_scenes<A: ecs.Reflect, W>(inst: scene_native.Instance<A, W>) -> scene_native.SceneListing {
 	let shown = inst.apps.len() - 1u64
 	let handles = Map.new<str, ecs.Entity>()
 	for loaded in inst.apps[shown].set.scenes {
@@ -508,20 +565,32 @@ priv fn list_scenes<A: ecs.Reflect, W>(inst: agent_native.Instance<A, W>) -> age
 			}
 		}
 	}
-	agent_native.SceneListing {
+	scene_native.SceneListing {
 		world_seq: inst.world_seq,
-		scenes: [agent_native.ListedScene {
+		scenes: [scene_native.ListedScene {
 			name: loaded.name.clone(),
-			entities: [agent_native.ListedEntity { id: item.id.clone(), entity: handles.lookup("${loaded.name}/${item.id}") } for item in loaded.entities],
+			entities: [scene_native.ListedEntity { id: item.id.clone(), entity: handles.lookup("${loaded.name}/${item.id}") } for item in loaded.entities],
 		} for loaded in inst.apps[0].set.scenes],
 	}
 }
 
-priv fn instance_status<A: ecs.Reflect, W>(inst: agent_native.Instance<A, W>, srv: agent_native.RpcServer, at: u64) -> agent_native.StudioStatus {
+priv fn instance_status<A: ecs.Reflect, W>(inst: scene_native.Instance<A, W>, srv: agent_native.RpcServer, peer_id: u64) -> scene_native.StudioStatus {
 	let shown = inst.apps.len() - 1u64
-	agent_native.StudioStatus {
-		undo_depth: srv.peers[at].history.undo.len(),
-		redo_depth: srv.peers[at].history.redo.len(),
+	let base = srv.studio_status(inst.apps[shown].app, inst.apps[shown].lp.ctx.tick, inst.frame_us)
+	let (undo_depth, redo_depth) = match inst.histories.lookup(peer_id) {
+		.Some(h) => (h.undo.len(), h.redo.len()),
+		.None => (0u64, 0u64),
+	}
+	scene_native.StudioStatus {
+		title: base.title,
+		tick: base.tick,
+		paused: base.paused,
+		entity_count: base.entity_count,
+		table_count: base.table_count,
+		tx_count: base.tx_count,
+		undo_depth: undo_depth,
+		redo_depth: redo_depth,
+		frame_us: base.frame_us,
 		playing: is_playing(inst),
 		live: inst.live,
 		files_newer: inst.files_newer,
@@ -529,28 +598,31 @@ priv fn instance_status<A: ecs.Reflect, W>(inst: agent_native.Instance<A, W>, sr
 		held: inst.is_held,
 		problems: inst.problems.clone(),
 		scenes_dir: inst.root.clone(),
-		..studio_status(srv, inst.apps[shown].app, inst.apps[shown].lp.ctx.tick, inst.frame_us)
 	}
 }
 
-priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
-	at: u64,
+	peer_id: u64,
 	step: SceneStep,
 ) -> Vec<scene.Delta> needs { std.sys.Fs, std.sys.Random } fails { Failure } {
 	clear_edit_world_backup(mut inst)
 	let set = std.mem.replace(mut inst.apps[0].set, scene.SceneSet.new())
 	let tick = inst.apps[0].lp.ctx.tick
-	let out = run_scene_step<A, W>(mut inst.apps[0].app, mut set, mut srv.peers[at].history, inst.root, step, tick)
+	let history = inst.histories.remove(peer_id) ?? scene.History.new()
+	let out = run_scene_step<A, W>(mut inst.apps[0].app, mut set, mut history, inst.root, step, tick)
 	inst.apps[0].set = move set
+	if !history.undo.is_empty() || !history.redo.is_empty() {
+		inst.histories.insert(peer_id, move history)
+	}
 	let done = match out {
 		SceneOutcome.Done(deltas) => deltas.clone(),
 		SceneOutcome.Failed(failure) => fail failure.clone(),
 		SceneOutcome.OnDisk { code, details } => {
 			let problems = if details.reloaded { reload(mut inst, mut srv) } else { Vec.new<scene.Problem>() }
 			let reloaded = details.reloaded && problems.is_empty()
-			fail Failure { code: code.clone(), details_json: std.json.encode(agent_native.DiskDetails { reloaded: reloaded, problems: problems, ..details.clone() }) }
+			fail Failure { code: code.clone(), details_json: std.json.encode(scene_native.DiskDetails { reloaded: reloaded, problems: problems, ..details.clone() }) }
 		}
 	}
 	for delta in done {
@@ -571,13 +643,13 @@ priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, 
 	done
 }
 
-priv enum agent_native.SceneOutcome {
+priv enum scene_native.SceneOutcome {
 	Done(Vec<scene.Delta>)
 	Failed(Failure)
-	OnDisk { code: str, details: agent_native.DiskDetails }
+	OnDisk { code: str, details: scene_native.DiskDetails }
 }
 
-priv fn run_scene_step<A: agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+priv fn run_scene_step<A: scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
 	mut app: A,
 	mut set: scene.SceneSet,
 	mut history: scene.History,
@@ -586,7 +658,7 @@ priv fn run_scene_step<A: agent_native.Game<W>, W: ecs.Reflect + std.Clone + std
 	tick: u64,
 ) -> SceneOutcome needs { std.sys.Fs, std.sys.Random } {
 	let out = SceneOutcome.Done([])
-	agent_native.Game.with_world(mut app) { mut w =>
+	scene_native.Game.with_world(mut app) { mut w =>
 		out = try {
 			match step {
 				SceneStep.Edit(changes) => SceneOutcome.Done(scene.edit<W>(mut history, mut set, mut w, root, changes, tick)?)
@@ -603,21 +675,21 @@ priv fn run_scene_step<A: agent_native.Game<W>, W: ecs.Reflect + std.Clone + std
 			}
 		} catch {
 			scene.Refused { problems } => SceneOutcome.Failed(Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) })
-			scene.DiskChanged { paths } => SceneOutcome.OnDisk { code: "disk_changed", details: agent_native.DiskDetails { paths: paths.clone(), reloaded: true, problems: [] } }
+			scene.DiskChanged { paths } => SceneOutcome.OnDisk { code: "disk_changed", details: scene_native.DiskDetails { paths: paths.clone(), reloaded: true, problems: [] } }
 			scene.DiskFailed { path, kind, not_restored } => SceneOutcome.OnDisk {
 				code: "disk_failed",
-				details: agent_native.DiskDetails { paths: [path.clone()], kind: "${kind}", not_restored: not_restored.clone(), reloaded: !not_restored.is_empty(), problems: [] },
+				details: scene_native.DiskDetails { paths: [path.clone()], kind: "${kind}", not_restored: not_restored.clone(), reloaded: !not_restored.is_empty(), problems: [] },
 			}
 		}
 	}
 	out
 }
 
-priv fn files_changed<A, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
+priv fn files_changed<A, W>(mut inst: scene_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
 	let next = is_playing(inst) && !inst.apps[0].set.same_files(inst.apps[1].set)
 	if next != inst.files_newer {
 		inst.files_newer = next
-		srv.events.play_seq += 1u64
+		srv.bump_play_seq()
 	}
 }
 
@@ -625,26 +697,19 @@ priv const QUIET_S: f32 = 0.1f32
 
 priv const OWN_WRITE_EXPIRY_S: f32 = 1.0f32
 
-priv fn request_recheck<A, W>(mut inst: agent_native.Instance<A, W>) {
+priv fn request_recheck<A, W>(mut inst: scene_native.Instance<A, W>) {
 	if !inst.is_recheck_due {
 		inst.is_recheck_due = true
 		inst.quiet_s = 0.0f32
 	}
 }
 
-priv fn end_hold<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+priv fn end_hold<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 ) -> bool needs { std.sys.Fs } {
-	if !inst.is_held {
+	if !inst.is_held || !inst.holders.is_empty() {
 		return false
-	}
-	let at: u64 = 0u64
-	while at < srv.peers.len() {
-		if srv.peers[at].is_holding {
-			return false
-		}
-		at += 1u64
 	}
 	inst.is_held = false
 	inst.scenes_seq += 1u64
@@ -652,7 +717,7 @@ priv fn end_hold<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + st
 	true
 }
 
-priv fn take_own_write<A, W>(mut inst: agent_native.Instance<A, W>, rel: str) -> bool {
+priv fn take_own_write<A, W>(mut inst: scene_native.Instance<A, W>, rel: str) -> bool {
 	let found = false
 	let kept: Vec<OwnWrite> = []
 	for w in inst.own_writes {
@@ -668,12 +733,13 @@ priv fn take_own_write<A, W>(mut inst: agent_native.Instance<A, W>, rel: str) ->
 	found
 }
 
-priv fn check_files<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+priv fn check_files<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 	dt: f32,
-) -> bool needs { std.sys.Fs, hot_reload.FileWatcher } {
-	let changed = hot_reload.FileWatcher.poll_changed()
+	poll_changed: () -> Vec<str>,
+) -> bool needs { std.sys.Fs } {
+	let changed = poll_changed()
 	let kept: Vec<OwnWrite> = []
 	for w in inst.own_writes {
 		let age = w.age_s + dt
@@ -701,7 +767,7 @@ priv fn check_files<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect +
 	true
 }
 
-priv fn is_outside_change<A, W>(mut inst: agent_native.Instance<A, W>, path: str) -> bool needs { std.sys.Fs } {
+priv fn is_outside_change<A, W>(mut inst: scene_native.Instance<A, W>, path: str) -> bool needs { std.sys.Fs } {
 	let norm_root = inst.root.replace("\\", "/")
 	let norm_path = path.replace("\\", "/")
 	let rest = norm_path.strip_prefix(norm_root) catch { std.NotFound { .. } => return false }
@@ -722,8 +788,8 @@ priv fn is_outside_change<A, W>(mut inst: agent_native.Instance<A, W>, path: str
 	!inst.apps[0].set.same_file(inst.root, parts[0], parts[1])
 }
 
-priv fn recheck<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+priv fn recheck<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 ) needs { std.sys.Fs } {
 	inst.is_recheck_due = false
@@ -735,8 +801,8 @@ priv fn recheck<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std
 	}
 }
 
-priv fn reload<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+priv fn reload<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 ) -> Vec<scene.Problem> needs { std.sys.Fs } {
 	try {
@@ -759,8 +825,8 @@ priv fn reload<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.
 	[]
 }
 
-priv fn start_play<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
-	mut inst: agent_native.Instance<A, W>,
+priv fn start_play<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 	live: bool,
 ) needs { std.sys.Fs } fails { Failure } {
@@ -779,7 +845,7 @@ priv fn start_play<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + 
 	clear_edit_world_backup(mut inst)
 	inst.apps.push(move play)
 	inst.live = live
-	srv.events.play_seq += 1u64
+	srv.bump_play_seq()
 	files_changed(mut inst, mut srv)
 	if inst.files_newer {
 		let _ = reload(mut inst, mut srv)
@@ -787,7 +853,7 @@ priv fn start_play<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + 
 	show_other_app(mut inst, mut srv)
 }
 
-priv fn stop_play<A: plugin.AppRunner, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) fails { Failure } {
+priv fn stop_play<A: plugin.AppRunner, W>(mut inst: scene_native.Instance<A, W>, mut srv: agent_native.RpcServer) fails { Failure } {
 	if !is_playing(inst) {
 		fail Failure { code: "not_playing" }
 	}
@@ -795,6 +861,6 @@ priv fn stop_play<A: plugin.AppRunner, W>(mut inst: agent_native.Instance<A, W>,
 	inst.apps.truncate(1u64)
 	inst.live = false
 	inst.files_newer = false
-	srv.events.play_seq += 1u64
+	srv.bump_play_seq()
 	show_other_app(mut inst, mut srv)
 }
