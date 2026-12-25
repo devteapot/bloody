@@ -6,9 +6,9 @@ import json
 import math
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import tempfile
-import time
 import unittest
 
 from pkg.sprite_author.sdk import bloody_sprite as bs
@@ -19,25 +19,193 @@ from pkg.sprite_author.sdk.examples.vector_knight import build_vector_knight
 BINARY = Path(__file__).resolve().parents[3] / "target" / "sprite_author_native"
 
 
-class TestSpriteSdkHelpers(unittest.TestCase):
-    def test_2bone_ik_reaches_target(self) -> None:
-        mid, end, a1, a2 = bs.solve_2bone_ik((0.0, 0.0), (10.0, 40.0), 30.0, 25.0, bend_sign=-1.0)
-        self.assertAlmostEqual(math.hypot(mid[0], mid[1]), 30.0, places=3)
-        self.assertAlmostEqual(math.hypot(end[0] - mid[0], end[1] - mid[1]), 25.0, places=3)
-        self.assertAlmostEqual(end[0], 10.0, places=3)
-        self.assertAlmostEqual(end[1], 40.0, places=3)
+def _foot_local_to_world(
+    ankle: tuple[float, float],
+    pitch_deg: float,
+    lx: float,
+    ly: float,
+) -> tuple[float, float]:
+    rad = math.radians(pitch_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return (ankle[0] + lx * c - ly * s, ankle[1] + lx * s + ly * c)
 
-    def test_foot_roll_stays_on_ground_and_matches_travel(self) -> None:
+
+class TestSpriteSdkHelpers(unittest.TestCase):
+    def test_2bone_ik_result_reachable_and_clamped(self) -> None:
+        res_fwd = bs.solve_2bone_ik((0.0, 0.0), (10.0, 40.0), 30.0, 25.0, bend_sign=1.0)
+        self.assertIsInstance(res_fwd, bs.IkResult)
+        self.assertTrue(res_fwd.reached)
+        self.assertAlmostEqual(math.hypot(res_fwd.joint[0], res_fwd.joint[1]), 30.0, places=3)
+        self.assertAlmostEqual(
+            math.hypot(res_fwd.end[0] - res_fwd.joint[0], res_fwd.end[1] - res_fwd.joint[1]),
+            25.0,
+            places=3,
+        )
+        self.assertAlmostEqual(res_fwd.end[0], 10.0, places=3)
+        self.assertAlmostEqual(res_fwd.end[1], 40.0, places=3)
+        self.assertAlmostEqual(
+            res_fwd.upper_deg,
+            math.degrees(math.atan2(res_fwd.joint[1], res_fwd.joint[0])),
+            places=3,
+        )
+        self.assertAlmostEqual(
+            res_fwd.lower_deg,
+            math.degrees(math.atan2(res_fwd.end[1] - res_fwd.joint[1], res_fwd.end[0] - res_fwd.joint[0])),
+            places=3,
+        )
+
+        res_back = bs.solve_2bone_ik((0.0, 0.0), (10.0, 40.0), 30.0, 25.0, bend_sign=-1.0)
+        self.assertTrue(res_back.reached)
+        self.assertGreater(res_fwd.joint[0], res_back.joint[0])
+
+        # Beyond max reach (30 + 25 = 55) -> clamped and reached=False
+        res_far = bs.solve_2bone_ik((0.0, 0.0), (0.0, 100.0), 30.0, 25.0, bend_sign=1.0)
+        self.assertFalse(res_far.reached)
+        self.assertAlmostEqual(math.hypot(res_far.end[0], res_far.end[1]), 55.0, places=3)
+
+        # Closer than min reach (|30 - 25| = 5) -> clamped and reached=False
+        res_near = bs.solve_2bone_ik((0.0, 0.0), (0.0, 1.0), 30.0, 25.0, bend_sign=1.0)
+        self.assertFalse(res_near.reached)
+        self.assertAlmostEqual(math.hypot(res_near.end[0], res_near.end[1]), 5.0, places=3)
+
+    def test_foot_roll_invariants_across_cycle_and_stance_ends(self) -> None:
         ground = 224.0
         travel = 64.0
-        p0 = bs.foot_roll_pose(128.0, ground, 0.0, travel, 15.0, 8.0, 12.0, 10.0)
-        p1 = bs.foot_roll_pose(128.0, ground, 0.125, travel, 15.0, 8.0, 12.0, 10.0)
-        p2 = bs.foot_roll_pose(128.0, ground, 0.25, travel, 15.0, 8.0, 12.0, 10.0)
-        self.assertAlmostEqual(p0["heel"][1], ground, places=3)
-        self.assertAlmostEqual(p1["heel"][1], ground, places=3)
-        self.assertAlmostEqual(p2["heel"][1], ground, places=3)
-        self.assertAlmostEqual(p2["toe"][1], ground, places=3)
-        self.assertAlmostEqual(p0["heel"][0] - p2["heel"][0], travel * 0.25, places=3)
+        center_x = 128.0
+        heel_off = 8.0
+        toe_off = 12.0
+        ankle_h = 10.0
+
+        for stance_end in (0.5, 0.75):
+            start_x = center_x + travel * stance_end * 0.5
+            heel_phase = stance_end * 0.28
+            toe_phase = stance_end * 0.72
+
+            # Symmetric centering: midpoint of stance places ankle directly at center_x
+            mid = bs.foot_roll_pose(
+                center_x, ground, stance_end * 0.5, travel, 15.0, heel_off, toe_off, ankle_h, stance_end=stance_end
+            )
+            self.assertEqual(mid["contact"], "both")
+            self.assertAlmostEqual(mid["ankle"][0], center_x, places=4)
+            self.assertAlmostEqual(mid["pitch_deg"], 0.0, places=4)
+
+            p_start = bs.foot_roll_pose(
+                center_x, ground, 0.0, travel, 15.0, heel_off, toe_off, ankle_h, stance_end=stance_end
+            )
+            p_end = bs.foot_roll_pose(
+                center_x, ground, stance_end, travel, 15.0, heel_off, toe_off, ankle_h, stance_end=stance_end
+            )
+            self.assertAlmostEqual(
+                ((p_start["heel"][0] + heel_off) + (p_end["toe"][0] - toe_off)) * 0.5,
+                center_x,
+                places=4,
+            )
+
+            # Check rigid kinematics, zero slip during stance, and non-penetration across [0, 1)
+            for lift_px in (15.0, 1.0):
+                for step in range(64):
+                    ph = step / 64.0
+                    pose = bs.foot_roll_pose(
+                        center_x, ground, ph, travel, lift_px, heel_off, toe_off, ankle_h, stance_end=stance_end
+                    )
+                    # Rigid ankle -> heel/toe relationship
+                    exp_heel = _foot_local_to_world(pose["ankle"], pose["pitch_deg"], -heel_off, ankle_h)
+                    exp_toe = _foot_local_to_world(pose["ankle"], pose["pitch_deg"], toe_off, ankle_h)
+                    self.assertAlmostEqual(pose["heel"][0], exp_heel[0], places=4)
+                    self.assertAlmostEqual(pose["heel"][1], exp_heel[1], places=4)
+                    self.assertAlmostEqual(pose["toe"][0], exp_toe[0], places=4)
+                    self.assertAlmostEqual(pose["toe"][1], exp_toe[1], places=4)
+
+                    # Neither heel nor toe ever sinks below ground_y
+                    self.assertLessEqual(pose["heel"][1], ground + 1e-6)
+                    self.assertLessEqual(pose["toe"][1], ground + 1e-6)
+
+                    # Zero slip on planted contact points during stance
+                    if ph <= stance_end:
+                        stance_x = start_x - travel * ph
+                        if ph < heel_phase:
+                            self.assertEqual(pose["contact"], "heel")
+                            self.assertAlmostEqual(pose["heel"][1], ground, places=4)
+                            self.assertAlmostEqual(pose["heel"][0], stance_x - heel_off, places=4)
+                        elif ph <= toe_phase:
+                            self.assertEqual(pose["contact"], "both")
+                            self.assertAlmostEqual(pose["heel"][1], ground, places=4)
+                            self.assertAlmostEqual(pose["toe"][1], ground, places=4)
+                            self.assertAlmostEqual(pose["heel"][0], stance_x - heel_off, places=4)
+                            self.assertAlmostEqual(pose["toe"][0], stance_x + toe_off, places=4)
+                        else:
+                            self.assertEqual(pose["contact"], "toe")
+                            self.assertAlmostEqual(pose["toe"][1], ground, places=4)
+                            self.assertAlmostEqual(pose["toe"][0], stance_x + toe_off, places=4)
+
+    def test_solve_fk_rest_hierarchy_and_pinned_world(self) -> None:
+        s = bs.Sprite("fk_test", 128, 128, (64, 100), mode="vector")
+        s.bone("root", at=(10.0, 20.0), rot_deg=0.0)
+        s.bone("upper", parent="root", at=(20.0, 20.0), rot_deg=0.0)
+        s.bone("lower", parent="upper", at=(40.0, 20.0), rot_deg=0.0)
+        s.bone("tip", parent="lower", at=(50.0, 20.0), rot_deg=15.0)
+
+        # Rest pose preservation & returns all bones
+        rest = bs.solve_fk(s)
+        self.assertEqual(set(rest.keys()), {"root", "upper", "lower", "tip"})
+        self.assertAlmostEqual(rest["root"][0], 10.0, places=4)
+        self.assertAlmostEqual(rest["upper"][0], 20.0, places=4)
+        self.assertAlmostEqual(rest["lower"][0], 40.0, places=4)
+        self.assertAlmostEqual(rest["tip"][0], 50.0, places=4)
+        self.assertAlmostEqual(rest["tip"][2], 15.0, places=4)
+
+        # Hierarchical rotation propagation (+90 deg clockwise in Y-down maps +X -> +Y)
+        rot = bs.solve_fk(s, local_poses={"upper": (0.0, 0.0, 90.0)})
+        self.assertEqual(rot["root"], (10.0, 20.0, 0.0))
+        self.assertAlmostEqual(rot["upper"][0], 20.0, places=4)
+        self.assertAlmostEqual(rot["upper"][1], 20.0, places=4)
+        self.assertAlmostEqual(rot["upper"][2], 90.0, places=4)
+        self.assertAlmostEqual(rot["lower"][0], 20.0, places=4)
+        self.assertAlmostEqual(rot["lower"][1], 40.0, places=4)
+        self.assertAlmostEqual(rot["lower"][2], 90.0, places=4)
+        self.assertAlmostEqual(rot["tip"][0], 20.0, places=4)
+        self.assertAlmostEqual(rot["tip"][1], 50.0, places=4)
+        self.assertAlmostEqual(rot["tip"][2], 105.0, places=4)
+
+        # pinned_world overrides parent directly and children follow pinned parent
+        pinned = bs.solve_fk(s, pinned_world={"upper": (100.0, 50.0, 90.0)})
+        self.assertEqual(pinned["upper"], (100.0, 50.0, 90.0))
+        self.assertAlmostEqual(pinned["lower"][0], 100.0, places=4)
+        self.assertAlmostEqual(pinned["lower"][1], 70.0, places=4)
+        self.assertAlmostEqual(pinned["lower"][2], 90.0, places=4)
+        self.assertAlmostEqual(pinned["tip"][0], 100.0, places=4)
+        self.assertAlmostEqual(pinned["tip"][1], 80.0, places=4)
+        self.assertAlmostEqual(pinned["tip"][2], 105.0, places=4)
+
+        # Vector knight rest skeleton preserves limb lengths under FK thigh rotation
+        vk = build_vector_knight()
+        vk_fk = bs.solve_fk(vk.bones, local_poses={"thigh_f": (0.0, 0.0, -20.0)})
+        self.assertEqual(set(vk_fk.keys()), {b["id"] for b in vk.bones})
+        tf, sf, ff = vk_fk["thigh_f"], vk_fk["shin_f"], vk_fk["foot_f"]
+        self.assertAlmostEqual(math.hypot(sf[0] - tf[0], sf[1] - tf[1]), 32.0, places=2)
+        self.assertAlmostEqual(math.hypot(ff[0] - sf[0], ff[1] - sf[1]), 28.0, places=2)
+
+    def test_catmull_rom_flatten_2d_and_radii(self) -> None:
+        pts2 = [(0.0, 0.0), (10.0, 5.0), (20.0, 0.0), (30.0, 5.0)]
+        flat2 = bs.catmull_rom_flatten(pts2, samples_per_seg=4)
+        self.assertEqual(len(flat2), 3 * 4 + 1)
+        self.assertEqual(flat2[0], (0.0, 0.0))
+        self.assertEqual(flat2[-1], (30.0, 5.0))
+        self.assertTrue(all(len(p) == 2 for p in flat2))
+
+        pts3 = [(0.0, 0.0, 8.0), (10.0, 4.0, 5.0), (20.0, 0.0, 2.0), (30.0, 4.0, 0.0)]
+        flat3 = bs.catmull_rom_flatten(pts3, samples_per_seg=4)
+        self.assertEqual(len(flat3), 3 * 4 + 1)
+        self.assertTrue(all(len(p) == 3 for p in flat3))
+        self.assertAlmostEqual(flat3[0][2], 8.0, places=4)
+        self.assertAlmostEqual(flat3[4][2], 5.0, places=4)
+        self.assertAlmostEqual(flat3[8][2], 2.0, places=4)
+        self.assertAlmostEqual(flat3[-1][2], 0.0, places=4)
+        self.assertTrue(all(p[2] >= 0.0 for p in flat3))
+
+        closed3 = bs.catmull_rom_flatten(pts3, samples_per_seg=3, closed=True)
+        self.assertEqual(len(closed3), 4 * 3)
+        self.assertTrue(all(len(p) == 3 and p[2] >= 0.0 for p in closed3))
 
     def test_periodic_spring_chain_wraps_smoothly(self) -> None:
         frames = bs.periodic_spring_chain(
@@ -54,6 +222,81 @@ class TestSpriteSdkHelpers(unittest.TestCase):
         )
         self.assertLessEqual(seam_dist, interior_max * 1.5 + 0.5)
 
+    def test_damped_spring_chain_non_looping(self) -> None:
+        anchors = [(0.0, 0.0), (15.0, 0.0), (30.0, 0.0), (30.0, 0.0), (30.0, 0.0), (30.0, 0.0)]
+        lengths = [10.0, 12.0]
+        chain = bs.damped_spring_chain(
+            anchors=anchors,
+            lengths=lengths,
+            dt=0.08,
+            gravity=(0.0, 220.0),
+        )
+        self.assertEqual(len(chain), len(anchors))
+        for fi, pose in enumerate(chain):
+            self.assertEqual(len(pose), 3)
+            self.assertAlmostEqual(pose[0][0], anchors[fi][0], places=4)
+            self.assertAlmostEqual(pose[0][1], anchors[fi][1], places=4)
+            self.assertAlmostEqual(math.hypot(pose[1][0] - pose[0][0], pose[1][1] - pose[0][1]), 10.0, places=3)
+            self.assertAlmostEqual(math.hypot(pose[2][0] - pose[1][0], pose[2][1] - pose[1][1]), 12.0, places=3)
+        # During the rightward lunge (frame 2), the trailing tip lags behind the anchor in X
+        self.assertLess(chain[2][2][0], anchors[2][0])
+
+    def test_scalar_spring_non_looping_and_looping(self) -> None:
+        step_targets = [0.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
+        vals = bs.scalar_spring(step_targets, dt=0.1, stiffness=30.0, damping=8.0, loop=False, initial_value=0.0)
+        self.assertEqual(len(vals), len(step_targets))
+        self.assertAlmostEqual(vals[0], 0.0, places=4)
+        self.assertGreater(vals[1], 0.0)
+        self.assertLess(vals[1], 10.0)
+        self.assertAlmostEqual(vals[-1], 10.0, delta=1.5)
+
+        loop_vals = bs.scalar_spring(
+            lambda p: math.sin(2.0 * math.pi * p),
+            n_frames=8,
+            dt=0.09,
+            stiffness=24.0,
+            damping=4.5,
+            loop=True,
+        )
+        self.assertEqual(len(loop_vals), 8)
+        seam = abs(loop_vals[-1] - loop_vals[0])
+        interior_max = max(abs(loop_vals[i + 1] - loop_vals[i]) for i in range(7))
+        self.assertLessEqual(seam, interior_max * 1.5 + 0.05)
+
+    def test_typed_constructors_and_bare_string_events(self) -> None:
+        self.assertEqual(
+            bs.outline(2.0, "ink", miter_limit=4.5, group="armor"),
+            {"width": 2.0, "color": "ink", "miter_limit": 4.5, "group": "armor"},
+        )
+        self.assertEqual(bs.shade(1.5, 2.5), {"lit_depth": 1.5, "shade_depth": 2.5})
+        self.assertEqual(
+            bs.part_override("blade", visible=False, order=9, material="steel"),
+            {"part": "blade", "visible": False, "order": 9, "material": "steel"},
+        )
+        self.assertEqual(
+            bs.box("hit", 10, 20, 30, 40),
+            {"tag": "hit", "x": 10.0, "y": 20.0, "w": 30.0, "h": 40.0},
+        )
+        self.assertEqual(
+            bs.socket_override("heel_f", 120.5, 224.0, -16.0),
+            {"name": "heel_f", "x": 120.5, "y": 224.0, "rot_deg": -16.0},
+        )
+        st = bs.shape_stamp((1, -3), ["E.E"], {"E": "eye"}, upright=True)
+        self.assertTrue(st["upright"])
+
+        s = bs.Sprite("ev_test", 32, 32, (16, 28))
+        clip = s.clip("walk")
+        with self.assertRaises(TypeError):
+            clip.frame(100, events="step")  # type: ignore[arg-type]
+        clip.frame(100, events=["step"])
+        self.assertEqual(s.to_dict()["clips"][0]["frames"][0]["events"], ["step"])
+
+        # Removed legacy kwargs are rejected
+        with self.assertRaises(TypeError):
+            s.bone("root", at=(0, 0), length=10)  # type: ignore[call-arg]
+        with self.assertRaises(TypeError):
+            bs.shade(1, 1, rim=1)  # type: ignore[call-arg]
+
 
 class TestReferenceKnightsAndCli(unittest.TestCase):
     def _require_binary(self) -> Path:
@@ -66,19 +309,34 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
         knight = build_pixel_knight()
         vrep = knight.validate(bin_path=binary)
         self.assertTrue(vrep["ok"], f"validate failed: {vrep}")
+        self.assertEqual(vrep["errors"], [])
+        self.assertEqual(vrep["warnings"], [])
 
         with tempfile.TemporaryDirectory(prefix="bloody_pk_") as tmp:
             out = Path(tmp)
-            brep = knight.build(out, overlays=True, audit=True, bin_path=binary)
+            brep = knight.build(out, sheet_layout="dual", audit=True, bin_path=binary)
             self.assertTrue(brep["ok"], f"build failed: {brep}")
             self.assertTrue(brep["audit_passed"])
-            for key in ("png", "manifest", "apng", "sheet", "audit"):
+            self.assertEqual(brep["audit_errors"], 0)
+            self.assertEqual(brep["audit_warnings"], 0)
+            for key in ("png", "manifest", "apng", "sheet", "audit_path"):
                 self.assertTrue(Path(brep[key]).is_file(), f"missing {key}: {brep[key]}")
-            audit = json.loads(Path(brep["audit"]).read_text(encoding="utf-8"))
+            self.assertEqual(len(brep["clip_apngs"]), 3)
+            for clip_apng in brep["clip_apngs"]:
+                self.assertTrue(Path(clip_apng).is_file(), f"missing clip apng: {clip_apng}")
+
+            audit = json.loads(Path(brep["audit_path"]).read_text(encoding="utf-8"))
             self.assertTrue(audit["passed"], f"audit errors: {audit['errors']}")
             self.assertEqual(audit["errors"], [], f"expected 0 errors, got: {audit['errors']}")
+            self.assertEqual(audit["warnings"], [], f"expected 0 warnings, got: {audit['warnings']}")
 
-            # Verify APNG signature and acTL chunk
+            # Verify pixel-mode atlas PNG is indexed color (IHDR color type == 3)
+            png_bytes = Path(brep["png"]).read_bytes()
+            self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+            _, _, _, color_type = struct.unpack(">IIBB", png_bytes[16:26])
+            self.assertEqual(color_type, 3)
+
+            # Verify APNG signature and animation chunks
             apng_bytes = Path(brep["apng"]).read_bytes()
             self.assertTrue(apng_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
             self.assertIn(b"acTL", apng_bytes)
@@ -96,20 +354,78 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
         knight = build_vector_knight()
         vrep = knight.validate(bin_path=binary)
         self.assertTrue(vrep["ok"], f"validate failed: {vrep}")
+        self.assertEqual(vrep["errors"], [])
+        self.assertEqual(vrep["warnings"], [])
 
         with tempfile.TemporaryDirectory(prefix="bloody_vk_") as tmp:
             out = Path(tmp)
-            brep = knight.build(out, overlays=True, audit=True, bin_path=binary)
+            brep = knight.build(out, sheet_layout="dual", audit=True, bin_path=binary)
             self.assertTrue(brep["ok"], f"build failed: {brep}")
             self.assertTrue(brep["audit_passed"])
-            audit = json.loads(Path(brep["audit"]).read_text(encoding="utf-8"))
+            self.assertEqual(brep["audit_errors"], 0)
+            self.assertEqual(brep["audit_warnings"], 0)
+            for key in ("png", "manifest", "apng", "sheet", "audit_path"):
+                self.assertTrue(Path(brep[key]).is_file(), f"missing {key}: {brep[key]}")
+            self.assertEqual(len(brep["clip_apngs"]), 3)
+            for clip_apng in brep["clip_apngs"]:
+                self.assertTrue(Path(clip_apng).is_file(), f"missing clip apng: {clip_apng}")
+
+            audit = json.loads(Path(brep["audit_path"]).read_text(encoding="utf-8"))
             self.assertTrue(audit["passed"], f"audit errors: {audit['errors']}")
             self.assertEqual(audit["errors"], [], f"expected 0 errors, got: {audit['errors']}")
+            self.assertEqual(audit["warnings"], [], f"expected 0 warnings, got: {audit['warnings']}")
 
             manifest = json.loads(Path(brep["manifest"]).read_text(encoding="utf-8"))
             self.assertEqual(manifest["schema"], "bloody.spritesheet/1")
             self.assertEqual(manifest["filter"], "linear")
             self.assertEqual([c["name"] for c in manifest["clips"]], ["idle", "walk", "attack"])
+
+    def test_validate_returns_dict_and_cli_methods_raise_sprite_error_on_failure(self) -> None:
+        binary = self._require_binary()
+        bad = bs.Sprite("bad_doc", 32, 32, (16, 28), mode="pixel")
+        bad.palette("c", "#AABBCC")
+        bad.poly("p", [(10, 10), (22, 10), (22, 24), (10, 24)], "missing_mat")
+        bad.clip("idle").frame(100)
+
+        # validate returns structured dict without raising
+        vrep = bad.validate(bin_path=binary)
+        self.assertFalse(vrep.get("ok", True))
+        self.assertTrue(vrep.get("errors"))
+
+        with tempfile.TemporaryDirectory(prefix="bloody_err_") as tmp:
+            out = Path(tmp)
+            # Pre-audit validation failure raises SpriteError
+            with self.assertRaises(bs.SpriteError) as ctx_audit:
+                bad.audit(bin_path=binary)
+            self.assertEqual(ctx_audit.exception.stage, "validate")
+
+            with self.assertRaises(bs.SpriteError):
+                bad.render(out / "f.png", bin_path=binary)
+
+            with self.assertRaises(bs.SpriteError):
+                bad.pack(out, bin_path=binary)
+
+            with self.assertRaises(bs.SpriteError):
+                bad.build(out, bin_path=binary)
+
+            with self.assertRaises(bs.SpriteError):
+                bs.pack_folder(out / "does_not_exist", out, bin_path=binary)
+
+        # Valid doc that fails audit raises SpriteError during build(audit=True), succeeds with audit=False
+        bad_audit = bs.Sprite("bad_audit", 32, 32, (16, 28), mode="pixel")
+        bad_audit.palette("c", "#AABBCC")
+        bad_audit.material("m", base="c")
+        bad_audit.poly("p", [(10, 10), (22, 10), (22, 24), (10, 24)], "m")
+        bad_audit.clip("idle").frame(100, boxes=[bs.box("hit", 12, 12, 0, 0)])
+        with tempfile.TemporaryDirectory(prefix="bloody_ba_") as tmp:
+            out = Path(tmp)
+            with self.assertRaises(bs.SpriteError) as ctx_ba:
+                bad_audit.build(out, audit=True, bin_path=binary)
+            self.assertEqual(ctx_ba.exception.stage, "audit")
+            self.assertFalse(ctx_ba.exception.report.get("audit_passed", True))
+
+            ok_rep = bad_audit.build(out, audit=False, bin_path=binary)
+            self.assertTrue(ok_rep["ok"])
 
     def test_audit_exits_1_on_errors_and_honors_allow_exemptions(self) -> None:
         binary = self._require_binary()
@@ -117,7 +433,7 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
         s.palette("c", "#AABBCC")
         s.material("m", base="c")
         s.poly("p", [(10, 10), (22, 10), (22, 24), (10, 24)], "m")
-        s.clip("idle").frame(100, boxes=[{"tag": "hit", "x": 12, "y": 12, "w": 0, "h": 0}])
+        s.clip("idle").frame(100, boxes=[bs.box("hit", 12, 12, 0, 0)])
         rep = s.audit(bin_path=binary)
         self.assertFalse(rep["passed"])
         self.assertTrue(any(e["check"] == "boxes" for e in rep["errors"]))
@@ -126,8 +442,30 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
         rep2 = s.audit(bin_path=binary)
         self.assertTrue(rep2["passed"])
 
+    def test_temp_filename_safe_for_traversal_sprite_name(self) -> None:
+        binary = self._require_binary()
+        s = bs.Sprite("../bad", 32, 32, (16, 28), mode="pixel")
+        s.palette("c", "#AABBCC")
+        s.material("m", base="c")
+        s.poly("p", [(10, 10), (22, 10), (22, 24), (10, 24)], "m")
+        s.clip("idle").frame(100)
+        vrep = s.validate(bin_path=binary)
+        self.assertIsInstance(vrep, dict)
+        # Ensure _run_cli never threw FileNotFoundError/OSError or wrote outside tempdir
+        self.assertIn("ok", vrep)
+
     def test_live_serve_and_push_live(self) -> None:
         binary = self._require_binary()
+
+        # push_live validates locally first and raises SpriteError without touching the network
+        bad = bs.Sprite("bad_live", 32, 32, (16, 28), mode="pixel")
+        bad.palette("c", "#AABBCC")
+        bad.poly("p", [(10, 10), (22, 10), (22, 24), (10, 24)], "missing_mat")
+        bad.clip("idle").frame(100)
+        with self.assertRaises(bs.SpriteError) as ctx_live:
+            bad.push_live(port=1, bin_path=binary)
+        self.assertEqual(ctx_live.exception.stage, "validate")
+
         # Find a free loopback port
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
@@ -145,7 +483,7 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
             self.assertIn("bloody_sprite_author_serve:", line)
 
             knight = build_pixel_knight()
-            resp = knight.push_live(port=port)
+            resp = knight.push_live(port=port, bin_path=binary)
             self.assertTrue(resp.get("ok"), f"push_live failed: {resp}")
         finally:
             proc.terminate()

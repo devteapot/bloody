@@ -1,6 +1,6 @@
 # Author 2D sprites and animations with Python
 
-Use `bloody_sprite.py` to write `bloody.sprite/1` documents with the Python standard library. The CPU-only `sprite_author_native` CLI validates documents, rasterizes pixel and vector frames across CPU cores, packs trimmed sprite sheets, writes lossless APNG and contact-sheet filmstrips, runs the six-check audit suite, and serves live previews to Bloody Studio.
+Use `bloody_sprite.py` to write `bloody.sprite/1` documents with the Python 3 standard library. The CPU-only `sprite_author_native` CLI validates documents, rasterizes pixel and vector frames across CPU cores, packs deduplicated trimmed sprite sheets, writes combined and per-clip APNGs, renders contact-sheet filmstrips, runs the six-check audit suite, and serves live previews to Bloody Studio.
 
 Run these commands at the repository root:
 
@@ -9,19 +9,93 @@ blood build sprite_author_native.main -o target/sprite_author_native
 python3 -m unittest pkg/sprite_author/sdk/test_sdk.py
 ```
 
-## Modes and shapes
+## Modes, coordinates, and shapes
 
-- `mode="pixel"` rasterizes at `1x` on the integer grid with edge-inclusive polygons, Bresenham strokes, 4-neighbor outlines, binary alpha, and strict palette membership.
-- `mode="vector"` rasterizes at `4x` or `8x` supersampling using a 1-bit sample-mask compositor with mitered polygon outlines, rotated flat-facet normals, single-pass downsampling, and RGB edge bleed.
-- Four shapes are supported: `poly`, `stroke`, `ellipse`, and `stamp`, plus per-frame shape overrides for deforming capes, plumes, blinks, and slash arcs.
+Canvas coordinates place `+X` right and `+Y` down. Pixel `(x, y)` covers the half-open square `[x, x + 1)` by `[y, y + 1)` with its center at `(x + 0.5, y + 0.5)`. Ground line `y = ground_y` is the floor bottom edge, so the lowest visible pixel row, including any outline, sits at `ground_y - 1`. Contact grounding checks enforce this within `1` px in pixel mode and `2` px in vector mode.
 
-## Helpers
+- `mode="pixel"` rasterizes at `1x` on the integer grid using half-open `[r, r + 1)` extents. Polygons fill with pixel-center nonzero winding and row and column thin-span rescue. Ellipses quantize dimensions to `max(1, round(2 * r))`. Strokes stamp circular disks of diameter `max(1, round(2 * r))` to support both even and odd widths. Outlines use 4-neighbor expansion with `width` equal to `0` or `1`, `trim_orphans=True` removes isolated specks and 1-px flat-edge bumps while preserving blade tips, and atlases encode as 8-bit indexed PNG with `PLTE` and `tRNS` for up to 255 opaque colors.
+- `mode="vector"` rasterizes at `4x` or `8x` supersampling in a 1-bit sample-mask compositor. Polygon outlines with `miter_limit` in `1..=16` draw exterior rings with 2-vertex bevels past the limit. Shading uses single-pass disjoint compositing where lit overrides shadow, and downsampling adds RGB edge bleed into transparent neighbors.
+- The schema supports four shapes: `poly`, `stroke`, `ellipse`, and `stamp`. A `stamp` rotates rigidly with its bone by default, supports `upright=True` to stay unrotated while centered on the bone, participates in `clip_to` and outlines, and rejects `material`, `shade`, and `trim_orphans`.
 
-`bloody_sprite.py` includes plain-Python helpers:
-- `solve_2bone_ik`: 2-bone 2D inverse kinematics.
-- `foot_roll_pose`: heel-strike, flat-stance, and toe-off trajectories matched to `travel_px`.
-- `periodic_spring_chain`: multi-cycle damped spring chain that wraps cleanly across loop seams.
-- `catmull_rom_flatten`, `warp_polygon`, `ribbon_polygon`, and `crescent_arc`.
+## World-space poses and animation helpers
+
+Bones carry `id`, optional `parent`, rest world position `at=(x, y)`, and `rot_deg`. Each animation frame stores solved world-space `(x, y, rot_deg)` poses for its bones.
+
+- `solve_fk(bones, local_poses=None, pinned_world=None)` computes world-space `(x, y, rot_deg)` poses for every bone from rest poses, parent-local `(dx, dy, drot_deg)` deltas, and optional world-space pins such as IK targets. Children of a pinned bone inherit from its pinned world pose.
+- `solve_2bone_ik(root, target, l1, l2, bend_sign=1.0)` returns `IkResult(joint, end, upper_deg, lower_deg, reached)`. In Y-down canvas coordinates, `bend_sign=+1.0` bends counter-clockwise from `root` to `target`, which bends a right-facing leg knee forward or a rightward arm elbow up. `bend_sign=-1.0` bends clockwise.
+- `foot_roll_pose(center_x, ground_y, phase, travel_px, lift_px, heel_offset, toe_offset, ankle_height, stance_end=0.5)` returns rigid `ankle`, `heel`, `toe`, `pitch_deg`, and `contact` values. Both `heel` and `toe` are exact rigid transforms of `(ankle, pitch_deg)`, move backward at `-travel_px` with zero slip during stance, and keep `y <= ground_y` during swing.
+- `periodic_spring_chain` warms up a damped spring chain over multiple cycles so looping clips wrap from the last frame back to frame `0`.
+- `damped_spring_chain` forward-integrates a damped spring chain across non-looping frames from an optional `initial_pose` and `initial_vel`.
+- `scalar_spring` integrates a 1D damped spring for vertical bobs or squash lag and supports `loop=True` or one-shot sequences.
+- `catmull_rom_flatten` accepts either `(x, y)` 2-tuples or `(x, y, r)` 3-tuples. For 3-tuples, it interpolates stroke radii and clamps them to `r >= 0.0`.
+- `warp_polygon`, `ribbon_polygon`, and `crescent_arc` build deforming cloth, ribbons, and slash arcs for per-frame `part_override` shapes.
+
+## Typed schema helpers
+
+Use these typed constructors to build valid `bloody.sprite/1` entries:
+
+- **Shapes.** `shape_poly(points, normal=None)`, `shape_stroke(points)`, `shape_ellipse(center, radii, rot_deg=0.0)`, and `shape_stamp(at, rows, legend=None, upright=False)`.
+- **Styling.** `outline(width, color="", miter_limit=0.0, group="")` and `shade(lit_depth=0.0, shade_depth=0.0)`. Do not combine `shade` with `poly` normals, and do not combine `miter_limit` with `outline.group`.
+- **Per-frame data.** `part_override(part, visible=None, order=None, material="", shape=None)`, `box(tag, x, y, w, h)`, and `socket_override(name, x, y, rot_deg=0.0)`.
+- **Contacts.** `clip.contact(socket, start_frame, end_frame, ground_y, part="")` accepts an optional `part` ID for part-scoped pixel grounding and allows wrap-around ranges where `end_frame < start_frame` on looping clips.
+
+## Faceted blade recipe with `clip_to`
+
+To light upper and lower sword facets without drawing an outline seam down the center ridge, draw one outlined full-blade underlay and clip two unoutlined normal-lit facets to it:
+
+```python
+blade_full = [(8, -5), (56, -4), (68, 0), (56, 4), (8, 5)]
+blade_upper = [(8, -5), (56, -4), (68, 0), (8, 0)]
+blade_lower = [(8, 0), (68, 0), (56, 4), (8, 5)]
+
+s.poly(
+    "blade_base",
+    blade_full,
+    blade_mat,
+    bone="sword",
+    order=20,
+    outline=bs.outline(2.0, "ink", miter_limit=4.5),
+)
+s.poly(
+    "blade_upper",
+    blade_upper,
+    blade_mat,
+    bone="sword",
+    order=21,
+    clip_to="blade_base",
+    normal=(0.0, -1.0),
+)
+s.poly(
+    "blade_lower",
+    blade_lower,
+    blade_mat,
+    bone="sword",
+    order=22,
+    clip_to="blade_base",
+    normal=(0.0, 1.0),
+)
+```
+
+Do not pass `shade` on `blade_upper` or `blade_lower` because `poly.normal` and `shade` are mutually exclusive.
+
+## Building, auditing, and `SpriteError`
+
+`Sprite` wraps every `sprite_author_native` subcommand:
+
+- `sprite.validate()` returns the validation report dict with `ok`, `errors`, and `warnings`.
+- `sprite.render(out_path, clip="", frame=0, overlays=False)` writes a single frame PNG.
+- `sprite.audit(out_path=None)` runs the six-check audit suite and returns the `AuditReport` dict.
+- `sprite.pack(out_dir, name=None)` and `pack_folder(frames_dir, out_dir, name=None, filter=None)` pack deduplicated trimmed atlases and `bloody.spritesheet/1` manifests.
+- `sprite.build(out_dir, sheet_layout="dual", audit=True)` writes `<name>.png`, `<name>.spritesheet.json`, `<name>.apng`, per-clip `<name>_<clip>.apng`, `<name>_sheet.png`, and `<name>.audit.json`. `sheet_layout` accepts `"dual"`, which draws a clean art row above a bone-free overlay row, `"overlay"`, or `"clean"`. Pass `audit=False` to skip auditing via `--no-audit`.
+
+CLI failures emit structured JSON with the shape `{"ok": false, "stage": "...", "errors": [...]}` and raise `SpriteError`. Inspect `err.stage` for `usage`, `io`, `parse`, `validate`, `audit`, or `cli`, and read `err.report` for the full JSON response:
+
+```python
+try:
+    result = sprite.build("out", sheet_layout="dual")
+except bs.SpriteError as err:
+    print(err.stage, err.report.get("errors"))
+```
 
 ## Live preview in Bloody Studio
 
@@ -30,4 +104,4 @@ target/sprite_author_native serve out/pixel_knight.sprite.json --port 7745
 target/bloody_studio attach 7745 --workspace plugin:bloody.sprite_author
 ```
 
-Call `sprite.push_live(port=7745)` from Python to reload the document in Studio.
+Call `sprite.push_live(port=7745)` from Python to validate the document locally and reload it in Studio over loopback TCP. If local validation fails, `push_live` raises `SpriteError` without sending an RPC.

@@ -65,23 +65,31 @@ def build_vector_knight() -> bs.Sprite:
     visor = s.material("visor", base="visor", lit="plate_dark", shade="ink", outline="ink")
     slash_mat = s.material("slash", base="slash", lit="slash_lit", shade="blade_lit", outline="ink")
 
+    l_thigh = 32.0
+    l_shin = 28.0
+    ground_y = 224.0
+    ankle_h = 10.0
+
+    rest_leg_b = bs.solve_2bone_ik((121.0, 160.0), (121.0, ground_y - ankle_h), l_thigh, l_shin, bend_sign=1.0)
+    rest_leg_f = bs.solve_2bone_ik((135.0, 160.0), (135.0, ground_y - ankle_h), l_thigh, l_shin, bend_sign=1.0)
+
     # Skeleton bones (ground line at y = 224)
-    s.bone("pelvis", at=(128, 154), length=18)
-    s.bone("chest", parent="pelvis", at=(128, 132), length=34)
-    s.bone("head", parent="chest", at=(130, 88), length=26)
+    s.bone("pelvis", at=(128, 154))
+    s.bone("chest", parent="pelvis", at=(128, 132))
+    s.bone("head", parent="chest", at=(130, 88))
 
-    s.bone("thigh_b", parent="pelvis", at=(121, 160), length=32)
-    s.bone("shin_b", parent="thigh_b", at=(121, 192), length=32)
-    s.bone("foot_b", parent="shin_b", at=(121, 214), length=16)
+    s.bone("thigh_b", parent="pelvis", at=(121, 160), rot_deg=rest_leg_b.upper_deg)
+    s.bone("shin_b", parent="thigh_b", at=rest_leg_b.joint, rot_deg=rest_leg_b.lower_deg)
+    s.bone("foot_b", parent="shin_b", at=rest_leg_b.end)
 
-    s.bone("thigh_f", parent="pelvis", at=(135, 160), length=32)
-    s.bone("shin_f", parent="thigh_f", at=(135, 192), length=32)
-    s.bone("foot_f", parent="shin_f", at=(135, 214), length=16)
+    s.bone("thigh_f", parent="pelvis", at=(135, 160), rot_deg=rest_leg_f.upper_deg)
+    s.bone("shin_f", parent="thigh_f", at=rest_leg_f.joint, rot_deg=rest_leg_f.lower_deg)
+    s.bone("foot_f", parent="shin_f", at=rest_leg_f.end)
 
-    s.bone("arm_b", parent="chest", at=(115, 114), length=24)
-    s.bone("arm_f", parent="chest", at=(142, 114), length=24)
-    s.bone("hand_f", parent="arm_f", at=(154, 134), length=14)
-    s.bone("sword", parent="hand_f", at=(158, 136), length=70)
+    s.bone("arm_b", parent="chest", at=(115, 114))
+    s.bone("arm_f", parent="chest", at=(142, 114))
+    s.bone("hand_f", parent="arm_f", at=(154, 134))
+    s.bone("sword", parent="hand_f", at=(158, 136))
 
     # Separate heel and toe sockets for foot-roll contact verification
     s.socket("heel_f", bone="foot_f", at=(-8, 10))
@@ -90,18 +98,20 @@ def build_vector_knight() -> bs.Sprite:
     s.socket("toe_b", bone="foot_b", at=(12, 10))
     s.socket("sword_tip", bone="sword", at=(68, 0))
 
-    out_body = {"width": 2.2, "color": "ink"}
-    out_sharp = {"width": 2.0, "color": "ink", "miter_limit": 4.5}
-    cel = {"lit_depth": 3.5, "shade_depth": 4.5}
+    out_body = bs.outline(2.2, "ink")
+    out_sharp = bs.outline(2.0, "ink", miter_limit=4.5)
+    cel = bs.shade(3.5, 4.5)
 
     # Flowing cape & feathered plume (overridden per frame from spring chains)
     s.poly("cape", [(116, 110), (92, 146), (76, 198), (104, 206), (120, 164)], cape, order=1, outline=out_body, shade=cel)
     s.poly("plume", [(124, 62), (102, 56), (82, 68), (94, 78), (120, 72)], cape, order=2, outline=out_body, shade=cel)
 
+    boot_poly = [(-10, -4), (6, -4), (14, 2), (14, 6.5), (12, 8), (-8, 8), (-10, 6.5)]
+
     # Back leg (thigh + shin + greave + articulated boot)
     s.stroke("thigh_b_part", [(0, 0, 8.5), (30, 0, 7.0)], plate, bone="thigh_b", order=3, outline=out_body, shade=cel)
     s.stroke("shin_b_part", [(0, 0, 7.2), (24, 0, 5.8)], plate, bone="shin_b", order=4, outline=out_body, shade=cel)
-    s.poly("boot_b", [(-10, -4), (6, -4), (14, 3), (14, 10), (-10, 10)], leather, bone="foot_b", order=5, outline=out_sharp, shade=cel)
+    s.poly("boot_b", boot_poly, leather, bone="foot_b", order=5, outline=out_sharp, shade=cel)
 
     # Kite shield on back arm
     s.poly(
@@ -131,7 +141,7 @@ def build_vector_knight() -> bs.Sprite:
     # Front leg (2-bone IK thigh + shin + boot)
     s.stroke("thigh_f_part", [(0, 0, 8.8), (30, 0, 7.2)], plate, bone="thigh_f", order=11, outline=out_body, shade=cel)
     s.stroke("shin_f_part", [(0, 0, 7.5), (24, 0, 6.0)], plate, bone="shin_f", order=12, outline=out_body, shade=cel)
-    s.poly("boot_f", [(-10, -4), (6, -4), (14, 3), (14, 10), (-10, 10)], leather, bone="foot_f", order=13, outline=out_sharp, shade=cel)
+    s.poly("boot_f", boot_poly, leather, bone="foot_f", order=13, outline=out_sharp, shade=cel)
 
     # Helmet, crest, and visor
     s.ellipse("helmet", (0, -4), (20, 21), plate, bone="head", order=14, outline=out_body, shade=cel)
@@ -143,14 +153,22 @@ def build_vector_knight() -> bs.Sprite:
     s.ellipse("pauldron", (0, -4), (12, 11), gold, bone="arm_f", order=18, outline=out_body, shade=cel)
     s.stroke("arm_f_part", [(0, 0, 7.0), (16, 16, 6.0)], plate, bone="arm_f", order=19, outline=out_body, shade=cel)
 
-    # Broadsword with TWO flat-faceted polygons (upper & lower normals) + mitered sharp outline!
+    # Broadsword: one outlined full-blade underlay + two unoutlined facets clipped to it
+    s.poly(
+        "blade_base",
+        [(8, -5), (56, -4), (68, 0), (56, 4), (8, 5)],
+        blade,
+        bone="sword",
+        order=20,
+        outline=out_sharp,
+    )
     s.poly(
         "blade_upper",
         [(8, -5), (56, -4), (68, 0), (8, 0)],
         blade,
         bone="sword",
-        order=20,
-        outline=out_sharp,
+        order=21,
+        clip_to="blade_base",
         normal=(0.0, -1.0),
     )
     s.poly(
@@ -158,35 +176,30 @@ def build_vector_knight() -> bs.Sprite:
         [(8, 0), (68, 0), (56, 4), (8, 5)],
         blade,
         bone="sword",
-        order=21,
-        outline=out_sharp,
+        order=22,
+        clip_to="blade_base",
         normal=(0.0, 1.0),
     )
-    s.poly("sword_guard", [(2, -13), (9, -13), (9, 13), (2, 13)], gold, bone="sword", order=22, outline=out_sharp, shade=cel)
-    s.poly("sword_grip", [(-12, -4), (3, -4), (3, 4), (-12, 4)], leather, bone="sword", order=23, outline=out_body)
-    s.ellipse("sword_pommel", (-14, 0), (4.5, 4.5), gold, bone="sword", order=24, outline=out_body)
+    s.poly("sword_guard", [(2, -13), (9, -13), (9, 13), (2, 13)], gold, bone="sword", order=23, outline=out_sharp, shade=cel)
+    s.poly("sword_grip", [(-12, -4), (3, -4), (3, 4), (-12, 4)], leather, bone="sword", order=24, outline=out_body)
+    s.ellipse("sword_pommel", (-14, 0), (4.5, 4.5), gold, bone="sword", order=25, outline=out_body)
 
     # Crescent slash arc (hidden except active attack frames)
     s.poly(
         "slash_arc",
         bs.crescent_arc(154, 126, 78, 52, -75, 40, steps=18),
         slash_mat,
-        order=25,
+        order=26,
         outline=out_sharp,
         visible=False,
     )
 
-    l_thigh = 32.0
-    l_shin = 28.0
-    ground_y = 224.0
-    ankle_h = 10.0
-
     def solve_leg(hip: tuple[float, float], ankle: tuple[float, float], pitch_deg: float) -> dict[str, tuple[float, float, float]]:
-        knee, solved_ankle, ang1, ang2 = bs.solve_2bone_ik(hip, ankle, l_thigh, l_shin, bend_sign=-1.0)
+        res = bs.solve_2bone_ik(hip, ankle, l_thigh, l_shin, bend_sign=1.0)
         return {
-            "thigh": (hip[0], hip[1], ang1),
-            "shin": (knee[0], knee[1], ang2),
-            "foot": (solved_ankle[0], solved_ankle[1], pitch_deg),
+            "thigh": (hip[0], hip[1], res.upper_deg),
+            "shin": (res.joint[0], res.joint[1], res.lower_deg),
+            "foot": (res.end[0], res.end[1], pitch_deg),
         }
 
     def smooth_ribbon(chain: list[tuple[float, float]], widths: list[float]) -> dict:
@@ -250,10 +263,10 @@ def build_vector_knight() -> bs.Sprite:
             ],
             boxes=[{"tag": "hurt", "x": 108, "y": 72 + bob, "w": 42, "h": 146}],
         )
-    idle.contact("heel_f", 0, n_idle - 1, ground_y)
-    idle.contact("toe_f", 0, n_idle - 1, ground_y)
-    idle.contact("heel_b", 0, n_idle - 1, ground_y)
-    idle.contact("toe_b", 0, n_idle - 1, ground_y)
+    idle.contact("heel_f", 0, n_idle - 1, ground_y, part="boot_f")
+    idle.contact("toe_f", 0, n_idle - 1, ground_y, part="boot_f")
+    idle.contact("heel_b", 0, n_idle - 1, ground_y, part="boot_b")
+    idle.contact("toe_b", 0, n_idle - 1, ground_y, part="boot_b")
 
     # --- Clip 2: walk (8 frames, looping, travel_px=64, 2-bone IK + heel/toe foot roll) ---
     n_walk = 8
@@ -305,9 +318,6 @@ def build_vector_knight() -> bs.Sprite:
         hip_b = (123.0, 162.0 + bob)
         lf = solve_leg(hip_f, pf["ankle"], pf["pitch_deg"])
         lb = solve_leg(hip_b, pb["ankle"], pb["pitch_deg"])
-        # Ensure exact foot socket placement for heel/toe roll contacts
-        lf["foot"] = (pf["ankle"][0], pf["ankle"][1], pf["pitch_deg"])
-        lb["foot"] = (pb["ankle"][0], pb["ankle"][1], pb["pitch_deg"])
 
         arm_sw = 16.0 * math.sin(2.0 * math.pi * ph)
         bones = {
@@ -325,13 +335,6 @@ def build_vector_knight() -> bs.Sprite:
             "hand_f": (156.0 + 6.0 * math.sin(2.0 * math.pi * ph), 132.0 + bob, 0.0),
             "sword": (158.0 + 6.0 * math.sin(2.0 * math.pi * ph), 134.0 + bob, -22.0 + arm_sw * 0.5),
         }
-        # Override heel/toe sockets directly from foot_roll_pose so exact roll kinematics are exported
-        sock_ov = [
-            {"name": "heel_f", "x": pf["heel"][0], "y": pf["heel"][1], "rot_deg": pf["pitch_deg"]},
-            {"name": "toe_f", "x": pf["toe"][0], "y": pf["toe"][1], "rot_deg": pf["pitch_deg"]},
-            {"name": "heel_b", "x": pb["heel"][0], "y": pb["heel"][1], "rot_deg": pb["pitch_deg"]},
-            {"name": "toe_b", "x": pb["toe"][0], "y": pb["toe"][1], "rot_deg": pb["pitch_deg"]},
-        ]
         evs = []
         if i == 0:
             evs.append("heel_strike_r")
@@ -344,16 +347,15 @@ def build_vector_knight() -> bs.Sprite:
                 {"part": "cape", "shape": smooth_ribbon(walk_cape[i], [10.0, 14.0, 18.0, 21.0])},
                 {"part": "plume", "shape": smooth_ribbon(walk_plume[i], [5.5, 8.5, 6.5, 3.0])},
             ],
-            boxes=[{"tag": "hurt", "x": 108, "y": 72 + bob, "w": 42, "h": 146}],
-            sockets=sock_ov,
+            boxes=[bs.box("hurt", 108, 72 + bob, 42, 146)],
             events=evs,
         )
     # Front foot: heel planted frames 0..2, toe planted frames 2..4
-    walk.contact("heel_f", 0, 2, ground_y)
-    walk.contact("toe_f", 2, 4, ground_y)
-    # Back foot: heel planted frames 4..6, toe planted frames 6..7
-    walk.contact("heel_b", 4, 6, ground_y)
-    walk.contact("toe_b", 6, 7, ground_y)
+    walk.contact("heel_f", 0, 2, ground_y, part="boot_f")
+    walk.contact("toe_f", 2, 4, ground_y, part="boot_f")
+    # Back foot: heel planted frames 4..6, toe planted frames 6..0 (wraps across loop seam)
+    walk.contact("heel_b", 4, 6, ground_y, part="boot_b")
+    walk.contact("toe_b", 6, 0, ground_y, part="boot_b")
 
     # --- Clip 3: attack (6 frames, non-looping, rotated blade facet lighting + lunge + hitboxes) ---
     atk_frames = [
@@ -427,5 +429,5 @@ if __name__ == "__main__":
     out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("target/vector_knight_out")
     out_dir.mkdir(parents=True, exist_ok=True)
     knight.save(out_dir / "vector_knight.sprite.json")
-    rep = knight.build(out_dir, overlays=True, audit=True)
+    rep = knight.build(out_dir, sheet_layout="dual", audit=True)
     print(rep)

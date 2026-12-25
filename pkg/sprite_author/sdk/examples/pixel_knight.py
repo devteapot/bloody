@@ -58,23 +58,23 @@ def build_pixel_knight() -> bs.Sprite:
     slash_mat = s.material("slash", base="slash", lit="slash_lit", shade="steel_lit", outline="ink")
 
     # Skeleton hierarchy (canvas coords: +X right, +Y down, ground at y=84)
-    s.bone("root", at=(64, 62), length=10)
-    s.bone("torso", parent="root", at=(64, 54), length=14)
-    s.bone("head", parent="torso", at=(65, 36), length=12)
-    s.bone("leg_back", parent="root", at=(60, 66), length=18)
-    s.bone("leg_front", parent="root", at=(68, 66), length=18)
-    s.bone("foot_back", parent="leg_back", at=(60, 80), length=6)
-    s.bone("foot_front", parent="leg_front", at=(68, 80), length=6)
-    s.bone("arm_back", parent="torso", at=(58, 46), length=12)
-    s.bone("arm_front", parent="torso", at=(71, 46), length=12)
-    s.bone("sword", parent="arm_front", at=(77, 52), length=26)
+    s.bone("root", at=(64, 62))
+    s.bone("torso", parent="root", at=(64, 54))
+    s.bone("head", parent="torso", at=(65, 36))
+    s.bone("leg_back", parent="root", at=(60, 66))
+    s.bone("leg_front", parent="root", at=(68, 66))
+    s.bone("foot_back", parent="leg_back", at=(60, 80))
+    s.bone("foot_front", parent="leg_front", at=(68, 80))
+    s.bone("arm_back", parent="torso", at=(58, 46))
+    s.bone("arm_front", parent="torso", at=(71, 46))
+    s.bone("sword", parent="arm_front", at=(77, 52))
 
     s.socket("foot_back_sole", bone="foot_back", at=(0, 4))
     s.socket("foot_front_sole", bone="foot_front", at=(0, 4))
     s.socket("sword_tip", bone="sword", at=(25, 0))
 
-    ink_out = {"width": 1, "color": "ink"}
-    shade_1 = {"lit_depth": 1, "shade_depth": 1}
+    ink_out = bs.outline(1, "ink")
+    shade_1 = bs.shade(1, 1)
 
     # Flowing cape (overridden per frame by spring chain)
     s.poly(
@@ -98,9 +98,9 @@ def build_pixel_knight() -> bs.Sprite:
         trim_orphans=True,
     )
 
-    # Back leg & boot
-    s.poly("leg_back_part", [(-3, 0), (3, 0), (3, 14), (-3, 14)], armor, bone="leg_back", order=3, outline=ink_out, shade=shade_1)
-    s.poly("boot_back", [(-4, -2), (5, -2), (6, 4), (-4, 4)], leather, bone="foot_back", order=4, outline=ink_out, shade=shade_1)
+    # Back leg & boot (bottom fill at local y=3 so 1px ink outline sits on row 83 = ground_y - 1)
+    s.poly("leg_back_part", [(-3, 0), (3, 0), (3, 15), (-3, 15)], armor, bone="leg_back", order=3, outline=ink_out, shade=shade_1)
+    s.poly("boot_back", [(-4, -2), (5, -2), (6, 3), (-4, 3)], leather, bone="foot_back", order=4, outline=ink_out, shade=shade_1)
 
     # Shield (back arm)
     s.poly("shield", [(-6, -6), (5, -6), (6, 6), (0, 12), (-6, 6)], armor, bone="arm_back", order=5, outline=ink_out, shade=shade_1)
@@ -112,8 +112,8 @@ def build_pixel_knight() -> bs.Sprite:
     s.poly("tabard", [(-4, 10), (4, 10), (5, 19), (-5, 19)], cape, bone="torso", order=9, outline=ink_out, shade=shade_1)
 
     # Front leg & boot
-    s.poly("leg_front_part", [(-3, 0), (3, 0), (3, 14), (-3, 14)], armor, bone="leg_front", order=10, outline=ink_out, shade=shade_1)
-    s.poly("boot_front", [(-4, -2), (5, -2), (6, 4), (-4, 4)], leather, bone="foot_front", order=11, outline=ink_out, shade=shade_1)
+    s.poly("leg_front_part", [(-3, 0), (3, 0), (3, 15), (-3, 15)], armor, bone="leg_front", order=10, outline=ink_out, shade=shade_1)
+    s.poly("boot_front", [(-4, -2), (5, -2), (6, 3), (-4, 3)], leather, bone="foot_front", order=11, outline=ink_out, shade=shade_1)
 
     # Helmet & visor & stamp eyes
     s.ellipse("helmet", (0, -2), (9, 9), armor, bone="head", order=12, outline=ink_out, shade=shade_1)
@@ -121,7 +121,7 @@ def build_pixel_knight() -> bs.Sprite:
     s.poly("visor_slit", [(-1, -4), (8, -4), (8, 1), (-1, 1)], leather, bone="head", order=14)
     eyes_open = ["E.E", "E.E"]
     eyes_blink = ["...", "I.I"]
-    s.stamp("eyes", (1, -3), eyes_open, legend={"E": "eye", "I": "ink"}, bone="head", order=15)
+    s.stamp("eyes", (1, -3), eyes_open, legend={"E": "eye", "I": "ink"}, bone="head", order=15, upright=True)
 
     # Front arm & pauldron
     s.ellipse("pauldron", (0, -2), (5, 5), gold, bone="arm_front", order=16, outline=ink_out, shade=shade_1)
@@ -184,22 +184,24 @@ def build_pixel_knight() -> bs.Sprite:
             "foot_front": (69.0, 80.0, 0.0),
             "arm_back": (58.0, 47.0 + bob, 0.0),
             "arm_front": (71.0, 46.0 + bob, -4.0 + 2.0 * math.sin(2.0 * math.pi * ph)),
-            "sword": (76.0, 53.0 + bob, sw_rot),
+            "sword": (77.0, 54.5 + bob, sw_rot),
         }
         overrides = [
             {"part": "cape", "shape": make_cape_poly(idle_cape[i])},
             {"part": "plume", "shape": make_plume_poly(idle_plume[i])},
         ]
         if i == 4:
-            overrides.append({"part": "eyes", "shape": bs.shape_stamp((1, -3), eyes_blink, {"E": "eye", "I": "ink"})})
+            overrides.append(
+                bs.part_override("eyes", shape=bs.shape_stamp((1, -3), eyes_blink, {"E": "eye", "I": "ink"}, upright=True))
+            )
         idle.frame(
             duration_ms=130,
             bones=bones,
             overrides=overrides,
-            boxes=[{"tag": "hurt", "x": 55, "y": 30 + bob, "w": 18, "h": 52}],
+            boxes=[bs.box("hurt", 55, 30 + bob, 18, 52)],
         )
-    idle.contact("foot_front_sole", 0, n_idle - 1, 84.0)
-    idle.contact("foot_back_sole", 0, n_idle - 1, 84.0)
+    idle.contact("foot_front_sole", 0, n_idle - 1, 84.0, part="boot_front")
+    idle.contact("foot_back_sole", 0, n_idle - 1, 84.0, part="boot_back")
 
     # --- Clip 2: walk (8 frames, looping, travel_px=32, grounded contacts) ---
     n_walk = 8
@@ -276,8 +278,8 @@ def build_pixel_knight() -> bs.Sprite:
             boxes=[{"tag": "hurt", "x": 55, "y": 29 + bob, "w": 18, "h": 53}],
             events=evs,
         )
-    walk.contact("foot_front_sole", 0, 3, 84.0)
-    walk.contact("foot_back_sole", 4, 7, 84.0)
+    walk.contact("foot_front_sole", 0, 3, 84.0, part="boot_front")
+    walk.contact("foot_back_sole", 4, 7, 84.0, part="boot_back")
 
     # --- Clip 3: attack (6 frames, non-looping, lunge + rotated sword + crescent slash + active hitboxes) ---
     atk_specs = [
@@ -308,8 +310,8 @@ def build_pixel_knight() -> bs.Sprite:
             "root": (64.0 + lx, 62.0 + by, 0.0),
             "torso": (64.0 + lx, 54.0 + by, trot),
             "head": (66.0 + lx, 36.0 + by, trot * 0.5),
-            "leg_back": (58.0 + lx * 0.5, 66.0 + by, 14.0 if lx > 0 else -4.0),
-            "leg_front": (70.0 + lx, 66.0 + by, -14.0 if lx > 0 else 4.0),
+            "leg_back": (58.0 + lx * 0.5, 65.0 + by, 14.0 if lx > 0 else -4.0),
+            "leg_front": (69.0 + lx, 65.0 + by, -14.0 if lx > 0 else 4.0),
             "foot_back": (56.0, 80.0, 0.0),
             "foot_front": (72.0 + max(0.0, lx * 0.8), 80.0, 0.0),
             "arm_back": (57.0 + lx * 0.8, 47.0 + by, -15.0 if lx > 0 else 10.0),
@@ -343,5 +345,5 @@ if __name__ == "__main__":
     out_dir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("target/pixel_knight_out")
     out_dir.mkdir(parents=True, exist_ok=True)
     knight.save(out_dir / "pixel_knight.sprite.json")
-    rep = knight.build(out_dir, overlays=True, audit=True)
+    rep = knight.build(out_dir, sheet_layout="dual", audit=True)
     print(rep)

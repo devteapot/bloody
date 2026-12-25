@@ -1,16 +1,18 @@
 """Python 3 authoring SDK for Bloody's 2D Sprite Author (`bloody.sprite/1`).
 
 Builds canonical `bloody.sprite/1` JSON documents matching `pkg/sprite_author/document.blood`,
-provides plain-Python 2D animation and geometry helpers (2-bone IK, heel/toe foot roll,
-periodic damped spring chains, Catmull-Rom spline flattening, parametric vertex warps),
-invokes the CPU-only `sprite_author_native` CLI for validation, rendering, auditing, packing,
-and building, and pushes live documents over loopback TCP to `sprite_author_native serve`.
+provides plain-Python 2D animation and geometry helpers (2-bone IK, FK solver, heel/toe foot
+roll, periodic and non-looping damped spring chains, 1D scalar springs, Catmull-Rom spline
+flattening, parametric vertex warps), invokes the CPU-only `sprite_author_native` CLI for
+validation, rendering, auditing, packing, and building, and pushes live documents over loopback
+TCP to `sprite_author_native serve`.
 
 Runs purely on the Python 3 standard library.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import math
 import os
@@ -19,10 +21,47 @@ import shutil
 import socket
 import subprocess
 import tempfile
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Mapping, Sequence, overload
 
 
 SCHEMA = "bloody.sprite/1"
+
+_PRE_AUDIT_STAGES = frozenset({"usage", "io", "parse", "validate", "cli"})
+
+
+class SpriteError(RuntimeError):
+    """Structured error raised when `sprite_author_native` fails a command or validation."""
+
+    def __init__(
+        self,
+        report: dict[str, Any],
+        stage: str | None = None,
+        message: str | None = None,
+    ) -> None:
+        self.report: dict[str, Any] = dict(report)
+        self.stage: str = str(stage if stage is not None else report.get("stage") or "cli")
+        if message is None:
+            errs = report.get("errors")
+            if isinstance(errs, list) and errs:
+                parts: list[str] = []
+                for item in errs:
+                    if isinstance(item, dict):
+                        chk = item.get("check", "")
+                        msg = item.get("message") or item.get("detail") or json.dumps(item)
+                        parts.append(f"[{chk}] {msg}" if chk else str(msg))
+                    else:
+                        parts.append(str(item))
+                detail = "; ".join(parts)
+            elif report.get("stderr"):
+                detail = str(report["stderr"])
+            elif report.get("raw"):
+                detail = str(report["raw"])
+            elif report.get("audit_passed") is False:
+                detail = "audit failed"
+            else:
+                detail = json.dumps(report)
+            message = f"sprite_author {self.stage} failed: {detail}"
+        super().__init__(message)
 
 
 def resolve_binary(bin_path: str | os.PathLike[str] | None = None) -> Path:
@@ -49,9 +88,43 @@ def resolve_binary(bin_path: str | os.PathLike[str] | None = None) -> Path:
     )
 
 
+def _parse_cli_output(subcmd: str, proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+    text = proc.stdout.strip()
+    if text.startswith("{"):
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                if proc.returncode != 0 and "ok" not in parsed and "passed" not in parsed:
+                    parsed.setdefault("ok", False)
+                return parsed
+        except json.JSONDecodeError:
+            pass
+    err_text = (
+        proc.stderr.strip()
+        or text
+        or f"sprite_author_native {subcmd} exited with status {proc.returncode}"
+    )
+    return {
+        "ok": False,
+        "stage": "cli",
+        "errors": [err_text],
+    }
+
+
 # ---------------------------------------------------------------------------
-# Plain-Python 2D animation & geometry helpers
+# Plain-Python 2D animation and geometry helpers
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class IkResult:
+    """Result of a 2-bone 2D IK solve in canvas coordinates (+X right, +Y down)."""
+
+    joint: tuple[float, float]
+    end: tuple[float, float]
+    upper_deg: float
+    lower_deg: float
+    reached: bool
 
 
 def solve_2bone_ik(
@@ -60,34 +133,189 @@ def solve_2bone_ik(
     l1: float,
     l2: float,
     bend_sign: float = 1.0,
-) -> tuple[tuple[float, float], tuple[float, float], float, float]:
+) -> IkResult:
     """Solves 2-bone 2D IK in canvas coordinates (+X right, +Y down).
 
-    Returns `(mid_xy, end_xy, upper_deg, lower_deg)` where angles are world rotations in degrees
-    measured from +X toward +Y.
+    Angles are world rotations in degrees measured clockwise from +X toward +Y.
+
+    `bend_sign` selects which side of the `root -> target` ray the middle joint bends toward
+    in Y-down screen coordinates (for a character facing right):
+      - `bend_sign = +1.0`: bends counter-clockwise from `root -> target`. For a downward limb
+        (hip to ankle), the knee bends right (forward). For a rightward limb (shoulder to hand),
+        the elbow bends up.
+      - `bend_sign = -1.0`: bends clockwise from `root -> target`. For a downward limb, the
+        joint bends left (backward). For a rightward limb, the elbow bends down.
+
+    `IkResult.reached` is `True` when `target` lies within `[|l1 - l2|, l1 + l2]` (within
+    `1e-4`), and `False` when the end effector had to be clamped.
     """
     rx, ry = float(root[0]), float(root[1])
     tx, ty = float(target[0]), float(target[1])
+    len1, len2 = float(l1), float(l2)
     dx = tx - rx
     dy = ty - ry
     dist = math.hypot(dx, dy)
-    min_d = abs(l1 - l2) + 1e-4
-    max_d = l1 + l2 - 1e-4
-    clamped = max(min_d, min(max_d, dist))
+    min_reach = abs(len1 - len2)
+    max_reach = len1 + len2
+    eps = 1e-4
+    reached = (min_reach - eps) <= dist <= (max_reach + eps)
+    clamped = max(min_reach, min(max_reach, dist))
+
     base_ang = math.atan2(dy, dx) if dist > 1e-6 else math.pi * 0.5
-    cos_a = (l1 * l1 + clamped * clamped - l2 * l2) / (2.0 * l1 * clamped)
-    cos_a = max(-1.0, min(1.0, cos_a))
-    ang1 = base_ang - bend_sign * math.acos(cos_a)
-    mx = rx + math.cos(ang1) * l1
-    my = ry + math.sin(ang1) * l1
-    if dist > 1e-6:
-        ex = rx + (dx / dist) * clamped
-        ey = ry + (dy / dist) * clamped
+    if clamped < 1e-6:
+        # Degenerate zero-distance fold when l1 == l2 and target == root.
+        ang1 = base_ang - bend_sign * (math.pi * 0.5)
+        mx = rx + math.cos(ang1) * len1
+        my = ry + math.sin(ang1) * len1
+        ex, ey = rx, ry
+        ang2 = math.atan2(ey - my, ex - mx)
     else:
-        ex = mx + l2
-        ey = my
-    ang2 = math.atan2(ey - my, ex - mx)
-    return (mx, my), (ex, ey), math.degrees(ang1), math.degrees(ang2)
+        denom = 2.0 * len1 * clamped
+        cos_a = (len1 * len1 + clamped * clamped - len2 * len2) / denom if denom > 1e-12 else 1.0
+        cos_a = max(-1.0, min(1.0, cos_a))
+        ang1 = base_ang - bend_sign * math.acos(cos_a)
+        mx = rx + math.cos(ang1) * len1
+        my = ry + math.sin(ang1) * len1
+        if dist > 1e-6:
+            ex = rx + (dx / dist) * clamped
+            ey = ry + (dy / dist) * clamped
+        else:
+            ex = rx + math.cos(base_ang) * clamped
+            ey = ry + math.sin(base_ang) * clamped
+        ang2 = math.atan2(ey - my, ex - mx)
+
+    return IkResult(
+        joint=(mx, my),
+        end=(ex, ey),
+        upper_deg=math.degrees(ang1),
+        lower_deg=math.degrees(ang2),
+        reached=reached,
+    )
+
+
+def solve_fk(
+    bones: Sprite | Sequence[Mapping[str, Any]],
+    local_poses: Mapping[str, tuple[float, float, float]] | None = None,
+    pinned_world: Mapping[str, tuple[float, float, float]] | None = None,
+) -> dict[str, tuple[float, float, float]]:
+    """Computes world-space `(x, y, rot_deg)` poses for every bone in a skeleton hierarchy.
+
+    Each bone definition carries its rest world pose (`x`, `y`, `rot_deg`), optional `parent`,
+    and identifier (`id` or `name`). The rest local offset and rest local rotation of each
+    child are derived from its parent's rest world pose.
+
+    `local_poses[bone_name] = (dx, dy, drot_deg)` adds a local translation and rotation delta
+    in parent-local space (or world space for root bones) on top of the rest pose.
+
+    `pinned_world[bone_name] = (x, y, rot_deg)` overrides the FK pose of that bone directly in
+    world space; children of a pinned bone inherit from its pinned world pose.
+
+    Returns a dict containing every bone name mapped to `(x, y, rot_deg)` in world space.
+    """
+    bone_list: Sequence[Mapping[str, Any]] = bones._bones if isinstance(bones, Sprite) else bones
+    by_name: dict[str, tuple[str, float, float, float]] = {}
+    order: list[str] = []
+    for raw in bone_list:
+        bname = str(raw.get("id") or raw.get("name") or "")
+        if not bname:
+            raise ValueError("bone definition missing 'id' or 'name'")
+        if bname in by_name:
+            raise ValueError(f"duplicate bone '{bname}'")
+        parent = str(raw.get("parent") or "")
+        rx = float(raw.get("x", 0.0))
+        ry = float(raw.get("y", 0.0))
+        rrot = float(raw.get("rot_deg", 0.0))
+        by_name[bname] = (parent, rx, ry, rrot)
+        order.append(bname)
+
+    locals_map = local_poses or {}
+    pinned_map = pinned_world or {}
+    for k in locals_map:
+        if k not in by_name:
+            raise ValueError(f"unknown bone '{k}' in local_poses")
+    for k in pinned_map:
+        if k not in by_name:
+            raise ValueError(f"unknown bone '{k}' in pinned_world")
+
+    solved: dict[str, tuple[float, float, float]] = {}
+    visiting: set[str] = set()
+
+    def resolve(bname: str) -> tuple[float, float, float]:
+        if bname in solved:
+            return solved[bname]
+        if bname in visiting:
+            raise ValueError(f"cycle detected in bone hierarchy at '{bname}'")
+        visiting.add(bname)
+        if bname in pinned_map:
+            p = pinned_map[bname]
+            pose = (float(p[0]), float(p[1]), float(p[2]))
+            visiting.remove(bname)
+            solved[bname] = pose
+            return pose
+
+        parent, rx, ry, rrot = by_name[bname]
+        dx, dy, drot = locals_map.get(bname, (0.0, 0.0, 0.0))
+        dx_f, dy_f, drot_f = float(dx), float(dy), float(drot)
+
+        if not parent:
+            pose = (rx + dx_f, ry + dy_f, rrot + drot_f)
+        else:
+            if parent not in by_name:
+                raise ValueError(f"bone '{bname}' references unknown parent '{parent}'")
+            _, prx, pry, prrot = by_name[parent]
+            px, py, prot = resolve(parent)
+
+            # Rest offset of child expressed in parent's rest local frame.
+            ox = rx - prx
+            oy = ry - pry
+            rad0 = math.radians(-prrot)
+            c0, s0 = math.cos(rad0), math.sin(rad0)
+            lx = ox * c0 - oy * s0 + dx_f
+            ly = ox * s0 + oy * c0 + dy_f
+            lrot = (rrot - prrot) + drot_f
+
+            # Transform local pose into world space using parent's solved pose.
+            rad = math.radians(prot)
+            c, s = math.cos(rad), math.sin(rad)
+            wx = px + lx * c - ly * s
+            wy = py + lx * s + ly * c
+            wrot = prot + lrot
+            pose = (wx, wy, wrot)
+
+        visiting.remove(bname)
+        solved[bname] = pose
+        return pose
+
+    for bname in order:
+        resolve(bname)
+
+    return {bname: solved[bname] for bname in order}
+
+
+def _foot_local_to_world(
+    ankle: tuple[float, float],
+    pitch_deg: float,
+    lx: float,
+    ly: float,
+) -> tuple[float, float]:
+    rad = math.radians(pitch_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return (ankle[0] + lx * c - ly * s, ankle[1] + lx * s + ly * c)
+
+
+def _ankle_from_contact(
+    contact_xy: tuple[float, float],
+    pitch_deg: float,
+    contact_lx: float,
+    contact_ly: float,
+) -> tuple[float, float]:
+    # contact = ankle + R(pitch) * (contact_lx, contact_ly)
+    rad = math.radians(pitch_deg)
+    c, s = math.cos(rad), math.sin(rad)
+    return (
+        contact_xy[0] - (contact_lx * c - contact_ly * s),
+        contact_xy[1] - (contact_lx * s + contact_ly * c),
+    )
 
 
 def foot_roll_pose(
@@ -101,31 +329,36 @@ def foot_roll_pose(
     ankle_height: float,
     stance_end: float = 0.5,
 ) -> dict[str, Any]:
-    """Computes a foot-roll ankle, heel, and toe pose over normalized phase `p in [0, 1)`.
+    """Computes a rigid heel-strike, flat-stance, toe-off, and swing foot pose over `phase in [0, 1)`.
+
+    In the foot bone's local frame (origin at ankle, +X right, +Y down), the heel socket sits at
+    `(-heel_offset, +ankle_height)` and the toe socket sits at `(+toe_offset, +ankle_height)`.
+    Both `heel` and `toe` are exact rigid transforms of `(ankle, pitch_deg)` across the entire cycle.
 
     During stance (`phase <= stance_end`):
-      - `0.00..0.15`: heel strike planted on `ground_y` while toe lowers.
-      - `0.15..0.38`: flat foot planted on `ground_y` moving backward at exact `-travel_px` speed.
-      - `0.38..0.50`: toe-off with toe planted on `ground_y` while heel lifts.
+      - Stance is centered on `center_x` (`start_x = center_x + travel_px * stance_end * 0.5`).
+      - The planted contact point (`heel`, both, or `toe`) stays at `y == ground_y` and moves
+        backward at exact `-travel_px` per cycle with zero slip.
     During swing (`phase > stance_end`):
-      - foot arcs smoothly forward above `ground_y` back to heel-strike position.
+      - The ankle interpolates smoothly from toe-off to heel-strike with vertical arc `lift_px`,
+        and both `heel[1] <= ground_y` and `toe[1] <= ground_y` hold strictly.
     """
     p = phase % 1.0
-    # Half-stride travel during stance matches travel_px * phase exactly so planted sockets never slide!
-    start_x = center_x + travel_px * 0.25
+    heel_strike_deg = -16.0
+    toe_off_deg = 22.0
+    start_x = center_x + travel_px * stance_end * 0.5
+    end_x = start_x - travel_px * stance_end
+
     if p <= stance_end:
-        # Backward progression at exact world-travel rate `-travel_px * p`
         stance_x = start_x - travel_px * p
         heel_phase = stance_end * 0.28
         toe_phase = stance_end * 0.72
         if p < heel_phase:
             u = p / max(heel_phase, 1e-6)
-            pitch_deg = -16.0 * (1.0 - u)
+            pitch_deg = heel_strike_deg * (1.0 - u)
             heel = (stance_x - heel_offset, ground_y)
-            rad = math.radians(pitch_deg)
-            span = heel_offset + toe_offset
-            toe = (heel[0] + math.cos(rad) * span, heel[1] + math.sin(rad) * span)
-            ankle = (heel[0] + heel_offset * math.cos(rad), heel[1] + heel_offset * math.sin(rad) - ankle_height)
+            ankle = _ankle_from_contact(heel, pitch_deg, -heel_offset, ankle_height)
+            toe = _foot_local_to_world(ankle, pitch_deg, toe_offset, ankle_height)
             contact = "heel"
         elif p <= toe_phase:
             pitch_deg = 0.0
@@ -135,24 +368,28 @@ def foot_roll_pose(
             contact = "both"
         else:
             u = (p - toe_phase) / max(stance_end - toe_phase, 1e-6)
-            pitch_deg = 22.0 * u
+            pitch_deg = toe_off_deg * u
             toe = (stance_x + toe_offset, ground_y)
-            rad = math.radians(pitch_deg)
-            span = heel_offset + toe_offset
-            heel = (toe[0] - math.cos(rad) * span, toe[1] - math.sin(rad) * span)
-            ankle = (toe[0] - toe_offset * math.cos(rad), toe[1] - toe_offset * math.sin(rad) - ankle_height)
+            ankle = _ankle_from_contact(toe, pitch_deg, toe_offset, ankle_height)
+            heel = _foot_local_to_world(ankle, pitch_deg, -heel_offset, ankle_height)
             contact = "toe"
     else:
         u = (p - stance_end) / max(1.0 - stance_end, 1e-6)
         s = 0.5 - 0.5 * math.cos(math.pi * u)
-        end_x = start_x - travel_px * stance_end
-        cx = end_x + (start_x - end_x) * s
-        arc_y = ground_y - lift_px * math.sin(math.pi * u)
-        pitch_deg = 22.0 * (1.0 - u) - 16.0 * u
-        rad = math.radians(pitch_deg)
-        ankle = (cx, arc_y - ankle_height)
-        heel = (cx - heel_offset * math.cos(rad), arc_y - heel_offset * math.sin(rad))
-        toe = (cx + toe_offset * math.cos(rad), arc_y + toe_offset * math.sin(rad))
+        ankle_toe_off = _ankle_from_contact((end_x + toe_offset, ground_y), toe_off_deg, toe_offset, ankle_height)
+        ankle_heel_strike = _ankle_from_contact((start_x - heel_offset, ground_y), heel_strike_deg, -heel_offset, ankle_height)
+        ax = ankle_toe_off[0] + (ankle_heel_strike[0] - ankle_toe_off[0]) * s
+        ay = ankle_toe_off[1] + (ankle_heel_strike[1] - ankle_toe_off[1]) * s - lift_px * math.sin(math.pi * u)
+        pitch_deg = toe_off_deg * (1.0 - s) + heel_strike_deg * s
+        ankle = (ax, ay)
+        heel = _foot_local_to_world(ankle, pitch_deg, -heel_offset, ankle_height)
+        toe = _foot_local_to_world(ankle, pitch_deg, toe_offset, ankle_height)
+        # Enforce strict non-penetration even for very small lift_px.
+        excess = max(heel[1], toe[1]) - ground_y
+        if excess > 0.0:
+            ankle = (ankle[0], ankle[1] - excess)
+            heel = (heel[0], heel[1] - excess)
+            toe = (toe[0], toe[1] - excess)
         contact = "none"
 
     return {
@@ -164,93 +401,334 @@ def foot_roll_pose(
     }
 
 
+def _step_spring_chain(
+    pos: list[tuple[float, float]],
+    vel: list[tuple[float, float]],
+    lengths: Sequence[float],
+    dx0: float,
+    dy0: float,
+    stiffness: float,
+    damping: float,
+    gx: float,
+    gy: float,
+    wx: float,
+    wy: float,
+    h: float,
+) -> None:
+    inv_h = 1.0 / max(h, 1e-6)
+    for i in range(1, len(lengths) + 1):
+        old_x, old_y = pos[i]
+        vx, vy = vel[i]
+        tx = pos[i - 1][0] + dx0 * lengths[i - 1]
+        ty = pos[i - 1][1] + dy0 * lengths[i - 1]
+        fx = stiffness * (tx - old_x) - damping * vx + gx + wx
+        fy = stiffness * (ty - old_y) - damping * vy + gy + wy
+        vx += fx * h
+        vy += fy * h
+        px = old_x + vx * h
+        py = old_y + vy * h
+        rx = px - pos[i - 1][0]
+        ry = py - pos[i - 1][1]
+        rlen = math.hypot(rx, ry) or 1e-6
+        nx = pos[i - 1][0] + (rx / rlen) * lengths[i - 1]
+        ny = pos[i - 1][1] + (ry / rlen) * lengths[i - 1]
+        pos[i] = (nx, ny)
+        vel[i] = ((nx - old_x) * inv_h, (ny - old_y) * inv_h)
+
+
 def periodic_spring_chain(
     anchor_fn: Callable[[float], tuple[float, float]],
     lengths: Sequence[float],
     n_frames: int,
     dt: float = 0.08,
-    stiffness: float = 28.0,
-    damping: float = 7.5,
+    stiffness: float = 8.0,
+    damping: float = 2.5,
     gravity: tuple[float, float] = (-90.0, 220.0),
     wind_fn: Callable[[float], tuple[float, float]] | None = None,
-    warmup_cycles: int = 6,
+    warmup_cycles: int = 8,
     substeps: int = 6,
 ) -> list[list[tuple[float, float]]]:
     """Integrates a damped spring chain over `warmup_cycles` full periods so the returned
     `n_frames` poses wrap smoothly from frame `n_frames - 1` back to frame `0`.
     """
-    m = len(lengths)
     ax0, ay0 = anchor_fn(0.0)
-    gx, gy = gravity
-    glen = math.hypot(gx, gy) or 1.0
-    dx0, dy0 = gx / glen, gy / glen
-    pos = [(ax0, ay0)]
+    gx, gy = float(gravity[0]), float(gravity[1])
+    glen = math.hypot(gx, gy)
+    dx0, dy0 = (gx / glen, gy / glen) if glen > 1e-6 else (0.0, 1.0)
+    pos = [(float(ax0), float(ay0))]
     vel = [(0.0, 0.0)]
     for length in lengths:
         px, py = pos[-1]
-        pos.append((px + dx0 * length, py + dy0 * length))
+        pos.append((px + dx0 * float(length), py + dy0 * float(length)))
         vel.append((0.0, 0.0))
 
-    total_steps = (warmup_cycles + 1) * n_frames * substeps
-    h = dt / float(substeps)
+    substeps_i = max(1, int(substeps))
+    total_steps = (warmup_cycles + 1) * n_frames * substeps_i
+    h = float(dt) / float(substeps_i)
     recorded: list[list[tuple[float, float]]] = []
-    record_start = warmup_cycles * n_frames * substeps
+    record_start = warmup_cycles * n_frames * substeps_i
 
     for step in range(total_steps):
-        frame_pos = step / float(substeps)
+        frame_pos = step / float(substeps_i)
         phase = (frame_pos % float(n_frames)) / float(n_frames)
-        pos[0] = anchor_fn(phase)
+        ax, ay = anchor_fn(phase)
+        pos[0] = (float(ax), float(ay))
         vel[0] = (0.0, 0.0)
         wx, wy = wind_fn(phase) if wind_fn is not None else (0.0, 0.0)
-
-        for i in range(1, m + 1):
-            px, py = pos[i]
-            vx, vy = vel[i]
-            # Target rests along gravity direction from parent
-            tx = pos[i - 1][0] + dx0 * lengths[i - 1]
-            ty = pos[i - 1][1] + dy0 * lengths[i - 1]
-            fx = stiffness * (tx - px) - damping * vx + gx + wx
-            fy = stiffness * (ty - py) - damping * vy + gy + wy
-            vx += fx * h
-            vy += fy * h
-            px += vx * h
-            py += vy * h
-            # Hard length constraint relative to parent
-            rx = px - pos[i - 1][0]
-            ry = py - pos[i - 1][1]
-            rlen = math.hypot(rx, ry) or 1e-6
-            nx = pos[i - 1][0] + (rx / rlen) * lengths[i - 1]
-            ny = pos[i - 1][1] + (ry / rlen) * lengths[i - 1]
-            # Adjust velocity slightly for constraint projection
-            vx += (nx - px) / max(h, 1e-4) * 0.25
-            vy += (ny - py) / max(h, 1e-4) * 0.25
-            pos[i] = (nx, ny)
-            vel[i] = (vx, vy)
-
-        if step >= record_start and (step - record_start) % substeps == 0:
+        _step_spring_chain(pos, vel, lengths, dx0, dy0, stiffness, damping, gx, gy, float(wx), float(wy), h)
+        if step >= record_start and (step - record_start) % substeps_i == 0:
             recorded.append(list(pos))
 
     return recorded[:n_frames]
 
 
+def damped_spring_chain(
+    anchors: Sequence[tuple[float, float]],
+    lengths: Sequence[float],
+    dt: float | Sequence[float] = 0.08,
+    stiffness: float = 8.0,
+    damping: float = 2.5,
+    gravity: tuple[float, float] = (-90.0, 220.0),
+    wind: tuple[float, float] | Sequence[tuple[float, float]] | Callable[[int], tuple[float, float]] | None = None,
+    initial_pose: Sequence[tuple[float, float]] | None = None,
+    initial_vel: Sequence[tuple[float, float]] | None = None,
+    substeps: int = 6,
+) -> list[list[tuple[float, float]]]:
+    """Forward-integrates a damped spring chain across non-looping frames.
+
+    Starts frame 0 from `initial_pose` if provided, or from the gravity-aligned rest pose
+    hanging from `anchors[0]`. For each subsequent frame, interpolates the anchor across
+    `substeps` substeps and steps the spring chain forward.
+    """
+    n_frames = len(anchors)
+    if n_frames == 0:
+        return []
+    m = len(lengths)
+    gx, gy = float(gravity[0]), float(gravity[1])
+    glen = math.hypot(gx, gy)
+    dx0, dy0 = (gx / glen, gy / glen) if glen > 1e-6 else (0.0, 1.0)
+
+    ax0, ay0 = float(anchors[0][0]), float(anchors[0][1])
+    if initial_pose is not None:
+        if len(initial_pose) != m + 1:
+            raise ValueError(f"initial_pose must have {m + 1} points, got {len(initial_pose)}")
+        pos = [(float(p[0]), float(p[1])) for p in initial_pose]
+        pos[0] = (ax0, ay0)
+    else:
+        pos = [(ax0, ay0)]
+        for length in lengths:
+            px, py = pos[-1]
+            pos.append((px + dx0 * float(length), py + dy0 * float(length)))
+
+    if initial_vel is not None:
+        if len(initial_vel) != m + 1:
+            raise ValueError(f"initial_vel must have {m + 1} vectors, got {len(initial_vel)}")
+        vel = [(float(v[0]), float(v[1])) for v in initial_vel]
+    else:
+        vel = [(0.0, 0.0)] * (m + 1)
+
+    def _wind_at(fi: int) -> tuple[float, float]:
+        if wind is None:
+            return (0.0, 0.0)
+        if callable(wind):
+            w = wind(fi)
+            return (float(w[0]), float(w[1]))
+        if (
+            len(wind) == 2
+            and isinstance(wind[0], (int, float))
+            and isinstance(wind[1], (int, float))
+        ):
+            return (float(wind[0]), float(wind[1]))
+        w = wind[min(fi, len(wind) - 1)]
+        return (float(w[0]), float(w[1]))
+
+    substeps_i = max(1, int(substeps))
+    recorded: list[list[tuple[float, float]]] = [list(pos)]
+    dt_is_seq = isinstance(dt, Sequence)
+
+    for fi in range(1, n_frames):
+        frame_dt = float(dt[min(fi - 1, len(dt) - 1)]) if dt_is_seq else float(dt)
+        h = frame_dt / float(substeps_i)
+        prev_ax, prev_ay = float(anchors[fi - 1][0]), float(anchors[fi - 1][1])
+        next_ax, next_ay = float(anchors[fi][0]), float(anchors[fi][1])
+        wx, wy = _wind_at(fi)
+        for sub in range(1, substeps_i + 1):
+            frac = sub / float(substeps_i)
+            pos[0] = (prev_ax + (next_ax - prev_ax) * frac, prev_ay + (next_ay - prev_ay) * frac)
+            vel[0] = (0.0, 0.0)
+            _step_spring_chain(pos, vel, lengths, dx0, dy0, stiffness, damping, gx, gy, wx, wy, h)
+        recorded.append(list(pos))
+
+    return recorded
+
+
+def scalar_spring(
+    targets: Sequence[float] | Callable[[float], float],
+    n_frames: int | None = None,
+    dt: float = 0.08,
+    stiffness: float = 24.0,
+    damping: float = 4.5,
+    loop: bool = False,
+    initial_value: float | None = None,
+    initial_vel: float = 0.0,
+    warmup_cycles: int = 8,
+    substeps: int = 6,
+) -> list[float]:
+    """Integrates a 1D damped spring following `targets` for secondary motion (bobs, squash lag).
+
+    `targets` may be a sequence of per-frame target values or a callable `fn(phase)` taking
+    normalized phase in `[0, 1)` (requiring `n_frames`). Set `loop=True` to warm up over
+    `warmup_cycles` periods so frame `n_frames - 1` wraps smoothly back to frame `0`.
+    """
+    is_callable = callable(targets)
+    if is_callable:
+        if n_frames is None or n_frames <= 0:
+            raise ValueError("n_frames must be a positive int when targets is callable")
+        count = int(n_frames)
+        seq: list[float] = []
+    else:
+        seq = [float(v) for v in targets]
+        count = len(seq) if n_frames is None else int(n_frames)
+        if count == 0:
+            return []
+        if not seq:
+            raise ValueError("targets sequence must not be empty")
+
+    substeps_i = max(1, int(substeps))
+    h = float(dt) / float(substeps_i)
+
+    def _target_periodic(frame_pos: float) -> float:
+        if is_callable:
+            phase = (frame_pos % float(count)) / float(count)
+            return float(targets(phase))
+        pos_mod = frame_pos % float(count)
+        i0 = int(math.floor(pos_mod)) % len(seq)
+        i1 = (i0 + 1) % len(seq)
+        frac = pos_mod - math.floor(pos_mod)
+        return seq[i0] * (1.0 - frac) + seq[i1] * frac
+
+    if loop:
+        x = float(initial_value) if initial_value is not None else _target_periodic(0.0)
+        v = float(initial_vel)
+        total_steps = (warmup_cycles + 1) * count * substeps_i
+        record_start = warmup_cycles * count * substeps_i
+        recorded: list[float] = []
+        for step in range(total_steps):
+            tgt = _target_periodic(step / float(substeps_i))
+            a = stiffness * (tgt - x) - damping * v
+            v += a * h
+            x += v * h
+            if step >= record_start and (step - record_start) % substeps_i == 0:
+                recorded.append(x)
+        return recorded[:count]
+
+    t0 = float(targets(0.0)) if is_callable else seq[0]
+    x = float(initial_value) if initial_value is not None else t0
+    v = float(initial_vel)
+    recorded = [x]
+    for fi in range(1, count):
+        if is_callable:
+            p_prev = (fi - 1) / float(count)
+            p_next = fi / float(count)
+            for sub in range(1, substeps_i + 1):
+                frac = sub / float(substeps_i)
+                tgt = float(targets(p_prev + (p_next - p_prev) * frac))
+                a = stiffness * (tgt - x) - damping * v
+                v += a * h
+                x += v * h
+        else:
+            prev_t = seq[min(fi - 1, len(seq) - 1)]
+            next_t = seq[min(fi, len(seq) - 1)]
+            for sub in range(1, substeps_i + 1):
+                frac = sub / float(substeps_i)
+                tgt = prev_t + (next_t - prev_t) * frac
+                a = stiffness * (tgt - x) - damping * v
+                v += a * h
+                x += v * h
+        recorded.append(x)
+    return recorded
+
+
+@overload
 def catmull_rom_flatten(
     points: Sequence[tuple[float, float]],
     samples_per_seg: int = 6,
     closed: bool = False,
-) -> list[tuple[float, float]]:
-    """Flattens a Catmull-Rom spline into a dense polyline/polygon."""
-    pts = [(float(p[0]), float(p[1])) for p in points]
-    n = len(pts)
+) -> list[tuple[float, float]]: ...
+
+
+@overload
+def catmull_rom_flatten(
+    points: Sequence[tuple[float, float, float]],
+    samples_per_seg: int = 6,
+    closed: bool = False,
+) -> list[tuple[float, float, float]]: ...
+
+
+def catmull_rom_flatten(
+    points: Sequence[tuple[float, float]] | Sequence[tuple[float, float, float]],
+    samples_per_seg: int = 6,
+    closed: bool = False,
+) -> list[Any]:
+    """Flattens a Catmull-Rom spline into a dense polyline or stroke point sequence.
+
+    Supports both `(x, y)` 2-tuples and `(x, y, r)` 3-tuples. When 3-tuples are provided,
+    the radius `r` is smoothly interpolated along the spline and clamped to `r >= 0.0`.
+    """
+    n = len(points)
+    if n == 0:
+        return []
+    dim = len(points[0])
+    if dim not in (2, 3):
+        raise ValueError(f"expected 2-tuples (x, y) or 3-tuples (x, y, r), got length {dim}")
+    for idx, p in enumerate(points):
+        if len(p) != dim:
+            raise ValueError(f"inconsistent point tuple length at index {idx}: expected {dim}, got {len(p)}")
+
+    if dim == 2:
+        pts2 = [(float(p[0]), float(p[1])) for p in points]
+        if n < 3:
+            return pts2
+        out2: list[tuple[float, float]] = []
+        segs = n if closed else n - 1
+        count = max(1, int(samples_per_seg))
+        for i in range(segs):
+            p0 = pts2[(i - 1) % n] if closed else pts2[max(0, i - 1)]
+            p1 = pts2[i % n]
+            p2 = pts2[(i + 1) % n]
+            p3 = pts2[(i + 2) % n] if closed else pts2[min(n - 1, i + 2)]
+            for s in range(count):
+                t = s / float(count)
+                t2 = t * t
+                t3 = t2 * t
+                x = 0.5 * (
+                    (2.0 * p1[0])
+                    + (-p0[0] + p2[0]) * t
+                    + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
+                    + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
+                )
+                y = 0.5 * (
+                    (2.0 * p1[1])
+                    + (-p0[1] + p2[1]) * t
+                    + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
+                    + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
+                )
+                out2.append((x, y))
+        if not closed:
+            out2.append(pts2[-1])
+        return out2
+
+    pts3 = [(float(p[0]), float(p[1]), max(0.0, float(p[2]))) for p in points]
     if n < 3:
-        return pts
-    out: list[tuple[float, float]] = []
+        return pts3
+    out3: list[tuple[float, float, float]] = []
     segs = n if closed else n - 1
+    count = max(1, int(samples_per_seg))
     for i in range(segs):
-        p0 = pts[(i - 1) % n] if closed else pts[max(0, i - 1)]
-        p1 = pts[i % n]
-        p2 = pts[(i + 1) % n]
-        p3 = pts[(i + 2) % n] if closed else pts[min(n - 1, i + 2)]
-        count = samples_per_seg
+        p0 = pts3[(i - 1) % n] if closed else pts3[max(0, i - 1)]
+        p1 = pts3[i % n]
+        p2 = pts3[(i + 1) % n]
+        p3 = pts3[(i + 2) % n] if closed else pts3[min(n - 1, i + 2)]
         for s in range(count):
             t = s / float(count)
             t2 = t * t
@@ -267,10 +745,16 @@ def catmull_rom_flatten(
                 + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
                 + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
             )
-            out.append((x, y))
+            r = 0.5 * (
+                (2.0 * p1[2])
+                + (-p0[2] + p2[2]) * t
+                + (2.0 * p0[2] - 5.0 * p1[2] + 4.0 * p2[2] - p3[2]) * t2
+                + (-p0[2] + 3.0 * p1[2] - 3.0 * p2[2] + p3[2]) * t3
+            )
+            out3.append((x, y, max(0.0, r)))
     if not closed:
-        out.append(pts[-1])
-    return out
+        out3.append(pts3[-1])
+    return out3
 
 
 def warp_polygon(
@@ -333,11 +817,14 @@ def crescent_arc(
 
 
 # ---------------------------------------------------------------------------
-# Document builder (`bloody.sprite/1`)
+# Typed schema constructors (`bloody.sprite/1`)
 # ---------------------------------------------------------------------------
 
 
-def _shape_poly(points: Sequence[tuple[float, float]], normal: tuple[float, float] | None = None) -> dict[str, Any]:
+def shape_poly(
+    points: Sequence[tuple[float, float]],
+    normal: tuple[float, float] | None = None,
+) -> dict[str, Any]:
     d: dict[str, Any] = {
         "kind": "poly",
         "points": [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in points],
@@ -347,14 +834,14 @@ def _shape_poly(points: Sequence[tuple[float, float]], normal: tuple[float, floa
     return d
 
 
-def _shape_stroke(points: Sequence[tuple[float, float, float]]) -> dict[str, Any]:
+def shape_stroke(points: Sequence[tuple[float, float, float]]) -> dict[str, Any]:
     return {
         "kind": "stroke",
         "stroke_points": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in points],
     }
 
 
-def _shape_ellipse(
+def shape_ellipse(
     center: tuple[float, float],
     radii: tuple[float, float],
     rot_deg: float = 0.0,
@@ -369,10 +856,11 @@ def _shape_ellipse(
     }
 
 
-def _shape_stamp(
+def shape_stamp(
     at: tuple[float, float],
     rows: Sequence[str],
     legend: dict[str, str] | None = None,
+    upright: bool = False,
 ) -> dict[str, Any]:
     d: dict[str, Any] = {
         "kind": "stamp",
@@ -382,13 +870,85 @@ def _shape_stamp(
     }
     if legend:
         d["legend"] = dict(legend)
+    if upright:
+        d["upright"] = True
     return d
 
 
-shape_poly = _shape_poly
-shape_stroke = _shape_stroke
-shape_ellipse = _shape_ellipse
-shape_stamp = _shape_stamp
+def outline(
+    width: float,
+    color: str = "",
+    miter_limit: float = 0.0,
+    group: str = "",
+) -> dict[str, Any]:
+    """Constructs a part outline spec matching `OutlineSpec`."""
+    d: dict[str, Any] = {"width": round(float(width), 3)}
+    if color:
+        d["color"] = str(color)
+    if miter_limit > 0.0:
+        d["miter_limit"] = round(float(miter_limit), 3)
+    if group:
+        d["group"] = str(group)
+    return d
+
+
+def shade(lit_depth: float = 0.0, shade_depth: float = 0.0) -> dict[str, Any]:
+    """Constructs a part shading spec matching `ShadeSpec`."""
+    return {
+        "lit_depth": round(float(lit_depth), 3),
+        "shade_depth": round(float(shade_depth), 3),
+    }
+
+
+def part_override(
+    part: str,
+    visible: bool | None = None,
+    order: int | None = None,
+    material: str = "",
+    shape: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Constructs a per-frame part override matching `PartOverride`."""
+    d: dict[str, Any] = {"part": str(part)}
+    if visible is not None:
+        d["visible"] = bool(visible)
+    if order is not None:
+        d["order"] = int(order)
+    if material:
+        d["material"] = str(material)
+    if shape is not None:
+        d["shape"] = dict(shape)
+    return d
+
+
+def box(tag: str, x: float, y: float, w: float, h: float) -> dict[str, Any]:
+    """Constructs a per-frame tagged box (hurtbox, hitbox, pushbox)."""
+    return {
+        "tag": str(tag),
+        "x": round(float(x), 3),
+        "y": round(float(y), 3),
+        "w": round(float(w), 3),
+        "h": round(float(h), 3),
+    }
+
+
+def socket_override(
+    name: str,
+    x: float,
+    y: float,
+    rot_deg: float = 0.0,
+) -> dict[str, Any]:
+    """Constructs a per-frame world-space socket override."""
+    return {
+        "name": str(name),
+        "x": round(float(x), 3),
+        "y": round(float(y), 3),
+        "rot_deg": round(float(rot_deg), 3),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Document builder (`bloody.sprite/1`)
+# ---------------------------------------------------------------------------
 
 
 class ClipBuilder:
@@ -398,7 +958,7 @@ class ClipBuilder:
     def frame(
         self,
         duration_ms: int = 100,
-        bones: dict[str, tuple[float, float, float]] | Sequence[dict[str, Any]] | None = None,
+        bones: Mapping[str, tuple[float, float, float]] | Sequence[dict[str, Any]] | None = None,
         overrides: Sequence[dict[str, Any]] | None = None,
         boxes: Sequence[dict[str, Any]] | None = None,
         sockets: Sequence[dict[str, Any]] | None = None,
@@ -406,7 +966,7 @@ class ClipBuilder:
     ) -> "ClipBuilder":
         fr: dict[str, Any] = {"duration_ms": int(duration_ms)}
         if bones:
-            if isinstance(bones, dict):
+            if isinstance(bones, Mapping):
                 fr["bones"] = [
                     {
                         "bone": k,
@@ -441,20 +1001,32 @@ class ClipBuilder:
                 }
                 for s in sockets
             ]
-        if events:
-            fr["events"] = [str(e) for e in events]
+        if events is not None:
+            if isinstance(events, str):
+                raise TypeError("events must be a sequence of event names, not a bare str")
+            event_list = [str(e) for e in events]
+            if event_list:
+                fr["events"] = event_list
         self._data["frames"].append(fr)
         return self
 
-    def contact(self, socket: str, start_frame: int, end_frame: int, ground_y: float) -> "ClipBuilder":
-        self._data["contacts"].append(
-            {
-                "socket": str(socket),
-                "start_frame": int(start_frame),
-                "end_frame": int(end_frame),
-                "ground_y": round(float(ground_y), 3),
-            }
-        )
+    def contact(
+        self,
+        socket: str,
+        start_frame: int,
+        end_frame: int,
+        ground_y: float,
+        part: str = "",
+    ) -> "ClipBuilder":
+        entry: dict[str, Any] = {
+            "socket": str(socket),
+            "start_frame": int(start_frame),
+            "end_frame": int(end_frame),
+            "ground_y": round(float(ground_y), 3),
+        }
+        if part:
+            entry["part"] = str(part)
+        self._data["contacts"].append(entry)
         return self
 
 
@@ -483,6 +1055,11 @@ class Sprite:
         self._parts: list[dict[str, Any]] = []
         self._clips: list[dict[str, Any]] = []
         self._allow: list[dict[str, Any]] = []
+
+    @property
+    def bones(self) -> list[dict[str, Any]]:
+        """Returns shallow copies of the sprite's bone definitions (suitable for `solve_fk`)."""
+        return [dict(b) for b in self._bones]
 
     def palette(self, key: str, hex_color: str) -> str:
         self._palette[key] = hex_color
@@ -516,14 +1093,12 @@ class Sprite:
         parent: str = "",
         at: tuple[float, float] = (0.0, 0.0),
         rot_deg: float = 0.0,
-        length: float = 0.0,
     ) -> str:
         entry: dict[str, Any] = {
             "id": id,
             "x": round(float(at[0]), 3),
             "y": round(float(at[1]), 3),
             "rot_deg": round(float(rot_deg), 3),
-            "length": round(float(length), 3),
         }
         if parent:
             entry["parent"] = parent
@@ -597,7 +1172,16 @@ class Sprite:
         visible: bool = True,
     ) -> str:
         return self._add_part(
-            id, _shape_poly(points, normal=normal), material, bone, order, clip_to, outline, shade, trim_orphans, visible
+            id,
+            shape_poly(points, normal=normal),
+            material,
+            bone,
+            order,
+            clip_to,
+            outline,
+            shade,
+            trim_orphans,
+            visible,
         )
 
     def stroke(
@@ -614,7 +1198,16 @@ class Sprite:
         visible: bool = True,
     ) -> str:
         return self._add_part(
-            id, _shape_stroke(points), material, bone, order, clip_to, outline, shade, trim_orphans, visible
+            id,
+            shape_stroke(points),
+            material,
+            bone,
+            order,
+            clip_to,
+            outline,
+            shade,
+            trim_orphans,
+            visible,
         )
 
     def ellipse(
@@ -634,7 +1227,7 @@ class Sprite:
     ) -> str:
         return self._add_part(
             id,
-            _shape_ellipse(center, radii, rot_deg),
+            shape_ellipse(center, radii, rot_deg),
             material,
             bone,
             order,
@@ -654,8 +1247,16 @@ class Sprite:
         bone: str = "",
         order: int = 0,
         visible: bool = True,
+        upright: bool = False,
     ) -> str:
-        return self._add_part(id, _shape_stamp(at, rows, legend), "", bone, order, visible=visible)
+        return self._add_part(
+            id,
+            shape_stamp(at, rows, legend, upright=upright),
+            "",
+            bone,
+            order,
+            visible=visible,
+        )
 
     def clip(self, name: str, loop: bool = True, facing: str = "right", travel_px: float = 0.0) -> ClipBuilder:
         data: dict[str, Any] = {
@@ -717,17 +1318,17 @@ class Sprite:
     ) -> tuple[int, dict[str, Any]]:
         binary = resolve_binary(bin_path)
         with tempfile.TemporaryDirectory(prefix="bloody_sprite_") as tmp:
-            doc_file = Path(tmp) / f"{self.name}.sprite.json"
+            doc_file = Path(tmp) / "_tmp_doc.sprite.json"
             self.save(doc_file, indent=None)
             cmd = [str(binary), subcmd, str(doc_file), *extra_args]
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if proc.returncode != 0 and not allow_fail:
-                raise RuntimeError(f"sprite_author_native {subcmd} failed ({proc.returncode}): {proc.stderr or proc.stdout}")
-            text = proc.stdout.strip()
-            data = json.loads(text) if text.startswith("{") else {"raw": text, "stderr": proc.stderr.strip()}
+            data = _parse_cli_output(subcmd, proc)
+            if not allow_fail and (proc.returncode != 0 or data.get("ok") is False):
+                raise SpriteError(data, stage=str(data.get("stage") or subcmd))
             return proc.returncode, data
 
     def validate(self, bin_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+        """Validates the document via the CLI and returns the structured report dict."""
         _, data = self._run_cli("validate", bin_path=bin_path, allow_fail=True)
         return data
 
@@ -739,6 +1340,7 @@ class Sprite:
         overlays: bool = False,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
+        """Renders a single frame to PNG. Raises `SpriteError` on failure."""
         args = ["--out", str(out_path), "--frame", str(frame)]
         if clip:
             args.extend(["--clip", clip])
@@ -752,10 +1354,18 @@ class Sprite:
         out_path: str | os.PathLike[str] | None = None,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
+        """Runs the sprite audit suite and returns the structured `AuditReport` dict.
+
+        Raises `SpriteError` if execution failed before auditing started (such as usage,
+        I/O, parse, or validation errors).
+        """
         args: list[str] = []
         if out_path is not None:
             args.extend(["--out", str(out_path)])
         _, data = self._run_cli("audit", args, bin_path=bin_path, allow_fail=True)
+        stage = str(data.get("stage", ""))
+        if stage in _PRE_AUDIT_STAGES or "passed" not in data:
+            raise SpriteError(data, stage=stage or "cli")
         return data
 
     def pack(
@@ -764,6 +1374,7 @@ class Sprite:
         name: str | None = None,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
+        """Packs all frames into an atlas PNG and manifest. Raises `SpriteError` on failure."""
         args = ["--out-dir", str(out_dir)]
         if name:
             args.extend(["--name", name])
@@ -773,18 +1384,39 @@ class Sprite:
     def build(
         self,
         out_dir: str | os.PathLike[str],
-        overlays: bool = True,
-        audit: bool = False,
+        sheet_layout: str = "dual",
+        audit: bool = True,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
-        args = ["--out-dir", str(out_dir)]
-        args.append("--overlays" if overlays else "--no-overlays")
-        if audit:
-            args.append("--audit")
-        _, data = self._run_cli("build", args, bin_path=bin_path, allow_fail=audit)
+        """Builds atlas PNG, manifest, APNG, contact sheet, and runs audit by default.
+
+        Raises `SpriteError` carrying the structured report if validation, build, or audit
+        fails (including when `audit=True` and `audit_passed` is `False`). Pass `audit=False`
+        to skip auditing.
+        """
+        args = ["--out-dir", str(out_dir), "--sheet-layout", str(sheet_layout)]
+        if not audit:
+            args.append("--no-audit")
+        rc, data = self._run_cli("build", args, bin_path=bin_path, allow_fail=True)
+        if rc != 0 or data.get("ok") is False or (audit and data.get("audit_passed") is False):
+            stage = str(data.get("stage") or ("audit" if data.get("audit_passed") is False else "build"))
+            raise SpriteError(data, stage=stage)
         return data
 
-    def push_live(self, port: int = 7745, host: str = "127.0.0.1", timeout: float = 5.0) -> dict[str, Any]:
+    def push_live(
+        self,
+        port: int = 7745,
+        host: str = "127.0.0.1",
+        timeout: float = 5.0,
+        bin_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        """Validates the document locally and pushes it to a running `serve` session over TCP.
+
+        Raises `SpriteError` if validation fails, without sending the RPC.
+        """
+        report = self.validate(bin_path=bin_path)
+        if not report.get("ok"):
+            raise SpriteError(report, stage=str(report.get("stage") or "validate"))
         payload = json.dumps(
             {
                 "jsonrpc": "2.0",
@@ -824,7 +1456,10 @@ def pack_folder(
     filter: str | None = None,
     bin_path: str | os.PathLike[str] | None = None,
 ) -> dict[str, Any]:
-    """Packs a directory of transparent PNG frames + optional `timing.json` into a sprite sheet."""
+    """Packs a directory of transparent PNG frames and optional `timing.json` into a sprite sheet.
+
+    Raises `SpriteError` if the CLI exits non-zero or reports `ok == False`.
+    """
     binary = resolve_binary(bin_path)
     cmd = [str(binary), "pack", str(frames_dir), "--out-dir", str(out_dir)]
     if name:
@@ -832,6 +1467,7 @@ def pack_folder(
     if filter:
         cmd.extend(["--filter", filter])
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    if proc.returncode != 0:
-        raise RuntimeError(f"sprite_author_native pack failed ({proc.returncode}): {proc.stderr or proc.stdout}")
-    return json.loads(proc.stdout.strip())
+    data = _parse_cli_output("pack", proc)
+    if proc.returncode != 0 or data.get("ok") is False:
+        raise SpriteError(data, stage=str(data.get("stage") or "pack"))
+    return data

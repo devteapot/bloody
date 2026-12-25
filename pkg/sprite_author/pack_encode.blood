@@ -7,6 +7,20 @@ pub struct sprite_author.PackedAtlas {
 	pub sheet: sprite.SpriteSheet
 }
 
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub enum sprite_author.SheetLayout {
+	Dual
+	Overlay
+	Clean
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct sprite_author.OverlayFlags {
+	pub draw_bones: bool = true
+	pub draw_ground: bool = true
+	pub ground_y: f32 = 0.0f32
+}
+
 @derive(Copy)
 priv struct TrimRect {
 	pub x: i32
@@ -52,8 +66,88 @@ pub struct sprite_author.RawFrameInput {
 	pub events: Vec<str> = []
 }
 
-/// Packs arbitrary transparent RGBA8 frames and clip metadata into a trimmed atlas PNG buffer
-/// and a `bloody.spritesheet/1` manifest. Also backs `sprite_author_native pack` for external PNG folders.
+@overflow(wrap)
+priv fn trimmed_pixels_hash(f: sprite_author.RawFrameInput, tr: TrimRect) -> u64 {
+	let h: u64 = 14695981039346656037u64
+	let prime: u64 = 1099511628211u64
+	h = (h ^ tr.w.to_u64()) * prime
+	h = (h ^ tr.h.to_u64()) * prime
+	let fw = f.width.to_i32()
+	let fh = f.height.to_i32()
+	let fw64 = f.width.to_u64()
+	for y in 0..tr.h {
+		let sy = tr.y + y
+		let in_y = sy >= 0i32 && sy < fh
+		for x in 0..tr.w {
+			let sx = tr.x + x
+			if in_y && sx >= 0i32 && sx < fw {
+				let off = (sy.to_u64() * fw64 + sx.to_u64()) * 4u64
+				h = (h ^ f.rgba[off].to_u64()) * prime
+				h = (h ^ f.rgba[off + 1u64].to_u64()) * prime
+				h = (h ^ f.rgba[off + 2u64].to_u64()) * prime
+				h = (h ^ f.rgba[off + 3u64].to_u64()) * prime
+			} else {
+				h = h * prime
+			}
+		}
+	}
+	h
+}
+
+priv fn trimmed_pixels_equal(
+	a: sprite_author.RawFrameInput,
+	ta: TrimRect,
+	b: sprite_author.RawFrameInput,
+	tb: TrimRect,
+) -> bool {
+	if ta.w != tb.w || ta.h != tb.h { return false }
+	let aw = a.width.to_i32()
+	let ah = a.height.to_i32()
+	let bw = b.width.to_i32()
+	let bh = b.height.to_i32()
+	let aw64 = a.width.to_u64()
+	let bw64 = b.width.to_u64()
+	for y in 0..ta.h {
+		let sya = ta.y + y
+		let syb = tb.y + y
+		let in_ya = sya >= 0i32 && sya < ah
+		let in_yb = syb >= 0i32 && syb < bh
+		for x in 0..ta.w {
+			let sxa = ta.x + x
+			let sxb = tb.x + x
+			let ar: u8 = 0u8
+			let ag: u8 = 0u8
+			let ab: u8 = 0u8
+			let aa: u8 = 0u8
+			if in_ya && sxa >= 0i32 && sxa < aw {
+				let oa = (sya.to_u64() * aw64 + sxa.to_u64()) * 4u64
+				ar = a.rgba[oa]
+				ag = a.rgba[oa + 1u64]
+				ab = a.rgba[oa + 2u64]
+				aa = a.rgba[oa + 3u64]
+			}
+			let br: u8 = 0u8
+			let bg: u8 = 0u8
+			let bb: u8 = 0u8
+			let ba: u8 = 0u8
+			if in_yb && sxb >= 0i32 && sxb < bw {
+				let ob = (syb.to_u64() * bw64 + sxb.to_u64()) * 4u64
+				br = b.rgba[ob]
+				bg = b.rgba[ob + 1u64]
+				bb = b.rgba[ob + 2u64]
+				ba = b.rgba[ob + 3u64]
+			}
+			if ar != br || ag != bg || ab != bb || aa != ba {
+				return false
+			}
+		}
+	}
+	true
+}
+
+/// Packs arbitrary transparent RGBA8 frames and clip metadata into a deduplicated, trimmed atlas
+/// RGBA8 buffer and a `bloody.spritesheet/1` manifest. Also backs `sprite_author_native pack` for
+/// external PNG folders.
 pub fn sprite_author.pack_rgba_frames(
 	name: str,
 	image_name: str,
@@ -64,25 +158,56 @@ pub fn sprite_author.pack_rgba_frames(
 	let pad: i32 = 2i32
 	let n = frames.len()
 	let trims: Vec<TrimRect> = Vec.with_capacity<TrimRect>(n)
-	let order: Vec<u64> = Vec.with_capacity<u64>(n)
-	let total_area: u64 = 0u64
-	let max_fw: i32 = 1i32
 	for i in 0..n {
 		let f = frames[i]
-		let tr = compute_trim_rect(f.rgba.view_of(), f.width, f.height)
+		trims.push(compute_trim_rect(f.rgba.view_of(), f.width, f.height))
+	}
+
+	// Deduplicate frames with identical trimmed dimensions and RGBA pixel bytes before packing.
+	let unique_src: Vec<u64> = Vec.with_capacity<u64>(n)
+	let unique_hashes: Vec<u64> = Vec.with_capacity<u64>(n)
+	let frame_to_unique: Vec<u64> = Vec.with_capacity<u64>(n)
+	for i in 0..n {
+		let f = frames[i]
+		let tr = trims[i]
+		let h = trimmed_pixels_hash(f, tr)
+		let matched = for ui in 0..unique_src.len() {
+			if unique_hashes[ui] == h {
+				let src_idx = unique_src[ui]
+				if trimmed_pixels_equal(frames[src_idx], trims[src_idx], f, tr) {
+					frame_to_unique.push(ui)
+					break true
+				}
+			}
+		} else {
+			false
+		}
+		if !matched {
+			let ui = unique_src.len()
+			unique_src.push(i)
+			unique_hashes.push(h)
+			frame_to_unique.push(ui)
+		}
+	}
+
+	let u = unique_src.len()
+	let order: Vec<u64> = Vec.with_capacity<u64>(u)
+	let total_area: u64 = 0u64
+	let max_fw: i32 = 1i32
+	for ui in 0..u {
+		let tr = trims[unique_src[ui]]
 		if tr.w + pad * 2i32 > max_fw { max_fw = tr.w + pad * 2i32 }
 		total_area += (tr.w + pad * 2i32).to_u64() * (tr.h + pad * 2i32).to_u64()
-		trims.push(tr)
-		order.push(i)
+		order.push(ui)
 	}
 
 	// Deterministic descending height sort for compact shelf packing.
 	let si: u64 = 1u64
 	while si < order.len() {
 		let key = order[si]
-		let kh = trims[key].h
+		let kh = trims[unique_src[key]].h
 		let j = si
-		while j > 0u64 && (trims[order[j - 1u64]].h < kh || (trims[order[j - 1u64]].h == kh && order[j - 1u64] > key)) {
+		while j > 0u64 && (trims[unique_src[order[j - 1u64]]].h < kh || (trims[unique_src[order[j - 1u64]]].h == kh && order[j - 1u64] > key)) {
 			order[j] = order[j - 1u64]
 			j -= 1u64
 		}
@@ -95,9 +220,9 @@ pub fn sprite_author.pack_rgba_frames(
 	// Round up to multiple of 4 for tidy dimensions.
 	let atlas_w = ((target_w + 3i32) / 4i32) * 4i32
 
-	let placements_x: Vec<i32> = Vec.with_capacity<i32>(n)
-	let placements_y: Vec<i32> = Vec.with_capacity<i32>(n)
-	for _ in 0..n {
+	let placements_x: Vec<i32> = Vec.with_capacity<i32>(u)
+	let placements_y: Vec<i32> = Vec.with_capacity<i32>(u)
+	for _ in 0..u {
 		placements_x.push(0i32)
 		placements_y.push(0i32)
 	}
@@ -107,15 +232,15 @@ pub fn sprite_author.pack_rgba_frames(
 	let row_h: i32 = 0i32
 	let used_w: i32 = 1i32
 	for oi in 0..order.len() {
-		let idx = order[oi]
-		let tr = trims[idx]
+		let ui = order[oi]
+		let tr = trims[unique_src[ui]]
 		if cur_x + tr.w + pad > atlas_w && cur_x > pad {
 			cur_x = pad
 			cur_y += row_h + pad
 			row_h = 0i32
 		}
-		placements_x[idx] = cur_x
-		placements_y[idx] = cur_y
+		placements_x[ui] = cur_x
+		placements_y[ui] = cur_y
 		if cur_x + tr.w + pad > used_w { used_w = cur_x + tr.w + pad }
 		if tr.h > row_h { row_h = tr.h }
 		cur_x += tr.w + pad
@@ -126,12 +251,13 @@ pub fn sprite_author.pack_rgba_frames(
 	let out_rgba = Vec.with_capacity<u8>(final_w.to_u64() * atlas_h.to_u64() * 4u64)
 	for _ in 0..(final_w.to_u64() * atlas_h.to_u64() * 4u64) { out_rgba.push(0u8) }
 
-	let sheet_frames: Vec<sprite.SpriteFrame> = Vec.with_capacity<sprite.SpriteFrame>(n)
-	for i in 0..n {
-		let f = frames[i]
-		let tr = trims[i]
-		let dx0 = placements_x[i]
-		let dy0 = placements_y[i]
+	// Blit only unique trimmed frames into the atlas buffer.
+	for ui in 0..u {
+		let src_idx = unique_src[ui]
+		let f = frames[src_idx]
+		let tr = trims[src_idx]
+		let dx0 = placements_x[ui]
+		let dy0 = placements_y[ui]
 		for y in 0..tr.h {
 			let sy = tr.y + y
 			if sy < 0i32 || sy >= f.height.to_i32() { continue }
@@ -147,7 +273,7 @@ pub fn sprite_author.pack_rgba_frames(
 			}
 		}
 		// Copy 1px transparent edge-bleed RGB border for linear sampling without alpha bleed.
-		if filter == sprite.SpriteFilter.Linear {
+		if filter is .Linear {
 			for y in 0..tr.h {
 				let row_l_src = ((dy0 + y).to_u64() * final_w.to_u64() + dx0.to_u64()) * 4u64
 				let row_l_dst = ((dy0 + y).to_u64() * final_w.to_u64() + (dx0 - 1i32).to_u64()) * 4u64
@@ -173,7 +299,16 @@ pub fn sprite_author.pack_rgba_frames(
 				out_rgba[bot_dst + 2u64] = out_rgba[bot_src + 2u64]
 			}
 		}
+	}
 
+	// Emit a manifest entry for every input frame pointing to its shared atlas rect.
+	let sheet_frames: Vec<sprite.SpriteFrame> = Vec.with_capacity<sprite.SpriteFrame>(n)
+	for i in 0..n {
+		let f = frames[i]
+		let tr = trims[i]
+		let ui = frame_to_unique[i]
+		let dx0 = placements_x[ui]
+		let dy0 = placements_y[ui]
 		sheet_frames.push(sprite.SpriteFrame {
 			name: f.name.clone(),
 			frame: sprite.RectI { x: dx0, y: dy0, w: tr.w, h: tr.h },
@@ -253,6 +388,135 @@ priv fn push_chunk(mut out: std.bytes.Bytes, tag: [u8], payload: [u8]) {
 	out.push_u32_be(render.png_crc32(crc_buf.view_of()))
 }
 
+priv fn pack_rgb_key(r: u8, g: u8, b: u8) -> u32 {
+	(r.to_u32() << 16u32) | (g.to_u32() << 8u32) | b.to_u32()
+}
+
+/// Encodes an 8-bit indexed PNG (color type 3) with index 0 transparent `(0,0,0)` via a 1-byte
+/// `tRNS = [0]` chunk and opaque RGB entries in `PLTE` starting at index 1.
+/// Falls back to lossless RGBA8 PNG when semi-transparent pixels exist or unique opaque colors exceed 255.
+pub fn sprite_author.encode_png_indexed(
+	width: u32,
+	height: u32,
+	rgba: [u8],
+	palette: Vec<sprite_author.Rgba8>,
+) -> Vec<u8> {
+	if width == 0u32 || height == 0u32 {
+		return []
+	}
+	let w64 = width.to_u64()
+	let h64 = height.to_u64()
+	if rgba.len() < w64 * h64 * 4u64 {
+		return []
+	}
+
+	let entries: Vec<sprite_author.Rgba8> = Vec.with_capacity<sprite_author.Rgba8>(std.num.min(255u64, palette.len()))
+	let rgb_to_idx: Map<u32, u8> = Map.new<u32, u8>()
+	for i in 0..palette.len() {
+		let p = palette[i]
+		if p.a == 0u8 { continue }
+		let key = pack_rgb_key(p.r, p.g, p.b)
+		if rgb_to_idx.lookup(key).is_none() && entries.len() < 255u64 {
+			entries.push(sprite_author.Rgba8 { r: p.r, g: p.g, b: p.b, a: 255u8 })
+			let idx = entries.len().to_u8()
+			rgb_to_idx.insert(key, idx)
+		}
+	}
+
+	let raw = std.bytes.Bytes.with_capacity(h64 * (1u64 + w64))
+	for y in 0..h64 {
+		raw.push_byte(0u8)
+		let row_base = y * w64 * 4u64
+		for x in 0..w64 {
+			let off = row_base + x * 4u64
+			let r = rgba[off]
+			let g = rgba[off + 1u64]
+			let b = rgba[off + 2u64]
+			let a = rgba[off + 3u64]
+			if a == 0u8 {
+				raw.push_byte(0u8)
+			} else if a < 255u8 {
+				return render.encode_png_rgba8(width, height, rgba)
+			} else {
+				let key = pack_rgb_key(r, g, b)
+				match rgb_to_idx.lookup(key) {
+					.Some(idx) => raw.push_byte(idx),
+					.None => {
+						if entries.len() < 255u64 {
+							entries.push(sprite_author.Rgba8 { r: r, g: g, b: b, a: 255u8 })
+							let idx = entries.len().to_u8()
+							rgb_to_idx.insert(key, idx)
+							raw.push_byte(idx)
+						} else {
+							return render.encode_png_rgba8(width, height, rgba)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	let out = std.bytes.Bytes.with_capacity(4096u64)
+	let sig: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+	out.push_bytes(sig.view_of())
+
+	// IHDR: bit depth 8, color type 3 (indexed)
+	let ihdr = std.bytes.Bytes.with_capacity(13u64)
+	ihdr.push_u32_be(width)
+	ihdr.push_u32_be(height)
+	ihdr.push_byte(8u8)
+	ihdr.push_byte(3u8)
+	ihdr.push_byte(0u8)
+	ihdr.push_byte(0u8)
+	ihdr.push_byte(0u8)
+	push_chunk(mut out, std.bytes.of_str("IHDR"), ihdr.view_of())
+
+	// PLTE: index 0 = (0,0,0), indices 1..=n = palette entries
+	let plte = std.bytes.Bytes.with_capacity((entries.len() + 1u64) * 3u64)
+	plte.push_byte(0u8)
+	plte.push_byte(0u8)
+	plte.push_byte(0u8)
+	for i in 0..entries.len() {
+		let c = entries[i]
+		plte.push_byte(c.r)
+		plte.push_byte(c.g)
+		plte.push_byte(c.b)
+	}
+	push_chunk(mut out, std.bytes.of_str("PLTE"), plte.view_of())
+
+	// tRNS: single 0 byte for index 0; entries 1..=n default to alpha 255
+	let trns: [u8] = [0u8]
+	push_chunk(mut out, std.bytes.of_str("tRNS"), trns)
+
+	let compressed = render.zlib_compress_deflate(raw.view_of())
+	push_chunk(mut out, std.bytes.of_str("IDAT"), compressed.view_of())
+
+	let empty: [u8] = []
+	push_chunk(mut out, std.bytes.of_str("IEND"), empty)
+	std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a packed atlas PNG using indexed PNG for pixel mode (falling back to RGBA8 if more than
+/// 255 unique opaque colors or semi-transparent pixels appear) and RGBA8 PNG for vector mode.
+pub fn sprite_author.encode_atlas_png(
+	atlas: sprite_author.PackedAtlas,
+	doc: sprite_author.SpriteDocument,
+) -> Vec<u8> {
+	if doc.mode == "pixel" {
+		let palette: Vec<sprite_author.Rgba8> = Vec.with_capacity<sprite_author.Rgba8>(doc.palette.len())
+		for i in 0..doc.palette.len() {
+			if sprite_author.parse_hex_rgba(doc.palette[i].color) is .Some(c) {
+				if c.a == 255u8 {
+					palette.push(c)
+				}
+			}
+		}
+		sprite_author.encode_png_indexed(atlas.width, atlas.height, atlas.rgba.view_of(), palette)
+	} else {
+		render.encode_png_rgba8(atlas.width, atlas.height, atlas.rgba.view_of())
+	}
+}
+
 priv fn compress_rgba_scanlines(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
 	let row_bytes = width.to_u64() * 4u64
 	let raw = std.bytes.Bytes.with_capacity(height.to_u64() * (1u64 + row_bytes))
@@ -266,12 +530,11 @@ priv fn compress_rgba_scanlines(width: u32, height: u32, rgba: [u8]) -> Vec<u8> 
 	render.zlib_compress_deflate(raw.view_of())
 }
 
-/// Encodes a sequence of `(rgba, duration_ms)` frames into a lossless APNG with exact millisecond
-/// frame delays, reusing `render.zlib_compress_deflate` and `render.png_crc32`.
-pub fn sprite_author.encode_apng(
+priv fn encode_apng_with_plays(
 	width: u32,
 	height: u32,
 	frames: Vec<(Vec<u8>, u32)>,
+	num_plays: u32,
 ) -> Vec<u8> {
 	if frames.is_empty() || width == 0u32 || height == 0u32 {
 		return []
@@ -292,10 +555,10 @@ pub fn sprite_author.encode_apng(
 	ihdr.push_byte(0u8)
 	push_chunk(mut out, std.bytes.of_str("IHDR"), ihdr.view_of())
 
-	// acTL (num_frames, num_plays = 0 for infinite loop)
+	// acTL (num_frames, num_plays: 0 = infinite loop, 1 = one-shot)
 	let actl = std.bytes.Bytes.with_capacity(8u64)
 	actl.push_u32_be(frames.len().to_u32())
-	actl.push_u32_be(0u32)
+	actl.push_u32_be(num_plays)
 	push_chunk(mut out, std.bytes.of_str("acTL"), actl.view_of())
 
 	let seq: u32 = 0u32
@@ -331,9 +594,44 @@ pub fn sprite_author.encode_apng(
 		}
 	}
 
-	let empty: Vec<u8> = []
-	push_chunk(mut out, std.bytes.of_str("IEND"), empty.view_of())
+	let empty: [u8] = []
+	push_chunk(mut out, std.bytes.of_str("IEND"), empty)
 	std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes a sequence of `(rgba, duration_ms)` frames into a lossless infinite-loop APNG with exact
+/// millisecond frame delays, reusing `render.zlib_compress_deflate` and `render.png_crc32`.
+pub fn sprite_author.encode_apng(
+	width: u32,
+	height: u32,
+	frames: Vec<(Vec<u8>, u32)>,
+) -> Vec<u8> {
+	encode_apng_with_plays(width, height, frames, 0u32)
+}
+
+/// Encodes a single clip from `doc` and `baked` into a lossless APNG, setting `acTL.num_plays = 0`
+/// for looping clips and `acTL.num_plays = 1` for one-shot clips.
+pub fn sprite_author.encode_clip_apng(
+	doc: sprite_author.SpriteDocument,
+	clip_index: u64,
+	baked: sprite_author.BakedSpriteSet,
+) -> Vec<u8> {
+	if clip_index >= doc.clips.len() {
+		return []
+	}
+	let clip = doc.clips[clip_index]
+	let clip_frames: Vec<(Vec<u8>, u32)> = Vec.with_capacity< (Vec<u8>, u32) >(clip.frames.len())
+	for i in 0..baked.frames.len() {
+		let bf = baked.frames[i]
+		if bf.clip_name == clip.name {
+			clip_frames.push((bf.rgba.clone(), bf.duration_ms))
+		}
+	}
+	if clip_frames.is_empty() {
+		return []
+	}
+	let num_plays = if clip.looping { 0u32 } else { 1u32 }
+	encode_apng_with_plays(doc.width, doc.height, clip_frames, num_plays)
 }
 
 // --- Overlay and contact-sheet filmstrip rendering ---
@@ -350,6 +648,19 @@ priv fn put_px(mut buf: Vec<u8>, w: i32, h: i32, x: i32, y: i32, r: u8, g: u8, b
 		buf[off + 1u64] = std.f32.clamp(g.to_f32() * sa + buf[off + 1u64].to_f32() * inv, 0.0f32, 255.0f32).to_u8()
 		buf[off + 2u64] = std.f32.clamp(b.to_f32() * sa + buf[off + 2u64].to_f32() * inv, 0.0f32, 255.0f32).to_u8()
 		buf[off + 3u64] = 255u8
+	}
+}
+
+priv fn fill_rect_rgba(mut buf: Vec<u8>, w: i32, h: i32, x: i32, y: i32, rw: i32, rh: i32, r: u8, g: u8, b: u8, a: u8) {
+	if rw <= 0i32 || rh <= 0i32 { return () }
+	let x0 = std.num.max(0i32, x)
+	let y0 = std.num.max(0i32, y)
+	let x1 = std.num.min(w, x + rw)
+	let y1 = std.num.min(h, y + rh)
+	for py in y0..y1 {
+		for px in x0..x1 {
+			put_px(mut buf, w, h, px, py, r, g, b, a)
+		}
 	}
 }
 
@@ -386,63 +697,93 @@ priv fn draw_rect_outline(mut buf: Vec<u8>, w: i32, h: i32, x: i32, y: i32, rw: 
 	draw_line_rgba(mut buf, w, h, x + rw - 1i32, y, x + rw - 1i32, y + rh - 1i32, r, g, b, a)
 }
 
-/// Tiny 3x5 pixel bitmap glyphs for filmstrip labels (digits, A-Z, punctuation).
-priv fn glyph_row_bits(ch: u8, row: i32) -> u8 {
+/// Crisp 5x7 bitmap font glyphs (bit 4 = leftmost pixel, bit 0 = rightmost pixel).
+priv fn glyph_5x7_row(ch: u8, row: i32) -> u8 {
 	let c = if ch >= 97u8 && ch <= 122u8 { ch - 32u8 } else { ch }
 	match c {
-		48u8 => match row { 0 => 7u8, 1 => 5u8, 2 => 5u8, 3 => 5u8, _ => 7u8 }, // 0
-		49u8 => match row { 0 => 2u8, 1 => 6u8, 2 => 2u8, 3 => 2u8, _ => 7u8 }, // 1
-		50u8 => match row { 0 => 7u8, 1 => 1u8, 2 => 7u8, 3 => 4u8, _ => 7u8 }, // 2
-		51u8 => match row { 0 => 7u8, 1 => 1u8, 2 => 7u8, 3 => 1u8, _ => 7u8 }, // 3
-		52u8 => match row { 0 => 5u8, 1 => 5u8, 2 => 7u8, 3 => 1u8, _ => 1u8 }, // 4
-		53u8 => match row { 0 => 7u8, 1 => 4u8, 2 => 7u8, 3 => 1u8, _ => 7u8 }, // 5
-		54u8 => match row { 0 => 7u8, 1 => 4u8, 2 => 7u8, 3 => 5u8, _ => 7u8 }, // 6
-		55u8 => match row { 0 => 7u8, 1 => 1u8, 2 => 2u8, 3 => 2u8, _ => 2u8 }, // 7
-		56u8 => match row { 0 => 7u8, 1 => 5u8, 2 => 7u8, 3 => 5u8, _ => 7u8 }, // 8
-		57u8 => match row { 0 => 7u8, 1 => 5u8, 2 => 7u8, 3 => 1u8, _ => 7u8 }, // 9
-		65u8 => match row { 0 => 2u8, 1 => 5u8, 2 => 7u8, 3 => 5u8, _ => 5u8 }, // A
-		66u8 => match row { 0 => 6u8, 1 => 5u8, 2 => 6u8, 3 => 5u8, _ => 6u8 }, // B
-		67u8 => match row { 0 => 7u8, 1 => 4u8, 2 => 4u8, 3 => 4u8, _ => 7u8 }, // C
-		68u8 => match row { 0 => 6u8, 1 => 5u8, 2 => 5u8, 3 => 5u8, _ => 6u8 }, // D
-		69u8 => match row { 0 => 7u8, 1 => 4u8, 2 => 6u8, 3 => 4u8, _ => 7u8 }, // E
-		70u8 => match row { 0 => 7u8, 1 => 4u8, 2 => 6u8, 3 => 4u8, _ => 4u8 }, // F
-		71u8 => match row { 0 => 7u8, 1 => 4u8, 2 => 5u8, 3 => 5u8, _ => 7u8 }, // G
-		72u8 => match row { 0 => 5u8, 1 => 5u8, 2 => 7u8, 3 => 5u8, _ => 5u8 }, // H
-		73u8 => match row { 0 => 7u8, 1 => 2u8, 2 => 2u8, 3 => 2u8, _ => 7u8 }, // I
-		74u8 => match row { 0 => 1u8, 1 => 1u8, 2 => 1u8, 3 => 5u8, _ => 7u8 }, // J
-		75u8 => match row { 0 => 5u8, 1 => 5u8, 2 => 6u8, 3 => 5u8, _ => 5u8 }, // K
-		76u8 => match row { 0 => 4u8, 1 => 4u8, 2 => 4u8, 3 => 4u8, _ => 7u8 }, // L
-		77u8 => match row { 0 => 5u8, 1 => 7u8, 2 => 7u8, 3 => 5u8, _ => 5u8 }, // M
-		78u8 => match row { 0 => 7u8, 1 => 5u8, 2 => 5u8, 3 => 5u8, _ => 5u8 }, // N
-		79u8 => match row { 0 => 7u8, 1 => 5u8, 2 => 5u8, 3 => 5u8, _ => 7u8 }, // O
-		80u8 => match row { 0 => 7u8, 1 => 5u8, 2 => 7u8, 3 => 4u8, _ => 4u8 }, // P
-		81u8 => match row { 0 => 7u8, 1 => 5u8, 2 => 5u8, 3 => 7u8, _ => 1u8 }, // Q
-		82u8 => match row { 0 => 6u8, 1 => 5u8, 2 => 6u8, 3 => 5u8, _ => 5u8 }, // R
-		83u8 => match row { 0 => 7u8, 1 => 4u8, 2 => 7u8, 3 => 1u8, _ => 7u8 }, // S
-		84u8 => match row { 0 => 7u8, 1 => 2u8, 2 => 2u8, 3 => 2u8, _ => 2u8 }, // T
-		85u8 => match row { 0 => 5u8, 1 => 5u8, 2 => 5u8, 3 => 5u8, _ => 7u8 }, // U
-		86u8 => match row { 0 => 5u8, 1 => 5u8, 2 => 5u8, 3 => 5u8, _ => 2u8 }, // V
-		87u8 => match row { 0 => 5u8, 1 => 5u8, 2 => 7u8, 3 => 7u8, _ => 5u8 }, // W
-		88u8 => match row { 0 => 5u8, 1 => 5u8, 2 => 2u8, 3 => 5u8, _ => 5u8 }, // X
-		89u8 => match row { 0 => 5u8, 1 => 5u8, 2 => 2u8, 3 => 2u8, _ => 2u8 }, // Y
-		90u8 => match row { 0 => 7u8, 1 => 1u8, 2 => 2u8, 3 => 4u8, _ => 7u8 }, // Z
-		58u8 => match row { 1 => 2u8, 3 => 2u8, _ => 0u8 }, // :
-		45u8 => match row { 2 => 7u8, _ => 0u8 }, // -
-		95u8 => match row { 4 => 7u8, _ => 0u8 }, // _
-		47u8 => match row { 0 => 1u8, 1 => 1u8, 2 => 2u8, 3 => 4u8, _ => 4u8 }, // /
+		48u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 19u8, 3 => 21u8, 4 => 25u8, 5 => 17u8, _ => 14u8 }, // 0
+		49u8 => match row { 0 => 4u8, 1 => 12u8, 2 => 4u8, 3 => 4u8, 4 => 4u8, 5 => 4u8, _ => 14u8 },      // 1
+		50u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 1u8, 3 => 6u8, 4 => 8u8, 5 => 16u8, _ => 31u8 },    // 2
+		51u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 1u8, 3 => 6u8, 4 => 1u8, 5 => 17u8, _ => 14u8 },    // 3
+		52u8 => match row { 0 => 2u8, 1 => 6u8, 2 => 10u8, 3 => 18u8, 4 => 31u8, 5 => 2u8, _ => 2u8 },     // 4
+		53u8 => match row { 0 => 31u8, 1 => 16u8, 2 => 30u8, 3 => 1u8, 4 => 1u8, 5 => 17u8, _ => 14u8 },   // 5
+		54u8 => match row { 0 => 14u8, 1 => 16u8, 2 => 30u8, 3 => 17u8, 4 => 17u8, 5 => 17u8, _ => 14u8 }, // 6
+		55u8 => match row { 0 => 31u8, 1 => 1u8, 2 => 2u8, 3 => 4u8, 4 => 8u8, 5 => 8u8, _ => 8u8 },       // 7
+		56u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 17u8, 3 => 14u8, 4 => 17u8, 5 => 17u8, _ => 14u8 }, // 8
+		57u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 17u8, 3 => 15u8, 4 => 1u8, 5 => 2u8, _ => 12u8 },   // 9
+		65u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 17u8, 3 => 31u8, 4 => 17u8, 5 => 17u8, _ => 17u8 }, // A
+		66u8 => match row { 0 => 30u8, 1 => 17u8, 2 => 17u8, 3 => 30u8, 4 => 17u8, 5 => 17u8, _ => 30u8 }, // B
+		67u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 16u8, 3 => 16u8, 4 => 16u8, 5 => 17u8, _ => 14u8 }, // C
+		68u8 => match row { 0 => 28u8, 1 => 18u8, 2 => 17u8, 3 => 17u8, 4 => 17u8, 5 => 18u8, _ => 28u8 }, // D
+		69u8 => match row { 0 => 31u8, 1 => 16u8, 2 => 16u8, 3 => 30u8, 4 => 16u8, 5 => 16u8, _ => 31u8 }, // E
+		70u8 => match row { 0 => 31u8, 1 => 16u8, 2 => 16u8, 3 => 30u8, 4 => 16u8, 5 => 16u8, _ => 16u8 }, // F
+		71u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 16u8, 3 => 19u8, 4 => 17u8, 5 => 17u8, _ => 15u8 }, // G
+		72u8 => match row { 0 => 17u8, 1 => 17u8, 2 => 17u8, 3 => 31u8, 4 => 17u8, 5 => 17u8, _ => 17u8 }, // H
+		73u8 => match row { 0 => 14u8, 1 => 4u8, 2 => 4u8, 3 => 4u8, 4 => 4u8, 5 => 4u8, _ => 14u8 },      // I
+		74u8 => match row { 0 => 7u8, 1 => 2u8, 2 => 2u8, 3 => 2u8, 4 => 2u8, 5 => 18u8, _ => 12u8 },      // J
+		75u8 => match row { 0 => 17u8, 1 => 18u8, 2 => 20u8, 3 => 24u8, 4 => 20u8, 5 => 18u8, _ => 17u8 }, // K
+		76u8 => match row { 0 => 16u8, 1 => 16u8, 2 => 16u8, 3 => 16u8, 4 => 16u8, 5 => 16u8, _ => 31u8 }, // L
+		77u8 => match row { 0 => 17u8, 1 => 27u8, 2 => 21u8, 3 => 21u8, 4 => 17u8, 5 => 17u8, _ => 17u8 }, // M
+		78u8 => match row { 0 => 17u8, 1 => 25u8, 2 => 21u8, 3 => 19u8, 4 => 17u8, 5 => 17u8, _ => 17u8 }, // N
+		79u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 17u8, 3 => 17u8, 4 => 17u8, 5 => 17u8, _ => 14u8 }, // O
+		80u8 => match row { 0 => 30u8, 1 => 17u8, 2 => 17u8, 3 => 30u8, 4 => 16u8, 5 => 16u8, _ => 16u8 }, // P
+		81u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 17u8, 3 => 17u8, 4 => 21u8, 5 => 18u8, _ => 13u8 }, // Q
+		82u8 => match row { 0 => 30u8, 1 => 17u8, 2 => 17u8, 3 => 30u8, 4 => 20u8, 5 => 18u8, _ => 17u8 }, // R
+		83u8 => match row { 0 => 15u8, 1 => 16u8, 2 => 16u8, 3 => 14u8, 4 => 1u8, 5 => 1u8, _ => 30u8 },   // S
+		84u8 => match row { 0 => 31u8, 1 => 4u8, 2 => 4u8, 3 => 4u8, 4 => 4u8, 5 => 4u8, _ => 4u8 },       // T
+		85u8 => match row { 0 => 17u8, 1 => 17u8, 2 => 17u8, 3 => 17u8, 4 => 17u8, 5 => 17u8, _ => 14u8 }, // U
+		86u8 => match row { 0 => 17u8, 1 => 17u8, 2 => 17u8, 3 => 17u8, 4 => 17u8, 5 => 10u8, _ => 4u8 },  // V
+		87u8 => match row { 0 => 17u8, 1 => 17u8, 2 => 17u8, 3 => 21u8, 4 => 21u8, 5 => 27u8, _ => 17u8 }, // W
+		88u8 => match row { 0 => 17u8, 1 => 17u8, 2 => 10u8, 3 => 4u8, 4 => 10u8, 5 => 17u8, _ => 17u8 },  // X
+		89u8 => match row { 0 => 17u8, 1 => 17u8, 2 => 10u8, 3 => 4u8, 4 => 4u8, 5 => 4u8, _ => 4u8 },     // Y
+		90u8 => match row { 0 => 31u8, 1 => 1u8, 2 => 2u8, 3 => 4u8, 4 => 8u8, 5 => 16u8, _ => 31u8 },     // Z
+		33u8 => match row { 0 => 4u8, 1 => 4u8, 2 => 4u8, 3 => 4u8, 4 => 4u8, 5 => 0u8, _ => 4u8 },        // !
+		40u8 => match row { 0 => 2u8, 1 => 4u8, 2 => 8u8, 3 => 8u8, 4 => 8u8, 5 => 4u8, _ => 2u8 },        // (
+		41u8 => match row { 0 => 8u8, 1 => 4u8, 2 => 2u8, 3 => 2u8, 4 => 2u8, 5 => 4u8, _ => 8u8 },        // )
+		42u8 => match row { 1 => 21u8, 2 => 14u8, 3 => 31u8, 4 => 14u8, 5 => 21u8, _ => 0u8 },             // *
+		43u8 => match row { 1 => 4u8, 2 => 4u8, 3 => 31u8, 4 => 4u8, 5 => 4u8, _ => 0u8 },                 // +
+		44u8 => match row { 4 => 4u8, 5 => 4u8, 6 => 8u8, _ => 0u8 },                                      // ,
+		45u8 => match row { 3 => 31u8, _ => 0u8 },                                                         // -
+		46u8 => match row { 5 => 12u8, 6 => 12u8, _ => 0u8 },                                              // .
+		47u8 => match row { 0 => 1u8, 1 => 1u8, 2 => 2u8, 3 => 4u8, 4 => 8u8, 5 => 16u8, _ => 16u8 },      // /
+		58u8 => match row { 1 => 4u8, 2 => 4u8, 4 => 4u8, 5 => 4u8, _ => 0u8 },                            // :
+		61u8 => match row { 2 => 31u8, 4 => 31u8, _ => 0u8 },                                              // =
+		63u8 => match row { 0 => 14u8, 1 => 17u8, 2 => 1u8, 3 => 6u8, 4 => 4u8, 5 => 0u8, _ => 4u8 },      // ?
+		91u8 => match row { 0 => 14u8, 1 => 8u8, 2 => 8u8, 3 => 8u8, 4 => 8u8, 5 => 8u8, _ => 14u8 },      // [
+		93u8 => match row { 0 => 14u8, 1 => 2u8, 2 => 2u8, 3 => 2u8, 4 => 2u8, 5 => 2u8, _ => 14u8 },      // ]
+		95u8 => match row { 6 => 31u8, _ => 0u8 },                                                         // _
 		_ => 0u8,
 	}
 }
 
-pub fn sprite_author.draw_label(mut buf: Vec<u8>, w: i32, h: i32, x0: i32, y0: i32, text: str, scale: i32, r: u8, g: u8, b: u8) {
+priv fn label_width_px(text: str, scale: i32) -> i32 {
+	let len = std.bytes.of_str(text).len().to_i32()
+	if len <= 0i32 { 0i32 } else { (len * 6i32 - 1i32) * scale }
+}
+
+priv fn draw_label_clipped(
+	mut buf: Vec<u8>,
+	w: i32,
+	h: i32,
+	x0: i32,
+	y0: i32,
+	max_x: i32,
+	text: str,
+	scale: i32,
+	r: u8,
+	g: u8,
+	b: u8,
+) {
 	let bytes = std.bytes.of_str(text)
 	let cx = x0
+	let step = 6i32 * scale
 	for i in 0..bytes.len() {
+		if cx + 5i32 * scale > max_x { break }
 		let ch = bytes[i]
-		for ry in 0..5i32 {
-			let bits = glyph_row_bits(ch, ry)
-			for rx in 0..3i32 {
-				if ((bits >> (2i32 - rx).to_u8()) & 1u8) != 0u8 {
+		for ry in 0..7i32 {
+			let bits = glyph_5x7_row(ch, ry)
+			for rx in 0..5i32 {
+				if ((bits >> (4i32 - rx).to_u8()) & 1u8) != 0u8 {
 					for sy in 0..scale {
 						for sx in 0..scale {
 							put_px(mut buf, w, h, cx + rx * scale + sx, y0 + ry * scale + sy, r, g, b, 255u8)
@@ -451,7 +792,70 @@ pub fn sprite_author.draw_label(mut buf: Vec<u8>, w: i32, h: i32, x0: i32, y0: i
 				}
 			}
 		}
-		cx += 4i32 * scale
+		cx += step
+	}
+}
+
+/// Draws text using the 5x7 bitmap font scaled by `scale`.
+pub fn sprite_author.draw_label(
+	mut buf: Vec<u8>,
+	w: i32,
+	h: i32,
+	x0: i32,
+	y0: i32,
+	text: str,
+	scale: i32,
+	r: u8,
+	g: u8,
+	b: u8,
+) {
+	draw_label_clipped(mut buf, w, h, x0, y0, w, text, scale, r, g, b)
+}
+
+priv fn contact_active_on_frame(ct: sprite_author.ContactDef, looping: bool, fi: u32) -> bool {
+	if ct.start_frame <= ct.end_frame {
+		fi >= ct.start_frame && fi <= ct.end_frame
+	} else if looping {
+		fi >= ct.start_frame || fi <= ct.end_frame
+	} else {
+		false
+	}
+}
+
+/// Derives the ground line `y` for `(clip_idx, frame_idx)` from active clip contacts, falling back
+/// to the first clip contact and then `doc.pivot.y`.
+pub fn sprite_author.resolve_frame_ground_y(
+	doc: sprite_author.SpriteDocument,
+	clip_idx: u64,
+	frame_idx: u64,
+) -> f32 {
+	if clip_idx < doc.clips.len() {
+		let cl = doc.clips[clip_idx]
+		let fi = frame_idx.to_u32()
+		for k in 0..cl.contacts.len() {
+			let ct = cl.contacts[k]
+			if contact_active_on_frame(ct, cl.looping, fi) {
+				return ct.ground_y
+			}
+		}
+		if !cl.contacts.is_empty() {
+			return cl.contacts[0u64].ground_y
+		}
+	}
+	doc.pivot.y
+}
+
+priv fn format_coord(v: f32) -> str {
+	let r = std.f32.round(v)
+	if std.f32.abs(v - r) < 0.05f32 {
+		"${r.to_i32()}"
+	} else {
+		let tenths = std.f32.round(v * 10.0f32).to_i32()
+		let neg = tenths < 0i32
+		let at = std.i32.abs(tenths)
+		let whole = at / 10i32
+		let frac = at % 10i32
+		if neg { "-${whole}.${frac}" } else { "${whole}.${frac}" }
 	}
 }
 
@@ -464,7 +868,8 @@ priv fn ov_map_y(oy: i32, zf: f32, fy: f32) -> i32 {
 	oy + std.f32.round(fy * zf).to_i32()
 }
 
-/// Draws bone skeleton, pivot crosshair, sockets, and tagged hit/hurt boxes onto an upscaled RGBA buffer.
+/// Draws optional ground line, optional bone skeleton, pivot crosshair, sockets, and tagged
+/// hit/hurt boxes onto an upscaled RGBA buffer.
 pub fn sprite_author.draw_frame_overlays(
 	mut buf: Vec<u8>,
 	buf_w: i32,
@@ -477,9 +882,20 @@ pub fn sprite_author.draw_frame_overlays(
 	clip_idx: u64,
 	frame_idx: u64,
 	baked_frame: sprite_author.BakedFrame,
+	flags: sprite_author.OverlayFlags,
 ) {
 	let cw = doc.width.to_f32()
 	let zf = zoom.to_f32()
+	let cell_w = doc.width.to_i32() * zoom
+	let cell_h = doc.height.to_i32() * zoom
+
+	// Ground line (teal/seafoam horizontal line across the cell)
+	if flags.draw_ground && cell_w > 0i32 && cell_h > 0i32 {
+		let gy = ov_map_y(oy, zf, flags.ground_y)
+		if gy >= oy && gy < oy + cell_h {
+			draw_line_rgba(mut buf, buf_w, buf_h, ox, gy, ox + cell_w - 1i32, gy, 80u8, 220u8, 180u8, 200u8)
+		}
+	}
 
 	// Pivot crosshair (cyan)
 	let px = ov_map_x(ox, cw, zf, flip_x, doc.pivot.x)
@@ -487,8 +903,8 @@ pub fn sprite_author.draw_frame_overlays(
 	draw_line_rgba(mut buf, buf_w, buf_h, px - 5i32, py, px + 5i32, py, 60u8, 240u8, 255u8, 255u8)
 	draw_line_rgba(mut buf, buf_w, buf_h, px, py - 5i32, px, py + 5i32, 60u8, 240u8, 255u8, 255u8)
 
-	// Bones (yellow lines + dots)
-	if clip_idx < doc.clips.len() && frame_idx < doc.clips[clip_idx].frames.len() {
+	// Bones (yellow lines + dots, optional so Dual view stays uncluttered)
+	if flags.draw_bones && clip_idx < doc.clips.len() && frame_idx < doc.clips[clip_idx].frames.len() {
 		let frame = doc.clips[clip_idx].frames[frame_idx]
 		for bi in 0..doc.bones.len() {
 			let b = doc.bones[bi]
@@ -538,8 +954,12 @@ pub fn sprite_author.draw_frame_overlays(
 		let sx = ov_map_x(ox, cw, zf, flip_x, sk.x)
 		let sy = ov_map_y(oy, zf, sk.y)
 		put_px(mut buf, buf_w, buf_h, sx, sy - 2i32, 255u8, 80u8, 240u8, 255u8)
+		put_px(mut buf, buf_w, buf_h, sx - 1i32, sy - 1i32, 255u8, 80u8, 240u8, 255u8)
+		put_px(mut buf, buf_w, buf_h, sx + 1i32, sy - 1i32, 255u8, 80u8, 240u8, 255u8)
 		put_px(mut buf, buf_w, buf_h, sx - 2i32, sy, 255u8, 80u8, 240u8, 255u8)
 		put_px(mut buf, buf_w, buf_h, sx + 2i32, sy, 255u8, 80u8, 240u8, 255u8)
+		put_px(mut buf, buf_w, buf_h, sx - 1i32, sy + 1i32, 255u8, 80u8, 240u8, 255u8)
+		put_px(mut buf, buf_w, buf_h, sx + 1i32, sy + 1i32, 255u8, 80u8, 240u8, 255u8)
 		put_px(mut buf, buf_w, buf_h, sx, sy + 2i32, 255u8, 80u8, 240u8, 255u8)
 	}
 
@@ -620,80 +1040,312 @@ pub fn sprite_author.blit_frame_zoomed(
 	}
 }
 
-/// Renders a labeled contact-sheet filmstrip RGBA buffer with one row per clip and optional overlays.
+priv struct LegendSwatch {
+	pub label: str
+	pub r: u8
+	pub g: u8
+	pub b: u8
+}
+
+priv fn build_legend_swatches(layout: sprite_author.SheetLayout) -> Vec<LegendSwatch> {
+	let items: Vec<LegendSwatch> = [
+		LegendSwatch { label: "GROUND", r: 80u8, g: 220u8, b: 180u8 },
+		LegendSwatch { label: "PIVOT", r: 60u8, g: 240u8, b: 255u8 },
+		LegendSwatch { label: "HURT", r: 64u8, g: 235u8, b: 110u8 },
+		LegendSwatch { label: "HIT", r: 255u8, g: 64u8, b: 64u8 },
+		LegendSwatch { label: "SOCKETS", r: 255u8, g: 80u8, b: 240u8 },
+	]
+	if layout is .Overlay {
+		items.push(LegendSwatch { label: "BONES", r: 255u8, g: 220u8, b: 64u8 })
+	}
+	items
+}
+
+priv fn draw_pill_badge(
+	mut buf: Vec<u8>,
+	w: i32,
+	h: i32,
+	x0: i32,
+	y0: i32,
+	max_x: i32,
+	text: str,
+	scale: i32,
+	bg_r: u8,
+	bg_g: u8,
+	bg_b: u8,
+	fg_r: u8,
+	fg_g: u8,
+	fg_b: u8,
+) -> i32 {
+	let pad_x = 2i32 * scale
+	let pad_y = 1i32 * scale
+	let tw = label_width_px(text, scale)
+	let bw = tw + pad_x * 2i32
+	let bh = 7i32 * scale + pad_y * 2i32
+	let avail = max_x - x0
+	if avail < 8i32 * scale { return x0 }
+	let clipped_w = std.num.min(bw, avail)
+	fill_rect_rgba(mut buf, w, h, x0, y0, clipped_w, bh, bg_r, bg_g, bg_b, 255u8)
+	draw_label_clipped(mut buf, w, h, x0 + pad_x, y0 + pad_y, x0 + clipped_w - 1i32, text, scale, fg_r, fg_g, fg_b)
+	x0 + clipped_w + 3i32 * scale
+}
+
+priv fn collect_clip_baked_indices(
+	doc: sprite_author.SpriteDocument,
+	baked: sprite_author.BakedSpriteSet,
+) -> Vec<Vec<u64>> {
+	let per_clip: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(doc.clips.len())
+	for ci in 0..doc.clips.len() {
+		let cl = doc.clips[ci]
+		let idxs: Vec<u64> = Vec.with_capacity<u64>(cl.frames.len())
+		for bi in 0..baked.frames.len() {
+			if baked.frames[bi].clip_name == cl.name {
+				idxs.push(bi)
+			}
+		}
+		per_clip.push(idxs)
+	}
+	per_clip
+}
+
+@derive(Copy)
+priv struct ChunkPlan {
+	pub start: u64
+	pub end: u64
+	pub has_events: bool
+	pub has_contacts: bool
+	pub height: i32
+}
+
+/// Renders a labeled contact-sheet filmstrip RGBA buffer with a header bar, legend, clip
+/// subheaders, row wrapping under ~1600 px, event/contact badges, and `Dual`/`Overlay`/`Clean`
+/// layout modes.
 pub fn sprite_author.render_contact_sheet(
 	doc: sprite_author.SpriteDocument,
 	baked: sprite_author.BakedSpriteSet,
-	overlays: bool,
+	layout: sprite_author.SheetLayout,
 ) -> (u32, u32, Vec<u8>) {
-	let zoom = if doc.width <= 128u32 { 2i32 } else { 1i32 }
-	let cell_w = doc.width.to_i32() * zoom
-	let cell_h = doc.height.to_i32() * zoom
-	let pad: i32 = 8i32
-	let cap_h: i32 = 16i32
-	let max_cols: u64 = 1u64
-	for ci in 0..doc.clips.len() {
-		if doc.clips[ci].frames.len() > max_cols {
-			max_cols = doc.clips[ci].frames.len()
-		}
+	let max_dim = std.num.max(doc.width, doc.height)
+	let zoom = if max_dim <= 128u32 { 2i32 } else { 1i32 }
+	let cell_w = std.num.max(1i32, doc.width.to_i32() * zoom)
+	let cell_h = std.num.max(1i32, doc.height.to_i32() * zoom)
+	let pad: i32 = 10i32
+	let max_cols = std.num.max(1i32, (1600i32 - pad) / (cell_w + pad))
+
+	let cell_font_scale = if doc.height >= 192u32 { 2i32 } else { 1i32 }
+	let clip_font_scale = if doc.height >= 192u32 { 2i32 } else { 1i32 }
+	let title_scale: i32 = 2i32
+	let legend_scale: i32 = 1i32
+
+	let title_text = "${doc.name}  ${doc.width}x${doc.height}  ${doc.mode}  PIVOT (${format_coord(doc.pivot.x)},${format_coord(doc.pivot.y)})"
+	let legend = build_legend_swatches(layout)
+	let legend_w: i32 = pad
+	for li in 0..legend.len() {
+		legend_w += 10i32 + 4i32 + label_width_px(legend[li].label, legend_scale) + 12i32
 	}
-	let rows = std.num.max(1u64, doc.clips.len())
-	let total_w = (max_cols.to_i32() * (cell_w + pad) + pad).to_u32()
-	let total_h = (rows.to_i32() * (cell_h + cap_h + pad) + pad).to_u32()
-	let buf = Vec.with_capacity<u8>(total_w.to_u64() * total_h.to_u64() * 4u64)
-	for _ in 0..(total_w.to_u64() * total_h.to_u64()) {
-		buf.push(20u8); buf.push(22u8); buf.push(28u8); buf.push(255u8)
+
+	let clip_baked = collect_clip_baked_indices(doc, baked)
+	let used_cols: i32 = 1i32
+	let clip_header_max_w: i32 = 0i32
+	let clip_headers: Vec<str> = Vec.with_capacity<str>(doc.clips.len())
+	let all_chunks: Vec<Vec<ChunkPlan>> = Vec.with_capacity<Vec<ChunkPlan>>(doc.clips.len())
+
+	let cells_h = if layout is .Dual {
+		cell_h * 2i32 + 4i32
+	} else {
+		cell_h
 	}
-	let idx: u64 = 0u64
+	let base_footer_h = 7i32 * cell_font_scale + 6i32
+	let badge_row_h = 9i32 * cell_font_scale + 4i32
+	let clip_bar_h = 7i32 * clip_font_scale + 10i32
+
 	for ci in 0..doc.clips.len() {
 		let cl = doc.clips[ci]
-		let oy = pad + ci.to_i32() * (cell_h + cap_h + pad)
-		for fi in 0..cl.frames.len() {
-			let bf = baked.frames[idx]
-			let ox = pad + fi.to_i32() * (cell_w + pad)
-			sprite_author.blit_frame_zoomed(
-				mut buf,
-				total_w.to_i32(),
-				total_h.to_i32(),
-				ox,
-				oy,
-				zoom,
-				false,
-				"checker",
-				bf.width,
-				bf.height,
-				bf.rgba.view_of(),
-			)
-			if overlays {
-				sprite_author.draw_frame_overlays(
-					mut buf,
-					total_w.to_i32(),
-					total_h.to_i32(),
-					ox,
-					oy,
-					zoom,
-					false,
-					doc,
-					ci,
-					fi,
-					bf,
-				)
+		let n_frames = clip_baked[ci].len()
+		let c_cols = std.num.min(n_frames.to_i32(), max_cols)
+		if c_cols > used_cols { used_cols = c_cols }
+
+		let loop_str = if cl.looping { "LOOP" } else { "ONE-SHOT" }
+		let hdr = "${cl.name}  ${cl.frames.len()}F  ${loop_str}  TRAVEL ${format_coord(cl.travel_px)}PX"
+		let hw = label_width_px(hdr, clip_font_scale) + pad * 2i32
+		if hw > clip_header_max_w { clip_header_max_w = hw }
+		clip_headers.push(hdr)
+
+		let chunks: Vec<ChunkPlan> = []
+		let start: u64 = 0u64
+		while start < n_frames {
+			let end = std.num.min(n_frames, start + max_cols.to_u64())
+			let has_ev = false
+			let has_ct = false
+			for fi in start..end {
+				let bf = baked.frames[clip_baked[ci][fi]]
+				if !bf.events.is_empty() { has_ev = true }
+				for k in 0..cl.contacts.len() {
+					if contact_active_on_frame(cl.contacts[k], cl.looping, fi.to_u32()) {
+						has_ct = true
+						break
+					}
+				}
 			}
-			draw_rect_outline(mut buf, total_w.to_i32(), total_h.to_i32(), ox, oy, cell_w, cell_h, 70u8, 78u8, 92u8, 255u8)
-			sprite_author.draw_label(
-				mut buf,
-				total_w.to_i32(),
-				total_h.to_i32(),
-				ox + 2i32,
-				oy + cell_h + 4i32,
-				"${cl.name}:${fi} ${bf.duration_ms}MS",
-				1i32,
-				220u8,
-				226u8,
-				238u8,
-			)
-			idx += 1u64
+			let fh = base_footer_h
+				+ (if has_ev { badge_row_h } else { 0i32 })
+				+ (if has_ct { badge_row_h } else { 0i32 })
+			chunks.push(ChunkPlan {
+				start: start,
+				end: end,
+				has_events: has_ev,
+				has_contacts: has_ct,
+				height: cells_h + fh + pad,
+			})
+			start = end
+		}
+		all_chunks.push(chunks)
+	}
+
+	let grid_w = used_cols * (cell_w + pad) + pad
+	let title_w = label_width_px(title_text, title_scale) + pad * 2i32
+	let header_need_w = std.num.max(title_w, std.num.max(legend_w, clip_header_max_w))
+	let total_w_i = std.num.max(grid_w, std.num.min(1600i32, header_need_w))
+	let header_h: i32 = 8i32 + 7i32 * title_scale + 8i32 + 7i32 * legend_scale + 9i32
+
+	let total_h_i: i32 = header_h + pad
+	for ci in 0..doc.clips.len() {
+		total_h_i += clip_bar_h + pad
+		let chunks = all_chunks[ci]
+		for k in 0..chunks.len() {
+			total_h_i += chunks[k].height
+		}
+		if chunks.is_empty() {
+			total_h_i += pad
 		}
 	}
+	if total_h_i < header_h + pad * 2i32 {
+		total_h_i = header_h + pad * 2i32
+	}
+
+	let total_w = total_w_i.to_u32()
+	let total_h = total_h_i.to_u32()
+	let buf = Vec.with_capacity<u8>(total_w.to_u64() * total_h.to_u64() * 4u64)
+	for _ in 0..(total_w.to_u64() * total_h.to_u64()) {
+		buf.push(18u8); buf.push(20u8); buf.push(26u8); buf.push(255u8)
+	}
+
+	// Top header bar + color-coded legend
+	fill_rect_rgba(mut buf, total_w_i, total_h_i, 0i32, 0i32, total_w_i, header_h, 28u8, 32u8, 42u8, 255u8)
+	draw_line_rgba(mut buf, total_w_i, total_h_i, 0i32, header_h - 1i32, total_w_i - 1i32, header_h - 1i32, 62u8, 70u8, 86u8, 255u8)
+	draw_label_clipped(mut buf, total_w_i, total_h_i, pad, 8i32, total_w_i - pad, title_text, title_scale, 238u8, 242u8, 250u8)
+
+	let lx = pad
+	let ly = 8i32 + 7i32 * title_scale + 8i32
+	for li in 0..legend.len() {
+		let sw = legend[li]
+		let item_w = 10i32 + 4i32 + label_width_px(sw.label, legend_scale)
+		if lx + item_w > total_w_i - pad { break }
+		fill_rect_rgba(mut buf, total_w_i, total_h_i, lx, ly, 9i32, 7i32, sw.r, sw.g, sw.b, 255u8)
+		draw_label_clipped(mut buf, total_w_i, total_h_i, lx + 13i32, ly, total_w_i - pad, sw.label, legend_scale, 198u8, 206u8, 220u8)
+		lx += item_w + 12i32
+	}
+
+	// Render each clip section
+	let cur_y = header_h + pad
+	for ci in 0..doc.clips.len() {
+		let cl = doc.clips[ci]
+		fill_rect_rgba(mut buf, total_w_i, total_h_i, pad, cur_y, total_w_i - pad * 2i32, clip_bar_h, 32u8, 38u8, 50u8, 255u8)
+		draw_rect_outline(mut buf, total_w_i, total_h_i, pad, cur_y, total_w_i - pad * 2i32, clip_bar_h, 58u8, 68u8, 84u8, 255u8)
+		draw_label_clipped(mut buf, total_w_i, total_h_i, pad + 6i32, cur_y + 5i32, total_w_i - pad - 4i32, clip_headers[ci], clip_font_scale, 222u8, 232u8, 248u8)
+		cur_y += clip_bar_h + pad
+
+		let chunks = all_chunks[ci]
+		for k in 0..chunks.len() {
+			let ch = chunks[k]
+			for fi in ch.start..ch.end {
+				let col = (fi - ch.start).to_i32()
+				let ox = pad + col * (cell_w + pad)
+				let bf = baked.frames[clip_baked[ci][fi]]
+				let gy = sprite_author.resolve_frame_ground_y(doc, ci, fi)
+
+				match layout {
+					sprite_author.SheetLayout.Dual => {
+						// Clean art row directly above overlay row (without bone clutter)
+						sprite_author.blit_frame_zoomed(
+							mut buf, total_w_i, total_h_i, ox, cur_y, zoom, false, "checker",
+							bf.width, bf.height, bf.rgba.view_of(),
+						)
+						draw_rect_outline(mut buf, total_w_i, total_h_i, ox, cur_y, cell_w, cell_h, 70u8, 78u8, 92u8, 255u8)
+
+						let oy_ov = cur_y + cell_h + 4i32
+						sprite_author.blit_frame_zoomed(
+							mut buf, total_w_i, total_h_i, ox, oy_ov, zoom, false, "checker",
+							bf.width, bf.height, bf.rgba.view_of(),
+						)
+						sprite_author.draw_frame_overlays(
+							mut buf, total_w_i, total_h_i, ox, oy_ov, zoom, false, doc, ci, fi, bf,
+							sprite_author.OverlayFlags { draw_bones: false, draw_ground: true, ground_y: gy },
+						)
+						draw_rect_outline(mut buf, total_w_i, total_h_i, ox, oy_ov, cell_w, cell_h, 86u8, 98u8, 118u8, 255u8)
+					}
+					sprite_author.SheetLayout.Overlay => {
+						sprite_author.blit_frame_zoomed(
+							mut buf, total_w_i, total_h_i, ox, cur_y, zoom, false, "checker",
+							bf.width, bf.height, bf.rgba.view_of(),
+						)
+						sprite_author.draw_frame_overlays(
+							mut buf, total_w_i, total_h_i, ox, cur_y, zoom, false, doc, ci, fi, bf,
+							sprite_author.OverlayFlags { draw_bones: true, draw_ground: true, ground_y: gy },
+						)
+						draw_rect_outline(mut buf, total_w_i, total_h_i, ox, cur_y, cell_w, cell_h, 86u8, 98u8, 118u8, 255u8)
+					}
+					sprite_author.SheetLayout.Clean => {
+						sprite_author.blit_frame_zoomed(
+							mut buf, total_w_i, total_h_i, ox, cur_y, zoom, false, "checker",
+							bf.width, bf.height, bf.rgba.view_of(),
+						)
+						draw_rect_outline(mut buf, total_w_i, total_h_i, ox, cur_y, cell_w, cell_h, 70u8, 78u8, 92u8, 255u8)
+					}
+				}
+
+				// Cell footer: frame index + duration, highlighted event badges, active contact badges
+				let fy = cur_y + cells_h + 4i32
+				let max_x = ox + cell_w
+				draw_label_clipped(
+					mut buf, total_w_i, total_h_i, ox + 2i32, fy, max_x,
+					"F${fi} ${bf.duration_ms}MS", cell_font_scale, 224u8, 230u8, 242u8,
+				)
+				let annot_y = fy + 7i32 * cell_font_scale + 4i32
+				if ch.has_events {
+					let bx = ox
+					for ei in 0..bf.events.len() {
+						bx = draw_pill_badge(
+							mut buf, total_w_i, total_h_i, bx, annot_y, max_x,
+							bf.events[ei], cell_font_scale,
+							238u8, 184u8, 46u8,
+							20u8, 22u8, 28u8,
+						)
+					}
+					annot_y += badge_row_h
+				}
+				if ch.has_contacts {
+					let ct_scale = 1i32
+					let bx = ox
+					for cti in 0..cl.contacts.len() {
+						let ct = cl.contacts[cti]
+						if contact_active_on_frame(ct, cl.looping, fi.to_u32()) {
+							bx = draw_pill_badge(
+								mut buf, total_w_i, total_h_i, bx, annot_y, max_x,
+								"ON ${ct.socket}", ct_scale,
+								64u8, 198u8, 162u8,
+								16u8, 24u8, 24u8,
+							)
+						}
+					}
+				}
+			}
+			cur_y += ch.height
+		}
+		if chunks.is_empty() {
+			cur_y += pad
+		}
+	}
+
 	(total_w, total_h, buf)
 }
