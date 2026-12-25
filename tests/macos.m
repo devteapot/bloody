@@ -20,7 +20,7 @@ uint32_t bgn_present_swapchain(uint64_t);
 uint32_t bgn_error_count(uint64_t);
 uint64_t ban_init(uint32_t);
 uint32_t ban_has_hardware(uint64_t);
-uint32_t ban_play(uint64_t, uint32_t, float, float, float, float, uint32_t);
+uint32_t ban_play_bus(uint64_t, uint32_t, float, float, float, float, uint32_t, uint32_t);
 uint64_t ban_active_voices(uint64_t);
 void ban_shutdown(uint64_t);
 
@@ -103,7 +103,7 @@ int main(void) {
         // A silent voice expires only if the hardware callback runs the mixer.
         uint64_t audio = ban_init(1);
         assert(audio && ban_has_hardware(audio));
-        assert(ban_play(audio, 1, 220, 0, 0, 0.10f, 0));
+        assert(ban_play_bus(audio, 1, 220, 0, 0, 0.10f, 0, 0));
         assert(ban_active_voices(audio) == 1);
         for (int i = 0; i < 200 && ban_active_voices(audio); i++) usleep(10000);
         assert(!ban_active_voices(audio));
