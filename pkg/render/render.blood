@@ -108,9 +108,53 @@ pub fn render.RenderGraph.add_pass(mut g: render.RenderGraph, name: str, reads: 
 	id
 }
 
+priv fn heap_push_u32(mut h: Vec<u32>, val: u32) {
+	h.push(val)
+	let i = h.len() - 1u64
+	while i > 0u64 {
+		let parent = (i - 1u64) / 2u64
+		if h[parent] <= h[i] {
+			break
+		}
+		let tmp = h[parent]
+		h[parent] = h[i]
+		h[i] = tmp
+		i = parent
+	}
+}
+
+priv fn heap_pop_u32(mut h: Vec<u32>) -> u32 {
+	let top = h[0]
+	let last = h.len() - 1u64
+	h[0] = h[last]
+	let _ = h.try_pop()
+	let n = h.len()
+	let i: u64 = 0u64
+	while true {
+		let left = i * 2u64 + 1u64
+		let right = left + 1u64
+		let smallest = i
+		if left < n && h[left] < h[smallest] {
+			smallest = left
+		}
+		if right < n && h[right] < h[smallest] {
+			smallest = right
+		}
+		if smallest == i {
+			break
+		}
+		let tmp = h[i]
+		h[i] = h[smallest]
+		h[smallest] = tmp
+		i = smallest
+	}
+	top
+}
+
 pub fn render.RenderGraph.plan(g: render.RenderGraph) -> render.PlannedGraph fails { render.GraphError } {
 	let res_count = g.resources.len().to_u32()
-	for i in 0..g.passes.len() {
+	let pass_count = g.passes.len()
+	for i in 0..pass_count {
 		let p = g.passes[i]
 		for r in 0..p.reads.len() {
 			if p.reads[r] >= res_count {
@@ -124,37 +168,141 @@ pub fn render.RenderGraph.plan(g: render.RenderGraph) -> render.PlannedGraph fai
 		}
 	}
 
-	let order: Vec<u32> = []
-	let remaining: Vec<u32> = []
-	for i in 0..g.passes.len() {
-		remaining.push(g.passes[i].id)
+	// Collect per-resource writers and readers in pass declaration order (deduplicated per pass).
+	let res_writers: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(g.resources.len())
+	let res_readers: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(g.resources.len())
+	for _ in 0..g.resources.len() {
+		res_writers.push([])
+		res_readers.push([])
 	}
-	while !remaining.is_empty() {
-		let progressed = false
-		let idx: u64 = 0u64
-		while idx < remaining.len() {
-			let pid = remaining[idx]
-			let p = g.passes[pid.to_u64()]
-			let ready = true
-			for r in 0..p.reads.len() {
-				let res_id = p.reads[r]
-				for other_i in 0..remaining.len() {
-					let oid = remaining[other_i]
-					if oid != pid && g.passes[oid.to_u64()].writes.contains(res_id) {
-						ready = false
-					}
-				}
-			}
-			if ready {
-				order.push(pid)
-				ecs.vec_swap_remove_drop(mut remaining, idx)
-				progressed = true
-			} else {
-				idx += 1u64
+	for i in 0..pass_count {
+		let pid = g.passes[i].id
+		let p = g.passes[i]
+		for w in 0..p.writes.len() {
+			let rid = p.writes[w].to_u64()
+			let ws = res_writers[rid]
+			if ws.is_empty() || ws[ws.len() - 1u64] != pid {
+				res_writers[rid].push(pid)
 			}
 		}
-		if !progressed {
-			fail render.GraphError.CycleDetected("render graph pass dependency cycle")
+		for r in 0..p.reads.len() {
+			let rid = p.reads[r].to_u64()
+			let rs = res_readers[rid]
+			if rs.is_empty() || rs[rs.len() - 1u64] != pid {
+				res_readers[rid].push(pid)
+			}
+		}
+	}
+
+	// Build pass dependency DAG:
+	// - WAW: sequential writes to the same resource keep declaration order.
+	// - RAW: a read depends on the last earlier writer (or the final writer if all writers were declared later).
+	// - WAR: a read finishes before the next later writer overwrites the resource.
+	let adj: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(pass_count)
+	let indeg: Vec<u32> = Vec.with_capacity<u32>(pass_count)
+	for _ in 0..pass_count {
+		adj.push([])
+		indeg.push(0u32)
+	}
+	for rid in 0..g.resources.len() {
+		let ws = res_writers[rid]
+		let rs = res_readers[rid]
+		if ws.is_empty() {
+			continue
+		}
+		// WAW edges in declaration order.
+		if ws.len() > 1u64 {
+			for k in 0..(ws.len() - 1u64) {
+				let src = ws[k].to_u64()
+				let dst = ws[k + 1u64]
+				adj[src].push(dst)
+				indeg[dst.to_u64()] = indeg[dst.to_u64()] + 1u32
+			}
+		}
+		// RAW and WAR edges for readers that do not themselves write `rid` (RMW passes already get WAW edges).
+		let w_cursor: u64 = 0u64
+		for ri in 0..rs.len() {
+			let rpid = rs[ri]
+			while w_cursor < ws.len() && ws[w_cursor] < rpid {
+				w_cursor += 1u64
+			}
+			// If rpid also writes `rid`, its WAW edges already order it between prev_w and next_w.
+			if w_cursor < ws.len() && ws[w_cursor] == rpid {
+				continue
+			}
+			if w_cursor > 0u64 {
+				// Last earlier writer -> reader (RAW).
+				let prev_w = ws[w_cursor - 1u64].to_u64()
+				adj[prev_w].push(rpid)
+				indeg[rpid.to_u64()] = indeg[rpid.to_u64()] + 1u32
+				// Reader -> next later writer (WAR).
+				if w_cursor < ws.len() {
+					let next_w = ws[w_cursor]
+					adj[rpid.to_u64()].push(next_w)
+					indeg[next_w.to_u64()] = indeg[next_w.to_u64()] + 1u32
+				}
+			} else {
+				// All writers were declared after this reader (out-of-order declaration): depend on final writer.
+				let last_w = ws[ws.len() - 1u64].to_u64()
+				adj[last_w].push(rpid)
+				indeg[rpid.to_u64()] = indeg[rpid.to_u64()] + 1u32
+			}
+		}
+	}
+
+	// Kahn's topological sort breaking ties by smallest pass declaration id.
+	let ready: Vec<u32> = []
+	for i in 0..pass_count {
+		if indeg[i] == 0u32 {
+			heap_push_u32(mut ready, i.to_u32())
+		}
+	}
+	let order: Vec<u32> = Vec.with_capacity<u32>(pass_count)
+	while !ready.is_empty() {
+		let pid = heap_pop_u32(mut ready)
+		order.push(pid)
+		let outs = adj[pid.to_u64()]
+		for oi in 0..outs.len() {
+			let dst = outs[oi].to_u64()
+			indeg[dst] = indeg[dst] - 1u32
+			if indeg[dst] == 0u32 {
+				heap_push_u32(mut ready, outs[oi])
+			}
+		}
+	}
+	if order.len() != pass_count {
+		fail render.GraphError.CycleDetected("render graph pass dependency cycle")
+	}
+
+	let r_seen: Vec<bool> = Vec.with_capacity<bool>(g.resources.len())
+	let r_first: Vec<u64> = Vec.with_capacity<u64>(g.resources.len())
+	let r_last: Vec<u64> = Vec.with_capacity<u64>(g.resources.len())
+	for _ in 0..g.resources.len() {
+		r_seen.push(false)
+		r_first.push(0u64)
+		r_last.push(0u64)
+	}
+	for step in 0..order.len() {
+		let p = g.passes[order[step].to_u64()]
+		for r in 0..p.reads.len() {
+			let rid = p.reads[r].to_u64()
+			if !r_seen[rid] {
+				r_seen[rid] = true
+				r_first[rid] = step
+				r_last[rid] = step
+			} else {
+				r_last[rid] = step
+			}
+		}
+		for w in 0..p.writes.len() {
+			let rid = p.writes[w].to_u64()
+			if !r_seen[rid] {
+				r_seen[rid] = true
+				r_first[rid] = step
+				r_last[rid] = step
+			} else {
+				r_last[rid] = step
+			}
 		}
 	}
 
@@ -166,22 +314,9 @@ pub fn render.RenderGraph.plan(g: render.RenderGraph) -> render.PlannedGraph fai
 	for r_idx in 0..g.resources.len() {
 		let res = g.resources[r_idx]
 		let rid = res.id
-		let found = false
-		let first_step: u64 = 0u64
-		let last_step: u64 = 0u64
-		for step in 0..order.len() {
-			let p = g.passes[order[step].to_u64()]
-			if p.reads.contains(rid) || p.writes.contains(rid) {
-				if !found {
-					first_step = step
-					last_step = step
-					found = true
-				} else {
-					last_step = step
-				}
-			}
-		}
-		if found {
+		if r_seen[r_idx] {
+			let first_step = r_first[r_idx]
+			let last_step = r_last[r_idx]
 			let assigned: Option<u32> = .None
 			for s in 0..slot_ends.len() {
 				if slot_ends[s] < first_step
@@ -308,8 +443,8 @@ pub struct render.Frustum {
 
 priv fn make_norm_plane(a: f32, b: f32, c: f32, d: f32) -> render.FrustumPlane {
 	let len = std.f32.sqrt(a * a + b * b + c * c)
-	if len <= 0.000001f32 {
-		render.FrustumPlane { nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, d: 0.0f32 }
+	if !(len > 0.000001f32) || !std.f32.is_finite(len) || !std.f32.is_finite(d) {
+		render.FrustumPlane { nx: 0.0f32, ny: 0.0f32, nz: 0.0f32, d: 1.0f32 }
 	} else {
 		let inv = 1.0f32 / len
 		render.FrustumPlane { nx: a * inv, ny: b * inv, nz: c * inv, d: d * inv }
@@ -386,14 +521,22 @@ pub fn render.cull_draws_frustum(
 	out
 }
 
-/// Stable ascending sort of 2D quads by `z_order` (preserves painter's order for equal `z_order`).
+priv fn z_order_gt(a: f32, b: f32) -> bool {
+	let a_nan = a != a
+	let b_nan = b != b
+	if a_nan { !b_nan }
+	else if b_nan { false }
+	else { a > b }
+}
+
+/// Stable ascending sort of 2D quads by `z_order` (preserves painter's order for equal `z_order`; NaN sorts last).
 pub fn render.sort_quads_by_z(mut quads: Vec<render.Quad2D>) {
 	let n = quads.len()
 	let i: u64 = 1u64
 	while i < n {
 		let key = quads[i]
 		let j = i
-		while j > 0u64 && quads[j - 1u64].z_order > key.z_order {
+		while j > 0u64 && z_order_gt(quads[j - 1u64].z_order, key.z_order) {
 			quads[j] = quads[j - 1u64]
 			j -= 1u64
 		}
@@ -427,8 +570,36 @@ pub fn render.Camera3D.default() -> render.Camera3D {
 	}
 }
 
+priv fn safe_look_at_up(eye: spatial.Vec3, target: spatial.Vec3, up: spatial.Vec3) -> spatial.Vec3 {
+	let fwd = target.sub(eye)
+	let flen = fwd.len()
+	let ulen = up.len()
+	let u = if ulen > 1e-6f32 && std.f32.is_finite(ulen) {
+		up.scale(1.0f32 / ulen)
+	} else {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+	if !(flen > 1e-6f32) || !std.f32.is_finite(flen) {
+		return u
+	}
+	let f = fwd.scale(1.0f32 / flen)
+	if f.cross(u).len() > 1e-4f32 {
+		return u
+	}
+	if std.f32.abs(f.z) < 0.9f32 {
+		spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+	} else {
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	}
+}
+
+pub fn render.Camera3D.view_matrix(cam: render.Camera3D) -> spatial.Mat4 {
+	let safe_up = safe_look_at_up(cam.eye, cam.target, cam.up)
+	spatial.Mat4.look_at_rh(cam.eye, cam.target, safe_up)
+}
+
 pub fn render.Camera3D.view_proj(cam: render.Camera3D, aspect: f32) -> spatial.Mat4 {
-	let view = spatial.Mat4.look_at_rh(cam.eye, cam.target, cam.up)
+	let view = cam.view_matrix()
 	if cam.ortho_height > 0.0f32 {
 		let half_h = cam.ortho_height * 0.5f32
 		let half_w = half_h * aspect
@@ -567,20 +738,48 @@ pub fn render.RenderWorld.push_nine_slice_px(
 	view_w: f32,
 	view_h: f32,
 ) {
-	if w <= 0.0f32 || h <= 0.0f32 || view_w <= 0.0f32 || view_h <= 0.0f32 {
+	if !(w > 0.0f32 && h > 0.0f32 && view_w > 0.0f32 && view_h > 0.0f32)
+		|| !std.f32.is_finite(x) || !std.f32.is_finite(y)
+		|| !std.f32.is_finite(w) || !std.f32.is_finite(h)
+		|| !std.f32.is_finite(view_w) || !std.f32.is_finite(view_h)
+	{
 		return ()
 	}
-	let tw = if tex_w > 0.0f32 { tex_w } else { 1.0f32 }
-	let th = if tex_h > 0.0f32 { tex_h } else { 1.0f32 }
-	let bl = std.f32.clamp(border_l, 0.0f32, w * 0.5f32)
-	let br = std.f32.clamp(border_r, 0.0f32, w - bl)
-	let bt = std.f32.clamp(border_t, 0.0f32, h * 0.5f32)
-	let bb = std.f32.clamp(border_b, 0.0f32, h - bt)
+	let tw = if tex_w > 0.0f32 && std.f32.is_finite(tex_w) { tex_w } else { 1.0f32 }
+	let th = if tex_h > 0.0f32 && std.f32.is_finite(tex_h) { tex_h } else { 1.0f32 }
+	let bl_in = if border_l > 0.0f32 && std.f32.is_finite(border_l) { border_l } else { 0.0f32 }
+	let br_in = if border_r > 0.0f32 && std.f32.is_finite(border_r) { border_r } else { 0.0f32 }
+	let bt_in = if border_t > 0.0f32 && std.f32.is_finite(border_t) { border_t } else { 0.0f32 }
+	let bb_in = if border_b > 0.0f32 && std.f32.is_finite(border_b) { border_b } else { 0.0f32 }
+	let bl = std.f32.clamp(bl_in, 0.0f32, w * 0.5f32)
+	let br = std.f32.clamp(br_in, 0.0f32, w - bl)
+	let bt = std.f32.clamp(bt_in, 0.0f32, h * 0.5f32)
+	let bb = std.f32.clamp(bb_in, 0.0f32, h - bt)
+
+	let uv_bl = bl_in
+	let uv_br = br_in
+	if uv_bl + uv_br > tw {
+		let s = tw / (uv_bl + uv_br)
+		uv_bl = uv_bl * s
+		uv_br = uv_br * s
+	}
+	uv_bl = std.f32.clamp(uv_bl, 0.0f32, tw)
+	uv_br = std.f32.clamp(uv_br, 0.0f32, tw - uv_bl)
+
+	let uv_bt = bt_in
+	let uv_bb = bb_in
+	if uv_bt + uv_bb > th {
+		let s = th / (uv_bt + uv_bb)
+		uv_bt = uv_bt * s
+		uv_bb = uv_bb * s
+	}
+	uv_bt = std.f32.clamp(uv_bt, 0.0f32, th)
+	uv_bb = std.f32.clamp(uv_bb, 0.0f32, th - uv_bt)
 
 	let xs: [f32; 4] = [x, x + bl, x + w - br, x + w]
 	let ys: [f32; 4] = [y, y + bt, y + h - bb, y + h]
-	let us: [f32; 4] = [0.0f32, std.f32.clamp(border_l / tw, 0.0f32, 1.0f32), std.f32.clamp(1.0f32 - border_r / tw, 0.0f32, 1.0f32), 1.0f32]
-	let vs: [f32; 4] = [0.0f32, std.f32.clamp(border_t / th, 0.0f32, 1.0f32), std.f32.clamp(1.0f32 - border_b / th, 0.0f32, 1.0f32), 1.0f32]
+	let us: [f32; 4] = [0.0f32, uv_bl / tw, (tw - uv_br) / tw, 1.0f32]
+	let vs: [f32; 4] = [0.0f32, uv_bt / th, (th - uv_bb) / th, 1.0f32]
 
 	for row in 0..3u64 {
 		let py0 = ys[row]
@@ -707,8 +906,9 @@ pub fn render.RenderWorld.push_rotated_sprite_2d(
 ) {
 	let c = std.f32.cos(angle_rad)
 	let s = std.f32.sin(angle_rad)
-	let inv_a = if aspect > 0.01f32 { 1.0f32 / aspect } else { 1.0f32 }
-	let rwx = half_w * aspect
+	let safe_aspect = if aspect > 0.01f32 && std.f32.is_finite(aspect) { aspect } else { 1.0f32 }
+	let inv_a = 1.0f32 / safe_aspect
+	let rwx = half_w * safe_aspect
 	let rwy = half_h
 	let rx0 = (-rwx * c - rwy * s) * inv_a; let ry0 = -rwx * s + rwy * c
 	let rx1 = (rwx * c - rwy * s) * inv_a;  let ry1 = rwx * s + rwy * c
@@ -774,13 +974,12 @@ pub fn render.RenderWorld.push_text_2d(
 ) {
 	let cx = x_left
 	let cy = y_top
-	for i in 0..text.len() {
-		let b = text.byte(i)
-		if b == 10u8 {
+	for ch in text.chars() {
+		if ch == 10u32 {
 			cx = x_left
 			cy = cy - char_h * 1.25f32
-		} else if b >= 33u8 && b < 128u8 {
-			let idx = (b - 32u8).to_u32()
+		} else if ch >= 33u32 && ch < 128u32 {
+			let idx = ch - 32u32
 			let col = (idx % 16u32).to_f32()
 			let row = (idx / 16u32).to_f32()
 			let u0 = col / 16.0f32
@@ -1103,9 +1302,13 @@ priv fn pack_mesh_buffers(mesh: assets.MeshData) -> (Vec<u8>, Vec<u8>) {
 	(std.bytes.Bytes.into_vec(move vb), std.bytes.Bytes.into_vec(move ib))
 }
 
-priv fn align_bpr(width: u32) -> u32 {
-	let raw = width * 4u32
-	((raw + 255u32) / 256u32) * 256u32
+pub fn render.checked_align_bpr(width: u32) -> u32 fails { gpu_api.Error } {
+	let raw = width.to_u64() * 4u64
+	let aligned = ((raw + 255u64) / 256u64) * 256u64
+	if aligned > 0xFFFF_FFFFu64 {
+		fail gpu_api.Error.DeviceError("image width overflows bytes_per_row")
+	}
+	aligned.to_u32()
 }
 
 priv fn strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
@@ -1121,7 +1324,7 @@ priv fn strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) ->
 }
 
 pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let bpr = align_bpr(width)
+	let bpr = render.checked_align_bpr(width)?
 	let buf_size = bpr.to_u64() * height.to_u64()
 
 	let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
@@ -1241,8 +1444,10 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 				if !cur_sc_on || sx != cur_sx || sy != cur_sy || sw != cur_sw || sh != cur_sh {
 					let cx = if sx < width { sx } else { width }
 					let cy = if sy < height { sy } else { height }
-					let cw = if cx + sw <= width { sw } else { width - cx }
-					let ch = if cy + sh <= height { sh } else { height - cy }
+					let max_w = width - cx
+					let max_h = height - cy
+					let cw = if sw <= max_w { sw } else { max_w }
+					let ch = if sh <= max_h { sh } else { max_h }
 					gpu_api.Gpu.set_scissor(mut pass, gpu_api.DeviceBox { x: cx, y: cy, width: cw, height: ch })
 					cur_sc_on = true
 					cur_sx = sx; cur_sy = sy; cur_sw = sw; cur_sh = sh
@@ -1384,8 +1589,10 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 			if !cur_sc_on || sx != cur_sx || sy != cur_sy || sw != cur_sw || sh != cur_sh {
 				let cx = if sx < sc_w { sx } else { sc_w }
 				let cy = if sy < sc_h { sy } else { sc_h }
-				let cw = if cx + sw <= sc_w { sw } else { sc_w - cx }
-				let ch = if cy + sh <= sc_h { sh } else { sc_h - cy }
+				let max_w = sc_w - cx
+				let max_h = sc_h - cy
+				let cw = if sw <= max_w { sw } else { max_w }
+				let ch = if sh <= max_h { sh } else { max_h }
 				gpu_api.Gpu.set_scissor(mut pass, gpu_api.DeviceBox { x: cx, y: cy, width: cw, height: ch })
 				cur_sc_on = true
 				cur_sx = sx; cur_sy = sy; cur_sw = sw; cur_sh = sh
@@ -1412,7 +1619,7 @@ priv struct render.BatchKey3D {
 }
 
 pub fn render.render_3d_offscreen(rw: render.RenderWorld, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let bpr = align_bpr(width)
+	let bpr = render.checked_align_bpr(width)?
 	let buf_size = bpr.to_u64() * height.to_u64()
 
 	let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
@@ -1471,6 +1678,10 @@ pub fn render.render_3d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 	let batch_items: Vec<Vec<render.MeshDraw3D>> = []
 	for i in 0..rw.draws_3d.len() {
 		let d = rw.draws_3d[i]
+		let mesh_check = resolve_mesh_data(rw, d.mesh_id)
+		if mesh_check.vertices.is_empty() || mesh_check.indices.is_empty() {
+			continue
+		}
 		let k = render.BatchKey3D { mesh_id: d.mesh_id, texture_id: d.texture_id }
 		let found_idx: Option<u64> = .None
 		for bi in 0..batch_keys.len() {
@@ -1580,30 +1791,7 @@ pub fn render.render_3d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 }
 
 pub fn render.render_2d_swapchain(rw: render.RenderWorld) needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let tex = gpu_api.Gpu.acquire_swapchain_texture()?
-	defer gpu_api.Gpu.present_swapchain_texture(move tex)
-	let (vbytes, vcount) = render.build_2d_vertex_bytes(rw.quads_2d)
-	let vb_size = if vbytes.len() > 0u64 { vbytes.len() } else { render.QUAD2D_VERT_STRIDE.to_u64() }
-	let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
-		size: vb_size, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
-	})?
-	defer gpu_api.Gpu.destroy_buffer(move vbuf)
-	if vcount > 0u32 {
-		gpu_api.Gpu.write_buffer(mut vbuf, 0u64, vbytes.view_of())
-	}
-	let enc = gpu_api.Gpu.begin_encoder()
-	let pass = gpu_api.Gpu.begin_render(
-		move enc,
-		gpu_api.RenderPassDesc { color: tex.target(), depth: .None, load: .Clear, store: .Store, clear: rw.clear_color },
-	)
-	if vcount > 0u32 {
-		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, vbytes.len())
-		gpu_api.Gpu.draw(mut pass, vcount, 1u32, 0u32, 0u32)
-	}
-	let enc2 = gpu_api.Gpu.end_render(move pass)
-	let cmd = gpu_api.Gpu.finish(move enc2)
-	let fence = gpu_api.Gpu.submit(move cmd)?
-	gpu_api.Gpu.release_fence(move fence)
+	render.render_2d_to_surface(rw)?
 }
 
 priv fn luma_glyph(luma: u8) -> u8 {
@@ -1656,6 +1844,34 @@ pub fn render.render_tui_from_rgba(rgba: [u8], width: u32, height: u32, cols: u3
 	try { out.to_str()? } catch { std.Malformed { .. } => "<tui-encode-error>" }
 }
 
+priv fn point_in_tri_2d(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> bool {
+	let area2 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+	if !(std.f32.abs(area2) > 1e-12f32) {
+		return false
+	}
+	let d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by)
+	let d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy)
+	let d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay)
+	let has_neg = d1 < 0.0f32 || d2 < 0.0f32 || d3 < 0.0f32
+	let has_pos = d1 > 0.0f32 || d2 > 0.0f32 || d3 > 0.0f32
+	!(has_neg && has_pos)
+}
+
+priv fn blend_tui_pixel(mut rgba: Vec<u8>, off: u64, qr: u8, qg: u8, qb: u8, qa: f32) {
+	if qa >= 0.999f32 {
+		rgba[off] = qr
+		rgba[off + 1u64] = qg
+		rgba[off + 2u64] = qb
+		rgba[off + 3u64] = 255u8
+	} else {
+		let inv = 1.0f32 - qa
+		rgba[off] = std.f32.clamp(qr.to_f32() * qa + rgba[off].to_f32() * inv + 0.5f32, 0.0f32, 255.0f32).to_u8()
+		rgba[off + 1u64] = std.f32.clamp(qg.to_f32() * qa + rgba[off + 1u64].to_f32() * inv + 0.5f32, 0.0f32, 255.0f32).to_u8()
+		rgba[off + 2u64] = std.f32.clamp(qb.to_f32() * qa + rgba[off + 2u64].to_f32() * inv + 0.5f32, 0.0f32, 255.0f32).to_u8()
+		rgba[off + 3u64] = 255u8
+	}
+}
+
 /// Projects 2D quads OR 3D objects into a framed TUI ASCII view so both 2D and 3D editor dashboards work.
 pub fn render.render_tui_from_2d(rw: render.RenderWorld, cols: u32, rows: u32, ansi_color: bool) -> str {
 	let w = if cols == 0u32 { 60u32 } else { cols }
@@ -1671,19 +1887,46 @@ pub fn render.render_tui_from_2d(rw: render.RenderWorld, cols: u32, rows: u32, a
 	if !rw.quads_2d.is_empty() {
 		for qi in 0..rw.quads_2d.len() {
 			let q = rw.quads_2d[qi]
+			if !std.f32.is_finite(q.color.a) || q.color.a <= 0.0f32 {
+				continue
+			}
+			let qa = std.f32.clamp(q.color.a, 0.0f32, 1.0f32)
 			let qr = (std.f32.clamp(q.color.r, 0.0f32, 1.0f32) * 255.0f32).to_u8()
 			let qg = (std.f32.clamp(q.color.g, 0.0f32, 1.0f32) * 255.0f32).to_u8()
 			let qb = (std.f32.clamp(q.color.b, 0.0f32, 1.0f32) * 255.0f32).to_u8()
-			let min_x = q.cx - q.half_w; let max_x = q.cx + q.half_w
-			let min_y = q.cy - q.half_h; let max_y = q.cy + q.half_h
-			for ry in 0..h {
-				let ndc_y = 1.0f32 - ((ry.to_f32() + 0.5f32) / h.to_f32()) * 2.0f32
-				if ndc_y >= min_y && ndc_y <= max_y {
-					for rx in 0..w {
-						let ndc_x = ((rx.to_f32() + 0.5f32) / w.to_f32()) * 2.0f32 - 1.0f32
-						if ndc_x >= min_x && ndc_x <= max_x {
-							let off = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
-							rgba[off] = qr; rgba[off + 1u64] = qg; rgba[off + 2u64] = qb; rgba[off + 3u64] = 255u8
+			if q.custom_corners {
+				let min_x = std.f32.min(std.f32.min(q.px0, q.px1), std.f32.min(q.px2, q.px3))
+				let max_x = std.f32.max(std.f32.max(q.px0, q.px1), std.f32.max(q.px2, q.px3))
+				let min_y = std.f32.min(std.f32.min(q.py0, q.py1), std.f32.min(q.py2, q.py3))
+				let max_y = std.f32.max(std.f32.max(q.py0, q.py1), std.f32.max(q.py2, q.py3))
+				for ry in 0..h {
+					let ndc_y = 1.0f32 - ((ry.to_f32() + 0.5f32) / h.to_f32()) * 2.0f32
+					if ndc_y >= min_y && ndc_y <= max_y {
+						for rx in 0..w {
+							let ndc_x = ((rx.to_f32() + 0.5f32) / w.to_f32()) * 2.0f32 - 1.0f32
+							if ndc_x >= min_x && ndc_x <= max_x {
+								if point_in_tri_2d(ndc_x, ndc_y, q.px3, q.py3, q.px2, q.py2, q.px1, q.py1)
+									|| point_in_tri_2d(ndc_x, ndc_y, q.px3, q.py3, q.px1, q.py1, q.px0, q.py0)
+								{
+									let off = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
+									blend_tui_pixel(mut rgba, off, qr, qg, qb, qa)
+								}
+							}
+						}
+					}
+				}
+			} else {
+				let min_x = q.cx - q.half_w; let max_x = q.cx + q.half_w
+				let min_y = q.cy - q.half_h; let max_y = q.cy + q.half_h
+				for ry in 0..h {
+					let ndc_y = 1.0f32 - ((ry.to_f32() + 0.5f32) / h.to_f32()) * 2.0f32
+					if ndc_y >= min_y && ndc_y <= max_y {
+						for rx in 0..w {
+							let ndc_x = ((rx.to_f32() + 0.5f32) / w.to_f32()) * 2.0f32 - 1.0f32
+							if ndc_x >= min_x && ndc_x <= max_x {
+								let off = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
+								blend_tui_pixel(mut rgba, off, qr, qg, qb, qa)
+							}
 						}
 					}
 				}
@@ -1921,8 +2164,28 @@ pub fn render.zlib_compress_deflate(raw: [u8]) -> Vec<u8> {
 	std.bytes.Bytes.into_vec(move dw.out)
 }
 
+@derive(std.Eq, std.Show)
+pub enum render.PngError {
+	InvalidDimensions(str)
+	ShortBuffer(str)
+}
+
 @overflow(wrap)
-pub fn render.encode_png_rgba8(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+priv fn png_sub_u8(a: u8, b: u8) -> u8 {
+	a - b
+}
+
+pub fn render.try_encode_png_rgba8(width: u32, height: u32, rgba: [u8]) -> Vec<u8> fails { render.PngError } {
+	if width == 0u32 || height == 0u32 {
+		fail render.PngError.InvalidDimensions("PNG width and height must be non-zero")
+	}
+	if width > 0x7FFF_FFFFu32 || height > 0x7FFF_FFFFu32 {
+		fail render.PngError.InvalidDimensions("PNG dimensions exceed 2^31 - 1")
+	}
+	let row_bytes = width.to_u64() * 4u64
+	if rgba.len() / row_bytes < height.to_u64() {
+		fail render.PngError.ShortBuffer("RGBA buffer shorter than width * height * 4")
+	}
 	let out = std.bytes.Bytes.new()
 	out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
 
@@ -1931,7 +2194,6 @@ pub fn render.encode_png_rgba8(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
 	ihdr.push_byte(8u8); ihdr.push_byte(6u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8); ihdr.push_byte(0u8)
 	push_png_chunk(mut out, "IHDR", ihdr.view_of())
 
-	let row_bytes = width.to_u64() * 4u64
 	let raw = std.bytes.Bytes.with_capacity(height.to_u64() * (1u64 + row_bytes))
 	for y in 0..height.to_u64() {
 		raw.push_byte(1u8)
@@ -1939,7 +2201,7 @@ pub fn render.encode_png_rgba8(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
 		for x in 0..row_bytes {
 			let cur = rgba[start + x]
 			let left = if x >= 4u64 { rgba[start + x - 4u64] } else { 0u8 }
-			raw.push_byte(cur - left)
+			raw.push_byte(png_sub_u8(cur, left))
 		}
 	}
 
@@ -1951,6 +2213,14 @@ pub fn render.encode_png_rgba8(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
 	std.bytes.Bytes.into_vec(move out)
 }
 
+pub fn render.encode_png_rgba8(width: u32, height: u32, rgba: [u8]) -> Vec<u8> {
+	try {
+		render.try_encode_png_rgba8(width, height, rgba)?
+	} catch {
+		render.PngError.InvalidDimensions(_) => [],
+		render.PngError.ShortBuffer(_) => [],
+	}
+}
 test "render graph plans topological order and aliases non-overlapping transient textures" {
 	let g = render.RenderGraph.new()
 	let t_shadow = g.add_texture("shadow", 1024u32, 1024u32, .Depth32Float)

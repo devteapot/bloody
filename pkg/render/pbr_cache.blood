@@ -1310,6 +1310,7 @@ pub linear struct render.GpuCache {
 	pub tex_ids: Vec<u32>
 	pub tex_hashes: Vec<u64>
 	pub tex_handles: Vec<gpu_api.Texture>
+	pub last_dropped_lights: u32
 }
 
 priv fn pbr_mesh_vertex_layout() -> gpu_api.VertexLayoutDesc {
@@ -1653,6 +1654,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 		tex_ids: [],
 		tex_hashes: [],
 		tex_handles: Vec.new_linear<gpu_api.Texture>(),
+		last_dropped_lights: 0u32,
 	}
 }
 
@@ -1764,11 +1766,6 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 
 priv fn pbr_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
 	out.push_u32_le(std.f32.to_bits(v))
-}
-
-priv fn pbr_align_bpr(width: u32) -> u32 {
-	let raw = width * 4u32
-	((raw + 255u32) / 256u32) * 256u32
 }
 
 priv fn pbr_strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
@@ -2048,6 +2045,9 @@ priv fn pbr_cache_ensure_mesh(
 	mesh_id: u32,
 ) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let mesh = pbr_resolve_mesh(custom_meshes, mesh_id)
+	if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+		fail gpu_api.Error.BadState
+	}
 	let mhash = render.hash_mesh_data(mesh)
 	if cache_find_u32(cache.mesh_ids, mesh_id) is .Some(idx) {
 		let slot = cache.static_slots[idx]
@@ -2089,6 +2089,9 @@ priv fn pbr_cache_ensure_mesh(
 }
 
 priv fn pbr_cache_ensure_skinned_mesh(mut cache: render.GpuCache, mesh: render.SkinnedMeshData) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+		fail gpu_api.Error.BadState
+	}
 	let mhash = render.hash_skinned_mesh_data(mesh)
 	for i in 0..cache.skinned_slots.len() {
 		let slot = cache.skinned_slots[i]
@@ -2310,6 +2313,10 @@ pub fn render.render_3d_to_surface_cached(mut cache: render.GpuCache, rw: render
 	let batch_items: Vec<Vec<render.MeshDraw3D>> = []
 	for i in 0..rw.draws_3d.len() {
 		let d = rw.draws_3d[i]
+		let mesh_check = pbr_resolve_mesh(rw.custom_meshes, d.mesh_id)
+		if mesh_check.vertices.is_empty() || mesh_check.indices.is_empty() {
+			continue
+		}
 		let k = PbrBatchKey { mesh_id: d.mesh_id, tex_id: d.texture_id }
 		let found_idx: Option<u64> = .None
 		for bi in 0..batch_keys.len() {
@@ -2423,6 +2430,10 @@ pub fn render.render_3d_to_surface(cache: render.GpuCache, rw: render.RenderWorl
 	let batch_items: Vec<Vec<render.MeshDraw3D>> = []
 	for i in 0..rw.draws_3d.len() {
 		let d = rw.draws_3d[i]
+		let mesh_check = pbr_resolve_mesh(rw.custom_meshes, d.mesh_id)
+		if mesh_check.vertices.is_empty() || mesh_check.indices.is_empty() {
+			continue
+		}
 		let k = PbrBatchKey { mesh_id: d.mesh_id, tex_id: d.texture_id }
 		let found_idx: Option<u64> = .None
 		for bi in 0..batch_keys.len() {
@@ -2701,7 +2712,11 @@ pub fn render.pbr_material_from_gltf(mat: assets.GltfMaterial, albedo_tex_id: u3
 		.Mask => render.AlphaMode.Mask(mat.alpha_cutoff),
 		.Blend => render.AlphaMode.Blend,
 	}
-	let em_scale = if mat.emissive_strength > 0.0f32 { mat.emissive_strength } else { 1.0f32 }
+	let em_scale = if mat.emissive_strength >= 0.0f32 && std.f32.is_finite(mat.emissive_strength) {
+		mat.emissive_strength
+	} else {
+		0.0f32
+	}
 	render.PbrMaterial {
 		albedo: render.Color.rgba(
 			mat.base_color_factor.x,
@@ -3015,38 +3030,115 @@ priv fn pbr_pack_frame_uniforms(scene: render.PbrScene, aspect: f32, csm: render
 	std.bytes.Bytes.into_vec(move u)
 }
 
-priv fn pbr_pack_lights_buffer(scene: render.PbrScene) -> (Vec<u8>, u64) {
-	let u = std.bytes.Bytes.with_capacity(render.MAX_DYNAMIC_LIGHTS * 64u64)
-	let written: u64 = 0u64
+priv fn point_light_is_valid(pl: render.PointLight) -> bool {
+	std.f32.is_finite(pl.pos.x) && std.f32.is_finite(pl.pos.y) && std.f32.is_finite(pl.pos.z)
+		&& std.f32.is_finite(pl.color.r) && std.f32.is_finite(pl.color.g) && std.f32.is_finite(pl.color.b)
+		&& std.f32.is_finite(pl.intensity) && std.f32.is_finite(pl.radius)
+		&& pl.intensity > 0.0f32 && pl.radius > 0.0f32
+		&& pl.color.r >= 0.0f32 && pl.color.g >= 0.0f32 && pl.color.b >= 0.0f32
+}
+
+priv fn spot_light_is_valid(sl: render.SpotLight) -> bool {
+	std.f32.is_finite(sl.pos.x) && std.f32.is_finite(sl.pos.y) && std.f32.is_finite(sl.pos.z)
+		&& std.f32.is_finite(sl.dir.x) && std.f32.is_finite(sl.dir.y) && std.f32.is_finite(sl.dir.z)
+		&& std.f32.is_finite(sl.color.r) && std.f32.is_finite(sl.color.g) && std.f32.is_finite(sl.color.b)
+		&& std.f32.is_finite(sl.intensity) && std.f32.is_finite(sl.radius)
+		&& std.f32.is_finite(sl.inner_cone_cos) && std.f32.is_finite(sl.outer_cone_cos)
+		&& sl.intensity > 0.0f32 && sl.radius > 0.0f32
+		&& sl.color.r >= 0.0f32 && sl.color.g >= 0.0f32 && sl.color.b >= 0.0f32
+		&& sl.dir.dot(sl.dir) > 1e-8f32
+}
+
+priv fn light_contribution_score(pos: spatial.Vec3, focus: spatial.Vec3, col: render.Color, intensity: f32, radius: f32) -> f32 {
+	let peak = std.f32.max(col.r, std.f32.max(col.g, col.b))
+	let power = intensity * std.f32.max(peak, 0.0001f32)
+	let d = pos.sub(focus)
+	let dist2 = d.dot(d)
+	let rad = std.f32.max(radius, 0.01f32)
+	let r2 = rad * rad
+	if dist2 < r2 {
+		let ratio = dist2 / r2
+		let win = std.f32.clamp(1.0f32 - ratio * ratio, 0.0f32, 1.0f32)
+		power * (win * win + 0.05f32) / (dist2 + 0.25f32)
+	} else {
+		power * 0.05f32 / (dist2 + 0.25f32)
+	}
+}
+
+/// Filters non-finite lights, ranks all valid point and spot lights by contribution relative to
+/// `scene.camera.target`, packs up to `MAX_DYNAMIC_LIGHTS` (32) into the GPU buffer, and returns
+/// `(buffer_bytes, packed_count, dropped_count)`.
+pub fn render.pack_pbr_lights_ranked(scene: render.PbrScene) -> (Vec<u8>, u64, u32) {
+	let focus = scene.camera.target
+	let cand_is_spot: Vec<bool> = []
+	let cand_idx: Vec<u64> = []
+	let cand_score: Vec<f32> = []
 
 	for i in 0..scene.lights.len() {
-		if written >= render.MAX_DYNAMIC_LIGHTS { break }
 		let pl = scene.lights[i]
-		pbr_push_f32_le(mut u, pl.pos.x); pbr_push_f32_le(mut u, pl.pos.y); pbr_push_f32_le(mut u, pl.pos.z); pbr_push_f32_le(mut u, pl.radius)
-		pbr_push_f32_le(mut u, pl.color.r); pbr_push_f32_le(mut u, pl.color.g); pbr_push_f32_le(mut u, pl.color.b); pbr_push_f32_le(mut u, pl.intensity)
-		pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, -1.0f32); pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32)
-		pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32)
-		written += 1u64
+		if point_light_is_valid(pl) {
+			cand_is_spot.push(false)
+			cand_idx.push(i)
+			cand_score.push(light_contribution_score(pl.pos, focus, pl.color, pl.intensity, pl.radius))
+		}
 	}
 	for i in 0..scene.spot_lights.len() {
-		if written >= render.MAX_DYNAMIC_LIGHTS { break }
 		let sl = scene.spot_lights[i]
-		let dir = sl.dir.normalize()
-		pbr_push_f32_le(mut u, sl.pos.x); pbr_push_f32_le(mut u, sl.pos.y); pbr_push_f32_le(mut u, sl.pos.z); pbr_push_f32_le(mut u, sl.radius)
-		pbr_push_f32_le(mut u, sl.color.r); pbr_push_f32_le(mut u, sl.color.g); pbr_push_f32_le(mut u, sl.color.b); pbr_push_f32_le(mut u, sl.intensity)
-		pbr_push_f32_le(mut u, dir.x); pbr_push_f32_le(mut u, dir.y); pbr_push_f32_le(mut u, dir.z); pbr_push_f32_le(mut u, sl.inner_cone_cos)
-		pbr_push_f32_le(mut u, 1.0f32); pbr_push_f32_le(mut u, sl.outer_cone_cos); pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32)
-		written += 1u64
+		if spot_light_is_valid(sl) {
+			cand_is_spot.push(true)
+			cand_idx.push(i)
+			cand_score.push(light_contribution_score(sl.pos, focus, sl.color, sl.intensity, sl.radius))
+		}
 	}
+
+	let total_valid = cand_idx.len()
+	let order: Vec<u64> = Vec.with_capacity<u64>(total_valid)
+	for i in 0..total_valid {
+		order.push(i)
+	}
+	// Stable descending sort by contribution score.
+	let si: u64 = 1u64
+	while si < total_valid {
+		let key = order[si]
+		let kscore = cand_score[key]
+		let sj = si
+		while sj > 0u64 && cand_score[order[sj - 1u64]] < kscore {
+			order[sj] = order[sj - 1u64]
+			sj -= 1u64
+		}
+		order[sj] = key
+		si += 1u64
+	}
+
+	let keep = if total_valid > render.MAX_DYNAMIC_LIGHTS { render.MAX_DYNAMIC_LIGHTS } else { total_valid }
+	let dropped = (total_valid - keep).to_u32()
+
+	let u = std.bytes.Bytes.with_capacity(render.MAX_DYNAMIC_LIGHTS * 64u64)
+	for k in 0..keep {
+		let ci = order[k]
+		if cand_is_spot[ci] {
+			let sl = scene.spot_lights[cand_idx[ci]]
+			let dir = sl.dir.normalize()
+			pbr_push_f32_le(mut u, sl.pos.x); pbr_push_f32_le(mut u, sl.pos.y); pbr_push_f32_le(mut u, sl.pos.z); pbr_push_f32_le(mut u, sl.radius)
+			pbr_push_f32_le(mut u, sl.color.r); pbr_push_f32_le(mut u, sl.color.g); pbr_push_f32_le(mut u, sl.color.b); pbr_push_f32_le(mut u, sl.intensity)
+			pbr_push_f32_le(mut u, dir.x); pbr_push_f32_le(mut u, dir.y); pbr_push_f32_le(mut u, dir.z); pbr_push_f32_le(mut u, sl.inner_cone_cos)
+			pbr_push_f32_le(mut u, 1.0f32); pbr_push_f32_le(mut u, sl.outer_cone_cos); pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32)
+		} else {
+			let pl = scene.lights[cand_idx[ci]]
+			pbr_push_f32_le(mut u, pl.pos.x); pbr_push_f32_le(mut u, pl.pos.y); pbr_push_f32_le(mut u, pl.pos.z); pbr_push_f32_le(mut u, pl.radius)
+			pbr_push_f32_le(mut u, pl.color.r); pbr_push_f32_le(mut u, pl.color.g); pbr_push_f32_le(mut u, pl.color.b); pbr_push_f32_le(mut u, pl.intensity)
+			pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, -1.0f32); pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32)
+			pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32); pbr_push_f32_le(mut u, 0.0f32)
+		}
+	}
+	let written = keep
 	while written < render.MAX_DYNAMIC_LIGHTS {
 		for _ in 0..16 {
 			pbr_push_f32_le(mut u, 0.0f32)
 		}
 		written += 1u64
 	}
-	let total = scene.lights.len() + scene.spot_lights.len()
-	let clamped = if total > render.MAX_DYNAMIC_LIGHTS { render.MAX_DYNAMIC_LIGHTS } else { total }
-	(std.bytes.Bytes.into_vec(move u), clamped)
+	(std.bytes.Bytes.into_vec(move u), keep, dropped)
 }
 
 priv fn pbr_pack_post_uniforms(scene: render.PbrScene, width: u32, height: u32) -> Vec<u8> {
@@ -3225,6 +3317,8 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 			if (scene.layer_mask & d.layer_mask) == 0u32 { continue }
 			let pid = d.palette_id.to_u64()
 			if pid >= bases.len() || d.mesh_id.to_u64() >= scene.custom_skinned_meshes.len() { fail gpu_api.Error.InvalidHandle }
+			let smesh = scene.custom_skinned_meshes[d.mesh_id.to_u64()]
+			if smesh.vertices.is_empty() || smesh.indices.is_empty() { continue }
 			center = d.posed_center
 			radius = d.bounding_radius
 			PbrItem {
@@ -3236,6 +3330,8 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 			let d = scene.draws[ri]
 			ri += 1u64
 			if (scene.layer_mask & d.layer_mask) == 0u32 { continue }
+			let mesh_check = pbr_resolve_mesh(scene.custom_meshes, d.mesh_id)
+			if mesh_check.vertices.is_empty() || mesh_check.indices.is_empty() { continue }
 			radius = d.bounding_radius
 			PbrItem {
 				mesh_id: d.mesh_id, model: d.model, material: d.material,
@@ -3394,7 +3490,8 @@ priv fn pbr_execute_3pass_cached(
 	pbr_ensure_targets(mut cache, w, h, scene.shadow_map_size)?
 
 	let csm = render.compute_csm_cascades(scene)
-	let (lights_bytes, light_count) = pbr_pack_lights_buffer(scene)
+	let (lights_bytes, light_count, dropped_lights) = render.pack_pbr_lights_ranked(scene)
+	cache.last_dropped_lights = dropped_lights
 	let cam_vp = scene.camera.view_proj(aspect)
 
 	let u_sh_near_bytes = std.bytes.Bytes.with_capacity(64u64)
@@ -3876,7 +3973,7 @@ pub fn render.render_pbr_offscreen_cached(
 	width: u32,
 	height: u32,
 ) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let bpr = pbr_align_bpr(width)
+	let bpr = render.checked_align_bpr(width)?
 	let buf_size = bpr.to_u64() * height.to_u64()
 
 	let ldr_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
@@ -3908,9 +4005,12 @@ pub fn render.render_pbr_offscreen_cached(
 	pbr_strip_row_padding(padded, width, height, bpr)
 }
 
-priv fn pbr_align_bpr_r8(width: u32) -> u32 {
-	let rem = width % 256u32
-	if rem == 0u32 { width } else { width + (256u32 - rem) }
+priv fn pbr_align_bpr_r8(width: u32) -> u32 fails { gpu_api.Error } {
+	let aligned = ((width.to_u64() + 255u64) / 256u64) * 256u64
+	if aligned > 0xFFFF_FFFFu64 {
+		fail gpu_api.Error.DeviceError("AO width overflows bytes_per_row")
+	}
+	aligned.to_u32()
 }
 
 /// Reads back the last rendered `R8Unorm` screen-space AO texture (`width * height` bytes, 0..=255)
@@ -3923,7 +4023,7 @@ pub fn render.readback_pbr_ao_cached(
 	if w == 0u32 || h == 0u32 || cache.pbr_pool.is_empty() {
 		return []
 	}
-	let bpr = pbr_align_bpr_r8(w)
+	let bpr = pbr_align_bpr_r8(w)?
 	let buf_size = bpr.to_u64() * h.to_u64()
 	let ao_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.ao) ?? 4u64
 
@@ -3973,8 +4073,14 @@ pub fn render.render_pbr_offscreen_ssaa(
 	if scale == 1u32 || width == 0u32 || height == 0u32 {
 		return render.render_pbr_offscreen_cached(mut cache, scene, width, height)?
 	}
-	let hi_w = width * scale
-	let hi_h = height * scale
+	let hi_w_u64 = width.to_u64() * scale.to_u64()
+	let hi_h_u64 = height.to_u64() * scale.to_u64()
+	if hi_w_u64 > 0xFFFF_FFFFu64 || hi_h_u64 > 0xFFFF_FFFFu64 {
+		fail gpu_api.Error.DeviceError("SSAA dimensions overflow u32")
+	}
+	let hi_w = hi_w_u64.to_u32()
+	let hi_h = hi_h_u64.to_u32()
+	let _ = render.checked_align_bpr(hi_w)?
 	let hi = render.render_pbr_offscreen_cached(mut cache, scene, hi_w, hi_h)?
 	let hi_w_u64 = hi_w.to_u64()
 	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)

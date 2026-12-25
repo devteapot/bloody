@@ -11,11 +11,6 @@ priv fn adv_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
 	if v < lo { lo } else if v > hi { hi } else { v }
 }
 
-priv fn adv_align_bpr(width: u32) -> u32 {
-	let raw = width * 4u32
-	((raw + 255u32) / 256u32) * 256u32
-}
-
 priv fn adv_strip_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
 	let row_bytes = width.to_u64() * 4u64
 	let out: Vec<u8> = Vec.with_capacity<u8>(row_bytes * height.to_u64())
@@ -73,7 +68,7 @@ priv fn adv_resolve_mesh(custom_meshes: Vec<assets.MeshData>, mesh_id: u32) -> a
 }
 
 priv fn adv_readback_rgba8_tex(tex: gpu_api.Texture, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let bpr = adv_align_bpr(width)
+	let bpr = render.checked_align_bpr(width)?
 	let buf_size = bpr.to_u64() * height.to_u64()
 	let rbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
 		size: buf_size,
@@ -410,11 +405,13 @@ pub struct render.ClusteredLightGrid {
 	pub entries: Vec<render.ClusterEntry>
 	pub light_indices: Vec<u32>
 	pub lights: Vec<render.ClusteredLight>
+	pub dropped_lights: u32 = 0u32
+	pub dropped_froxel_lights: u32 = 0u32
 }
 
 pub fn render.ClusteredLightGrid.new(z_near: f32, z_far: f32) -> render.ClusteredLightGrid {
-	let zn = if z_near > 0.001f32 { z_near } else { 0.1f32 }
-	let zf = if z_far > zn + 0.1f32 { z_far } else { zn + 250.0f32 }
+	let zn = if z_near > 0.00001f32 && std.f32.is_finite(z_near) { z_near } else { 0.1f32 }
+	let zf = if z_far > zn + 0.001f32 && std.f32.is_finite(z_far) { z_far } else { zn + 250.0f32 }
 	render.ClusteredLightGrid {
 		clusters_x: render.CLUSTER_GRID_X,
 		clusters_y: render.CLUSTER_GRID_Y,
@@ -425,6 +422,8 @@ pub fn render.ClusteredLightGrid.new(z_near: f32, z_far: f32) -> render.Clustere
 		entries: [],
 		light_indices: [],
 		lights: [],
+		dropped_lights: 0u32,
+		dropped_froxel_lights: 0u32,
 	}
 }
 
@@ -439,7 +438,8 @@ priv fn intersect_ray_z_plane(ray: spatial.Vec3, z_plane: f32) -> spatial.Vec3 {
 	spatial.Vec3.new(ray.x * t, ray.y * t, z_plane)
 }
 
-/// Computes right-handed view-space AABBs for every froxel in the 16x9x24 clustered grid.
+/// Computes right-handed view-space AABBs for every froxel in the 16x9x24 clustered grid
+/// (supporting both perspective and orthographic inverse projection matrices).
 pub fn render.build_cluster_aabbs(mut grid: render.ClusteredLightGrid, inv_proj: spatial.Mat4) {
 	let total = grid.clusters_x.to_u64() * grid.clusters_y.to_u64() * grid.clusters_z.to_u64()
 	let aabbs: Vec<render.ClusterAabb> = Vec.with_capacity<render.ClusterAabb>(total)
@@ -447,6 +447,7 @@ pub fn render.build_cluster_aabbs(mut grid: render.ClusteredLightGrid, inv_proj:
 	let cz_f = grid.clusters_z.to_f32()
 	let cx_f = grid.clusters_x.to_f32()
 	let cy_f = grid.clusters_y.to_f32()
+	let is_ortho = std.f32.abs(inv_proj.m[11]) < 0.000001f32 && std.f32.abs(inv_proj.m[15] - 1.0f32) < 0.0001f32
 
 	for z in 0u32..grid.clusters_z {
 		let z_n = -grid.z_near * std.f32.pow(z_ratio, z.to_f32() / cz_f)
@@ -458,31 +459,40 @@ pub fn render.build_cluster_aabbs(mut grid: render.ClusteredLightGrid, inv_proj:
 				let ndc_x_min = -1.0f32 + (x.to_f32() / cx_f) * 2.0f32
 				let ndc_x_max = -1.0f32 + ((x + 1u32).to_f32() / cx_f) * 2.0f32
 
-				let r00 = unproject_ndc_to_view_ray(inv_proj, ndc_x_min, ndc_y_min)
-				let r10 = unproject_ndc_to_view_ray(inv_proj, ndc_x_max, ndc_y_min)
-				let r01 = unproject_ndc_to_view_ray(inv_proj, ndc_x_min, ndc_y_max)
-				let r11 = unproject_ndc_to_view_ray(inv_proj, ndc_x_max, ndc_y_max)
+				if is_ortho {
+					let c00 = unproject_ndc_to_view_ray(inv_proj, ndc_x_min, ndc_y_min)
+					let c11 = unproject_ndc_to_view_ray(inv_proj, ndc_x_max, ndc_y_max)
+					aabbs.push(render.ClusterAabb {
+						min: spatial.Vec3.new(std.f32.min(c00.x, c11.x), std.f32.min(c00.y, c11.y), std.f32.min(z_n, z_f)),
+						max: spatial.Vec3.new(std.f32.max(c00.x, c11.x), std.f32.max(c00.y, c11.y), std.f32.max(z_n, z_f)),
+					})
+				} else {
+					let r00 = unproject_ndc_to_view_ray(inv_proj, ndc_x_min, ndc_y_min)
+					let r10 = unproject_ndc_to_view_ray(inv_proj, ndc_x_max, ndc_y_min)
+					let r01 = unproject_ndc_to_view_ray(inv_proj, ndc_x_min, ndc_y_max)
+					let r11 = unproject_ndc_to_view_ray(inv_proj, ndc_x_max, ndc_y_max)
 
-				let p0 = intersect_ray_z_plane(r00, z_n)
-				let p1 = intersect_ray_z_plane(r10, z_n)
-				let p2 = intersect_ray_z_plane(r01, z_n)
-				let p3 = intersect_ray_z_plane(r11, z_n)
-				let p4 = intersect_ray_z_plane(r00, z_f)
-				let p5 = intersect_ray_z_plane(r10, z_f)
-				let p6 = intersect_ray_z_plane(r01, z_f)
-				let p7 = intersect_ray_z_plane(r11, z_f)
+					let p0 = intersect_ray_z_plane(r00, z_n)
+					let p1 = intersect_ray_z_plane(r10, z_n)
+					let p2 = intersect_ray_z_plane(r01, z_n)
+					let p3 = intersect_ray_z_plane(r11, z_n)
+					let p4 = intersect_ray_z_plane(r00, z_f)
+					let p5 = intersect_ray_z_plane(r10, z_f)
+					let p6 = intersect_ray_z_plane(r01, z_f)
+					let p7 = intersect_ray_z_plane(r11, z_f)
 
-				let min_x = std.f32.min(std.f32.min(std.f32.min(p0.x, p1.x), std.f32.min(p2.x, p3.x)), std.f32.min(std.f32.min(p4.x, p5.x), std.f32.min(p6.x, p7.x)))
-				let max_x = std.f32.max(std.f32.max(std.f32.max(p0.x, p1.x), std.f32.max(p2.x, p3.x)), std.f32.max(std.f32.max(p4.x, p5.x), std.f32.max(p6.x, p7.x)))
-				let min_y = std.f32.min(std.f32.min(std.f32.min(p0.y, p1.y), std.f32.min(p2.y, p3.y)), std.f32.min(std.f32.min(p4.y, p5.y), std.f32.min(p6.y, p7.y)))
-				let max_y = std.f32.max(std.f32.max(std.f32.max(p0.y, p1.y), std.f32.max(p2.y, p3.y)), std.f32.max(std.f32.max(p4.y, p5.y), std.f32.max(p6.y, p7.y)))
-				let min_z = std.f32.min(z_n, z_f)
-				let max_z = std.f32.max(z_n, z_f)
+					let min_x = std.f32.min(std.f32.min(std.f32.min(p0.x, p1.x), std.f32.min(p2.x, p3.x)), std.f32.min(std.f32.min(p4.x, p5.x), std.f32.min(p6.x, p7.x)))
+					let max_x = std.f32.max(std.f32.max(std.f32.max(p0.x, p1.x), std.f32.max(p2.x, p3.x)), std.f32.max(std.f32.max(p4.x, p5.x), std.f32.max(p6.x, p7.x)))
+					let min_y = std.f32.min(std.f32.min(std.f32.min(p0.y, p1.y), std.f32.min(p2.y, p3.y)), std.f32.min(std.f32.min(p4.y, p5.y), std.f32.min(p6.y, p7.y)))
+					let max_y = std.f32.max(std.f32.max(std.f32.max(p0.y, p1.y), std.f32.max(p2.y, p3.y)), std.f32.max(std.f32.max(p4.y, p5.y), std.f32.max(p6.y, p7.y)))
+					let min_z = std.f32.min(z_n, z_f)
+					let max_z = std.f32.max(z_n, z_f)
 
-				aabbs.push(render.ClusterAabb {
-					min: spatial.Vec3.new(min_x, min_y, min_z),
-					max: spatial.Vec3.new(max_x, max_y, max_z),
-				})
+					aabbs.push(render.ClusterAabb {
+						min: spatial.Vec3.new(min_x, min_y, min_z),
+						max: spatial.Vec3.new(max_x, max_y, max_z),
+					})
+				}
 			}
 		}
 	}
@@ -499,18 +509,48 @@ priv fn sphere_intersects_aabb(center: spatial.Vec3, radius: f32, box_aabb: rend
 	dx * dx + dy * dy + dz * dz <= radius * radius
 }
 
-/// Assigns up to 256 dynamic point & spot lights into the froxel grid's `(offset, count)` table and flat index buffer.
+priv fn adv_point_light_valid(pl: render.PointLight) -> bool {
+	std.f32.is_finite(pl.pos.x) && std.f32.is_finite(pl.pos.y) && std.f32.is_finite(pl.pos.z)
+		&& std.f32.is_finite(pl.color.r) && std.f32.is_finite(pl.color.g) && std.f32.is_finite(pl.color.b)
+		&& std.f32.is_finite(pl.intensity) && std.f32.is_finite(pl.radius)
+		&& pl.intensity > 0.0f32 && pl.radius > 0.0f32
+		&& pl.color.r >= 0.0f32 && pl.color.g >= 0.0f32 && pl.color.b >= 0.0f32
+}
+
+priv fn adv_spot_light_valid(sl: render.SpotLight) -> bool {
+	std.f32.is_finite(sl.pos.x) && std.f32.is_finite(sl.pos.y) && std.f32.is_finite(sl.pos.z)
+		&& std.f32.is_finite(sl.dir.x) && std.f32.is_finite(sl.dir.y) && std.f32.is_finite(sl.dir.z)
+		&& std.f32.is_finite(sl.color.r) && std.f32.is_finite(sl.color.g) && std.f32.is_finite(sl.color.b)
+		&& std.f32.is_finite(sl.intensity) && std.f32.is_finite(sl.radius)
+		&& std.f32.is_finite(sl.inner_cone_cos) && std.f32.is_finite(sl.outer_cone_cos)
+		&& sl.intensity > 0.0f32 && sl.radius > 0.0f32
+		&& sl.color.r >= 0.0f32 && sl.color.g >= 0.0f32 && sl.color.b >= 0.0f32
+		&& sl.dir.dot(sl.dir) > 1e-8f32
+}
+
+priv fn adv_light_power(col: render.Color, intensity: f32) -> f32 {
+	let peak = std.f32.max(col.r, std.f32.max(col.g, col.b))
+	intensity * std.f32.max(peak, 0.0001f32)
+}
+
+/// Assigns up to 256 dynamic point & spot lights (ranked by contribution, filtering non-finite lights)
+/// into the froxel grid's `(offset, count)` table and flat index buffer, recording dropped counts.
 pub fn render.assign_lights_to_clusters(
 	mut grid: render.ClusteredLightGrid,
 	view_mat: spatial.Mat4,
 	point_lights: Vec<render.PointLight>,
 	spot_lights: Vec<render.SpotLight>,
 ) {
-	let collected: Vec<render.ClusteredLight> = []
+	let all_lights: Vec<render.ClusteredLight> = []
+	let all_scores: Vec<f32> = []
 	for i in 0..point_lights.len() {
-		if collected.len() >= render.CLUSTER_MAX_LIGHTS.to_u64() { break }
 		let pl = point_lights[i]
-		collected.push(render.ClusteredLight {
+		if !adv_point_light_valid(pl) { continue }
+		let vp = adv_mat4_mul_vec4(view_mat, pl.pos.x, pl.pos.y, pl.pos.z, 1.0f32)
+		let dist2 = vp.x * vp.x + vp.y * vp.y + vp.z * vp.z
+		let rad = std.f32.max(pl.radius, 0.01f32)
+		all_scores.push(adv_light_power(pl.color, pl.intensity) * rad * rad / (dist2 + 1.0f32))
+		all_lights.push(render.ClusteredLight {
 			pos: pl.pos,
 			radius: pl.radius,
 			color: pl.color,
@@ -520,9 +560,13 @@ pub fn render.assign_lights_to_clusters(
 		})
 	}
 	for i in 0..spot_lights.len() {
-		if collected.len() >= render.CLUSTER_MAX_LIGHTS.to_u64() { break }
 		let sl = spot_lights[i]
-		collected.push(render.ClusteredLight {
+		if !adv_spot_light_valid(sl) { continue }
+		let vp = adv_mat4_mul_vec4(view_mat, sl.pos.x, sl.pos.y, sl.pos.z, 1.0f32)
+		let dist2 = vp.x * vp.x + vp.y * vp.y + vp.z * vp.z
+		let rad = std.f32.max(sl.radius, 0.01f32)
+		all_scores.push(adv_light_power(sl.color, sl.intensity) * rad * rad / (dist2 + 1.0f32))
+		all_lights.push(render.ClusteredLight {
 			pos: sl.pos,
 			radius: sl.radius,
 			color: sl.color,
@@ -534,40 +578,116 @@ pub fn render.assign_lights_to_clusters(
 		})
 	}
 
+	let total_valid = all_lights.len()
+	let order: Vec<u64> = Vec.with_capacity<u64>(total_valid)
+	for i in 0..total_valid {
+		order.push(i)
+	}
+	if total_valid > render.CLUSTER_MAX_LIGHTS.to_u64() {
+		let si: u64 = 1u64
+		while si < total_valid {
+			let key = order[si]
+			let kscore = all_scores[key]
+			let sj = si
+			while sj > 0u64 && all_scores[order[sj - 1u64]] < kscore {
+				order[sj] = order[sj - 1u64]
+				sj -= 1u64
+			}
+			order[sj] = key
+			si += 1u64
+		}
+	}
+
+	let keep_global = if total_valid > render.CLUSTER_MAX_LIGHTS.to_u64() {
+		render.CLUSTER_MAX_LIGHTS.to_u64()
+	} else {
+		total_valid
+	}
+	grid.dropped_lights = (total_valid - keep_global).to_u32()
+
+	let collected: Vec<render.ClusteredLight> = Vec.with_capacity<render.ClusteredLight>(keep_global)
+	for k in 0..keep_global {
+		collected.push(all_lights[order[k]])
+	}
 	let view_positions: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(collected.len())
 	let radii: Vec<f32> = Vec.with_capacity<f32>(collected.len())
+	let powers: Vec<f32> = Vec.with_capacity<f32>(collected.len())
 	for i in 0..collected.len() {
 		let l = collected[i]
 		let vp = adv_mat4_mul_vec4(view_mat, l.pos.x, l.pos.y, l.pos.z, 1.0f32)
 		view_positions.push(spatial.Vec3.new(vp.x, vp.y, vp.z))
 		radii.push(if l.radius > 0.01f32 { l.radius } else { 0.01f32 })
+		powers.push(adv_light_power(l.color, l.intensity))
 	}
 
 	let total = grid.aabbs.len()
 	let entries: Vec<render.ClusterEntry> = Vec.with_capacity<render.ClusterEntry>(total)
 	let indices: Vec<u32> = []
+	let dropped_froxel: u32 = 0u32
+	let max_per = render.CLUSTER_MAX_LIGHTS_PER_FROXEL.to_u64()
+	let cand_ids: Vec<u32> = Vec.with_capacity<u32>(collected.len())
+	let cand_scores: Vec<f32> = Vec.with_capacity<f32>(collected.len())
 
 	for fi in 0..total {
 		let aabb = grid.aabbs[fi]
+		let cx = (aabb.min.x + aabb.max.x) * 0.5f32
+		let cy = (aabb.min.y + aabb.max.y) * 0.5f32
+		let cz = (aabb.min.z + aabb.max.z) * 0.5f32
 		let start_off = indices.len().to_u32()
-		let cnt: u32 = 0u32
+		cand_ids.clear()
+		cand_scores.clear()
 		for li in 0..collected.len() {
-			if cnt >= render.CLUSTER_MAX_LIGHTS_PER_FROXEL { break }
 			let vp = view_positions[li]
 			let rad = radii[li]
 			if vp.z + rad >= aabb.min.z && vp.z - rad <= aabb.max.z {
 				if sphere_intersects_aabb(vp, rad, aabb) {
-					indices.push(li.to_u32())
-					cnt += 1u32
+					cand_ids.push(li.to_u32())
+					let dx = vp.x - cx
+					let dy = vp.y - cy
+					let dz = vp.z - cz
+					let d2 = dx * dx + dy * dy + dz * dz
+					let r2 = rad * rad
+					let ratio = d2 / r2
+					let win = adv_clamp_f32(1.0f32 - ratio * ratio, 0.0f32, 1.0f32)
+					let atten = (win * win + 0.001f32) / (d2 + 0.25f32)
+					cand_scores.push(powers[li] * atten)
 				}
 			}
 		}
-		entries.push(render.ClusterEntry { offset: start_off, count: cnt })
+		let n_hit = cand_ids.len()
+		if n_hit <= max_per {
+			for k in 0..n_hit {
+				indices.push(cand_ids[k])
+			}
+			entries.push(render.ClusterEntry { offset: start_off, count: n_hit.to_u32() })
+		} else {
+			// Rank overlapping lights by contribution at the froxel center and keep the top 64.
+			dropped_froxel += (n_hit - max_per).to_u32()
+			let f_ord: Vec<u64> = Vec.with_capacity<u64>(n_hit)
+			for k in 0..n_hit { f_ord.push(k) }
+			let si: u64 = 1u64
+			while si < n_hit {
+				let key = f_ord[si]
+				let ks = cand_scores[key]
+				let sj = si
+				while sj > 0u64 && cand_scores[f_ord[sj - 1u64]] < ks {
+					f_ord[sj] = f_ord[sj - 1u64]
+					sj -= 1u64
+				}
+				f_ord[sj] = key
+				si += 1u64
+			}
+			for k in 0..max_per {
+				indices.push(cand_ids[f_ord[k]])
+			}
+			entries.push(render.ClusterEntry { offset: start_off, count: max_per.to_u32() })
+		}
 	}
 
 	grid.lights = collected
 	grid.entries = entries
 	grid.light_indices = indices
+	grid.dropped_froxel_lights = dropped_froxel
 }
 
 /// Packs `(entries_bytes, light_indices_bytes, lights_bytes)` for GPU storage buffer upload.
@@ -805,8 +925,8 @@ fn fs_clustered(in: VsOut) -> @location(0) vec4<f32> {
 	let uv = clamp(in.clip.xy / max(frame.screen_z_params.xy, vec2<f32>(1.0)), vec2<f32>(0.0), vec2<f32>(0.9999));
 	let cx = min(u32(uv.x * f32(frame.grid_dims.x)), frame.grid_dims.x - 1u);
 	let cy = min(u32(uv.y * f32(frame.grid_dims.y)), frame.grid_dims.y - 1u);
-	let zn = max(frame.screen_z_params.z, 0.001);
-	let zf = max(frame.screen_z_params.w, zn + 1.0);
+	let zn = max(frame.screen_z_params.z, 0.00001);
+	let zf = max(frame.screen_z_params.w, zn + 0.001);
 	let z_norm = log(clamp(in.view_z, zn, zf) / zn) / max(log(zf / zn), 0.0001);
 	let cz = min(u32(clamp(z_norm, 0.0, 0.9999) * f32(frame.grid_dims.z)), frame.grid_dims.z - 1u);
 	let cluster_id = (cz * frame.grid_dims.y + cy) * frame.grid_dims.x + cx;
@@ -862,11 +982,18 @@ pub fn render.execute_clustered_pbr_offscreen(
 ) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let w = if width == 0u32 { 64u32 } else { width }
 	let h = if height == 0u32 { 64u32 } else { height }
+	let _ = render.checked_align_bpr(w)?
 	let aspect = w.to_f32() / h.to_f32()
 
-	let view_mat = spatial.Mat4.look_at_rh(scene.camera.eye, scene.camera.target, scene.camera.up)
-	let proj_mat = spatial.Mat4.perspective_rh_zo(scene.camera.fov_y_rad, aspect, scene.camera.z_near, scene.camera.z_far)
-	let vp = proj_mat.mul(view_mat)
+	let view_mat = scene.camera.view_matrix()
+	let proj_mat = if scene.camera.ortho_height > 0.0f32 {
+		let half_h = scene.camera.ortho_height * 0.5f32
+		let half_w = half_h * aspect
+		spatial.Mat4.orthographic_rh_zo(-half_w, half_w, -half_h, half_h, scene.camera.z_near, scene.camera.z_far)
+	} else {
+		spatial.Mat4.perspective_rh_zo(scene.camera.fov_y_rad, aspect, scene.camera.z_near, scene.camera.z_far)
+	}
+	let vp = scene.camera.view_proj(aspect)
 	let inv_proj = proj_mat.inverse() ?? spatial.Mat4.identity()
 
 	let grid = render.ClusteredLightGrid.new(scene.camera.z_near, scene.camera.z_far)
@@ -892,7 +1019,7 @@ pub fn render.execute_clustered_pbr_offscreen(
 	adv_push_f32_le(mut u_frame, sun.x); adv_push_f32_le(mut u_frame, sun.y); adv_push_f32_le(mut u_frame, sun.z); adv_push_f32_le(mut u_frame, scene.sun_intensity)
 	adv_push_f32_le(mut u_frame, scene.sun_color.r); adv_push_f32_le(mut u_frame, scene.sun_color.g); adv_push_f32_le(mut u_frame, scene.sun_color.b); adv_push_f32_le(mut u_frame, 0.0f32)
 	adv_push_f32_le(mut u_frame, scene.ambient.r); adv_push_f32_le(mut u_frame, scene.ambient.g); adv_push_f32_le(mut u_frame, scene.ambient.b); adv_push_f32_le(mut u_frame, 0.0f32)
-	adv_push_f32_le(mut u_frame, w.to_f32()); adv_push_f32_le(mut u_frame, h.to_f32()); adv_push_f32_le(mut u_frame, scene.camera.z_near); adv_push_f32_le(mut u_frame, scene.camera.z_far)
+	adv_push_f32_le(mut u_frame, w.to_f32()); adv_push_f32_le(mut u_frame, h.to_f32()); adv_push_f32_le(mut u_frame, grid.z_near); adv_push_f32_le(mut u_frame, grid.z_far)
 	u_frame.push_u32_le(grid.clusters_x); u_frame.push_u32_le(grid.clusters_y); u_frame.push_u32_le(grid.clusters_z); u_frame.push_u32_le(grid.lights.len().to_u32())
 	let sh_bytes = render.sh_pack_uniform_bytes(sh, env_intensity, has_sh)
 	u_frame.push_bytes(sh_bytes.view_of())
@@ -955,6 +1082,9 @@ pub fn render.execute_clustered_pbr_offscreen(
 	for i in 0..scene.draws.len() {
 		let d = scene.draws[i]
 		let mesh = adv_resolve_mesh(scene.custom_meshes, d.mesh_id)
+		if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+			continue
+		}
 		let (vbytes, ibytes) = adv_pack_mesh(mesh)
 		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
 		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
@@ -971,11 +1101,12 @@ pub fn render.execute_clustered_pbr_offscreen(
 		adv_push_f32_le(mut inst_b, d.material.metallic); adv_push_f32_le(mut inst_b, d.material.roughness); adv_push_f32_le(mut inst_b, 0.0f32); adv_push_f32_le(mut inst_b, 0.0f32)
 		let sb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: inst_b.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
 		gpu_api.Gpu.write_buffer(mut sb, 0u64, inst_b.view_of())
+		let cur_idx = sbufs.len_linear()
 		sbufs.push_linear(move sb)
 
 		let bgb = gpu_api.Gpu.begin_bind_group()
 		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubuf, 0u64, u_frame.len())
-		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, sbufs[i], 0u64, inst_b.len())
+		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, sbufs[cur_idx], 0u64, inst_b.len())
 		gpu_api.Gpu.bind_buffer(mut bgb, 2u32, lbuf, 0u64, lights_bytes.len())
 		gpu_api.Gpu.bind_buffer(mut bgb, 3u32, ebuf, 0u64, entries_bytes.len())
 		gpu_api.Gpu.bind_buffer(mut bgb, 4u32, ibuf_c, 0u64, idx_bytes.len())
@@ -996,7 +1127,7 @@ pub fn render.execute_clustered_pbr_offscreen(
 		},
 	)
 	gpu_api.Gpu.set_render_pipeline(mut pass, pipe)
-	for i in 0..scene.draws.len() {
+	for i in 0..bgs.len_linear() {
 		gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[i])
 		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[i], 0u64, vb_sizes[i])
 		gpu_api.Gpu.set_index_buffer(mut pass, ibufs[i], .Uint32, 0u64, ib_sizes[i])
@@ -1157,6 +1288,9 @@ pub fn render.render_spot_point_shadow_atlas(
 	let idx_counts: Vec<u32> = []
 
 	for i in 0..draw_count {
+		if meshes[i].vertices.is_empty() || meshes[i].indices.is_empty() {
+			continue
+		}
 		let (vbytes, ibytes) = adv_pack_mesh(meshes[i])
 		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
 		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
@@ -1172,6 +1306,10 @@ pub fn render.render_spot_point_shadow_atlas(
 		vb_sizes.push(vbytes.len())
 		ib_sizes.push(ibytes.len())
 		idx_counts.push(meshes[i].indices.len().to_u32())
+	}
+	let valid_draws = vbufs.len_linear()
+	if valid_draws == 0u64 {
+		return 0u32
 	}
 
 	let ubufs = Vec.new_linear<gpu_api.Buffer>()
@@ -1192,7 +1330,7 @@ pub fn render.render_spot_point_shadow_atlas(
 		let u_idx = ubufs.len_linear()
 		ubufs.push_linear(move ub)
 		tile_bg_start.push(bgs.len_linear())
-		for di in 0..draw_count {
+		for di in 0..valid_draws {
 			let bgb = gpu_api.Gpu.begin_bind_group()
 			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[u_idx], 0u64, 64u64)
 			gpu_api.Gpu.bind_buffer(mut bgb, 1u32, mbufs[di], 0u64, 64u64)
@@ -1221,7 +1359,7 @@ pub fn render.render_spot_point_shadow_atlas(
 			let u_idx = ubufs.len_linear()
 			ubufs.push_linear(move ub)
 			tile_bg_start.push(bgs.len_linear())
-			for di in 0..draw_count {
+			for di in 0..valid_draws {
 				let bgb = gpu_api.Gpu.begin_bind_group()
 				gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[u_idx], 0u64, 32u64)
 				gpu_api.Gpu.bind_buffer(mut bgb, 1u32, mbufs[di], 0u64, 64u64)
@@ -1255,7 +1393,7 @@ pub fn render.render_spot_point_shadow_atlas(
 			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_spot)
 		}
 		let base_bg = tile_bg_start[ti]
-		for di in 0..draw_count {
+		for di in 0..valid_draws {
 			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[base_bg + di])
 			gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[di], 0u64, vb_sizes[di])
 			gpu_api.Gpu.set_index_buffer(mut pass, ibufs[di], .Uint32, 0u64, ib_sizes[di])
@@ -1436,12 +1574,12 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 ) -> render.ScreenSpaceFxOutput needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let w = if width == 0u32 { 64u32 } else { width }
 	let h = if height == 0u32 { 64u32 } else { height }
+	let _ = render.checked_align_bpr(w)?
 	let aspect = w.to_f32() / h.to_f32()
 	let tan_half_fov = std.f32.tan(scene.camera.fov_y_rad * 0.5f32)
 
-	let view_mat = spatial.Mat4.look_at_rh(scene.camera.eye, scene.camera.target, scene.camera.up)
-	let proj_mat = spatial.Mat4.perspective_rh_zo(scene.camera.fov_y_rad, aspect, scene.camera.z_near, scene.camera.z_far)
-	let vp = proj_mat.mul(view_mat)
+	let view_mat = scene.camera.view_matrix()
+	let vp = scene.camera.view_proj(aspect)
 
 	let sh_gbuf = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_GBUFFER_MRT_WGSL)?
 	defer gpu_api.Gpu.destroy_shader(move sh_gbuf)
@@ -1564,6 +1702,9 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 	for i in 0..scene.draws.len() {
 		let d = scene.draws[i]
 		let mesh = adv_resolve_mesh(scene.custom_meshes, d.mesh_id)
+		if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+			continue
+		}
 		let (vbytes, ibytes) = adv_pack_mesh(mesh)
 		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
 		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
@@ -1578,11 +1719,12 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 		adv_push_f32_le(mut inst_b, d.material.metallic); adv_push_f32_le(mut inst_b, d.material.roughness); adv_push_f32_le(mut inst_b, 0.0f32); adv_push_f32_le(mut inst_b, 0.0f32)
 		let sb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: inst_b.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
 		gpu_api.Gpu.write_buffer(mut sb, 0u64, inst_b.view_of())
+		let cur_idx = sbufs.len_linear()
 		sbufs.push_linear(move sb)
 
 		let bgb = gpu_api.Gpu.begin_bind_group()
 		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u_gb, 0u64, 128u64)
-		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, sbufs[i], 0u64, inst_b.len())
+		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, sbufs[cur_idx], 0u64, inst_b.len())
 		gb_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
 
 		vb_sizes.push(vbytes.len())
@@ -1635,7 +1777,7 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 		},
 	)
 	gpu_api.Gpu.set_render_pipeline(mut pass_gb, pipe_gbuf)
-	for i in 0..scene.draws.len() {
+	for i in 0..gb_bgs.len_linear() {
 		gpu_api.Gpu.set_render_bind_group(mut pass_gb, 0u32, gb_bgs[i])
 		gpu_api.Gpu.set_vertex_buffer(mut pass_gb, 0u32, vbufs[i], 0u64, vb_sizes[i])
 		gpu_api.Gpu.set_index_buffer(mut pass_gb, ibufs[i], .Uint32, 0u64, ib_sizes[i])
@@ -1899,6 +2041,7 @@ pub fn render.render_morph_draws_offscreen(
 ) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let w = if width == 0u32 { 64u32 } else { width }
 	let h = if height == 0u32 { 64u32 } else { height }
+	let _ = render.checked_align_bpr(w)?
 	let aspect = w.to_f32() / h.to_f32()
 	let vp = camera.view_proj(aspect)
 
@@ -1944,6 +2087,9 @@ pub fn render.render_morph_draws_offscreen(
 
 	for i in 0..draws.len() {
 		let d = draws[i]
+		if d.mesh.base_mesh.vertices.is_empty() || d.mesh.base_mesh.indices.is_empty() {
+			continue
+		}
 		let (vbytes, ibytes) = adv_pack_mesh(d.mesh.base_mesh)
 		let dbytes = render.pack_morph_deltas_buffer(d.mesh)
 		let tcount = if d.mesh.targets.len() > render.MAX_MORPH_TARGETS { render.MAX_MORPH_TARGETS } else { d.mesh.targets.len() }
@@ -1970,14 +2116,15 @@ pub fn render.render_morph_draws_offscreen(
 		ibufs.push_linear(move ib)
 		let ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: u.len(), usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 		gpu_api.Gpu.write_buffer(mut ub, 0u64, u.view_of())
+		let cur_idx = ubufs.len_linear()
 		ubufs.push_linear(move ub)
 		let db = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: dbytes.len(), usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
 		gpu_api.Gpu.write_buffer(mut db, 0u64, dbytes.view_of())
 		dbufs.push_linear(move db)
 
 		let bgb = gpu_api.Gpu.begin_bind_group()
-		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[i], 0u64, u.len())
-		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, dbufs[i], 0u64, dbytes.len())
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[cur_idx], 0u64, u.len())
+		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, dbufs[cur_idx], 0u64, dbytes.len())
 		bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
 
 		vb_sizes.push(vbytes.len())
@@ -1995,7 +2142,7 @@ pub fn render.render_morph_draws_offscreen(
 		},
 	)
 	gpu_api.Gpu.set_render_pipeline(mut pass, pipe)
-	for i in 0..draws.len() {
+	for i in 0..bgs.len_linear() {
 		gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[i])
 		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[i], 0u64, vb_sizes[i])
 		gpu_api.Gpu.set_index_buffer(mut pass, ibufs[i], .Uint32, 0u64, ib_sizes[i])
