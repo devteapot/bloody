@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -240,6 +241,7 @@ static void bpn_hid_clear(uint64_t words[4], uint8_t hid) {
 #ifdef __linux__
 
 struct bpn_wl_display;
+struct bpn_wl_event_queue;
 struct bpn_wl_proxy;
 struct bpn_wl_array;
 struct bpn_wl_interface;
@@ -375,11 +377,16 @@ typedef struct BpnWlApi {
     void (*display_disconnect)(struct bpn_wl_display *display);
     int (*display_roundtrip)(struct bpn_wl_display *display);
     int (*display_dispatch_pending)(struct bpn_wl_display *display);
+    int (*display_dispatch_queue_pending)(struct bpn_wl_display *display, struct bpn_wl_event_queue *queue);
     int (*display_flush)(struct bpn_wl_display *display);
     int (*display_prepare_read)(struct bpn_wl_display *display);
     int (*display_read_events)(struct bpn_wl_display *display);
     void (*display_cancel_read)(struct bpn_wl_display *display);
     int (*display_get_fd)(struct bpn_wl_display *display);
+    int (*display_get_error)(struct bpn_wl_display *display);
+    struct bpn_wl_event_queue *(*display_create_queue)(struct bpn_wl_display *display);
+    void (*event_queue_destroy)(struct bpn_wl_event_queue *queue);
+    void (*proxy_set_queue)(struct bpn_wl_proxy *proxy, struct bpn_wl_event_queue *queue);
     void (*proxy_marshal)(struct bpn_wl_proxy *p, uint32_t opcode, ...);
     struct bpn_wl_proxy *(*proxy_marshal_constructor)(
         struct bpn_wl_proxy *proxy,
@@ -583,11 +590,16 @@ static int bpn_wl_load_api(BpnWlApi *api) {
     BPN_LOAD_SYM(api->lib, api->display_disconnect, "wl_display_disconnect");
     BPN_LOAD_SYM(api->lib, api->display_roundtrip, "wl_display_roundtrip");
     BPN_LOAD_SYM(api->lib, api->display_dispatch_pending, "wl_display_dispatch_pending");
+    BPN_LOAD_SYM(api->lib, api->display_dispatch_queue_pending, "wl_display_dispatch_queue_pending");
     BPN_LOAD_SYM(api->lib, api->display_flush, "wl_display_flush");
     BPN_LOAD_SYM(api->lib, api->display_prepare_read, "wl_display_prepare_read");
     BPN_LOAD_SYM(api->lib, api->display_read_events, "wl_display_read_events");
     BPN_LOAD_SYM(api->lib, api->display_cancel_read, "wl_display_cancel_read");
     BPN_LOAD_SYM(api->lib, api->display_get_fd, "wl_display_get_fd");
+    BPN_LOAD_SYM(api->lib, api->display_get_error, "wl_display_get_error");
+    BPN_LOAD_SYM(api->lib, api->display_create_queue, "wl_display_create_queue");
+    BPN_LOAD_SYM(api->lib, api->event_queue_destroy, "wl_event_queue_destroy");
+    BPN_LOAD_SYM(api->lib, api->proxy_set_queue, "wl_proxy_set_queue");
     BPN_LOAD_SYM(api->lib, api->proxy_marshal, "wl_proxy_marshal");
     BPN_LOAD_SYM(api->lib, api->proxy_marshal_constructor, "wl_proxy_marshal_constructor");
     BPN_LOAD_SYM(api->lib, api->proxy_marshal_constructor_versioned, "wl_proxy_marshal_constructor_versioned");
@@ -678,6 +690,7 @@ typedef struct BpnWindow {
     int warp_target_y;
     BpnWlApi wl;
     struct bpn_wl_display *wl_display;
+    struct bpn_wl_event_queue *wl_clip_queue;
     struct bpn_wl_proxy *wl_registry;
     struct bpn_wl_proxy *wl_compositor;
     struct bpn_wl_proxy *wl_surface;
@@ -704,8 +717,11 @@ typedef struct BpnWindow {
     struct bpn_wl_proxy *wl_pending_offer;
     uint32_t wl_pending_offer_has_utf8;
     uint32_t wl_pending_offer_has_plain;
+    uint32_t wl_pending_offer_is_own;
     uint32_t wl_selection_has_utf8;
     uint32_t wl_selection_has_plain;
+    uint32_t wl_selection_is_own;
+    uint64_t wl_selection_seq;
     uint32_t wl_pointer_enter_serial;
     uint32_t wl_last_input_serial;
     uint32_t wl_configured;
@@ -813,42 +829,80 @@ static int bpn_x11_is_own_window(Window owner) {
     return 0;
 }
 
-static void bpn_wl_dispatch_nonblock(BpnWindow *w) {
-    if (!w || w->backend_kind != BPN_BACKEND_WAYLAND || !w->wl_display) return;
-    if (!w->wl.display_dispatch_pending || !w->wl.display_prepare_read ||
-        !w->wl.display_get_fd || !w->wl.display_read_events || !w->wl.display_cancel_read) {
-        return;
+static uint64_t g_wl_clip_seq = 0ULL;
+static uint64_t g_wl_clip_own_seq = 0ULL;
+static char g_wl_clip_own_mime[64] = { 0 };
+
+static const char *bpn_wl_ensure_own_mime(void) {
+    if (g_wl_clip_own_mime[0] == '\0') {
+        snprintf(g_wl_clip_own_mime, sizeof(g_wl_clip_own_mime),
+                 "application/x-bloody-clip-%lu", (unsigned long)getpid());
     }
-    if (w->wl.display_dispatch_pending(w->wl_display) < 0) return;
-    if (w->wl.display_prepare_read(w->wl_display) == 0) {
-        struct pollfd pfd;
-        pfd.fd = w->wl.display_get_fd(w->wl_display);
-        pfd.events = POLLIN;
-        pfd.revents = 0;
-        int pr = poll(&pfd, 1, 0);
-        if (pr > 0 && (pfd.revents & POLLIN) && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-            (void)w->wl.display_read_events(w->wl_display);
-        } else {
-            w->wl.display_cancel_read(w->wl_display);
-        }
-    }
-    (void)w->wl.display_dispatch_pending(w->wl_display);
+    return g_wl_clip_own_mime;
 }
 
-static int bpn_wl_has_own_data_source(void) {
+static int bpn_wl_display_is_disconnected(BpnWindow *w) {
+    if (!w || w->backend_kind != BPN_BACKEND_WAYLAND || !w->wl_display) return 1;
+    if (w->wl.display_get_error && w->wl.display_get_error(w->wl_display) != 0) {
+        return 1;
+    }
+    if (w->wl.display_get_fd) {
+        int fd = w->wl.display_get_fd(w->wl_display);
+        if (fd < 0) return 1;
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr;
+        do {
+            pr = poll(&pfd, 1, 0);
+        } while (pr < 0 && errno == EINTR);
+        if (pr < 0 || (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int bpn_wl_dispatch_clip_queue_pending(BpnWindow *w) {
+    if (!w || w->backend_kind != BPN_BACKEND_WAYLAND || !w->wl_display) return -1;
+    if (bpn_wl_display_is_disconnected(w)) return -1;
+    if (w->wl_clip_queue && w->wl.display_dispatch_queue_pending) {
+        if (w->wl.display_dispatch_queue_pending(w->wl_display, w->wl_clip_queue) < 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int bpn_wl_has_own_data_source(BpnWindow *active_win) {
     BpnWindow *saved_active = g_active_linux_win;
-    int found = 0;
+    int has_live_source = 0;
     for (BpnWindow *cur = g_linux_windows; cur; cur = cur->linux_next) {
-        if (cur->backend_kind == BPN_BACKEND_WAYLAND && cur->wl_display && cur->wl_data_source != NULL) {
-            bpn_wl_dispatch_nonblock(cur);
-            if (cur->wl_data_source != NULL) {
-                found = 1;
-                break;
+        if (cur->backend_kind != BPN_BACKEND_WAYLAND || !cur->wl_display || cur->wl_data_source == NULL) {
+            continue;
+        }
+        if (bpn_wl_dispatch_clip_queue_pending(cur) < 0) {
+            continue;
+        }
+        if (cur->wl_data_source != NULL) {
+            has_live_source = 1;
+            break;
+        }
+    }
+    int result = has_live_source;
+    if (active_win && active_win->backend_kind == BPN_BACKEND_WAYLAND && active_win->wl_display) {
+        (void)bpn_wl_dispatch_clip_queue_pending(active_win);
+        if (active_win->wl_selection_offer != NULL) {
+            if (active_win->wl_selection_is_own) {
+                result = has_live_source;
+            } else if (active_win->wl_selection_seq > g_wl_clip_own_seq) {
+                result = 0;
             }
         }
     }
     g_active_linux_win = saved_active;
-    return found;
+    return result;
 }
 #endif
 
@@ -1667,6 +1721,8 @@ static void bpn_wl_data_offer_offer(void *data, struct bpn_wl_proxy *offer, cons
         w->wl_pending_offer_has_utf8 = 1u;
     } else if (strcmp(mime, "text/plain") == 0) {
         w->wl_pending_offer_has_plain = 1u;
+    } else if (strcmp(mime, bpn_wl_ensure_own_mime()) == 0) {
+        w->wl_pending_offer_is_own = 1u;
     }
 }
 
@@ -1875,6 +1931,7 @@ static void bpn_wl_data_dev_offer(void *data, struct bpn_wl_proxy *dev, struct b
     w->wl_pending_offer = id;
     w->wl_pending_offer_has_utf8 = 0u;
     w->wl_pending_offer_has_plain = 0u;
+    w->wl_pending_offer_is_own = 0u;
     w->wl.proxy_add_listener(id, (void (**)(void))&bpn_wl_data_offer_listener, w);
 }
 
@@ -1897,10 +1954,18 @@ static void bpn_wl_data_dev_selection(void *data, struct bpn_wl_proxy *dev, stru
     if (id && id == w->wl_pending_offer) {
         w->wl_selection_has_utf8 = w->wl_pending_offer_has_utf8;
         w->wl_selection_has_plain = w->wl_pending_offer_has_plain;
+        w->wl_selection_is_own = w->wl_pending_offer_is_own;
+        w->wl_selection_seq = w->wl_selection_is_own ? 0ULL : (++g_wl_clip_seq);
         w->wl_pending_offer = NULL;
-    } else if (!id) {
+        w->wl_pending_offer_is_own = 0u;
+    } else if (id) {
+        w->wl_selection_is_own = 0u;
+        w->wl_selection_seq = ++g_wl_clip_seq;
+    } else {
         w->wl_selection_has_utf8 = 0u;
         w->wl_selection_has_plain = 0u;
+        w->wl_selection_is_own = 0u;
+        w->wl_selection_seq = 0ULL;
     }
 }
 
@@ -1927,6 +1992,9 @@ static void bpn_wl_maybe_bind_data_device(BpnWindow *w) {
     w->wl_data_device = w->wl.proxy_marshal_constructor(
         w->wl_data_device_mgr, 1u, w->wl.wl_data_device_interface, NULL, w->wl_seat);
     if (w->wl_data_device) {
+        if (w->wl_clip_queue && w->wl.proxy_set_queue) {
+            w->wl.proxy_set_queue(w->wl_data_device, w->wl_clip_queue);
+        }
         w->wl.proxy_add_listener(w->wl_data_device, (void (**)(void))&bpn_wl_data_dev_listener, w);
     }
 }
@@ -2181,6 +2249,7 @@ static void bpn_close_wayland(BpnWindow *w) {
     }
     if (w->wl_data_device) { w->wl.proxy_destroy(w->wl_data_device); w->wl_data_device = NULL; }
     if (w->wl_data_device_mgr) { w->wl.proxy_destroy(w->wl_data_device_mgr); w->wl_data_device_mgr = NULL; }
+    if (w->wl_clip_queue) { w->wl.event_queue_destroy(w->wl_clip_queue); w->wl_clip_queue = NULL; }
     if (w->wl_rel_ptr) {
         w->wl.proxy_marshal(w->wl_rel_ptr, 0u);
         w->wl.proxy_destroy(w->wl_rel_ptr);
@@ -2250,6 +2319,7 @@ static BpnWindow *bpn_try_open_wayland(const char *title_buf, uint32_t width, ui
         free(w);
         return NULL;
     }
+    w->wl_clip_queue = w->wl.display_create_queue(w->wl_display);
 
     w->window_id = g_bpn_next_window_id++;
     w->backend_kind = BPN_BACKEND_WAYLAND;
@@ -2305,6 +2375,9 @@ static BpnWindow *bpn_try_open_wayland(const char *title_buf, uint32_t width, ui
     w->wl.proxy_marshal(w->xdg_toplevel, 3u, "bloody");
     w->wl.proxy_marshal(w->wl_surface, 6u);
     w->wl.display_roundtrip(w->wl_display);
+    if (w->wl_clip_queue && w->wl.display_dispatch_queue_pending) {
+        (void)w->wl.display_dispatch_queue_pending(w->wl_display, w->wl_clip_queue);
+    }
     w->resized = 0u;
 
     return w;
@@ -3801,6 +3874,11 @@ uint32_t bpn_window_poll(uint64_t win_h) {
             w->should_close = 1u;
             return w->should_close;
         }
+        if (w->wl_clip_queue && w->wl.display_dispatch_queue_pending &&
+            w->wl.display_dispatch_queue_pending(w->wl_display, w->wl_clip_queue) < 0) {
+            w->should_close = 1u;
+            return w->should_close;
+        }
         errno = 0;
         if (w->wl.display_flush(w->wl_display) < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
             w->should_close = 1u;
@@ -3832,6 +3910,10 @@ uint32_t bpn_window_poll(uint64_t win_h) {
             }
         }
         if (!w->should_close && w->wl.display_dispatch_pending(w->wl_display) < 0) {
+            w->should_close = 1u;
+        }
+        if (!w->should_close && w->wl_clip_queue && w->wl.display_dispatch_queue_pending &&
+            w->wl.display_dispatch_queue_pending(w->wl_display, w->wl_clip_queue) < 0) {
             w->should_close = 1u;
         }
         bpn_wl_pump_clip_sends(w);
@@ -4568,7 +4650,7 @@ static void bpn_clipboard_refresh_read_buf(void) {
             return;
         }
     } else if (w && w->backend_kind == BPN_BACKEND_WAYLAND && w->wl_display) {
-        if (bpn_wl_has_own_data_source()) {
+        if (bpn_wl_has_own_data_source(w)) {
             (void)bpn_buf_set(&g_clip_read_buf, &g_clip_read_len, &g_clip_read_cap,
                               g_clip_owned_buf, (size_t)g_clip_owned_len, BPN_MAX_CLIPBOARD_BYTES);
             return;
@@ -4653,11 +4735,16 @@ uint32_t bpn_clipboard_set(const uint8_t *src, size_t src_len) {
         w->wl_data_source = w->wl.proxy_marshal_constructor(
             w->wl_data_device_mgr, 0u, w->wl.wl_data_source_interface, NULL);
         if (w->wl_data_source) {
+            if (w->wl_clip_queue && w->wl.proxy_set_queue) {
+                w->wl.proxy_set_queue(w->wl_data_source, w->wl_clip_queue);
+            }
             w->wl.proxy_add_listener(w->wl_data_source, (void (**)(void))&bpn_wl_data_source_listener, w);
             w->wl.proxy_marshal(w->wl_data_source, 0u, "text/plain;charset=utf-8");
             w->wl.proxy_marshal(w->wl_data_source, 0u, "UTF8_STRING");
             w->wl.proxy_marshal(w->wl_data_source, 0u, "text/plain");
+            w->wl.proxy_marshal(w->wl_data_source, 0u, bpn_wl_ensure_own_mime());
             w->wl.proxy_marshal(w->wl_data_device, 1u, w->wl_data_source, w->wl_last_input_serial);
+            g_wl_clip_own_seq = ++g_wl_clip_seq;
             if (w->wl.display_flush) w->wl.display_flush(w->wl_display);
         }
     }

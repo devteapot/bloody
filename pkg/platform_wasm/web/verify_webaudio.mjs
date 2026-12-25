@@ -473,8 +473,8 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
     `R3-S8-11: delay above 5000ms must clamp to 5.0s, got ${audio.busDelays[0].delayTime.value}`);
 }
 
-// R5-S8-4 & R6-S8-1: FADE_VOICE and SET_VOICE_PARAMS anchor the current gain via cancelScheduledValues + setValueAtTime
-// (never cancelAndHoldAtTime, which adds no anchor event on a steady gain and causes linearRampToValueAtTime to jump)
+// R5-S8-4, R6-S8-1, & A6-PL-1: FADE_VOICE and SET_VOICE_PARAMS anchor the logical tracked gain at now
+// so steady-gain fades, mid-fade updates, and same-quantum 0ms fades + ramps never jump or lose immediate changes
 {
   const audio = await newAudio();
   send(audio, [AUDIO_OP.PLAY_TONE, u(1), f(440), f(1.0), f(0), f(0), u(1), u(80), u(0)]);
@@ -492,27 +492,85 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
     "R6-S8-1: steady-gain FADE_VOICE must anchor current gain at now before linearRampToValueAtTime",
   );
 
-  // R6-S8-1: mid-fade re-fade must anchor current faded gain at now
-  v.gainNode.gain.value = 0.194;
+  // R6-S8-1: mid-fade re-fade must anchor analytical faded gain at now (ignoring stale gain.value)
+  v.gainNode.gain.value = 0.999; // simulate stale Chromium audio-thread value
   audio.ctx.currentTime = 2.8;
   v.gainNode.gain.ramps.length = 0;
   send(audio, [AUDIO_OP.FADE_VOICE, u(80), f(1.0), u(500)]);
-  assert.deepEqual(
-    v.gainNode.gain.ramps,
-    [["cancel", 2.8], ["set", 0.194, 2.8], ["linear", fullGain, 3.3]],
-    "R6-S8-1: mid-fade FADE_VOICE must anchor current gain at now",
-  );
+  const expectedAt28 = initialGain * (1 - 0.8);
+  assert.equal(v.gainNode.gain.ramps.length, 3);
+  assert.deepEqual(v.gainNode.gain.ramps[0], ["cancel", 2.8]);
+  assert.equal(v.gainNode.gain.ramps[1][0], "set");
+  assert.ok(Math.abs(v.gainNode.gain.ramps[1][1] - expectedAt28) < 1e-6,
+    `R6-S8-1: expected anchor ${expectedAt28}, got ${v.gainNode.gain.ramps[1][1]}`);
+  assert.equal(v.gainNode.gain.ramps[1][2], 2.8);
+  assert.deepEqual(v.gainNode.gain.ramps[2], ["linear", fullGain, 3.3]);
 
-  // R5-S8-4: SET_VOICE_PARAMS during a fade holds the current gain before starting setTargetAtTime
-  v.gainNode.gain.value = 0.2;
+  // R5-S8-4: SET_VOICE_PARAMS during a fade holds the analytical gain at now before starting setTargetAtTime
+  v.gainNode.gain.value = 0.999;
   audio.ctx.currentTime = 3.0;
   v.gainNode.gain.ramps.length = 0;
   send(audio, [AUDIO_OP.SET_VOICE_PARAMS, u(80), f(0.0), f(0), f(1)]);
-  assert.deepEqual(
-    v.gainNode.gain.ramps,
-    [["cancel", 3.0], ["set", 0.2, 3.0], ["target", 0, 3.0, 0.01]],
-    "R5-S8-4: SET_VOICE_PARAMS must hold current gain before setTargetAtTime",
+  const expectedAt30 = expectedAt28 + (fullGain - expectedAt28) * ((3.0 - 2.8) / 0.5);
+  assert.equal(v.gainNode.gain.ramps.length, 3);
+  assert.deepEqual(v.gainNode.gain.ramps[0], ["cancel", 3.0]);
+  assert.equal(v.gainNode.gain.ramps[1][0], "set");
+  assert.ok(Math.abs(v.gainNode.gain.ramps[1][1] - expectedAt30) < 1e-6,
+    `R5-S8-4: expected anchor ${expectedAt30}, got ${v.gainNode.gain.ramps[1][1]}`);
+  assert.equal(v.gainNode.gain.ramps[1][2], 3.0);
+  assert.deepEqual(v.gainNode.gain.ramps[2], ["target", 0, 3.0, 0.01]);
+
+  // A6-PL-1: same-quantum 0ms fade to 0 followed by 128ms fade to 1 (and SET_VOICE_PARAMS) preserves immediate 0
+  // even when AudioParam.value stays stale at 1.0 before the audio thread renders
+  send(audio, playClip(81, 1, { loop: true }));
+  const vc = audio.voices.get(81);
+  const clipNorm1 = audio._normGain(1.0);
+  const origSetValue = vc.gainNode.gain.setValueAtTime.bind(vc.gainNode.gain);
+  const origLinear = vc.gainNode.gain.linearRampToValueAtTime.bind(vc.gainNode.gain);
+  const origTarget = vc.gainNode.gain.setTargetAtTime.bind(vc.gainNode.gain);
+  // Pin .value to stale 1.0 as Chromium does within the same render quantum
+  vc.gainNode.gain.setValueAtTime = (val, t) => { origSetValue(val, t); vc.gainNode.gain.value = 1.0; };
+  vc.gainNode.gain.linearRampToValueAtTime = (val, t) => { origLinear(val, t); vc.gainNode.gain.value = 1.0; };
+  vc.gainNode.gain.setTargetAtTime = (val, t, tc) => { origTarget(val, t, tc); vc.gainNode.gain.value = 1.0; };
+
+  audio.ctx.currentTime = 4.0;
+  vc.gainNode.gain.ramps.length = 0;
+  send(audio,
+    [AUDIO_OP.FADE_VOICE, u(81), f(0.0), u(0)],
+    [AUDIO_OP.FADE_VOICE, u(81), f(1.0), u(128)],
   );
+  assert.deepEqual(
+    vc.gainNode.gain.ramps,
+    [
+      ["cancel", 4.0], ["set", 0, 4.0],
+      ["cancel", 4.0], ["set", 0, 4.0], ["linear", clipNorm1, 4.128],
+    ],
+    "A6-PL-1: same-quantum 0ms fade then linear ramp must anchor at 0, not stale AudioParam.value",
+  );
+
+  // Same-quantum 0ms fade to 0 followed by SET_VOICE_PARAMS to 1 must also anchor at 0
+  vc.gainNode.gain.ramps.length = 0;
+  send(audio,
+    [AUDIO_OP.FADE_VOICE, u(81), f(0.0), u(0)],
+    [AUDIO_OP.SET_VOICE_PARAMS, u(81), f(1.0), f(0), f(1)],
+  );
+  assert.deepEqual(
+    vc.gainNode.gain.ramps,
+    [
+      ["cancel", 4.0], ["set", 0, 4.0],
+      ["cancel", 4.0], ["set", 0, 4.0], ["target", clipNorm1, 4.0, 0.01],
+    ],
+    "A6-PL-1: same-quantum 0ms fade then SET_VOICE_PARAMS must anchor at 0",
+  );
+
+  // Subsequent fade after setTargetAtTime advances evaluates exponential curve at now
+  audio.ctx.currentTime = 4.01;
+  vc.gainNode.gain.ramps.length = 0;
+  send(audio, [AUDIO_OP.FADE_VOICE, u(81), f(0.0), u(100)]);
+  const expectedExp = clipNorm1 * (1 - Math.exp(-1));
+  assert.equal(vc.gainNode.gain.ramps[1][0], "set");
+  assert.ok(Math.abs(vc.gainNode.gain.ramps[1][1] - expectedExp) < 1e-6,
+    `A6-PL-1: post-target fade must anchor at exponential value ${expectedExp}, got ${vc.gainNode.gain.ramps[1][1]}`);
 }
 
 // R5-S8-5: SEEK_VOICE seeks playing and paused tones, and ends tones sought past duration

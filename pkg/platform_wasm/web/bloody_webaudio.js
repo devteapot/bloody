@@ -309,6 +309,25 @@ export class BloodyWebAudio {
     return clampFinite(gain, 0, 4, 0) / Math.sqrt(1 + this.polyphony * 0.06);
   }
 
+  _evalVoiceGain(v, now) {
+    const tr = v.gainTrack;
+    if (!tr) return finiteOr(v.gainNode?.gain.value, 0);
+    if (tr.mode === "linear") {
+      if (now <= tr.startTime) return finiteOr(tr.startValue, 0);
+      if (now >= tr.endTime || tr.endTime <= tr.startTime) return finiteOr(tr.endValue, 0);
+      const t = (now - tr.startTime) / (tr.endTime - tr.startTime);
+      return finiteOr(tr.startValue + (tr.endValue - tr.startValue) * t, 0);
+    }
+    if (tr.mode === "target") {
+      if (now <= tr.startTime || !(tr.timeConstant > 0)) return finiteOr(tr.startValue, 0);
+      return finiteOr(
+        tr.targetValue + (tr.startValue - tr.targetValue) * Math.exp(-(now - tr.startTime) / tr.timeConstant),
+        0,
+      );
+    }
+    return finiteOr(tr.startValue, 0);
+  }
+
   _clampPan(pan) {
     return clampFinite(pan, -PAN_CLAMP, PAN_CLAMP, 0);
   }
@@ -446,7 +465,8 @@ export class BloodyWebAudio {
     const ctx = this.ctx;
     const envNode = ctx.createGain();
     const gainNode = ctx.createGain();
-    gainNode.gain.value = this._normGain(gain);
+    const initGain = this._normGain(gain);
+    gainNode.gain.value = initGain;
     const panner = ctx.createStereoPanner();
     panner.pan.value = clampedPan;
 
@@ -470,6 +490,7 @@ export class BloodyWebAudio {
       busIdx,
       looping,
       gain,
+      gainTrack: { mode: "set", startTime: ctx.currentTime, startValue: initGain, endTime: ctx.currentTime, endValue: initGain },
       paused: false,
       startTime: ctx.currentTime,
       elapsedSec: 0,
@@ -540,7 +561,8 @@ export class BloodyWebAudio {
 
     const ctx = this.ctx;
     const gainNode = ctx.createGain();
-    gainNode.gain.value = this._normGain(gain);
+    const initGain = this._normGain(gain);
+    gainNode.gain.value = initGain;
 
     const panner = ctx.createStereoPanner();
     panner.pan.value = pan;
@@ -561,6 +583,7 @@ export class BloodyWebAudio {
       busIdx,
       looping,
       gain,
+      gainTrack: { mode: "set", startTime: ctx.currentTime, startValue: initGain, endTime: ctx.currentTime, endValue: initGain },
       pitch,
       startSec,
       durationSec,
@@ -647,8 +670,10 @@ export class BloodyWebAudio {
     v.paused = false;
     const now = this.ctx.currentTime;
     if (v.gainNode) {
+      const normGain = this._normGain(v.gain);
       v.gainNode.gain.cancelScheduledValues(now);
-      v.gainNode.gain.setValueAtTime(this._normGain(v.gain), now);
+      v.gainNode.gain.setValueAtTime(normGain, now);
+      v.gainTrack = { mode: "set", startTime: now, startValue: normGain, endTime: now, endValue: normGain };
     }
     if (v.kind === "clip") {
       this._startClipSource(v, v.pausedOffset);
@@ -667,10 +692,12 @@ export class BloodyWebAudio {
     const now = this.ctx.currentTime;
     v.gain = gain;
     if (!v.paused && v.gainNode) {
-      const cur = finiteOr(v.gainNode.gain.value, 0);
+      const cur = this._evalVoiceGain(v, now);
+      const normTarget = this._normGain(gain);
       v.gainNode.gain.cancelScheduledValues(now);
       v.gainNode.gain.setValueAtTime(cur, now);
-      v.gainNode.gain.setTargetAtTime(this._normGain(gain), now, 0.01);
+      v.gainNode.gain.setTargetAtTime(normTarget, now, 0.01);
+      v.gainTrack = { mode: "target", startTime: now, startValue: cur, targetValue: normTarget, timeConstant: 0.01 };
     }
     if (v.panner && !v.panner3d) {
       v.panner.pan.setTargetAtTime(pan, now, 0.01);
@@ -742,11 +769,14 @@ export class BloodyWebAudio {
     if (durationMs === 0) {
       v.gainNode.gain.cancelScheduledValues(now);
       v.gainNode.gain.setValueAtTime(normTarget, now);
+      v.gainTrack = { mode: "set", startTime: now, startValue: normTarget, endTime: now, endValue: normTarget };
     } else {
-      const cur = finiteOr(v.gainNode.gain.value, 0);
+      const cur = this._evalVoiceGain(v, now);
+      const endTime = now + durationMs * 0.001;
       v.gainNode.gain.cancelScheduledValues(now);
       v.gainNode.gain.setValueAtTime(cur, now);
-      v.gainNode.gain.linearRampToValueAtTime(normTarget, now + durationMs * 0.001);
+      v.gainNode.gain.linearRampToValueAtTime(normTarget, endTime);
+      v.gainTrack = { mode: "linear", startTime: now, startValue: cur, endTime, endValue: normTarget };
     }
   }
 

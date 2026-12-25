@@ -182,6 +182,30 @@ static void apply_evdev_event(BpnPadSlot *s, uint16_t type, uint16_t code, int32
 }
 
 #ifdef __linux__
+static int bpn_ioctl_retry(int fd, unsigned long req, void *arg) {
+    int r;
+    do {
+        r = ioctl(fd, req, arg);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+static int bpn_ioctl_int_retry(int fd, unsigned long req, int arg) {
+    int r;
+    do {
+        r = ioctl(fd, req, arg);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
+static ssize_t bpn_write_retry(int fd, const void *buf, size_t len) {
+    ssize_t r;
+    do {
+        r = write(fd, buf, len);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+
 static int test_bit_u8(const uint8_t *arr, int bit) {
     return (arr[bit / 8] >> (bit % 8)) & 1;
 }
@@ -189,7 +213,7 @@ static int test_bit_u8(const uint8_t *arr, int bit) {
 static int query_axis(int fd, int abs_code, BpnAxisCal *out) {
     struct input_absinfo info;
     memset(&info, 0, sizeof(info));
-    if (ioctl(fd, EVIOCGABS(abs_code), &info) == 0 && info.maximum > info.minimum) {
+    if (bpn_ioctl_retry(fd, EVIOCGABS(abs_code), &info) == 0 && info.maximum > info.minimum) {
         out->min_v = info.minimum;
         out->max_v = info.maximum;
         out->flat = info.flat;
@@ -203,7 +227,7 @@ static int query_axis(int fd, int abs_code, BpnAxisCal *out) {
 static int detect_cardinal_xy(int fd) {
     struct input_id id;
     memset(&id, 0, sizeof(id));
-    if (ioctl(fd, EVIOCGID, &id) == 0) {
+    if (bpn_ioctl_retry(fd, EVIOCGID, &id) == 0) {
         /* Sony (hid-sony/hid-playstation), Nintendo (hid-nintendo), Google Stadia follow cardinal BTN_NORTH/BTN_WEST. */
         if (id.vendor == 0x054cu || id.vendor == 0x057eu || id.vendor == 0x18d1u) {
             return 1;
@@ -211,7 +235,7 @@ static int detect_cardinal_xy(int fd) {
     }
     char name[128];
     memset(name, 0, sizeof(name));
-    if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1u), name) >= 0) {
+    if (bpn_ioctl_retry(fd, EVIOCGNAME(sizeof(name) - 1u), name) >= 0) {
         if (strstr(name, "DualSense") || strstr(name, "DualShock") ||
             strstr(name, "PLAYSTATION") || strstr(name, "Nintendo") ||
             strstr(name, "Pro Controller") || strstr(name, "Joy-Con")) {
@@ -230,7 +254,7 @@ static void resync_evdev_slot(BpnPadSlot *s) {
 
     uint8_t key_state[(KEY_MAX / 8) + 1];
     memset(key_state, 0, sizeof(key_state));
-    if (ioctl(s->fd, EVIOCGKEY(sizeof(key_state)), key_state) >= 0) {
+    if (bpn_ioctl_retry(s->fd, EVIOCGKEY(sizeof(key_state)), key_state) >= 0) {
         static const uint16_t k_codes[] = {
             304u, 305u, 307u, 308u, 310u, 311u, 312u, 313u,
             314u, 315u, 317u, 318u, 544u, 545u, 546u, 547u
@@ -245,7 +269,7 @@ static void resync_evdev_slot(BpnPadSlot *s) {
 
     uint8_t abs_bits[(ABS_MAX / 8) + 1];
     memset(abs_bits, 0, sizeof(abs_bits));
-    int have_abs_bits = (ioctl(s->fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0);
+    int have_abs_bits = (bpn_ioctl_retry(s->fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0);
 
     static const uint16_t a_codes[] = {
         ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y
@@ -264,7 +288,7 @@ static void resync_evdev_slot(BpnPadSlot *s) {
         }
         struct input_absinfo info;
         memset(&info, 0, sizeof(info));
-        if (ioctl(s->fd, EVIOCGABS(code), &info) == 0) {
+        if (bpn_ioctl_retry(s->fd, EVIOCGABS(code), &info) == 0) {
             apply_evdev_event(s, EV_ABS, code, info.value);
         }
     }
@@ -278,15 +302,15 @@ static int is_evdev_gamepad(int fd) {
     memset(key_bits, 0, sizeof(key_bits));
     memset(abs_bits, 0, sizeof(abs_bits));
 
-    if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0) return 0;
+    if (bpn_ioctl_retry(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) < 0) return 0;
     if (!test_bit_u8(ev_bits, EV_KEY)) return 0;
-    if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) < 0) return 0;
+    if (bpn_ioctl_retry(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) < 0) return 0;
 
     int has_gamepad_btn = test_bit_u8(key_bits, BTN_SOUTH) || test_bit_u8(key_bits, BTN_GAMEPAD) || test_bit_u8(key_bits, BTN_TRIGGER);
     if (!has_gamepad_btn) return 0;
 
     if (test_bit_u8(ev_bits, EV_ABS)) {
-        if (ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
+        if (bpn_ioctl_retry(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
             if (test_bit_u8(abs_bits, ABS_X) && test_bit_u8(abs_bits, ABS_Y)) return 1;
         }
     }
@@ -296,7 +320,7 @@ static int is_evdev_gamepad(int fd) {
 static void close_slot(BpnPadSlot *s) {
     if (s->fd >= 0) {
         if (s->has_rumble && s->ff_id >= 0) {
-            (void)ioctl(s->fd, EVIOCRMFF, s->ff_id);
+            (void)bpn_ioctl_int_retry(s->fd, EVIOCRMFF, s->ff_id);
         }
         close(s->fd);
     }
@@ -323,10 +347,15 @@ static void try_open_evdev_node(BpnGamepadMgr *m, int ev) {
     char path[64];
     snprintf(path, sizeof(path), "/dev/input/event%d", ev);
     int can_write = 1;
-    int fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    int fd;
+    do {
+        fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         can_write = 0;
-        fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        do {
+            fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
     }
     if (fd < 0) return;
 
@@ -353,7 +382,7 @@ static void try_open_evdev_node(BpnGamepadMgr *m, int ev) {
     if (can_write) {
         uint8_t ff_bits[(FF_MAX / 8) + 1];
         memset(ff_bits, 0, sizeof(ff_bits));
-        if (ioctl(fd, EVIOCGBIT(EV_FF, sizeof(ff_bits)), ff_bits) >= 0) {
+        if (bpn_ioctl_retry(fd, EVIOCGBIT(EV_FF, sizeof(ff_bits)), ff_bits) >= 0) {
             if (test_bit_u8(ff_bits, FF_RUMBLE)) {
                 s->has_rumble = 1;
             }
@@ -723,6 +752,7 @@ void bpn_pad_poll(uint64_t mgr_h) {
         for (;;) {
             ssize_t n = read(s->fd, evs, sizeof(evs));
             if (n < 0) {
+                if (errno == EINTR) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                 if (errno == ENODEV || errno == EIO) {
                     close_slot(s);
@@ -803,7 +833,7 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
             stop_ev.type = EV_FF;
             stop_ev.code = (uint16_t)s->ff_id;
             stop_ev.value = 0;
-            if (write(s->fd, &stop_ev, sizeof(stop_ev)) < 0) return 0u;
+            if (bpn_write_retry(s->fd, &stop_ev, sizeof(stop_ev)) < 0) return 0u;
         }
         return 1u;
     }
@@ -817,7 +847,7 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
     eff.replay.length = (uint16_t)(duration_ms > 32767u ? 32767u : duration_ms);
     eff.replay.delay = 0;
 
-    if (ioctl(s->fd, EVIOCSFF, &eff) < 0) return 0u;
+    if (bpn_ioctl_retry(s->fd, EVIOCSFF, &eff) < 0) return 0u;
     s->ff_id = eff.id;
 
     struct input_event play;
@@ -825,7 +855,7 @@ uint32_t bpn_pad_rumble(uint64_t mgr_h, uint32_t slot, float low_freq, float hig
     play.type = EV_FF;
     play.code = (uint16_t)eff.id;
     play.value = 1;
-    if (write(s->fd, &play, sizeof(play)) < 0) return 0u;
+    if (bpn_write_retry(s->fd, &play, sizeof(play)) < 0) return 0u;
     return 1u;
 #elif defined(_WIN32)
     BpnPadSlot *s = &m->slots[slot];

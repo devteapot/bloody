@@ -67,6 +67,8 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
     renderPasses: [],
     computePasses: [],
     bufferCopies: [],
+    textureCopies: [],
+    timeline: [],
     submits: 0,
   };
 
@@ -121,7 +123,9 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
         bytesPerRow: layout.bytesPerRow,
         rowsPerImage: layout.rowsPerImage,
         size,
+        firstPixel: data.byteLength >= 4 ? [data[0], data[1], data[2], data[3]] : null,
       });
+      log.timeline.push({ kind: "writeTexture", id: dest.texture.id, size });
     },
     copyExternalImageToTexture(src, dst, size) {
       assert.equal(dst?.texture?.__kind, "texture", "copyExternalImageToTexture requires valid GPUTexture");
@@ -411,6 +415,12 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             ended: false,
           };
           log.renderPasses.push(rec);
+          log.timeline.push({
+            kind: "renderPass",
+            loadOp: desc.colorAttachments[0]?.loadOp ?? null,
+            texId: desc.colorAttachments[0]?.view?.textureId ?? null,
+            isSwapchain: rec.usesSwapchain,
+          });
           activePass = rec;
           return {
             setPipeline(pipe) {
@@ -546,6 +556,19 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
           assert.ok(srcOff + size <= src.size && dstOff + size <= dst.size);
           dst.bytes.set(src.bytes.subarray(srcOff, srcOff + size), dstOff);
           log.bufferCopies.push({ srcId: src.id, srcOff, dstId: dst.id, dstOff, size });
+        },
+        copyTextureToTexture(src, dst, size) {
+          assert.ok(!finished, "copyTextureToTexture on finished encoder");
+          assert.equal(activePass, null, "copyTextureToTexture inside active pass");
+          assert.equal(src?.texture?.__kind, "texture");
+          assert.equal(dst?.texture?.__kind, "texture");
+          assert.ok(!src.texture.destroyed && !dst.texture.destroyed);
+          assert.ok((src.texture.usage & 0x0001) !== 0, "copyTextureToTexture src lacks COPY_SRC usage");
+          assert.ok((dst.texture.usage & 0x0002) !== 0, "copyTextureToTexture dst lacks COPY_DST usage");
+          usedResources.add(src.texture);
+          usedResources.add(dst.texture);
+          log.textureCopies.push({ srcId: src.texture.id, dstId: dst.texture.id, size });
+          log.timeline.push({ kind: "copyTexture", srcId: src.texture.id, dstId: dst.texture.id, size });
         },
         finish() {
           assert.ok(!finished, "double finish() on encoder");
@@ -978,7 +1001,7 @@ class CmdBuilder {
   const prevBufUsage = globalThis.GPUBufferUsage;
   try {
     globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
+    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
     globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
 
     // Web2D WebGPU backend
@@ -1042,6 +1065,10 @@ class CmdBuilder {
     const glFboAttachments = [];
     const glUniforms = [];
     const glBlendFuncs = [];
+    const glTexCopies = [];
+    const glBoundDraws = [];
+    const glFboDraws = [];
+    let glCurDrawFbo = null;
     const glMock = new Proxy({
       getExtension: () => null,
       createShader: () => ({}),
@@ -1068,20 +1095,21 @@ class CmdBuilder {
       deleteTexture() {},
       deleteFramebuffer() {},
       bindTexture(_t, tex) { glMock._boundTex = tex; },
-      texImage2D(_t, _l, _if, w, h, _b, _f, _ty, data) { glTexUploads.push({ tex: glMock._boundTex, w, h, hasData: data !== null }); },
-      texSubImage2D(_t, _l, x, y, w, h) { glTexSubUploads.push({ tex: glMock._boundTex, x, y, w, h }); },
+      texImage2D(_t, _l, _if, w, h, _b, _f, _ty, data) { glTexUploads.push({ tex: glMock._boundTex, w, h, hasData: data !== null, premul: !!glMock._unpackPremul }); },
+      texSubImage2D(_t, _l, x, y, w, h) { glTexSubUploads.push({ tex: glMock._boundTex, x, y, w, h, premul: !!glMock._unpackPremul }); },
+      copyTexSubImage2D(_t, _l, xoff, yoff, x, y, w, h) { glTexCopies.push({ dstTex: glMock._boundTex, xoff, yoff, x, y, w, h }); },
       texParameteri() {},
-      pixelStorei() {},
-      createFramebuffer: () => ({}),
-      bindFramebuffer() {},
-      framebufferTexture2D(_t, _a, _tt, tex) { glFboAttachments.push(tex); },
+      pixelStorei(pname, val) { if (pname === "UNPACK_PREMULTIPLY_ALPHA_WEBGL") glMock._unpackPremul = val; },
+      createFramebuffer: () => ({ fboId: glTexSeq++ }),
+      bindFramebuffer(target, fbo) { if (target === "FRAMEBUFFER" || target === "DRAW_FRAMEBUFFER") glCurDrawFbo = fbo; },
+      framebufferTexture2D(target, _a, _tt, tex) { if (target === "FRAMEBUFFER") glFboAttachments.push(tex); },
       activeTexture() {},
       enable() {},
       disable() {},
       blendFuncSeparate(...args) { glBlendFuncs.push(args); },
       clearColor() {},
       clear(mask) { glClears.push(mask); },
-      drawArrays() {},
+      drawArrays() { glBoundDraws.push(glMock._boundTex); glFboDraws.push(glCurDrawFbo); },
       scissor() {},
       viewport(x, y, w, h) { viewports.push([x, y, w, h]); },
     }, { get: (t, k) => (k in t ? t[k] : k) });
@@ -1092,6 +1120,7 @@ class CmdBuilder {
     glBufferSubDatas.length = 0;
     glClears.length = 0;
     glFboAttachments.length = 0;
+    glTexUploads.length = 0;
     const rgba2x2 = new Uint8Array(16).fill(200);
     const glBytes = new CmdBuilder()
       .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
@@ -1116,16 +1145,22 @@ class CmdBuilder {
       { offset: 0, byteLength: q.byteLength },
       { offset: q.byteLength, byteLength: q.byteLength },
     ], "R2-S8-10 WebGL2: vertex writes must land at their given byte offsets");
-    assert.equal(glFboAttachments[0], glTexUploads.at(-2).tex,
+    assert.equal(glFboAttachments[0], glTexUploads[0].tex,
       "R2-S8-12 WebGL2: BEGIN_RT on uploaded texture id must attach existing texture without wiping it");
 
-    // R6-S8-2 WebGL2: full-size and sub-rect OP_WRITE_TEX into a former RT clear rtIds and use FILL_PREMULTIPLIED_UPLOAD (2)
+    // R6-S8-2, A6-PL-2, A6-PL-3, A6-PL-9 WebGL2:
+    // - Sub-rect write into RT copies RT texels into raw companion without destructive DST_ALPHA blend (A6-PL-2) or leaking blend factors under BLEND_OPAQUE (A6-PL-9)
+    // - LoadOp.Load RT pass without drawing preserves raw companion; drawing into LoadOp.Load RT renders to both premul and raw FBOs (A6-PL-3)
     glUniforms.length = 0;
     glTexSubUploads.length = 0;
+    glTexCopies.length = 0;
     glBlendFuncs.length = 0;
+    glBoundDraws.length = 0;
+    glFboDraws.length = 0;
     const rgba8x8 = new Uint8Array(8 * 8 * 4).fill(128);
     const rgba4x4 = new Uint8Array(4 * 4 * 4).fill(128);
     const glR6Bytes = new CmdBuilder()
+      // A6-PL-3 case 1: overwrite former RT 78, draw premul, then BEGIN_RT(Load) + END_RT, draw premul again -> same rawTex
       .op(WASM_OP.BEGIN_RT, (p) => p.u(78).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
       .op(WASM_OP.END_RT)
       .op(WASM_OP.WRITE_TEX, (p) => p.u(78).u(8).u(8).raw(rgba8x8))
@@ -1134,30 +1169,47 @@ class CmdBuilder {
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
       .op(WASM_OP.SET_TEX, (p) => p.u(78))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(78).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+      .op(WASM_OP.SET_TEX, (p) => p.u(78))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      // A6-PL-2 & A6-PL-9: select BLEND_OPAQUE, sub-rect write into former RT 79 -> copyTexSubImage2D, no DST_ALPHA blend mutation
       .op(WASM_OP.BEGIN_RT, (p) => p.u(79).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
       .op(WASM_OP.END_RT)
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(79).u(4).u(4).raw(rgba4x4))
       .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_OPAQUE))
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(79).u(4).u(4).raw(rgba4x4))
       .op(WASM_OP.SET_TEX, (p) => p.u(79))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      // A6-PL-3 case 2: LoadOp.Load RT with sub-rect upload + subsequent draw renders to BOTH premul and raw FBOs
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(79).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.END_RT)
       .op(WASM_OP.SUBMIT)
       .bytes();
     wgl.executeFrame({ buffer: glR6Bytes.buffer }, glR6Bytes.byteOffset, glR6Bytes.byteLength);
-    assert.deepEqual(
-      glTexSubUploads.map((u) => [u.w, u.h]),
-      [[8, 8], [4, 4]],
-      "R6-S8-2 WebGL2: full-size and sub-rect writes into RTs must update in place via texSubImage2D",
-    );
     assert.ok(
-      glBlendFuncs.some((b) => b[0] === "ZERO" && b[1] === "DST_ALPHA" && b[2] === "ZERO" && b[3] === "ONE"),
-      "R6-S8-2 WebGL2: sub-rect write into active RT must convert untouched RT texels via DST_ALPHA blend",
+      !glBlendFuncs.some((b) => b[1] === "DST_ALPHA"),
+      "A6-PL-2 & A6-PL-9 WebGL2: partial RT write must never run destructive DST_ALPHA blend or leak blend factors",
     );
     assert.deepEqual(
-      glUniforms.filter((u) => u.name === "u_fill").map((u) => u.val),
-      [2],
-      "R6-S8-2 WebGL2: both full-size and sub-rect former RT draws under BLEND_PREMULTIPLIED must use FILL_PREMULTIPLIED_UPLOAD (2)",
+      glTexCopies.map((c) => [c.w, c.h]),
+      [[8, 8]],
+      "A6-PL-2 WebGL2: sub-rect write into former RT must copy untouched RT texels via copyTexSubImage2D",
+    );
+    assert.equal(glBoundDraws[0], glBoundDraws[1],
+      "A6-PL-3 WebGL2: LoadOp.Load + END_RT without drawing must keep binding the same raw texture under BLEND_PREMULTIPLIED");
+    assert.notEqual(glBoundDraws[2], glBoundDraws[3],
+      "A6-PL-2 WebGL2: BLEND_OPAQUE and BLEND_PREMULTIPLIED on mixed RT must bind premul vs raw textures");
+    assert.ok(glFboDraws[4] && glFboDraws[5] && glFboDraws[4] !== glFboDraws[5],
+      "A6-PL-3 WebGL2: drawing into LoadOp.Load RT with uploaded texels must draw into both premul and raw FBOs");
+    assert.ok(
+      glUniforms.filter((u) => u.name === "u_fill").every((u) => u.val === 0 || u.val === 1),
+      "WebGL2: shader only uses FILL_STRAIGHT (0) and FILL_PREMULTIPLIED (1)",
     );
   } finally {
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
@@ -1254,7 +1306,7 @@ class CmdBuilder {
   const prevBufUsage = globalThis.GPUBufferUsage;
   try {
     globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
+    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
     globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
     const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
     Object.defineProperty(globalThis, "navigator", {
@@ -1313,7 +1365,7 @@ class CmdBuilder {
   const prevBufUsage = globalThis.GPUBufferUsage;
   try {
     globalThis.GPUShaderStage = { VERTEX: 0x0001, FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
+    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
     globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020, UNIFORM: 0x0040 };
 
     function makeSky3FrameWithScissors(w, h) {
@@ -1742,7 +1794,7 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
   const prevBufUsage = globalThis.GPUBufferUsage;
   try {
     globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
+    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
     globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
     class FakeImage {
       constructor(w, h) { this.naturalWidth = w; this.naturalHeight = h; this.width = w; this.height = h; }
@@ -1772,50 +1824,87 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     assert.equal(m1.log.externalImageCopies[0].source, img);
     assert.deepEqual(m1.log.externalImageCopies[0].size, [16, 12]);
 
-    // R5-S8-1 & R6-S8-2: sub-rect OP_WRITE_TEX updates in place, and full-size/sub-rect OP_WRITE_TEX into former RTs
-    // clear rtIds (converting untouched RT texels on sub-rect writes) so BLEND_PREMULTIPLIED uses fs_2d_premultiplied_upload
+    // R5-S8-1, R6-S8-2, A6-PL-2, A6-PL-3, A6-PL-4 WebGPU:
+    // - Sub-rect OP_WRITE_TEX updates in place without destroying existing texture
+    // - Partial write into former RT copies RT texels into raw companion via copyTextureToTexture (no destructive DST_ALPHA pass)
+    // - LoadOp.Load RT without draws preserves raw companion; drawing into LoadOp.Load RT flushes to both premul and raw textures
+    // - OP_WRITE_TEX inside an active RT flushes the deferred clear BEFORE queue.writeTexture (A6-PL-4)
     const qQuad = new Uint8Array(VERT_STRIDE * 6);
+    const halfRed4x4 = new Uint8Array(4 * 4 * 4);
+    for (let i = 0; i < halfRed4x4.length; i += 4) {
+      halfRed4x4[i] = 128; halfRed4x4[i + 3] = 128;
+    }
+    const halfRed8x8 = new Uint8Array(8 * 8 * 4);
+    for (let i = 0; i < halfRed8x8.length; i += 4) {
+      halfRed8x8[i] = 128; halfRed8x8[i + 3] = 128;
+    }
     const b2d = new CmdBuilder()
+      // R5-S8-1: sub-rect write into tex 10
       .op(WASM_OP.DEFINE_TEX, (p) => p.u(10).u(8).u(8))
       .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(8).u(8).raw(new Uint8Array(8 * 8 * 4).fill(255)))
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(4).u(4).raw(new Uint8Array(4 * 4 * 4).fill(128)))
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(4).u(4).raw(halfRed4x4))
+      // A6-PL-3 case 1: overwrite former RT 11, draw premul, then BEGIN_RT(Load) + END_RT without drawing, draw premul again
       .op(WASM_OP.BEGIN_RT, (p) => p.u(11).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
       .op(WASM_OP.END_RT)
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(11).u(8).u(8).raw(new Uint8Array(8 * 8 * 4).fill(128)))
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(11).u(8).u(8).raw(halfRed8x8))
       .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
       .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(qQuad.byteLength).raw(qQuad))
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
       .op(WASM_OP.SET_TEX, (p) => p.u(11))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
       .op(WASM_OP.SUBMIT)
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(11).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+      .op(WASM_OP.SET_TEX, (p) => p.u(11))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.SUBMIT)
+      // A6-PL-2 & A6-PL-3 case 2: clear RT 12, partial write 4x4, then LoadOp.Load + draw into RT 12
       .op(WASM_OP.BEGIN_RT, (p) => p.u(12).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
       .op(WASM_OP.END_RT)
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(12).u(4).u(4).raw(new Uint8Array(4 * 4 * 4).fill(128)))
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(qQuad.byteLength).raw(qQuad))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.SET_TEX, (p) => p.u(12))
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(12).u(4).u(4).raw(halfRed4x4))
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(12).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.SUBMIT);
+      .op(WASM_OP.END_RT)
+      // A6-PL-4: BEGIN_RT(clear) on RT 13, WRITE_TEX 4x4 BEFORE END_RT -> clear pass must submit before copy+writeTexture
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(13).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(13).u(4).u(4).raw(halfRed4x4))
+      .op(WASM_OP.END_RT);
     const b2dBytes = b2d.bytes();
     const destroysBefore = m1.log.destroyedTextures;
     const writesBefore = m1.log.writeTextures.length;
     const passesBefore = m1.log.renderPasses.length;
+    const copiesBefore = m1.log.textureCopies.length;
+    const timelineBefore = m1.log.timeline.length;
     w2d1.executeFrame({ buffer: b2dBytes.buffer }, b2dBytes.byteOffset, b2dBytes.byteLength);
     assert.equal(m1.log.destroyedTextures, destroysBefore, "R5-S8-1: sub-rect OP_WRITE_TEX must not destroy existing texture");
     assert.equal(m1.log.writeTextures[writesBefore + 2].id, m1.log.writeTextures[writesBefore + 1].id,
-      "R5-S8-1: sub-rect OP_WRITE_TEX must write into the same texture");
+      "R5-S8-1: sub-rect OP_WRITE_TEX must write into the same premul texture");
     assert.deepEqual(m1.log.writeTextures[writesBefore + 2].size, [4, 4]);
+    assert.deepEqual(m1.log.writeTextures[writesBefore + 2].firstPixel, [64, 0, 0, 128],
+      "A6-PL-2 WebGPU: premul texture receives premultiplied bytes");
+    assert.deepEqual(m1.log.writeTextures[writesBefore + 3].firstPixel, [128, 0, 0, 128],
+      "A6-PL-2 WebGPU: raw companion texture receives raw unpremultiplied bytes");
+    const newCopies = m1.log.textureCopies.slice(copiesBefore);
+    assert.equal(newCopies.length, 3, "A6-PL-2 WebGPU: sub-rect writes into tex 10, RT 12, and RT 13 must copy into raw companions");
     const r6Passes = m1.log.renderPasses.slice(passesBefore);
-    // Passes: 0=RT11 clear, 1=draw full-overwrite tex 11, 2=RT12 clear, 3=RT12 dst-alpha premul pass, 4=draw sub-rect tex 12
-    assert.equal(r6Passes.length, 5, "R6-S8-2 WebGPU: expected RT11, draw11, RT12, dst-alpha convert, draw12");
-    assert.equal(r6Passes[1].pipelines[0].desc.fragment.entryPoint, "fs_2d_premultiplied_upload",
-      "R6-S8-2 WebGPU: full-size write into RT must draw with fs_2d_premultiplied_upload");
-    assert.equal(r6Passes[3].desc.colorAttachments[0].loadOp, "load",
-      "R6-S8-2 WebGPU: sub-rect write into RT must load existing RT texels for dst-alpha conversion");
-    assert.equal(r6Passes[3].pipelines[0].desc.fragment.targets[0].blend.color.dstFactor, "dst-alpha");
-    assert.equal(r6Passes[4].pipelines[0].desc.fragment.entryPoint, "fs_2d_premultiplied_upload",
-      "R6-S8-2 WebGPU: sub-rect write into RT must draw with fs_2d_premultiplied_upload");
+    // Passes: 0=RT11 clear, 1=draw tex11 (premul), 2=draw tex11 again after LoadOp.Load, 3=RT12 clear,
+    // 4=RT12 Load draw (premul tex), 5=RT12 Load draw (raw tex), 6=RT13 clear flushed before WRITE_TEX
+    assert.equal(r6Passes.length, 7, `WebGPU: expected 7 passes, got ${r6Passes.length}`);
+    assert.equal(r6Passes[1].pipelines[0].desc.fragment.entryPoint, "fs_2d_premultiplied");
+    assert.equal(r6Passes[1].bindGroups[0].bg.id, r6Passes[2].bindGroups[0].bg.id,
+      "A6-PL-3 WebGPU: LoadOp.Load + END_RT without drawing must keep binding the same raw texture");
+    assert.notEqual(r6Passes[4].desc.colorAttachments[0].view.textureId, r6Passes[5].desc.colorAttachments[0].view.textureId,
+      "A6-PL-3 WebGPU: drawing into LoadOp.Load RT with uploaded texels must flush to both premul and raw textures");
+    // Verify A6-PL-4 timeline order for RT 13: clear renderPass MUST precede copyTexture and writeTexture
+    const tl = m1.log.timeline.slice(timelineBefore);
+    const rt13TexId = r6Passes[6].desc.colorAttachments[0].view.textureId;
+    const clearIdx = tl.findIndex((e) => e.kind === "renderPass" && e.loadOp === "clear" && e.texId === rt13TexId);
+    const copyIdx = tl.findIndex((e) => e.kind === "copyTexture" && e.srcId === rt13TexId);
+    const writeIdx = tl.findIndex((e) => e.kind === "writeTexture" && e.id === rt13TexId);
+    assert.ok(clearIdx >= 0 && copyIdx > clearIdx && writeIdx > copyIdx,
+      `A6-PL-4 WebGPU: active RT clear (${clearIdx}) must flush before copyTexture (${copyIdx}) and writeTexture (${writeIdx})`);
 
     // Fallback when a browser rejects HTMLImageElement in copyExternalImageToTexture
     const m2 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });

@@ -267,6 +267,16 @@ fn fs_2d_premultiplied(in: VsOut) -> @location(0) vec4<f32> {
 }
 `;
 
+function hasDiffFromPremul(data) {
+  for (let i = 0; i < data.length; i += 4) {
+    const a = data[i + 3];
+    if (a < 255 && (data[i] !== 0 || data[i + 1] !== 0 || data[i + 2] !== 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const WGSL_SHADER = QUAD2D_WGSL + `
 @fragment
 fn fs_2d_premul_tex(in: VsOut) -> @location(0) vec4<f32> {
@@ -275,12 +285,6 @@ fn fs_2d_premul_tex(in: VsOut) -> @location(0) vec4<f32> {
 	let c = vec4<f32>(texel.rgb * fill.rgb * fill.a, texel.a * fill.a) * quad_mask(in);
 	if (in.shape_flags.x > 0.5 && c.a <= 0.002) { discard; }
 	return c;
-}
-@fragment
-fn fs_2d_premultiplied_upload(in: VsOut) -> @location(0) vec4<f32> {
-	let texel = textureSample(sprite_tex, sprite_samp, in.uv);
-	let raw = vec4<f32>(texel.rgb / max(texel.a, 0.00001), texel.a);
-	return raw * fill_premultiplied(in) * quad_mask(in);
 }
 `;
 
@@ -383,7 +387,6 @@ vec4 fill_premultiplied() {
 
 const FILL_STRAIGHT = 0;
 const FILL_PREMULTIPLIED = 1;
-const FILL_PREMULTIPLIED_UPLOAD = 2;
 
 const GLSL_FRAG = QUAD2D_GLSL_FRAG_COMMON + `
 uniform int u_fill;
@@ -397,7 +400,6 @@ void main() {
     outColor = c;
     return;
   }
-  if (u_fill == ${FILL_PREMULTIPLIED_UPLOAD}) texel.rgb /= max(texel.a, 0.00001);
   outColor = texel * fill_premultiplied() * mask;
 }`;
 
@@ -461,12 +463,11 @@ function createWebGL2Backend(canvas, textureMap) {
   let curFill = FILL_STRAIGHT;
 
   const glTextures = new Map();
+  const glRawTextures = new Map();
   const glTexDims = new Map();
   const glFbos = new Map();
   let activeRtEntry = null;
-  const rtIds = new Set();
-  let premulDstProg = null;
-  let premulDstVao = null;
+  let copyReadFbo = null;
   const whiteTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, whiteTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16).fill(255));
@@ -475,7 +476,7 @@ function createWebGL2Backend(canvas, textureMap) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   glTextures.set(0, whiteTex);
-  glTexDims.set(0, { w: 2, h: 2 });
+  glTexDims.set(0, { w: 2, h: 2, hasMips: false });
 
   const anisoExt =
     gl.getExtension("EXT_texture_filter_anisotropic") ||
@@ -483,6 +484,68 @@ function createWebGL2Backend(canvas, textureMap) {
   const maxAniso = (!isSoftware && anisoExt)
     ? Math.min(8, gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1)
     : 1;
+
+  let curBlend = -1;
+  let curTex = 0;
+  let curBoundTex = null;
+  let scissorEnabled = false;
+
+  function configureGlTexParams(useMips) {
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    if (useMips) {
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
+      if (anisoExt && maxAniso > 1) {
+        gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+      }
+    } else {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    }
+  }
+
+  function ensureRawFbo(entry, rawTex) {
+    if (entry.rawFbo && entry.rawTex === rawTex) return;
+    if (!entry.rawFbo) entry.rawFbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, entry.rawFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, rawTex, 0);
+    entry.rawTex = rawTex;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, activeRtEntry ? activeRtEntry.fbo : null);
+  }
+
+  function deleteRawTexture(id) {
+    const rawTex = glRawTextures.get(id);
+    if (rawTex) {
+      if (curBoundTex === rawTex) curBoundTex = null;
+      gl.deleteTexture(rawTex);
+      glRawTextures.delete(id);
+    }
+    const fboEntry = glFbos.get(id);
+    if (fboEntry && fboEntry.rawFbo) {
+      gl.deleteFramebuffer(fboEntry.rawFbo);
+      fboEntry.rawFbo = null;
+      fboEntry.rawTex = null;
+    }
+  }
+
+  function createRawTexFromCopy(id, srcTex, w, h, useMips) {
+    const rawTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, rawTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    if (!copyReadFbo) copyReadFbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, copyReadFbo);
+    gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, srcTex, 0);
+    gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+    gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, null, 0);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, activeRtEntry ? activeRtEntry.fbo : null);
+    configureGlTexParams(useMips);
+    glRawTextures.set(id, rawTex);
+    const fboEntry = glFbos.get(id);
+    if (fboEntry) ensureRawFbo(fboEntry, rawTex);
+    curBoundTex = null;
+    return rawTex;
+  }
 
   function uploadTexture(id, source, opts = {}) {
     let tex = glTextures.get(id);
@@ -494,7 +557,6 @@ function createWebGL2Backend(canvas, textureMap) {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     const w = source.naturalWidth || source.width || source.displayWidth || 2;
     const h = source.naturalHeight || source.height || source.displayHeight || 2;
-    glTexDims.set(id, { w, h });
     const fboEntry = glFbos.get(id);
     if (fboEntry && fboEntry.tex === tex) {
       fboEntry.w = w;
@@ -510,31 +572,35 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
     }
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
 
     const isCanvasFont = typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement;
     const useMips = opts.mipmaps !== undefined ? !!opts.mipmaps : (!isCanvasFont && w >= 256 && h >= 256);
     glTexDims.set(id, { w, h, hasMips: useMips });
-    if (useMips) {
-      gl.generateMipmap(gl.TEXTURE_2D);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
-      if (anisoExt && maxAniso > 1) {
-        gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+    configureGlTexParams(useMips);
+
+    if (source.data && hasDiffFromPremul(source.data)) {
+      let rawTex = glRawTextures.get(id);
+      if (!rawTex) {
+        rawTex = gl.createTexture();
+        glRawTextures.set(id, rawTex);
       }
+      gl.bindTexture(gl.TEXTURE_2D, rawTex);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, source.data);
+      configureGlTexParams(useMips);
+      if (fboEntry) ensureRawFbo(fboEntry, rawTex);
     } else {
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      deleteRawTexture(id);
+    }
+    curBoundTex = null;
+    if (activeRtEntry && activeRtEntry.id === id) {
+      gl.viewport(0, 0, w, h);
     }
   }
 
   for (const [id, src] of textureMap) {
     uploadTexture(id, src);
   }
-
-  let curBlend = -1;
-  let curTex = -1;
-  let scissorEnabled = false;
 
   const blendStates = BLEND_CODES.map(premultipliedOutputBlendState);
 
@@ -545,55 +611,7 @@ function createWebGL2Backend(canvas, textureMap) {
   }
 
   function applyTexture(id) {
-    if (id === curTex) return;
     curTex = id;
-    gl.bindTexture(gl.TEXTURE_2D, glTextures.get(id) || whiteTex);
-  }
-
-  function premultiplyRtInPlace(id, w, h) {
-    const fboEntry = glFbos.get(id);
-    if (!fboEntry) return;
-    if (!premulDstProg) {
-      const pvs = compileShader(gl.VERTEX_SHADER, `#version 300 es
-void main() {
-  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
-  gl_Position = vec4(p, 0.0, 1.0);
-}`);
-      const pfs = compileShader(gl.FRAGMENT_SHADER, `#version 300 es
-precision lowp float;
-out vec4 outColor;
-void main() { outColor = vec4(0.0); }`);
-      premulDstProg = gl.createProgram();
-      gl.attachShader(premulDstProg, pvs);
-      gl.attachShader(premulDstProg, pfs);
-      gl.linkProgram(premulDstProg);
-      if (!gl.getProgramParameter(premulDstProg, gl.LINK_STATUS)) {
-        throw new Error("Program link: " + gl.getProgramInfoLog(premulDstProg));
-      }
-      premulDstVao = gl.createVertexArray();
-    }
-    const prevBlend = curBlend;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fboEntry.fbo);
-    if (scissorEnabled) gl.disable(gl.SCISSOR_TEST);
-    gl.viewport(0, 0, w, h);
-    gl.useProgram(premulDstProg);
-    gl.bindVertexArray(premulDstVao);
-    gl.enable(gl.BLEND);
-    gl.blendFuncSeparate(gl.ZERO, gl.DST_ALPHA, gl.ZERO, gl.ONE);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    if (activeRtEntry) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, activeRtEntry.fbo);
-      gl.viewport(0, 0, activeRtEntry.w, activeRtEntry.h);
-    } else {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-    }
-    if (scissorEnabled) gl.enable(gl.SCISSOR_TEST);
-    gl.useProgram(prog);
-    gl.uniform1f(uFlipYLoc, activeRtEntry ? -1.0 : 1.0);
-    gl.bindVertexArray(vao);
-    curBlend = -1;
-    if (prevBlend >= 0) applyBlend(prevBlend);
   }
 
   return {
@@ -602,25 +620,34 @@ void main() { outColor = vec4(0.0); }`);
     gl,
     uploadTexture(id, source) {
       uploadTexture(id, source);
-      rtIds.delete(id);
-      curTex = -1;
     },
     writeTexture(id, w, h, data) {
       const existingTex = glTextures.get(id);
       const existingDim = glTexDims.get(id);
-      const prevTex = curTex;
       if (!existingTex || !existingDim || w > existingDim.w || h > existingDim.h) {
         uploadTexture(id, { width: w, height: h, data });
-        rtIds.delete(id);
-        curTex = -1;
-        if (prevTex >= 0) applyTexture(prevTex);
         return;
       }
-      if (rtIds.has(id)) {
-        if (w < existingDim.w || h < existingDim.h) {
-          premultiplyRtInPlace(id, existingDim.w, existingDim.h);
+      let rawTex = glRawTextures.get(id);
+      const isSubRect = w < existingDim.w || h < existingDim.h;
+      const diff = hasDiffFromPremul(data);
+      if (!rawTex && diff) {
+        if (isSubRect) {
+          rawTex = createRawTexFromCopy(id, existingTex, existingDim.w, existingDim.h, existingDim.hasMips);
+        } else {
+          rawTex = gl.createTexture();
+          gl.bindTexture(gl.TEXTURE_2D, rawTex);
+          gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, existingDim.w, existingDim.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+          configureGlTexParams(existingDim.hasMips);
+          glRawTextures.set(id, rawTex);
+          const fboEntry = glFbos.get(id);
+          if (fboEntry) ensureRawFbo(fboEntry, rawTex);
+          rawTex = null; // already populated with full-size data
         }
-        rtIds.delete(id);
+      } else if (rawTex && !isSubRect && !diff) {
+        deleteRawTexture(id);
+        rawTex = null;
       }
       gl.bindTexture(gl.TEXTURE_2D, existingTex);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
@@ -629,10 +656,20 @@ void main() { outColor = vec4(0.0); }`);
       if (existingDim.hasMips) {
         gl.generateMipmap(gl.TEXTURE_2D);
       }
-      curTex = -1;
-      if (prevTex >= 0) applyTexture(prevTex);
+      if (rawTex) {
+        gl.bindTexture(gl.TEXTURE_2D, rawTex);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data);
+        if (existingDim.hasMips) {
+          gl.generateMipmap(gl.TEXTURE_2D);
+        }
+      }
+      curBoundTex = null;
     },
     beginRenderTarget(id, w, h, clearR, clearG, clearB, clearA, loadOp = 0) {
+      if (loadOp !== 1) {
+        deleteRawTexture(id);
+      }
       let entry = glFbos.get(id);
       if (!entry || entry.w !== w || entry.h !== h) {
         const existingTex = glTextures.get(id);
@@ -640,14 +677,24 @@ void main() { outColor = vec4(0.0); }`);
         if (existingTex && existingDim && existingDim.w === w && existingDim.h === h) {
           if (entry && entry.tex !== existingTex) {
             gl.deleteFramebuffer(entry.fbo);
+            if (entry.rawFbo) gl.deleteFramebuffer(entry.rawFbo);
             entry = null;
           }
           const fbo = entry ? entry.fbo : gl.createFramebuffer();
           gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, existingTex, 0);
-          entry = { fbo, tex: existingTex, w, h };
+          entry = {
+            id,
+            fbo,
+            tex: existingTex,
+            rawFbo: entry ? entry.rawFbo : null,
+            rawTex: entry ? entry.rawTex : null,
+            w,
+            h,
+          };
           glFbos.set(id, entry);
         } else {
+          deleteRawTexture(id);
           if (entry) {
             gl.deleteFramebuffer(entry.fbo);
             if (entry.tex !== existingTex) gl.deleteTexture(entry.tex);
@@ -663,16 +710,18 @@ void main() { outColor = vec4(0.0); }`);
           const fbo = gl.createFramebuffer();
           gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-          entry = { fbo, tex, w, h };
+          entry = { id, fbo, tex, rawFbo: null, rawTex: null, w, h };
           glFbos.set(id, entry);
           glTextures.set(id, tex);
-          glTexDims.set(id, { w, h });
+          glTexDims.set(id, { w, h, hasMips: false });
         }
       } else {
         gl.bindFramebuffer(gl.FRAMEBUFFER, entry.fbo);
       }
       activeRtEntry = entry;
-      rtIds.add(id);
+      if (loadOp === 1 && glRawTextures.has(id)) {
+        ensureRawFbo(entry, glRawTextures.get(id));
+      }
       if (scissorEnabled) {
         gl.disable(gl.SCISSOR_TEST);
         scissorEnabled = false;
@@ -687,14 +736,19 @@ void main() { outColor = vec4(0.0); }`);
       gl.bindVertexArray(vao);
       gl.activeTexture(gl.TEXTURE0);
       curBlend = -1;
-      curTex = -1;
+      curTex = 0;
+      curBoundTex = null;
       applyBlend(BLEND_ALPHA);
-      applyTexture(0);
     },
     endRenderTarget() {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       if (activeRtEntry && activeRtEntry.tex) {
         gl.bindTexture(gl.TEXTURE_2D, activeRtEntry.tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      }
+      if (activeRtEntry && activeRtEntry.rawTex) {
+        gl.bindTexture(gl.TEXTURE_2D, activeRtEntry.rawTex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       }
@@ -707,9 +761,9 @@ void main() { outColor = vec4(0.0); }`);
       gl.useProgram(prog);
       gl.uniform1f(uFlipYLoc, 1.0);
       curBlend = -1;
-      curTex = -1;
+      curTex = 0;
+      curBoundTex = null;
       applyBlend(BLEND_ALPHA);
-      applyTexture(0);
     },
     beginFrame(clearR, clearG, clearB, clearA) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -725,9 +779,9 @@ void main() { outColor = vec4(0.0); }`);
       gl.bindVertexArray(vao);
       gl.activeTexture(gl.TEXTURE0);
       curBlend = -1;
-      curTex = -1;
+      curTex = 0;
+      curBoundTex = null;
       applyBlend(BLEND_ALPHA);
-      applyTexture(0);
     },
     writeVertices(bytes, byteLen, bufOffset = 0) {
       if (byteLen <= 0) return;
@@ -769,14 +823,23 @@ void main() { outColor = vec4(0.0); }`);
       gl.scissor(x, activeRtEntry ? y : canvas.height - y - h, w, h);
     },
     draw(vertCount, firstVert) {
-      const fill = curBlend !== BLEND_PREMULTIPLIED
-        ? FILL_STRAIGHT
-        : rtIds.has(curTex) ? FILL_PREMULTIPLIED : FILL_PREMULTIPLIED_UPLOAD;
+      const wantRaw = curBlend === BLEND_PREMULTIPLIED && glRawTextures.has(curTex);
+      const targetTex = (wantRaw ? glRawTextures.get(curTex) : glTextures.get(curTex)) || whiteTex;
+      if (targetTex !== curBoundTex) {
+        gl.bindTexture(gl.TEXTURE_2D, targetTex);
+        curBoundTex = targetTex;
+      }
+      const fill = curBlend === BLEND_PREMULTIPLIED ? FILL_PREMULTIPLIED : FILL_STRAIGHT;
       if (fill !== curFill) {
         gl.uniform1i(uFillLoc, fill);
         curFill = fill;
       }
       gl.drawArrays(gl.TRIANGLES, firstVert, vertCount);
+      if (activeRtEntry && activeRtEntry.rawFbo) {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, activeRtEntry.rawFbo);
+        gl.drawArrays(gl.TRIANGLES, firstVert, vertCount);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, activeRtEntry.fbo);
+      }
     },
     endFrame() {
       if (scissorEnabled) {
@@ -820,11 +883,8 @@ async function createWebGPUBackend(canvas, textureMap) {
   }
 
   function makePipelineSet(targetFormat) {
-    return {
-      pipelines: BLEND_CODES.map((code) =>
-        makePipeline(code, code === BLEND_PREMULTIPLIED ? "fs_2d_premultiplied_upload" : "fs_2d_premul_tex", targetFormat)),
-      pipePremultipliedRt: makePipeline(BLEND_PREMULTIPLIED, "fs_2d_premultiplied", targetFormat),
-    };
+    return BLEND_CODES.map((code) =>
+      makePipeline(code, code === BLEND_PREMULTIPLIED ? "fs_2d_premultiplied" : "fs_2d_premul_tex", targetFormat));
   }
 
   const pipelinesByFormat = new Map();
@@ -839,9 +899,53 @@ async function createWebGPUBackend(canvas, textureMap) {
   }
   const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
 
+  const TEX_USAGE = (GPUTextureUsage.COPY_SRC ?? 0x0001) |
+    GPUTextureUsage.TEXTURE_BINDING |
+    GPUTextureUsage.COPY_DST |
+    GPUTextureUsage.RENDER_ATTACHMENT;
+
   const gpuTextures = new Map();
   const bindGroups = new Map();
-  const rtIds = new Set();
+  const rawGpuTextures = new Map();
+  const rawBindGroups = new Map();
+
+  function allocGpuTexture(width, height, id, isRaw) {
+    const texMap = isRaw ? rawGpuTextures : gpuTextures;
+    const bgMap = isRaw ? rawBindGroups : bindGroups;
+    const prev = texMap.get(id);
+    if (prev) prev.destroy();
+    const tex = device.createTexture({
+      size: [width, height],
+      format: "rgba8unorm",
+      usage: TEX_USAGE,
+    });
+    texMap.set(id, tex);
+    bgMap.set(id, device.createBindGroup({
+      layout: bgLayout,
+      entries: [
+        { binding: 0, resource: tex.createView() },
+        { binding: 1, resource: sampler },
+      ],
+    }));
+    return tex;
+  }
+
+  function destroyRawTexture(id) {
+    const rawTex = rawGpuTextures.get(id);
+    if (rawTex) {
+      rawTex.destroy();
+      rawGpuTextures.delete(id);
+      rawBindGroups.delete(id);
+    }
+  }
+
+  function copyTexToRaw(id, srcTex) {
+    const rawTex = allocGpuTexture(srcTex.width, srcTex.height, id, true);
+    const enc = device.createCommandEncoder();
+    enc.copyTextureToTexture({ texture: srcTex }, { texture: rawTex }, [srcTex.width, srcTex.height]);
+    device.queue.submit([enc.finish()]);
+    return rawTex;
+  }
 
   function premultiplyRgba(src) {
     const premul = new Uint8Array(src.length);
@@ -860,20 +964,7 @@ async function createWebGPUBackend(canvas, textureMap) {
     const height = source.naturalHeight || source.height || source.displayHeight || 2;
     let tex = gpuTextures.get(id);
     if (!tex || tex.width !== width || tex.height !== height) {
-      if (tex) tex.destroy();
-      tex = device.createTexture({
-        size: [width, height],
-        format: "rgba8unorm",
-        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-      });
-      gpuTextures.set(id, tex);
-      bindGroups.set(id, device.createBindGroup({
-        layout: bgLayout,
-        entries: [
-          { binding: 0, resource: tex.createView() },
-          { binding: 1, resource: sampler },
-        ],
-      }));
+      tex = allocGpuTexture(width, height, id, false);
     }
     if (source.data) {
       device.queue.writeTexture(
@@ -882,11 +973,26 @@ async function createWebGPUBackend(canvas, textureMap) {
         { bytesPerRow: width * 4, rowsPerImage: height },
         [width, height],
       );
+      if (hasDiffFromPremul(source.data)) {
+        let rawTex = rawGpuTextures.get(id);
+        if (!rawTex || rawTex.width !== width || rawTex.height !== height) {
+          rawTex = allocGpuTexture(width, height, id, true);
+        }
+        device.queue.writeTexture(
+          { texture: rawTex },
+          source.data,
+          { bytesPerRow: width * 4, rowsPerImage: height },
+          [width, height],
+        );
+      } else {
+        destroyRawTexture(id);
+      }
     } else if (
       (typeof ImageBitmap !== "undefined" && source instanceof ImageBitmap) ||
       (typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement)
     ) {
       device.queue.copyExternalImageToTexture({ source }, { texture: tex, premultipliedAlpha: true }, [width, height]);
+      destroyRawTexture(id);
     } else if (typeof HTMLImageElement !== "undefined" && source instanceof HTMLImageElement) {
       try {
         device.queue.copyExternalImageToTexture({ source }, { texture: tex, premultipliedAlpha: true }, [width, height]);
@@ -897,6 +1003,7 @@ async function createWebGPUBackend(canvas, textureMap) {
         tmp.getContext("2d").drawImage(source, 0, 0, width, height);
         device.queue.copyExternalImageToTexture({ source: tmp }, { texture: tex, premultipliedAlpha: true }, [width, height]);
       }
+      destroyRawTexture(id);
     }
   }
 
@@ -965,13 +1072,22 @@ async function createWebGPUBackend(canvas, textureMap) {
     }
   }
 
+  let activeRtId = -1;
   let activeRtView = null;
   let activeRtW = 0;
   let activeRtH = 0;
   let activeRtLoadOp = "clear";
   let activeRtFormat = "rgba8unorm";
-  function flushPass(targetView, loadOp, clearValue, targetW, targetH, targetFormat = format) {
-    const { pipelines, pipePremultipliedRt } = getPipelineSet(targetFormat);
+
+  function drawSamplesTex(id) {
+    for (let i = 0; i < numDraws; i++) {
+      if (drawTex[i] === id) return true;
+    }
+    return false;
+  }
+
+  function flushPass(targetView, loadOp, clearValue, targetW, targetH, targetFormat = format, clearDraws = true) {
+    const pipelines = getPipelineSet(targetFormat);
     const enc = device.createCommandEncoder();
     const pass = enc.beginRenderPass({
       colorAttachments: [{
@@ -982,7 +1098,7 @@ async function createWebGPUBackend(canvas, textureMap) {
       }],
     });
     let lastPipe = null;
-    let lastTex = -1;
+    let lastBg = null;
     let lastVbuf = null;
     let lastVbOff = -1;
     let scissorApplied = false;
@@ -997,14 +1113,15 @@ async function createWebGPUBackend(canvas, textureMap) {
       }
       const t = drawTex[i];
       const b = drawBlend[i];
-      const pipe = b === BLEND_PREMULTIPLIED && rtIds.has(t) ? pipePremultipliedRt : pipelines[b];
+      const pipe = pipelines[b];
       if (pipe !== lastPipe) {
         pass.setPipeline(pipe);
         lastPipe = pipe;
       }
-      if (t !== lastTex) {
-        pass.setBindGroup(0, bindGroups.get(t) || bindGroups.get(0));
-        lastTex = t;
+      const bg = (b === BLEND_PREMULTIPLIED && rawBindGroups.get(t)) || bindGroups.get(t) || bindGroups.get(0);
+      if (bg !== lastBg) {
+        pass.setBindGroup(0, bg);
+        lastBg = bg;
       }
       if (drawHasScissor[i]) {
         const so = i * 4;
@@ -1028,59 +1145,21 @@ async function createWebGPUBackend(canvas, textureMap) {
     }
     pass.end();
     device.queue.submit([enc.finish()]);
-    numDraws = 0;
+    if (clearDraws) numDraws = 0;
   }
 
-  let premulDstMod = null;
-  const premulDstPipes = new Map();
-  function premultiplyRtInPlace(tex) {
-    const fmt = tex.format || "rgba8unorm";
-    let pipe = premulDstPipes.get(fmt);
-    if (!pipe) {
-      if (!premulDstMod) {
-        premulDstMod = device.createShaderModule({
-          code: `
-@vertex fn vs_full(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
-  let x = select(-1.0, 3.0, idx == 1u);
-  let y = select(-1.0, 3.0, idx == 2u);
-  return vec4<f32>(x, y, 0.0, 1.0);
-}
-@fragment fn fs_zero() -> @location(0) vec4<f32> {
-  return vec4<f32>(0.0);
-}
-`,
-        });
+  function flushActiveRtPass() {
+    if (!activeRtView) return;
+    const rawTex = rawGpuTextures.get(activeRtId);
+    if (activeRtLoadOp === "clear" || numDraws > 0) {
+      if (rawTex && numDraws > 0) {
+        flushPass(activeRtView, activeRtLoadOp, rtClearValue, activeRtW, activeRtH, activeRtFormat, false);
+        flushPass(rawTex.createView(), activeRtLoadOp, rtClearValue, activeRtW, activeRtH, activeRtFormat, true);
+      } else {
+        flushPass(activeRtView, activeRtLoadOp, rtClearValue, activeRtW, activeRtH, activeRtFormat, true);
       }
-      pipe = device.createRenderPipeline({
-        layout: "auto",
-        vertex: { module: premulDstMod, entryPoint: "vs_full" },
-        fragment: {
-          module: premulDstMod,
-          entryPoint: "fs_zero",
-          targets: [{
-            format: fmt,
-            blend: {
-              color: { srcFactor: "zero", dstFactor: "dst-alpha", operation: "add" },
-              alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
-            },
-          }],
-        },
-        primitive: { topology: "triangle-list" },
-      });
-      premulDstPipes.set(fmt, pipe);
     }
-    const enc = device.createCommandEncoder();
-    const pass = enc.beginRenderPass({
-      colorAttachments: [{
-        view: tex.createView(),
-        loadOp: "load",
-        storeOp: "store",
-      }],
-    });
-    pass.setPipeline(pipe);
-    pass.draw(3, 1, 0, 0);
-    pass.end();
-    device.queue.submit([enc.finish()]);
+    activeRtLoadOp = "load";
   }
 
   return {
@@ -1088,20 +1167,42 @@ async function createWebGPUBackend(canvas, textureMap) {
     device,
     uploadTexture(id, source) {
       uploadTexture(id, source);
-      rtIds.delete(id);
     },
     writeTexture(id, w, h, data) {
+      if (activeRtView) {
+        if (activeRtId === id || drawSamplesTex(id)) {
+          flushActiveRtPass();
+        }
+      } else if (mainDirty && drawSamplesTex(id)) {
+        const scTex = ctx.getCurrentTexture();
+        flushPass(scTex.createView(), mainLoadOp, mainClearValue, scTex.width || canvas.width, scTex.height || canvas.height);
+        mainLoadOp = "load";
+        mainDirty = false;
+      }
       const tex = gpuTextures.get(id);
       if (!tex || w > tex.width || h > tex.height) {
         uploadTexture(id, { width: w, height: h, data });
-        rtIds.delete(id);
+        if (activeRtId === id) {
+          const nextTex = gpuTextures.get(id);
+          activeRtView = nextTex.createView();
+          activeRtW = w;
+          activeRtH = h;
+          activeRtFormat = nextTex.format || "rgba8unorm";
+        }
         return;
       }
-      if (rtIds.has(id)) {
-        if (w < tex.width || h < tex.height) {
-          premultiplyRtInPlace(tex);
+      let rawTex = rawGpuTextures.get(id);
+      const isSubRect = w < tex.width || h < tex.height;
+      const diff = hasDiffFromPremul(data);
+      if (!rawTex && diff) {
+        if (isSubRect) {
+          rawTex = copyTexToRaw(id, tex);
+        } else {
+          rawTex = allocGpuTexture(tex.width, tex.height, id, true);
         }
-        rtIds.delete(id);
+      } else if (rawTex && !isSubRect && !diff) {
+        destroyRawTexture(id);
+        rawTex = null;
       }
       device.queue.writeTexture(
         { texture: tex },
@@ -1109,6 +1210,14 @@ async function createWebGPUBackend(canvas, textureMap) {
         { bytesPerRow: w * 4, rowsPerImage: h },
         [w, h],
       );
+      if (rawTex) {
+        device.queue.writeTexture(
+          { texture: rawTex },
+          data,
+          { bytesPerRow: w * 4, rowsPerImage: h },
+          [w, h],
+        );
+      }
     },
     beginExecuteFrame() {
       vbufCursor = 0;
@@ -1123,24 +1232,15 @@ async function createWebGPUBackend(canvas, textureMap) {
         mainLoadOp = "load";
         mainDirty = false;
       }
-      rtIds.add(id);
+      if (loadOp !== 1) {
+        destroyRawTexture(id);
+      }
       let tex = gpuTextures.get(id);
       if (!tex || tex.width !== w || tex.height !== h) {
-        if (tex) tex.destroy();
-        tex = device.createTexture({
-          size: [w, h],
-          format: "rgba8unorm",
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT,
-        });
-        gpuTextures.set(id, tex);
-        bindGroups.set(id, device.createBindGroup({
-          layout: bgLayout,
-          entries: [
-            { binding: 0, resource: tex.createView() },
-            { binding: 1, resource: sampler },
-          ],
-        }));
+        destroyRawTexture(id);
+        tex = allocGpuTexture(w, h, id, false);
       }
+      activeRtId = id;
       activeRtView = tex.createView();
       activeRtW = w;
       activeRtH = h;
@@ -1154,7 +1254,8 @@ async function createWebGPUBackend(canvas, textureMap) {
     },
     endRenderTarget() {
       if (activeRtView) {
-        flushPass(activeRtView, activeRtLoadOp, rtClearValue, activeRtW, activeRtH, activeRtFormat);
+        flushActiveRtPass();
+        activeRtId = -1;
         activeRtView = null;
         activeRtW = 0;
         activeRtH = 0;
@@ -1165,6 +1266,7 @@ async function createWebGPUBackend(canvas, textureMap) {
       }
     },
     beginFrame(r, g, b, a) {
+      activeRtId = -1;
       activeRtView = null;
       activeRtW = 0;
       activeRtH = 0;
