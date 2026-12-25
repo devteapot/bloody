@@ -1,6 +1,6 @@
 # Bloody vs. Bevy (0.15 and 0.16) feature parity audit
 
-This document compares the 37 Bloody packages under `pkg/` (`ls -1 pkg`) against Bevy 0.15 and 0.16.
+This document compares the 41 Bloody packages under `pkg/` (`ls -1 pkg`) against Bevy 0.15 and 0.16.
 
 ## 1. Subsystem parity matrix
 
@@ -20,7 +20,7 @@ This document compares the 37 Bloody packages under `pkg/` (`ls -1 pkg`) against
 | Audio | Compressed decoding, streaming, live sink controls, 3D spatial audio, native backends. | Dynamic `Vec<ClipBuffer>` clip table with `unload_clip`, live voice pause, resume, seek, fade, and parameter updates, streaming PCM ring, `AudioSource3D` and `AudioListener3D` with Doppler, native Windows WASAPI with WinMM fallback, macOS CoreAudio, Linux PipeWire and ALSA, and 64-voice WebAudio with HRTF helpers (`pkg/audio_api`, `pkg/audio_plugin`, `pkg/audio_native`). | Parity |
 | Animation | Skeletal skinning, `AnimationGraph`, blend spaces, morph targets, spline curves, events, IK. | `AnimationGraph` DAG with 1D and 2D blend spaces, additive blending, root motion, morph target tracks wired to GPU morph shaders, step, linear, and cubic spline curves, `VariableCurve` property tracks, clip events, Two-Bone, FABRIK, and Aim IK, and O(N) topological GPU skinning (`pkg/anim`, `pkg/render`). | Parity |
 | Physics and navigation | Third-party crates (`avian`, `rapier`, `oxidized_navigation`). | Pure-Blood `RigidBody2D` and `RigidBody3D` with 2D and 3D convex hulls, GJK and EPA narrowphase, persistent warm-started multi-contact manifolds, Union-Find island sleeping, joints, `TriMesh3D`, `RaycastVehicle3D`, CCD, exact BVH queries, `ContactLifecycle2D` and `ContactLifecycle3D`, 3D `NavMesh.from_triangles`, binary-heap A*, dynamic obstacles, and spatial-grid ORCA corridors (`pkg/physics2d`, `pkg/physics3d`, `pkg/nav`). | Ahead of stock Bevy |
-| Networking, GAS, diagnostics, and Studio | `bevy_remote`, `DiagnosticsStore`, `Gizmos`, `tracing`; no built-in networking, GAS, or visual editor. | Built-in `pkg/net` (`OwnerMap`, binary `InterestDeltaBin` with `NetEntityMap`, RFC 6455 handshake, `SnapshotInterpolator`, `LagCompensationHistory`), `pkg/server_native` (`MultiZoneServer`, `Transport.UdpReliablePeer`, buffered TCP), `pkg/gas`, `pkg/diagnostics` (filtered `Logger`, `DiagnosticsStore`, Chrome Trace JSON, 2D and 3D gizmos), `pkg/editor`, `StudioContribution` and `StudioExtension` providers across 10 modules, and standalone Bloody Studio with five workspaces (`Scene`, `Animation`, `Models`, `Textures`, `Assets`) (`pkg/studio`). | Ahead of stock Bevy |
+| Networking, GAS, diagnostics, and Studio | `bevy_remote`, `DiagnosticsStore`, `Gizmos`, `tracing`; no built-in networking, GAS, or visual editor. | Built-in `pkg/net` (`OwnerMap`, binary `InterestDeltaBin` with `NetEntityMap`, RFC 6455 handshake, `SnapshotInterpolator`, `LagCompensationHistory`), `pkg/server_native` (`MultiZoneServer`, `Transport.UdpReliablePeer`, buffered TCP), `pkg/gas`, `pkg/diagnostics` (filtered `Logger`, `DiagnosticsStore`, Chrome Trace JSON, 2D and 3D gizmos), `pkg/editor`, `StudioContribution` providers across engine modules, and standalone Bloody Studio with five workspaces (`Scene`, `Animation`, `Models`, `Textures`, `Assets`) (`pkg/studio`). | Ahead of stock Bevy |
 
 ## 2. Structural tradeoffs compared to Bevy
 

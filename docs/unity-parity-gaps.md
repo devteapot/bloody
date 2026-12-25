@@ -1,6 +1,6 @@
 # Bloody vs. Unity 6 (6000.x) feature parity gap analysis
 
-This report compares the 37 Bloody packages under `pkg/` (`ls -1 pkg`) against Unity 6 (6000.x Core, URP, HDRP, DOTS, and Netcode).
+This report compares the 41 Bloody packages under `pkg/` (`ls -1 pkg`) against Unity 6 (6000.x Core, URP, HDRP, DOTS, and Netcode).
 
 ## 1. Unity 6 vs. Bloody parity matrix
 
