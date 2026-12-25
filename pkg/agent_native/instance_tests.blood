@@ -143,13 +143,18 @@ priv fn next_line(mut inst: agent_native.Instance<MiniApp, MiniWorld>, mut srv: 
 	""
 }
 
-/// Sends one request with single quotes in `params`, and returns the response.
-priv fn ask(mut inst: agent_native.Instance<MiniApp, MiniWorld>, mut srv: agent_native.RpcServer, mut cli: agent_native.RpcClient, method: str, params: str) -> agent.RpcResponse needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+/// Sends one request with single quotes in `params` and an optional `world_seq`, and returns the response.
+priv fn ask_for_world(mut inst: agent_native.Instance<MiniApp, MiniWorld>, mut srv: agent_native.RpcServer, mut cli: agent_native.RpcClient, method: str, params: str, world_seq: Option<u64>) -> agent.RpcResponse needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
 	cli.next_id += 1u64
-	std.sys.Net.send(cli.fd, "${std.json.encode(agent.RpcRequest { id: cli.next_id, method: method.clone(), params_json: js(params) })}\n")?
+	std.sys.Net.send(cli.fd, "${std.json.encode(agent.RpcRequest { id: cli.next_id, method: method.clone(), params_json: js(params), world_seq: world_seq })}\n")?
 	let resp = std.json.decode<agent.RpcResponse>(next_line(mut inst, mut srv, mut cli)?)?
 	assert(resp.id == cli.next_id && resp.ok == resp.error.is_empty())
 	resp
+}
+
+/// Sends one request with single quotes in `params`, and returns the response.
+priv fn ask(mut inst: agent_native.Instance<MiniApp, MiniWorld>, mut srv: agent_native.RpcServer, mut cli: agent_native.RpcClient, method: str, params: str) -> agent.RpcResponse needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+	ask_for_world(mut inst, mut srv, mut cli, method, params, .None)?
 }
 
 /// The result of a request that must succeed.
@@ -940,5 +945,245 @@ test "serve refuses bad arguments, broken scenes and broken plugins" {
 		write_yard()?
 		assert(agent_native.serve<TwinApp, MiniWorld>(["serve"], "Twin", twin_app, ROOT) { _, _ => .None }? == 1u8)
 		assert(std.sys.Stdio.Capture.stdout_text()?.contains("plugins cannot start: "))
+	}
+}
+
+test "world and studio mutations with an outdated world_seq fail with world_changed" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+
+		let first = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.start", "{}")?)?
+		let listing1 = done<agent_native.SceneListing>(ask(mut inst, mut srv, mut a, "scene.list", "{}")?)?
+		let old_rock = listing1.scenes[0].entities[1].entity ?? ecs.ENTITY_INVALID
+		assert(first.world_seq == 2u64)
+
+		assert(ask(mut inst, mut srv, mut a, "play.stop", "{}")?.ok)
+		let second = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "play.start", "{}")?)?
+		assert(second.world_seq == 4u64)
+		let before = ecs.Reflect.snapshot_json(inst.apps[1].app)
+
+		// Mutations carrying the outdated world_seq fail with world_changed and leave the new world untouched.
+		let set_p = std.json.encode(agent.SetByNameParams { table_name: "bodies", entity: old_rock, json: js("{'hp':99,'x':99.0,'y':99.0}") })
+		assert(ask_for_world(mut inst, mut srv, mut a, "world.set_by_name", set_p, .Some(first.world_seq))?.error == "world_changed")
+		assert(ask_for_world(mut inst, mut srv, mut a, "world.despawn", std.json.encode(agent.EntityParam { entity: old_rock }), .Some(first.world_seq))?.error == "world_changed")
+		let rem_p = std.json.encode(agent.RemoveComponentParams { table_name: "bodies", entity: old_rock })
+		assert(ask_for_world(mut inst, mut srv, mut a, "studio.remove_component", rem_p, .Some(first.world_seq))?.error == "world_changed")
+		assert(ask_for_world(mut inst, mut srv, mut a, "studio.pause", "{}", .Some(first.world_seq))?.error == "world_changed")
+		assert(ecs.Reflect.snapshot_json(inst.apps[1].app) == before)
+		assert(srv.tx_count == 0u64 && !srv.paused)
+
+		// Mutations carrying the matching world_seq succeed.
+		let listing2 = done<agent_native.SceneListing>(ask(mut inst, mut srv, mut a, "scene.list", "{}")?)?
+		let new_rock = listing2.scenes[0].entities[1].entity ?? ecs.ENTITY_INVALID
+		let ok_set = std.json.encode(agent.SetByNameParams { table_name: "bodies", entity: new_rock, json: js("{'hp':7,'x':8.0,'y':2.0}") })
+		assert(ask_for_world(mut inst, mut srv, mut a, "world.set_by_name", ok_set, .Some(second.world_seq))?.ok)
+		assert(body(inst, 1u64, ROCK) == .Some(MiniBody { x: 8.0, y: 2.0, hp: 7i64 }))
+		assert(ask_for_world(mut inst, mut srv, mut a, "studio.pause", "{}", .Some(second.world_seq))?.ok)
+		assert(srv.paused && inst.apps[1].lp.ctx.paused)
+	}
+}
+
+/// Plugin whose contribution ID changes on step 1 and disappears (.None) from step 2 onward.
+@derive(Copy)
+priv struct TogglePlugin {
+	steps: u64 = 0u64
+}
+
+impl plugin.Plugin for TogglePlugin {
+	fn meta(_p: TogglePlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "toggle", name: "Toggle" }
+	}
+	fn init(mut _p: TogglePlugin, mut ctx: plugin.PluginCtx) {
+		ctx.register_media(assets.MediaAssetEntry { id: "init-media" })
+	}
+	fn fixed_update(mut p: TogglePlugin, mut _ctx: plugin.PluginCtx) {
+		p.steps += 1u64
+	}
+	fn update(mut _p: TogglePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: TogglePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: TogglePlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(p: TogglePlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		if p.steps == 0u64 {
+			.Some(agent.StudioContribution { id: "alpha", name: "Alpha" })
+		} else if p.steps == 1u64 {
+			.Some(agent.StudioContribution { id: "beta", name: "Beta" })
+		} else {
+			.None
+		}
+	}
+	fn on_studio_event(mut _p: TogglePlugin, _ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool { false }
+	fn shutdown(mut _p: TogglePlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct ToggleApp {
+	@plugin.App(kind: "world")
+	pub world: MiniWorld
+
+	@plugin.App(order: "10")
+	pub toggle: TogglePlugin
+}
+
+impl agent_native.Game<MiniWorld> for ToggleApp {
+	fn with_world(mut app: ToggleApp, use_world: (mut MiniWorld) -> ()) {
+		use_world(mut app.world)
+	}
+}
+
+priv fn toggle_app() -> ToggleApp {
+	ToggleApp { world: mini_world(), toggle: TogglePlugin {} }
+}
+
+priv fn draw_none(_app: ToggleApp, _lp: plugin.AppLoop) -> Option<agent_native.Frame> { .None }
+
+priv fn ask_toggle(mut inst: agent_native.Instance<ToggleApp, MiniWorld>, mut srv: agent_native.RpcServer, mut cli: agent_native.RpcClient, method: str, params: str) -> agent.RpcResponse needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+	cli.next_id += 1u64
+	std.sys.Net.send(cli.fd, "${std.json.encode(agent.RpcRequest { id: cli.next_id, method: method.clone(), params_json: js(params) })}\n")?
+	std.sys.Net.set_nonblocking(cli.fd, true)?
+	for _ in 0u32..200000u32 {
+		let _ = inst.poll(mut srv, 0.0f32, draw_none)
+		let _ = std.sys.Net.recv_upto(cli.fd, mut cli.recv_buf, 65536u64) catch {
+			err => {
+				assert(is_would_block(err))
+				0u64
+			}
+		}
+		let len = cli.recv_buf.len()
+		let nl = std.bytes.find_byte(cli.recv_buf, 0u64, len, '\n')
+		if nl < len {
+			let line = std.bytes.to_str(cli.recv_buf.view_span(std.bytes.Span { off: 0u32, len: nl.to_u32() }))?
+			cli.recv_buf.consume(nl + 1u64)
+			return std.json.decode<agent.RpcResponse>(line)?
+		}
+	}
+	assert(false)
+	agent.RpcResponse { id: 0u64, ok: false }
+}
+
+test "removed and changed plugin contributions disappear on refresh while previews stay intact" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		write_yard()?
+		let inst = agent_native.Instance.open<ToggleApp, MiniWorld>(toggle_app, ROOT)?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Toggle")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+
+		assert(ask_toggle(mut inst, mut srv, mut a, "play.start", "{}")?.ok)
+		let c0 = done<Vec<agent.StudioContribution>>(ask_toggle(mut inst, mut srv, mut a, "studio.contributions", "{}")?)?
+		assert([c.id.clone() for c in c0] == ["alpha"])
+
+		// Publish a plugin preview; contribution reconciliation must preserve it and its seq.
+		srv.extensions.set_plugin_preview("cam", "png", 4u32, 4u32, "AQ==")
+		let prev_seq = srv.extensions.preview_seq
+		assert(prev_seq == 1u64)
+
+		// Step 1: contribution ID changes from "alpha" to "beta"; "alpha" must not remain.
+		assert(ask_toggle(mut inst, mut srv, mut a, "sim.step", "{'ticks':1}")?.ok)
+		let c1 = done<Vec<agent.StudioContribution>>(ask_toggle(mut inst, mut srv, mut a, "studio.contributions", "{}")?)?
+		assert([c.id.clone() for c in c1] == ["beta"])
+		let p1 = done<agent.PluginPreviewResult>(ask_toggle(mut inst, mut srv, mut a, "studio.plugin_preview", "{'image_key':'cam'}")?)?
+		assert(p1.has_image && p1.seq == prev_seq && p1.data_b64 == "AQ==")
+
+		// Step 2: plugin returns .None; "beta" must disappear while the preview stays intact.
+		assert(ask_toggle(mut inst, mut srv, mut a, "sim.step", "{'ticks':1}")?.ok)
+		let c2 = done<Vec<agent.StudioContribution>>(ask_toggle(mut inst, mut srv, mut a, "studio.contributions", "{}")?)?
+		assert(c2.is_empty())
+		let p2 = done<agent.PluginPreviewResult>(ask_toggle(mut inst, mut srv, mut a, "studio.plugin_preview", "{'image_key':'cam'}")?)?
+		assert(p2.has_image && p2.seq == prev_seq && p2.data_b64 == "AQ==")
+	}
+
+	// Also verify poll_with_app reconciles contributions and includes lp.ctx.media_entries.
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "ToggleDirect")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = toggle_app()
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+		srv.extensions.set_plugin_preview("cam", "png", 2u32, 2u32, "AQ==")
+		let prev_seq = srv.extensions.preview_seq
+
+		let _ = srv.poll_with_app(mut lp, mut app, 0u64)
+		assert([c.id.clone() for c in srv.extensions.contributions] == ["alpha"])
+		assert(srv.media_catalog.entries.any({ e => e.id == "init-media" }))
+
+		lp.step_fixed_n(mut app, 1u64)
+		let _ = srv.poll_with_app(mut lp, mut app, 0u64)
+		assert([c.id.clone() for c in srv.extensions.contributions] == ["beta"])
+		assert(srv.extensions.preview_seq == prev_seq && srv.extensions.previews.lookup("cam").is_some())
+
+		lp.step_fixed_n(mut app, 1u64)
+		let _ = srv.poll_with_app(mut lp, mut app, 0u64)
+		assert(srv.extensions.contributions.is_empty())
+		assert(srv.extensions.preview_seq == prev_seq && srv.extensions.previews.lookup("cam").is_some())
+	}
+}
+
+test "delayed own_writes, Windows paths, nested scene paths, idle quiet_s, refused writes, and invalid UTF-8" {
+	let watcher = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(watcher)
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Mock(watcher) } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+
+		// quiet_s stays 0 while no recheck is due.
+		assert(!inst.poll(mut srv, 5.0f32, draw_mini))
+		assert(inst.quiet_s == 0.0f32)
+
+		// A server write followed by empty polls (< 1.0s) still suppresses a delayed watcher event.
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+		assert(!inst.poll(mut srv, 0.2f32, draw_mini) && !inst.poll(mut srv, 0.2f32, draw_mini))
+		move_rock(watcher, "5.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && !inst.poll(mut srv, 0.06f32, draw_mini))
+		report(watcher, SHIP)
+		// Delayed own_write arrives at age 0.46s < 1.0s and does not reset quiet_s.
+		assert(inst.poll(mut srv, 0.06f32, draw_mini) && inst.world_seq == 2u64)
+
+		// After > 1.0s, an undelivered own_write expires so a later outside event does delay recheck.
+		assert(ask(mut inst, mut srv, mut a, "scene.undo", "{}")?.ok)
+		assert(!inst.poll(mut srv, 1.1f32, draw_mini))
+		assert(inst.own_writes.is_empty())
+		move_rock(watcher, "6.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && !inst.poll(mut srv, 0.06f32, draw_mini))
+		report(watcher, SHIP)
+		assert(!inst.poll(mut srv, 0.06f32, draw_mini) && inst.poll(mut srv, 0.2f32, draw_mini))
+
+		// Nested path under a scene directory (parts.len() > 2) counts as an outside change.
+		hot_reload.mock_watcher_push(watcher, "${ROOT}/yard/nested/file.json")
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && inst.is_recheck_due)
+		assert(inst.poll(mut srv, 0.2f32, draw_mini))
+
+		// Windows-style path separators normalize cleanly.
+		assert(is_outside_change(mut inst, "\\game\\scenes\\yard\\nested\\file.json"))
+		assert(!is_outside_change(mut inst, "\\game\\scenes2\\yard\\rock-00000003.json"))
+		assert(!is_outside_change(mut inst, "\\game\\scenes\\yard\\${SHIP}.json"))
+
+		// Refused world writes do not invalidate panels/frame or advance picture_seq.
+		assert(ask(mut inst, mut srv, mut a, "play.start", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "studio.pause", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "studio.viewport_frame", "{}")?.ok)
+		assert(!inst.is_frame_old && !inst.are_panels_old)
+		let pic_before = inst.picture_seq
+		assert(ask(mut inst, mut srv, mut a, "world.set_by_name", "{'bad':1}")?.error == "bad_params")
+		assert(ask(mut inst, mut srv, mut a, "world.despawn", std.json.encode(agent.EntityParam { entity: ecs.ENTITY_INVALID }))?.ok)
+		assert(!inst.is_frame_old && !inst.are_panels_old && inst.picture_seq == pic_before)
+
+		// Invalid UTF-8 line returns invalid_rpc_json and closes the peer.
+		let bad = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move bad)
+		let raw = std.bytes.Bytes.new()
+		raw.push_byte(255u8)
+		raw.push_byte(254u8)
+		raw.push_byte(10u8)
+		let _ = std.sys.Net.send_from(bad.fd, raw, 0u64)?
+		assert(std.json.decode<agent.RpcResponse>(next_line(mut inst, mut srv, mut bad)?)?.error == "invalid_rpc_json")
+		assert(next_line(mut inst, mut srv, mut bad)? == "")
 	}
 }
