@@ -46,7 +46,7 @@ The engine splits into three tiers.
 | Backends | `pkg/agent_native` | `[]` (`test_caps: [.Net, .Fs, .Clock]`) | In-game stdio and socket JSON-RPC listener serving `pkg/agent` transactions, and the `serve` command with scene edits and Play |
 | Backends | `pkg/platform_wasm` | `ffi` | `wasm32-unknown-unknown` `cdylib` command-buffer pull ABI bridging browser WebGPU, WebAudio, `fetch`, and WebSocket |
 | Optional | `pkg/physics3d` | `[]` | Optional 3D physics module kept off the core critical path |
-| Tools | `pkg/inspect_cli` | `[.Stdio, .Fs, .Env]` | Standalone `bloody inspect` JSON-RPC client binary connecting to game or test processes |
+| Tools | `pkg/inspect_cli` | `[.Stdio, .Fs, .Env, .Net, .Process]` | Standalone `bloody inspect` JSON-RPC client binary connecting to game or test processes |
 | Tools | `pkg/editor` | `[]` | Per-game visual editor library built on Blood's `pkg/ui`, `pkg/render`, and `pkg/agent` |
 
 Core packages declare `caps: []` and keep calls to `std.tasks` inside the `Pool` layers. A program that selects only `Serial` omits the task runtime. Each package that tests the pool declares `test_caps: [.Scheduler]` because test capabilities do not propagate across packages.

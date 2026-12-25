@@ -159,7 +159,19 @@ A client sends `scene.hold` before it changes many files, for example with `git 
 
 `play.start` builds a second copy of the game, so nothing from the simulation reaches the files. While the game plays, `world.*`, `sim.*`, and `studio.*` requests use that copy. While it is stopped, requests that would change the world fail with `not_playing`. With `"live":true`, scene edits also apply to the running game, and only the fields that an edit changed are overwritten.
 
-A game gets this command from `agent_native.serve`, which needs an `agent_native.Game` implementation that hands out the app's world. See `games/arena3d/main.blood`. The caller also provides a `hot_reload.FileWatcher`: `hot_reload_native.FileWatcher.Native` to watch the scene files, or `hot_reload.FileWatcher.Null` to load changes only when a client runs into them.
+`inspect_cli` sends these requests from a shell. `hold` keeps the scenes from changing while another program changes the files:
+
+```sh
+blood build inspect_cli.main -o /tmp/inspect_cli
+/tmp/inspect_cli --port 7777 scene-get station core-a1f3086c
+/tmp/inspect_cli --port 7777 scene-edit @edit.json
+/tmp/inspect_cli --port 7777 play-start --live
+/tmp/inspect_cli --port 7777 hold -- git merge feature
+```
+
+`hold` exits with the status of the command. If the scenes do not load afterwards, it prints the problems, and it exits with 1 if the command itself succeeded. If it cannot reach the server, it does not run the command. Each call is a new connection, so a separate call cannot undo an earlier edit. To undo, send `scene.edit` and `scene.undo` as two lines of one `batch`.
+
+A game gets the `serve` command from `agent_native.serve`, which needs an `agent_native.Game` implementation that hands out the app's world. See `games/arena3d/main.blood`. The caller also provides a `hot_reload.FileWatcher`: `hot_reload_native.FileWatcher.Native` to watch the scene files, or `hot_reload.FileWatcher.Null` to load changes only when a client runs into them.
 
 ## Documentation
 
