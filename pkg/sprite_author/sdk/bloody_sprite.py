@@ -41,26 +41,28 @@ class SpriteError(RuntimeError):
         self.report: dict[str, Any] = dict(report)
         self.stage: str = str(stage if stage is not None else report.get("stage") or "cli")
         if message is None:
+            def _fmt_finding(item: Any) -> str:
+                if isinstance(item, dict):
+                    chk = item.get("check", "")
+                    clip = item.get("clip", "")
+                    frame = item.get("frame", -1)
+                    loc = f"{clip}#{frame}: " if clip and isinstance(frame, int) and frame >= 0 else (f"{clip}: " if clip else "")
+                    msg = item.get("message") or item.get("detail") or json.dumps(item)
+                    return f"[{chk}] {loc}{msg}" if chk else f"{loc}{msg}"
+                return str(item)
+
+            parts: list[str] = []
             errs = report.get("errors")
             if isinstance(errs, list) and errs:
-                parts: list[str] = []
-                for item in errs:
-                    if isinstance(item, dict):
-                        chk = item.get("check", "")
-                        msg = item.get("message") or item.get("detail") or json.dumps(item)
-                        parts.append(f"[{chk}] {msg}" if chk else str(msg))
-                    else:
-                        parts.append(str(item))
-                detail = "; ".join(parts)
-            elif isinstance(report.get("warnings"), list) and report["warnings"]:
-                parts = []
-                for item in report["warnings"]:
-                    if isinstance(item, dict):
-                        chk = item.get("check", "")
-                        msg = item.get("message") or item.get("detail") or json.dumps(item)
-                        parts.append(f"[{chk}] {msg}" if chk else str(msg))
-                    else:
-                        parts.append(str(item))
+                parts.extend(_fmt_finding(item) for item in errs)
+            if report.get("strict_failed") or not parts:
+                audit_warn_findings = report.get("audit_warning_findings")
+                if isinstance(audit_warn_findings, list) and audit_warn_findings:
+                    parts.extend(_fmt_finding(item) for item in audit_warn_findings)
+                val_warns = report.get("warnings")
+                if isinstance(val_warns, list) and val_warns:
+                    parts.extend(_fmt_finding(item) for item in val_warns)
+            if parts:
                 detail = "; ".join(parts)
             elif report.get("stderr"):
                 detail = str(report["stderr"])
@@ -603,6 +605,12 @@ def scalar_spring(
         raise ValueError(f"min_value ({min_value}) must be <= max_value ({max_value})")
     if isinstance(dt, (str, bytes)):
         raise TypeError("dt must be a float or a sequence of floats, not str or bytes")
+    stiffness_f = float(stiffness)
+    damping_f = float(damping)
+    if not math.isfinite(stiffness_f) or stiffness_f < 0.0:
+        raise ValueError(f"stiffness must be finite and >= 0, got {stiffness}")
+    if not math.isfinite(damping_f) or damping_f < 0.0:
+        raise ValueError(f"damping must be finite and >= 0, got {damping}")
 
     is_callable = callable(targets)
     if is_callable:
@@ -618,7 +626,7 @@ def scalar_spring(
         if not seq:
             raise ValueError("targets sequence must not be empty")
 
-    substeps_i = max(1, int(substeps))
+    base_substeps = max(1, int(substeps))
     dt_is_seq = isinstance(dt, Sequence)
     dt_seq: list[float] = []
     dt_scalar = 0.0
@@ -636,12 +644,17 @@ def scalar_spring(
                 raise ValueError(
                     f"dt sequence length must be {expected} when loop=False, got {len(dt_seq)}"
                 )
-        if any(d <= 0.0 for d in dt_seq):
-            raise ValueError("dt sequence values must be > 0")
+        if any(not math.isfinite(d) or d <= 0.0 for d in dt_seq):
+            raise ValueError("dt sequence values must be finite and > 0")
     else:
         dt_scalar = float(dt)
-        if dt_scalar <= 0.0:
-            raise ValueError("dt must be > 0")
+        if not math.isfinite(dt_scalar) or dt_scalar <= 0.0:
+            raise ValueError("dt must be finite and > 0")
+
+    max_dt = max(dt_seq) if dt_is_seq else dt_scalar
+    omega = math.sqrt(stiffness_f)
+    auto_substeps = int(math.ceil(max_dt * max(omega * 4.0, damping_f * 2.0)))
+    substeps_i = min(256, max(base_substeps, auto_substeps))
 
     min_v = float(min_value) if min_value is not None else None
     max_v = float(max_value) if max_value is not None else None
@@ -654,8 +667,9 @@ def scalar_spring(
         return val
 
     def _step(x: float, v: float, tgt: float, h: float) -> tuple[float, float]:
-        a = stiffness * (tgt - x) - damping * v
-        v += a * h
+        # Implicit (backward) Euler is unconditionally A-stable for all k >= 0, c >= 0, h > 0.
+        denom = 1.0 + h * damping_f + h * h * stiffness_f
+        v = (v + h * stiffness_f * (tgt - x)) / denom
         x += v * h
         if min_v is not None and x < min_v:
             x = min_v

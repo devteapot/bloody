@@ -361,6 +361,32 @@ class TestSpriteSdkHelpers(unittest.TestCase):
             bs.scalar_spring(lambda p: math.sin(2.0 * math.pi * p), n_frames=4, dt=[0.1] * 5, loop=True)
         with self.assertRaises(ValueError):
             bs.scalar_spring(targets, min_value=5.0, max_value=-5.0)
+        with self.assertRaises(ValueError):
+            bs.scalar_spring(targets, stiffness=-10.0)
+        with self.assertRaises(ValueError):
+            bs.scalar_spring(targets, damping=-1.0)
+
+        # High stiffness remains finite and converges cleanly even with default substeps=6.
+        stiff_vals = bs.scalar_spring(
+            [0.0, 10.0, 10.0, 10.0, 10.0],
+            dt=0.08,
+            stiffness=2500.0,
+            damping=80.0,
+            loop=False,
+            initial_value=0.0,
+        )
+        self.assertTrue(all(math.isfinite(v) for v in stiff_vals))
+        self.assertAlmostEqual(stiff_vals[-1], 10.0, delta=0.5)
+
+        extreme_vals = bs.scalar_spring(
+            lambda p: math.sin(2.0 * math.pi * p),
+            n_frames=6,
+            dt=0.08,
+            stiffness=100000.0,
+            damping=200.0,
+            loop=True,
+        )
+        self.assertTrue(all(math.isfinite(v) and abs(v) <= 2.0 for v in extreme_vals))
 
     def test_clip_builder_readonly_properties(self) -> None:
         s = bs.Sprite("clip_props", 32, 32, (16, 28))
@@ -682,13 +708,32 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
             self.assertEqual(ctx_strict.exception.stage, "audit")
             self.assertTrue(ctx_strict.exception.report.get("strict_failed"))
             self.assertGreaterEqual(ctx_strict.exception.report.get("audit_warnings", 0), 1)
+            self.assertIn("[boxes]", str(ctx_strict.exception))
             self.assertEqual(atlas_path.read_bytes(), orig_atlas_bytes)
+            # Written audit.json must also reflect passed == False on strict failure.
+            strict_audit_json = json.loads(Path(ctx_strict.exception.report["audit_path"]).read_text(encoding="utf-8"))
+            self.assertFalse(strict_audit_json["passed"])
 
             with self.assertRaises(bs.SpriteError) as ctx_err:
                 hard_err.build(out, audit=True, bin_path=binary)
             self.assertEqual(ctx_err.exception.stage, "audit")
             self.assertFalse(ctx_err.exception.report.get("audit_passed", True))
             self.assertEqual(atlas_path.read_bytes(), orig_atlas_bytes)
+
+            # Validation warnings (custom box tag) also fail BOTH audit --strict and build --strict consistently.
+            val_warn_only = _make_sprite("#336699", boxes=[bs.box("push", 12, 12, 8, 8)])
+            val_audit_normal = val_warn_only.audit(strict=False, bin_path=binary)
+            self.assertTrue(val_audit_normal["passed"])
+            self.assertTrue(any(w["check"] == "validate" for w in val_audit_normal["warnings"]))
+            val_audit_strict = val_warn_only.audit(strict=True, bin_path=binary)
+            self.assertFalse(val_audit_strict["passed"])
+            with self.assertRaises(bs.SpriteError) as ctx_vstrict:
+                val_warn_only.build(out, audit=True, strict=True, bin_path=binary)
+            self.assertTrue(ctx_vstrict.exception.report.get("strict_failed"))
+            self.assertIn("non-standard tag 'push'", str(ctx_vstrict.exception))
+            val_audit_disk = json.loads(Path(ctx_vstrict.exception.report["audit_path"]).read_text(encoding="utf-8"))
+            self.assertFalse(val_audit_disk["passed"])
+            self.assertTrue(any(w["check"] == "validate" for w in val_audit_disk["warnings"]))
 
         # SDK audit(strict=True) must also report failure on warnings.
         strict_rep = warn_only.audit(strict=True, bin_path=binary)
