@@ -72,8 +72,6 @@ priv enum studio.Purpose {
 	/// The status at the end of a round.
 	EndOfRound
 	Status
-	/// The status before a request that names an entity of the world. The request is sent only if the world is still the same.
-	CheckWorld { world_seq: u64, method: str, params: str, what: str, done: Done }
 	Act { what: str, done: Done }
 	PluginEvent
 }
@@ -219,7 +217,11 @@ priv fn greet(mut s: studio.Session) needs { std.sys.Net } {
 }
 
 priv fn send(mut s: studio.Session, method: str, params: str, purpose: Purpose) needs { std.sys.Net } {
-	let id = s.ask.send(method, params)
+	send_for_world(mut s, method, params, .None, purpose)
+}
+
+priv fn send_for_world(mut s: studio.Session, method: str, params: str, world_seq: Option<u64>, purpose: Purpose) needs { std.sys.Net } {
+	let id = s.ask.send_for_world(method, params, world_seq)
 	s.asked.push(Asked { id: id, purpose: purpose.clone() })
 }
 
@@ -461,15 +463,6 @@ priv fn take_answer(mut s: studio.Session, mut st: studio.State, purpose: Purpos
 			end_round(mut s, mut st)
 		}
 		.Status => take_status(mut s, mut st, resp)
-		.CheckWorld { world_seq, method, params, what, done } => {
-			take_status(mut s, mut st, resp)
-			if st.status.world_seq == world_seq {
-				act(mut s, mut st, what, method, params, done)
-			} else {
-				note(mut st, "${what} was not sent, because the world of the game was replaced.")
-				studio.cancel_drag(mut st)
-			}
-		}
 		.Act { what, done } => finish_act(mut s, mut st, what, done, resp)
 		.PluginEvent => if !resp.ok { st.console_lines.push("<- error: studio.plugin_event ${resp.error}") }
 	}
@@ -522,31 +515,41 @@ priv fn end_round(mut s: studio.Session, mut st: studio.State) needs { std.sys.N
 	if s.ask.broken { return () }
 	let answers = std.mem.take(mut s.loaded)
 	if s.phase is .Greeting {
-		for answer in answers { take_part(mut s, mut st, answer) }
+		let tree_dirty = false
+		for answer in answers {
+			if take_part(mut s, mut st, answer) { tree_dirty = true }
+		}
+		if tree_dirty { st.tree = studio.build_tree(st.listing, st.entities, st.links) }
 		s.phase = .Starting
 		s.keys = wanted_keys(st)
 		let _ = s.wait.send("events.next", std.json.encode(agent_native.EventsNextParams { keys: s.keys.clone() }))
 		s.is_waiting = true
 		return ()
 	}
+	let tree_dirty = false
 	for answer in answers {
 		if s.round_world == st.status.world_seq {
-			take_part(mut s, mut st, answer)
+			if take_part(mut s, mut st, answer) { tree_dirty = true }
 		} else {
 			// Some of the answers may come from the old world.
 			load_soon(mut s, answer.part, true)
 		}
 	}
+	if tree_dirty { st.tree = studio.build_tree(st.listing, st.entities, st.links) }
 	if s.is_selection_new && st.rows_of == st.selection && studio.handle_of(st, st.selection) is .Some(e) {
 		s.is_selection_new = false
 		send_plugin_event(mut s, "*", agent.StudioEvent.EntitySelected { entity: e, table_names: [row.table.clone() for row in st.rows] })
 	}
 }
 
-priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) {
+/// Applies one loaded part to `st`. Returns true if the outliner tree inputs changed.
+priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -> bool {
 	try {
 		match answer.part {
-			.Schema => st.schema = std.json.decode<ecs.WorldSchema>(answer.json)?
+			.Schema => {
+				st.schema = std.json.decode<ecs.WorldSchema>(answer.json)?
+				false
+			}
 			.Scenes => {
 				let old = studio.handle_of(st, st.selection)
 				st.listing = std.json.decode<agent_native.SceneListing>(answer.json)?
@@ -557,62 +560,89 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) {
 					st.world_rows = []
 					load_soon(mut s, .WorldRows, true)
 				}
-				st.tree = studio.build_tree(st.listing, st.entities, st.links)
+				true
 			}
 			.Entities => {
 				st.entities = std.json.decode<Vec<ecs.Entity>>(answer.json)?
 				if st.selection is .Live { entity } {
 					if !st.entities.contains(entity) { lose_selection(mut st, "was removed") }
 				}
-				st.tree = studio.build_tree(st.listing, st.entities, st.links)
+				true
 			}
 			.Links => {
 				st.links = std.json.decode<Vec<agent.HierarchyLink>>(answer.json)?
-				st.tree = studio.build_tree(st.listing, st.entities, st.links)
+				true
 			}
-			.FileRows => if answer.of == st.selection {
-				st.rows = std.json.decode<agent_native.SceneEntityRows>(answer.json)?.rows
-				st.rows_of = answer.of.clone()
-				pick_table(mut st)
-			}
-			.WorldRows => if answer.of == st.selection {
-				let rows = [scene.Row { table: row.table_name.clone(), json: row.json_value.clone() } for row in std.json.decode<Vec<agent_native.EntityRowJson>>(answer.json)?]
-				if st.selection is .Live { .. } {
-					st.rows = rows
+			.FileRows => {
+				if answer.of == st.selection {
+					st.rows = std.json.decode<agent_native.SceneEntityRows>(answer.json)?.rows
 					st.rows_of = answer.of.clone()
 					pick_table(mut st)
-				} else if st.status.playing {
-					st.world_rows = rows
 				}
+				false
+			}
+			.WorldRows => {
+				if answer.of == st.selection {
+					let rows = [scene.Row { table: row.table_name.clone(), json: row.json_value.clone() } for row in std.json.decode<Vec<agent_native.EntityRowJson>>(answer.json)?]
+					if st.selection is .Live { .. } {
+						st.rows = rows
+						st.rows_of = answer.of.clone()
+						pick_table(mut st)
+					} else if st.status.playing {
+						st.world_rows = rows
+					}
+				}
+				false
 			}
 			.Contributions => {
 				if s.asked.any({ a => a.purpose is .PluginEvent }) {
 					// This answer is older than what the user has just done in a panel.
 					load_soon(mut s, .Contributions, false)
-					return ()
+					return false
 				}
 				st.contributions = std.json.decode<Vec<agent.StudioContribution>>(answer.json)?
 				if st.selected_ext_idx >= studio.dock_contributions(st).len() { st.selected_ext_idx = 0u64 }
 				load_soon(mut s, .Previews, false)
+				false
 			}
 			.Previews => {
 				let preview = std.json.decode<agent.PluginPreviewResult>(answer.json)?
-				if preview.has_image && !preview.unchanged {
+				if !preview.has_image {
+					let _ = st.plugin_preview_seqs.remove(preview.image_key)
+					st.new_previews = [p.clone() for p in st.new_previews if p.image_key != preview.image_key]
+					if !preview.image_key.is_empty() && !st.cleared_previews.contains(preview.image_key) {
+						st.cleared_previews.push(preview.image_key.clone())
+					}
+				} else if !preview.unchanged {
 					st.plugin_preview_seqs.insert(preview.image_key.clone(), preview.seq)
+					st.cleared_previews = [k.clone() for k in st.cleared_previews if k != preview.image_key]
 					st.new_previews.push(preview)
 				}
+				false
 			}
-			.Media => merge_remote_media_catalog(mut st, std.json.decode<assets.MediaCatalog>(answer.json)?)
+			.Media => {
+				merge_remote_media_catalog(mut st, std.json.decode<assets.MediaCatalog>(answer.json)?)
+				false
+			}
 			.Picture => {
 				let picture = std.json.decode<agent.ViewportFrameResult>(answer.json)?
-				if picture.has_frame && !picture.unchanged {
+				if !picture.has_frame {
+					st.viewport_seq = 0u64
+					st.new_picture = .None
+					st.clear_picture = true
+				} else if !picture.unchanged {
 					st.viewport_seq = picture.seq
 					st.new_picture = .Some(picture)
+					st.clear_picture = false
 				}
+				false
 			}
 		}
 	} catch {
-		std.json.Bad { .. } => st.console_lines.push("<- error: the answer for ${answer.part} is not valid"),
+		std.json.Bad { .. } => {
+			st.console_lines.push("<- error: the answer for ${answer.part} is not valid")
+			false
+		}
 	}
 }
 
@@ -621,21 +651,26 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) {
 // ---------------------------------------------------------------------------
 
 /// Sends a request of the user, and then asks for the status. `what` names the action in messages.
-priv fn act(mut s: studio.Session, mut st: studio.State, what: str, method: str, params: str, done: Done) needs { std.sys.Net } {
+priv fn act_with_world(mut s: studio.Session, mut st: studio.State, what: str, method: str, params: str, world_seq: Option<u64>, done: Done) needs { std.sys.Net } {
 	st.notices = []
 	if !st.connected {
 		note(mut st, "${what} needs a connection to the server.")
 		return ()
 	}
 	st.console_lines.push("-> ${method} ${what}")
-	send(mut s, method, params, Purpose.Act { what: what.clone(), done: done.clone() })
+	send_for_world(mut s, method, params, world_seq, Purpose.Act { what: what.clone(), done: done.clone() })
 	send(mut s, "studio.status", "{}", Purpose.Status)
 }
 
-/// Like `act`, for a request that names an entity of the world. Studio first asks whether the world is still the same.
+priv fn act(mut s: studio.Session, mut st: studio.State, what: str, method: str, params: str, done: Done) needs { std.sys.Net } {
+	act_with_world(mut s, mut st, what, method, params, .None, done)
+}
+
+/// Like `act`, for a request that names an entity of the world. The server rejects it with `world_changed` if the world was replaced.
 priv fn act_on_world(mut s: studio.Session, mut st: studio.State, what: str, method: str, params: str, done: Done) needs { std.sys.Net } {
 	if !studio.can_edit(st) { return () }
-	send(mut s, "studio.status", "{}", Purpose.CheckWorld { world_seq: st.status.world_seq, method: method.clone(), params: params.clone(), what: what.clone(), done: done.clone() })
+	let world_seq: Option<u64> = if studio.has_scenes(st) { .Some(st.status.world_seq) } else { .None }
+	act_with_world(mut s, mut st, what, method, params, world_seq, done)
 }
 
 priv fn edit(mut s: studio.Session, mut st: studio.State, what: str, change: scene.Change, done: Done) needs { std.sys.Net } {
@@ -645,6 +680,15 @@ priv fn edit(mut s: studio.Session, mut st: studio.State, what: str, change: sce
 priv fn send_plugin_event(mut s: studio.Session, plugin_id: str, event: agent.StudioEvent) needs { std.sys.Net } {
 	send(mut s, "studio.plugin_event", std.json.encode(agent.PluginEventEnvelope { plugin_id: plugin_id.clone(), event: event.clone(), tick: 0u64 }), .PluginEvent)
 	send(mut s, "studio.status", "{}", Purpose.Status)
+}
+
+/// Sends plugin widget events that were already applied locally by `studio.receive`.
+pub fn studio.Session.flush_plugin_events(mut s: studio.Session, mut st: studio.State) -> bool needs { std.sys.Net } {
+	let events = std.mem.take(mut st.pending_plugin_events)
+	for (plugin_id, event) in events {
+		if st.connected { send_plugin_event(mut s, plugin_id, event) }
+	}
+	!events.is_empty()
 }
 
 /// Why the server did not do what it was asked, or `.None` if it did.
@@ -665,9 +709,10 @@ priv fn failure(st: studio.State, resp: agent.RpcResponse) -> Option<str> {
 			let then = if disk.reloaded { " The server has loaded the files again." } else { "" }
 			if resp.error == "disk_changed" { "Another program changed ${files}.${then}" } else { "The server could not write ${files} because of ${disk.kind}.${then}" }
 		}
-		"held" => "Another program changes the scene files."
+		"held" => "Another program is modifying the scene files."
+		"world_changed" => "The world of the game was replaced."
 		"not_playing" => "The game is stopped."
-		"already_playing" => "The game plays already."
+		"already_playing" => "The game is already playing."
 		"nothing_to_undo" | "nothing_to_redo" => "This connection has no such edit."
 		_ => "${resp.error} ${resp.result_json}"
 	})
@@ -676,7 +721,7 @@ priv fn failure(st: studio.State, resp: agent.RpcResponse) -> Option<str> {
 priv fn finish_act(mut s: studio.Session, mut st: studio.State, what: str, done: Done, resp: agent.RpcResponse) needs { std.sys.Net } {
 	if failure(st, resp) is .Some(reason) {
 		note(mut st, "${what} failed. ${reason}")
-		if done is .Drag { studio.cancel_drag(mut st) }
+		if done is .Drag || (!resp.ok && resp.error == "world_changed") { studio.cancel_drag(mut st) }
 		return ()
 	}
 	st.console_lines.push("<- ok")
@@ -702,11 +747,17 @@ priv fn finish_act(mut s: studio.Session, mut st: studio.State, what: str, done:
 			studio.cancel_drag(mut st)
 		}
 		.Spawn => {
+			let spawned_scene = false
 			for delta in deltas {
-				if delta.table is .None { s.select(mut st, studio.Selection.InScene { scene: delta.scene.clone(), id: delta.id.clone() }) }
+				if delta.table is .None {
+					s.select(mut st, studio.Selection.InScene { scene: delta.scene.clone(), id: delta.id.clone() })
+					spawned_scene = true
+				}
 			}
-			let tx = try { std.json.decode<agent.TxResult>(resp.result_json)? } catch { std.json.Bad { .. } => return () }
-			if tx.spawned is .Some(e) { s.select(mut st, studio.Selection.Live { entity: e }) }
+			if !spawned_scene {
+				let tx = try { std.json.decode<agent.TxResult>(resp.result_json)? } catch { std.json.Bad { .. } => return () }
+				if tx.spawned is .Some(e) { s.select(mut st, studio.Selection.Live { entity: e }) }
+			}
 		}
 		.Delete { of } => if st.selection == of { clear_selection(mut st) }
 		.Pause { paused } => send_plugin_event(mut s, "*", agent.StudioEvent.PlayStateChanged { paused: paused, tick: st.status.tick })
