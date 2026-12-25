@@ -1,5 +1,5 @@
 // Bloody WebInput: Keyboard (256-bit USB HID), pointer + pointer-lock, gamepad + rumble,
-// blur key-release reset, canvas DPR observer, localStorage persistence driver, and fixed-timestep loop.
+// blur key-release reset, DOM overlay guards, canvas DPR observer, save persistence driver, and frame loop.
 
 const BTN_LMB = 1;
 const BTN_RMB = 2;
@@ -63,11 +63,34 @@ function mouseButtonBit(button) {
   return 0;
 }
 
+// Elements that take typed text or arrow keys. They own every key while focused.
+const TEXT_ENTRY_SELECTOR =
+  'input, textarea, select, [contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]';
+const BUTTON_SELECTOR = "button";
+
+function isInside(node, selector) {
+  return !!node && typeof node.closest === "function" && node.closest(selector) !== null;
+}
+
+/** True when the event started inside `selector`, including inside an open shadow root. */
+function eventInside(e, selector) {
+  const inner = typeof e.composedPath === "function" ? e.composedPath()[0] : null;
+  return isInside(inner, selector) || isInside(e.target, selector);
+}
+
 /**
  * Attach keyboard (with 256-bit USB HID state and blur release), pointer + pointer-lock,
  * and gamepad + rumble input to a canvas.
+ *
+ * DOM controls keep their own input. The game ignores keys while a text control or an element
+ * inside `handlers.overlaySelector` has focus. A focused button keeps Space and Enter, and the game
+ * still receives other keys. The game ignores pointer, wheel, and touch events that start on any
+ * of these elements.
  */
 export function attachWebInput(canvas, handlers = {}) {
+  const overlaySelector = handlers.overlaySelector || "";
+  const keyOwnerSelector = overlaySelector ? `${TEXT_ENTRY_SELECTOR}, ${overlaySelector}` : TEXT_ENTRY_SELECTOR;
+  const controlSelector = `${keyOwnerSelector}, ${BUTTON_SELECTOR}`;
   const keysDown = new Set();
   // 8 x u32 = 256 bits (words 0..3 as [lo0, hi0, lo1, hi1, lo2, hi2, lo3, hi3])
   const hidU32 = new Uint32Array(8);
@@ -173,14 +196,35 @@ export function attachWebInput(canvas, handlers = {}) {
     };
   }
 
+  function keyInside(e, selector) {
+    return eventInside(e, selector)
+      || (typeof document !== "undefined" && isInside(document.activeElement, selector));
+  }
+
+  function isDomKey(e) {
+    if (keyInside(e, keyOwnerSelector)) return true;
+    const activates = e.code === "Space" || e.code === "Enter" || e.code === "NumpadEnter";
+    return activates && keyInside(e, BUTTON_SELECTOR);
+  }
+
+  // Pointer guards look only at the event target. Focus moves off a DOM control after pointerdown,
+  // so checking document.activeElement would drop the first canvas click after using a control.
+  function isDomPointer(e) {
+    return eventInside(e, controlSelector);
+  }
+
   function onKeyDown(e) {
+    if (isDomKey(e)) return;
     keysDown.add(e.code);
     setHidBit(domCodeToHid(e.code), true);
     if (handlers.onKeyDown) handlers.onKeyDown(e.code, e);
-    if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
+    const scrolls = e.code === "Space" || e.code.startsWith("Arrow");
+    if (scrolls && !keyInside(e, controlSelector)) e.preventDefault();
   }
 
   function onKeyUp(e) {
+    // A key pressed in the game is released even if focus has moved to a DOM control.
+    if (!keysDown.has(e.code) && isDomKey(e)) return;
     keysDown.delete(e.code);
     setHidBit(domCodeToHid(e.code), false);
     if (handlers.onKeyUp) handlers.onKeyUp(e.code, e);
@@ -203,6 +247,7 @@ export function attachWebInput(canvas, handlers = {}) {
   }
 
   function onPointerMove(e) {
+    if (!pointerLocked && pointerButtons === 0 && isDomPointer(e)) return;
     if (pointerLocked) {
       mouseDx += e.movementX || 0;
       mouseDy += e.movementY || 0;
@@ -222,6 +267,7 @@ export function attachWebInput(canvas, handlers = {}) {
   }
 
   function onPointerDown(e) {
+    if (isDomPointer(e)) return;
     const { x, y } = toCanvasCoords(e);
     pointerX = x;
     pointerY = y;
@@ -234,15 +280,17 @@ export function attachWebInput(canvas, handlers = {}) {
   }
 
   function onPointerUp(e) {
+    const bit = mouseButtonBit(e.button);
+    if ((pointerButtons & bit) === 0 && isDomPointer(e)) return;
     const { x, y } = toCanvasCoords(e);
     pointerX = x;
     pointerY = y;
-    const bit = mouseButtonBit(e.button);
     pointerButtons &= ~bit;
     if (handlers.onPointerUp) handlers.onPointerUp(x, y, bit);
   }
 
   function onWheel(e) {
+    if (isDomPointer(e)) return;
     e.preventDefault();
     wheelDelta += e.deltaY;
     wheelXDelta += e.deltaX || 0;
@@ -250,10 +298,12 @@ export function attachWebInput(canvas, handlers = {}) {
   }
 
   function onContextMenu(e) {
+    if (isDomPointer(e)) return;
     e.preventDefault();
   }
 
   function ingestTouchEvent(e, phase) {
+    if (isDomPointer(e)) return;
     if (typeof e.preventDefault === "function") e.preventDefault();
     const rect = canvas.getBoundingClientRect();
     const list = e.changedTouches || [];
@@ -274,19 +324,28 @@ export function attachWebInput(canvas, handlers = {}) {
   function onTouchEnd(e) { ingestTouchEvent(e, 2); }
   function onTouchCancel(e) { ingestTouchEvent(e, 3); }
 
+  // Composition events only fire on editable elements, including one a game focuses to open the IME.
+  // Only `overlaySelector` can therefore mark composition as belonging to the page.
+  function isDomComposition(e) {
+    return overlaySelector !== "" && eventInside(e, overlaySelector);
+  }
+
   function onCompositionStart(e) {
+    if (isDomComposition(e)) return;
     imeActive = true;
     imePreedit = (e && typeof e.data === "string") ? e.data : "";
     if (handlers.onCompositionStart) handlers.onCompositionStart(imePreedit, e);
   }
 
   function onCompositionUpdate(e) {
+    if (isDomComposition(e)) return;
     imeActive = true;
     imePreedit = (e && typeof e.data === "string") ? e.data : "";
     if (handlers.onCompositionUpdate) handlers.onCompositionUpdate(imePreedit, e);
   }
 
   function onCompositionEnd(e) {
+    if (isDomComposition(e)) return;
     const committed = (e && typeof e.data === "string") ? e.data : imePreedit;
     imeActive = false;
     imePreedit = "";
@@ -588,127 +647,255 @@ export function setCursorStyle(canvas, cursorId) {
   }
 }
 
-/**
- * Creates a localStorage persistence driver for the 4096-byte Bloody Wasm storage buffer.
- * Works with any `Storage`-like backend (defaults to `window.localStorage`).
- */
-export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", storageBackend = null) {
-  const store = storageBackend || (typeof localStorage !== "undefined" ? localStorage : null);
+function isThenable(v) {
+  return !!v && typeof v.then === "function";
+}
 
-  function bytesToBase64(bytes) {
-    let bin = "";
-    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    if (typeof btoa === "function") return btoa(bin);
-    return Buffer.from(bytes).toString("base64");
+function bytesToBase64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+/**
+ * IndexedDB backend for `createStorageDriver`. It stores raw bytes, so it avoids the base64 cost
+ * and the roughly 5 MB quota of localStorage. A write resolves after its transaction completes.
+ */
+export function createIndexedDbStorage({ dbName = "bloody_saves_v1", storeName = "saves", idb = null } = {}) {
+  let dbPromise = null;
+
+  function open() {
+    if (dbPromise) return dbPromise;
+    const opening = new Promise((resolve, reject) => {
+      const factory = idb || (typeof indexedDB !== "undefined" ? indexedDB : null);
+      if (!factory) throw new Error("Bloody storage: IndexedDB is unavailable");
+      const req = factory.open(dbName, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore(storeName);
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const forget = () => { if (dbPromise === opening) dbPromise = null; };
+        db.onclose = forget;
+        db.onversionchange = () => { forget(); db.close(); };
+        resolve(db);
+      };
+    });
+    dbPromise = opening;
+    // Forget a failed open so the next attempt opens the database again.
+    opening.catch(() => { if (dbPromise === opening) dbPromise = null; });
+    return opening;
   }
 
-  function base64ToBytes(b64) {
-    if (typeof atob === "function") {
-      const bin = atob(b64);
-      const out = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-      return out;
-    }
-    return new Uint8Array(Buffer.from(b64, "base64"));
+  async function transact(mode, run) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, mode);
+      const req = run(tx.objectStore(storeName));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror = () => reject(tx.error || req.error);
+      tx.onabort = () => reject(tx.error || new Error("Bloody storage: IndexedDB transaction aborted"));
+    });
   }
 
   return {
-    load() {
-      if (!store || !wasmExports || !wasmExports.memory) return 0;
-      const getPtr = wasmExports.storage_ptr || wasmExports.bloody_wasm_storage_ptr;
-      const getCap = wasmExports.storage_cap || wasmExports.bloody_wasm_storage_cap;
-      const setLen = wasmExports.storage_set_len || wasmExports.bloody_wasm_storage_set_len;
-      if (typeof getPtr !== "function" || typeof getCap !== "function" || typeof setLen !== "function") return 0;
-      try {
-        const raw = store.getItem(storageKey);
-        if (!raw) {
-          setLen(0);
-          return 0;
-        }
-        const bytes = base64ToBytes(raw);
-        const cap = getCap() >>> 0;
-        const n = Math.min(bytes.length, cap);
-        const ptr = getPtr() >>> 0;
-        new Uint8Array(wasmExports.memory.buffer, ptr, n).set(bytes.subarray(0, n));
-        setLen(n);
-        return n;
-      } catch (_) {
-        return 0;
-      }
+    binary: true,
+    async getItem(key) {
+      const value = await transact("readonly", (store) => store.get(key));
+      return value === undefined ? null : value;
     },
-    flush() {
-      if (!store || !wasmExports || !wasmExports.memory) return false;
-      const takeDirty = wasmExports.storage_take_dirty || wasmExports.bloody_wasm_storage_take_dirty;
-      const getPtr = wasmExports.storage_ptr || wasmExports.bloody_wasm_storage_ptr;
-      if (typeof takeDirty !== "function" || typeof getPtr !== "function") return false;
-      const dirtyLen = takeDirty() >>> 0;
-      if (dirtyLen === 0) return false;
-      try {
-        const ptr = getPtr() >>> 0;
-        const slice = new Uint8Array(wasmExports.memory.buffer, ptr, dirtyLen);
-        store.setItem(storageKey, bytesToBase64(slice));
-        return true;
-      } catch (_) {
-        return false;
-      }
+    async setItem(key, bytes) {
+      await transact("readwrite", (store) => store.put(bytes, key));
     },
-    clear() {
-      if (store) {
-        try { store.removeItem(storageKey); } catch (_) {}
-      }
-      const setLen = wasmExports && (wasmExports.storage_set_len || wasmExports.bloody_wasm_storage_set_len);
-      if (typeof setLen === "function") setLen(0);
+    async removeItem(key) {
+      await transact("readwrite", (store) => store.delete(key));
     },
   };
 }
 
+const STORAGE_EXPORTS = [
+  "storage_prepare_load", "storage_finish_load", "storage_ptr", "storage_len", "storage_dirty_gen", "storage_ack_flush",
+];
+
 /**
- * Fixed-timestep game loop with dt clamping and interpolation alpha.
+ * Persists the Wasm save buffer. The module must export the `platform_wasm.storage_*` functions
+ * named in STORAGE_EXPORTS.
+ *
+ * `storageBackend` has `getItem`, `setItem`, and `removeItem`, and defaults to `localStorage`.
+ * It receives base64 strings, or `Uint8Array` when `storageBackend.binary` is true. Methods may
+ * return promises. Each driver method then returns a promise, and operations run one at a time so
+ * an older write cannot land after a newer one. With a synchronous backend, results and exceptions
+ * are synchronous, which lets a `pagehide` handler finish its flush.
  */
-export function createFixedLoop({ stepHz = 60, maxSteps = 5, onStep, onRender }) {
-  const stepSec = 1 / stepHz;
-  let accumulator = 0;
-  let lastTime = 0;
+export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", storageBackend = null) {
+  for (const name of STORAGE_EXPORTS) {
+    if (typeof wasmExports[name] !== "function") {
+      throw new Error(`Bloody storage: the Wasm module does not export "${name}"`);
+    }
+  }
+
+  let flushedGen = 0;
+  let loadFailed = false;
+  let pending = null;      // settles, and never rejects, after the last started or queued operation
+  let activeFlush = null;  // { gen, promise } of the flush now waiting on the backend
+  let queuedFlush = null;  // promise of the flush waiting for `pending`
+
+  function backend() {
+    if (storageBackend) return storageBackend;
+    if (typeof localStorage === "undefined") throw new Error("Bloody storage: localStorage is unavailable");
+    return localStorage;
+  }
+
+  function serialize(op) {
+    const run = pending ? pending.then(op) : op();
+    if (!isThenable(run)) return run;
+    const settled = run.then(() => {}, () => {}).then(() => { if (pending === settled) pending = null; });
+    pending = settled;
+    return run;
+  }
+
+  function putInWasm(bytes) {
+    const ptr = wasmExports.storage_prepare_load(bytes.length) >>> 0;
+    if (ptr === 0) {
+      throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte save "${storageKey}"`);
+    }
+    // storage_prepare_load may grow memory, so memory.buffer is read only after it returns.
+    new Uint8Array(wasmExports.memory.buffer, ptr, bytes.length).set(bytes);
+    if ((wasmExports.storage_finish_load(bytes.length) >>> 0) !== 1) {
+      throw new Error(`Bloody storage: the Wasm module did not finish loading "${storageKey}"`);
+    }
+    flushedGen = wasmExports.storage_dirty_gen() >>> 0;
+    loadFailed = false;
+    return bytes.length;
+  }
+
+  function finishLoad(raw) {
+    if (raw === null || raw === undefined) {
+      loadFailed = false;
+      return 0;
+    }
+    return putInWasm(typeof raw === "string" ? base64ToBytes(raw) : new Uint8Array(raw));
+  }
+
+  function failLoad(err) {
+    loadFailed = true;
+    throw err;
+  }
+
+  function loadNow() {
+    try {
+      const raw = backend().getItem(storageKey);
+      return isThenable(raw) ? raw.then(finishLoad).catch(failLoad) : finishLoad(raw);
+    } catch (err) {
+      return failLoad(err);
+    }
+  }
+
+  function flushNow() {
+    const gen = wasmExports.storage_dirty_gen() >>> 0;
+    if (loadFailed || gen === 0 || gen === flushedGen) return false;
+    const ptr = wasmExports.storage_ptr() >>> 0;
+    const len = wasmExports.storage_len() >>> 0;
+    const bytes = new Uint8Array(wasmExports.memory.buffer, ptr, len).slice();
+    const store = backend();
+    const ack = () => {
+      wasmExports.storage_ack_flush(gen);
+      flushedGen = gen;
+      return true;
+    };
+    const written = store.setItem(storageKey, store.binary ? bytes : bytesToBase64(bytes));
+    if (!isThenable(written)) return ack();
+    const flight = { gen, promise: null };
+    flight.promise = written.then(ack).finally(() => { if (activeFlush === flight) activeFlush = null; });
+    activeFlush = flight;
+    return flight.promise;
+  }
+
+  return {
+    /**
+     * Copies the stored save into Wasm and returns its byte length, or 0 when none is stored.
+     * Throws when the save cannot be read or Wasm rejects it. `flush` then does nothing until a
+     * later `load` succeeds or `clear` runs, so a new game cannot overwrite the unreadable save.
+     */
+    load() {
+      return serialize(loadNow);
+    },
+    /**
+     * Persists the newest write and returns true, or returns false when nothing is pending.
+     * Throws when the backend fails. The save then stays dirty, so calling `flush` again retries.
+     */
+    flush() {
+      if (!pending) return serialize(flushNow);
+      if (queuedFlush) return queuedFlush;
+      if (activeFlush && activeFlush.gen === (wasmExports.storage_dirty_gen() >>> 0)) return activeFlush.promise;
+      queuedFlush = serialize(() => {
+        queuedFlush = null;
+        return flushNow();
+      });
+      return queuedFlush;
+    },
+    /** Deletes the stored save and empties the Wasm save buffer. */
+    clear() {
+      return serialize(() => {
+        const empty = () => { putInWasm(new Uint8Array(0)); };
+        const removed = backend().removeItem(storageKey);
+        return isThenable(removed) ? removed.then(empty) : empty();
+      });
+    },
+  };
+}
+
+/** Limits a frame delta to `[0, maxDtSec]` seconds. A NaN delta becomes 0. */
+export function clampFrameDt(dtSec, maxDtSec = 0.1) {
+  return dtSec > 0 ? Math.min(dtSec, maxDtSec) : 0;
+}
+
+/**
+ * Calls `onFrame(dtSec, nowMs)` once per animation frame with a clamped delta. The Wasm module turns
+ * the delta into fixed steps with its own clock. The first frame after `start` has a delta of 0.
+ * The loop stops when `onFrame` throws.
+ */
+export function createFrameLoop({ onFrame, maxDtSec = 0.1 }) {
   let running = false;
+  let lastTime = null;
   let rafId = 0;
+
+  function stop() {
+    running = false;
+    cancelAnimationFrame(rafId);
+  }
 
   function frame(now) {
     if (!running) return;
-    if (lastTime === 0) lastTime = now;
-    let dt = (now - lastTime) / 1000;
+    const dtSec = lastTime === null ? 0 : clampFrameDt((now - lastTime) / 1000, maxDtSec);
     lastTime = now;
-    if (dt > 0.1) dt = 0.1;
-    if (dt < 0) dt = 0;
-
-    accumulator += dt;
-    let steps = 0;
-    while (accumulator >= stepSec && steps < maxSteps) {
-      if (onStep) onStep(accumulator / stepSec);
-      accumulator -= stepSec;
-      steps++;
-    }
-    if (accumulator > stepSec * maxSteps) {
-      accumulator = 0;
-    }
-
-    const alpha = Math.max(0, Math.min(1, accumulator / stepSec));
-    if (onRender) onRender(alpha);
     rafId = requestAnimationFrame(frame);
+    try {
+      onFrame(dtSec, now);
+    } catch (err) {
+      stop();
+      throw err;
+    }
   }
 
   return {
     start() {
       if (running) return;
       running = true;
-      lastTime = 0;
+      lastTime = null;
       rafId = requestAnimationFrame(frame);
     },
-    stop() {
-      running = false;
-      cancelAnimationFrame(rafId);
-    },
-    get alpha() {
-      return Math.max(0, Math.min(1, accumulator / stepSec));
+    stop,
+    get running() {
+      return running;
     },
   };
 }

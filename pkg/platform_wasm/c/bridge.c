@@ -22,6 +22,17 @@ void bloody_wasm_slot_set(uint64_t v) {
     g_bloody_wasm_slot = v;
 }
 
+// Holds the `std.hot` box of `platform_wasm.WasmStorageState`. Blood owns the save bytes.
+static uint64_t g_bloody_wasm_storage_slot = 0;
+
+uint64_t bloody_wasm_storage_slot_get(void) {
+    return g_bloody_wasm_storage_slot;
+}
+
+void bloody_wasm_storage_slot_set(uint64_t v) {
+    g_bloody_wasm_storage_slot = v;
+}
+
 uint32_t bloody_wasm_slice_ptr(const uint8_t *ptr, size_t len) {
     (void)len;
     return (uint32_t)(uintptr_t)ptr;
@@ -214,61 +225,6 @@ uint32_t bloody_wasm_canvas_height(void) {
 
 float bloody_wasm_canvas_dpr(void) {
     return g_canvas_dpr;
-}
-
-// ---- Persistent storage slot ----
-
-#define BLOODY_WASM_STORAGE_CAP 4096u
-#define BLOODY_WASM_STORAGE_WORDS (BLOODY_WASM_STORAGE_CAP / 4u)
-
-static uint8_t g_storage_buf[BLOODY_WASM_STORAGE_CAP];
-static uint32_t g_storage_len = 0u;
-static uint32_t g_storage_dirty = 0u;
-
-uint32_t bloody_wasm_storage_ptr(void) {
-    return (uint32_t)(uintptr_t)g_storage_buf;
-}
-
-uint32_t bloody_wasm_storage_cap(void) {
-    return BLOODY_WASM_STORAGE_CAP;
-}
-
-uint32_t bloody_wasm_storage_len(void) {
-    return g_storage_len;
-}
-
-void bloody_wasm_storage_set_len(uint32_t len) {
-    g_storage_len = len > BLOODY_WASM_STORAGE_CAP ? BLOODY_WASM_STORAGE_CAP : len;
-    g_storage_dirty = 0u;
-}
-
-void bloody_wasm_storage_mark_dirty(uint32_t len) {
-    g_storage_len = len > BLOODY_WASM_STORAGE_CAP ? BLOODY_WASM_STORAGE_CAP : len;
-    g_storage_dirty = 1u;
-}
-
-uint32_t bloody_wasm_storage_take_dirty(void) {
-    if (g_storage_dirty == 0u) return 0u;
-    g_storage_dirty = 0u;
-    return g_storage_len;
-}
-
-uint32_t bloody_wasm_storage_read_u32(uint32_t word_idx) {
-    if (word_idx >= BLOODY_WASM_STORAGE_WORDS) return 0u;
-    uint32_t off = word_idx * 4u;
-    return (uint32_t)g_storage_buf[off]
-         | ((uint32_t)g_storage_buf[off + 1u] << 8)
-         | ((uint32_t)g_storage_buf[off + 2u] << 16)
-         | ((uint32_t)g_storage_buf[off + 3u] << 24);
-}
-
-void bloody_wasm_storage_write_u32(uint32_t word_idx, uint32_t val) {
-    if (word_idx >= BLOODY_WASM_STORAGE_WORDS) return;
-    uint32_t off = word_idx * 4u;
-    g_storage_buf[off] = (uint8_t)(val & 0xFFu);
-    g_storage_buf[off + 1u] = (uint8_t)((val >> 8) & 0xFFu);
-    g_storage_buf[off + 2u] = (uint8_t)((val >> 16) & 0xFFu);
-    g_storage_buf[off + 3u] = (uint8_t)((val >> 24) & 0xFFu);
 }
 
 // ---- Cursor style hint ----
