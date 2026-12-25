@@ -1,0 +1,544 @@
+namespace assets;
+
+// IESNA LM-63 photometric parser, angular sampler, and LUT baker ported from Bloodshot
+// `src/scene/ies.blood` (MIT, Copyright (c) 2026 Anomaly) into Bloody's `assets` package.
+
+priv const IES_MAX_ANGLES: u64 = 4096u64
+priv const IES_MAX_LUT_DIM: u32 = 4096u32
+priv const IES_ANGLE_EPS: f32 = 1.0e-3f32
+priv const IES_RAD_TO_DEG: f32 = 180.0f32 / std.f32.PI
+
+@derive(Copy, std.Eq)
+priv enum IesField {
+	TiltGeometry
+	TiltAngleCount
+	TiltTableValue
+	NumLamps
+	LumensPerLamp
+	CandelaMultiplier
+	VerticalCount
+	HorizontalCount
+	PhotometricType
+	UnitsType
+	Width
+	Length
+	Height
+	BallastFactor
+	BallastLampFactor
+	InputWatts
+	VerticalAngle
+	HorizontalAngle
+	CandelaValue
+}
+
+priv fn ies_field_label(field: IesField) -> str {
+	match field {
+		.TiltGeometry => "tilt geometry"
+		.TiltAngleCount => "tilt angle count"
+		.TiltTableValue => "tilt table value"
+		.NumLamps => "number of lamps"
+		.LumensPerLamp => "lumens per lamp"
+		.CandelaMultiplier => "candela multiplier"
+		.VerticalCount => "vertical angle count"
+		.HorizontalCount => "horizontal angle count"
+		.PhotometricType => "photometric type"
+		.UnitsType => "units type"
+		.Width => "width"
+		.Length => "length"
+		.Height => "height"
+		.BallastFactor => "ballast factor"
+		.BallastLampFactor => "ballast-lamp factor"
+		.InputWatts => "input watts"
+		.VerticalAngle => "vertical angle"
+		.HorizontalAngle => "horizontal angle"
+		.CandelaValue => "candela value"
+	}
+}
+
+/// Parsed IESNA LM-63-1995 / LM-63-2002 / ANSI/IES LM-63-2019 photometric distribution.
+///
+/// `candela` is stored in horizontal-major order (`candela[h * vertical_angles.len() + v]`),
+/// already scaled by `candela_multiplier * ballast_factor * ballast_lamp_factor`.
+@derive(ecs.CanonicalEq, std.Show, std.Json)
+pub struct assets.IesProfile {
+	pub num_lamps: f32 = 1.0f32
+	pub lumens_per_lamp: f32 = 0.0f32
+	pub candela_multiplier: f32 = 1.0f32
+	pub photometric_type: u8 = 1u8
+	pub units_type: u8 = 2u8
+	pub width: f32 = 0.0f32
+	pub length: f32 = 0.0f32
+	pub height: f32 = 0.0f32
+	pub ballast_factor: f32 = 1.0f32
+	pub ballast_lamp_factor: f32 = 1.0f32
+	pub input_watts: f32 = 0.0f32
+	pub vertical_angles: Vec<f32> = []
+	pub horizontal_angles: Vec<f32> = []
+	pub candela: Vec<f32> = []
+	pub max_candela: f32 = 0.0f32
+}
+
+priv fn ies_parse_f64(tok: str, field: IesField) -> f64 fails { assets.AssetError } {
+	let label = ies_field_label(field)
+	let v = try {
+		std.num.parse_f64(tok)?
+	} catch {
+		std.Malformed { .. } => fail assets.AssetError.InvalidFormat("IES: invalid ${label} '${tok}'"),
+	}
+	if !std.f64.is_finite(v) {
+		fail assets.AssetError.InvalidFormat("IES: non-finite ${label} '${tok}'")
+	}
+	v
+}
+
+priv fn ies_parse_f32(tok: str, field: IesField) -> f32 fails { assets.AssetError } {
+	let v = ies_parse_f64(tok, field)?.to_f32()
+	if !std.f32.is_finite(v) {
+		let label = ies_field_label(field)
+		fail assets.AssetError.InvalidFormat("IES: ${label} overflows f32 '${tok}'")
+	}
+	v
+}
+
+priv fn ies_parse_i64(tok: str, field: IesField) -> i64 fails { assets.AssetError } {
+	let label = ies_field_label(field)
+	try {
+		std.num.parse_i64(tok)?
+	} catch {
+		std.Malformed { .. } => fail assets.AssetError.InvalidFormat("IES: invalid integer ${label} '${tok}'"),
+		std.Overflow { .. } => fail assets.AssetError.InvalidFormat("IES: integer overflow ${label} '${tok}'"),
+	}
+}
+
+@inline
+priv fn ies_is_sep(b: u8) -> bool {
+	b <= 32u8 || b == 44u8
+}
+
+priv fn ies_need(text: str, raw: [u8], mut pos: u64, field: IesField) -> str fails { assets.AssetError } {
+	let n = raw.len()
+	while pos < n && ies_is_sep(raw[pos]) {
+		pos += 1u64
+	}
+	if pos >= n {
+		let label = ies_field_label(field)
+		fail assets.AssetError.InvalidFormat("IES: unexpected end of data reading ${label}")
+	}
+	let start = pos
+	while pos < n && !ies_is_sep(raw[pos]) {
+		pos += 1u64
+	}
+	text[start..pos]
+}
+
+priv fn ies_bracket(angles: [f32], x: f32) -> (u64, u64, f32) {
+	let n = angles.len()
+	if n <= 1u64 || x <= angles[0] {
+		return (0u64, 0u64, 0.0f32)
+	}
+	if x >= angles[n - 1u64] {
+		return (n - 1u64, n - 1u64, 0.0f32)
+	}
+	let lo = 0u64
+	let hi = n - 1u64
+	while lo + 1u64 < hi {
+		let mid = lo + (hi - lo) / 2u64
+		if angles[mid] <= x {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	let span = angles[hi] - angles[lo]
+	let t = if span > 1.0e-6f32 { (x - angles[lo]) / span } else { 0.0f32 }
+	(lo, hi, t)
+}
+
+@inline
+priv fn ies_wrap_deg360(deg: f32) -> f32 {
+	let phi = deg - std.f32.floor(deg / 360.0f32) * 360.0f32
+	if phi < 0.0f32 || phi >= 360.0f32 { 0.0f32 } else { phi }
+}
+
+priv fn ies_horiz_bracket(h_angles: [f32], phi_deg: f32) -> (u64, u64, f32) {
+	let nh = h_angles.len()
+	if nh <= 1u64 {
+		return (0u64, 0u64, 0.0f32)
+	}
+	let phi = ies_wrap_deg360(phi_deg)
+	let h_first = h_angles[0]
+	let h_last = h_angles[nh - 1u64]
+	if h_first <= IES_ANGLE_EPS && h_last <= 90.0f32 + IES_ANGLE_EPS {
+		let pf = if phi > 180.0f32 { 360.0f32 - phi } else { phi }
+		let pq = if pf > 90.0f32 { 180.0f32 - pf } else { pf }
+		ies_bracket(h_angles, pq)
+	} else if h_first <= IES_ANGLE_EPS && h_last <= 180.0f32 + IES_ANGLE_EPS {
+		let pf = if phi > 180.0f32 { 360.0f32 - phi } else { phi }
+		ies_bracket(h_angles, pf)
+	} else if phi < h_first || phi > h_last {
+		let wrap_span = (h_first + 360.0f32) - h_last
+		let d = if phi > h_last { phi - h_last } else { phi + 360.0f32 - h_last }
+		let t = if wrap_span > 1.0e-6f32 { std.f32.clamp(d / wrap_span, 0.0f32, 1.0f32) } else { 0.0f32 }
+		(nh - 1u64, 0u64, t)
+	} else {
+		ies_bracket(h_angles, phi)
+	}
+}
+
+/// Parses an IESNA LM-63-1995, LM-63-2002, or ANSI/IES LM-63-2019 `.ies` document.
+///
+/// Supports `TILT=NONE` and inline `TILT=INCLUDE`. Rejects missing `TILT=`, external tilt files,
+/// invalid metadata or counts, unsorted or out-of-range angles, negative or non-finite values,
+/// and truncated numeric tables.
+pub fn assets.IesProfile.parse(text: str) -> assets.IesProfile fails { assets.AssetError } {
+	let raw_vec = std.bytes.of_str(text)
+	let raw = raw_vec.view_of()
+	let n = raw.len()
+	let found_tilt = false
+	let tilt_include = false
+	let pos = 0u64
+
+	while pos < n {
+		let ls = pos
+		while pos < n && raw[pos] != 10u8 {
+			pos += 1u64
+		}
+		let le = pos
+		if pos < n {
+			pos += 1u64
+		}
+		let a = ls
+		while a < le && raw[a] <= 32u8 {
+			a += 1u64
+		}
+		let b = le
+		while b > a && raw[b - 1u64] <= 32u8 {
+			b -= 1u64
+		}
+		if b - a >= 5u64
+			&& raw[a] == 84u8
+			&& raw[a + 1u64] == 73u8
+			&& raw[a + 2u64] == 76u8
+			&& raw[a + 3u64] == 84u8
+			&& raw[a + 4u64] == 61u8
+		{
+			found_tilt = true
+			let mode = text[(a + 5u64)..b].trim()
+			if mode == "NONE" {
+				tilt_include = false
+			} else if mode == "INCLUDE" {
+				tilt_include = true
+			} else {
+				fail assets.AssetError.InvalidFormat(
+					"IES: unsupported TILT='${mode}' (only NONE and INCLUDE are supported)",
+				)
+			}
+			break
+		}
+	}
+	if !found_tilt {
+		fail assets.AssetError.InvalidFormat("IES: missing TILT= directive")
+	}
+
+	if tilt_include {
+		let _geom = ies_parse_i64(ies_need(text, raw, mut pos, .TiltGeometry)?, .TiltGeometry)?
+		let n_tilt_i = ies_parse_i64(ies_need(text, raw, mut pos, .TiltAngleCount)?, .TiltAngleCount)?
+		if n_tilt_i < 0i64 || n_tilt_i.to_u64() > IES_MAX_ANGLES {
+			fail assets.AssetError.InvalidFormat("IES: invalid tilt angle count ${n_tilt_i}")
+		}
+		let skip = n_tilt_i.to_u64() * 2u64
+		for _ in 0u64..skip {
+			let _ = ies_parse_f64(ies_need(text, raw, mut pos, .TiltTableValue)?, .TiltTableValue)?
+		}
+	}
+
+	let num_lamps = ies_parse_f64(ies_need(text, raw, mut pos, .NumLamps)?, .NumLamps)?
+	if num_lamps <= 0.0 {
+		fail assets.AssetError.InvalidFormat("IES: number of lamps must be positive")
+	}
+	let lumens_per_lamp = ies_parse_f64(ies_need(text, raw, mut pos, .LumensPerLamp)?, .LumensPerLamp)?
+	if lumens_per_lamp < 0.0 && lumens_per_lamp != -1.0 {
+		fail assets.AssetError.InvalidFormat("IES: invalid lumens per lamp ${lumens_per_lamp}")
+	}
+	let cd_mult = ies_parse_f64(ies_need(text, raw, mut pos, .CandelaMultiplier)?, .CandelaMultiplier)?
+	if cd_mult < 0.0 {
+		fail assets.AssetError.InvalidFormat("IES: negative candela multiplier")
+	}
+	let nv_i = ies_parse_i64(ies_need(text, raw, mut pos, .VerticalCount)?, .VerticalCount)?
+	let nh_i = ies_parse_i64(ies_need(text, raw, mut pos, .HorizontalCount)?, .HorizontalCount)?
+	if nv_i <= 0i64 || nv_i.to_u64() > IES_MAX_ANGLES {
+		fail assets.AssetError.InvalidFormat("IES: invalid vertical angle count ${nv_i}")
+	}
+	if nh_i <= 0i64 || nh_i.to_u64() > IES_MAX_ANGLES {
+		fail assets.AssetError.InvalidFormat("IES: invalid horizontal angle count ${nh_i}")
+	}
+	let photo_type = ies_parse_i64(ies_need(text, raw, mut pos, .PhotometricType)?, .PhotometricType)?
+	if photo_type < 1i64 || photo_type > 3i64 {
+		fail assets.AssetError.InvalidFormat("IES: invalid photometric type ${photo_type}")
+	}
+	let units_type = ies_parse_i64(ies_need(text, raw, mut pos, .UnitsType)?, .UnitsType)?
+	if units_type != 1i64 && units_type != 2i64 {
+		fail assets.AssetError.InvalidFormat("IES: invalid units type ${units_type}")
+	}
+	let width = ies_parse_f32(ies_need(text, raw, mut pos, .Width)?, .Width)?
+	let length = ies_parse_f32(ies_need(text, raw, mut pos, .Length)?, .Length)?
+	let height = ies_parse_f32(ies_need(text, raw, mut pos, .Height)?, .Height)?
+	let ballast = ies_parse_f64(ies_need(text, raw, mut pos, .BallastFactor)?, .BallastFactor)?
+	let blpf = ies_parse_f64(ies_need(text, raw, mut pos, .BallastLampFactor)?, .BallastLampFactor)?
+	let watts = ies_parse_f64(ies_need(text, raw, mut pos, .InputWatts)?, .InputWatts)?
+	if ballast < 0.0 || blpf < 0.0 || watts < 0.0 {
+		fail assets.AssetError.InvalidFormat("IES: negative ballast factor or input watts")
+	}
+	let scale = cd_mult * ballast * blpf
+	if !std.f64.is_finite(scale) {
+		fail assets.AssetError.InvalidFormat("IES: candela scale overflow")
+	}
+
+	let nv = nv_i.to_u64()
+	let nh = nh_i.to_u64()
+	let vertical = Vec.with_capacity<f32>(nv)
+	for i in 0u64..nv {
+		let a = ies_parse_f32(ies_need(text, raw, mut pos, .VerticalAngle)?, .VerticalAngle)?
+		if a < 0.0f32 || a > 180.0f32 {
+			fail assets.AssetError.InvalidFormat("IES: vertical angle ${a} outside 0..180")
+		}
+		if i > 0u64 && a < vertical[i - 1u64] {
+			fail assets.AssetError.InvalidFormat("IES: vertical angles must be non-decreasing")
+		}
+		vertical.push(a)
+	}
+	let horizontal = Vec.with_capacity<f32>(nh)
+	for i in 0u64..nh {
+		let a = ies_parse_f32(ies_need(text, raw, mut pos, .HorizontalAngle)?, .HorizontalAngle)?
+		if a < 0.0f32 || a > 360.0f32 {
+			fail assets.AssetError.InvalidFormat("IES: horizontal angle ${a} outside 0..360")
+		}
+		if i > 0u64 && a < horizontal[i - 1u64] {
+			fail assets.AssetError.InvalidFormat("IES: horizontal angles must be non-decreasing")
+		}
+		horizontal.push(a)
+	}
+
+	let total = nh * nv
+	let candela = Vec.with_capacity<f32>(total)
+	let max_cd = 0.0f32
+	for _ in 0u64..total {
+		let raw_cd = ies_parse_f64(ies_need(text, raw, mut pos, .CandelaValue)?, .CandelaValue)?
+		if raw_cd < 0.0 {
+			fail assets.AssetError.InvalidFormat("IES: negative candela value")
+		}
+		let scaled = (raw_cd * scale).to_f32()
+		if !std.f32.is_finite(scaled) {
+			fail assets.AssetError.InvalidFormat("IES: scaled candela overflow")
+		}
+		if scaled > max_cd {
+			max_cd = scaled
+		}
+		candela.push(scaled)
+	}
+
+	assets.IesProfile {
+		num_lamps: num_lamps.to_f32(),
+		lumens_per_lamp: lumens_per_lamp.to_f32(),
+		candela_multiplier: cd_mult.to_f32(),
+		photometric_type: photo_type.to_u8(),
+		units_type: units_type.to_u8(),
+		width: width,
+		length: length,
+		height: height,
+		ballast_factor: ballast.to_f32(),
+		ballast_lamp_factor: blpf.to_f32(),
+		input_watts: watts.to_f32(),
+		vertical_angles: move vertical,
+		horizontal_angles: move horizontal,
+		candela: move candela,
+		max_candela: max_cd,
+	}
+}
+
+/// Evaluates scaled candela (cd) at polar angle `vertical_deg` (`0` = nadir, `180` = zenith)
+/// and azimuth `horizontal_deg` using bilinear interpolation across all four LM-63 horizontal
+/// symmetry cases (axial, quadrant `0..90`, bilateral `0..180`, and full asymmetric `0..360`).
+///
+/// Returns `0.0` outside the tabulated vertical range or on non-finite input.
+pub fn assets.IesProfile.sample_candela(
+	p: assets.IesProfile,
+	vertical_deg: f32,
+	horizontal_deg: f32,
+) -> f32 {
+	let nv = p.vertical_angles.len()
+	let nh = p.horizontal_angles.len()
+	if nv == 0u64 || nh == 0u64 || p.candela.len() < nv * nh {
+		return 0.0f32
+	}
+	if !std.f32.is_finite(vertical_deg) || !std.f32.is_finite(horizontal_deg) {
+		return 0.0f32
+	}
+	let v_first = p.vertical_angles[0]
+	let v_last = p.vertical_angles[nv - 1u64]
+	if vertical_deg < v_first - IES_ANGLE_EPS || vertical_deg > v_last + IES_ANGLE_EPS {
+		return 0.0f32
+	}
+	let vc = std.f32.clamp(vertical_deg, v_first, v_last)
+	let (v0, v1, tv) = ies_bracket(p.vertical_angles.view_of(), vc)
+	let (h0, h1, th) = ies_horiz_bracket(p.horizontal_angles.view_of(), horizontal_deg)
+
+	let c00 = p.candela[h0 * nv + v0]
+	let c01 = p.candela[h0 * nv + v1]
+	let c10 = p.candela[h1 * nv + v0]
+	let c11 = p.candela[h1 * nv + v1]
+	let c0 = c00 + (c01 - c00) * tv
+	let c1 = c10 + (c11 - c10) * tv
+	c0 + (c1 - c0) * th
+}
+
+/// Evaluates peak-normalized attenuation in `[0, 1]` from cosine of the polar angle
+/// (`cos_theta = 1` at nadir, `-1` at zenith) and `azimuth_rad` in radians.
+pub fn assets.IesProfile.sample_normalized(
+	p: assets.IesProfile,
+	cos_theta: f32,
+	azimuth_rad: f32,
+) -> f32 {
+	if !std.f32.is_finite(cos_theta) || !std.f32.is_finite(azimuth_rad) || !(p.max_candela > 0.0f32) {
+		return 0.0f32
+	}
+	let c = std.f32.clamp(cos_theta, -1.0f32, 1.0f32)
+	let vertical_deg = std.f32.acos(c) * IES_RAD_TO_DEG
+	let horizontal_deg = azimuth_rad * IES_RAD_TO_DEG
+	let cd = p.sample_candela(vertical_deg, horizontal_deg)
+	std.f32.clamp(cd / p.max_candela, 0.0f32, 1.0f32)
+}
+
+@inline
+priv fn ies_norm_to_u8(v: f32) -> u8 {
+	let clamped = std.f32.clamp(v, 0.0f32, 1.0f32)
+	std.f32.round(clamped * 255.0f32).to_u8()
+}
+
+/// Bakes a normalized 2D RGBA8 equirectangular attenuation lookup texture (`R = G = B = attenuation`,
+/// `A = 255`) ready for GPU spot-light sampling.
+///
+/// Row `y = 0` maps to nadir (`theta = 0 deg`), row `y = height - 1` maps to zenith (`theta = 180 deg`),
+/// and column `x` spans azimuth `[0, 360)` degrees (sampling `0 deg` when `width == 1`).
+pub fn assets.IesProfile.bake_angular_lut(
+	p: assets.IesProfile,
+	width: u32,
+	height: u32,
+) -> assets.TextureData fails { assets.AssetError } {
+	if width == 0u32 || height == 0u32 || width > IES_MAX_LUT_DIM || height > IES_MAX_LUT_DIM {
+		fail assets.AssetError.InvalidFormat("IES: invalid LUT dimensions ${width}x${height}")
+	}
+	let wu = width.to_u64()
+	let hu = height.to_u64()
+	let rgba = Vec.with_capacity<u8>(wu * hu * 4u64)
+	let nv = p.vertical_angles.len()
+	let nh = p.horizontal_angles.len()
+	let valid = nv > 0u64 && nh > 0u64 && p.candela.len() >= nv * nh && p.max_candela > 0.0f32
+	let inv_max = if valid { 1.0f32 / p.max_candela } else { 0.0f32 }
+
+	let col_b0 = Vec.with_capacity<u64>(if valid { wu } else { 0u64 })
+	let col_b1 = Vec.with_capacity<u64>(if valid { wu } else { 0u64 })
+	let col_th = Vec.with_capacity<f32>(if valid { wu } else { 0u64 })
+	if valid {
+		let h_angles = p.horizontal_angles.view_of()
+		for x in 0u64..wu {
+			let phi_deg = if width == 1u32 {
+				0.0f32
+			} else {
+				((x.to_f32() + 0.5f32) / width.to_f32()) * 360.0f32
+			}
+			let (h0, h1, th) = ies_horiz_bracket(h_angles, phi_deg)
+			col_b0.push(h0 * nv)
+			col_b1.push(h1 * nv)
+			col_th.push(th)
+		}
+	}
+
+	let v_angles = p.vertical_angles.view_of()
+	let candela = p.candela.view_of()
+	let v_first = if valid { v_angles[0] } else { 0.0f32 }
+	let v_last = if valid { v_angles[nv - 1u64] } else { -1.0f32 }
+
+	for y in 0u64..hu {
+		let theta_deg = ((y.to_f32() + 0.5f32) / height.to_f32()) * 180.0f32
+		if !valid || theta_deg < v_first - IES_ANGLE_EPS || theta_deg > v_last + IES_ANGLE_EPS {
+			for _ in 0u64..wu {
+				rgba.push(0u8)
+				rgba.push(0u8)
+				rgba.push(0u8)
+				rgba.push(255u8)
+			}
+			continue
+		}
+		let (v0, v1, tv) = ies_bracket(v_angles, std.f32.clamp(theta_deg, v_first, v_last))
+		if nh == 1u64 {
+			let c = candela[v0] + (candela[v1] - candela[v0]) * tv
+			let q = ies_norm_to_u8(c * inv_max)
+			for _ in 0u64..wu {
+				rgba.push(q)
+				rgba.push(q)
+				rgba.push(q)
+				rgba.push(255u8)
+			}
+			continue
+		}
+		for x in 0u64..wu {
+			let b0 = col_b0[x]
+			let b1 = col_b1[x]
+			let c00 = candela[b0 + v0]
+			let c01 = candela[b0 + v1]
+			let c10 = candela[b1 + v0]
+			let c11 = candela[b1 + v1]
+			let c0 = c00 + (c01 - c00) * tv
+			let c1 = c10 + (c11 - c10) * tv
+			let q = ies_norm_to_u8((c0 + (c1 - c0) * col_th[x]) * inv_max)
+			rgba.push(q)
+			rgba.push(q)
+			rgba.push(q)
+			rgba.push(255u8)
+		}
+	}
+
+	assets.TextureData {
+		width: width,
+		height: height,
+		rgba: move rgba,
+	}
+}
+
+/// Bakes a normalized 1D R8 polar attenuation lookup table (`samples` bytes, `0..=255`) from nadir
+/// (`theta = 0 deg`) to zenith (`theta = 180 deg`). Multi-azimuth profiles are averaged uniformly
+/// over azimuth.
+pub fn assets.IesProfile.bake_polar_lut_r8(
+	p: assets.IesProfile,
+	samples: u32,
+) -> Vec<u8> fails { assets.AssetError } {
+	if samples == 0u32 || samples > IES_MAX_LUT_DIM {
+		fail assets.AssetError.InvalidFormat("IES: invalid 1D LUT sample count ${samples}")
+	}
+	let n = samples.to_u64()
+	let out = Vec.with_capacity<u8>(n)
+	if !(p.max_candela > 0.0f32) || p.vertical_angles.is_empty() || p.horizontal_angles.is_empty() {
+		for _ in 0u64..n {
+			out.push(0u8)
+		}
+		return out
+	}
+	let inv_max = 1.0f32 / p.max_candela
+	let nh = p.horizontal_angles.len()
+	for i in 0u64..n {
+		let theta_deg = ((i.to_f32() + 0.5f32) / samples.to_f32()) * 180.0f32
+		let cd = if nh == 1u64 {
+			p.sample_candela(theta_deg, 0.0f32)
+		} else {
+			let sum = 0.0f32
+			let az_steps = 36u64
+			for a in 0u64..az_steps {
+				sum += p.sample_candela(theta_deg, a.to_f32() * 10.0f32)
+			}
+			sum / az_steps.to_f32()
+		}
+		out.push(ies_norm_to_u8(cd * inv_max))
+	}
+	out
+}

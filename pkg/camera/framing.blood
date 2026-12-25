@@ -1,0 +1,338 @@
+namespace camera;
+
+// Camera framing math ported from Bloodshot `src/scene/camera/crane3d.blood` (MIT, Copyright (c) 2026 Anomaly),
+// adapted to Bloody's 64-bit `spatial.WorldPos`, `spatial.Quat`, `camera.VirtualCamera`, and `motion.Ease`.
+
+priv const FRAMING_MIN_HEIGHT: f64 = 1.0e-6
+priv const FRAMING_MAX_HEIGHT: f64 = 1.0e12
+priv const FRAMING_MIN_FOV_Y: f32 = 0.05f32
+priv const FRAMING_MAX_FOV_Y: f32 = 3.09f32
+priv const FRAMING_DEFAULT_FOV_Y: f32 = 0.9f32
+priv const FRAMING_MAX_TILT_RAD: f32 = 1.5697963f32
+priv const FRAMING_MAX_NEAR: f32 = 1.0e15f32
+priv const FRAMING_MAX_FAR: f32 = 1.0e18f32
+
+/// Visible-height camera framing specification in 64-bit world coordinates.
+///
+/// Angles are unwrapped radians. Positive `tilt_rad` elevates the camera so it looks down at `aim`;
+/// at `yaw_rad = 0` and `tilt_rad = 0`, the camera sits on `+Z` facing `aim` along `-Z`.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct camera.CameraFrameSpec {
+	pub aim: spatial.WorldPos = spatial.WorldPos { x: 0.0, y: 0.0, z: 0.0 }
+	pub framed_height: f64 = 4.0
+	pub yaw_rad: f32 = 0.0f32
+	pub tilt_rad: f32 = 0.0f32
+	pub fov_y_rad: f32 = 0.9f32
+	pub near: f32 = 0.1f32
+	pub far: f32 = 500.0f32
+}
+
+/// Exact camera pose solved from a `CameraFrameSpec`, preserving 64-bit `WorldPos` precision.
+@derive(Copy, ecs.CanonicalEq, std.Show)
+pub struct camera.CameraFramePose {
+	pub eye: spatial.WorldPos
+	pub target: spatial.WorldPos
+	pub rotation: spatial.Quat
+	pub up: spatial.Vec3
+	pub distance: f64
+	pub virtual_camera: camera.VirtualCamera
+	pub camera_3d: render.Camera3D
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn framing_clamp_pos_f64(v: f64) -> f64 {
+	if !std.f64.is_finite(v) || !(v > FRAMING_MIN_HEIGHT) {
+		FRAMING_MIN_HEIGHT
+	} else if v > FRAMING_MAX_HEIGHT {
+		FRAMING_MAX_HEIGHT
+	} else {
+		v
+	}
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn framing_clamp_fov(fov_y_rad: f32) -> f32 {
+	if !std.f32.is_finite(fov_y_rad) {
+		FRAMING_DEFAULT_FOV_Y
+	} else {
+		std.f32.clamp(fov_y_rad, FRAMING_MIN_FOV_Y, FRAMING_MAX_FOV_Y)
+	}
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn framing_clamp_tilt(tilt_rad: f32) -> f32 {
+	if !std.f32.is_finite(tilt_rad) {
+		0.0f32
+	} else {
+		std.f32.clamp(tilt_rad, -FRAMING_MAX_TILT_RAD, FRAMING_MAX_TILT_RAD)
+	}
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn framing_sanitize_yaw(yaw_rad: f32) -> f32 {
+	if std.f32.is_finite(yaw_rad) { yaw_rad } else { 0.0f32 }
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn framing_sanitize_aim(aim: spatial.WorldPos) -> spatial.WorldPos {
+	if std.f64.is_finite(aim.x) && std.f64.is_finite(aim.y) && std.f64.is_finite(aim.z) {
+		aim
+	} else {
+		spatial.WorldPos.new(0.0, 0.0, 0.0)
+	}
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn framing_clamp_near_far(near_z: f32, far_z: f32) -> (f32, f32) {
+	let n = if std.f32.is_finite(near_z) && near_z > 0.0001f32 {
+		std.f32.min(near_z, FRAMING_MAX_NEAR)
+	} else {
+		0.1f32
+	}
+	let min_far = std.f32.max(n + 0.1f32, n * 1.001f32)
+	let default_far = std.f32.min(std.f32.max(n + 100.0f32, n * 10.0f32), FRAMING_MAX_FAR)
+	let f = if std.f32.is_finite(far_z) && far_z >= min_far {
+		std.f32.min(far_z, FRAMING_MAX_FAR)
+	} else {
+		default_far
+	}
+	(n, f)
+}
+
+@inline
+@budget(max_heap_allocs: 0)
+priv fn framing_sanitize_spec(spec: camera.CameraFrameSpec) -> camera.CameraFrameSpec {
+	let (n, f) = framing_clamp_near_far(spec.near, spec.far)
+	camera.CameraFrameSpec {
+		aim: framing_sanitize_aim(spec.aim),
+		framed_height: framing_clamp_pos_f64(spec.framed_height),
+		yaw_rad: framing_sanitize_yaw(spec.yaw_rad),
+		tilt_rad: framing_clamp_tilt(spec.tilt_rad),
+		fov_y_rad: framing_clamp_fov(spec.fov_y_rad),
+		near: n,
+		far: f,
+	}
+}
+
+/// Computes the camera distance from `aim` required for a vertical frustum with `fov_y_rad`
+/// to span `framed_height` world units on the aim plane.
+@budget(max_heap_allocs: 0)
+pub fn camera.distance_for_height(framed_height: f64, fov_y_rad: f32) -> f64 {
+	let h = framing_clamp_pos_f64(framed_height)
+	let fov = framing_clamp_fov(fov_y_rad)
+	let half = fov.to_f64() * 0.5
+	let tan_half = std.f64.sin(half) / std.f64.cos(half)
+	h / (2.0 * tan_half)
+}
+
+/// Computes the vertical field of view in radians required to span `framed_height` world units
+/// on a plane at `distance` from the camera eye.
+@budget(max_heap_allocs: 0)
+pub fn camera.fov_for_height(framed_height: f64, distance: f64) -> f32 {
+	let h = framing_clamp_pos_f64(framed_height)
+	let d = framing_clamp_pos_f64(distance)
+	let raw = (2.0 * std.f64.atan2(0.5 * h, d)).to_f32()
+	framing_clamp_fov(raw)
+}
+
+/// Integral of a cosine-ramped velocity profile over `[start, end]`.
+///
+/// Accelerates smoothly over `ramp`, coasts at constant velocity in the middle, and decelerates
+/// to rest with zero acceleration at `end`.
+@budget(max_heap_allocs: 0)
+pub fn camera.crane_travel(t: f32, start: f32, end: f32, ramp: f32) -> f32 {
+	if !std.f32.is_finite(start) || !std.f32.is_finite(end) {
+		return 0.0f32
+	}
+	if !std.f32.is_finite(t) {
+		return if t == std.f32.INFINITY { 1.0f32 } else { 0.0f32 }
+	}
+	if end <= start {
+		return if t >= end { 1.0f32 } else { 0.0f32 }
+	}
+	if t <= start {
+		return 0.0f32
+	}
+	if t >= end {
+		return 1.0f32
+	}
+	let d = end.to_f64() - start.to_f64()
+	let x = t.to_f64() - start.to_f64()
+	if !std.f32.is_finite(ramp) || ramp <= 0.0f32 {
+		return std.f64.clamp(x / d, 0.0, 1.0).to_f32()
+	}
+	let r = std.f64.min(ramp.to_f64(), 0.5 * d)
+	if r <= 0.0 {
+		return std.f64.clamp(x / d, 0.0, 1.0).to_f32()
+	}
+	let near = std.f64.min(x, d - x)
+	let area = if near < r {
+		0.5 * (near - (r / std.f64.PI) * std.f64.sin(near * std.f64.PI / r))
+	} else {
+		near - 0.5 * r
+	}
+	let norm = area / (d - r)
+	let out = if x < 0.5 * d { norm } else { 1.0 - norm }
+	std.f64.clamp(out, 0.0, 1.0).to_f32()
+}
+
+/// Evaluates normalized travel progress over `[start, end]` through an upstream `motion.Ease` curve.
+@budget(max_heap_allocs: 0)
+pub fn camera.crane_travel_eased(t: f32, start: f32, end: f32, ease: camera.BlendEase) -> f32 {
+	if !std.f32.is_finite(start) || !std.f32.is_finite(end) {
+		return 0.0f32
+	}
+	if !std.f32.is_finite(t) {
+		return if t == std.f32.INFINITY { 1.0f32 } else { 0.0f32 }
+	}
+	if end <= start {
+		return if t >= end { 1.0f32 } else { 0.0f32 }
+	}
+	if t <= start {
+		return 0.0f32
+	}
+	if t >= end {
+		return 1.0f32
+	}
+	let u = ((t.to_f64() - start.to_f64()) / (end.to_f64() - start.to_f64())).to_f32()
+	motion.ease_at(ease.to_motion(), std.f32.clamp(u, 0.0f32, 1.0f32))
+}
+
+/// Solves the exact 64-bit eye position, unit quaternion orientation, camera-relative `render.Camera3D`,
+/// and `camera.VirtualCamera` target for `spec`.
+///
+/// Tilt angles are clamped strictly inside `(-pi/2, +pi/2)` so the horizontal heading remains
+/// well-defined and the camera frame stays orthonormal near both poles.
+@budget(max_heap_allocs: 0)
+pub fn camera.CameraFrameSpec.solve_pose(spec: camera.CameraFrameSpec) -> camera.CameraFramePose {
+	let s = framing_sanitize_spec(spec)
+	let dist = camera.distance_for_height(s.framed_height, s.fov_y_rad)
+	let yaw64 = s.yaw_rad.to_f64()
+	let tilt64 = s.tilt_rad.to_f64()
+	let ct = std.f64.cos(tilt64)
+	let st = std.f64.sin(tilt64)
+	let cy = std.f64.cos(yaw64)
+	let sy = std.f64.sin(yaw64)
+
+	let arm_x = dist * ct * sy
+	let arm_y = dist * st
+	let arm_z = dist * ct * cy
+	let eye = spatial.WorldPos.new(s.aim.x + arm_x, s.aim.y + arm_y, s.aim.z + arm_z)
+	let up = spatial.Vec3.new((-st * sy).to_f32(), ct.to_f32(), (-st * cy).to_f32()).normalize()
+	let rotation = spatial.Quat.from_euler(s.yaw_rad, -s.tilt_rad, 0.0f32)
+
+	let vcam = camera.VirtualCamera {
+		priority: 0i32,
+		active: true,
+		px: eye.x,
+		py: eye.y,
+		pz: eye.z,
+		target_x: s.aim.x,
+		target_y: s.aim.y,
+		target_z: s.aim.z,
+		offset_x: 0.0f32,
+		offset_y: 0.0f32,
+		offset_z: 0.0f32,
+		damping: 0.0f32,
+		fov_y: s.fov_y_rad,
+		near_z: s.near,
+		far_z: s.far,
+	}
+
+	let cam3d = render.Camera3D {
+		origin: s.aim,
+		eye: spatial.Vec3.new(arm_x.to_f32(), arm_y.to_f32(), arm_z.to_f32()),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: up,
+		fov_y_rad: s.fov_y_rad,
+		z_near: s.near,
+		z_far: s.far,
+	}
+
+	camera.CameraFramePose {
+		eye: eye,
+		target: s.aim,
+		rotation: rotation,
+		up: up,
+		distance: dist,
+		virtual_camera: vcam,
+		camera_3d: cam3d,
+	}
+}
+
+/// Converts a `CameraFrameSpec` directly into a `VirtualCamera` with the requested priority.
+@budget(max_heap_allocs: 0)
+pub fn camera.CameraFrameSpec.to_virtual_camera(spec: camera.CameraFrameSpec, priority: i32) -> camera.VirtualCamera {
+	let pose = spec.solve_pose()
+	camera.VirtualCamera { priority: priority, ..pose.virtual_camera }
+}
+
+/// Interpolates from `a` to `b` at progress `u` in `[0, 1]` with constant magnification ratio.
+///
+/// `framed_height` interpolates exponentially (`h0 * (h1 / h0)^u`). `aim` trucks proportionally
+/// to height change so off-axis details on the aim plane stay at a fixed screen position during a push.
+@budget(max_heap_allocs: 0)
+pub fn camera.CameraFrameSpec.ride(
+	a: camera.CameraFrameSpec,
+	b: camera.CameraFrameSpec,
+	u: f32,
+) -> camera.CameraFrameSpec {
+	let sa = framing_sanitize_spec(a)
+	if !(u > 0.0f32) {
+		return sa
+	}
+	let sb = framing_sanitize_spec(b)
+	if u >= 1.0f32 {
+		return sb
+	}
+	let uf = u.to_f64()
+	let ah = sa.framed_height
+	let bh = sb.framed_height
+	let height = framing_clamp_pos_f64(ah * std.f64.pow(bh / ah, uf))
+	let dh = bh - ah
+	let track = if std.f64.abs(dh) < 0.001 * ah { uf } else { (height - ah) / dh }
+	let aim = spatial.WorldPos.new(
+		sa.aim.x + (sb.aim.x - sa.aim.x) * track,
+		sa.aim.y + (sb.aim.y - sa.aim.y) * track,
+		sa.aim.z + (sb.aim.z - sa.aim.z) * track,
+	)
+	let yaw = sa.yaw_rad + (sb.yaw_rad - sa.yaw_rad) * u
+	let tilt = framing_clamp_tilt(sa.tilt_rad + (sb.tilt_rad - sa.tilt_rad) * u)
+	let fov = framing_clamp_fov(sa.fov_y_rad + (sb.fov_y_rad - sa.fov_y_rad) * u)
+	let raw_near = (sa.near.to_f64() + (sb.near.to_f64() - sa.near.to_f64()) * uf).to_f32()
+	let raw_far = (sa.far.to_f64() + (sb.far.to_f64() - sa.far.to_f64()) * uf).to_f32()
+	let (near_z, far_z) = framing_clamp_near_far(raw_near, raw_far)
+	camera.CameraFrameSpec {
+		aim: aim,
+		framed_height: height,
+		yaw_rad: yaw,
+		tilt_rad: tilt,
+		fov_y_rad: fov,
+		near: near_z,
+		far: far_z,
+	}
+}
+
+/// Rides from `a` to `b` using an upstream `motion.Ease` curve evaluated at `u` in `[0, 1]`.
+@budget(max_heap_allocs: 0)
+pub fn camera.CameraFrameSpec.ride_eased(
+	a: camera.CameraFrameSpec,
+	b: camera.CameraFrameSpec,
+	u: f32,
+	ease: camera.BlendEase,
+) -> camera.CameraFrameSpec {
+	if !(u > 0.0f32) {
+		return framing_sanitize_spec(a)
+	}
+	if u >= 1.0f32 {
+		return framing_sanitize_spec(b)
+	}
+	let w = std.f32.clamp(motion.ease_at(ease.to_motion(), u), 0.0f32, 1.0f32)
+	a.ride(b, w)
+}
