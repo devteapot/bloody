@@ -593,6 +593,12 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 	if handled > 0u64 || had_evs || pending_steps > 0u64 {
 		let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
 		sync_app_studio(mut srv, app, lp, post_q)
+		let post_served = srv.requests_served
+		note_host_events(mut srv, app)
+		if answer_events(mut srv) {
+			handled += srv.requests_served - post_served
+			pending_out_bytes = finish_poll(mut srv)
+		}
 	}
 	(handled, pending_out_bytes)
 }
@@ -736,29 +742,51 @@ priv fn flush_requests(mut cli: agent_native.RpcClient) needs { std.sys.Net } {
 	cli.send_buf.consume(at)
 }
 
-/// Takes the next response. The server answers the requests of one connection in their order.
-/// It returns `.None` while no complete response has arrived, and when the connection is lost, which sets `broken`.
-pub fn agent_native.RpcClient.take_response(mut cli: agent_native.RpcClient) -> Option<agent.RpcResponse> needs { std.sys.Net } {
+priv enum agent_native.ClientResponseStep {
+	NeedMore
+	Response(agent.RpcResponse)
+	Broken
+}
+
+priv fn take_buffered_response(mut cli: agent_native.RpcClient, max_resp: u64) -> ClientResponseStep {
+	let len = cli.recv_buf.len()
+	let nl = std.bytes.find_byte(cli.recv_buf, cli.scan_from, len, '\n')
+	if nl < len {
+		if nl >= max_resp {
+			break_connection(mut cli)
+			return ClientResponseStep.Broken
+		}
+		let parsed: Option<agent.RpcResponse> = try {
+			.Some(std.json.decode<agent.RpcResponse>(std.bytes.to_str(cli.recv_buf.view_range(0u64, nl))?)?)
+		} catch {
+			std.Malformed { .. } => .None,
+			std.json.Bad { .. } => .None,
+		}
+		cli.recv_buf.consume(nl + 1u64)
+		cli.scan_from = 0u64
+		return match parsed {
+			.Some(resp) => ClientResponseStep.Response(resp),
+			.None => {
+				break_connection(mut cli)
+				ClientResponseStep.Broken
+			}
+		}
+	}
+	cli.scan_from = len
+	if len >= max_resp {
+		break_connection(mut cli)
+		return ClientResponseStep.Broken
+	}
+	ClientResponseStep.NeedMore
+}
+
+priv fn take_response_with_limit(mut cli: agent_native.RpcClient, max_resp: u64) -> Option<agent.RpcResponse> needs { std.sys.Net } {
 	flush_requests(mut cli)
 	while !cli.broken {
-		let len = cli.recv_buf.len()
-		let nl = std.bytes.find_byte(cli.recv_buf, cli.scan_from, len, '\n')
-		if nl < len {
-			let parsed: Option<agent.RpcResponse> = try {
-				.Some(std.json.decode<agent.RpcResponse>(std.bytes.to_str(cli.recv_buf.view_range(0u64, nl))?)?)
-			} catch {
-				std.Malformed { .. } => .None,
-				std.json.Bad { .. } => .None,
-			}
-			cli.recv_buf.consume(nl + 1u64)
-			cli.scan_from = 0u64
-			if parsed.is_none() { break_connection(mut cli) }
-			return parsed
-		}
-		cli.scan_from = len
-		if len >= RPC_CLIENT_MAX_RESP {
-			break_connection(mut cli)
-			return .None
+		match take_buffered_response(mut cli, max_resp) {
+			ClientResponseStep.Response(resp) => return .Some(resp),
+			ClientResponseStep.Broken => return .None,
+			ClientResponseStep.NeedMore => {}
 		}
 		let arrived: i64 = try {
 			let n = std.sys.Net.recv_upto(cli.fd, mut cli.recv_buf, RPC_CLIENT_READ_CHUNK)?
@@ -774,6 +802,12 @@ pub fn agent_native.RpcClient.take_response(mut cli: agent_native.RpcClient) -> 
 		if arrived < 0i64 { break_connection(mut cli) }
 	}
 	.None
+}
+
+/// Takes the next response. The server answers the requests of one connection in their order.
+/// It returns `.None` while no complete response has arrived, and when the connection is lost, which sets `broken`.
+pub fn agent_native.RpcClient.take_response(mut cli: agent_native.RpcClient) -> Option<agent.RpcResponse> needs { std.sys.Net } {
+	take_response_with_limit(mut cli, RPC_CLIENT_MAX_RESP)
 }
 
 /// Sends a request and waits for its response. It returns `.None` if the connection is lost.
@@ -1317,5 +1351,150 @@ test "since_seq_unchanged" {
 		let vf5 = std.json.decode<agent.ViewportFrameResult>(r5.result_json)?
 		assert(vf5.has_frame && !vf5.unchanged && vf5.seq == 2u64 && !vf5.data_b64.is_empty())
 		assert(std.enc.base64_decode_vec(vf5.data_b64, std.enc.Base64.Standard)? == png2)
+	}
+}
+
+priv fn make_padded_ok_response(id: u64, target_len: u64) -> str {
+	let base = agent.ok_response(id, "{}")
+	let pad = if target_len > base.len() { target_len - base.len() } else { 0u64 }
+	"${base}${" ".repeat(pad)}"
+}
+
+priv fn wait_accept(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError } {
+	for _ in 0u32..4096u32 {
+		let accepted: Option<std.os.Fd> = try {
+			.Some(std.sys.Net.accept_nonblocking(listener)?)
+		} catch {
+			err => if is_would_block(err) { .None } else { fail err },
+		}
+		match move accepted {
+			.Some(fd) => return move fd,
+			.None => {}
+		}
+	}
+	assert(false)
+	std.sys.Net.accept_nonblocking(listener)?
+}
+
+test "RpcClient enforces response cap before decoding regardless of chunking" {
+	provide { std.sys.Net.Live } {
+		let max_resp: u64 = 128u64
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+		defer std.sys.Net.close_quiet(move listener)
+		std.sys.Net.set_nonblocking(listener, true)?
+		let port = std.sys.Net.local_port(listener)?
+
+		// Single-chunk oversized valid JSON line (nl == max_resp) is rejected before decoding.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			cli.set_nonblocking()?
+			let line = make_padded_ok_response(1u64, max_resp)
+			assert(line.len() == max_resp)
+			std.sys.Net.send(peer, "${line}\n")?
+			for _ in 0u32..4096u32 {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none())
+				if cli.broken { break }
+			}
+			assert(cli.broken)
+		}
+
+		// Fragmented oversized line crossing max_resp with a trailing newline is rejected before decoding.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			cli.set_nonblocking()?
+			let line = make_padded_ok_response(2u64, max_resp + 16u64)
+			let split = max_resp - 20u64
+			std.sys.Net.send(peer, line[0u64..split])?
+			for _ in 0u32..4096u32 {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none() && !cli.broken)
+				if cli.recv_buf.len() == split { break }
+			}
+			assert(cli.recv_buf.len() == split && !cli.broken)
+			std.sys.Net.send(peer, "${line[split..line.len()]}\n")?
+			for _ in 0u32..4096u32 {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none())
+				if cli.broken { break }
+			}
+			assert(cli.broken)
+		}
+
+		// Fragmented oversized line reaching max_resp without a newline is rejected immediately.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			cli.set_nonblocking()?
+			let line = make_padded_ok_response(3u64, max_resp)
+			std.sys.Net.send(peer, line)?
+			for _ in 0u32..4096u32 {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none())
+				if cli.broken { break }
+			}
+			assert(cli.broken)
+		}
+
+		// Boundary line of length max_resp - 1 succeeds both in a single chunk and when fragmented before '\n',
+		// and two valid lines coalesced past max_resp both succeed.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			cli.set_nonblocking()?
+			let line_ok = make_padded_ok_response(4u64, max_resp - 1u64)
+			assert(line_ok.len() == max_resp - 1u64)
+			std.sys.Net.send(peer, "${line_ok}\n")?
+			let got_single: Option<agent.RpcResponse> = .None
+			for _ in 0u32..4096u32 {
+				got_single = take_response_with_limit(mut cli, max_resp)
+				if got_single.is_some() { break }
+			}
+			assert(!cli.broken && (got_single ?? agent.RpcResponse { id: 0u64, ok: false }).id == 4u64)
+
+			let line_frag = make_padded_ok_response(5u64, max_resp - 1u64)
+			std.sys.Net.send(peer, line_frag)?
+			for _ in 0u32..4096u32 {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none() && !cli.broken)
+				if cli.recv_buf.len() == max_resp - 1u64 { break }
+			}
+			std.sys.Net.send(peer, "\n")?
+			let got_frag: Option<agent.RpcResponse> = .None
+			for _ in 0u32..4096u32 {
+				got_frag = take_response_with_limit(mut cli, max_resp)
+				if got_frag.is_some() { break }
+			}
+			assert(!cli.broken && (got_frag ?? agent.RpcResponse { id: 0u64, ok: false }).id == 5u64)
+
+			let c1 = make_padded_ok_response(6u64, max_resp - 10u64)
+			let c2 = make_padded_ok_response(7u64, max_resp - 10u64)
+			assert(c1.len() + c2.len() + 2u64 > max_resp)
+			std.sys.Net.send(peer, "${c1}\n${c2}\n")?
+			let r6: Option<agent.RpcResponse> = .None
+			for _ in 0u32..4096u32 {
+				r6 = take_response_with_limit(mut cli, max_resp)
+				if r6.is_some() { break }
+			}
+			let r7: Option<agent.RpcResponse> = .None
+			for _ in 0u32..4096u32 {
+				r7 = take_response_with_limit(mut cli, max_resp)
+				if r7.is_some() { break }
+			}
+			assert(!cli.broken)
+			assert((r6 ?? agent.RpcResponse { id: 0u64, ok: false }).id == 6u64)
+			assert((r7 ?? agent.RpcResponse { id: 0u64, ok: false }).id == 7u64)
+		}
 	}
 }

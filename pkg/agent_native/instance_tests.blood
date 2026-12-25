@@ -1108,3 +1108,168 @@ test "delayed own_writes, Windows paths, nested scene paths, idle quiet_s, refus
 		assert(next_line(mut inst, mut srv, mut bad)? == "")
 	}
 }
+
+@derive(Copy)
+priv struct SelectOrMutatePlugin {
+	pub selected: u64 = 0u64
+	pub mutated: u64 = 0u64
+	pub with_world_calls: u64 = 0u64
+}
+
+impl plugin.Plugin for SelectOrMutatePlugin {
+	fn meta(_p: SelectOrMutatePlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "sel", name: "SelectOrMutate" }
+	}
+	fn init(mut _p: SelectOrMutatePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut _p: SelectOrMutatePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn update(mut _p: SelectOrMutatePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: SelectOrMutatePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: SelectOrMutatePlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(p: SelectOrMutatePlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution { id: "sel", name: "sel ${p.selected}/${p.mutated}" })
+	}
+	fn on_studio_event(mut p: SelectOrMutatePlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.EntitySelected { .. } => {
+				p.selected += 1u64
+				true
+			}
+			agent.StudioEvent.Command { command_id, .. } => {
+				if command_id == "mutate" {
+					p.mutated += 1u64
+					let _ = ctx.world_spawn()
+					true
+				} else {
+					false
+				}
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut _p: SelectOrMutatePlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct CountedApp {
+	@plugin.App(kind: "world")
+	pub world: MiniWorld
+
+	@plugin.App(order: "10")
+	pub sel: SelectOrMutatePlugin
+}
+
+impl agent_native.Game<MiniWorld> for CountedApp {
+	fn with_world(mut app: CountedApp, use_world: (mut MiniWorld) -> ()) {
+		app.sel.with_world_calls += 1u64
+		use_world(mut app.world)
+	}
+}
+
+priv fn counted_app() -> CountedApp {
+	CountedApp {
+		world: mini_world(),
+		sel: SelectOrMutatePlugin {},
+	}
+}
+
+priv fn draw_counted(_app: CountedApp, _lp: plugin.AppLoop) -> Option<agent_native.Frame> { .None }
+
+priv fn ask_counted(mut inst: agent_native.Instance<CountedApp, MiniWorld>, mut srv: agent_native.RpcServer, mut cli: agent_native.RpcClient, method: str, params: str) -> agent.RpcResponse needs { std.sys.Net, std.sys.Fs, std.sys.Random, hot_reload.FileWatcher, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+	cli.next_id += 1u64
+	std.sys.Net.send(cli.fd, "${std.json.encode(agent.RpcRequest { id: cli.next_id, method: method.clone(), params_json: js(params) })}\n")?
+	std.sys.Net.set_nonblocking(cli.fd, true)?
+	for _ in 0u32..200000u32 {
+		let _ = inst.poll(mut srv, 0.0f32, draw_counted)
+		let _ = std.sys.Net.recv_upto(cli.fd, mut cli.recv_buf, 65536u64) catch {
+			err => {
+				assert(is_would_block(err))
+				0u64
+			}
+		}
+		let len = cli.recv_buf.len()
+		let nl = std.bytes.find_byte(cli.recv_buf, 0u64, len, '\n')
+		if nl < len {
+			let line = std.bytes.to_str(cli.recv_buf.view_span(std.bytes.Span { off: 0u32, len: nl.to_u32() }))?
+			cli.recv_buf.consume(nl + 1u64)
+			return std.json.decode<agent.RpcResponse>(line)?
+		}
+	}
+	assert(false)
+	agent.RpcResponse { id: 0u64, ok: false }
+}
+
+test "stopped-mode plugin events avoid double world cloning and reuse clean backup across read-only events" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		write_yard()?
+		let inst = agent_native.Instance.open<CountedApp, MiniWorld>(counted_app, ROOT)?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Counted")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+
+		// build_app calls with_world once for scene.load_dir.
+		assert(inst.apps[0].app.sel.with_world_calls == 1u64)
+		let rock = inst.apps[0].set.entity("yard", ROCK) ?? ecs.ENTITY_INVALID
+
+		// Targeting a host-only contribution (not backed by a plugin manifest) skips cloning and dispatch.
+		srv.register_contribution(agent.StudioContribution { id: "host_only", name: "HostOnly" })
+		let host_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "host_only",
+			event: agent.StudioEvent.EntitySelected { entity: rock, table_names: ["bodies"] },
+		})
+		assert(ask_counted(mut inst, mut srv, mut a, "studio.plugin_event", host_ev)?.ok)
+		assert(inst.apps[0].app.sel.with_world_calls == 1u64 && inst.apps[0].app.sel.selected == 0u64)
+
+		// Repeated read-only EntitySelected events snapshot once (1 with_world for copy_world, 0 restores).
+		let sel_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "*",
+			event: agent.StudioEvent.EntitySelected { entity: rock, table_names: ["bodies"] },
+		})
+		for _ in 0u32..5u32 {
+			assert(ask_counted(mut inst, mut srv, mut a, "studio.plugin_event", sel_ev)?.ok)
+		}
+		assert(inst.apps[0].app.sel.selected == 5u64)
+		assert(inst.apps[0].app.sel.with_world_calls == 2u64)
+		assert(inst.edit_world_backup.len() == 1u64)
+		assert(inst.apps[0].app.world.entities.live_count == 3u64)
+
+		// A mutating stopped-mode event reuses the cached backup and moves it back via restore_world (no copy_world).
+		let mut_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "*",
+			event: agent.StudioEvent.Command { command_id: "mutate", params_json: "{}" },
+		})
+		assert(ask_counted(mut inst, mut srv, mut a, "studio.plugin_event", mut_ev)?.ok)
+		assert(inst.apps[0].app.sel.mutated == 1u64)
+		assert(inst.apps[0].app.world.entities.live_count == 3u64)
+		assert(inst.edit_world_backup.is_empty())
+		assert(inst.apps[0].app.sel.with_world_calls == 3u64)
+
+		// A second mutating event runs one copy_world and one move-only restore_world.
+		assert(ask_counted(mut inst, mut srv, mut a, "studio.plugin_event", mut_ev)?.ok)
+		assert(inst.apps[0].app.sel.mutated == 2u64)
+		assert(inst.apps[0].app.world.entities.live_count == 3u64)
+		assert(inst.edit_world_backup.is_empty())
+		assert(inst.apps[0].app.sel.with_world_calls == 5u64)
+
+		// Scene edits invalidate the cached backup so rollback after an edit preserves the edited world.
+		assert(ask_counted(mut inst, mut srv, mut a, "studio.plugin_event", sel_ev)?.ok)
+		assert(inst.edit_world_backup.len() == 1u64 && inst.apps[0].app.sel.with_world_calls == 6u64)
+		assert(ask_counted(mut inst, mut srv, mut a, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?.ok)
+		assert(inst.edit_world_backup.is_empty() && inst.apps[0].app.sel.with_world_calls == 7u64)
+		assert(ask_counted(mut inst, mut srv, mut a, "studio.plugin_event", mut_ev)?.ok)
+		assert(inst.apps[0].app.world.entities.live_count == 3u64)
+		assert(inst.apps[0].app.world.bodies.get_cloned(rock) == .Some(MiniBody { x: 5.0, hp: 5i64 }))
+
+		// Starting Play clears the edit backup and dispatches events to the Play world without with_world calls.
+		assert(ask_counted(mut inst, mut srv, mut a, "studio.plugin_event", sel_ev)?.ok)
+		assert(inst.edit_world_backup.len() == 1u64)
+		assert(ask_counted(mut inst, mut srv, mut a, "play.start", "{}")?.ok)
+		assert(inst.edit_world_backup.is_empty())
+		let edit_calls_before_play_ev = inst.apps[0].app.sel.with_world_calls
+		let play_calls_before_play_ev = inst.apps[1].app.sel.with_world_calls
+		assert(ask_counted(mut inst, mut srv, mut a, "studio.plugin_event", mut_ev)?.ok)
+		assert(inst.apps[1].app.world.entities.live_count == 4u64)
+		assert(inst.apps[0].app.sel.with_world_calls == edit_calls_before_play_ev)
+		assert(inst.apps[1].app.sel.with_world_calls == play_calls_before_play_ev)
+	}
+}

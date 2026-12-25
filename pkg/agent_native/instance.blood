@@ -40,6 +40,8 @@ pub struct agent_native.Instance<A, W> {
 	priv scenes_seq: u64
 	priv alive: Vec<bool>
 	priv alive_at: Option<EventState>
+	priv edit_world_backup: Vec<W>
+	priv edit_world_backup_seqs: Vec<u64>
 	pub frame_us: u64
 }
 
@@ -91,6 +93,8 @@ pub fn agent_native.Instance.open<A: plugin.AppRunner + agent_native.Game<W>, W:
 		scenes_seq: 0u64,
 		alive: [],
 		alive_at: .None,
+		edit_world_backup: [],
+		edit_world_backup_seqs: [],
 		frame_us: 0u64,
 	}
 }
@@ -344,6 +348,40 @@ priv fn answer_from_world<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<
 // The lowering step of Blood 0.0.22 refuses `with_world` on an element of `inst.apps` if the function uses `inst` again.
 // The functions that take a `mut app` exist for that reason.
 
+priv fn clear_edit_world_backup<A, W>(mut inst: agent_native.Instance<A, W>) {
+	inst.edit_world_backup.clear()
+	inst.edit_world_backup_seqs.clear()
+}
+
+priv fn world_write_seqs<A: ecs.Reflect>(app: A, world_seq: u64) -> Vec<u64> {
+	let tc = ecs.Reflect.table_count(app)
+	let out = Vec.with_capacity<u64>(tc + 2u64)
+	out.push(world_seq)
+	out.push(ecs.Reflect.entities_write_seq(app))
+	for ti in 0u64..tc {
+		out.push(ecs.Reflect.table_write_seq(app, ti))
+	}
+	out
+}
+
+priv fn any_plugin_targeted<A: plugin.AppRunner>(app: A, events: [agent.PluginEventEnvelope]) -> bool {
+	let manifests = plugin.AppRunner.manifests(app)
+	if manifests.is_empty() {
+		return false
+	}
+	for ev in events {
+		if ev.plugin_id == "*" {
+			return true
+		}
+		for m in manifests {
+			if m.id == ev.plugin_id {
+				return true
+			}
+		}
+	}
+	false
+}
+
 priv fn copy_world<A: agent_native.Game<W>, W: std.Clone + std.Storable>(mut app: A) -> Vec<W> {
 	let out: Vec<W> = []
 	agent_native.Game.with_world(mut app) { mut w: W =>
@@ -354,11 +392,21 @@ priv fn copy_world<A: agent_native.Game<W>, W: std.Clone + std.Storable>(mut app
 	out
 }
 
-priv fn put_world<A: agent_native.Game<W>, W: std.Clone + std.Storable>(mut app: A, saved: W) {
-	agent_native.Game.with_world(mut app) { mut w: W => w = saved.clone() }
+priv fn restore_world<A: agent_native.Game<W>, W: std.Storable>(mut app: A, mut saved: Vec<W>) -> bool {
+	let restored = false
+	agent_native.Game.with_world(mut app) { mut w: W =>
+		restored = try {
+			let before = saved.pop()?
+			let _ = std.mem.replace(mut w, move before)
+			true
+		} catch {
+			std.NotFound { .. } => false,
+		}
+	}
+	restored
 }
 
-priv fn send_panel_events<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+priv fn send_panel_events<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
 	mut inst: agent_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 ) {
@@ -367,10 +415,23 @@ priv fn send_panel_events<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Ref
 		return
 	}
 	let shown = inst.apps.len() - 1u64
-	let saved = if is_playing(inst) { Vec.new<W>() } else { copy_world<A, W>(mut inst.apps[0].app) }
-	let _ = plugin.AppRunner.dispatch_events_all(mut inst.apps[shown].app, events, mut inst.apps[shown].lp.ctx)
-	for before in saved {
-		put_world<A, W>(mut inst.apps[0].app, before)
+	if !any_plugin_targeted(inst.apps[shown].app, events.view_of()) {
+		return
+	}
+	if is_playing(inst) {
+		let _ = plugin.AppRunner.dispatch_events_all(mut inst.apps[1].app, events, mut inst.apps[1].lp.ctx)
+	} else {
+		let before_seqs = world_write_seqs(inst.apps[0].app, inst.world_seq)
+		if inst.edit_world_backup.is_empty() || inst.edit_world_backup_seqs != before_seqs {
+			inst.edit_world_backup = copy_world<A, W>(mut inst.apps[0].app)
+			inst.edit_world_backup_seqs = before_seqs.clone()
+		}
+		let _ = plugin.AppRunner.dispatch_events_all(mut inst.apps[0].app, events, mut inst.apps[0].lp.ctx)
+		if world_write_seqs(inst.apps[0].app, inst.world_seq) != before_seqs {
+			let saved = std.mem.take(mut inst.edit_world_backup)
+			inst.edit_world_backup_seqs.clear()
+			let _ = restore_world<A, W>(mut inst.apps[0].app, mut saved)
+		}
 	}
 	mark_changed(mut inst)
 }
@@ -478,6 +539,7 @@ priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, 
 	at: u64,
 	step: SceneStep,
 ) -> Vec<scene.Delta> needs { std.sys.Fs, std.sys.Random } fails { Failure } {
+	clear_edit_world_backup(mut inst)
 	let set = std.mem.replace(mut inst.apps[0].set, scene.SceneSet.new())
 	let tick = inst.apps[0].lp.ctx.tick
 	let out = run_scene_step<A, W>(mut inst.apps[0].app, mut set, mut srv.peers[at].history, inst.root, step, tick)
@@ -679,6 +741,7 @@ priv fn reload<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.
 ) -> Vec<scene.Problem> needs { std.sys.Fs } {
 	try {
 		let next = build_app<A, W>(inst.create, inst.root)?
+		clear_edit_world_backup(mut inst)
 		inst.apps[0].lp.shutdown(mut inst.apps[0].app)
 		inst.apps[0] = move next
 		inst.scenes_seq += 1u64
@@ -713,6 +776,7 @@ priv fn start_play<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + 
 		}
 	}
 	set_problems(mut inst, [])
+	clear_edit_world_backup(mut inst)
 	inst.apps.push(move play)
 	inst.live = live
 	srv.events.play_seq += 1u64

@@ -499,3 +499,156 @@ test "end_hold on disconnect wakes waiting events.next clients in the same poll"
 		assert(res.changed == ["scenes"])
 	}
 }
+
+priv fn take_ready_response(mut cli: agent_native.RpcClient) -> agent.RpcResponse needs { std.sys.Net, std.test.Asserts } {
+	for _ in 0u32..200000u32 {
+		if cli.take_response() is .Some(resp) {
+			return resp
+		}
+		assert(!cli.broken)
+	}
+	assert(false)
+	agent.RpcResponse { id: 0u64, ok: false }
+}
+
+test "poll_app_with wakes events.next waiters in the same poll after sim.step and studio.plugin_event" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "AppPollEvents")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = mini_app()
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+		let e0 = app.world.entities.spawn()
+		app.world.bodies.insert(e0, MiniBody { x: 1.0, y: 0.0, hp: 10i64 }, 0u64)
+
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		a.set_nonblocking()?
+		b.set_nonblocking()?
+
+		let keys = "['entities','table:bodies','plugins']"
+		let base_id = b.send("events.next", js("{'keys':${keys}}"))
+		let base_resp = agent.RpcResponse { id: 0u64, ok: false }
+		for _ in 0u32..200000u32 {
+			let _ = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => {} }
+			if b.take_response() is .Some(r) {
+				base_resp = r
+				break
+			}
+		}
+		assert(base_resp.ok && base_resp.id == base_id)
+		let baseline = done<agent_native.EventsNextResult>(base_resp)?
+
+		let wait_step_id = b.send("events.next", after(keys, baseline))
+		for _ in 0u32..200000u32 {
+			let _ = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => {} }
+			if waiting(srv) == 1u64 { break }
+		}
+		assert(waiting(srv) == 1u64)
+
+		let step_id = a.send("sim.step", js("{'ticks':1}"))
+		let callback_ticks: u64 = 0u64
+		let step_handled: u64 = 0u64
+		for _ in 0u32..200000u32 {
+			let (h, pend) = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => { callback_ticks += 1u64 } }
+			if lp.clock.tick == 1u64 {
+				step_handled = h
+				assert(waiting(srv) == 0u64 && pend == 0u64)
+				break
+			}
+		}
+		assert(lp.clock.tick == 1u64 && callback_ticks == 1u64 && step_handled == 2u64 && waiting(srv) == 0u64)
+		let step_resp = take_ready_response(mut a)
+		assert(step_resp.ok && step_resp.id == step_id)
+		let ev_after_step = take_ready_response(mut b)
+		assert(ev_after_step.ok && ev_after_step.id == wait_step_id)
+		let after_step = done<agent_native.EventsNextResult>(ev_after_step)?
+		assert(after_step.changed == ["table:bodies", "plugins"])
+
+		let wait_ev_id = b.send("events.next", after(keys, after_step))
+		for _ in 0u32..200000u32 {
+			let _ = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => {} }
+			if waiting(srv) == 1u64 { break }
+		}
+		assert(waiting(srv) == 1u64)
+
+		let live_before = app.world.entities.live_count
+		let pev_id = a.send("studio.plugin_event", js("{'plugin_id':'*','event':{'Command':{'command_id':'go','params_json':'{}'}}}"))
+		let pev_handled: u64 = 0u64
+		for _ in 0u32..200000u32 {
+			let (h, pend) = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => {} }
+			if app.world.entities.live_count > live_before {
+				pev_handled = h
+				assert(waiting(srv) == 0u64 && pend == 0u64)
+				break
+			}
+		}
+		assert(app.world.entities.live_count == live_before + 1u64 && pev_handled == 2u64 && waiting(srv) == 0u64)
+		let pev_resp = take_ready_response(mut a)
+		assert(pev_resp.ok && pev_resp.id == pev_id)
+		let ev_after_pev = take_ready_response(mut b)
+		assert(ev_after_pev.ok && ev_after_pev.id == wait_ev_id)
+		let after_pev = done<agent_native.EventsNextResult>(ev_after_pev)?
+		assert(after_pev.changed == ["entities"])
+	}
+
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "BridgePollEvents")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = RpcBridgeApp {
+			world: StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() },
+			demo: RpcBridgePlugin { gain: 1.0f32, enabled: true, commands_seen: 0u64, fixed_steps: 0u64, last_item_x: 0 },
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		a.set_nonblocking()?
+		b.set_nonblocking()?
+
+		let base_id = b.send("events.next", js("{'keys':['plugins']}"))
+		let base_resp = agent.RpcResponse { id: 0u64, ok: false }
+		for _ in 0u32..200000u32 {
+			let _ = srv.poll_with_app(mut lp, mut app, 0u64)
+			if b.take_response() is .Some(r) {
+				base_resp = r
+				break
+			}
+		}
+		assert(base_resp.ok && base_resp.id == base_id)
+		let baseline = done<agent_native.EventsNextResult>(base_resp)?
+
+		let wait_id = b.send("events.next", after("['plugins']", baseline))
+		for _ in 0u32..200000u32 {
+			let _ = srv.poll_with_app(mut lp, mut app, 0u64)
+			if waiting(srv) == 1u64 { break }
+		}
+		assert(waiting(srv) == 1u64)
+
+		let ev_p = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "bridge.demo",
+			event: agent.StudioEvent.WidgetChanged { widget_id: "enabled", value_json: "false" },
+		})
+		let req_id = a.send("studio.plugin_event", ev_p)
+		let handled: u64 = 0u64
+		for _ in 0u32..200000u32 {
+			let (h, pend) = srv.poll_with_app(mut lp, mut app, 0u64)
+			if !app.demo.enabled {
+				handled = h
+				assert(waiting(srv) == 0u64 && pend == 0u64)
+				break
+			}
+		}
+		assert(!app.demo.enabled && handled == 2u64 && waiting(srv) == 0u64)
+		let req_resp = take_ready_response(mut a)
+		assert(req_resp.ok && req_resp.id == req_id)
+		let ev_resp = take_ready_response(mut b)
+		assert(ev_resp.ok && ev_resp.id == wait_id)
+		assert(done<agent_native.EventsNextResult>(ev_resp)?.changed == ["plugins"])
+	}
+}
