@@ -838,6 +838,7 @@ struct VsOut {
 	@location(3) albedo: vec4<f32>,
 	@location(4) emissive: vec4<f32>,
 	@location(5) mat_params: vec4<f32>,
+	@location(6) det_sign: f32,
 }
 
 @vertex
@@ -848,16 +849,26 @@ fn vs_clustered(v: VsIn, @builtin(instance_index) inst_id: u32) -> VsOut {
 	let m0 = inst.model[0].xyz;
 	let m1 = inst.model[1].xyz;
 	let m2 = inst.model[2].xyz;
-	let wn = normalize(cross(m1, m2) * v.normal.x + cross(m2, m0) * v.normal.y + cross(m0, m1) * v.normal.z);
+	let cof0 = cross(m1, m2);
+	let det = dot(m0, cof0);
+	let det_sign = select(1.0, -1.0, det < 0.0);
+	var wn = (cof0 * v.normal.x + cross(m2, m0) * v.normal.y + cross(m0, m1) * v.normal.z) * det_sign;
+	if (dot(wn, wn) < 1e-12) {
+		wn = m0 * v.normal.x + m1 * v.normal.y + m2 * v.normal.z;
+		if (dot(wn, wn) < 1e-12) {
+			wn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal, dot(v.normal, v.normal) >= 1e-12);
+		}
+	}
 
 	var out: VsOut;
 	out.clip = frame.view_proj * wp;
 	out.world_pos = wp.xyz;
-	out.normal = wn;
+	out.normal = normalize(wn);
 	out.view_z = max(-vp.z, frame.screen_z_params.z);
 	out.albedo = inst.albedo;
 	out.emissive = inst.emissive;
 	out.mat_params = inst.mat_params;
+	out.det_sign = det_sign;
 	return out;
 }
 
@@ -907,11 +918,17 @@ fn eval_ggx_light(
 }
 
 @fragment
-fn fs_clustered(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_clustered(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
 	let albedo = pow(max(in.albedo.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
 	let metallic = clamp(in.mat_params.x, 0.0, 1.0);
 	let roughness = clamp(in.mat_params.y, 0.045, 1.0);
-	let n = normalize(in.normal);
+	var n = in.normal;
+	if (dot(n, n) < 1e-12) { n = vec3<f32>(0.0, 0.0, 1.0); }
+	n = normalize(n);
+	let geom_front = select(is_front, !is_front, in.det_sign < 0.0);
+	if (!geom_front) {
+		n = -n;
+	}
 	let v = normalize(frame.cam_eye_exposure.xyz - in.world_pos);
 	let ndv = max(dot(n, v), 0.001);
 	let f0 = mix(vec3<f32>(0.04), albedo, metallic);
@@ -1081,6 +1098,9 @@ pub fn render.execute_clustered_pbr_offscreen(
 
 	for i in 0..scene.draws.len() {
 		let d = scene.draws[i]
+		if (scene.layer_mask & d.layer_mask) == 0u32 {
+			continue
+		}
 		let mesh = adv_resolve_mesh(scene.custom_meshes, d.mesh_id)
 		if mesh.vertices.is_empty() || mesh.indices.is_empty() {
 			continue
@@ -1182,6 +1202,7 @@ pub fn render.spot_shadow_caster_from_light(
 }
 
 /// Projects a world-space point into dual-paraboloid `(u, v, linear_depth)` for omni point shadows.
+/// Points behind the selected hemisphere (`dir.z < 0`) return `(-1, -1, 1)` so callers clip them.
 pub fn render.dual_paraboloid_project(
 	light_pos: spatial.Vec3,
 	world_pos: spatial.Vec3,
@@ -1196,7 +1217,10 @@ pub fn render.dual_paraboloid_project(
 	)
 	let d = lp.len()
 	let dir = if d > 0.00001f32 { lp.scale(1.0f32 / d) } else { spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
-	let denom = if dir.z + 1.0f32 > 0.05f32 { dir.z + 1.0f32 } else { 0.05f32 }
+	if dir.z < 0.0f32 {
+		return spatial.Vec3.new(-1.0f32, -1.0f32, 1.0f32)
+	}
+	let denom = dir.z + 1.0f32
 	let u = (dir.x / denom) * 0.5f32 + 0.5f32
 	let v = 0.5f32 - (dir.y / denom) * 0.5f32
 	let depth = adv_clamp_f32(d / (if range > 0.01f32 { range } else { 1.0f32 }), 0.0f32, 1.0f32)
@@ -1220,8 +1244,13 @@ struct VsIn {
 	@location(2) uv: vec2<f32>,
 }
 
+struct PointShadowOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) hemi_z: f32,
+}
+
 @vertex
-fn vs_point_shadow(v: VsIn, @builtin(instance_index) inst_id: u32) -> @builtin(position) vec4<f32> {
+fn vs_point_shadow(v: VsIn, @builtin(instance_index) inst_id: u32) -> PointShadowOut {
 	let wp = draws[inst_id].model * vec4<f32>(v.pos, 1.0);
 	var lp = wp.xyz - u_pt.pos_range.xyz;
 	lp.z = lp.z * u_pt.params.x;
@@ -1231,9 +1260,37 @@ fn vs_point_shadow(v: VsIn, @builtin(instance_index) inst_id: u32) -> @builtin(p
 	let px = dir.x / denom;
 	let py = dir.y / denom;
 	let depth = clamp(d / max(u_pt.pos_range.w, 0.01), 0.0, 1.0);
-	return vec4<f32>(px, py, depth, 1.0);
+	var out: PointShadowOut;
+	out.clip = vec4<f32>(px, py, depth, 1.0);
+	out.hemi_z = lp.z;
+	return out;
+}
+
+@fragment
+fn fs_point_shadow(in: PointShadowOut) -> @location(0) vec4<f32> {
+	if (in.hemi_z < 0.0) {
+		discard;
+	}
+	return vec4<f32>(0.0, 0.0, 0.0, 1.0);
 }
 "#
+
+priv fn clear_depth_atlas(atlas_tex: gpu_api.Texture) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color: atlas_tex.target(),
+			depth: .Some(gpu_api.DepthAttachment { target: atlas_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			depth_only: true,
+		},
+	)
+	let enc2 = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}
 
 /// Renders all spot casters and dual-paraboloid omni point casters into a shared 2D depth shadow atlas.
 /// Returns the number of atlas tiles rendered.
@@ -1245,9 +1302,11 @@ pub fn render.render_spot_point_shadow_atlas(
 	meshes: Vec<assets.MeshData>,
 	models: Vec<spatial.Mat4>,
 ) -> u32 needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let dim_f = (if atlas_dim == 0u32 { 512u32 } else { atlas_dim }).to_f32()
+	let dim = if atlas_dim == 0u32 { 512u32 } else { atlas_dim }
+	let dim_f = dim.to_f32()
 	let draw_count = if meshes.len() < models.len() { meshes.len() } else { models.len() }
 	if draw_count == 0u64 || (spot_casters.is_empty() && point_casters.is_empty()) {
+		clear_depth_atlas(atlas_tex)?
 		return 0u32
 	}
 
@@ -1266,13 +1325,17 @@ pub fn render.render_spot_point_shadow_atlas(
 
 	let sh_point = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_POINT_SHADOW_WGSL)?
 	defer gpu_api.Gpu.destroy_shader(move sh_point)
-	let pipe_point = gpu_api.Gpu.create_render_pipeline(
-		sh_point, "vs_point_shadow", "",
-		gpu_api.RenderPipelineDesc {
+	let pipe_point = gpu_api.Gpu.create_render_pipeline_ex(
+		sh_point, "vs_point_shadow", "fs_point_shadow",
+		gpu_api.RenderPipelineDescEx {
+			color_format: .R8Unorm,
 			depth_format: .Some(.Depth32Float),
+			blend_mode: .Opaque,
+			cull_mode: .None,
 			vertex_layout: .Some(adv_mesh_vertex_layout()),
 			depth_write: true,
-			depth_only: true,
+			depth_only: false,
+			depth_compare: .LessEqual,
 		},
 	)?
 	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_point)
@@ -1309,6 +1372,7 @@ pub fn render.render_spot_point_shadow_atlas(
 	}
 	let valid_draws = vbufs.len_linear()
 	if valid_draws == 0u64 {
+		clear_depth_atlas(atlas_tex)?
 		return 0u32
 	}
 
@@ -1370,38 +1434,87 @@ pub fn render.render_spot_point_shadow_atlas(
 		}
 	}
 
-	let enc = gpu_api.Gpu.begin_encoder()
-	let pass = gpu_api.Gpu.begin_render(
-		move enc,
-		gpu_api.RenderPassDesc {
-			color: atlas_tex.target(),
-			depth: .Some(gpu_api.DepthAttachment { target: atlas_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
-			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
-			depth_only: true,
-		},
-	)
-	for ti in 0..tile_rects.len() {
-		let r = tile_rects[ti]
-		let vx = adv_clamp_f32(r.x, 0.0f32, 0.99f32) * dim_f
-		let vy = adv_clamp_f32(r.y, 0.0f32, 0.99f32) * dim_f
-		let vw = adv_clamp_f32(r.z, 0.01f32, 1.0f32 - adv_clamp_f32(r.x, 0.0f32, 0.99f32)) * dim_f
-		let vh = adv_clamp_f32(r.w, 0.01f32, 1.0f32 - adv_clamp_f32(r.y, 0.0f32, 0.99f32)) * dim_f
-		gpu_api.Gpu.set_viewport(mut pass, vx, vy, vw, vh, 0.0f32, 1.0f32)
-		if tile_is_point[ti] {
-			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_point)
-		} else {
-			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_spot)
-		}
-		let base_bg = tile_bg_start[ti]
-		for di in 0..valid_draws {
-			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[base_bg + di])
-			gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[di], 0u64, vb_sizes[di])
-			gpu_api.Gpu.set_index_buffer(mut pass, ibufs[di], .Uint32, 0u64, ib_sizes[di])
-			gpu_api.Gpu.draw_indexed(mut pass, idx_counts[di], 1u32, 0u32, 0i32, 0u32)
-		}
+	let has_spot = !spot_casters.is_empty()
+	let has_point = !point_casters.is_empty()
+	let point_dummy = Vec.new_linear<gpu_api.Texture>()
+	defer point_dummy.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	if has_point {
+		let dt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: dim, height: dim, format: .R8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		point_dummy.push_linear(move dt)
 	}
-	let enc2 = gpu_api.Gpu.end_render(move pass)
-	let cmd = gpu_api.Gpu.finish(move enc2)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let enc_after_spot = if has_spot {
+		let pass = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc {
+				color: atlas_tex.target(),
+				depth: .Some(gpu_api.DepthAttachment { target: atlas_tex.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				depth_only: true,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass, pipe_spot)
+		for ti in 0..tile_rects.len() {
+			if tile_is_point[ti] { continue }
+			let r = tile_rects[ti]
+			let vx = adv_clamp_f32(r.x, 0.0f32, 0.99f32) * dim_f
+			let vy = adv_clamp_f32(r.y, 0.0f32, 0.99f32) * dim_f
+			let vw = adv_clamp_f32(r.z, 0.01f32, 1.0f32 - adv_clamp_f32(r.x, 0.0f32, 0.99f32)) * dim_f
+			let vh = adv_clamp_f32(r.w, 0.01f32, 1.0f32 - adv_clamp_f32(r.y, 0.0f32, 0.99f32)) * dim_f
+			gpu_api.Gpu.set_viewport(mut pass, vx, vy, vw, vh, 0.0f32, 1.0f32)
+			let base_bg = tile_bg_start[ti]
+			for di in 0..valid_draws {
+				gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[base_bg + di])
+				gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[di], 0u64, vb_sizes[di])
+				gpu_api.Gpu.set_index_buffer(mut pass, ibufs[di], .Uint32, 0u64, ib_sizes[di])
+				gpu_api.Gpu.draw_indexed(mut pass, idx_counts[di], 1u32, 0u32, 0i32, 0u32)
+			}
+		}
+		gpu_api.Gpu.end_render(move pass)
+	} else {
+		move enc
+	}
+
+	let enc_done = if has_point {
+		let depth_load: gpu_api.LoadOp = if has_spot { .Load } else { .Clear }
+		let pass_pt = gpu_api.Gpu.begin_render(
+			move enc_after_spot,
+			gpu_api.RenderPassDesc {
+				color: point_dummy[0].target(),
+				depth: .Some(gpu_api.DepthAttachment { target: atlas_tex.target(), load: depth_load, store: .Store, clear: 1.0f32 }),
+				load: .Clear,
+				store: .Discard,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				depth_only: false,
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass_pt, pipe_point)
+		for ti in 0..tile_rects.len() {
+			if !tile_is_point[ti] { continue }
+			let r = tile_rects[ti]
+			let vx = adv_clamp_f32(r.x, 0.0f32, 0.99f32) * dim_f
+			let vy = adv_clamp_f32(r.y, 0.0f32, 0.99f32) * dim_f
+			let vw = adv_clamp_f32(r.z, 0.01f32, 1.0f32 - adv_clamp_f32(r.x, 0.0f32, 0.99f32)) * dim_f
+			let vh = adv_clamp_f32(r.w, 0.01f32, 1.0f32 - adv_clamp_f32(r.y, 0.0f32, 0.99f32)) * dim_f
+			gpu_api.Gpu.set_viewport(mut pass_pt, vx, vy, vw, vh, 0.0f32, 1.0f32)
+			let base_bg = tile_bg_start[ti]
+			for di in 0..valid_draws {
+				gpu_api.Gpu.set_render_bind_group(mut pass_pt, 0u32, bgs[base_bg + di])
+				gpu_api.Gpu.set_vertex_buffer(mut pass_pt, 0u32, vbufs[di], 0u64, vb_sizes[di])
+				gpu_api.Gpu.set_index_buffer(mut pass_pt, ibufs[di], .Uint32, 0u64, ib_sizes[di])
+				gpu_api.Gpu.draw_indexed(mut pass_pt, idx_counts[di], 1u32, 0u32, 0i32, 0u32)
+			}
+		}
+		gpu_api.Gpu.end_render(move pass_pt)
+	} else {
+		move enc_after_spot
+	}
+
+	let cmd = gpu_api.Gpu.finish(move enc_done)
 	let fence = gpu_api.Gpu.submit(move cmd)?
 	gpu_api.Gpu.release_fence(move fence)
 
@@ -1449,11 +1562,23 @@ fn vs_gbuffer(v: VsIn, @builtin(instance_index) inst_id: u32) -> VsOut {
 	let wp = inst.model * vec4<f32>(v.pos, 1.0);
 	let vp = u_frame.view_mat * wp;
 	let mv = u_frame.view_mat * inst.model;
-	let vn = normalize((mv * vec4<f32>(v.normal, 0.0)).xyz);
+	let a = mv[0].xyz;
+	let b = mv[1].xyz;
+	let c = mv[2].xyz;
+	let cofactor = cross(b, c);
+	let det = dot(a, cofactor);
+	var vn = (cofactor * v.normal.x + cross(c, a) * v.normal.y + cross(a, b) * v.normal.z)
+	       * select(1.0, -1.0, det < 0.0);
+	if (dot(vn, vn) < 1e-12) {
+		vn = a * v.normal.x + b * v.normal.y + c * v.normal.z;
+		if (dot(vn, vn) < 1e-12) {
+			vn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal, dot(v.normal, v.normal) >= 1e-12);
+		}
+	}
 
 	var out: VsOut;
 	out.clip = u_frame.view_proj * wp;
-	out.view_normal = vn;
+	out.view_normal = normalize(vn);
 	out.linear_depth = max(-vp.z, 0.01);
 	out.albedo = inst.albedo;
 	out.mat_params = inst.mat_params;
@@ -1701,6 +1826,9 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 
 	for i in 0..scene.draws.len() {
 		let d = scene.draws[i]
+		if (scene.layer_mask & d.layer_mask) == 0u32 {
+			continue
+		}
 		let mesh = adv_resolve_mesh(scene.custom_meshes, d.mesh_id)
 		if mesh.vertices.is_empty() || mesh.indices.is_empty() {
 			continue
@@ -1989,12 +2117,25 @@ fn vs_morph(v: MorphVsIn, @builtin(vertex_index) vid: u32) -> MorphVsOut {
 		}
 	}
 	let wp = u.model * vec4<f32>(pos, 1.0);
-	let wn = normalize((u.model * vec4<f32>(normalize(norm), 0.0)).xyz);
+	let n_local = select(vec3<f32>(0.0, 0.0, 1.0), normalize(norm), dot(norm, norm) >= 1e-12);
+	let a = u.model[0].xyz;
+	let b = u.model[1].xyz;
+	let c = u.model[2].xyz;
+	let cofactor = cross(b, c);
+	let det = dot(a, cofactor);
+	var wn = (cofactor * n_local.x + cross(c, a) * n_local.y + cross(a, b) * n_local.z)
+	       * select(1.0, -1.0, det < 0.0);
+	if (dot(wn, wn) < 1e-12) {
+		wn = a * n_local.x + b * n_local.y + c * n_local.z;
+		if (dot(wn, wn) < 1e-12) {
+			wn = n_local;
+		}
+	}
 
 	var out: MorphVsOut;
 	out.clip = u.view_proj * wp;
 	out.world_pos = wp.xyz;
-	out.normal = wn;
+	out.normal = normalize(wn);
 	out.uv = v.uv;
 	return out;
 }
