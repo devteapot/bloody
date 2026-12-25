@@ -14,6 +14,7 @@
 #include <sys/event.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #elif defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -32,27 +33,33 @@
 
 /*
  * Native OS file-watcher shim for Bloody hot_reload_native.
- * - Linux: non-blocking inotify_init1(IN_NONBLOCK | IN_CLOEXEC) with IN_DELETE,
- *   IN_MOVED_FROM, IN_Q_OVERFLOW handling, and recursive subdirectory watching.
- *   Single-file watches monitor the parent directory filtered by leaf filename
- *   so atomic rename-over-file writes keep delivering events across inode replacements.
- * - macOS: non-blocking kqueue() + EVFILT_VNODE with monotonic watch_id tracking,
- *   event-driven directory scanning (zero opendir/stat when kevent returns 0),
- *   child deletion emission, automatic re-arm on rename/delete, and recursive watching.
- * - Windows: overlapped ReadDirectoryChangesW supporting files, directories,
- *   recursive subtrees (bWatchSubtree = TRUE), and clean unwatch via CancelIo.
+ * - Linux: non-blocking inotify on directories. A single-file watch monitors the parent directory and
+ *   filters by the file name, so a file that is replaced by rename keeps its watch.
+ * - macOS: non-blocking kqueue on directories and single files. An event on a directory only says that
+ *   an entry came or went, so its children are listed and compared. Writes into a child cause no event
+ *   at all, so the children are also compared every BHR_APPLE_SCAN_MS milliseconds.
+ * - Windows: overlapped ReadDirectoryChangesW, which covers a whole subtree with one handle.
  * - Other platforms: stat mtime + size polling fallback.
+ *
+ * A path that the caller watches stays watched while it is missing. When it comes back, or when another
+ * directory takes its place, it is reported and watched again.
+ *
+ * If the system lost events, the watched paths themselves are reported. A reported directory therefore
+ * means that anything below it may have changed.
  */
 
 #define BHR_MAX_RECURSIVE_DEPTH 64
 
 #if defined(__APPLE__)
+#define BHR_APPLE_SCAN_MS 250u
+
 typedef struct BhrDirChild {
     char *name;
     size_t name_len;
     int64_t mtime_sec;
     int64_t mtime_nsec;
     uint64_t size;
+    ino_t ino;
 } BhrDirChild;
 #elif defined(_WIN32)
 #define BHR_WIN_BUF_SIZE 16384u
@@ -62,21 +69,38 @@ typedef struct BhrWatchEntry {
     char *path;
     size_t path_len;
     int recursive;
+#if defined(__linux__) || defined(__APPLE__)
+    /* The caller asked for this path. Subdirectories of a recursive watch have 0. */
+    int is_user;
+    /* bhr_sweep removes the entry. Until then the other entries keep their index. */
+    int dead;
+    /* Identify the watched directory or file. */
+    dev_t dev;
+    ino_t ino;
+#endif
 #if defined(__linux__)
+    /* The watch on `dir_path`, or -1 while that directory is missing. */
     int wd;
+    /* `path` itself, or the parent of a single file. */
+    char *dir_path;
     int is_dir;
     char *leaf_name;
     size_t leaf_len;
 #elif defined(__APPLE__)
     uint64_t watch_id;
+    /* -1 while `path` is missing. */
     int fd;
     int is_dir;
     int dir_dirty;
     BhrDirChild *children;
     size_t child_len;
 #elif defined(_WIN32)
+    /* INVALID_HANDLE_VALUE while `dir_path` is missing. */
     HANDLE dir_handle;
-    OVERLAPPED overlapped;
+    /* `path` itself, or the parent of a single file. */
+    char *dir_path;
+    /* The system writes here while a read is pending, so it must not move with the entry. */
+    OVERLAPPED *overlapped;
     uint8_t *buf;
     int is_dir;
     int armed;
@@ -93,14 +117,18 @@ typedef struct BhrWatchEntry {
 typedef struct BhrPathItem {
     char *data;
     size_t len;
+    uint64_t hash;
 } BhrPathItem;
 
 typedef struct BhrWatcher {
 #if defined(__linux__)
     int inotify_fd;
+    /* The kernel dropped events since the last poll. */
+    int lost_events;
 #elif defined(__APPLE__)
     int kq_fd;
     uint64_t next_watch_id;
+    uint64_t last_scan_ms;
 #endif
     BhrWatchEntry *watches;
     size_t watch_len;
@@ -121,8 +149,12 @@ static void bhr_clear_pending(BhrWatcher *w) {
 
 static void bhr_push_pending(BhrWatcher *w, const char *path, size_t len) {
     if (!w || !path || len == 0) return;
+    uint64_t hash = 14695981039346656037u; /* FNV-1a */
+    for (size_t i = 0; i < len; ++i) {
+        hash = (hash ^ (uint8_t)path[i]) * 1099511628211u;
+    }
     for (size_t i = 0; i < w->pending_len; ++i) {
-        if (w->pending[i].len == len && memcmp(w->pending[i].data, path, len) == 0) {
+        if (w->pending[i].hash == hash && w->pending[i].len == len && memcmp(w->pending[i].data, path, len) == 0) {
             return;
         }
     }
@@ -139,6 +171,7 @@ static void bhr_push_pending(BhrWatcher *w, const char *path, size_t len) {
     copy[len] = '\0';
     w->pending[w->pending_len].data = copy;
     w->pending[w->pending_len].len = len;
+    w->pending[w->pending_len].hash = hash;
     w->pending_len += 1;
 }
 
@@ -175,16 +208,43 @@ static char *bhr_join_path(const char *dir, size_t dir_len, const char *name, si
     if (out_len) *out_len = full_len;
     return full;
 }
+
+static void bhr_remove_watch_at(BhrWatcher *w, size_t idx);
+
+/* Marks the watches below `path` as dead, and with `self` also the one on `path`. Watches of the caller stay. */
+static void bhr_forget_dir(BhrWatcher *w, const char *path, size_t len, int self) {
+    for (size_t i = 0; i < w->watch_len; ++i) {
+        BhrWatchEntry *entry = &w->watches[i];
+        if (entry->is_user) continue;
+        if (bhr_is_descendant_path(path, len, entry->path, entry->path_len) ||
+            (self && entry->path_len == len && memcmp(entry->path, path, len) == 0)) {
+            entry->dead = 1;
+        }
+    }
+}
+
+static void bhr_sweep(BhrWatcher *w) {
+    size_t i = 0;
+    while (i < w->watch_len) {
+        if (w->watches[i].dead) {
+            bhr_remove_watch_at(w, i);
+        } else {
+            ++i;
+        }
+    }
+}
 #endif
 
-static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, int recursive);
+static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, int recursive, int is_user);
 
 #if defined(__linux__)
-static void bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int emit_initial, int depth) {
-    if (depth >= BHR_MAX_RECURSIVE_DEPTH) return;
+/* Returns 0 if a subdirectory exists but cannot be watched. Without `recursive` it only reports the entries. */
+static int bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int recursive, int emit_initial, int depth) {
+    if (depth >= BHR_MAX_RECURSIVE_DEPTH) return 0;
     DIR *dir = opendir(dir_path);
-    if (!dir) return;
+    if (!dir) return errno == ENOENT;
 
+    int ok = 1;
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         const char *name = de->d_name;
@@ -199,29 +259,76 @@ static void bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t 
         if (lstat(full, &st) == 0) {
             // Files can arrive before the first inotify watch on a new directory.
             if (emit_initial) bhr_push_pending(w, full, full_len);
-            if (S_ISDIR(st.st_mode) && bhr_watch_internal(w, full, full_len, 1)) {
-                bhr_linux_watch_subdirs(w, full, full_len, emit_initial, depth + 1);
+            if (recursive && S_ISDIR(st.st_mode)) {
+                if (bhr_watch_internal(w, full, full_len, 1, 0)) {
+                    ok = bhr_linux_watch_subdirs(w, full, full_len, 1, emit_initial, depth + 1) && ok;
+                } else if (lstat(full, &st) == 0) {
+                    ok = 0;
+                }
             }
         }
         free(full);
     }
     closedir(dir);
+    return ok;
+}
+
+/* Watches the directory that `entry->dir_path` names now. */
+static int bhr_linux_attach(BhrWatcher *w, BhrWatchEntry *entry) {
+    uint32_t mask = IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_ATTRIB | IN_ONLYDIR;
+    struct stat st;
+    entry->wd = -1;
+    if (stat(entry->dir_path, &st) != 0) return 0;
+    entry->dev = st.st_dev;
+    entry->ino = st.st_ino;
+    entry->wd = inotify_add_watch(w->inotify_fd, entry->dir_path, mask);
+    return entry->wd >= 0;
+}
+
+/* Stops the watch `wd` unless an entry still uses it. */
+static void bhr_linux_release(BhrWatcher *w, int wd) {
+    if (wd < 0) return;
+    for (size_t i = 0; i < w->watch_len; ++i) {
+        if (w->watches[i].wd == wd) return;
+    }
+    inotify_rm_watch(w->inotify_fd, wd);
 }
 
 static void bhr_linux_free_entry(BhrWatcher *w, size_t idx) {
     int wd = w->watches[idx].wd;
-    int shared = 0;
-    for (size_t i = 0; i < w->watch_len; ++i) {
-        if (i != idx && w->watches[i].wd == wd) {
-            shared = 1;
-            break;
-        }
-    }
-    if (!shared && wd >= 0 && w->inotify_fd >= 0) {
-        inotify_rm_watch(w->inotify_fd, wd);
-    }
+    w->watches[idx].wd = -1;
+    bhr_linux_release(w, wd);
+    free(w->watches[idx].dir_path);
     free(w->watches[idx].leaf_name);
     free(w->watches[idx].path);
+}
+
+/* Watches the caller's paths again if their directory was replaced or came back, or if events were lost. */
+static void bhr_linux_check_user(BhrWatcher *w) {
+    size_t count = w->watch_len;
+    for (size_t i = 0; i < count; ++i) {
+        BhrWatchEntry *entry = &w->watches[i];
+        if (!entry->is_user) continue;
+        struct stat st;
+        int is_there = stat(entry->dir_path, &st) == 0 && S_ISDIR(st.st_mode);
+        int is_same = is_there
+            ? (entry->wd >= 0 && entry->dev == st.st_dev && entry->ino == st.st_ino)
+            : entry->wd < 0;
+        if (is_same && !w->lost_events) continue;
+
+        int old_wd = entry->wd;
+        if (entry->is_dir) bhr_forget_dir(w, entry->path, entry->path_len, 0);
+        int is_watched = bhr_linux_attach(w, entry);
+        if (entry->wd != old_wd) bhr_linux_release(w, old_wd);
+        if (old_wd < 0 && !is_watched) continue; /* It was reported when it went missing. */
+        bhr_push_pending(w, entry->path, entry->path_len);
+        if (is_watched && entry->is_dir) {
+            /* This can move the entries, but not their path strings. */
+            bhr_linux_watch_subdirs(w, entry->path, entry->path_len, entry->recursive, 1, 0);
+        }
+    }
+    w->lost_events = 0;
+    bhr_sweep(w);
 }
 #elif defined(__APPLE__)
 static void bhr_apple_free_children(BhrDirChild *children, size_t len) {
@@ -244,7 +351,7 @@ static const BhrDirChild *bhr_apple_find_child(const BhrDirChild *list, size_t l
 
 static size_t bhr_apple_find_by_id(const BhrWatcher *w, uint64_t watch_id) {
     for (size_t i = 0; i < w->watch_len; ++i) {
-        if (w->watches[i].watch_id == watch_id) {
+        if (!w->watches[i].dead && w->watches[i].watch_id == watch_id) {
             return i;
         }
     }
@@ -261,7 +368,8 @@ static void bhr_apple_free_entry(BhrWatcher *w, size_t idx) {
 
 static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_changes, int depth);
 
-static void bhr_apple_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int emit_initial, int depth) {
+/* Without `recursive` it only reports the entries. */
+static void bhr_apple_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int recursive, int emit_initial, int depth) {
     if (depth >= BHR_MAX_RECURSIVE_DEPTH) return;
     DIR *dir = opendir(dir_path);
     if (!dir) return;
@@ -278,27 +386,71 @@ static void bhr_apple_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t 
         if (!full) continue;
         struct stat st;
         if (lstat(full, &st) == 0) {
-            if (S_ISDIR(st.st_mode)) {
-                int already = 0;
-                for (size_t k = 0; k < w->watch_len; ++k) {
-                    if (w->watches[k].path_len == full_len && memcmp(w->watches[k].path, full, full_len) == 0) {
-                        already = 1;
-                        break;
-                    }
-                }
-                if (bhr_watch_internal(w, full, full_len, 1)) {
-                    if (emit_initial && !already) {
-                        bhr_push_pending(w, full, full_len);
-                    }
-                    bhr_apple_watch_subdirs(w, full, full_len, emit_initial, depth + 1);
-                }
-            } else if (emit_initial) {
-                bhr_push_pending(w, full, full_len);
+            if (emit_initial) bhr_push_pending(w, full, full_len);
+            if (recursive && S_ISDIR(st.st_mode) && bhr_watch_internal(w, full, full_len, 1, 0)) {
+                bhr_apple_watch_subdirs(w, full, full_len, 1, emit_initial, depth + 1);
             }
         }
         free(full);
     }
     closedir(dir);
+}
+
+/* Opens what `entry->path` names now and registers it with the kqueue. */
+static int bhr_apple_attach(BhrWatcher *w, BhrWatchEntry *entry) {
+    entry->fd = open(entry->path, O_EVTONLY | O_CLOEXEC);
+    if (entry->fd < 0) return 0;
+    struct stat st;
+    struct kevent kev;
+    EV_SET(
+        &kev,
+        (uintptr_t)entry->fd,
+        EVFILT_VNODE,
+        EV_ADD | EV_CLEAR,
+        NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME | NOTE_DELETE,
+        0,
+        (void *)(uintptr_t)entry->watch_id
+    );
+    if (fstat(entry->fd, &st) != 0 || kevent(w->kq_fd, &kev, 1, NULL, 0, NULL) < 0) {
+        close(entry->fd);
+        entry->fd = -1;
+        return 0;
+    }
+    entry->is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
+    entry->dev = st.st_dev;
+    entry->ino = st.st_ino;
+    return 1;
+}
+
+/* Watches the caller's paths again if something else is there now. */
+static void bhr_apple_check_user(BhrWatcher *w) {
+    size_t count = w->watch_len;
+    for (size_t i = 0; i < count; ++i) {
+        BhrWatchEntry *entry = &w->watches[i];
+        if (!entry->is_user) continue;
+        struct stat st;
+        int is_there = stat(entry->path, &st) == 0;
+        int is_same = is_there
+            ? (entry->fd >= 0 && entry->dev == st.st_dev && entry->ino == st.st_ino)
+            : entry->fd < 0;
+        if (is_same) continue;
+
+        int was_missing = entry->fd < 0;
+        if (!was_missing) close(entry->fd);
+        if (entry->is_dir) bhr_forget_dir(w, entry->path, entry->path_len, 0);
+        bhr_apple_free_children(entry->children, entry->child_len);
+        entry->children = NULL;
+        entry->child_len = 0;
+        int is_watched = bhr_apple_attach(w, entry);
+        if (was_missing && !is_watched) continue; /* It was reported when it went missing. */
+        bhr_push_pending(w, entry->path, entry->path_len);
+        if (is_watched && entry->is_dir) {
+            bhr_apple_scan_dir_by_id(w, entry->watch_id, 0, 0);
+            /* This can move the entries, but not their path strings. */
+            bhr_apple_watch_subdirs(w, entry->path, entry->path_len, entry->recursive, 1, 0);
+        }
+    }
+    bhr_sweep(w);
 }
 
 static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_changes, int depth) {
@@ -348,20 +500,27 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
         int64_t mt_sec = 0;
         int64_t mt_nsec = 0;
         uint64_t sz = 0;
+        ino_t ino = 0;
         int child_is_dir = 0;
         if (lstat(full, &st) == 0) {
             mt_sec = (int64_t)st.st_mtimespec.tv_sec;
             mt_nsec = (int64_t)st.st_mtimespec.tv_nsec;
             sz = (uint64_t)st.st_size;
+            ino = st.st_ino;
             child_is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
         }
 
         if (emit_changes) {
             const BhrDirChild *prev = bhr_apple_find_child(entry->children, entry->child_len, name, name_len);
-            if (!prev || prev->mtime_sec != mt_sec || prev->mtime_nsec != mt_nsec || prev->size != sz) {
+            int is_new = !prev || prev->ino != ino;
+            /* The mtime of a subdirectory changes with its entries, which have their own watch. */
+            int is_changed = !(child_is_dir && entry->recursive) &&
+                (!prev || prev->mtime_sec != mt_sec || prev->mtime_nsec != mt_nsec || prev->size != sz);
+            if (is_new || is_changed) {
                 bhr_push_pending(w, full, full_len);
             }
-            if (!prev && child_is_dir && entry->recursive && depth < BHR_MAX_RECURSIVE_DEPTH) {
+            if (is_new) bhr_forget_dir(w, full, full_len, 1);
+            if (is_new && child_is_dir && entry->recursive && depth < BHR_MAX_RECURSIVE_DEPTH) {
                 if (new_subdir_len == new_subdir_cap) {
                     size_t ncap = new_subdir_cap == 0 ? 4u : new_subdir_cap * 2u;
                     char **gp = (char **)realloc(new_subdirs, ncap * sizeof(char *));
@@ -400,6 +559,7 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
         next[next_len].mtime_sec = mt_sec;
         next[next_len].mtime_nsec = mt_nsec;
         next[next_len].size = sz;
+        next[next_len].ino = ino;
         next_len += 1u;
     }
     closedir(dir);
@@ -412,6 +572,7 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
                 char *full = bhr_join_path(entry->path, entry->path_len, entry->children[i].name, entry->children[i].name_len, &full_len);
                 if (full) {
                     bhr_push_pending(w, full, full_len);
+                    bhr_forget_dir(w, full, full_len, 1);
                     free(full);
                 }
             }
@@ -424,8 +585,8 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
 
     /* Watch newly created subdirectories after releasing pointer into w->watches */
     for (size_t i = 0; i < new_subdir_len; ++i) {
-        if (bhr_watch_internal(w, new_subdirs[i], new_subdir_lens[i], 1)) {
-            bhr_apple_watch_subdirs(w, new_subdirs[i], new_subdir_lens[i], 1, depth + 1);
+        if (bhr_watch_internal(w, new_subdirs[i], new_subdir_lens[i], 1, 0)) {
+            bhr_apple_watch_subdirs(w, new_subdirs[i], new_subdir_lens[i], 1, 1, depth + 1);
         }
         free(new_subdirs[i]);
     }
@@ -434,8 +595,8 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
 }
 #elif defined(_WIN32)
 static int bhr_win_arm(BhrWatchEntry *entry) {
-    if (!entry || entry->dir_handle == INVALID_HANDLE_VALUE || !entry->buf) return 0;
-    ResetEvent(entry->overlapped.hEvent);
+    if (entry->dir_handle == INVALID_HANDLE_VALUE) return 0;
+    ResetEvent(entry->overlapped->hEvent);
     DWORD filter = FILE_NOTIFY_CHANGE_FILE_NAME
         | FILE_NOTIFY_CHANGE_DIR_NAME
         | FILE_NOTIFY_CHANGE_SIZE
@@ -448,11 +609,40 @@ static int bhr_win_arm(BhrWatchEntry *entry) {
         entry->recursive ? TRUE : FALSE,
         filter,
         NULL,
-        &entry->overlapped,
+        entry->overlapped,
         NULL
     );
     entry->armed = ok ? 1 : 0;
     return entry->armed;
+}
+
+static void bhr_win_close(BhrWatchEntry *entry) {
+    if (entry->dir_handle == INVALID_HANDLE_VALUE) return;
+    if (entry->armed) {
+        /* The system may write to `overlapped` and `buf` until the cancelled read has ended. */
+        DWORD ignored = 0;
+        CancelIo(entry->dir_handle);
+        GetOverlappedResult(entry->dir_handle, entry->overlapped, &ignored, TRUE);
+        entry->armed = 0;
+    }
+    CloseHandle(entry->dir_handle);
+    entry->dir_handle = INVALID_HANDLE_VALUE;
+}
+
+/* Opens the directory that `entry->dir_path` names now and starts to read its changes. */
+static int bhr_win_open(BhrWatchEntry *entry) {
+    entry->dir_handle = CreateFileA(
+        entry->dir_path,
+        FILE_LIST_DIRECTORY,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+        NULL
+    );
+    if (bhr_win_arm(entry)) return 1;
+    bhr_win_close(entry);
+    return 0;
 }
 
 static int bhr_win_ieq(const char *a, size_t alen, const char *b, size_t blen) {
@@ -465,13 +655,10 @@ static int bhr_win_ieq(const char *a, size_t alen, const char *b, size_t blen) {
 
 static void bhr_win_free_entry(BhrWatcher *w, size_t idx) {
     BhrWatchEntry *entry = &w->watches[idx];
-    if (entry->dir_handle != INVALID_HANDLE_VALUE) {
-        CancelIo(entry->dir_handle);
-        CloseHandle(entry->dir_handle);
-    }
-    if (entry->overlapped.hEvent != NULL) {
-        CloseHandle(entry->overlapped.hEvent);
-    }
+    bhr_win_close(entry);
+    CloseHandle(entry->overlapped->hEvent);
+    free(entry->overlapped);
+    free(entry->dir_path);
     free(entry->buf);
     free(entry->leaf_name);
     free(entry->path);
@@ -536,14 +723,21 @@ void bhr_watcher_destroy(uint64_t handle) {
     free(w);
 }
 
-static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, int recursive) {
+static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, int recursive, int is_user) {
+    (void)is_user;
     if (!w || !path || len == 0) return 0;
 
     for (size_t i = 0; i < w->watch_len; ++i) {
+#if defined(__linux__) || defined(__APPLE__)
+        if (w->watches[i].dead) continue;
+#endif
         if (w->watches[i].path_len == len && memcmp(w->watches[i].path, path, len) == 0) {
             if (recursive) {
                 w->watches[i].recursive = 1;
             }
+#if defined(__linux__) || defined(__APPLE__)
+            w->watches[i].is_user |= is_user;
+#endif
             return 1;
         }
     }
@@ -559,113 +753,63 @@ static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, 
     }
 
 #if defined(__linux__)
-    uint32_t mask = IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_ATTRIB;
     struct stat st;
     if (stat(cpath, &st) != 0) {
         free(cpath);
         return 0;
     }
     int is_dir = S_ISDIR(st.st_mode) ? 1 : 0;
-    int wd = -1;
-    char *leaf_copy = NULL;
-    size_t leaf_len = 0;
-
-    if (is_dir) {
-        wd = inotify_add_watch(w->inotify_fd, cpath, mask);
-        if (wd < 0) {
-            free(cpath);
-            return 0;
-        }
-    } else {
-        const char *last_slash = strrchr(cpath, '/');
-        char *parent_dir = NULL;
-        const char *leaf = cpath;
-        if (last_slash) {
-            leaf = last_slash + 1;
-            size_t dir_len = (size_t)(last_slash - cpath);
-            if (dir_len == 0) {
-                parent_dir = (char *)malloc(2);
-                if (parent_dir) {
-                    parent_dir[0] = '/';
-                    parent_dir[1] = '\0';
-                }
-            } else {
-                parent_dir = (char *)malloc(dir_len + 1);
-                if (parent_dir) {
-                    memcpy(parent_dir, cpath, dir_len);
-                    parent_dir[dir_len] = '\0';
-                }
-            }
-        } else {
-            parent_dir = (char *)malloc(2);
-            if (parent_dir) {
-                parent_dir[0] = '.';
-                parent_dir[1] = '\0';
-            }
-        }
-        leaf_len = strlen(leaf);
-        leaf_copy = (char *)malloc(leaf_len + 1);
-        if (!parent_dir || !leaf_copy || leaf_len == 0) {
-            free(parent_dir);
-            free(leaf_copy);
-            free(cpath);
-            return 0;
-        }
-        memcpy(leaf_copy, leaf, leaf_len + 1);
-        wd = inotify_add_watch(w->inotify_fd, parent_dir, mask);
-        free(parent_dir);
-        if (wd < 0) {
-            free(leaf_copy);
-            free(cpath);
-            return 0;
-        }
+    const char *last_slash = strrchr(cpath, '/');
+    const char *leaf = last_slash ? last_slash + 1 : cpath;
+    const char *dir = cpath;
+    size_t dir_len = len;
+    if (!is_dir) {
+        dir = last_slash ? cpath : ".";
+        dir_len = last_slash && last_slash != cpath ? (size_t)(last_slash - cpath) : 1u;
     }
-
-    BhrWatchEntry *entry = &w->watches[w->watch_len++];
-    entry->path = cpath;
-    entry->path_len = len;
-    entry->recursive = (is_dir && recursive) ? 1 : 0;
-    entry->wd = wd;
-    entry->is_dir = is_dir;
-    entry->leaf_name = leaf_copy;
-    entry->leaf_len = leaf_len;
+    BhrWatchEntry fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.path = cpath;
+    fresh.path_len = len;
+    fresh.recursive = (is_dir && recursive) ? 1 : 0;
+    fresh.is_user = is_user;
+    fresh.is_dir = is_dir;
+    fresh.dir_path = (char *)malloc(dir_len + 1u);
+    fresh.leaf_len = is_dir ? 0 : strlen(leaf);
+    fresh.leaf_name = (char *)malloc(fresh.leaf_len + 1u);
+    if (!fresh.dir_path || !fresh.leaf_name) {
+        free(fresh.dir_path);
+        free(fresh.leaf_name);
+        free(cpath);
+        return 0;
+    }
+    memcpy(fresh.dir_path, dir, dir_len);
+    fresh.dir_path[dir_len] = '\0';
+    memcpy(fresh.leaf_name, leaf, fresh.leaf_len);
+    fresh.leaf_name[fresh.leaf_len] = '\0';
+    if (!bhr_linux_attach(w, &fresh)) {
+        free(fresh.dir_path);
+        free(fresh.leaf_name);
+        free(cpath);
+        return 0;
+    }
+    w->watches[w->watch_len++] = fresh;
     return 1;
 #elif defined(__APPLE__)
-    int fd = open(cpath, O_EVTONLY);
-    if (fd < 0) {
+    BhrWatchEntry fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.path = cpath;
+    fresh.path_len = len;
+    fresh.is_user = is_user;
+    fresh.watch_id = w->next_watch_id++;
+    if (!bhr_apple_attach(w, &fresh)) {
         free(cpath);
         return 0;
     }
-    struct stat st;
-    int is_dir = (fstat(fd, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
-    uint64_t wid = w->next_watch_id++;
-    struct kevent kev;
-    EV_SET(
-        &kev,
-        (uintptr_t)fd,
-        EVFILT_VNODE,
-        EV_ADD | EV_CLEAR,
-        NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME | NOTE_DELETE,
-        0,
-        (void *)(uintptr_t)wid
-    );
-    if (kevent(w->kq_fd, &kev, 1, NULL, 0, NULL) < 0) {
-        close(fd);
-        free(cpath);
-        return 0;
-    }
-    BhrWatchEntry *entry = &w->watches[w->watch_len++];
-    entry->path = cpath;
-    entry->path_len = len;
-    entry->recursive = (is_dir && recursive) ? 1 : 0;
-    entry->watch_id = wid;
-    entry->fd = fd;
-    entry->is_dir = is_dir;
-    entry->dir_dirty = 0;
-    entry->children = NULL;
-    entry->child_len = 0;
-    if (is_dir) {
-        bhr_apple_scan_dir_by_id(w, wid, 0, 0);
+    fresh.recursive = (fresh.is_dir && recursive) ? 1 : 0;
+    w->watches[w->watch_len++] = fresh;
+    if (fresh.is_dir) {
+        bhr_apple_scan_dir_by_id(w, fresh.watch_id, 0, 0);
     }
     return 1;
 #elif defined(_WIN32)
@@ -717,48 +861,30 @@ static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, 
         memcpy(leaf_copy, leaf, leaf_len + 1);
     }
 
-    HANDLE dh = CreateFileA(
-        watch_dir,
-        FILE_LIST_DIRECTORY,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        NULL,
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-        NULL
-    );
-    free(watch_dir);
-    if (dh == INVALID_HANDLE_VALUE) {
-        free(leaf_copy);
-        free(cpath);
-        return 0;
-    }
-
+    BhrWatchEntry fresh;
+    memset(&fresh, 0, sizeof(fresh));
+    fresh.path = cpath;
+    fresh.path_len = len;
+    fresh.recursive = (is_dir && recursive) ? 1 : 0;
+    fresh.dir_handle = INVALID_HANDLE_VALUE;
+    fresh.dir_path = watch_dir;
+    fresh.is_dir = is_dir;
+    fresh.leaf_name = leaf_copy;
+    fresh.leaf_len = leaf_len;
+    fresh.buf = (uint8_t *)malloc(BHR_WIN_BUF_SIZE);
+    fresh.overlapped = (OVERLAPPED *)calloc(1, sizeof(OVERLAPPED));
     HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
-    uint8_t *buf = (uint8_t *)malloc(BHR_WIN_BUF_SIZE);
-    if (!ev || !buf) {
+    if (fresh.overlapped) fresh.overlapped->hEvent = ev;
+    if (!ev || !fresh.buf || !fresh.overlapped || !bhr_win_open(&fresh)) {
         if (ev) CloseHandle(ev);
-        free(buf);
-        CloseHandle(dh);
+        free(fresh.overlapped);
+        free(fresh.buf);
         free(leaf_copy);
+        free(watch_dir);
         free(cpath);
         return 0;
     }
-
-    BhrWatchEntry *entry = &w->watches[w->watch_len++];
-    memset(entry, 0, sizeof(BhrWatchEntry));
-    entry->path = cpath;
-    entry->path_len = len;
-    entry->recursive = (is_dir && recursive) ? 1 : 0;
-    entry->dir_handle = dh;
-    entry->overlapped.hEvent = ev;
-    entry->buf = buf;
-    entry->is_dir = is_dir;
-    entry->leaf_name = leaf_copy;
-    entry->leaf_len = leaf_len;
-    if (!bhr_win_arm(entry)) {
-        bhr_remove_watch_at(w, w->watch_len - 1u);
-        return 0;
-    }
+    w->watches[w->watch_len++] = fresh;
     return 1;
 #else
     struct stat st;
@@ -781,13 +907,15 @@ static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, 
 uint32_t bhr_watcher_watch(uint64_t handle, const uint8_t *path, size_t len) {
     if (handle == 0 || !path || len == 0) return 0;
     BhrWatcher *w = (BhrWatcher *)(uintptr_t)handle;
-    return bhr_watch_internal(w, (const char *)path, len, 0);
+    return bhr_watch_internal(w, (const char *)path, len, 0, 1);
 }
+
+uint32_t bhr_watcher_unwatch(uint64_t handle, const uint8_t *path, size_t len);
 
 uint32_t bhr_watcher_watch_recursive(uint64_t handle, const uint8_t *path, size_t len) {
     if (handle == 0 || !path || len == 0) return 0;
     BhrWatcher *w = (BhrWatcher *)(uintptr_t)handle;
-    if (!bhr_watch_internal(w, (const char *)path, len, 1)) {
+    if (!bhr_watch_internal(w, (const char *)path, len, 1, 1)) {
         return 0;
     }
 #if defined(__linux__)
@@ -797,7 +925,11 @@ uint32_t bhr_watcher_watch_recursive(uint64_t handle, const uint8_t *path, size_
         cpath[len] = '\0';
         struct stat st;
         if (stat(cpath, &st) == 0 && S_ISDIR(st.st_mode)) {
-            bhr_linux_watch_subdirs(w, cpath, len, 0, 0);
+            if (!bhr_linux_watch_subdirs(w, cpath, len, 1, 0, 0)) {
+                free(cpath);
+                bhr_watcher_unwatch(handle, path, len);
+                return 0;
+            }
         }
         free(cpath);
     }
@@ -808,7 +940,7 @@ uint32_t bhr_watcher_watch_recursive(uint64_t handle, const uint8_t *path, size_
         cpath[len] = '\0';
         struct stat st;
         if (stat(cpath, &st) == 0 && S_ISDIR(st.st_mode)) {
-            bhr_apple_watch_subdirs(w, cpath, len, 0, 0);
+            bhr_apple_watch_subdirs(w, cpath, len, 1, 0, 0);
         }
         free(cpath);
     }
@@ -871,9 +1003,7 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
             if (offset + step > (size_t)n) break;
 
             if ((ev->mask & IN_Q_OVERFLOW) != 0) {
-                for (size_t i = 0; i < w->watch_len; ++i) {
-                    bhr_push_pending(w, w->watches[i].path, w->watches[i].path_len);
-                }
+                w->lost_events = 1;
                 offset += step;
                 continue;
             }
@@ -881,17 +1011,28 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
             size_t name_len = (ev->len > 0 && ev->name[0] != '\0') ? strnlen(ev->name, (size_t)ev->len) : 0;
             size_t current_watches = w->watch_len;
             for (size_t i = 0; i < current_watches; ++i) {
-                if (w->watches[i].wd != ev->wd) continue;
+                if (w->watches[i].dead || w->watches[i].wd != ev->wd) continue;
 
-                if (w->watches[i].is_dir) {
+                if ((ev->mask & IN_IGNORED) != 0) {
+                    /* The directory is gone. */
+                    if (w->watches[i].is_user) {
+                        w->watches[i].wd = -1;
+                        bhr_push_pending(w, w->watches[i].path, w->watches[i].path_len);
+                    } else {
+                        w->watches[i].dead = 1;
+                    }
+                } else if (w->watches[i].is_dir) {
                     if (name_len > 0) {
                         size_t full_len = 0;
                         char *full = bhr_join_path(w->watches[i].path, w->watches[i].path_len, ev->name, name_len, &full_len);
                         if (full) {
                             bhr_push_pending(w, full, full_len);
-                            if (w->watches[i].recursive && (ev->mask & (IN_CREATE | IN_MOVED_TO)) && (ev->mask & IN_ISDIR)) {
-                                if (bhr_watch_internal(w, full, full_len, 1)) {
-                                    bhr_linux_watch_subdirs(w, full, full_len, 1, 0);
+                            if (w->watches[i].recursive && (ev->mask & IN_ISDIR) &&
+                                (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM))) {
+                                /* A watch follows its directory, so an older one no longer belongs to this path. */
+                                bhr_forget_dir(w, full, full_len, 1);
+                                if ((ev->mask & (IN_CREATE | IN_MOVED_TO)) && bhr_watch_internal(w, full, full_len, 1, 0)) {
+                                    bhr_linux_watch_subdirs(w, full, full_len, 1, 1, 0);
                                 }
                             }
                             free(full);
@@ -909,15 +1050,12 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
             offset += step;
         }
     }
+    bhr_linux_check_user(w);
 #elif defined(__APPLE__)
     struct kevent events[64];
     struct timespec ts;
     ts.tv_sec = 0;
     ts.tv_nsec = 0;
-
-    uint64_t *dirty_ids = NULL;
-    size_t dirty_len = 0;
-    size_t dirty_cap = 0;
 
     for (;;) {
         int n = kevent(w->kq_fd, NULL, 0, events, 64, &ts);
@@ -933,63 +1071,49 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
                 BhrWatchEntry *entry = &w->watches[idx];
                 if (!entry->is_dir) {
                     bhr_push_pending(w, entry->path, entry->path_len);
-                } else if (!entry->dir_dirty) {
+                } else {
                     entry->dir_dirty = 1;
-                    if (dirty_len == dirty_cap) {
-                        size_t ncap = dirty_cap == 0 ? 8u : dirty_cap * 2u;
-                        uint64_t *grown = (uint64_t *)realloc(dirty_ids, ncap * sizeof(uint64_t));
-                        if (grown) {
-                            dirty_ids = grown;
-                            dirty_cap = ncap;
-                        }
-                    }
-                    if (dirty_len < dirty_cap) {
-                        dirty_ids[dirty_len++] = wid;
-                    }
                 }
-                if ((events[i].fflags & (NOTE_RENAME | NOTE_DELETE)) != 0) {
-                    int new_fd = open(entry->path, O_EVTONLY);
-                    if (new_fd >= 0) {
-                        if (entry->fd >= 0) close(entry->fd);
-                        entry->fd = new_fd;
-                        struct kevent rearm;
-                        EV_SET(
-                            &rearm,
-                            (uintptr_t)new_fd,
-                            EVFILT_VNODE,
-                            EV_ADD | EV_CLEAR,
-                            NOTE_WRITE | NOTE_EXTEND | NOTE_ATTRIB | NOTE_RENAME | NOTE_DELETE,
-                            0,
-                            (void *)(uintptr_t)wid
-                        );
-                        kevent(w->kq_fd, &rearm, 1, NULL, 0, NULL);
-                    } else if (entry->fd >= 0) {
-                        close(entry->fd);
-                        entry->fd = -1;
-                    }
+                if (!entry->is_user && (events[i].fflags & (NOTE_RENAME | NOTE_DELETE)) != 0) {
+                    /* The scan of the parent watches whatever is at this path now. */
+                    bhr_forget_dir(w, entry->path, entry->path_len, 1);
                 }
             }
         }
         if (n < 64) break;
     }
 
-    /* Scan ONLY directories whose vnode fired in kevent (zero scans when kevent returned 0) */
-    for (size_t i = 0; i < dirty_len; ++i) {
-        size_t idx = bhr_apple_find_by_id(w, dirty_ids[i]);
-        if (idx != SIZE_MAX) {
-            w->watches[idx].dir_dirty = 0;
-            bhr_apple_scan_dir_by_id(w, dirty_ids[i], 1, 0);
-        }
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t now_ms = (uint64_t)now.tv_sec * 1000u + (uint64_t)now.tv_nsec / 1000000u;
+    int scan_all = now_ms - w->last_scan_ms >= BHR_APPLE_SCAN_MS;
+    if (scan_all) w->last_scan_ms = now_ms;
+    size_t current_watches = w->watch_len;
+    for (size_t i = 0; i < current_watches; ++i) {
+        if (w->watches[i].dead || !w->watches[i].is_dir || !(scan_all || w->watches[i].dir_dirty)) continue;
+        w->watches[i].dir_dirty = 0;
+        bhr_apple_scan_dir_by_id(w, w->watches[i].watch_id, 1, 0);
     }
-    free(dirty_ids);
+    bhr_sweep(w);
+    bhr_apple_check_user(w);
 #elif defined(_WIN32)
     for (size_t i = 0; i < w->watch_len; ++i) {
         BhrWatchEntry *entry = &w->watches[i];
-        if (!entry->armed) continue;
-        DWORD bytes_transferred = 0;
-        if (!GetOverlappedResult(entry->dir_handle, &entry->overlapped, &bytes_transferred, FALSE)) {
+        if (entry->dir_handle == INVALID_HANDLE_VALUE) {
+            if (bhr_win_open(entry)) bhr_push_pending(w, entry->path, entry->path_len);
             continue;
         }
+        DWORD bytes_transferred = 0;
+        if (!GetOverlappedResult(entry->dir_handle, entry->overlapped, &bytes_transferred, FALSE)) {
+            if (GetLastError() == ERROR_IO_INCOMPLETE) continue;
+            /* The directory is gone, or the system lost events. */
+            entry->armed = 0;
+            bhr_win_close(entry);
+            bhr_win_open(entry);
+            bhr_push_pending(w, entry->path, entry->path_len);
+            continue;
+        }
+        entry->armed = 0;
         if (bytes_transferred == 0) {
             bhr_push_pending(w, entry->path, entry->path_len);
         } else {
@@ -1016,7 +1140,11 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
                                 if (!has_sep) full[pos++] = '/';
                                 memcpy(full + pos, rel, (size_t)utf8_len);
                                 full[full_len] = '\0';
-                                bhr_push_pending(w, full, full_len);
+                                /* A directory counts as modified when one of its entries changes, which has its own record. */
+                                DWORD full_attrs = fni->Action == FILE_ACTION_MODIFIED ? GetFileAttributesA(full) : INVALID_FILE_ATTRIBUTES;
+                                if (full_attrs == INVALID_FILE_ATTRIBUTES || (full_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                                    bhr_push_pending(w, full, full_len);
+                                }
                                 free(full);
                             }
                         } else if (entry->leaf_name && bhr_win_ieq(rel, (size_t)utf8_len, entry->leaf_name, entry->leaf_len)) {
@@ -1029,7 +1157,7 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
                 offset += (size_t)fni->NextEntryOffset;
             }
         }
-        bhr_win_arm(entry);
+        if (!bhr_win_arm(entry)) bhr_win_close(entry);
     }
 #else
     for (size_t i = 0; i < w->watch_len; ++i) {
