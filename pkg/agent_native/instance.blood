@@ -48,6 +48,16 @@ pub struct agent_native.Instance<A, W> {
 	priv own_writes: Vec<str>
 	/// The server registry shows an older state than the last app in `apps`.
 	priv are_panels_old: bool
+	/// Increases when the picture may have changed.
+	priv picture_seq: u64
+	/// How many pictures `poll` has drawn because a client asked for one.
+	priv drawn: u64
+	/// Increases when `scene.list`, `scene.get`, `held` or `problems` may have changed.
+	priv scenes_seq: u64
+	/// Which scene entities the world that is shown still has, in the order of its scenes.
+	/// It was right when that world had the write counter `alive_at`.
+	priv alive: Vec<bool>
+	priv alive_at: Option<EventState>
 	pub frame_us: u64
 }
 
@@ -98,6 +108,11 @@ pub fn agent_native.Instance.open<A: plugin.AppRunner + agent_native.Game<W>, W:
 		own_writes: [],
 		is_frame_old: true,
 		are_panels_old: true,
+		picture_seq: 0u64,
+		drawn: 0u64,
+		scenes_seq: 0u64,
+		alive: [],
+		alive_at: .None,
 		frame_us: 0u64,
 	}
 }
@@ -129,21 +144,31 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 	}
 	start_poll(mut srv)
 	let served = srv.requests_served
-	while next_request(mut srv) is .Some((at, req)) {
-		if inst.are_panels_old {
-			sync_panels(mut inst, mut srv)
-		}
-		if req.method == "studio.viewport_frame" && inst.is_frame_old {
-			let shown = inst.apps.len() - 1u64
-			if draw(inst.apps[shown].app, inst.apps[shown].lp) is .Some(frame) {
-				srv.publish_preview_png("", frame.width, frame.height, frame.png)
-			} else {
-				srv.viewport_data_b64 = ""
+	loop {
+		while next_request(mut srv) is .Some((at, req)) {
+			if req.method == "events.next" {
+				let shown = inst.apps.len() - 1u64
+				start_wait(mut srv, at, req, inst.apps[shown].app, true)
+				continue
 			}
-			inst.is_frame_old = false
+			if inst.are_panels_old {
+				sync_panels(mut inst, mut srv)
+			}
+			if req.method == "studio.viewport_frame" && inst.is_frame_old {
+				let shown = inst.apps.len() - 1u64
+				if draw(inst.apps[shown].app, inst.apps[shown].lp) is .Some(frame) {
+					srv.publish_preview_png("", frame.width, frame.height, frame.png)
+					inst.drawn += 1u64
+				} else {
+					srv.viewport_data_b64 = ""
+				}
+				inst.is_frame_old = false
+			}
+			let response = answer(mut inst, mut srv, at, req)
+			reply(mut srv, at, response)
 		}
-		let response = answer(mut inst, mut srv, at, req)
-		reply(mut srv, at, response)
+		note_events(mut inst, mut srv)
+		if !answer_events(mut srv) { break }
 	}
 	let _ = finish_poll(mut srv)
 	// A holder may have closed its connection.
@@ -154,6 +179,66 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 priv fn mark_changed<A, W>(mut inst: agent_native.Instance<A, W>) {
 	inst.is_frame_old = true
 	inst.are_panels_old = true
+	inst.picture_seq += 1u64
+}
+
+/// Compares what clients wait for with its last known state.
+priv fn note_events<A: plugin.AppRunner + ecs.Reflect, W>(mut inst: agent_native.Instance<A, W>, mut srv: agent_native.RpcServer) {
+	let shown = inst.apps.len() - 1u64
+	for i in 0u64..srv.events.keys.len() {
+		if !is_awaited(srv, i) {
+			continue
+		}
+		let key = srv.events.keys[i].key
+		if inst.are_panels_old && (key == EventKey.Plugins || key == EventKey.Media) {
+			sync_panels(mut inst, mut srv)
+		}
+		let state = match key {
+			EventKey.Scenes => {
+				note_alive(mut inst)
+				EventState { a: inst.world_seq, b: inst.scenes_seq }
+			}
+			EventKey.Play => {
+				let bits: u64 = 0u64
+				for is_set in [is_playing(inst), inst.live, inst.files_newer, srv.paused] {
+					bits = bits * 2u64 + if is_set { 1u64 } else { 0u64 }
+				}
+				EventState { a: inst.world_seq, b: bits }
+			}
+			// A picture that a client asked for is not news.
+			EventKey.Viewport => EventState { a: inst.picture_seq, b: srv.viewport_seq - inst.drawn },
+			_ => host_state(mut srv, inst.apps[shown].app, inst.world_seq, key),
+		}
+		note_state(mut srv.events, i, state)
+	}
+}
+
+/// `scene.list` shows which scene entities the game has removed. This looks for them only after the game added or
+/// removed any entity.
+priv fn note_alive<A: ecs.Reflect, W>(mut inst: agent_native.Instance<A, W>) {
+	let shown = inst.apps.len() - 1u64
+	let now = EventState { a: inst.world_seq, b: ecs.Reflect.entities_write_seq(inst.apps[shown].app) }
+	if inst.alive_at == .Some(now) {
+		return
+	}
+	inst.alive_at = .Some(now)
+	let alive: Vec<bool> = []
+	for loaded in inst.apps[shown].set.scenes {
+		for item in loaded.entities {
+			alive.push(ecs.Reflect.is_entity_alive(inst.apps[shown].app, item.entity))
+		}
+	}
+	if alive != inst.alive {
+		inst.alive = move alive
+		inst.scenes_seq += 1u64
+	}
+}
+
+priv fn set_problems<A, W>(mut inst: agent_native.Instance<A, W>, problems: Vec<scene.Problem>) {
+	if inst.problems != problems {
+		inst.problems = problems.clone()
+		inst.scenes_seq += 1u64
+	}
 }
 
 /// Copies the panels and media of the app that is shown into the server registry.
@@ -212,7 +297,10 @@ priv fn answer<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.
 			"scene.redo" => std.json.encode(change_scenes(mut inst, mut srv, at, SceneStep.Redo)?),
 			"scene.hold" => {
 				srv.peers[at].is_holding = true
-				inst.is_held = true
+				if !inst.is_held {
+					inst.is_held = true
+					inst.scenes_seq += 1u64
+				}
 				std.json.encode(instance_status(inst, srv, at))
 			}
 			"scene.release" => {
@@ -448,7 +536,10 @@ priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, 
 		scene.apply_live(mut inst.apps[1].set, mut inst.apps[1].app, done, play_tick)
 	}
 	files_changed(mut inst)
-	mark_changed(mut inst)
+	inst.scenes_seq += 1u64
+	if inst.live || !is_playing(inst) {
+		mark_changed(mut inst)
+	}
 	done
 }
 
@@ -531,6 +622,7 @@ priv fn end_hold<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + st
 		at += 1u64
 	}
 	inst.is_held = false
+	inst.scenes_seq += 1u64
 	recheck(mut inst, mut srv)
 	true
 }
@@ -593,7 +685,7 @@ priv fn recheck<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std
 ) needs { std.sys.Fs } {
 	inst.is_recheck_due = false
 	if inst.apps[0].set.same_dir(inst.root) {
-		inst.problems = []
+		set_problems(mut inst, [])
 	} else {
 		let _ = reload(mut inst, mut srv)
 	}
@@ -608,13 +700,14 @@ priv fn reload<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.
 		let next = build_app<A, W>(inst.create, inst.root)?
 		inst.apps[0].lp.shutdown(mut inst.apps[0].app)
 		inst.apps[0] = move next
+		inst.scenes_seq += 1u64
 	} catch {
 		scene.Refused { problems } => {
-			inst.problems = problems.clone()
+			set_problems(mut inst, problems)
 			return problems.clone()
 		}
 	}
-	inst.problems = []
+	set_problems(mut inst, [])
 	files_changed(mut inst)
 	if !is_playing(inst) {
 		show_other_app(mut inst, mut srv)
@@ -639,11 +732,11 @@ priv fn start_play<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + 
 		build_app<A, W>(inst.create, inst.root)?
 	} catch {
 		scene.Refused { problems } => {
-			inst.problems = problems.clone()
+			set_problems(mut inst, problems)
 			fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) }
 		}
 	}
-	inst.problems = []
+	set_problems(mut inst, [])
 	inst.apps.push(move play)
 	inst.live = live
 	files_changed(mut inst)

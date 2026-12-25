@@ -59,7 +59,10 @@ pub linear struct agent_native.RpcPeer {
 	pub history: scene.History
 	/// The client asked for `scene.hold` and has not released it.
 	pub is_holding: bool
+	/// The client waits for a change. Its next requests stay in `inbox` until it has its answer.
+	priv waiting: Option<EventWait>
 	/// The client sends nothing more. The connection closes once the complete lines that arrived are answered.
+	/// It also closes if one of them has to wait for a change, because the server cannot tell this client from one that is gone.
 	pub at_eof: bool
 	/// The server closes the connection at the end of the current poll.
 	pub closing: bool
@@ -84,6 +87,7 @@ pub linear struct agent_native.RpcServer {
 	pub viewport_seq: u64
 	pub viewport_data_b64: str
 	pub media_catalog: assets.MediaCatalog
+	priv events: EventLog
 }
 
 priv fn parse_rpc_ipv4(host: str) -> std.sys.Ipv4Addr {
@@ -98,7 +102,8 @@ priv fn parse_rpc_ipv4(host: str) -> std.sys.Ipv4Addr {
 }
 
 /// Binds a non-blocking TCP JSON-RPC listener on `listen_addr:port` (e.g. `"127.0.0.1"` or `"0.0.0.0"`, `0` = ephemeral port).
-pub fn agent_native.RpcServer.bind(listen_addr: str, port: u16, app_title: str) -> agent_native.RpcServer needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn agent_native.RpcServer.bind(listen_addr: str, port: u16, app_title: str) -> agent_native.RpcServer needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
+	let events = new_event_log()?
 	let ip = parse_rpc_ipv4(listen_addr)
 	let addr = std.sys.SocketAddr.V4 { ip: ip, port: port }
 	let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16i32 })?
@@ -122,11 +127,12 @@ pub fn agent_native.RpcServer.bind(listen_addr: str, port: u16, app_title: str) 
 		viewport_seq: 0u64,
 		viewport_data_b64: "",
 		media_catalog: assets.MediaCatalog.new(),
+		events: move events,
 	}
 }
 
 /// Binds a non-blocking TCP JSON-RPC listener on `127.0.0.1:port` (`0` = OS-assigned port).
-pub fn agent_native.RpcServer.bind_loopback(port: u16, app_title: str) -> agent_native.RpcServer needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn agent_native.RpcServer.bind_loopback(port: u16, app_title: str) -> agent_native.RpcServer needs { std.sys.Net, std.sys.Random } fails { std.sys.IoError } {
 	agent_native.RpcServer.bind("127.0.0.1", port, app_title)?
 }
 
@@ -318,6 +324,7 @@ priv fn start_poll(mut srv: agent_native.RpcServer) needs { std.sys.Net } {
 				scan_from: 0u64,
 				history: scene.History.new(),
 				is_holding: false,
+				waiting: .None,
 				at_eof: false,
 				closing: false,
 			})
@@ -338,12 +345,12 @@ priv fn start_poll(mut srv: agent_native.RpcServer) needs { std.sys.Net } {
 	}
 }
 
-/// Returns the next request that has arrived and the index of its peer.
+/// Returns the next request that has arrived and the index of its peer. It skips a peer that still waits for an answer.
 /// It answers a line that is not a request itself and closes that connection. A web page can send an HTTP request
 /// to this port, and the body may hold a line that is a valid request. The server must not reach that line.
 priv fn next_request(mut srv: agent_native.RpcServer) -> Option<(u64, agent.RpcRequest)> needs { std.sys.Net } {
 	for at in 0u64..srv.peers.len() {
-		while !srv.peers[at].closing && srv.peers[at].outbox.len() == 0u64 {
+		while !srv.peers[at].closing && srv.peers[at].outbox.len() == 0u64 && srv.peers[at].waiting is .None {
 			let (status, line) = pop_peer_line(mut srv.peers[at])
 			if status == 0u32 {
 				break
@@ -390,7 +397,11 @@ priv fn finish_poll(mut srv: agent_native.RpcServer) -> u64 needs { std.sys.Net 
 	let at: u64 = 0u64
 	while at < srv.peers.len() {
 		if srv.peers[at].at_eof && srv.peers[at].outbox.len() == 0u64 {
-			// `next_request` has taken every complete line of this peer.
+			// `next_request` has taken every complete line of this peer, or the peer waits for a change.
+			srv.peers[at].closing = true
+		}
+		if srv.peers[at].waiting is .Some(_) && srv.peers[at].inbox.len() > RPC_MAX_INBOX_LINE {
+			// The server reads no further, so it would not see the end of this connection.
 			srv.peers[at].closing = true
 		}
 		any_closing = any_closing || srv.peers[at].closing
@@ -593,12 +604,20 @@ pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
 ) -> (u64, u64) needs { std.sys.Net } {
 	start_poll(mut srv)
 	let served = srv.requests_served
-	while next_request(mut srv) is .Some((at, req)) {
-		let out = dispatch_studio_or_agent(mut srv, mut w, req, tick, frame_us)
-		if out.control is .Some(ctrl) {
-			on_control(mut w, move ctrl, mut tick)
+	loop {
+		while next_request(mut srv) is .Some((at, req)) {
+			if req.method == "events.next" {
+				start_wait(mut srv, at, req, w, false)
+				continue
+			}
+			let out = dispatch_studio_or_agent(mut srv, mut w, req, tick, frame_us)
+			if out.control is .Some(ctrl) {
+				on_control(mut w, move ctrl, mut tick)
+			}
+			reply(mut srv, at, out.response_json)
 		}
-		reply(mut srv, at, out.response_json)
+		note_host_events(mut srv, w)
+		if !answer_events(mut srv) { break }
 	}
 	let pending_out_bytes = finish_poll(mut srv)
 	(srv.requests_served - served, pending_out_bytes)
@@ -751,6 +770,13 @@ pub fn agent_native.RpcClient.fetch_status(mut cli: agent_native.RpcClient) -> O
 	try { .Some(std.json.decode<agent_native.StudioStatus>(resp.result_json)?) } catch { std.json.Bad { .. } => .None }
 }
 
+/// Asks for the names of the things that changed. With `since` set, it blocks until the server has one.
+pub fn agent_native.RpcClient.next_events(mut cli: agent_native.RpcClient, p: agent_native.EventsNextParams) -> Option<agent_native.EventsNextResult> needs { std.sys.Net } {
+	let .Some(resp) = cli.call("events.next", std.json.encode(p)) else { return .None }
+	if !resp.ok { return .None }
+	try { .Some(std.json.decode<agent_native.EventsNextResult>(resp.result_json)?) } catch { std.json.Bad { .. } => .None }
+}
+
 pub fn agent_native.RpcClient.fetch_schema(mut cli: agent_native.RpcClient) -> Option<ecs.WorldSchema> needs { std.sys.Net } {
 	let .Some(resp) = cli.call("world.schema", "{}") else { return .None }
 	if !resp.ok { return .None }
@@ -875,7 +901,7 @@ priv struct StudioTestWorld {
 }
 
 test "agent_native live non-blocking TCP JSON-RPC server and client attach" {
-	provide { std.sys.Net.Live } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "TestGame")?
 		defer agent_native.RpcServer.close(move srv)
 		let port = srv.port
@@ -937,7 +963,7 @@ test "agent_native live non-blocking TCP JSON-RPC server and client attach" {
 }
 
 test "agent_native RpcServer supports configurable bind address, bearer token auth, and studio.viewport_frame streaming" {
-	provide { std.sys.Net.Live } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
 		let srv = agent_native.RpcServer.bind("0.0.0.0", 0u16, "SecureGame")?
 		defer agent_native.RpcServer.close(move srv)
 		assert(srv.listen_addr == "0.0.0.0")
@@ -986,7 +1012,7 @@ test "agent_native RpcServer supports configurable bind address, bearer token au
 }
 
 test "agent_native studio.media_catalog RPC serves MediaCatalog with bearer auth and RpcClient.fetch_media_catalog" {
-	provide { std.sys.Net.Live } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "MediaStudioGame")?
 		defer agent_native.RpcServer.close(move srv)
 		assert(srv.media_catalog.entries.is_empty())
@@ -1108,7 +1134,7 @@ priv struct RpcBridgeApp {
 }
 
 test "agent_native RpcServer.poll_with_app mutates app.world directly, advances sim.step in lockstep with FixedClock, and refreshes paused WorldView" {
-	provide { std.sys.Net.Live } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "LivePluginGame")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
@@ -1180,7 +1206,7 @@ priv fn read_line_from_buf(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> str needs
 }
 
 test "rpc_large_frame_roundtrip" {
-	provide { std.sys.Net.Live } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "LargeFrameGame")?
 		defer agent_native.RpcServer.close(move srv)
 
@@ -1269,7 +1295,7 @@ test "rpc_large_frame_roundtrip" {
 }
 
 test "rpc_peer_removal_keeps_buffers" {
-	provide { std.sys.Net.Live } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "MultiPeerGame")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
@@ -1364,7 +1390,7 @@ test "rpc_peer_removal_keeps_buffers" {
 }
 
 test "since_seq_unchanged" {
-	provide { std.sys.Net.Live } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "SinceSeqGame")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }

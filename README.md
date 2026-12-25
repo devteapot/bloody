@@ -150,6 +150,7 @@ Each request is one line of JSON, and `params_json` is a string that holds the p
 | `scene.hold`, `scene.release` | `{}` | The status. Between the two, the server leaves the scene files alone. |
 | `play.start` | `{"live":false}` | The status. The game starts at tick 0 from the scene files. |
 | `play.stop` | `{}` | The status. The game's world is discarded. |
+| `events.next` | `{"keys":["scenes"]}` | Which of the listed things changed. The server holds the request until one does. |
 
 An edit writes the files before it answers. `SetRow` and `RemoveRow` carry the row that the client last saw in `before`, and the server refuses the edit if the file holds something else. If somebody changed those files outside the server, the server refuses the edit with `disk_changed` and loads the files again.
 
@@ -158,6 +159,30 @@ The server watches the scene files. When they change outside the server, for exa
 A client sends `scene.hold` before it changes many files, for example with `git merge`. Until the same client sends `scene.release` or closes its connection, `scene.edit`, `scene.undo`, `scene.redo`, and `play.start` fail with `held` for every client, and the server loads no files. Several clients can hold at the same time. When the last hold ends, the server compares all files once and loads them if they differ. The status that `scene.release` returns has the `problems`, and `held` is true if another client still holds.
 
 `play.start` builds a second copy of the game, so nothing from the simulation reaches the files. While the game plays, `world.*`, `sim.*`, and `studio.*` requests use that copy. While it is stopped, requests that would change the world fail with `not_playing`. With `"live":true`, scene edits also apply to the running game, and only the fields that an edit changed are overwritten.
+
+A client that shows the scenes or the game sends `events.next` to hear about changes, so it does not have to poll. The answer has only names, and the client then asks for those things again. It works in three steps:
+
+1. Send `{"keys":["scenes","table:bodies"]}`. The server answers at once, for example with `{"instance":"9f86d081884c7d65","seq":12,"changed":[]}`.
+2. Load what the keys stand for.
+3. Send the same keys with `"since":12,"instance":"9f86d081884c7d65"`. The server answers as soon as one of the keys changed after 12, for example with `{"instance":"9f86d081884c7d65","seq":14,"changed":["scenes"]}`. Load the things in `changed`, and repeat this step with the new `seq`.
+
+A change between two requests is not lost, because the next request is then answered at once. Several changes of one key are one entry. The server draws `instance` at random when it starts. If the client sends the one of an earlier server, the answer comes at once and lists every key.
+
+| Key | Changes with |
+|---|---|
+| `entities` | The set of entities in the world that answers `world.*` requests. |
+| `table:<name>` | The rows of one table or resource in that world. |
+| `scenes` | What `scene.list` and `scene.get` return, and `held` and `problems` in the status. |
+| `play` | `playing`, `live`, `paused`, `files_newer`, and `world_seq` in the status. |
+| `plugins` | The panels, extensions, and preview images of the plugins. |
+| `media` | The media catalog. |
+| `viewport` | The state that the next picture will show, or a picture that the host published. |
+
+`play.start`, `play.stop`, and a load of the files while the game is stopped replace the world, so they change `entities` and every `table:<name>`. While the game runs, a table that a system writes changes with every tick.
+
+An empty list of keys fails with `bad_params`. A key that the server does not have fails with `unknown_key`, for example a table that does not exist. A host that serves one world without scenes has no `scenes` key. It has `play`, because `studio.pause` works there.
+
+A connection answers its requests in order, so a request behind a waiting `events.next` waits as well. Use a second connection for the other requests. The client must keep its sending side open while it waits. Otherwise the server takes it for gone and closes the connection without an answer.
 
 `inspect_cli` sends these requests from a shell. `hold` keeps the scenes from changing while another program changes the files:
 
