@@ -262,7 +262,7 @@ fn fs_ao_blur(in: AoOut) -> @location(0) vec4<f32> {
 pub const render.SHADER_BLOOM_WGSL: str = r#"
 struct BloomUniforms {
 	params: vec4<f32>, // x=inv_src_w, y=inv_src_h, z=exposure, w=is_first_pass
-	grade: vec4<f32>,  // x=threshold, y=knee, z=filter_radius, w=0
+	grade: vec4<f32>,  // x=threshold, y=knee, z=filter_radius, w=brightest source, 0 for no cap
 }
 
 @group(0) @binding(0) var<uniform> u_bloom: BloomUniforms;
@@ -291,10 +291,12 @@ fn vs_bloom(@builtin(vertex_index) vid: u32) -> BloomOut {
 fn bright_pass(c: vec3<f32>) -> vec3<f32> {
 	let t = u_bloom.grade.x;
 	let k = max(u_bloom.grade.y, 1e-4);
-	let br = max(c.r, max(c.g, c.b));
+	let lit = max(c.r, max(c.g, c.b));
+	let cap = u_bloom.grade.w;
+	let br = select(lit, min(lit, cap), cap > 0.0);
 	var rq = clamp(br - t + k, 0.0, 2.0 * k);
 	rq = rq * rq / (4.0 * k);
-	return max(c, vec3<f32>(0.0)) * (max(rq, br - t) / max(br, 1e-4));
+	return max(c, vec3<f32>(0.0)) * (max(rq, br - t) / max(lit, 1e-4));
 }
 
 fn bloom_luma(c: vec3<f32>) -> f32 {
@@ -1289,6 +1291,7 @@ pub linear struct render.GpuCache {
 	pub pbr_pool: Vec<render.TransientPool>
 	pub pbr_target_w: u32
 	pub pbr_target_h: u32
+	pub pbr_shadow_dim: u32
 	pub pbr_targets: render.PbrTargetIds
 	pub pbr_pool_rebuilds: u64
 	pub surface_depth_tex: Vec<gpu_api.Texture>
@@ -1633,6 +1636,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 		pbr_pool: Vec.new_linear<render.TransientPool>(),
 		pbr_target_w: 0u32,
 		pbr_target_h: 0u32,
+		pbr_shadow_dim: 0u32,
 		pbr_targets: render.PbrTargetIds {},
 		pbr_pool_rebuilds: 0u64,
 		surface_depth_tex: Vec.new_linear<gpu_api.Texture>(),
@@ -2118,11 +2122,17 @@ priv fn pbr_upload_mesh(mut cache: render.GpuCache, mhash: u64, vbytes: Vec<u8>,
 priv fn pbr_cache_ensure_texture(
 	mut cache: render.GpuCache,
 	custom_textures: Vec<assets.TextureData>,
+	custom_hashes: Vec<u64>,
 	tex_id: u32,
 ) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let known = if tex_id >= 100u32 && (tex_id - 100u32).to_u64() < custom_hashes.len() { custom_hashes[(tex_id - 100u32).to_u64()] } else { 0u64 }
+	let cached = cache_find_u32(cache.tex_ids, tex_id)
+	if known != 0u64 && cached is .Some(slot) {
+		if cache.tex_hashes[slot] == known { return slot }
+	}
 	let td = pbr_resolve_texture(custom_textures, tex_id)
-	let thash = render.hash_texture_data(td)
-	if cache_find_u32(cache.tex_ids, tex_id) is .Some(slot) {
+	let thash = if known != 0u64 { known } else { render.hash_texture_data(td) }
+	if cached is .Some(slot) {
 		if cache.tex_hashes[slot] == thash {
 			return slot
 		}
@@ -2158,10 +2168,9 @@ priv fn pbr_half_dim(d: u32) -> u32 {
 	if h == 0u32 { 1u32 } else { h }
 }
 
-priv fn pbr_build_graph_and_pool(width: u32, height: u32) -> (render.TransientPool, render.PbrTargetIds) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+priv fn pbr_build_graph_and_pool(width: u32, height: u32, shadow_dim: u32) -> (render.TransientPool, render.PbrTargetIds) needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let w = if width == 0u32 { 1u32 } else { width }
 	let h = if height == 0u32 { 1u32 } else { height }
-	let shadow_dim: u32 = 2048u32
 	let bw0 = pbr_half_dim(w); let bh0 = pbr_half_dim(h)
 	let bw1 = pbr_half_dim(bw0); let bh1 = pbr_half_dim(bh0)
 	let bw2 = pbr_half_dim(bw1); let bh2 = pbr_half_dim(bh1)
@@ -2220,16 +2229,17 @@ priv fn pbr_build_graph_and_pool(width: u32, height: u32) -> (render.TransientPo
 	(move pool, ids)
 }
 
-priv fn pbr_ensure_targets(mut cache: render.GpuCache, width: u32, height: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	if cache.pbr_target_w == width && cache.pbr_target_h == height && !cache.pbr_pool.is_empty_linear() {
+priv fn pbr_ensure_targets(mut cache: render.GpuCache, width: u32, height: u32, shadow_dim: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.pbr_target_w == width && cache.pbr_target_h == height && cache.pbr_shadow_dim == shadow_dim && !cache.pbr_pool.is_empty_linear() {
 		return ()
 	}
-	let (pool, ids) = pbr_build_graph_and_pool(width, height)?
+	let (pool, ids) = pbr_build_graph_and_pool(width, height, shadow_dim)?
 	let old = std.mem.replace(mut cache.pbr_pool, Vec.new_linear<render.TransientPool>())
 	old.drain_with { move p => render.TransientPool.destroy(move p) }
 	cache.pbr_pool.push_linear(move pool)
 	cache.pbr_target_w = width
 	cache.pbr_target_h = height
+	cache.pbr_shadow_dim = shadow_dim
 	cache.pbr_targets = ids
 	cache.pbr_pool_rebuilds += 1u64
 }
@@ -2326,7 +2336,7 @@ pub fn render.render_3d_to_surface_cached(mut cache: render.GpuCache, rw: render
 		let key = batch_keys[bi]
 		let items = batch_items[bi]
 		let mslot = pbr_cache_ensure_mesh(mut cache, rw.custom_meshes, key.mesh_id)?
-		let tslot = pbr_cache_ensure_texture(mut cache, rw.custom_textures, key.tex_id)?
+		let tslot = pbr_cache_ensure_texture(mut cache, rw.custom_textures, [], key.tex_id)?
 		mesh_slots.push(mslot)
 		inst_counts.push(items.len().to_u32())
 
@@ -2770,6 +2780,8 @@ pub struct render.PbrScene {
 	pub bloom_strength: f32 = 0.55f32
 	pub bloom_threshold: f32 = 1.0f32
 	pub bloom_knee: f32 = 0.5f32
+	/// Brightest value that one pixel feeds into the glow, so a small highlight cannot tint its surroundings. 0 means no cap.
+	pub bloom_max: f32 = 0.0f32
 	pub agx_power: f32 = 1.0f32
 	pub agx_saturation: f32 = 1.0f32
 	pub ao_radius: f32 = 0.0f32
@@ -2782,6 +2794,8 @@ pub struct render.PbrScene {
 	pub shadow_bounds_radius: f32 = 0.0f32
 	pub shadow_center: spatial.Vec3 = spatial.Vec3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
 	pub shadow_normal_bias: f32 = 0.0f32
+	/// Pixels per side of each sun shadow map.
+	pub shadow_map_size: u32 = 2048u32
 	pub layer_mask: u32 = 0xFFFF_FFFFu32
 	pub cull_frustum: bool = false
 	pub lights: Vec<render.PointLight>
@@ -2792,6 +2806,8 @@ pub struct render.PbrScene {
 	pub skin_palettes: Vec<render.SkinPaletteEntry>
 	pub custom_meshes: Vec<assets.MeshData>
 	pub custom_textures: Vec<assets.TextureData>
+	/// Content hash per custom texture. Zero makes the cache hash the pixels on every frame.
+	pub custom_hashes: Vec<u64> = []
 	pub reflection_probe: Option<render.ReflectionProbe> = .None
 }
 
@@ -2857,8 +2873,14 @@ pub fn render.PbrScene.register_mesh(mut scene: render.PbrScene, move mesh: asse
 }
 
 pub fn render.PbrScene.register_texture(mut scene: render.PbrScene, move tex: assets.TextureData) -> u32 {
+	scene.register_hashed_texture(move tex, 0u64)
+}
+
+/// Registers a texture whose `render.hash_texture_data` value is already known, so the cache can skip hashing it.
+pub fn render.PbrScene.register_hashed_texture(mut scene: render.PbrScene, move tex: assets.TextureData, hash: u64) -> u32 {
 	let id = 100u32 + scene.custom_textures.len().to_u32()
 	scene.custom_textures.push(move tex)
+	scene.custom_hashes.push(hash)
 	id
 }
 
@@ -2970,7 +2992,7 @@ priv fn pbr_pack_frame_uniforms(scene: render.PbrScene, aspect: f32, csm: render
 		scene.shadow_normal_bias
 	} else if csm.fitted_radius > 0.0f32 {
 		let r = csm.fitted_radius * 1.35f32
-		(2.0f32 * r / 2048.0f32) * 1.5f32
+		(2.0f32 * r / scene.shadow_map_size.to_f32()) * 1.5f32
 	} else {
 		0.035f32
 	}
@@ -3106,6 +3128,7 @@ priv fn pbr_pack_bloom_uniforms(
 	first_pass: bool,
 	threshold: f32,
 	knee: f32,
+	brightest: f32,
 ) -> Vec<u8> {
 	let u = std.bytes.Bytes.with_capacity(32u64)
 	pbr_push_f32_le(mut u, 1.0f32 / (if src_w == 0u32 { 1.0f32 } else { src_w.to_f32() }))
@@ -3115,7 +3138,7 @@ priv fn pbr_pack_bloom_uniforms(
 	pbr_push_f32_le(mut u, threshold)
 	pbr_push_f32_le(mut u, knee)
 	pbr_push_f32_le(mut u, 1.0f32)
-	pbr_push_f32_le(mut u, 0.0f32)
+	pbr_push_f32_le(mut u, brightest)
 	std.bytes.Bytes.into_vec(move u)
 }
 
@@ -3377,7 +3400,7 @@ priv fn pbr_execute_3pass_cached(
 	let w = if width == 0u32 { 1u32 } else { width }
 	let h = if height == 0u32 { 1u32 } else { height }
 	let aspect = w.to_f32() / h.to_f32()
-	pbr_ensure_targets(mut cache, w, h)?
+	pbr_ensure_targets(mut cache, w, h, scene.shadow_map_size)?
 
 	let csm = render.compute_csm_cascades(scene)
 	let (lights_bytes, light_count) = pbr_pack_lights_buffer(scene)
@@ -3414,15 +3437,15 @@ priv fn pbr_execute_3pass_cached(
 	let bw3 = pbr_half_dim(bw2); let bh3 = pbr_half_dim(bh2)
 	let bw4 = pbr_half_dim(bw3); let bh4 = pbr_half_dim(bh3)
 	if use_bloom {
-		let bd0 = pbr_pack_bloom_uniforms(w, h, scene.exposure, true, scene.bloom_threshold, scene.bloom_knee)
-		let bd1 = pbr_pack_bloom_uniforms(bw0, bh0, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
-		let bd2 = pbr_pack_bloom_uniforms(bw1, bh1, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
-		let bd3 = pbr_pack_bloom_uniforms(bw2, bh2, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
-		let bd4 = pbr_pack_bloom_uniforms(bw3, bh3, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
-		let bu3 = pbr_pack_bloom_uniforms(bw4, bh4, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
-		let bu2 = pbr_pack_bloom_uniforms(bw3, bh3, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
-		let bu1 = pbr_pack_bloom_uniforms(bw2, bh2, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
-		let bu0 = pbr_pack_bloom_uniforms(bw1, bh1, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee)
+		let bd0 = pbr_pack_bloom_uniforms(w, h, scene.exposure, true, scene.bloom_threshold, scene.bloom_knee, scene.bloom_max)
+		let bd1 = pbr_pack_bloom_uniforms(bw0, bh0, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee, scene.bloom_max)
+		let bd2 = pbr_pack_bloom_uniforms(bw1, bh1, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee, scene.bloom_max)
+		let bd3 = pbr_pack_bloom_uniforms(bw2, bh2, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee, scene.bloom_max)
+		let bd4 = pbr_pack_bloom_uniforms(bw3, bh3, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee, scene.bloom_max)
+		let bu3 = pbr_pack_bloom_uniforms(bw4, bh4, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee, scene.bloom_max)
+		let bu2 = pbr_pack_bloom_uniforms(bw3, bh3, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee, scene.bloom_max)
+		let bu1 = pbr_pack_bloom_uniforms(bw2, bh2, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee, scene.bloom_max)
+		let bu0 = pbr_pack_bloom_uniforms(bw1, bh1, scene.exposure, false, scene.bloom_threshold, scene.bloom_knee, scene.bloom_max)
 		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 0u64, bd0.view_of())
 		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 256u64, bd1.view_of())
 		gpu_api.Gpu.write_buffer(mut cache.u_bloom_buf, 512u64, bd2.view_of())
@@ -3533,13 +3556,13 @@ priv fn pbr_execute_3pass_cached(
 	defer pbr_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 	for bi in 0..batches.len() {
 		let key = batches[bi].key
-		let tslot = pbr_cache_ensure_texture(mut cache, scene.custom_textures, key.tex_id)?
-		let nslot: Option<u64> = if key.normal_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, key.normal_tex_id)?) } else { .None }
-		let mrslot: Option<u64> = if key.mr_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, key.mr_tex_id)?) } else { .None }
-		let aoslot: Option<u64> = if key.ao_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, key.ao_tex_id)?) } else { .None }
-		let emslot: Option<u64> = if key.emissive_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, key.emissive_tex_id)?) } else { .None }
+		let tslot = pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.tex_id)?
+		let nslot: Option<u64> = if key.normal_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.normal_tex_id)?) } else { .None }
+		let mrslot: Option<u64> = if key.mr_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.mr_tex_id)?) } else { .None }
+		let aoslot: Option<u64> = if key.ao_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.ao_tex_id)?) } else { .None }
+		let emslot: Option<u64> = if key.emissive_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.emissive_tex_id)?) } else { .None }
 		let envslot: Option<u64> = match scene.reflection_probe {
-			.Some(p) => if p.prefilter_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, p.prefilter_tex_id)?) } else { .None },
+			.Some(p) => if p.prefilter_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, p.prefilter_tex_id)?) } else { .None },
 			.None => .None,
 		}
 
