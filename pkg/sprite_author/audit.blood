@@ -22,8 +22,10 @@ pub struct sprite_author.AuditFinding {
 @derive(ecs.CanonicalEq, std.Show, std.Json)
 pub struct sprite_author.AuditReport {
 	pub passed: bool
+	pub strict: bool = false
 	pub name: str
 	pub mode: str
+	pub pinholes_filled: u32 = 0u32
 	pub errors: Vec<sprite_author.AuditFinding> = []
 	pub warnings: Vec<sprite_author.AuditFinding> = []
 }
@@ -99,6 +101,52 @@ priv fn find_part_mask_max_y(masks: Vec<sprite_author.PartMask>, part: str) -> O
 		}
 	}
 	.None
+}
+
+priv fn find_part_mask_centroid(masks: Vec<sprite_author.PartMask>, part: str) -> Option<(f32, f32)> {
+	for i in 0..masks.len() {
+		let m = masks[i]
+		if m.part == part {
+			if m.width <= 0i32 || m.height <= 0i32 {
+				return .None
+			}
+			let sum_x: f64 = 0.0
+			let sum_y: f64 = 0.0
+			let count: u64 = 0u64
+			for y in m.y0..(m.y0 + m.height) {
+				for x in m.x0..(m.x0 + m.width) {
+					if sprite_author.part_mask_get(m, x, y) {
+						sum_x += x.to_f64() + 0.5
+						sum_y += y.to_f64() + 0.5
+						count += 1u64
+					}
+				}
+			}
+			if count == 0u64 {
+				return .None
+			}
+			let inv = 1.0 / count.to_f64()
+			return .Some(((sum_x * inv).to_f32(), (sum_y * inv).to_f32()))
+		}
+	}
+	.None
+}
+
+priv fn part_mask_has_canvas_pixel(m: sprite_author.PartMask, width: u32, height: u32) -> bool {
+	if m.width <= 0i32 || m.height <= 0i32 { return false }
+	let x0 = std.num.max(0i32, m.x0)
+	let y0 = std.num.max(0i32, m.y0)
+	let x1 = std.num.min(width.to_i32(), m.x0 + m.width)
+	let y1 = std.num.min(height.to_i32(), m.y0 + m.height)
+	if x1 <= x0 || y1 <= y0 { return false }
+	for y in y0..y1 {
+		for x in x0..x1 {
+			if sprite_author.part_mask_get(m, x, y) {
+				return true
+			}
+		}
+	}
+	false
 }
 
 priv fn find_strip_opaque_max_y(rgba: [u8], width: u32, height: u32, x0: i32, x1: i32) -> Option<i32> {
@@ -374,6 +422,85 @@ priv fn audit_frame_specks(
 	}
 }
 
+priv fn audit_frame_vector_stray_dots(
+	doc: sprite_author.SpriteDocument,
+	bf: sprite_author.BakedFrame,
+	mut warnings: Vec<sprite_author.AuditFinding>,
+) {
+	if bf.opaque_pixels == 0u32 || bf.width == 0u32 || bf.height == 0u32 {
+		return ()
+	}
+	let wi = bf.width.to_i32()
+	let hi = bf.height.to_i32()
+	let wu = bf.width.to_u64()
+	let isolated_count: u32 = 0u32
+	let coords: Vec<str> = []
+	let specks: Vec<sprite_author.SpeckCoord> = []
+
+	for y in 0..hi {
+		let row = y.to_u64() * wu
+		for x in 0..wi {
+			if bf.rgba[(row + x.to_u64()) * 4u64 + 3u64] < 128u8 {
+				continue
+			}
+			let has_neighbor = false
+			let dy = -1i32
+			while dy <= 1i32 && !has_neighbor {
+				let ny = y + dy
+				if ny >= 0i32 && ny < hi {
+					let nrow = ny.to_u64() * wu
+					let dx = -1i32
+					while dx <= 1i32 {
+						let nx = x + dx
+						if nx >= 0i32 && nx < wi && (dx != 0i32 || dy != 0i32) {
+							if bf.rgba[(nrow + nx.to_u64()) * 4u64 + 3u64] >= 128u8 {
+								has_neighbor = true
+								break
+							}
+						}
+						dx += 1i32
+					}
+				}
+				dy += 1i32
+			}
+			if !has_neighbor {
+				isolated_count += 1u32
+				if coords.len() < 8u64 {
+					coords.push("(${x},${y})")
+				}
+				if specks.len() < 64u64 {
+					specks.push(sprite_author.SpeckCoord {
+						x: x,
+						y: y,
+						kind: "isolated",
+						size: 1u32,
+					})
+				}
+			}
+		}
+	}
+
+	if isolated_count > 0u32 && !is_exempt(doc, "specks", bf.clip_name, "") {
+		let noun = if isolated_count == 1u32 { "stray dot" } else { "stray dots" }
+		let coords_str = std.text.join(coords, ", ")
+		let suffix = if isolated_count.to_u64() > coords.len() {
+			let more = isolated_count.to_u64() - coords.len()
+			", ... (+${more} more)"
+		} else {
+			""
+		}
+		warnings.push(sprite_author.AuditFinding {
+			check: "specks",
+			severity: "warning",
+			clip: bf.clip_name.clone(),
+			frame: bf.frame_index.to_i32(),
+			part: "",
+			message: "${isolated_count} isolated 1px ${noun} at ${coords_str}${suffix}",
+			specks: specks,
+		})
+	}
+}
+
 /// Runs the six-check sprite audit suite (`canvas`, `contacts`, `loop_seam`, `sheet_roundtrip`,
 /// `boxes`, `specks`), honoring `doc.allow` exemptions.
 pub fn sprite_author.audit_document(
@@ -403,13 +530,31 @@ pub fn sprite_author.audit_document(
 		cur_off += doc.clips[ci].frames.len()
 	}
 
-	// Check 1: canvas (per-part clipped geometry, empty frames, tight margin).
+	// Check 1: canvas (per-part clipped geometry, out-of-canvas sockets, empty frames, tight margin, empty parts).
+	let total_pinholes_filled: u32 = 0u32
+	let part_seen = Set.new<str>()
+	let part_nonempty = Set.new<str>()
 	for bi in 0..baked.frames.len() {
 		let bf = baked.frames[bi]
+		total_pinholes_filled += bf.pinholes_filled
 		for pi in 0..bf.clipped_parts.len() {
 			let part_name = bf.clipped_parts[pi]
 			push_finding(doc, mut errors, mut warnings, "canvas", true, bf.clip_name, bf.frame_index.to_i32(), part_name,
 				"part '${part_name}' clipped outside ${bf.width}x${bf.height} canvas")
+		}
+		for si in 0..bf.sockets.len() {
+			let sk = bf.sockets[si]
+			if sk.x < 0.0f32 || sk.x > bf.width.to_f32() || sk.y < 0.0f32 || sk.y > bf.height.to_f32() {
+				push_finding(doc, mut errors, mut warnings, "canvas", false, bf.clip_name, bf.frame_index.to_i32(), "",
+					"socket '${sk.name}' (${sk.x}, ${sk.y}) lies outside ${bf.width}x${bf.height} canvas")
+			}
+		}
+		for mi in 0..bf.part_masks.len() {
+			let pm = bf.part_masks[mi]
+			part_seen.insert(pm.part.clone())
+			if part_mask_has_canvas_pixel(pm, bf.width, bf.height) {
+				part_nonempty.insert(pm.part.clone())
+			}
 		}
 		if bf.opaque_pixels == 0u32 {
 			push_finding(doc, mut errors, mut warnings, "canvas", true, bf.clip_name, bf.frame_index.to_i32(), "",
@@ -438,8 +583,15 @@ pub fn sprite_author.audit_document(
 				"opaque bounds [${min_x},${min_y}..${max_x},${max_y}] within ${margin_warn}px of canvas edge")
 		}
 	}
+	for pi in 0..doc.parts.len() {
+		let pid = doc.parts[pi].id
+		if part_seen.contains(pid) && !part_nonempty.contains(pid) {
+			push_finding(doc, mut errors, mut warnings, "canvas", false, "", -1i32, pid,
+				"part '${pid}' renders zero visible pixels in every frame")
+		}
+	}
 
-	// Check 2: contacts (ground line adherence, travel_px anti-slide, wrap-around, pixel grounding).
+	// Check 2: contacts (ground line adherence, travel_px anti-slide, wrap-around, pixel grounding, part pixel slide).
 	for ci in 0..doc.clips.len() {
 		let cl = doc.clips[ci]
 		let base = clip_offsets[ci]
@@ -453,8 +605,13 @@ pub fn sprite_author.audit_document(
 			total_ms += cl.frames[fi].duration_ms.to_f32()
 		}
 		let tol_y = if pixel_mode { 1.0f32 } else { 1.5f32 }
+		let tol_y_warn = 0.5f32
 		let tol_slide = if pixel_mode { 1.1f32 } else { 1.75f32 }
+		let tol_slide_warn = if pixel_mode { 0.5f32 } else { 0.75f32 }
 		let ground_tol = if pixel_mode { 1.0f32 } else { 2.0f32 }
+		let ground_float_warn = if pixel_mode { 0.5f32 } else { 1.0f32 }
+		let ground_sink_warn = if pixel_mode { 0.01f32 } else { 0.5f32 }
+		let part_slide_warn = if pixel_mode { 1.5f32 } else { 2.0f32 }
 		let strip_half_w: i32 = if pixel_mode { 8i32 } else { 18i32 }
 		let frame_sunk_reported: Vec<bool> = Vec.with_capacity<bool>(n)
 		for _ in 0..n {
@@ -490,6 +647,12 @@ pub fn sprite_author.audit_document(
 				continue
 			}
 
+			let part_c0: Option<(f32, f32)> = if !ct.part.is_empty() {
+				find_part_mask_centroid(baked.frames[base + start_f].part_masks, ct.part)
+			} else {
+				.None
+			}
+
 			let elapsed_ms: f32 = 0.0f32
 			for si in 0..seq.len() {
 				let fi = seq[si]
@@ -506,12 +669,18 @@ pub fn sprite_author.audit_document(
 				if dy > tol_y {
 					push_finding(doc, mut errors, mut warnings, "contacts", true, cl.name, fi.to_i32(), "",
 						"contact socket '${ct.socket}' y=${sk.y} deviates from ground_y=${ct.ground_y} by ${dy}px")
+				} else if dy > tol_y_warn {
+					push_finding(doc, mut errors, mut warnings, "contacts", false, cl.name, fi.to_i32(), "",
+						"contact socket '${ct.socket}' y=${sk.y} deviates from ground_y=${ct.ground_y} by ${dy}px")
 				}
 				if si > 0u64 && total_ms > 0.0f32 {
 					let expected_x = s0.x - cl.travel_px * (step_elapsed / total_ms)
 					let slide = std.f32.abs(sk.x - expected_x)
 					if slide > tol_slide {
 						push_finding(doc, mut errors, mut warnings, "contacts", true, cl.name, fi.to_i32(), "",
+							"contact socket '${ct.socket}' slid by ${slide}px (x=${sk.x}, expected=${expected_x})")
+					} else if slide > tol_slide_warn {
+						push_finding(doc, mut errors, mut warnings, "contacts", false, cl.name, fi.to_i32(), "",
 							"contact socket '${ct.socket}' slid by ${slide}px (x=${sk.x}, expected=${expected_x})")
 					}
 				}
@@ -532,6 +701,32 @@ pub fn sprite_author.audit_document(
 								frame_sunk_reported[fi] = true
 								push_finding(doc, mut errors, mut warnings, "contacts", true, cl.name, fi.to_i32(), ct.part,
 									"contact part '${ct.part}' sinks below ground_y=${ct.ground_y} (bottom edge y=${bottom_edge})")
+							} else if bottom_edge < ct.ground_y - ground_float_warn {
+								push_finding(doc, mut errors, mut warnings, "contacts", false, cl.name, fi.to_i32(), ct.part,
+									"contact part '${ct.part}' floats above ground_y=${ct.ground_y} (bottom edge y=${bottom_edge})")
+							} else if bottom_edge > ct.ground_y + ground_sink_warn {
+								frame_sunk_reported[fi] = true
+								push_finding(doc, mut errors, mut warnings, "contacts", false, cl.name, fi.to_i32(), ct.part,
+									"contact part '${ct.part}' sinks below ground_y=${ct.ground_y} (bottom edge y=${bottom_edge})")
+							}
+						}
+					}
+					if si > 0u64 && total_ms > 0.0f32 {
+						if part_c0 is .Some((p0_cx, p0_cy)) {
+							if find_part_mask_centroid(bf.part_masks, ct.part) is .Some((part_cx, _)) {
+								let expected_x = s0.x - cl.travel_px * (step_elapsed / total_ms)
+								let dx0 = p0_cx - s0.x
+								let dy0 = p0_cy - s0.y
+								let drot_rad = shortest_arc_deg(s0.rot_deg, sk.rot_deg) * 0.017453292519943295f32
+								let expected_part_cx = expected_x + dx0 * std.f32.cos(drot_rad) - dy0 * std.f32.sin(drot_rad)
+								let part_slide = std.f32.abs(part_cx - expected_part_cx)
+								if part_slide > 3.5f32 {
+									push_finding(doc, mut errors, mut warnings, "contacts", true, cl.name, fi.to_i32(), ct.part,
+										"contact part '${ct.part}' pixels slid by ${part_slide}px (cx=${part_cx}, expected=${expected_part_cx})")
+								} else if part_slide > part_slide_warn {
+									push_finding(doc, mut errors, mut warnings, "contacts", false, cl.name, fi.to_i32(), ct.part,
+										"contact part '${ct.part}' pixels slid by ${part_slide}px (cx=${part_cx}, expected=${expected_part_cx})")
+								}
 							}
 						}
 					}
@@ -550,7 +745,10 @@ pub fn sprite_author.audit_document(
 							if bottom_edge < ct.ground_y - ground_tol {
 								push_finding(doc, mut errors, mut warnings, "contacts", true, cl.name, fi.to_i32(), "",
 									"contact socket '${ct.socket}' rendered pixels float above ground_y=${ct.ground_y} (bottom edge y=${bottom_edge})")
-							} else if bottom_edge > ct.ground_y + ground_tol {
+							} else if bottom_edge < ct.ground_y - ground_float_warn {
+								push_finding(doc, mut errors, mut warnings, "contacts", false, cl.name, fi.to_i32(), "",
+									"contact socket '${ct.socket}' rendered pixels float above ground_y=${ct.ground_y} (bottom edge y=${bottom_edge})")
+							} else if bottom_edge > ct.ground_y + ground_sink_warn {
 								frame_sunk_reported[fi] = true
 								push_finding(doc, mut errors, mut warnings, "contacts", false, cl.name, fi.to_i32(), "",
 									"contact socket '${ct.socket}' rendered pixels extend below ground_y=${ct.ground_y} (bottom edge y=${bottom_edge})")
@@ -573,7 +771,7 @@ pub fn sprite_author.audit_document(
 				let bf = baked.frames[base + fi]
 				if find_strip_opaque_max_y(bf.rgba.view_of(), bf.width, bf.height, 0i32, bf.width.to_i32()) is .Some(max_y) {
 					let bottom_edge = (max_y + 1i32).to_f32()
-					if bottom_edge > clip_ground_y + ground_tol {
+					if bottom_edge > clip_ground_y + ground_sink_warn {
 						push_finding(doc, mut errors, mut warnings, "contacts", false, cl.name, fi.to_i32(), "",
 							"clip '${cl.name}' frame ${fi}: opaque pixel reaches y=${max_y + 1i32}, below ground_y=${clip_ground_y}")
 					}
@@ -582,12 +780,23 @@ pub fn sprite_author.audit_document(
 		}
 	}
 
-	// Check 3: loop_seam (duplicate last frame; position RMS, rotation RMS, and premultiplied pixel diff).
+	// Check 3: loop_seam (consecutive duplicates; duplicate last frame; position RMS, rotation RMS, and premultiplied pixel diff).
 	for ci in 0..doc.clips.len() {
 		let cl = doc.clips[ci]
-		if !cl.looping || cl.frames.len() < 3u64 { continue }
 		let base = clip_offsets[ci]
 		let n = cl.frames.len()
+		if n >= 2u64 {
+			for fi in 0..(n - 1u64) {
+				if frames_premul_equal(
+					baked.frames[base + fi].rgba.view_of(),
+					baked.frames[base + fi + 1u64].rgba.view_of(),
+				) {
+					push_finding(doc, mut errors, mut warnings, "loop_seam", false, cl.name, (fi + 1u64).to_i32(), "",
+						"frame ${fi + 1u64} duplicates previous frame ${fi}")
+				}
+			}
+		}
+		if !cl.looping || n < 3u64 { continue }
 		let last_fi = (n - 1u64).to_i32()
 		if frames_premul_equal(baked.frames[base].rgba.view_of(), baked.frames[base + n - 1u64].rgba.view_of()) {
 			push_finding(doc, mut errors, mut warnings, "loop_seam", false, cl.name, last_fi, "",
@@ -731,24 +940,44 @@ pub fn sprite_author.audit_document(
 				push_finding(doc, mut errors, mut warnings, "boxes", false, bf.clip_name, bf.frame_index.to_i32(), "",
 					"hurt box is under 50% opaque (${opaque_px}/${total_px} px)")
 			}
-			if bx.tag == "hit" && opaque_px == 0u32 {
-				push_finding(doc, mut errors, mut warnings, "boxes", false, bf.clip_name, bf.frame_index.to_i32(), "",
-					"hit box covers zero opaque pixels")
+			if bx.tag == "hit" {
+				if opaque_px == 0u32 {
+					push_finding(doc, mut errors, mut warnings, "boxes", false, bf.clip_name, bf.frame_index.to_i32(), "",
+						"hit box covers zero opaque pixels")
+				}
+				for j in 0..bf.boxes.len() {
+					let hb = bf.boxes[j]
+					if hb.tag == "hurt" && hb.w > 0.0f32 && hb.h > 0.0f32 {
+						if bx.x >= hb.x
+							&& bx.y >= hb.y
+							&& bx.x + bx.w <= hb.x + hb.w
+							&& bx.y + bx.h <= hb.y + hb.h
+						{
+							push_finding(doc, mut errors, mut warnings, "boxes", false, bf.clip_name, bf.frame_index.to_i32(), "",
+								"hit box is fully contained inside hurt box")
+							break
+						}
+					}
+				}
 			}
 		}
 	}
 
-	// Check 6: specks (detached 1-2px 8-connected islands and enclosed 1-2px 4-connected pinholes in pixel mode).
-	if pixel_mode {
-		for bi in 0..baked.frames.len() {
+	// Check 6: specks (1-2px isolated islands & pinholes in pixel mode; detached 1-px opaque islands in vector mode).
+	for bi in 0..baked.frames.len() {
+		if pixel_mode {
 			audit_frame_specks(doc, baked.frames[bi], mut warnings)
+		} else {
+			audit_frame_vector_stray_dots(doc, baked.frames[bi], mut warnings)
 		}
 	}
 
 	sprite_author.AuditReport {
 		passed: errors.is_empty(),
+		strict: false,
 		name: doc.name.clone(),
 		mode: doc.mode.clone(),
+		pinholes_filled: total_pinholes_filled,
 		errors: errors,
 		warnings: warnings,
 	}

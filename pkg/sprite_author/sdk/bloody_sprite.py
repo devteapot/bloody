@@ -21,7 +21,7 @@ import shutil
 import socket
 import subprocess
 import tempfile
-from typing import Any, Callable, Mapping, Sequence, overload
+from typing import Any, Callable, Literal, Mapping, Sequence, overload
 
 
 SCHEMA = "bloody.sprite/1"
@@ -556,6 +556,7 @@ def _step_spring_chain(
         vel[i] = ((nx - old_x) * inv_h, (ny - old_y) * inv_h)
 
 
+@overload
 def periodic_spring_chain(
     anchor_fn: Callable[[float], tuple[float, float]],
     lengths: Sequence[float],
@@ -569,20 +570,97 @@ def periodic_spring_chain(
     substeps: int = 6,
     max_bend_deg: float | None = None,
     floor_y: float | None = None,
-) -> list[list[tuple[float, float]]]:
-    """Integrates a damped spring chain over `warmup_cycles` full periods so the returned
-    `n_frames` poses wrap smoothly from frame `n_frames - 1` back to frame `0`.
+    tol: float = 1e-3,
+    max_warmup_cycles: int = 64,
+    return_vel: Literal[False] = False,
+) -> list[list[tuple[float, float]]]: ...
+
+
+@overload
+def periodic_spring_chain(
+    anchor_fn: Callable[[float], tuple[float, float]],
+    lengths: Sequence[float],
+    n_frames: int,
+    dt: float = 0.08,
+    stiffness: float = 8.0,
+    damping: float = 2.5,
+    gravity: tuple[float, float] = (-90.0, 220.0),
+    wind_fn: Callable[[float], tuple[float, float]] | None = None,
+    warmup_cycles: int = 8,
+    substeps: int = 6,
+    max_bend_deg: float | None = None,
+    floor_y: float | None = None,
+    tol: float = 1e-3,
+    max_warmup_cycles: int = 64,
+    *,
+    return_vel: Literal[True],
+) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]: ...
+
+
+def periodic_spring_chain(
+    anchor_fn: Callable[[float], tuple[float, float]],
+    lengths: Sequence[float],
+    n_frames: int,
+    dt: float = 0.08,
+    stiffness: float = 8.0,
+    damping: float = 2.5,
+    gravity: tuple[float, float] = (-90.0, 220.0),
+    wind_fn: Callable[[float], tuple[float, float]] | None = None,
+    warmup_cycles: int = 8,
+    substeps: int = 6,
+    max_bend_deg: float | None = None,
+    floor_y: float | None = None,
+    tol: float = 1e-3,
+    max_warmup_cycles: int = 64,
+    return_vel: bool = False,
+) -> list[list[tuple[float, float]]] | tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
+    """Integrates a damped spring chain over warmup cycles so the returned `n_frames` poses
+    wrap smoothly from frame `n_frames - 1` back to frame `0`.
+
+    Evaluates `anchor_fn` and `wind_fn` once per substep of a single period (`n_frames * substeps`
+    calls total) and caches the samples across warmup and recording cycles. Always runs at least
+    `warmup_cycles` warmup periods; when `max_warmup_cycles > warmup_cycles` and `tol > 0.0`,
+    continues warming up until the maximum Euclidean node drift across a full cycle is `<= tol`
+    or `max_warmup_cycles` is reached.
 
     Optional `max_bend_deg` clamps each joint bend angle in `[0, 180]` degrees while
     preserving exact segment lengths. Optional `floor_y` keeps nodes at `y <= floor_y`
-    in Y-down canvas coordinates while preserving exact segment lengths.
+    in Y-down canvas coordinates while preserving exact segment lengths. Pass `return_vel=True`
+    to return `(poses, velocities)` for smooth handoff into `damped_spring_chain`.
     """
     max_bend_rad, floor_y_f = _validate_spring_clamps(max_bend_deg, floor_y)
-    ax0, ay0 = anchor_fn(0.0)
+    n_frames_i = int(n_frames)
+    if n_frames_i <= 0:
+        raise ValueError(f"n_frames must be a positive int, got {n_frames}")
+    tol_f = float(tol)
+    if not math.isfinite(tol_f) or tol_f < 0.0:
+        raise ValueError(f"tol must be finite and >= 0, got {tol}")
+    warmup_i = int(warmup_cycles)
+    if warmup_i < 0:
+        raise ValueError(f"warmup_cycles must be >= 0, got {warmup_cycles}")
+    max_warmup_i = int(max_warmup_cycles)
+    if max_warmup_i < 0:
+        raise ValueError(f"max_warmup_cycles must be >= 0, got {max_warmup_cycles}")
+
+    substeps_i = max(1, int(substeps))
+    period_steps = n_frames_i * substeps_i
+    cached_anchors: list[tuple[float, float]] = []
+    cached_winds: list[tuple[float, float]] = []
+    for s in range(period_steps):
+        phase = s / float(period_steps)
+        ax, ay = anchor_fn(phase)
+        cached_anchors.append((float(ax), float(ay)))
+        if wind_fn is not None:
+            wx, wy = wind_fn(phase)
+            cached_winds.append((float(wx), float(wy)))
+        else:
+            cached_winds.append((0.0, 0.0))
+
+    ax0, ay0 = cached_anchors[0]
     gx, gy = float(gravity[0]), float(gravity[1])
     glen = math.hypot(gx, gy)
     dx0, dy0 = (gx / glen, gy / glen) if glen > 1e-6 else (0.0, 1.0)
-    pos = [(float(ax0), float(ay0))]
+    pos = [(ax0, ay0)]
     vel = [(0.0, 0.0)]
     for idx, length in enumerate(lengths, start=1):
         seg_len = float(length)
@@ -592,39 +670,90 @@ def periodic_spring_chain(
         pos.append((nx, ny))
         vel.append((0.0, 0.0))
 
-    substeps_i = max(1, int(substeps))
-    total_steps = (warmup_cycles + 1) * n_frames * substeps_i
     h = float(dt) / float(substeps_i)
-    recorded: list[list[tuple[float, float]]] = []
-    record_start = warmup_cycles * n_frames * substeps_i
 
-    for step in range(total_steps):
-        frame_pos = step / float(substeps_i)
-        phase = (frame_pos % float(n_frames)) / float(n_frames)
-        ax, ay = anchor_fn(phase)
-        pos[0] = (float(ax), float(ay))
-        vel[0] = (0.0, 0.0)
-        wx, wy = wind_fn(phase) if wind_fn is not None else (0.0, 0.0)
-        _step_spring_chain(
-            pos,
-            vel,
-            lengths,
-            dx0,
-            dy0,
-            stiffness,
-            damping,
-            gx,
-            gy,
-            float(wx),
-            float(wy),
-            h,
-            max_bend_rad=max_bend_rad,
-            floor_y=floor_y_f,
-        )
-        if step >= record_start and (step - record_start) % substeps_i == 0:
-            recorded.append(list(pos))
+    def _run_period(record: bool) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
+        rec_pos: list[list[tuple[float, float]]] = []
+        rec_vel: list[list[tuple[float, float]]] = []
+        for s in range(period_steps):
+            pos[0] = cached_anchors[s]
+            vel[0] = (0.0, 0.0)
+            wx, wy = cached_winds[s]
+            _step_spring_chain(
+                pos,
+                vel,
+                lengths,
+                dx0,
+                dy0,
+                stiffness,
+                damping,
+                gx,
+                gy,
+                wx,
+                wy,
+                h,
+                max_bend_rad=max_bend_rad,
+                floor_y=floor_y_f,
+            )
+            if record and s % substeps_i == 0:
+                rec_pos.append(list(pos))
+                if return_vel:
+                    rec_vel.append(list(vel))
+        return rec_pos, rec_vel
 
-    return recorded[:n_frames]
+    cycle_limit = max(warmup_i, max_warmup_i) if tol_f > 0.0 else warmup_i
+    for cycle in range(cycle_limit):
+        start_pos = list(pos)
+        _run_period(record=False)
+        if cycle + 1 >= warmup_i and max_warmup_i > warmup_i and tol_f > 0.0:
+            max_delta = max(
+                (math.hypot(pos[i][0] - start_pos[i][0], pos[i][1] - start_pos[i][1]) for i in range(1, len(pos))),
+                default=0.0,
+            )
+            if max_delta <= tol_f:
+                break
+
+    recorded_pos, recorded_vel = _run_period(record=True)
+    if return_vel:
+        return recorded_pos, recorded_vel
+    return recorded_pos
+
+
+@overload
+def damped_spring_chain(
+    anchors: Sequence[tuple[float, float]],
+    lengths: Sequence[float],
+    dt: float | Sequence[float] = 0.08,
+    stiffness: float = 8.0,
+    damping: float = 2.5,
+    gravity: tuple[float, float] = (-90.0, 220.0),
+    wind: tuple[float, float] | Sequence[tuple[float, float]] | Callable[[int], tuple[float, float]] | None = None,
+    initial_pose: Sequence[tuple[float, float]] | None = None,
+    initial_vel: Sequence[tuple[float, float]] | None = None,
+    substeps: int = 6,
+    max_bend_deg: float | None = None,
+    floor_y: float | None = None,
+    return_vel: Literal[False] = False,
+) -> list[list[tuple[float, float]]]: ...
+
+
+@overload
+def damped_spring_chain(
+    anchors: Sequence[tuple[float, float]],
+    lengths: Sequence[float],
+    dt: float | Sequence[float] = 0.08,
+    stiffness: float = 8.0,
+    damping: float = 2.5,
+    gravity: tuple[float, float] = (-90.0, 220.0),
+    wind: tuple[float, float] | Sequence[tuple[float, float]] | Callable[[int], tuple[float, float]] | None = None,
+    initial_pose: Sequence[tuple[float, float]] | None = None,
+    initial_vel: Sequence[tuple[float, float]] | None = None,
+    substeps: int = 6,
+    max_bend_deg: float | None = None,
+    floor_y: float | None = None,
+    *,
+    return_vel: Literal[True],
+) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]: ...
 
 
 def damped_spring_chain(
@@ -640,18 +769,19 @@ def damped_spring_chain(
     substeps: int = 6,
     max_bend_deg: float | None = None,
     floor_y: float | None = None,
-) -> list[list[tuple[float, float]]]:
+    return_vel: bool = False,
+) -> list[list[tuple[float, float]]] | tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
     """Forward-integrates a damped spring chain across non-looping frames.
 
     Starts frame 0 from `initial_pose` if provided, or from the gravity-aligned rest pose
     hanging from `anchors[0]` (clamped by `max_bend_deg` and `floor_y` when set). For each
     subsequent frame, interpolates the anchor across `substeps` substeps and steps the spring
-    chain forward.
+    chain forward. Pass `return_vel=True` to return `(poses, velocities)`.
     """
     max_bend_rad, floor_y_f = _validate_spring_clamps(max_bend_deg, floor_y)
     n_frames = len(anchors)
     if n_frames == 0:
-        return []
+        return ([], []) if return_vel else []
     m = len(lengths)
     gx, gy = float(gravity[0]), float(gravity[1])
     glen = math.hypot(gx, gy)
@@ -696,6 +826,7 @@ def damped_spring_chain(
 
     substeps_i = max(1, int(substeps))
     recorded: list[list[tuple[float, float]]] = [list(pos)]
+    recorded_vel: list[list[tuple[float, float]]] = [list(vel)] if return_vel else []
     dt_is_seq = isinstance(dt, Sequence)
 
     for fi in range(1, n_frames):
@@ -725,7 +856,11 @@ def damped_spring_chain(
                 floor_y=floor_y_f,
             )
         recorded.append(list(pos))
+        if return_vel:
+            recorded_vel.append(list(vel))
 
+    if return_vel:
+        return recorded, recorded_vel
     return recorded
 
 
@@ -740,24 +875,29 @@ def scalar_spring(
     initial_vel: float = 0.0,
     warmup_cycles: int = 8,
     substeps: int = 6,
-    min_value: float | None = None,
-    max_value: float | None = None,
+    min_value: float | Sequence[float] | None = None,
+    max_value: float | Sequence[float] | None = None,
 ) -> list[float]:
     """Integrates a 1D damped spring following `targets` for secondary motion (bobs, squash lag).
 
+    Uses unconditionally A-stable 2nd-order Crank-Nicolson (trapezoidal) integration.
     `targets` may be a sequence of per-frame target values or a callable `fn(phase)` taking
     normalized phase in `[0, 1)` (requiring `n_frames`). Set `loop=True` to warm up over
     `warmup_cycles` periods so frame `n_frames - 1` wraps smoothly back to frame `0`.
 
     `dt` may be a positive float or a sequence of per-frame positive floats. When `dt` is a
     sequence, its length must equal `n_frames` when `loop=True`, or equal `n_frames` or
-    `n_frames - 1` when `loop=False`. Optional `min_value` and `max_value` clamp each
-    integration step and the returned values.
+    `n_frames - 1` when `loop=False`. Optional `min_value` and `max_value` accept either a
+    scalar float or a per-frame sequence of length `n_frames` (linearly interpolated across
+    substeps, wrapping across the loop seam when `loop=True`) to clamp each integration step
+    and every returned value.
     """
-    if min_value is not None and max_value is not None and float(min_value) > float(max_value):
-        raise ValueError(f"min_value ({min_value}) must be <= max_value ({max_value})")
     if isinstance(dt, (str, bytes)):
         raise TypeError("dt must be a float or a sequence of floats, not str or bytes")
+    if isinstance(min_value, (str, bytes)):
+        raise TypeError("min_value must be a float or a sequence of floats, not str or bytes")
+    if isinstance(max_value, (str, bytes)):
+        raise TypeError("max_value must be a float or a sequence of floats, not str or bytes")
     stiffness_f = float(stiffness)
     damping_f = float(damping)
     if not math.isfinite(stiffness_f) or stiffness_f < 0.0:
@@ -774,10 +914,53 @@ def scalar_spring(
     else:
         seq = [float(v) for v in targets]
         count = len(seq) if n_frames is None else int(n_frames)
-        if count == 0:
-            return []
-        if not seq:
+        if count > 0 and not seq:
             raise ValueError("targets sequence must not be empty")
+
+    min_is_seq = isinstance(min_value, Sequence)
+    max_is_seq = isinstance(max_value, Sequence)
+    min_seq: list[float] = []
+    max_seq: list[float] = []
+    min_scalar: float | None = None
+    max_scalar: float | None = None
+
+    if min_is_seq:
+        min_seq = [float(v) for v in min_value]
+        if len(min_seq) != count:
+            raise ValueError(f"min_value sequence length must equal n_frames ({count}), got {len(min_seq)}")
+        if any(not math.isfinite(v) for v in min_seq):
+            raise ValueError("min_value sequence values must be finite")
+    elif min_value is not None:
+        min_scalar = float(min_value)
+        if not math.isfinite(min_scalar):
+            raise ValueError(f"min_value must be finite, got {min_value}")
+
+    if max_is_seq:
+        max_seq = [float(v) for v in max_value]
+        if len(max_seq) != count:
+            raise ValueError(f"max_value sequence length must equal n_frames ({count}), got {len(max_seq)}")
+        if any(not math.isfinite(v) for v in max_seq):
+            raise ValueError("max_value sequence values must be finite")
+    elif max_value is not None:
+        max_scalar = float(max_value)
+        if not math.isfinite(max_scalar):
+            raise ValueError(f"max_value must be finite, got {max_value}")
+
+    if min_value is not None and max_value is not None:
+        if count == 0 and not min_is_seq and not max_is_seq:
+            assert min_scalar is not None and max_scalar is not None
+            if min_scalar > max_scalar:
+                raise ValueError(f"min_value ({min_scalar}) must be <= max_value ({max_scalar})")
+        else:
+            for i in range(count):
+                lo_i = min_seq[i] if min_is_seq else min_scalar
+                hi_i = max_seq[i] if max_is_seq else max_scalar
+                assert lo_i is not None and hi_i is not None
+                if lo_i > hi_i:
+                    raise ValueError(f"min_value ({lo_i}) must be <= max_value ({hi_i}) at frame {i}")
+
+    if count == 0:
+        return []
 
     base_substeps = max(1, int(substeps))
     dt_is_seq = isinstance(dt, Sequence)
@@ -809,27 +992,42 @@ def scalar_spring(
     auto_substeps = int(math.ceil(max_dt * max(omega * 4.0, damping_f * 2.0)))
     substeps_i = min(256, max(base_substeps, auto_substeps))
 
-    min_v = float(min_value) if min_value is not None else None
-    max_v = float(max_value) if max_value is not None else None
+    def _bound_at(seq_vals: list[float], scalar_val: float | None, is_seq: bool, frame_idx: int, frac: float) -> float | None:
+        if not is_seq:
+            return scalar_val
+        i0 = frame_idx % count if loop else min(frame_idx, count - 1)
+        i1 = (i0 + 1) % count if loop else min(i0 + 1, count - 1)
+        return seq_vals[i0] * (1.0 - frac) + seq_vals[i1] * frac
 
-    def _clamp(val: float) -> float:
-        if min_v is not None and val < min_v:
-            return min_v
-        if max_v is not None and val > max_v:
-            return max_v
+    def _clamp(val: float, lo: float | None, hi: float | None) -> float:
+        if lo is not None and val < lo:
+            return lo
+        if hi is not None and val > hi:
+            return hi
         return val
 
-    def _step(x: float, v: float, tgt: float, h: float) -> tuple[float, float]:
-        # Implicit (backward) Euler is unconditionally A-stable for all k >= 0, c >= 0, h > 0.
-        denom = 1.0 + h * damping_f + h * h * stiffness_f
-        v = (v + h * stiffness_f * (tgt - x)) / denom
-        x += v * h
-        if min_v is not None and x < min_v:
-            x = min_v
+    def _step(
+        x: float,
+        v: float,
+        tgt_prev: float,
+        tgt_next: float,
+        h: float,
+        lo: float | None,
+        hi: float | None,
+    ) -> tuple[float, float]:
+        # Unconditionally A-stable 2nd-order Crank-Nicolson (trapezoidal rule).
+        half_h = 0.5 * h
+        a_term = x + half_h * v
+        b_term = v + half_h * (stiffness_f * (tgt_prev - x) - damping_f * v + stiffness_f * tgt_next)
+        denom = 1.0 + half_h * damping_f + half_h * half_h * stiffness_f
+        v = (b_term - half_h * stiffness_f * a_term) / denom
+        x = a_term + half_h * v
+        if lo is not None and x < lo:
+            x = lo
             if v < 0.0:
                 v = 0.0
-        if max_v is not None and x > max_v:
-            x = max_v
+        if hi is not None and x > hi:
+            x = hi
             if v > 0.0:
                 v = 0.0
         return x, v
@@ -845,42 +1043,84 @@ def scalar_spring(
         return seq[i0] * (1.0 - frac) + seq[i1] * frac
 
     if loop:
-        x = _clamp(float(initial_value) if initial_value is not None else _target_periodic(0.0))
+        period_steps = count * substeps_i
+        cached_targets = [_target_periodic(s / float(substeps_i)) for s in range(period_steps)]
+        x = _clamp(
+            float(initial_value) if initial_value is not None else cached_targets[0],
+            _bound_at(min_seq, min_scalar, min_is_seq, 0, 0.0),
+            _bound_at(max_seq, max_scalar, max_is_seq, 0, 0.0),
+        )
         v = float(initial_vel)
-        total_steps = (warmup_cycles + 1) * count * substeps_i
-        record_start = warmup_cycles * count * substeps_i
-        recorded: list[float] = []
-        for step in range(total_steps):
-            frame_idx = (step // substeps_i) % count
-            h = (dt_seq[frame_idx] if dt_is_seq else dt_scalar) / float(substeps_i)
-            tgt = _target_periodic(step / float(substeps_i))
-            x, v = _step(x, v, tgt, h)
-            if step >= record_start and (step - record_start) % substeps_i == 0:
-                recorded.append(_clamp(x))
-        return recorded[:count]
+        warmup_i = max(0, int(warmup_cycles))
+
+        def _run_scalar_period(record: bool) -> list[float]:
+            nonlocal x, v
+            rec: list[float] = []
+            for fi in range(count):
+                if record:
+                    rec.append(
+                        _clamp(
+                            x,
+                            _bound_at(min_seq, min_scalar, min_is_seq, fi, 0.0),
+                            _bound_at(max_seq, max_scalar, max_is_seq, fi, 0.0),
+                        )
+                    )
+                frame_dt = dt_seq[fi] if dt_is_seq else dt_scalar
+                h = frame_dt / float(substeps_i)
+                base_s = fi * substeps_i
+                for sub in range(substeps_i):
+                    s_cur = base_s + sub
+                    s_next = (s_cur + 1) % period_steps
+                    frac_next = (sub + 1) / float(substeps_i)
+                    lo = _bound_at(min_seq, min_scalar, min_is_seq, fi, frac_next)
+                    hi = _bound_at(max_seq, max_scalar, max_is_seq, fi, frac_next)
+                    x, v = _step(x, v, cached_targets[s_cur], cached_targets[s_next], h, lo, hi)
+            return rec
+
+        for _ in range(warmup_i):
+            _run_scalar_period(record=False)
+        return _run_scalar_period(record=True)
 
     t0 = float(targets(0.0)) if is_callable else seq[0]
-    x = _clamp(float(initial_value) if initial_value is not None else t0)
+    x = _clamp(
+        float(initial_value) if initial_value is not None else t0,
+        _bound_at(min_seq, min_scalar, min_is_seq, 0, 0.0),
+        _bound_at(max_seq, max_scalar, max_is_seq, 0, 0.0),
+    )
     v = float(initial_vel)
-    recorded = [x]
+    recorded: list[float] = [x]
     for fi in range(1, count):
         frame_dt = dt_seq[fi - 1] if dt_is_seq else dt_scalar
         h = frame_dt / float(substeps_i)
         if is_callable:
             p_prev = (fi - 1) / float(count)
             p_next = fi / float(count)
+            tgt_prev = float(targets(p_prev))
             for sub in range(1, substeps_i + 1):
-                frac = sub / float(substeps_i)
-                tgt = float(targets(p_prev + (p_next - p_prev) * frac))
-                x, v = _step(x, v, tgt, h)
+                frac_next = sub / float(substeps_i)
+                tgt_next = float(targets(p_prev + (p_next - p_prev) * frac_next))
+                lo = _bound_at(min_seq, min_scalar, min_is_seq, fi - 1, frac_next)
+                hi = _bound_at(max_seq, max_scalar, max_is_seq, fi - 1, frac_next)
+                x, v = _step(x, v, tgt_prev, tgt_next, h, lo, hi)
+                tgt_prev = tgt_next
         else:
             prev_t = seq[min(fi - 1, len(seq) - 1)]
             next_t = seq[min(fi, len(seq) - 1)]
+            tgt_prev = prev_t
             for sub in range(1, substeps_i + 1):
-                frac = sub / float(substeps_i)
-                tgt = prev_t + (next_t - prev_t) * frac
-                x, v = _step(x, v, tgt, h)
-        recorded.append(_clamp(x))
+                frac_next = sub / float(substeps_i)
+                tgt_next = prev_t + (next_t - prev_t) * frac_next
+                lo = _bound_at(min_seq, min_scalar, min_is_seq, fi - 1, frac_next)
+                hi = _bound_at(max_seq, max_scalar, max_is_seq, fi - 1, frac_next)
+                x, v = _step(x, v, tgt_prev, tgt_next, h, lo, hi)
+                tgt_prev = tgt_next
+        recorded.append(
+            _clamp(
+                x,
+                _bound_at(min_seq, min_scalar, min_is_seq, fi, 0.0),
+                _bound_at(max_seq, max_scalar, max_is_seq, fi, 0.0),
+            )
+        )
     return recorded
 
 
@@ -1138,12 +1378,18 @@ def ribbon_polygon(
     chain: Sequence[tuple[float, float]],
     half_widths: Sequence[float],
 ) -> list[tuple[float, float]]:
-    """Builds a closed ribbon polygon around a polyline with per-node half widths."""
+    """Builds a closed ribbon polygon around a polyline with per-node half widths.
+
+    When `half_widths[0] == 0.0` or `half_widths[-1] == 0.0`, emits a single sharp endpoint
+    vertex at `chain[0]` or `chain[-1]` without consecutive duplicate vertices.
+    """
     n = len(chain)
     if n < 2:
         return list(chain)
     left: list[tuple[float, float]] = []
     right: list[tuple[float, float]] = []
+    hw_first = float(half_widths[0])
+    hw_last = float(half_widths[min(n - 1, len(half_widths) - 1)])
     for i in range(n):
         if i == 0:
             tx = chain[1][0] - chain[0][0]
@@ -1157,9 +1403,16 @@ def ribbon_polygon(
         tl = math.hypot(tx, ty) or 1.0
         nx, ny = -ty / tl, tx / tl
         hw = float(half_widths[min(i, len(half_widths) - 1)])
-        left.append((chain[i][0] + nx * hw, chain[i][1] + ny * hw))
-        right.append((chain[i][0] - nx * hw, chain[i][1] - ny * hw))
-    return left + list(reversed(right))
+        cx, cy = float(chain[i][0]), float(chain[i][1])
+        if hw == 0.0:
+            left.append((cx, cy))
+            right.append((cx, cy))
+        else:
+            left.append((cx + nx * hw, cy + ny * hw))
+            right.append((cx - nx * hw, cy - ny * hw))
+    r_start = 1 if hw_first == 0.0 else 0
+    r_end = n - 1 if hw_last == 0.0 else n
+    return left + list(reversed(right[r_start:r_end]))
 
 
 def crescent_arc(
@@ -1424,6 +1677,7 @@ class Sprite:
         supersample: int | None = None,
         light_dir: tuple[float, float] = (-0.6, -0.8),
         fill_pinholes: bool = False,
+        max_colors: int | None = None,
     ) -> None:
         self.name = name
         self.width = int(width)
@@ -1433,6 +1687,15 @@ class Sprite:
         self.supersample = int(supersample) if supersample is not None else (1 if mode == "pixel" else 8)
         self.light_dir = (float(light_dir[0]), float(light_dir[1]))
         self.fill_pinholes = bool(fill_pinholes)
+        if max_colors is not None:
+            if isinstance(max_colors, bool):
+                raise ValueError(f"max_colors must be an int >= 1, got {max_colors!r}")
+            max_colors_i = int(max_colors)
+            if max_colors_i < 1:
+                raise ValueError(f"max_colors must be >= 1, got {max_colors}")
+            self.max_colors: int | None = max_colors_i
+        else:
+            self.max_colors = None
         self._palette: dict[str, str] = {}
         self._materials: list[dict[str, Any]] = []
         self._bones: list[dict[str, Any]] = []
@@ -1688,6 +1951,8 @@ class Sprite:
         }
         if self.fill_pinholes:
             doc["fill_pinholes"] = True
+        if self.max_colors is not None:
+            doc["max_colors"] = self.max_colors
         if self._allow:
             doc["allow"] = list(self._allow)
         return doc

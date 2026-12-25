@@ -45,6 +45,21 @@ priv struct CliErrorReport {
 }
 
 @derive(std.Json)
+pub struct sprite_author_native.ManifestValidateReport {
+	pub ok: bool
+	pub schema: str = "bloody.spritesheet/1"
+	pub name: str = ""
+	pub image: str = ""
+	pub width: u32 = 0u32
+	pub height: u32 = 0u32
+	pub filter: str = ""
+	pub clips: u64 = 0u64
+	pub frames: u64 = 0u64
+	pub errors: Vec<str> = []
+	pub warnings: Vec<str> = []
+}
+
+@derive(std.Json)
 priv struct ValidateFailReport {
 	pub ok: bool = false
 	pub stage: str = "validate"
@@ -142,10 +157,73 @@ priv fn remove_if_exists(file_path: str, label: str) -> Option<str> needs { std.
 	}
 }
 
+priv fn read_previous_clip_names(out_dir: str, asset_name: str) -> Vec<str> needs { std.sys.Fs } {
+	let manifest_path = std.path.join(out_dir, "${asset_name}.spritesheet.json")
+	let exists = try {
+		std.sys.Fs.exists(manifest_path)?
+	} catch {
+		std.sys.IoError { .. } => return [],
+	}
+	if !exists {
+		return []
+	}
+	let text = try {
+		std.sys.Fs.read_text(manifest_path)?
+	} catch {
+		std.sys.IoError { .. } => return [],
+		std.Malformed { .. } => return [],
+	}
+	let sheet = try {
+		sprite.decode_sheet_json(text)?
+	} catch {
+		sprite.ManifestError.Parse(_) => return [],
+		sprite.ManifestError.UnknownField(_) => return [],
+		sprite.ManifestError.InvalidValue(_) => return [],
+	}
+	let names: Vec<str> = Vec.with_capacity<str>(sheet.clips.len())
+	for i in 0..sheet.clips.len() {
+		let cname = sheet.clips[i].name
+		if sprite_author.is_valid_asset_name(cname) {
+			names.push(cname.clone())
+		}
+	}
+	names
+}
+
+priv fn doc_has_clip(doc: sprite_author.SpriteDocument, clip_name: str) -> bool {
+	for i in 0..doc.clips.len() {
+		if doc.clips[i].name == clip_name {
+			return true
+		}
+	}
+	false
+}
+
+priv fn cleanup_removed_clip_apngs(
+	out_dir: str,
+	doc: sprite_author.SpriteDocument,
+	prev_clips: Vec<str>,
+) -> Option<str> needs { std.sys.Fs } {
+	for i in 0..prev_clips.len() {
+		let old_clip = prev_clips[i]
+		if doc_has_clip(doc, old_clip) {
+			continue
+		}
+		if remove_if_exists(std.path.join(out_dir, "${doc.name}_${old_clip}.apng"), "stale clip APNG") is .Some(err_msg) {
+			return Option.Some(err_msg)
+		}
+		if remove_if_exists(std.path.join(out_dir, "${doc.name}_${old_clip}_treadmill.apng"), "stale treadmill APNG") is .Some(err_msg) {
+			return Option.Some(err_msg)
+		}
+	}
+	Option.None
+}
+
 pub fn sprite_author_native.cleanup_stale_build_outputs(
 	out_dir: str,
 	doc: sprite_author.SpriteDocument,
 ) -> Option<str> needs { std.sys.Fs } {
+	let prev_clips = read_previous_clip_names(out_dir, doc.name)
 	let paths: Vec<(str, str)> = [
 		(std.path.join(out_dir, "${doc.name}.png"), "stale atlas PNG"),
 		(std.path.join(out_dir, "${doc.name}.spritesheet.json"), "stale spritesheet manifest"),
@@ -156,6 +234,14 @@ pub fn sprite_author_native.cleanup_stale_build_outputs(
 		let cl = doc.clips[ci]
 		paths.push((std.path.join(out_dir, "${doc.name}_${cl.name}.apng"), "stale clip APNG"))
 		paths.push((std.path.join(out_dir, "${doc.name}_${cl.name}_treadmill.apng"), "stale treadmill APNG"))
+	}
+	for pi in 0..prev_clips.len() {
+		let old_clip = prev_clips[pi]
+		if doc_has_clip(doc, old_clip) {
+			continue
+		}
+		paths.push((std.path.join(out_dir, "${doc.name}_${old_clip}.apng"), "stale clip APNG"))
+		paths.push((std.path.join(out_dir, "${doc.name}_${old_clip}_treadmill.apng"), "stale treadmill APNG"))
 	}
 	for i in 0..paths.len() {
 		let (p, label) = paths[i]
@@ -205,23 +291,29 @@ priv enum LoadDocOutcome {
 	Err { stage: str, message: str }
 }
 
-priv fn load_doc(file_path: str) -> LoadDocOutcome needs { std.sys.Fs } {
-	let text = try {
-		std.sys.Fs.read_text(file_path)?
-	} catch {
-		std.Malformed { .. } => {
-			return LoadDocOutcome.Err {
-				stage: "parse",
-				message: "file '${file_path}' is not valid UTF-8",
+priv fn peek_json_schema(text: str) -> Option<str> {
+	let root = std.json.Cursor.new(text)
+	let kind = try { root.kind()? } catch { std.json.Bad { .. } => return .None }
+	if kind != std.json.Kind.Object {
+		return .None
+	}
+	while true {
+		let next = try { root.next_field()? } catch { std.json.Bad { .. } => return .None }
+		let .Some(f) = next else { break }
+		let key = try { f.key_str()? } catch { std.json.Bad { .. } => return .None }
+		if key == "schema" {
+			let vkind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .None }
+			if vkind != std.json.Kind.Str {
+				return .None
 			}
-		}
-		std.sys.IoError { kind, path } => {
-			return LoadDocOutcome.Err {
-				stage: "io",
-				message: format_io_error("read", file_path, kind, path),
-			}
+			let s = try { f.value.as_str()? } catch { std.json.Bad { .. } => return .None }
+			return .Some(s)
 		}
 	}
+	.None
+}
+
+priv fn decode_doc_text(file_path: str, text: str) -> LoadDocOutcome {
 	try {
 		LoadDocOutcome.Ok(sprite_author.decode_document_json(text)?)
 	} catch {
@@ -240,8 +332,28 @@ priv fn load_doc(file_path: str) -> LoadDocOutcome needs { std.sys.Fs } {
 	}
 }
 
+priv fn load_doc(file_path: str) -> LoadDocOutcome needs { std.sys.Fs } {
+	let text = try {
+		std.sys.Fs.read_text(file_path)?
+	} catch {
+		std.Malformed { .. } => {
+			return LoadDocOutcome.Err {
+				stage: "parse",
+				message: "file '${file_path}' is not valid UTF-8",
+			}
+		}
+		std.sys.IoError { kind, path } => {
+			return LoadDocOutcome.Err {
+				stage: "io",
+				message: format_io_error("read", file_path, kind, path),
+			}
+		}
+	}
+	decode_doc_text(file_path, text)
+}
+
 priv fn print_validate_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-	std.sys.Stdio.write_out("usage: sprite_author_native validate <doc.json>\nValidate a bloody.sprite/1 document and print a JSON report.\n  -h, --help  Show this help message\n")?
+	std.sys.Stdio.write_out("usage: sprite_author_native validate <file.json>\nValidate a bloody.sprite/1 document or bloody.spritesheet/1 manifest and print a JSON report.\n  -h, --help  Show this help message\n")?
 }
 
 priv fn print_render_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -292,6 +404,83 @@ priv fn encode_build_audit_errors(
 	"${out}]"
 }
 
+priv fn encode_cli_error(stage: str, msg: str) -> str {
+	let errs: Vec<str> = [msg.clone()]
+	std.json.encode(CliErrorReport {
+		ok: false,
+		stage: stage.clone(),
+		errors: errs,
+	})
+}
+
+pub fn sprite_author_native.validate_file_json(file_path: str) -> (u8, str) needs { std.sys.Fs } {
+	let text = try {
+		std.sys.Fs.read_text(file_path)?
+	} catch {
+		std.Malformed { .. } => {
+			return (1u8, encode_cli_error("parse", "file '${file_path}' is not valid UTF-8"))
+		}
+		std.sys.IoError { kind, path } => {
+			return (1u8, encode_cli_error("io", format_io_error("read", file_path, kind, path)))
+		}
+	}
+	if peek_json_schema(text) is .Some(schema) {
+		if schema == sprite.MANIFEST_SCHEMA {
+			let sheet = try {
+				sprite.decode_sheet_json(text)?
+			} catch {
+				sprite.ManifestError.Parse(msg) => {
+					return (1u8, encode_cli_error("validate", "parse failed in '${file_path}': ${msg}"))
+				}
+				sprite.ManifestError.UnknownField(field) => {
+					return (1u8, encode_cli_error("validate", "unknown field '${field}' in '${file_path}'"))
+				}
+				sprite.ManifestError.InvalidValue(msg) => {
+					return (1u8, encode_cli_error("validate", "invalid value in '${file_path}': ${msg}"))
+				}
+			}
+			let rep = sprite_author_native.ManifestValidateReport {
+				ok: true,
+				schema: sheet.schema,
+				name: sheet.name,
+				image: sheet.image,
+				width: sheet.width,
+				height: sheet.height,
+				filter: sheet.filter.as_str(),
+				clips: sheet.clips.len(),
+				frames: sheet.frames.len(),
+				errors: [],
+				warnings: [],
+			}
+			return (0u8, std.json.encode(rep))
+		}
+	}
+	let doc = match decode_doc_text(file_path, text) {
+		LoadDocOutcome.Ok(d) => d,
+		LoadDocOutcome.Err { stage, message } => return (1u8, encode_cli_error(stage, message)),
+	}
+	let rep = sprite_author.validate_document(doc)
+	if rep.ok {
+		(0u8, std.json.encode(rep))
+	} else {
+		let fail_rep = ValidateFailReport {
+			ok: false,
+			stage: "validate",
+			name: rep.name,
+			mode: rep.mode,
+			width: rep.width,
+			height: rep.height,
+			clips: rep.clips,
+			frames: rep.frames,
+			parts: rep.parts,
+			bones: rep.bones,
+			errors: rep.errors,
+			warnings: rep.warnings,
+		}
+		(1u8, std.json.encode(fail_rep))
+	}
+}
+
 priv fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
 	let doc_path = ""
 	let i: u64 = 1u64
@@ -310,34 +499,11 @@ priv fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } f
 		}
 	}
 	if doc_path.is_empty() {
-		return emit_error("usage", "usage: sprite_author_native validate <doc.json>")?
+		return emit_error("usage", "usage: sprite_author_native validate <file.json>")?
 	}
-	let doc = match load_doc(doc_path) {
-		LoadDocOutcome.Ok(d) => d,
-		LoadDocOutcome.Err { stage, message } => return emit_error(stage, message)?,
-	}
-	let rep = sprite_author.validate_document(doc)
-	if rep.ok {
-		std.sys.Stdio.write_out("${std.json.encode(rep)}\n")?
-		0u8
-	} else {
-		let fail_rep = ValidateFailReport {
-			ok: false,
-			stage: "validate",
-			name: rep.name,
-			mode: rep.mode,
-			width: rep.width,
-			height: rep.height,
-			clips: rep.clips,
-			frames: rep.frames,
-			parts: rep.parts,
-			bones: rep.bones,
-			errors: rep.errors,
-			warnings: rep.warnings,
-		}
-		std.sys.Stdio.write_out("${std.json.encode(fail_rep)}\n")?
-		1u8
-	}
+	let (code, out_json) = sprite_author_native.validate_file_json(doc_path)
+	std.sys.Stdio.write_out("${out_json}\n")?
+	code
 }
 
 priv fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
@@ -501,6 +667,7 @@ priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 	let atlas = sprite_author.pack_baked_set(doc, baked, "${doc.name}.png")
 	let png = sprite_author.encode_atlas_png(atlas, doc)
 	let audit = sprite_author.audit_document(doc, baked, png.view_of(), atlas.sheet)
+	audit.strict = strict
 	for wi in 0..vrep.warnings.len() {
 		audit.warnings.push(sprite_author.AuditFinding {
 			check: "validate",
@@ -964,11 +1131,16 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 	}
 
 	let baked = sprite_author.bake_document(doc)
+	let total_pinholes_filled: u32 = 0u32
+	for bi in 0..baked.frames.len() {
+		total_pinholes_filled += baked.frames[bi].pinholes_filled
+	}
 	let atlas = sprite_author.pack_baked_set(doc, baked, "${doc.name}.png")
 	let png_bytes = sprite_author.encode_atlas_png(atlas, doc)
 
 	let audit_opt: Option<sprite_author.AuditReport> = if run_audit {
 		let audit = sprite_author.audit_document(doc, baked, png_bytes.view_of(), atlas.sheet)
+		audit.strict = strict
 		let audit_warn_count = audit.warnings.len()
 		let audit_warn_json = std.json.encode(audit.warnings)
 		let strict_failed = strict && (val_warn_count > 0u64 || audit_warn_count > 0u64)
@@ -1006,7 +1178,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 			}
 			let errs_json = encode_build_audit_errors(audit.errors, strict_msg)
 			let strict_str = if strict_failed { "true" } else { "false" }
-			std.sys.Stdio.write_out("{\"ok\":false,\"stage\":\"audit\",\"audit_path\":${std.json.encode(target_audit_path)},\"audit_passed\":false,\"strict_failed\":${strict_str},\"audit_errors\":${audit.errors.len()},\"audit_warnings\":${audit_warn_count},\"validation_warnings\":${val_warn_count},\"warnings\":${val_warnings_json},\"audit_warning_findings\":${audit_warn_json},\"errors\":${errs_json}}\n")?
+			std.sys.Stdio.write_out("{\"ok\":false,\"stage\":\"audit\",\"audit_path\":${std.json.encode(target_audit_path)},\"audit_passed\":false,\"strict_failed\":${strict_str},\"audit_errors\":${audit.errors.len()},\"audit_warnings\":${audit_warn_count},\"validation_warnings\":${val_warn_count},\"pinholes_filled\":${total_pinholes_filled},\"warnings\":${val_warnings_json},\"audit_warning_findings\":${audit_warn_json},\"errors\":${errs_json}}\n")?
 			return 1u8
 		}
 		.Some(audit)
@@ -1021,6 +1193,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 			return emit_error("io", format_io_error("create directory", out_dir, kind, path))?
 		}
 	}
+	let prev_clips = read_previous_clip_names(out_dir, doc.name)
 	let png_path = std.path.join(out_dir, "${doc.name}.png")
 	let manifest_path = std.path.join(out_dir, "${doc.name}.spritesheet.json")
 	let apng_path = std.path.join(out_dir, "${doc.name}.apng")
@@ -1068,10 +1241,13 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 			}
 		}
 	}
+	if cleanup_removed_clip_apngs(out_dir, doc, prev_clips) is .Some(err_msg) {
+		return emit_error("io", err_msg)?
+	}
 
 	// Labeled contact-sheet filmstrip PNG
 	let (sw, sh, srgba) = sprite_author.render_contact_sheet(doc, baked, sheet_layout, max_cols)
-	let sheet_png = render.encode_png_rgba8(sw, sh, srgba.view_of())
+	let sheet_png = sprite_author.encode_png_rgba8_adaptive(sw, sh, srgba.view_of())
 	if write_atomic_checked(sheet_path, sheet_png.view_of()) is .Some(err_msg) {
 		return emit_error("io", err_msg)?
 	}
@@ -1085,13 +1261,13 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 		} else {
 			audit.warnings.len()
 		}
-		std.sys.Stdio.write_out("{\"ok\":true,\"png\":${std.json.encode(png_path)},\"manifest\":${std.json.encode(manifest_path)},\"apng\":${std.json.encode(apng_path)},\"clip_apngs\":${std.json.encode(clip_apngs)},\"treadmill_apngs\":${std.json.encode(treadmill_apngs)},\"sheet\":${std.json.encode(sheet_path)},\"audit_path\":${std.json.encode(target_audit_path)},\"audit_passed\":true,\"audit_errors\":${audit.errors.len()},\"audit_warnings\":${pure_audit_warns},\"validation_warnings\":${val_warn_count},\"warnings\":${val_warnings_json}}\n")?
+		std.sys.Stdio.write_out("{\"ok\":true,\"png\":${std.json.encode(png_path)},\"manifest\":${std.json.encode(manifest_path)},\"apng\":${std.json.encode(apng_path)},\"clip_apngs\":${std.json.encode(clip_apngs)},\"treadmill_apngs\":${std.json.encode(treadmill_apngs)},\"sheet\":${std.json.encode(sheet_path)},\"audit_path\":${std.json.encode(target_audit_path)},\"audit_passed\":true,\"audit_errors\":${audit.errors.len()},\"audit_warnings\":${pure_audit_warns},\"validation_warnings\":${val_warn_count},\"pinholes_filled\":${total_pinholes_filled},\"warnings\":${val_warnings_json}}\n")?
 		0u8
 	} else {
 		if remove_if_exists(target_audit_path, "stale audit report") is .Some(err_msg) {
 			return emit_error("io", err_msg)?
 		}
-		std.sys.Stdio.write_out("{\"ok\":true,\"png\":${std.json.encode(png_path)},\"manifest\":${std.json.encode(manifest_path)},\"apng\":${std.json.encode(apng_path)},\"clip_apngs\":${std.json.encode(clip_apngs)},\"treadmill_apngs\":${std.json.encode(treadmill_apngs)},\"sheet\":${std.json.encode(sheet_path)},\"audit_path\":\"\",\"audit_passed\":null,\"audit_errors\":null,\"audit_warnings\":null,\"validation_warnings\":${val_warn_count},\"warnings\":${val_warnings_json}}\n")?
+		std.sys.Stdio.write_out("{\"ok\":true,\"png\":${std.json.encode(png_path)},\"manifest\":${std.json.encode(manifest_path)},\"apng\":${std.json.encode(apng_path)},\"clip_apngs\":${std.json.encode(clip_apngs)},\"treadmill_apngs\":${std.json.encode(treadmill_apngs)},\"sheet\":${std.json.encode(sheet_path)},\"audit_path\":\"\",\"audit_passed\":null,\"audit_errors\":null,\"audit_warnings\":null,\"validation_warnings\":${val_warn_count},\"pinholes_filled\":${total_pinholes_filled},\"warnings\":${val_warnings_json}}\n")?
 		0u8
 	}
 }
@@ -1246,7 +1422,7 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 }
 
 priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
-	std.sys.Stdio.write_out("usage: sprite_author_native <subcommand> [options]\n  validate <doc.json>\n  render   <doc.json> --out <out.png> [--clip NAME] [--frame N] [--overlays]\n  audit    <doc.json> [--out <report.json>] [--strict]\n  pack     <doc.json | frames_dir> [--out-dir <dir>] [--name NAME] [--filter nearest|linear]\n  build    <doc.json> [--out-dir <dir>] [--sheet-layout dual|overlay|clean] [--max-cols N] [--treadmill] [--no-audit] [--strict]\n  serve    [<doc.json>] [--port 7745]\n")?
+	std.sys.Stdio.write_out("usage: sprite_author_native <subcommand> [options]\n  validate <file.json>\n  render   <doc.json> --out <out.png> [--clip NAME] [--frame N] [--overlays]\n  audit    <doc.json> [--out <report.json>] [--strict]\n  pack     <doc.json | frames_dir> [--out-dir <dir>] [--name NAME] [--filter nearest|linear]\n  build    <doc.json> [--out-dir <dir>] [--sheet-layout dual|overlay|clean] [--max-cols N] [--treadmill] [--no-audit] [--strict]\n  serve    [<doc.json>] [--port 7745]\n")?
 }
 
 pub fn sprite_author_native.main() -> u8 {

@@ -796,6 +796,235 @@ class TestSpriteSdkHelpers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bs.damped_spring_chain([], lengths, floor_y=bad)
 
+    def test_periodic_spring_chain_convergence_phase_caching_and_return_vel(self) -> None:
+        lengths = [12.0, 12.0, 12.0]
+        n_frames = 8
+        substeps = 6
+        dt = 0.09
+        anchor_calls = 0
+        wind_calls = 0
+
+        def anchor_fn(p: float) -> tuple[float, float]:
+            nonlocal anchor_calls
+            anchor_calls += 1
+            return (50.0, 50.0 + 3.0 * math.sin(2.0 * math.pi * p))
+
+        def wind_fn(p: float) -> tuple[float, float]:
+            nonlocal wind_calls
+            wind_calls += 1
+            return (0.0, 0.0)
+
+        poses, vels = bs.periodic_spring_chain(
+            anchor_fn=anchor_fn,
+            lengths=lengths,
+            n_frames=n_frames,
+            dt=dt,
+            wind_fn=wind_fn,
+            substeps=substeps,
+            return_vel=True,
+        )
+        # Phase caching evaluates anchor_fn and wind_fn exactly once per period substep.
+        self.assertEqual(anchor_calls, n_frames * substeps)
+        self.assertEqual(wind_calls, n_frames * substeps)
+        self.assertEqual(len(poses), n_frames)
+        self.assertEqual(len(vels), n_frames)
+
+        # Compare against the fully converged limit cycle (64 fixed warmup cycles) to verify seam jump.
+        ref_poses = bs.periodic_spring_chain(
+            anchor_fn=lambda p: (50.0, 50.0 + 3.0 * math.sin(2.0 * math.pi * p)),
+            lengths=lengths,
+            n_frames=n_frames,
+            dt=dt,
+            warmup_cycles=64,
+            max_warmup_cycles=64,
+            tol=0.0,
+            substeps=substeps,
+        )
+        seam_jump = max(
+            math.hypot(poses[f][i][0] - ref_poses[f][i][0], poses[f][i][1] - ref_poses[f][i][1])
+            for f in range(n_frames)
+            for i in range(len(lengths) + 1)
+        )
+        self.assertLess(seam_jump, 0.05)
+        self.assertLess(seam_jump, 1e-2)
+
+        # Verify default 8-cycle warmup without auto-convergence had larger drift (> 0.05 px).
+        unconverged = bs.periodic_spring_chain(
+            anchor_fn=lambda p: (50.0, 50.0 + 3.0 * math.sin(2.0 * math.pi * p)),
+            lengths=lengths,
+            n_frames=n_frames,
+            dt=dt,
+            warmup_cycles=8,
+            max_warmup_cycles=8,
+            tol=0.0,
+            substeps=substeps,
+        )
+        old_drift = max(
+            math.hypot(unconverged[0][i][0] - ref_poses[0][i][0], unconverged[0][i][1] - ref_poses[0][i][1])
+            for i in range(len(lengths) + 1)
+        )
+        self.assertGreater(old_drift, 0.05)
+
+        # Velocity handoff from periodic_spring_chain into damped_spring_chain.
+        anchors = [(50.0, 50.0 + 3.0 * math.sin(2.0 * math.pi * (f / float(n_frames)))) for f in range(4)]
+        d_poses, d_vels = bs.damped_spring_chain(
+            anchors=anchors,
+            lengths=lengths,
+            dt=dt,
+            initial_pose=poses[0],
+            initial_vel=vels[0],
+            substeps=substeps,
+            return_vel=True,
+        )
+        self.assertEqual(len(d_poses), 4)
+        self.assertEqual(len(d_vels), 4)
+        self.assertEqual(d_poses[0], poses[0])
+        self.assertEqual(d_vels[0], vels[0])
+        # Frame 1 handed off with velocity stays close to periodic frame 1 and preserves segment lengths.
+        handoff_err = max(
+            math.hypot(d_poses[1][i][0] - poses[1][i][0], d_poses[1][i][1] - poses[1][i][1])
+            for i in range(len(lengths) + 1)
+        )
+        self.assertLess(handoff_err, 0.5)
+        for pose in d_poses:
+            for i in range(1, len(pose)):
+                self.assertAlmostEqual(
+                    math.hypot(pose[i][0] - pose[i - 1][0], pose[i][1] - pose[i - 1][1]),
+                    lengths[i - 1],
+                    places=5,
+                )
+
+        # Empty damped_spring_chain honors return_vel.
+        self.assertEqual(bs.damped_spring_chain([], lengths, return_vel=True), ([], []))
+
+        # Parameter validation.
+        for bad_tol in (-1e-3, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                bs.periodic_spring_chain(anchor_fn, lengths, n_frames=4, tol=bad_tol)
+        with self.assertRaises(ValueError):
+            bs.periodic_spring_chain(anchor_fn, lengths, n_frames=4, warmup_cycles=-1)
+        with self.assertRaises(ValueError):
+            bs.periodic_spring_chain(anchor_fn, lengths, n_frames=4, max_warmup_cycles=-1)
+
+    def test_scalar_spring_crank_nicolson_and_per_frame_bounds(self) -> None:
+        # Analytical harmonic step response for k=380, c=15, dt=0.08, x0=0, v0=0, target=1.
+        k = 380.0
+        c = 15.0
+        dt = 0.08
+        omega_n = math.sqrt(k)
+        zeta = c / (2.0 * omega_n)
+        omega_d = omega_n * math.sqrt(1.0 - zeta * zeta)
+        exact_frames = [
+            1.0
+            - math.exp(-zeta * omega_n * (i * dt))
+            * (math.cos(omega_d * (i * dt)) + (zeta / math.sqrt(1.0 - zeta * zeta)) * math.sin(omega_d * (i * dt)))
+            for i in range(12)
+        ]
+        exact_peak = max(exact_frames)  # ~1.2583
+
+        vals = bs.scalar_spring(
+            targets=[1.0] * 12,
+            dt=dt,
+            stiffness=k,
+            damping=c,
+            loop=False,
+            initial_value=0.0,
+            substeps=6,
+        )
+        self.assertEqual(len(vals), 12)
+        self.assertAlmostEqual(max(vals), exact_peak, delta=0.02)
+        self.assertGreater(max(vals), 1.24)
+
+        # Per-frame sequence min_value / max_value on non-looping and looping springs.
+        min_seq = [-0.5, -1.0, -2.0, -3.0, -1.5, -0.5]
+        max_seq = [0.5, 1.5, 2.5, 2.0, 1.0, 0.5]
+        non_loop = bs.scalar_spring(
+            targets=[0.0, 20.0, 20.0, -20.0, -20.0, 0.0],
+            dt=0.1,
+            stiffness=80.0,
+            damping=4.0,
+            loop=False,
+            initial_value=2.0,
+            min_value=min_seq,
+            max_value=max_seq,
+        )
+        self.assertEqual(len(non_loop), 6)
+        self.assertAlmostEqual(non_loop[0], max_seq[0], places=6)
+        for i, v in enumerate(non_loop):
+            self.assertGreaterEqual(v, min_seq[i] - 1e-9)
+            self.assertLessEqual(v, max_seq[i] + 1e-9)
+
+        loop_vals = bs.scalar_spring(
+            targets=lambda p: 15.0 * math.sin(2.0 * math.pi * p),
+            n_frames=6,
+            dt=0.08,
+            stiffness=60.0,
+            damping=3.0,
+            loop=True,
+            min_value=min_seq,
+            max_value=max_seq,
+        )
+        self.assertEqual(len(loop_vals), 6)
+        for i, v in enumerate(loop_vals):
+            self.assertGreaterEqual(v, min_seq[i] - 1e-9)
+            self.assertLessEqual(v, max_seq[i] + 1e-9)
+
+        # Validation rejects mismatched lengths, min > max, non-finite values, and str/bytes.
+        with self.assertRaises(ValueError):
+            bs.scalar_spring([0.0] * 6, min_value=[-1.0] * 5)
+        with self.assertRaises(ValueError):
+            bs.scalar_spring([0.0] * 6, max_value=[1.0] * 7)
+        with self.assertRaises(ValueError):
+            bs.scalar_spring([0.0] * 4, min_value=[0.0, 2.0, 0.0, 0.0], max_value=[1.0, 1.0, 1.0, 1.0])
+        with self.assertRaises(ValueError):
+            bs.scalar_spring([0.0] * 4, min_value=[0.0, float("nan"), 0.0, 0.0])
+        with self.assertRaises(TypeError):
+            bs.scalar_spring([0.0] * 4, min_value="0123")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            bs.scalar_spring([0.0] * 4, max_value=b"0123")  # type: ignore[arg-type]
+
+    def test_ribbon_polygon_sharp_endpoints_deduplicated(self) -> None:
+        chain = [(0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (30.0, 0.0)]
+        both_sharp = bs.ribbon_polygon(chain, [0.0, 4.0, 2.0, 0.0])
+        self.assertEqual(len(both_sharp), 6)
+        self.assertEqual(len(set(both_sharp)), 6)
+        for i in range(len(both_sharp)):
+            self.assertNotEqual(both_sharp[i], both_sharp[(i + 1) % len(both_sharp)])
+        self.assertEqual(both_sharp[0], (0.0, 0.0))
+        self.assertEqual(both_sharp[3], (30.0, 0.0))
+
+        # Winding orientation matches non-zero-width ribbon.
+        def _signed_area(pts: list[tuple[float, float]]) -> float:
+            return 0.5 * sum(
+                pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1]
+                for i in range(len(pts))
+            )
+
+        full_ribbon = bs.ribbon_polygon(chain, [1.0, 4.0, 2.0, 1.0])
+        self.assertEqual(len(full_ribbon), 8)
+        self.assertGreater(_signed_area(both_sharp) * _signed_area(full_ribbon), 0.0)
+
+        tip_only = bs.ribbon_polygon(chain, [3.0, 4.0, 2.0, 0.0])
+        self.assertEqual(len(tip_only), 7)
+        self.assertEqual(len(set(tip_only)), 7)
+
+        start_only = bs.ribbon_polygon(chain, [0.0, 4.0, 2.0, 3.0])
+        self.assertEqual(len(start_only), 7)
+        self.assertEqual(len(set(start_only)), 7)
+
+    def test_sprite_max_colors_serialization_and_validation(self) -> None:
+        default_sp = bs.Sprite("mc_default", 32, 32, (16, 28), mode="pixel")
+        self.assertIsNone(default_sp.max_colors)
+        self.assertNotIn("max_colors", default_sp.to_dict())
+
+        capped_sp = bs.Sprite("mc_16", 32, 32, (16, 28), mode="pixel", max_colors=16)
+        self.assertEqual(capped_sp.max_colors, 16)
+        self.assertEqual(capped_sp.to_dict().get("max_colors"), 16)
+
+        for bad in (0, -1, False, True):
+            with self.assertRaises(ValueError):
+                bs.Sprite("mc_bad", 32, 32, (16, 28), mode="pixel", max_colors=bad)  # type: ignore[arg-type]
+
 
 class TestReferenceKnightsAndCli(unittest.TestCase):
     def _require_binary(self) -> Path:
@@ -1330,6 +1559,66 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
             _, vc_h, _, _ = _decode_png_rgba(Path(vec_clean["sheet"]).read_bytes())
             _, vo_h, _, _ = _decode_png_rgba(Path(vec_overlay["sheet"]).read_bytes())
             self.assertLess(vc_h, vo_h)
+
+    def test_v7_max_colors_pinholes_filled_strict_and_manifest_validate_cli(self) -> None:
+        binary = self._require_binary()
+
+        # max_colors rejects palettes exceeding the budget.
+        over = bs.Sprite("over_budget", 32, 32, (16, 24), mode="pixel", max_colors=2)
+        over.palette("a", "#112233")
+        over.palette("b", "#445566")
+        over.palette("c", "#778899")
+        over.material("m", base="a")
+        over.poly("p", [(10, 10), (22, 10), (22, 24), (10, 24)], "m")
+        over.clip("idle").frame(100)
+        vrep = over.validate(bin_path=binary)
+        self.assertFalse(vrep["ok"])
+        self.assertTrue(any("max_colors" in e for e in vrep["errors"]))
+
+        # fill_pinholes reports exact pinholes_filled and strict flag in build & audit JSON,
+        # and CLI validate accepts the emitted bloody.spritesheet/1 manifest.
+        sp = bs.Sprite("v7_cli", 32, 32, (16, 24), mode="pixel", fill_pinholes=True, max_colors=2)
+        sp.palette("A", "#4477AA")
+        sp.part(
+            "body",
+            bs.shape_stamp(
+                (12, 12),
+                [
+                    "AAAAAAAA",
+                    "AAAAAAAA",
+                    "AAAA.AAA",
+                    "AAAAAAAA",
+                    "AAAAAAAA",
+                    "AAAAAAAA",
+                    "AAAAAAAA",
+                    "AAAAAAAA",
+                    "AAAAAAAA",
+                    "AAAAAAAA",
+                    "AAAAAAAA",
+                    "AAAAAAAA",
+                ],
+            ),
+        )
+        sp.clip("idle").frame(100)
+        with tempfile.TemporaryDirectory(prefix="bloody_v7_cli_") as tmp:
+            brep = sp.build(Path(tmp), audit=True, strict=True, bin_path=binary)
+            self.assertTrue(brep["ok"])
+            self.assertEqual(brep["pinholes_filled"], 1)
+            audit_disk = json.loads(Path(brep["audit_path"]).read_text(encoding="utf-8"))
+            self.assertTrue(audit_disk["passed"])
+            self.assertTrue(audit_disk["strict"])
+            self.assertEqual(audit_disk["pinholes_filled"], 1)
+
+            val_man = subprocess.run(
+                [str(binary), "validate", brep["manifest"]],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(val_man.returncode, 0, val_man.stdout + val_man.stderr)
+            vdata = json.loads(val_man.stdout)
+            self.assertTrue(vdata["ok"])
+            self.assertEqual(vdata["schema"], "bloody.spritesheet/1")
 
     def test_subcommand_help_exits_zero(self) -> None:
         binary = self._require_binary()
