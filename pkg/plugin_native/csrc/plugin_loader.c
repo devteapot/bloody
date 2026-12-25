@@ -18,14 +18,6 @@ static void *bpn_os_sym(BpnDynLib h, const char *name) { return dlsym(h, name); 
 static void bpn_os_close(BpnDynLib h) { if (h) dlclose(h); }
 #endif
 
-/*
- * 5-function C ABI for external native third-party SDK plugins:
- *   const char *bloody_plugin_meta(void);
- *   void       *bloody_plugin_init(void);
- *   void        bloody_plugin_step(void *ctx, uint32_t stage, uint64_t tick, float dt);
- *   uint32_t    bloody_plugin_event(void *ctx, const char *event_json, uint32_t len);
- *   void        bloody_plugin_shutdown(void *ctx);
- */
 typedef const char *(*BpnFnMeta)(void);
 typedef void *(*BpnFnInit)(void);
 typedef void (*BpnFnStep)(void *ctx, uint32_t stage, uint64_t tick, float dt);
