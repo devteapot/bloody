@@ -3389,12 +3389,8 @@ priv fn pbr_pack_frame_uniforms(scene: render.PbrScene, aspect: f32, csm: render
 	}
 	pbr_push_f32_le(mut u, env_intensity); pbr_push_f32_le(mut u, has_sh); pbr_push_f32_le(mut u, has_prefilter); pbr_push_f32_le(mut u, 0.0f32)
 
-	let cam_diff = scene.camera.eye.sub(scene.camera.target)
-	let ortho_dir = if cam_diff.dot(cam_diff) > 0.000001f32 {
-		cam_diff.normalize()
-	} else {
-		spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
-	}
+	let (fwd, _, _) = scene.camera.basis()
+	let ortho_dir = fwd.scale(-1.0f32)
 	let is_ortho: f32 = if scene.camera.ortho_height > 0.0f32 { 1.0f32 } else { 0.0f32 }
 	pbr_push_f32_le(mut u, ortho_dir.x); pbr_push_f32_le(mut u, ortho_dir.y); pbr_push_f32_le(mut u, ortho_dir.z); pbr_push_f32_le(mut u, is_ortho)
 
@@ -3588,12 +3584,8 @@ pub fn render.pack_ao_uniforms(
 		1.0f32 / std.f32.tan(cam.fov_y_rad * 0.5f32)
 	}
 	let proj_scale = 0.5f32 * hf * p11
-	let cam_diff = cam.eye.sub(cam.target)
-	let ortho_dir = if cam_diff.dot(cam_diff) > 0.000001f32 {
-		cam_diff.normalize()
-	} else {
-		spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
-	}
+	let (fwd, _, _) = cam.basis()
+	let ortho_dir = fwd.scale(-1.0f32)
 	let u = std.bytes.Bytes.with_capacity(176u64)
 	inv_vp.push_bytes_le(mut u)
 	vp.push_bytes_le(mut u)
@@ -3791,7 +3783,7 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 	let frustum = render.extract_frustum_planes(cam_vp)
 	let near = render.extract_frustum_planes(csm.near_vp)
 	let far = render.extract_frustum_planes(csm.far_vp)
-	let forward = scene.camera.target.sub(scene.camera.eye).normalize()
+	let (forward, _, _) = scene.camera.basis()
 	let batches: Vec<PbrBatch> = []
 	let alpha: Vec<PbrItem> = []
 	let si = 0u64
@@ -3959,9 +3951,23 @@ priv fn pbr_depth_pass(
 	batches: Vec<PbrBatch>,
 	uniform: gpu_api.Buffer,
 	prepass: bool,
+	mut keep_bgs: Vec<gpu_api.BindGroup>,
 ) needs { gpu_api.Gpu } {
 	for layout in 0..4 {
 		let skinned = layout != 0
+		let has_match = for i in 0..batches.len() {
+			let key = batches[i].key
+			if key.skinned != skinned || key.pipe_kind == 2u32 || key.masked { continue }
+			if skinned {
+				let want_layout = if key.pipe_kind == 1u32 { 3 } else if key.mirrored { 2 } else { 1 }
+				if want_layout != layout { continue }
+			}
+			if prepass && key.shadow_only { continue }
+			break true
+		} else {
+			false
+		}
+		if !has_match { continue }
 		let builder = gpu_api.Gpu.begin_bind_group()
 		gpu_api.Gpu.bind_buffer(mut builder, 0u32, uniform, 0u64, 64u64)
 		gpu_api.Gpu.bind_buffer(mut builder, 2u32, cache.instance_buf, 0u64, cache.instance_capacity)
@@ -3978,6 +3984,8 @@ priv fn pbr_depth_pass(
 			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow)
 		}
 		let bg = gpu_api.Gpu.build_bind_group(move builder)
+		let bg_idx = keep_bgs.len_linear()
+		keep_bgs.push_linear(move bg)
 		for i in 0..batches.len() {
 			let key = batches[i].key
 			if key.skinned != skinned || key.pipe_kind == 2u32 || key.masked { continue }
@@ -3986,9 +3994,8 @@ priv fn pbr_depth_pass(
 				if want_layout != layout { continue }
 			}
 			if prepass && key.shadow_only { continue }
-			pbr_draw_batch(mut pass, cache, batches[i], bg)
+			pbr_draw_batch(mut pass, cache, batches[i], keep_bgs[bg_idx])
 		}
-		gpu_api.Gpu.destroy_bind_group(move bg)
 	}
 }
 
@@ -4281,8 +4288,8 @@ priv fn pbr_execute_3pass_cached(
 	let b3_target = cache.pbr_pool[0].textures[b3_slot].target()
 	let b4_target = cache.pbr_pool[0].textures[b4_slot].target()
 
-	let masked_shadow_bgs = Vec.new_linear<gpu_api.BindGroup>()
-	defer masked_shadow_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	let depth_bgs = Vec.new_linear<gpu_api.BindGroup>()
+	defer depth_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 	if has_masked_shadow {
 		pbr_ensure_shadow_mask_color(mut cache, shadow_dim)?
 	}
@@ -4298,7 +4305,7 @@ priv fn pbr_execute_3pass_cached(
 			depth_only: true,
 		},
 	)
-	pbr_depth_pass(mut pass_sh_near, cache, batches, cache.u_shadow_near_buf, false)
+	pbr_depth_pass(mut pass_sh_near, cache, batches, cache.u_shadow_near_buf, false, mut depth_bgs)
 	let enc1_raw = gpu_api.Gpu.end_render(move pass_sh_near)
 	let enc1 = if has_masked_shadow {
 		let pass_sh_near_m = gpu_api.Gpu.begin_render(
@@ -4312,7 +4319,7 @@ priv fn pbr_execute_3pass_cached(
 				depth_only: false,
 			},
 		)
-		pbr_masked_shadow_pass(mut pass_sh_near_m, cache, batches, cache.u_shadow_near_buf, false, mut masked_shadow_bgs)
+		pbr_masked_shadow_pass(mut pass_sh_near_m, cache, batches, cache.u_shadow_near_buf, false, mut depth_bgs)
 		gpu_api.Gpu.end_render(move pass_sh_near_m)
 	} else {
 		move enc1_raw
@@ -4329,7 +4336,7 @@ priv fn pbr_execute_3pass_cached(
 			depth_only: true,
 		},
 	)
-	pbr_depth_pass(mut pass_sh_far, cache, batches, cache.u_shadow_far_buf, false)
+	pbr_depth_pass(mut pass_sh_far, cache, batches, cache.u_shadow_far_buf, false, mut depth_bgs)
 	let enc2_raw = gpu_api.Gpu.end_render(move pass_sh_far)
 	let enc2 = if has_masked_shadow {
 		let pass_sh_far_m = gpu_api.Gpu.begin_render(
@@ -4343,7 +4350,7 @@ priv fn pbr_execute_3pass_cached(
 				depth_only: false,
 			},
 		)
-		pbr_masked_shadow_pass(mut pass_sh_far_m, cache, batches, cache.u_shadow_far_buf, false, mut masked_shadow_bgs)
+		pbr_masked_shadow_pass(mut pass_sh_far_m, cache, batches, cache.u_shadow_far_buf, false, mut depth_bgs)
 		gpu_api.Gpu.end_render(move pass_sh_far_m)
 	} else {
 		move enc2_raw
@@ -4360,7 +4367,7 @@ priv fn pbr_execute_3pass_cached(
 			depth_only: true,
 		},
 	)
-	pbr_depth_pass(mut pass_prepass, cache, batches, cache.u_prepass_buf, true)
+	pbr_depth_pass(mut pass_prepass, cache, batches, cache.u_prepass_buf, true, mut depth_bgs)
 	let enc_pre_raw = gpu_api.Gpu.end_render(move pass_prepass)
 	let enc_pre = if has_masked_prepass {
 		let pass_prepass_m = gpu_api.Gpu.begin_render(
@@ -4374,7 +4381,7 @@ priv fn pbr_execute_3pass_cached(
 				depth_only: false,
 			},
 		)
-		pbr_masked_shadow_pass(mut pass_prepass_m, cache, batches, cache.u_prepass_buf, true, mut masked_shadow_bgs)
+		pbr_masked_shadow_pass(mut pass_prepass_m, cache, batches, cache.u_prepass_buf, true, mut depth_bgs)
 		gpu_api.Gpu.end_render(move pass_prepass_m)
 	} else {
 		move enc_pre_raw

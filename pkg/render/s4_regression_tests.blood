@@ -1434,7 +1434,7 @@ test "r3_s4_1_to_9_and_13: mirrored skin palette batching, CSM far extent, ortho
 	assert(render.SHADER_PBR_CLUSTERED_WGSL.contains("frame.cam_ortho_dir.w > 0.5"))
 	assert(render.SHADER_PBR_CLUSTERED_WGSL.contains("let col_inv = select(1.0, inverseSqrt(col_max2), col_max2 > 1e-36);"))
 	assert(render.SHADER_GBUFFER_MRT_WGSL.contains("out.linear_depth = -vp.z;"))
-	assert(render.SHADER_GBUFFER_MRT_WGSL.contains("out.linear_depth = max(in.linear_depth, 0.01);"))
+	assert(render.SHADER_GBUFFER_MRT_WGSL.contains("out.linear_depth = in.linear_depth;"))
 	assert(render.SHADER_GBUFFER_MRT_WGSL.contains("let col_inv = select(1.0, inverseSqrt(col_max2), col_max2 > 1e-36);"))
 	assert(render.SHADER_PBR_MORPH_WGSL.contains("u.cam_ortho_dir.w > 0.5"))
 	assert(render.SHADER_PBR_MORPH_WGSL.contains("let col_inv = select(1.0, inverseSqrt(col_max2), col_max2 > 1e-36);"))
@@ -1629,4 +1629,285 @@ test "r4_s4_1_2_3_4_5_9: tall CSM casters, vertical camera basis, ortho SSR, AO 
 	assert(std.f32.abs(ssr_is_o - 1.0f32) < 0.001f32 && std.f32.abs(ssr_hh - 3.0f32) < 0.001f32)
 	assert(std.f32.abs(fs3d_is_o - 1.0f32) < 0.001f32)
 	assert(std.f32.abs(cl_zn - (-20.0f32)) < 0.001f32)
+}
+
+// ---------------------------------------------------------------------------
+// Round 5 Regression Tests for R5-S4-1 through R5-S4-6 (pkg/render)
+// ---------------------------------------------------------------------------
+
+priv fn r5_ortho_tui_bright_cells(ortho_h: f32, z_near: f32, cube_z: f64) -> u32 {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	rw.camera_3d = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 0.0f32, 10.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.9f32, z_near: z_near, z_far: 100.0f32,
+		ortho_height: ortho_h,
+	}
+	rw.push_cube_3d(spatial.Transform3D { pz: cube_z }, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+	let tui = render.render_tui_from_2d(rw, 80u32, 40u32, false)
+	let n: u32 = 0u32
+	for ch in tui.chars() {
+		if ch == 64u32 { n += 1u32 }
+	}
+	n
+}
+
+test "r5_s4_1_2_3_6: Wasm PBR bind-group lifetime, signed ortho SSR, Camera3D.basis PBR sites, and ortho TUI" {
+	// R5-S4-1: Every SET_RENDER_BIND_GROUP in render_pbr_to_surface_cached on Gpu.Wasm must
+	// reference a live bind group (no destroy before submit), including depth/shadow/masked/skinned passes.
+	let ubox = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(ubox)
+	provide { gpu_api.Gpu.Wasm(ubox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let scene = render.build_pbr_showcase_scene()
+		scene.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.9f32, 0.9f32), alpha_mode: .Mask(0.5f32) },
+			model: spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		})
+		let sm = scene.register_skinned_mesh(render.skinned_mesh_from_gltf_primitive(assets.GltfPrimitive { mesh: assets.gen_quad_mesh() }))
+		let sp = scene.register_skin_palette([spatial.Mat4.identity()], [0u32])
+		scene.add_skinned_draw(render.SkinnedDraw3D {
+			mesh_id: sm, palette_id: sp,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.4f32, 0.2f32) },
+		})
+
+		gpu_api.wasm_state_begin_frame(ubox)
+		render.render_pbr_to_surface_cached(mut cache, scene)?
+
+		let (submits, bound_bgs, use_after_destroy, destroyed_before_submit, leaked_bgs) =
+			std.hot.with_box<gpu_api.WasmGpuState, (u32, u32, u32, u32, u32)>(ubox) { st =>
+				let bytes = st.cmd_buf.view_of()
+				let live = Map.new<u32, bool>()
+				let off: u64 = 0u64
+				let subs: u32 = 0u32
+				let binds: u32 = 0u32
+				let uad: u32 = 0u32
+				let dbs: u32 = 0u32
+				while off + 8u64 <= bytes.len() {
+					let op = std.bytes.load_u32_le(bytes, off)
+					let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+					if op == gpu_api.WASM_OP_CREATE_BIND_GROUP && plen >= 4u64 {
+						let id = std.bytes.load_u32_le(bytes, off + 8u64)
+						live.insert(id, true)
+					} else if op == gpu_api.WASM_OP_DESTROY_BIND_GROUP && plen >= 4u64 {
+						let id = std.bytes.load_u32_le(bytes, off + 8u64)
+						if subs == 0u32 { dbs += 1u32 }
+						let _ = live.remove(id)
+					} else if op == gpu_api.WASM_OP_SET_RENDER_BIND_GROUP && plen >= 8u64 {
+						let id = std.bytes.load_u32_le(bytes, off + 12u64)
+						binds += 1u32
+						if !(live.lookup(id) ?? false) { uad += 1u32 }
+					} else if op == gpu_api.WASM_OP_SUBMIT {
+						subs += 1u32
+					}
+					off += 8u64 + plen
+				}
+				(subs, binds, uad, dbs, live.len().to_u32())
+			}
+		assert(submits == 1u32)
+		assert(bound_bgs > 10u32)
+		assert(use_after_destroy == 0u32)
+		assert(destroyed_before_submit == 0u32)
+		assert(leaked_bgs == 0u32)
+	}
+
+	// R5-S4-2: Signed G-buffer linear depth and SSR negative z_near uniform + range guard.
+	assert(render.SHADER_GBUFFER_MRT_WGSL.contains("out.linear_depth = in.linear_depth;"))
+	assert(!render.SHADER_GBUFFER_MRT_WGSL.contains("max(in.linear_depth, 0.01)"))
+	assert(render.SHADER_SSR_WGSL.contains("let z_near = u_ssr.ortho.w;"))
+	assert(render.SHADER_SSR_WGSL.contains("if (rz < min_z || rz > z_far)"))
+
+	// R5-S4-3: All five PBR/AO/alpha-sort/clustered/morph sites use Camera3D.basis().
+	// 1. Alpha sort with eye == target sorts far (-1) before near (+1) when submitted near-first.
+	let s_deg = render.PbrScene.new()
+	s_deg.camera = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.9f32, z_near: 0.1f32, z_far: 100.0f32,
+	}
+	s_deg.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: render.PbrMaterial { albedo: render.Color.rgba(1.0f32, 0.0f32, 0.0f32, 0.5f32), alpha_mode: .Blend },
+		model: spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)),
+	})
+	s_deg.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: render.PbrMaterial { albedo: render.Color.rgba(0.0f32, 0.0f32, 1.0f32, 0.5f32), alpha_mode: .Blend },
+		model: spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)),
+	})
+	let b_deg = pbr_batches(s_deg, s_deg.camera.view_proj(1.0f32), render.compute_csm_cascades(s_deg), [])?
+	assert(b_deg.len() == 1u64 && b_deg[0].items.len() == 2u64)
+	assert(b_deg[0].items[0].model.m[14] < b_deg[0].items[1].model.m[14])
+
+	// 2. Tiny eye-to-target distance (0.0005) along (0, -0.6, -0.8) produces ortho_dir (0, 0.6, 0.8)
+	// across PBR frame uniforms, AO uniforms, clustered uniforms, and morph uniforms.
+	let cam_tiny = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		target: spatial.Vec3.new(0.0f32, -0.0003f32, -0.0004f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.9f32, z_near: -17.5f32, z_far: 12.5f32,
+		ortho_height: 8.0f32,
+	}
+	let s_tiny = render.PbrScene.new()
+	s_tiny.camera = cam_tiny
+	let u_pbr = pbr_pack_frame_uniforms(s_tiny, 1.0f32, render.compute_csm_cascades(s_tiny), 0u64, 256u32)
+	let pbr_oy = std.f32.from_bits(std.bytes.load_u32_le(u_pbr.view_of(), 420u64))
+	let pbr_oz = std.f32.from_bits(std.bytes.load_u32_le(u_pbr.view_of(), 424u64))
+	assert(std.f32.abs(pbr_oy - 0.6f32) < 0.001f32 && std.f32.abs(pbr_oz - 0.8f32) < 0.001f32)
+
+	let u_ao = render.pack_ao_uniforms(cam_tiny, 32u32, 32u32, 0.5f32, 1.0f32, 1.0f32, 0.0f32)
+	let ao_oy = std.f32.from_bits(std.bytes.load_u32_le(u_ao.view_of(), 164u64))
+	let ao_oz = std.f32.from_bits(std.bytes.load_u32_le(u_ao.view_of(), 168u64))
+	assert(std.f32.abs(ao_oy - 0.6f32) < 0.001f32 && std.f32.abs(ao_oz - 0.8f32) < 0.001f32)
+
+	let ubox2 = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(ubox2)
+	gpu_api.wasm_state_begin_frame(ubox2)
+	let (r_gb, r_cl, r_mo) = provide { gpu_api.Gpu.Wasm(ubox2) } {
+		let g = try {
+			let _ = render.execute_gbuffer_ssao_ssr_offscreen(s_tiny, 16u32, 16u32)?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+		}
+		let c = try {
+			let _ = render.execute_clustered_pbr_offscreen(s_tiny, 16u32, 16u32)?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+		}
+		let md: Vec<render.MorphDraw3D> = [
+			render.MorphDraw3D {
+				mesh: render.MorphMeshData { base_mesh: assets.gen_quad_mesh(), targets: [] },
+				model: spatial.Mat4.identity(),
+				material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+			},
+		]
+		let m = try {
+			let _ = render.render_morph_draws_offscreen(cam_tiny, md, 16u32, 16u32)?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+		}
+		(g, c, m)
+	}
+	assert(r_gb && r_cl && r_mo)
+	let (ssr_zn, cl_oy, cl_oz, mo_oy, mo_oz) = std.hot.with_box<gpu_api.WasmGpuState, (f32, f32, f32, f32, f32)>(ubox2) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let off: u64 = 0u64
+		let szn: f32 = 0.0f32
+		let coy: f32 = 0.0f32; let coz: f32 = 0.0f32
+		let moy: f32 = 0.0f32; let moz: f32 = 0.0f32
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if op == gpu_api.WASM_OP_WRITE_BUF {
+				let blen = std.bytes.load_u32_le(bytes, off + 16u64).to_u64()
+				if blen == 48u64 {
+					szn = std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 20u64 + 44u64))
+				} else if blen == 400u64 {
+					coy = std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 20u64 + 388u64))
+					coz = std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 20u64 + 392u64))
+				} else if blen == 288u64 {
+					moy = std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 20u64 + 276u64))
+					moz = std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 20u64 + 280u64))
+				}
+			}
+			off += 8u64 + plen
+		}
+		(szn, coy, coz, moy, moz)
+	}
+	assert(std.f32.abs(ssr_zn - (-17.5f32)) < 0.001f32)
+	assert(std.f32.abs(cl_oy - 0.6f32) < 0.001f32 && std.f32.abs(cl_oz - 0.8f32) < 0.001f32)
+	assert(std.f32.abs(mo_oy - 0.6f32) < 0.001f32 && std.f32.abs(mo_oz - 0.8f32) < 0.001f32)
+
+	// R5-S4-6: render_tui_from_2d clips orthographic draws to [0, 1] NDC depth and scales by ortho_height.
+	let c_h7_front = r5_ortho_tui_bright_cells(7.0f32, 0.1f32, 0.0)
+	let c_h7_behind = r5_ortho_tui_bright_cells(7.0f32, 0.1f32, 20.0)
+	let c_h40_front = r5_ortho_tui_bright_cells(40.0f32, 0.1f32, 0.0)
+	let c_h40_behind = r5_ortho_tui_bright_cells(40.0f32, 0.1f32, 20.0)
+	let c_h7_neg_near = r5_ortho_tui_bright_cells(7.0f32, -20.0f32, 20.0)
+	assert(c_h7_behind == 0u32 && c_h40_behind == 0u32)
+	assert(c_h7_front > 0u32 && c_h7_front < 160u32) // < 5% of 3200 cells (not 20.25% = 648)
+	assert(c_h40_front > 0u32 && c_h40_front < c_h7_front / 8u32)
+	assert(c_h7_neg_near == c_h7_front)
+}
+
+test "r5_s4_4_5: RTL visual-order kerning in wrap_shaped_lines and Arabic joining format/dual-joining classes" {
+	// R5-S4-4: RTL text "אבגאבגאבגאבג" at 20 px with 0.5 em advances and max_width 60,
+	// kerning on visual pair (U+05D1, U+05D0).
+	let desc = s4_make_font_desc(16u32, 6u32, 16.0f32, 16.0f32, 16.0f32, 0.5f32)
+	let text = "אבגאבגאבגאבג"
+
+	let f_pos = render.FontAtlas.from_wasm_desc(desc.view_of(), 55u32)
+	f_pos.set_kerning(0x05D1u32, 0x05D0u32, 0.3f32)
+	let ch_pos = render.FontFallbackChain.new()
+	ch_pos.push_font(f_pos, false)
+	let lines_pos = render.wrap_shaped_lines(text, ch_pos, 20.0f32, 60.0f32, .Auto, render.LigatureTable.empty())
+	assert(lines_pos.len() == 3u64)
+	for i in 0..lines_pos.len() {
+		assert(render.measure_shaped_glyphs_px(lines_pos[i].view_of()) <= 60.01f32)
+	}
+
+	let f_neg = render.FontAtlas.from_wasm_desc(desc.view_of(), 55u32)
+	f_neg.set_kerning(0x05D1u32, 0x05D0u32, -0.3f32)
+	let ch_neg = render.FontFallbackChain.new()
+	ch_neg.push_font(f_neg, false)
+	let lines_neg = render.wrap_shaped_lines(text, ch_neg, 20.0f32, 60.0f32, .Auto, render.LigatureTable.empty())
+	assert(lines_neg.len() == 2u64)
+	assert(lines_neg[0].len() == 7u64)
+	assert(std.f32.abs(render.measure_shaped_glyphs_px(lines_neg[0].view_of()) - 58.0f32) < 0.01f32)
+	assert(render.measure_shaped_glyphs_px(lines_neg[1].view_of()) <= 60.01f32)
+
+	let f_zero = render.FontAtlas.from_wasm_desc(desc.view_of(), 55u32)
+	let ch_zero = render.FontFallbackChain.new()
+	ch_zero.push_font(f_zero, false)
+	let lines_zero = render.wrap_shaped_lines(text, ch_zero, 20.0f32, 60.0f32, .Auto, render.LigatureTable.empty())
+	assert(lines_zero.len() == 2u64)
+	assert(std.f32.abs(render.measure_shaped_glyphs_px(lines_zero[0].view_of()) - 60.0f32) < 0.01f32)
+
+	// R5-S4-5: Format characters U+00AD, U+200E, U+200F (and other transparent Cf controls) are transparent
+	// to Arabic joining, while ZWNJ U+200C and BiDi isolates break joining.
+	let transparent_fmts: Vec<u32> = [0x00ADu32, 0x200Eu32, 0x200Fu32, 0x061Cu32, 0x202Au32, 0x2060u32, 0xFEFFu32]
+	for i in 0..transparent_fmts.len() {
+		let fmt = transparent_fmts[i]
+		let seq: Vec<u32> = [0x0628u32, fmt, 0x0628u32]
+		let out = render.shape_arabic_joining(seq.view_of())
+		assert(out == [0xFE91u32, fmt, 0xFE90u32])
+	}
+	let non_joining_fmts: Vec<u32> = [0x200Cu32, 0x2066u32, 0x2067u32]
+	for i in 0..non_joining_fmts.len() {
+		let fmt = non_joining_fmts[i]
+		let seq: Vec<u32> = [0x0628u32, fmt, 0x0628u32]
+		let out = render.shape_arabic_joining(seq.view_of())
+		assert(out == [0xFE8Fu32, fmt, 0xFE8Fu32])
+	}
+
+	// U+0649 (alef maksura) and U+063B..U+063F are dual-joining:
+	// in "هدىٰهم" the second heh must take medial form U+FEEC, not initial U+FEEB.
+	let word: Vec<u32> = [0x0647u32, 0x062Fu32, 0x0649u32, 0x0670u32, 0x0647u32, 0x0645u32]
+	let shaped_word = render.shape_arabic_joining(word.view_of())
+	assert(shaped_word[0] == 0xFEEBu32)
+	assert(shaped_word[1] == 0xFEAAu32)
+	assert(shaped_word[4] == 0xFEECu32)
+	assert(shaped_word[5] == 0xFEE2u32)
+
+	for cp in 0x063Bu32..=0x063Fu32 {
+		let seq: Vec<u32> = [0x0628u32, cp, 0x0628u32]
+		let out = render.shape_arabic_joining(seq.view_of())
+		assert(out == [0xFE91u32, cp, 0xFE90u32])
+	}
 }

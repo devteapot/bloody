@@ -1088,12 +1088,8 @@ pub fn render.execute_clustered_pbr_offscreen(
 	u_frame.push_u32_le(grid.clusters_x); u_frame.push_u32_le(grid.clusters_y); u_frame.push_u32_le(grid.clusters_z); u_frame.push_u32_le(grid.lights.len().to_u32())
 	let sh_bytes = render.sh_pack_uniform_bytes(sh, env_intensity, has_sh)
 	u_frame.push_bytes(sh_bytes.view_of())
-	let cam_diff = scene.camera.eye.sub(scene.camera.target)
-	let ortho_dir = if cam_diff.dot(cam_diff) > 0.000001f32 {
-		cam_diff.normalize()
-	} else {
-		spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
-	}
+	let (fwd, _, _) = scene.camera.basis()
+	let ortho_dir = fwd.scale(-1.0f32)
 	let is_ortho: f32 = if scene.camera.ortho_height > 0.0f32 { 1.0f32 } else { 0.0f32 }
 	adv_push_f32_le(mut u_frame, ortho_dir.x); adv_push_f32_le(mut u_frame, ortho_dir.y); adv_push_f32_le(mut u_frame, ortho_dir.z); adv_push_f32_le(mut u_frame, is_ortho)
 
@@ -1651,7 +1647,7 @@ fn fs_gbuffer(in: VsOut) -> GBufferOut {
 	var out: GBufferOut;
 	out.albedo_metallic = vec4<f32>(clamp(in.albedo.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(in.mat_params.x, 0.0, 1.0));
 	out.normal_roughness = vec4<f32>(normalize(in.view_normal), clamp(in.mat_params.y, 0.045, 1.0));
-	out.linear_depth = max(in.linear_depth, 0.01);
+	out.linear_depth = in.linear_depth;
 	return out;
 }
 "#
@@ -1660,7 +1656,7 @@ pub const render.SHADER_SSR_WGSL: str = r#"
 struct SsrUniforms {
 	params: vec4<f32>, // x=width, y=height, z=tan_half_fov, w=aspect
 	cfg: vec4<f32>,    // x=max_dist, y=thickness, z=step_size, w=z_far
-	ortho: vec4<f32>,  // x=half_w, y=half_h, z=is_ortho (1.0 if ortho_height > 0), w=0
+	ortho: vec4<f32>,  // x=half_w, y=half_h, z=is_ortho (1.0 if ortho_height > 0), w=z_near
 }
 
 @group(0) @binding(0) var<uniform> u_ssr: SsrUniforms;
@@ -1695,7 +1691,12 @@ fn fs_ssr(in: SsrOut) -> @location(0) vec4<f32> {
 	let base_sample = textureLoad(hdr_color, coord, 0);
 	let depth = textureLoad(g_depth, coord, 0).r;
 	let ao = textureLoad(ssao_tex, coord, 0).r;
-	if (depth <= 0.001 || depth >= u_ssr.cfg.w * 0.99) {
+	let is_ortho = u_ssr.ortho.z > 0.5;
+	let z_near = u_ssr.ortho.w;
+	let z_far = u_ssr.cfg.w;
+	let min_z = select(max(z_near, 0.001), z_near, is_ortho);
+	let depth_eps = max(abs(z_far - z_near) * 1e-4, 0.001);
+	if (depth < min_z - depth_eps || depth > z_far + depth_eps) {
 		return vec4<f32>(base_sample.rgb, 1.0);
 	}
 
@@ -1706,7 +1707,6 @@ fn fs_ssr(in: SsrOut) -> @location(0) vec4<f32> {
 	let thf = u_ssr.params.z;
 	let aspect = u_ssr.params.w;
 
-	let is_ortho = u_ssr.ortho.z > 0.5;
 	let ndc_x = in.uv.x * 2.0 - 1.0;
 	let ndc_y = 1.0 - in.uv.y * 2.0;
 	let half_w = select(thf * aspect * depth, u_ssr.ortho.x, is_ortho);
@@ -1727,7 +1727,7 @@ fn fs_ssr(in: SsrOut) -> @location(0) vec4<f32> {
 
 	for (var step: i32 = 0; step < 24; step = step + 1) {
 		let rz = -cur.z;
-		if (rz <= 0.05 || rz >= u_ssr.cfg.w) { break; }
+		if (rz < min_z || rz > z_far) { break; }
 		let proj_w = select(max(thf * aspect * rz, 0.0001), max(u_ssr.ortho.x, 0.0001), is_ortho);
 		let proj_h = select(max(thf * rz, 0.0001), max(u_ssr.ortho.y, 0.0001), is_ortho);
 		let px = cur.x / proj_w;
@@ -1736,7 +1736,8 @@ fn fs_ssr(in: SsrOut) -> @location(0) vec4<f32> {
 		if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) { break; }
 		let scoord = clamp(vec2<i32>(suv * vec2<f32>(dims)), vec2<i32>(0), dims - vec2<i32>(1));
 		let scene_d = textureLoad(g_depth, scoord, 0).r;
-		if (scene_d > 0.001 && rz > scene_d && (rz - scene_d) < thickness) {
+		let scene_valid = scene_d >= min_z - depth_eps && scene_d <= z_far + depth_eps;
+		if (scene_valid && rz > scene_d && (rz - scene_d) < thickness) {
 			let edge_x = min(suv.x, 1.0 - suv.x);
 			let edge_y = min(suv.y, 1.0 - suv.y);
 			let edge_fade = smoothstep(0.0, 0.12, min(edge_x, edge_y));
@@ -1878,7 +1879,7 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 	let u_ssr_bytes = std.bytes.Bytes.with_capacity(48u64)
 	adv_push_f32_le(mut u_ssr_bytes, w.to_f32()); adv_push_f32_le(mut u_ssr_bytes, h.to_f32()); adv_push_f32_le(mut u_ssr_bytes, tan_half_fov); adv_push_f32_le(mut u_ssr_bytes, aspect)
 	adv_push_f32_le(mut u_ssr_bytes, 12.0f32); adv_push_f32_le(mut u_ssr_bytes, 0.35f32); adv_push_f32_le(mut u_ssr_bytes, 0.35f32); adv_push_f32_le(mut u_ssr_bytes, scene.camera.z_far)
-	adv_push_f32_le(mut u_ssr_bytes, ortho_half_w); adv_push_f32_le(mut u_ssr_bytes, ortho_half_h); adv_push_f32_le(mut u_ssr_bytes, is_ortho_ssr); adv_push_f32_le(mut u_ssr_bytes, 0.0f32)
+	adv_push_f32_le(mut u_ssr_bytes, ortho_half_w); adv_push_f32_le(mut u_ssr_bytes, ortho_half_h); adv_push_f32_le(mut u_ssr_bytes, is_ortho_ssr); adv_push_f32_le(mut u_ssr_bytes, scene.camera.z_near)
 	let u_ssr = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 48u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 	defer gpu_api.Gpu.destroy_buffer(move u_ssr)
 	gpu_api.Gpu.write_buffer(mut u_ssr, 0u64, u_ssr_bytes.view_of())
@@ -1960,6 +1961,7 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 	let bg_ssr = gpu_api.Gpu.build_bind_group(move bgb_ssr)
 	defer gpu_api.Gpu.destroy_bind_group(move bg_ssr)
 
+	let bg_depth = scene.camera.z_far + std.f32.max(std.f32.abs(scene.camera.z_far - scene.camera.z_near), 1.0f32) * 2.0f32 + 1000.0f32
 	let enc = gpu_api.Gpu.begin_encoder()
 	let pass_gb = gpu_api.Gpu.begin_render_mrt(
 		move enc,
@@ -1970,7 +1972,7 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 			clears: [
 				gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 },
 				gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
-				gpu_api.ClearColor { r: scene.camera.z_far, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				gpu_api.ClearColor { r: bg_depth, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
 			],
 			depth: .Some(gpu_api.DepthAttachment { target: hw_depth.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
 		},
@@ -2326,12 +2328,8 @@ pub fn render.render_morph_draws_offscreen(
 		for wi in 0..8u64 {
 			adv_push_f32_le(mut u, d.weights[wi])
 		}
-		let cam_diff = camera.eye.sub(camera.target)
-		let ortho_dir = if cam_diff.dot(cam_diff) > 0.000001f32 {
-			cam_diff.normalize()
-		} else {
-			spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
-		}
+		let (fwd, _, _) = camera.basis()
+		let ortho_dir = fwd.scale(-1.0f32)
 		let is_ortho: f32 = if camera.ortho_height > 0.0f32 { 1.0f32 } else { 0.0f32 }
 		adv_push_f32_le(mut u, ortho_dir.x); adv_push_f32_le(mut u, ortho_dir.y); adv_push_f32_le(mut u, ortho_dir.z); adv_push_f32_le(mut u, is_ortho)
 
