@@ -92,12 +92,22 @@ pub struct camera.CameraBrain {
 	pub damped_fov_y: f32 = 0.9f32
 	pub damped_near_z: f32 = 0.1f32
 	pub damped_far_z: f32 = 500.0f32
-	pub last_heading_x: f64 = 0.0
-	pub last_heading_z: f64 = -1.0
-	pub blend_slerp_up: bool = false
-	pub blend_start_q: spatial.Quat
-	pub blend_end_q: spatial.Quat
-	pub blend_last_q: spatial.Quat
+	pub dest_heading_x: f64 = 0.0
+	pub dest_heading_z: f64 = -1.0
+	pub frame_valid: bool = false
+	pub frame_fwd_x: f64 = 0.0
+	pub frame_fwd_y: f64 = 0.0
+	pub frame_fwd_z: f64 = -1.0
+	pub frame_up_x: f64 = 0.0
+	pub frame_up_y: f64 = 1.0
+	pub frame_up_z: f64 = 0.0
+	pub goal_valid: bool = false
+	pub goal_up_x: f64 = 0.0
+	pub goal_up_y: f64 = 1.0
+	pub goal_up_z: f64 = 0.0
+	pub blend_active: bool = false
+	pub blend_prev_w: f32 = 1.0f32
+	pub blend_roll_rem: f64 = 0.0
 	pub impulses: Vec<camera.CameraImpulse>
 }
 
@@ -213,132 +223,140 @@ priv fn world_look_dir(pos: spatial.WorldPos, target: spatial.WorldPos) -> Optio
 	.Some((nx * inv_len, ny * inv_len, nz * inv_len))
 }
 
-priv fn camera_up_for_world_look_with_heading(
-	pos: spatial.WorldPos,
-	target: spatial.WorldPos,
+priv const ROLL_ALIGN_BASE_RAD_PER_SEC: f64 = 6.0
+priv const ROLL_ALIGN_TRACK_RAD_PER_SEC: f64 = 14.0
+
+priv fn dir3_dot(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
+	a.0 * b.0 + a.1 * b.1 + a.2 * b.2
+}
+
+priv fn dir3_cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
+	(
+		a.1 * b.2 - a.2 * b.1,
+		a.2 * b.0 - a.0 * b.2,
+		a.0 * b.1 - a.1 * b.0,
+	)
+}
+
+priv fn dir3_normalize(v: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
+	if !std.f64.is_finite(v.0) || !std.f64.is_finite(v.1) || !std.f64.is_finite(v.2) {
+		return .None
+	}
+	let max_abs = std.f64.max(std.f64.abs(v.0), std.f64.max(std.f64.abs(v.1), std.f64.abs(v.2)))
+	if max_abs <= 1.0e-18 {
+		return .None
+	}
+	let nx = v.0 / max_abs
+	let ny = v.1 / max_abs
+	let nz = v.2 / max_abs
+	let len_sq = nx * nx + ny * ny + nz * nz
+	if !std.f64.is_finite(len_sq) || len_sq <= 1.0e-24 {
+		return .None
+	}
+	let inv = 1.0 / std.f64.sqrt(len_sq)
+	.Some((nx * inv, ny * inv, nz * inv))
+}
+
+priv fn dir3_ortho_up(u: (f64, f64, f64), fwd: (f64, f64, f64)) -> Option<(f64, f64, f64)> {
+	let d = dir3_dot(u, fwd)
+	if !std.f64.is_finite(d) {
+		return .None
+	}
+	dir3_normalize((u.0 - fwd.0 * d, u.1 - fwd.1 * d, u.2 - fwd.2 * d))
+}
+
+priv fn dir3_to_vec3(v: (f64, f64, f64)) -> spatial.Vec3 {
+	spatial.Vec3.new(v.0.to_f32(), v.1.to_f32(), v.2.to_f32())
+}
+
+priv fn canonical_up_with_heading(
+	fwd: (f64, f64, f64),
 	fallback_hx: f64,
 	fallback_hz: f64,
-) -> (spatial.Vec3, f64, f64) {
+) -> ((f64, f64, f64), f64, f64) {
 	let (fb_x, fb_z) = sanitize_heading(fallback_hx, fallback_hz)
-	let .Some((fx, fy, fz)) = world_look_dir(pos, target) else {
-		return (spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), fb_x, fb_z)
+	let h_len = std.f64.sqrt(fwd.0 * fwd.0 + fwd.2 * fwd.2)
+	if h_len > 1.0e-12 {
+		let hx = fwd.0 / h_len
+		let hz = fwd.2 / h_len
+		// Right = (-hz, 0, hx); Up = Right x Fwd = (-hx * fy, h_len, -hz * fy).
+		let u = (-hx * fwd.1, h_len, -hz * fwd.1)
+		let u_n = dir3_normalize(u) ?? (0.0, 1.0, 0.0)
+		return (u_n, hx, hz)
 	}
-	let h_len = std.f64.sqrt(fx * fx + fz * fz)
-	let (dir_x, dir_z): (f64, f64) = if h_len > 1.0e-12 {
-		(fx / h_len, fz / h_len)
+	let (ux, uz): (f64, f64) = if fwd.1 > 0.0 {
+		(-fb_x, -fb_z)
 	} else {
 		(fb_x, fb_z)
 	}
-	let ay = std.f64.abs(fy)
-	if ay <= 0.8 {
-		return (spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), dir_x, dir_z)
-	}
-	let (uh_x, uh_z): (f64, f64) = if fy > 0.0 {
-		(-dir_x, -dir_z)
-	} else {
-		(dir_x, dir_z)
-	}
-	if ay >= 0.95 {
-		return (spatial.Vec3.new(uh_x.to_f32(), 0.0f32, uh_z.to_f32()), dir_x, dir_z)
-	}
-	let t = smoothstep01(((ay - 0.8) / 0.15).to_f32()).to_f64()
-	let ux = t * uh_x
-	let uy = 1.0 - t
-	let uz = t * uh_z
-	let u_inv = 1.0 / std.f64.sqrt(ux * ux + uy * uy + uz * uz)
-	(spatial.Vec3.new((ux * u_inv).to_f32(), (uy * u_inv).to_f32(), (uz * u_inv).to_f32()), dir_x, dir_z)
+	((ux, 0.0, uz), fb_x, fb_z)
 }
 
-priv fn camera_up_for_world_look(pos: spatial.WorldPos, target: spatial.WorldPos) -> spatial.Vec3 {
-	let (up, _, _) = camera_up_for_world_look_with_heading(pos, target, 0.0, -1.0)
-	up
+priv fn canonical_up_for_world_look(pos: spatial.WorldPos, target: spatial.WorldPos) -> spatial.Vec3 {
+	let .Some(fwd) = world_look_dir(pos, target) else {
+		return spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+	let (up, _, _) = canonical_up_with_heading(fwd, 0.0, -1.0)
+	dir3_to_vec3(up)
 }
 
-priv fn quat_is_finite(q: spatial.Quat) -> bool {
-	std.f32.is_finite(q.x)
-		&& std.f32.is_finite(q.y)
-		&& std.f32.is_finite(q.z)
-		&& std.f32.is_finite(q.w)
-		&& q.len_sq() > 0.000001f32
-}
-
-priv fn quat_neg(q: spatial.Quat) -> spatial.Quat {
-	spatial.Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
-}
-
-priv fn slerp_aligned(a: spatial.Quat, b: spatial.Quat, t: f32) -> spatial.Quat {
-	let qa = a.normalize()
-	let qb = b.normalize()
-	let d = std.f32.clamp(qa.dot(qb), -1.0f32, 1.0f32)
-	if d > 0.9995f32 {
-		return spatial.Quat {
-			x: qa.x + (qb.x - qa.x) * t,
-			y: qa.y + (qb.y - qa.y) * t,
-			z: qa.z + (qb.z - qa.z) * t,
-			w: qa.w + (qb.w - qa.w) * t,
-		}.normalize()
-	}
-	if d < -0.9995f32 {
-		return qa.slerp(qb, t)
-	}
-	let theta = std.f32.acos(d)
-	let sin_theta = std.f32.sin(theta)
-	if std.f32.abs(sin_theta) <= 0.000001f32 {
-		return qa
-	}
-	let w0 = std.f32.sin((1.0f32 - t) * theta) / sin_theta
-	let w1 = std.f32.sin(t * theta) / sin_theta
-	spatial.Quat {
-		x: qa.x * w0 + qb.x * w1,
-		y: qa.y * w0 + qb.y * w1,
-		z: qa.z * w0 + qb.z * w1,
-		w: qa.w * w0 + qb.w * w1,
-	}.normalize()
-}
-
-priv fn camera_basis_quat(
-	pos: spatial.WorldPos,
-	target: spatial.WorldPos,
-	up: spatial.Vec3,
-) -> Option<spatial.Quat> {
-	let .Some((fx, fy, fz)) = world_look_dir(pos, target) else {
-		return .None
-	}
-	let f = spatial.Vec3.new(fx.to_f32(), fy.to_f32(), fz.to_f32()).normalize()
-	let (r, u, fwd) = spatial.camera_basis_rh(
-		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
-		f,
-		up,
-	)
-	let mat = spatial.Mat4 {
-		m: [
-			r.x, r.y, r.z, 0.0f32,
-			u.x, u.y, u.z, 0.0f32,
-			-fwd.x, -fwd.y, -fwd.z, 0.0f32,
-			0.0f32, 0.0f32, 0.0f32, 1.0f32,
-		],
-	}
-	.Some(spatial.Quat.from_mat4(mat))
-}
-
-priv fn up_from_slerp_quat(
-	q: spatial.Quat,
-	pos: spatial.WorldPos,
-	target: spatial.WorldPos,
-) -> spatial.Vec3 {
-	let r_s = q.rotate_vec3(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)).normalize()
-	let u_s = q.rotate_vec3(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)).normalize()
-	let .Some((fx, fy, fz)) = world_look_dir(pos, target) else {
-		return u_s
-	}
-	let f = spatial.Vec3.new(fx.to_f32(), fy.to_f32(), fz.to_f32()).normalize()
-	if std.f32.abs(f.dot(r_s)) < 0.99f32 {
-		let projected_up = r_s.cross(f).normalize()
-		if projected_up.len_sq() > 0.000001f32 {
-			return projected_up
+priv fn parallel_transport_up(
+	f0: (f64, f64, f64),
+	u0: (f64, f64, f64),
+	f1: (f64, f64, f64),
+) -> (f64, f64, f64) {
+	let u0_perp = dir3_ortho_up(u0, f0) ?? canonical_up_with_heading(f0, 0.0, -1.0).0
+	let c = dir3_dot(f0, f1)
+	if 1.0 + c > 1.0e-12 {
+		let scale = dir3_dot(u0_perp, f1) / (1.0 + c)
+		let v = (
+			u0_perp.0 - (f0.0 + f1.0) * scale,
+			u0_perp.1 - (f0.1 + f1.1) * scale,
+			u0_perp.2 - (f0.2 + f1.2) * scale,
+		)
+		if dir3_ortho_up(v, f1) is .Some(v_n) {
+			return v_n
 		}
 	}
-	u_s
+	// Exact antipodal reversal: pitch 180 deg around r0 = f0 x u0, keeping right fixed.
+	let r0 = dir3_normalize(dir3_cross(f0, u0_perp)) ?? (1.0, 0.0, 0.0)
+	if dir3_ortho_up(dir3_cross(r0, f1), f1) is .Some(v_n) {
+		return v_n
+	}
+	canonical_up_with_heading(f1, 0.0, -1.0).0
+}
+
+priv fn signed_roll_angle(
+	u_from: (f64, f64, f64),
+	u_to: (f64, f64, f64),
+	fwd: (f64, f64, f64),
+) -> f64 {
+	let r_from = dir3_normalize(dir3_cross(fwd, u_from)) ?? (1.0, 0.0, 0.0)
+	let cos_a = std.f64.clamp(dir3_dot(u_from, u_to), -1.0, 1.0)
+	let sin_a = std.f64.clamp(dir3_dot(r_from, u_to), -1.0, 1.0)
+	if cos_a < -0.999999999 && std.f64.abs(sin_a) <= 1.0e-9 {
+		return std.f64.PI
+	}
+	std.f64.atan2(sin_a, cos_a)
+}
+
+priv fn rotate_up_around_fwd(
+	u: (f64, f64, f64),
+	fwd: (f64, f64, f64),
+	angle: f64,
+) -> (f64, f64, f64) {
+	if !std.f64.is_finite(angle) || std.f64.abs(angle) <= 1.0e-15 {
+		return dir3_ortho_up(u, fwd) ?? u
+	}
+	let r = dir3_normalize(dir3_cross(fwd, u)) ?? (1.0, 0.0, 0.0)
+	let c = std.f64.cos(angle)
+	let s = std.f64.sin(angle)
+	let rot = (
+		u.0 * c + r.0 * s,
+		u.1 * c + r.1 * s,
+		u.2 * c + r.2 * s,
+	)
+	dir3_ortho_up(rot, fwd) ?? u
 }
 
 priv fn impulse_is_valid(imp: camera.CameraImpulse) -> bool {
@@ -355,7 +373,6 @@ priv fn impulse_is_valid(imp: camera.CameraImpulse) -> bool {
 pub fn camera.CameraBrain.new(blend_duration: f32) -> camera.CameraBrain {
 	let zero = spatial.WorldPos.new(0.0, 0.0, 0.0)
 	let dur = if std.f32.is_finite(blend_duration) && blend_duration >= 0.0f32 { blend_duration } else { 0.0f32 }
-	let id_q = spatial.Quat.identity()
 	camera.CameraBrain {
 		current_entity: ecs.ENTITY_INVALID,
 		prev_entity: ecs.ENTITY_INVALID,
@@ -366,12 +383,22 @@ pub fn camera.CameraBrain.new(blend_duration: f32) -> camera.CameraBrain {
 		prev_target: zero,
 		damped_pos: zero,
 		damped_target: zero,
-		last_heading_x: 0.0,
-		last_heading_z: -1.0,
-		blend_slerp_up: false,
-		blend_start_q: id_q,
-		blend_end_q: id_q,
-		blend_last_q: id_q,
+		dest_heading_x: 0.0,
+		dest_heading_z: -1.0,
+		frame_valid: false,
+		frame_fwd_x: 0.0,
+		frame_fwd_y: 0.0,
+		frame_fwd_z: -1.0,
+		frame_up_x: 0.0,
+		frame_up_y: 1.0,
+		frame_up_z: 0.0,
+		goal_valid: false,
+		goal_up_x: 0.0,
+		goal_up_y: 1.0,
+		goal_up_z: 0.0,
+		blend_active: false,
+		blend_prev_w: 1.0f32,
+		blend_roll_rem: 0.0,
 		impulses: [],
 	}
 }
@@ -519,15 +546,42 @@ pub fn camera.step_brain(
 	if !std.f32.is_finite(brain.prev_far_z) {
 		brain.prev_far_z = brain.damped_far_z
 	}
-	let (shx, shz) = sanitize_heading(brain.last_heading_x, brain.last_heading_z)
-	brain.last_heading_x = shx
-	brain.last_heading_z = shz
-	if brain.blend_slerp_up
-		&& (!quat_is_finite(brain.blend_start_q)
-			|| !quat_is_finite(brain.blend_end_q)
-			|| !quat_is_finite(brain.blend_last_q))
-	{
-		brain.blend_slerp_up = false
+	let (shx, shz) = sanitize_heading(brain.dest_heading_x, brain.dest_heading_z)
+	brain.dest_heading_x = shx
+	brain.dest_heading_z = shz
+	if !std.f32.is_finite(brain.blend_prev_w) || brain.blend_prev_w < 0.0f32 || brain.blend_prev_w > 1.0f32 {
+		brain.blend_prev_w = smoothstep01(brain.blend_progress)
+	}
+	if !std.f64.is_finite(brain.blend_roll_rem) {
+		brain.blend_roll_rem = 0.0
+		brain.goal_valid = false
+	}
+	if brain.frame_valid {
+		if dir3_normalize((brain.frame_fwd_x, brain.frame_fwd_y, brain.frame_fwd_z)) is .Some(fnorm)
+			&& dir3_ortho_up((brain.frame_up_x, brain.frame_up_y, brain.frame_up_z), fnorm) is .Some(unorm)
+		{
+			brain.frame_fwd_x = fnorm.0
+			brain.frame_fwd_y = fnorm.1
+			brain.frame_fwd_z = fnorm.2
+			brain.frame_up_x = unorm.0
+			brain.frame_up_y = unorm.1
+			brain.frame_up_z = unorm.2
+		} else {
+			brain.frame_valid = false
+			brain.goal_valid = false
+			brain.blend_active = false
+			brain.blend_roll_rem = 0.0
+		}
+	}
+	if brain.goal_valid {
+		if dir3_normalize((brain.goal_up_x, brain.goal_up_y, brain.goal_up_z)) is .Some(gnorm) {
+			brain.goal_up_x = gnorm.0
+			brain.goal_up_y = gnorm.1
+			brain.goal_up_z = gnorm.2
+		} else {
+			brain.goal_valid = false
+			brain.blend_roll_rem = 0.0
+		}
 	}
 
 	let desired_pos = if world_pos_is_finite(raw_pos) {
@@ -580,28 +634,18 @@ pub fn camera.step_brain(
 		brain.damped_near_z = desired_near
 		brain.damped_far_z = desired_far
 		brain.blend_progress = 1.0f32
-		brain.blend_slerp_up = false
+		brain.blend_prev_w = 1.0f32
+		brain.blend_active = false
+		brain.blend_roll_rem = 0.0
+		brain.dest_heading_x = 0.0
+		brain.dest_heading_z = -1.0
+		brain.frame_valid = false
+		brain.goal_valid = false
 		brain.initialized = true
 	} else if active_ent != brain.current_entity {
 		let cur_w = smoothstep01(brain.blend_progress)
 		let start_pos = lerp_world_pos(brain.prev_pos, brain.damped_pos, cur_w.to_f64())
 		let start_target = lerp_world_pos(brain.prev_target, brain.damped_target, cur_w.to_f64())
-		let start_up = if brain.blend_slerp_up && brain.blend_progress < 1.0f32 {
-			up_from_slerp_quat(brain.blend_last_q, start_pos, start_target)
-		} else {
-			let (u0, _, _) = camera_up_for_world_look_with_heading(
-				start_pos,
-				start_target,
-				brain.last_heading_x,
-				brain.last_heading_z,
-			)
-			u0
-		}
-		let start_is_steep = if world_look_dir(start_pos, start_target) is .Some((_, sy, _)) {
-			std.f64.abs(sy) > 0.8
-		} else {
-			false
-		}
 		brain.prev_pos = start_pos
 		brain.prev_target = start_target
 		brain.prev_fov_y = std.f32.lerp(brain.prev_fov_y, brain.damped_fov_y, cur_w)
@@ -614,33 +658,47 @@ pub fn camera.step_brain(
 		brain.damped_fov_y = desired_fov
 		brain.damped_near_z = desired_near
 		brain.damped_far_z = desired_far
+		// New destination camera starts with its own canonical heading rather than inheriting the old camera's heading.
+		brain.dest_heading_x = 0.0
+		brain.dest_heading_z = -1.0
 		if brain.blend_duration > 0.0001f32 {
 			brain.blend_progress = 0.0f32
-			let need_slerp = start_is_steep || (brain.blend_slerp_up && cur_w < 1.0f32)
-			if need_slerp {
-				let (end_up, _, _) = camera_up_for_world_look_with_heading(
-					desired_pos,
-					desired_target,
-					brain.last_heading_x,
-					brain.last_heading_z,
+			brain.blend_prev_w = 0.0f32
+			brain.blend_active = true
+			brain.blend_roll_rem = 0.0
+			brain.goal_valid = false
+			if brain.frame_valid
+				&& world_look_dir(start_pos, start_target) is .Some(f_start)
+				&& world_look_dir(desired_pos, desired_target) is .Some(f_dest)
+			{
+				let u_start = parallel_transport_up(
+					(brain.frame_fwd_x, brain.frame_fwd_y, brain.frame_fwd_z),
+					(brain.frame_up_x, brain.frame_up_y, brain.frame_up_z),
+					f_start,
 				)
-				if camera_basis_quat(start_pos, start_target, start_up) is .Some(q0)
-					&& camera_basis_quat(desired_pos, desired_target, end_up) is .Some(q1_raw)
-				{
-					let q1 = if q0.dot(q1_raw) < 0.0f32 { quat_neg(q1_raw) } else { q1_raw }
-					brain.blend_slerp_up = true
-					brain.blend_start_q = q0
-					brain.blend_end_q = q1
-					brain.blend_last_q = q0
-				} else {
-					brain.blend_slerp_up = false
-				}
-			} else {
-				brain.blend_slerp_up = false
+				brain.frame_fwd_x = f_start.0
+				brain.frame_fwd_y = f_start.1
+				brain.frame_fwd_z = f_start.2
+				brain.frame_up_x = u_start.0
+				brain.frame_up_y = u_start.1
+				brain.frame_up_z = u_start.2
+				let (u_dest, dhx, dhz) = canonical_up_with_heading(f_dest, 0.0, -1.0)
+				brain.dest_heading_x = dhx
+				brain.dest_heading_z = dhz
+				let u_goal_0 = parallel_transport_up(f_dest, u_dest, f_start)
+				brain.blend_roll_rem = signed_roll_angle(u_start, u_goal_0, f_start)
+				brain.goal_up_x = u_goal_0.0
+				brain.goal_up_y = u_goal_0.1
+				brain.goal_up_z = u_goal_0.2
+				brain.goal_valid = true
 			}
 		} else {
 			brain.blend_progress = 1.0f32
-			brain.blend_slerp_up = false
+			brain.blend_prev_w = 1.0f32
+			brain.blend_active = false
+			brain.blend_roll_rem = 0.0
+			brain.frame_valid = false
+			brain.goal_valid = false
 		}
 	} else {
 		let damp = vcams.damping[row]
@@ -729,47 +787,178 @@ pub fn camera.step_brain(
 	if degenerate_view {
 		rel_eye = spatial.Vec3.new(rel_eye.x, rel_eye.y, rel_eye.z + 0.1f32)
 	}
-	if brain.blend_progress >= 1.0f32 {
-		brain.blend_slerp_up = false
-	}
 	let up = if degenerate_view {
-		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
-	} else if brain.blend_slerp_up {
-		let (end_up, _, _) = camera_up_for_world_look_with_heading(
-			brain.damped_pos,
-			brain.damped_target,
-			brain.last_heading_x,
-			brain.last_heading_z,
-		)
-		if camera_basis_quat(brain.damped_pos, brain.damped_target, end_up) is .Some(q1_raw) {
-			let q1 = if brain.blend_end_q.dot(q1_raw) < 0.0f32 { quat_neg(q1_raw) } else { q1_raw }
-			brain.blend_end_q = q1
-			let q_cur = slerp_aligned(brain.blend_start_q, q1, w)
-			brain.blend_last_q = q_cur
-			up_from_slerp_quat(q_cur, final_pos, final_target)
-		} else {
-			brain.blend_slerp_up = false
-			let (u, hx, hz) = camera_up_for_world_look_with_heading(
-				final_pos,
-				final_target,
-				brain.last_heading_x,
-				brain.last_heading_z,
-			)
-			brain.last_heading_x = hx
-			brain.last_heading_z = hz
-			u
+		brain.blend_prev_w = w
+		if brain.blend_progress >= 1.0f32 {
+			brain.blend_active = false
+			brain.blend_roll_rem = 0.0
 		}
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else if world_look_dir(final_pos, final_target) is .Some(f_cur) {
+		let u_new = if !brain.frame_valid {
+			let (u0, hx, hz) = canonical_up_with_heading(f_cur, brain.dest_heading_x, brain.dest_heading_z)
+			brain.dest_heading_x = hx
+			brain.dest_heading_z = hz
+			brain.goal_up_x = u0.0
+			brain.goal_up_y = u0.1
+			brain.goal_up_z = u0.2
+			brain.goal_valid = true
+			brain.blend_prev_w = w
+			if brain.blend_progress >= 1.0f32 {
+				brain.blend_active = false
+				brain.blend_roll_rem = 0.0
+			}
+			u0
+		} else {
+			let prev_f = (brain.frame_fwd_x, brain.frame_fwd_y, brain.frame_fwd_z)
+			let prev_u = (brain.frame_up_x, brain.frame_up_y, brain.frame_up_z)
+			let u_pt = parallel_transport_up(prev_f, prev_u, f_cur)
+
+			if brain.blend_active {
+				let w_prev = brain.blend_prev_w
+				let u_res = if world_look_dir(brain.damped_pos, brain.damped_target) is .Some(f_dest) {
+					let (u_dest, dhx, dhz) = canonical_up_with_heading(
+						f_dest,
+						brain.dest_heading_x,
+						brain.dest_heading_z,
+					)
+					brain.dest_heading_x = dhx
+					brain.dest_heading_z = dhz
+					let u_goal = parallel_transport_up(f_dest, u_dest, f_cur)
+					let prev_rem = brain.blend_roll_rem
+					let d_goal = if brain.goal_valid {
+						let prev_g_pt = parallel_transport_up(
+							prev_f,
+							(brain.goal_up_x, brain.goal_up_y, brain.goal_up_z),
+							f_cur,
+						)
+						let dg = signed_roll_angle(prev_g_pt, u_goal, f_cur)
+						brain.blend_roll_rem = prev_rem + dg
+						dg
+					} else {
+						brain.blend_roll_rem = signed_roll_angle(u_pt, u_goal, f_cur)
+						brain.goal_valid = true
+						0.0
+					}
+					brain.goal_up_x = u_goal.0
+					brain.goal_up_y = u_goal.1
+					brain.goal_up_z = u_goal.2
+
+					let frac = if w >= 1.0f32 {
+						1.0
+					} else if w <= w_prev {
+						0.0
+					} else {
+						let denom = 1.0 - w_prev.to_f64()
+						if denom > 1.0e-9 {
+							std.f64.clamp((w.to_f64() - w_prev.to_f64()) / denom, 0.0, 1.0)
+						} else {
+							1.0
+						}
+					}
+					let raw_delta = if std.f64.abs(d_goal) > 0.0 {
+						prev_rem * frac + d_goal * w.to_f64()
+					} else {
+						brain.blend_roll_rem * frac
+					}
+					let max_blend_rate = std.f64.max(
+						ROLL_ALIGN_BASE_RAD_PER_SEC,
+						(1.6 * std.f64.PI) / std.f64.max(brain.blend_duration.to_f64(), 0.0001),
+					)
+					let smooth_d_goal = if step > 0.0f32
+						&& std.f64.abs(d_goal) <= ROLL_ALIGN_TRACK_RAD_PER_SEC * step.to_f64()
+					{
+						std.f64.abs(d_goal)
+					} else {
+						0.0
+					}
+					let max_delta = if step > 0.0f32 {
+						max_blend_rate * step.to_f64() + 1.5 * smooth_d_goal
+					} else {
+						0.0
+					}
+					let delta = std.f64.clamp(raw_delta, -max_delta, max_delta)
+					brain.blend_roll_rem = brain.blend_roll_rem - delta
+					if w >= 1.0f32 && std.f64.abs(brain.blend_roll_rem) <= 1.0e-12 {
+						u_goal
+					} else {
+						rotate_up_around_fwd(u_pt, f_cur, delta)
+					}
+				} else {
+					// Destination camera is zero-distance: keep transported orientation without snapping.
+					brain.goal_valid = false
+					brain.blend_roll_rem = 0.0
+					u_pt
+				}
+				brain.blend_prev_w = w
+				if brain.blend_progress >= 1.0f32 {
+					brain.blend_active = false
+					brain.blend_roll_rem = 0.0
+				}
+				u_res
+			} else {
+				let (u_goal, hx, hz) = canonical_up_with_heading(
+					f_cur,
+					brain.dest_heading_x,
+					brain.dest_heading_z,
+				)
+				brain.dest_heading_x = hx
+				brain.dest_heading_z = hz
+				let d_goal = if brain.goal_valid {
+					let prev_g_pt = parallel_transport_up(
+						prev_f,
+						(brain.goal_up_x, brain.goal_up_y, brain.goal_up_z),
+						f_cur,
+					)
+					signed_roll_angle(prev_g_pt, u_goal, f_cur)
+				} else {
+					0.0
+				}
+				brain.goal_up_x = u_goal.0
+				brain.goal_up_y = u_goal.1
+				brain.goal_up_z = u_goal.2
+				brain.goal_valid = true
+				brain.blend_prev_w = w
+
+				let err = signed_roll_angle(u_pt, u_goal, f_cur)
+				let delta = if step <= 0.0f32 {
+					0.0
+				} else {
+					let base_cap = ROLL_ALIGN_BASE_RAD_PER_SEC * step.to_f64()
+					let track_cap = ROLL_ALIGN_TRACK_RAD_PER_SEC * step.to_f64()
+					if std.f64.abs(err) <= base_cap {
+						err
+					} else if std.f64.abs(err) <= track_cap
+						&& std.f64.abs(d_goal) <= track_cap
+						&& std.f64.abs(err - d_goal) <= base_cap
+					{
+						err
+					} else {
+						std.f64.clamp(err, -base_cap, base_cap)
+					}
+				}
+				if step > 0.0f32 && std.f64.abs(err - delta) <= 1.0e-12 {
+					u_goal
+				} else {
+					rotate_up_around_fwd(u_pt, f_cur, delta)
+				}
+			}
+		}
+		brain.frame_fwd_x = f_cur.0
+		brain.frame_fwd_y = f_cur.1
+		brain.frame_fwd_z = f_cur.2
+		brain.frame_up_x = u_new.0
+		brain.frame_up_y = u_new.1
+		brain.frame_up_z = u_new.2
+		brain.frame_valid = true
+		dir3_to_vec3(u_new)
 	} else {
-		brain.blend_slerp_up = false
-		let (u, hx, hz) = camera_up_for_world_look_with_heading(
-			final_pos,
-			final_target,
-			brain.last_heading_x,
-			brain.last_heading_z,
-		)
-		brain.last_heading_x = hx
-		brain.last_heading_z = hz
-		u
+		brain.blend_prev_w = w
+		if brain.blend_progress >= 1.0f32 {
+			brain.blend_active = false
+			brain.blend_roll_rem = 0.0
+		}
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
 	}
 	let (clamped_near, clamped_far) = clamp_near_far(final_near, final_far)
 
@@ -895,7 +1084,7 @@ pub fn camera.extract_active_cameras(vcams: camera.VirtualCamera.Columns) -> Vec
 			let up = if degenerate_view {
 				spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
 			} else {
-				camera_up_for_world_look(safe_pos, safe_target)
+				canonical_up_for_world_look(safe_pos, safe_target)
 			}
 			let (clamped_near, clamped_far) = clamp_near_far(vcams.near_z[row], vcams.far_z[row])
 			out.push(camera.ActiveCamera {
