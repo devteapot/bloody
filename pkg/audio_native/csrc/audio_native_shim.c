@@ -205,7 +205,6 @@ typedef struct BanDevice {
     pthread_t thread;
 #else
     HANDLE thread;
-    IMMDeviceEnumerator *wasapi_enum;
     IMMDevice *wasapi_dev;
     IAudioClient *wasapi_client;
     IAudioRenderClient *wasapi_render;
@@ -732,20 +731,73 @@ static void *ban_pulse_thread(void *arg) {
     return NULL;
 }
 
+static snd_pcm_t *ban_alsa_open_pcm(BanDevice *d) {
+    snd_pcm_t *pcm = NULL;
+    if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) != 0) {
+        return NULL;
+    }
+    if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
+                           2, d->sample_rate, 1, 50000) != 0) {
+        snd_pcm_close(pcm);
+        return NULL;
+    }
+    return pcm;
+}
+
 static void *ban_alsa_thread(void *arg) {
     BanDevice *d = (BanDevice *)arg;
     float fbuf[BAN_PERIOD_FRAMES * 2u];
     int16_t sbuf[BAN_PERIOD_FRAMES * 2u];
 
     while (d->running) {
+        if (!d->pcm) {
+            snd_pcm_t *reopened = ban_alsa_open_pcm(d);
+            if (reopened) {
+                d->pcm = reopened;
+                ban_mutex_lock(&d->mu);
+                d->has_hw = 1;
+                d->backend_code = BAN_BACKEND_ALSA;
+                ban_mutex_unlock(&d->mu);
+            } else {
+                struct timespec ts = { 0, 20000000L };
+                nanosleep(&ts, NULL);
+                continue;
+            }
+        }
+
         ban_mutex_lock(&d->mu);
         ban_mix_internal(d, d->sample_rate, fbuf, BAN_PERIOD_FRAMES);
         ban_mutex_unlock(&d->mu);
 
         ban_float_to_s16(fbuf, sbuf, BAN_PERIOD_FRAMES * 2u);
-        snd_pcm_sframes_t written = snd_pcm_writei(d->pcm, sbuf, BAN_PERIOD_FRAMES);
-        if (written < 0) {
-            snd_pcm_recover(d->pcm, (int)written, 1);
+        uint32_t offset = 0u;
+        while (offset < BAN_PERIOD_FRAMES && d->running && d->pcm) {
+            snd_pcm_sframes_t written = snd_pcm_writei(
+                d->pcm,
+                sbuf + (size_t)offset * 2u,
+                (snd_pcm_uframes_t)(BAN_PERIOD_FRAMES - offset));
+            if (written > 0) {
+                offset += (uint32_t)written;
+                continue;
+            }
+            if (written == 0) {
+                struct timespec ts = { 0, 5000000L };
+                nanosleep(&ts, NULL);
+                break;
+            }
+            if (snd_pcm_recover(d->pcm, (int)written, 1) < 0) {
+                ban_mutex_lock(&d->mu);
+                d->has_hw = 0;
+                d->backend_code = BAN_BACKEND_HEADLESS;
+                ban_mutex_unlock(&d->mu);
+                snd_pcm_close(d->pcm);
+                d->pcm = NULL;
+                if (d->running) {
+                    struct timespec ts = { 0, 20000000L };
+                    nanosleep(&ts, NULL);
+                }
+                break;
+            }
         }
     }
     return NULL;
@@ -816,7 +868,7 @@ static const GUID BAN_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {
     0x00000003u, 0x0000u, 0x0010u, { 0x80u, 0x00u, 0x00u, 0xAAu, 0x00u, 0x38u, 0x9Bu, 0x71u }
 };
 
-static void ban_wasapi_cleanup(BanDevice *d) {
+static void ban_wasapi_release_stream(BanDevice *d) {
     if (d->wasapi_client) {
         if (d->wasapi_started) {
             IAudioClient_Stop(d->wasapi_client);
@@ -835,10 +887,11 @@ static void ban_wasapi_cleanup(BanDevice *d) {
         IMMDevice_Release(d->wasapi_dev);
         d->wasapi_dev = NULL;
     }
-    if (d->wasapi_enum) {
-        IMMDeviceEnumerator_Release(d->wasapi_enum);
-        d->wasapi_enum = NULL;
-    }
+    d->wasapi_buf_frames = 0u;
+}
+
+static void ban_wasapi_cleanup(BanDevice *d) {
+    ban_wasapi_release_stream(d);
     if (d->wasapi_event) {
         CloseHandle(d->wasapi_event);
         d->wasapi_event = NULL;
@@ -849,73 +902,32 @@ static void ban_wasapi_cleanup(BanDevice *d) {
     }
 }
 
-static DWORD WINAPI ban_wasapi_thread(LPVOID arg) {
-    BanDevice *d = (BanDevice *)arg;
-    HRESULT com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    int com_ok = (com_hr == S_OK || com_hr == S_FALSE) ? 1 : 0;
+static int ban_wasapi_open_stream(BanDevice *d) {
+    if (!d->wasapi_event) return 0;
 
-    while (d->running) {
-        DWORD wr = WaitForSingleObject(d->wasapi_event, 50);
-        if (!d->running) break;
-        if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT) break;
-
-        UINT32 padding = 0u;
-        HRESULT hr = IAudioClient_GetCurrentPadding(d->wasapi_client, &padding);
-        if (FAILED(hr)) break;
-        UINT32 avail = (padding < d->wasapi_buf_frames) ? (d->wasapi_buf_frames - padding) : 0u;
-        if (avail == 0u) continue;
-
-        BYTE *data = NULL;
-        hr = IAudioRenderClient_GetBuffer(d->wasapi_render, avail, &data);
-        if (SUCCEEDED(hr) && data) {
-            float *out = (float *)data;
-            ban_mutex_lock(&d->mu);
-            ban_mix_internal(d, d->sample_rate, out, (uint64_t)avail);
-            ban_mutex_unlock(&d->mu);
-            UINT32 total_samples = avail * 2u;
-            for (UINT32 i = 0u; i < total_samples; ++i) {
-                if (!isfinite(out[i])) out[i] = 0.0f;
-                else if (out[i] > 1.0f) out[i] = 1.0f;
-                else if (out[i] < -1.0f) out[i] = -1.0f;
-            }
-            IAudioRenderClient_ReleaseBuffer(d->wasapi_render, avail, 0);
-        }
-    }
-
-    if (com_ok) CoUninitialize();
-    return 0;
-}
-
-static int ban_wasapi_init(BanDevice *d) {
-    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    if (hr == S_OK || hr == S_FALSE) {
-        d->wasapi_com_init = 1;
-    } else if (hr != RPC_E_CHANGED_MODE) {
-        return 0;
-    }
-
-    hr = CoCreateInstance(
+    IMMDeviceEnumerator *enumerator = NULL;
+    HRESULT hr = CoCreateInstance(
         &BAN_CLSID_MMDeviceEnumerator,
         NULL,
         CLSCTX_ALL,
         &BAN_IID_IMMDeviceEnumerator,
-        (void **)&d->wasapi_enum);
-    if (FAILED(hr) || !d->wasapi_enum) {
-        ban_wasapi_cleanup(d);
+        (void **)&enumerator);
+    if (FAILED(hr) || !enumerator) {
         return 0;
     }
 
     hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(
-        d->wasapi_enum, eRender, eConsole, &d->wasapi_dev);
+        enumerator, eRender, eConsole, &d->wasapi_dev);
+    IMMDeviceEnumerator_Release(enumerator);
     if (FAILED(hr) || !d->wasapi_dev) {
-        ban_wasapi_cleanup(d);
+        ban_wasapi_release_stream(d);
         return 0;
     }
 
     hr = IMMDevice_Activate(
         d->wasapi_dev, &BAN_IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&d->wasapi_client);
     if (FAILED(hr) || !d->wasapi_client) {
-        ban_wasapi_cleanup(d);
+        ban_wasapi_release_stream(d);
         return 0;
     }
 
@@ -923,7 +935,7 @@ static int ban_wasapi_init(BanDevice *d) {
     memset(&wfxe, 0, sizeof(wfxe));
     wfxe.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
     wfxe.Format.nChannels = 2;
-    wfxe.Format.nSamplesPerSec = BAN_SAMPLE_RATE;
+    wfxe.Format.nSamplesPerSec = d->sample_rate;
     wfxe.Format.wBitsPerSample = 32;
     wfxe.Format.nBlockAlign = (WORD)(wfxe.Format.nChannels * (wfxe.Format.wBitsPerSample / 8));
     wfxe.Format.nAvgBytesPerSec = wfxe.Format.nSamplesPerSec * wfxe.Format.nBlockAlign;
@@ -945,32 +957,27 @@ static int ban_wasapi_init(BanDevice *d) {
         &wfxe.Format,
         NULL);
     if (FAILED(hr)) {
-        ban_wasapi_cleanup(d);
+        ban_wasapi_release_stream(d);
         return 0;
     }
 
     hr = IAudioClient_GetBufferSize(d->wasapi_client, &d->wasapi_buf_frames);
     if (FAILED(hr) || d->wasapi_buf_frames == 0u) {
-        ban_wasapi_cleanup(d);
+        ban_wasapi_release_stream(d);
         return 0;
     }
 
-    d->wasapi_event = CreateEventA(NULL, FALSE, FALSE, NULL);
-    if (!d->wasapi_event) {
-        ban_wasapi_cleanup(d);
-        return 0;
-    }
-
+    ResetEvent(d->wasapi_event);
     hr = IAudioClient_SetEventHandle(d->wasapi_client, d->wasapi_event);
     if (FAILED(hr)) {
-        ban_wasapi_cleanup(d);
+        ban_wasapi_release_stream(d);
         return 0;
     }
 
     hr = IAudioClient_GetService(
         d->wasapi_client, &BAN_IID_IAudioRenderClient, (void **)&d->wasapi_render);
     if (FAILED(hr) || !d->wasapi_render) {
-        ban_wasapi_cleanup(d);
+        ban_wasapi_release_stream(d);
         return 0;
     }
 
@@ -983,10 +990,105 @@ static int ban_wasapi_init(BanDevice *d) {
 
     hr = IAudioClient_Start(d->wasapi_client);
     if (FAILED(hr)) {
-        ban_wasapi_cleanup(d);
+        ban_wasapi_release_stream(d);
         return 0;
     }
     d->wasapi_started = 1;
+    return 1;
+}
+
+static void ban_wasapi_drop_stream(BanDevice *d) {
+    ban_mutex_lock(&d->mu);
+    d->has_hw = 0;
+    d->backend_code = BAN_BACKEND_HEADLESS;
+    ban_mutex_unlock(&d->mu);
+    ban_wasapi_release_stream(d);
+    if (d->running) {
+        WaitForSingleObject(d->wasapi_event, 50);
+    }
+}
+
+static DWORD WINAPI ban_wasapi_thread(LPVOID arg) {
+    BanDevice *d = (BanDevice *)arg;
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    int com_ok = (com_hr == S_OK || com_hr == S_FALSE) ? 1 : 0;
+
+    while (d->running) {
+        if (!d->wasapi_client || !d->wasapi_render) {
+            if (ban_wasapi_open_stream(d)) {
+                ban_mutex_lock(&d->mu);
+                d->has_hw = 1;
+                d->backend_code = BAN_BACKEND_WASAPI;
+                ban_mutex_unlock(&d->mu);
+            } else {
+                WaitForSingleObject(d->wasapi_event, 50);
+                continue;
+            }
+        }
+
+        DWORD wr = WaitForSingleObject(d->wasapi_event, 50);
+        if (!d->running) break;
+        if (wr != WAIT_OBJECT_0 && wr != WAIT_TIMEOUT) {
+            ban_wasapi_drop_stream(d);
+            continue;
+        }
+
+        UINT32 padding = 0u;
+        HRESULT hr = IAudioClient_GetCurrentPadding(d->wasapi_client, &padding);
+        if (FAILED(hr)) {
+            ban_wasapi_drop_stream(d);
+            continue;
+        }
+        UINT32 avail = (padding < d->wasapi_buf_frames) ? (d->wasapi_buf_frames - padding) : 0u;
+        if (avail == 0u) continue;
+
+        BYTE *data = NULL;
+        hr = IAudioRenderClient_GetBuffer(d->wasapi_render, avail, &data);
+        if (FAILED(hr)) {
+            ban_wasapi_drop_stream(d);
+            continue;
+        }
+        if (data) {
+            float *out = (float *)data;
+            ban_mutex_lock(&d->mu);
+            ban_mix_internal(d, d->sample_rate, out, (uint64_t)avail);
+            ban_mutex_unlock(&d->mu);
+            UINT32 total_samples = avail * 2u;
+            for (UINT32 i = 0u; i < total_samples; ++i) {
+                if (!isfinite(out[i])) out[i] = 0.0f;
+                else if (out[i] > 1.0f) out[i] = 1.0f;
+                else if (out[i] < -1.0f) out[i] = -1.0f;
+            }
+            hr = IAudioRenderClient_ReleaseBuffer(d->wasapi_render, avail, 0);
+            if (FAILED(hr)) {
+                ban_wasapi_drop_stream(d);
+            }
+        }
+    }
+
+    ban_wasapi_release_stream(d);
+    if (com_ok) CoUninitialize();
+    return 0;
+}
+
+static int ban_wasapi_init(BanDevice *d) {
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (hr == S_OK || hr == S_FALSE) {
+        d->wasapi_com_init = 1;
+    } else if (hr != RPC_E_CHANGED_MODE) {
+        return 0;
+    }
+
+    d->wasapi_event = CreateEventA(NULL, FALSE, FALSE, NULL);
+    if (!d->wasapi_event) {
+        ban_wasapi_cleanup(d);
+        return 0;
+    }
+
+    if (!ban_wasapi_open_stream(d)) {
+        ban_wasapi_cleanup(d);
+        return 0;
+    }
 
     d->running = 1;
     d->thread = CreateThread(NULL, 0, ban_wasapi_thread, d, 0, NULL);
@@ -1063,23 +1165,18 @@ uint64_t ban_init(uint32_t open_hw) {
             }
         }
         if (!d->has_hw) {
-            snd_pcm_t *pcm = NULL;
-            if (snd_pcm_open(&pcm, "default", SND_PCM_STREAM_PLAYBACK, 0) == 0) {
-                if (snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16_LE, SND_PCM_ACCESS_RW_INTERLEAVED,
-                                       2, BAN_SAMPLE_RATE, 1, 50000) == 0) {
-                    d->pcm = pcm;
-                    d->has_hw = 1;
-                    d->backend_code = BAN_BACKEND_ALSA;
-                    d->running = 1;
-                    if (pthread_create(&d->thread, NULL, ban_alsa_thread, d) != 0) {
-                        d->running = 0;
-                        d->has_hw = 0;
-                        d->backend_code = BAN_BACKEND_HEADLESS;
-                        snd_pcm_close(pcm);
-                        d->pcm = NULL;
-                    }
-                } else {
+            snd_pcm_t *pcm = ban_alsa_open_pcm(d);
+            if (pcm) {
+                d->pcm = pcm;
+                d->has_hw = 1;
+                d->backend_code = BAN_BACKEND_ALSA;
+                d->running = 1;
+                if (pthread_create(&d->thread, NULL, ban_alsa_thread, d) != 0) {
+                    d->running = 0;
+                    d->has_hw = 0;
+                    d->backend_code = BAN_BACKEND_HEADLESS;
                     snd_pcm_close(pcm);
+                    d->pcm = NULL;
                 }
             }
         }

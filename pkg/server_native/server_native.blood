@@ -1,11 +1,18 @@
 namespace server_native;
 
+pub struct server_native.PendingZoneDelta {
+	pub seq: u64
+	pub epochs: Vec<u64>
+}
+
 pub struct server_native.Zone<W> {
 	pub zone_id: u32
 	pub name: str
 	pub world: W
 	pub peer_epochs: Map<u64, Vec<u64>>
-	pub pending_epochs: Map<u64, Vec<u64>>
+	pub pending_deltas: Map<u64, Vec<server_native.PendingZoneDelta>>
+	pub next_delta_seq: u64
+	pub last_delta_seq: Map<u64, u64>
 	pub tick: u64
 }
 
@@ -24,14 +31,19 @@ pub fn server_native.MultiZoneServer.add_zone<W>(mut srv: server_native.MultiZon
 		name: name.clone(),
 		world: move world,
 		peer_epochs: Map.new<u64, Vec<u64>>(),
-		pending_epochs: Map.new<u64, Vec<u64>>(),
+		pending_deltas: Map.new<u64, Vec<server_native.PendingZoneDelta>>(),
+		next_delta_seq: 1u64,
+		last_delta_seq: Map.new<u64, u64>(),
 		tick: 0u64,
 	})
 	id
 }
 
+priv const ZONE_MAX_PENDING_DELTAS: u64 = 64u64
+
 /// Replicates changed tables from `zone_idx` to `peer` framed as WebSocket binary packets over `net.Transport`.
-/// Each peer tracks its own acknowledged table epochs; call `ack_zone_peer` once the peer confirms delivery.
+/// Each sent delta receives a monotonic sequence number queryable via `last_zone_delta_seq`; call `ack_zone_peer`
+/// with that sequence number once the peer confirms delivery.
 pub fn server_native.replicate_zone_to_peer<W: ecs.Reflect>(
 	mut srv: server_native.MultiZoneServer<W>,
 	zone_idx: u64,
@@ -50,36 +62,80 @@ pub fn server_native.replicate_zone_to_peer<W: ecs.Reflect>(
 	if delta.tables.is_empty() {
 		return 0u64
 	}
-	srv.zones[zone_idx].pending_epochs.insert(peer, epochs)
+	let seq = srv.zones[zone_idx].next_delta_seq
+	srv.zones[zone_idx].next_delta_seq += 1u64
+	let pending = match srv.zones[zone_idx].pending_deltas.remove(peer) {
+		.Some(existing) => existing,
+		.None => [],
+	}
+	if pending.len() >= ZONE_MAX_PENDING_DELTAS {
+		let trimmed: Vec<server_native.PendingZoneDelta> = Vec.with_capacity<server_native.PendingZoneDelta>(ZONE_MAX_PENDING_DELTAS)
+		for i in 1u64..pending.len() {
+			trimmed.push(pending[i].clone())
+		}
+		pending = move trimmed
+	}
+	pending.push(server_native.PendingZoneDelta { seq: seq, epochs: move epochs })
+	srv.zones[zone_idx].pending_deltas.insert(peer, move pending)
+	srv.zones[zone_idx].last_delta_seq.insert(peer, seq)
 	let raw = ecs.pack_value(delta)
 	let frame = net.ws_encode_binary_frame(raw.view_of())
 	net.Transport.send(peer, frame.view_of())
 	frame.len()
 }
 
+pub fn server_native.last_zone_delta_seq<W>(
+	srv: server_native.MultiZoneServer<W>,
+	zone_idx: u64,
+	peer: u64,
+) -> u64 {
+	if zone_idx >= srv.zones.len() {
+		return 0u64
+	}
+	srv.zones[zone_idx].last_delta_seq.lookup(peer) ?? 0u64
+}
+
 pub fn server_native.ack_zone_peer<W>(
 	mut srv: server_native.MultiZoneServer<W>,
 	zone_idx: u64,
 	peer: u64,
+	delta_seq: u64,
 ) {
-	if zone_idx >= srv.zones.len() {
+	if zone_idx >= srv.zones.len() || delta_seq == 0u64 {
 		return ()
 	}
-	let .Some(pending) = srv.zones[zone_idx].pending_epochs.remove(peer) else {
+	let .Some(pending_list) = srv.zones[zone_idx].pending_deltas.remove(peer) else {
 		return ()
+	}
+	let matched: Option<Vec<u64>> = .None
+	let kept: Vec<server_native.PendingZoneDelta> = []
+	for i in 0u64..pending_list.len() {
+		let item = pending_list[i].clone()
+		if item.seq == delta_seq {
+			matched = .Some(item.epochs)
+		} else if item.seq > delta_seq {
+			kept.push(move item)
+		}
+	}
+	let .Some(acked_epochs) = matched else {
+		srv.zones[zone_idx].pending_deltas.insert(peer, move pending_list)
+		return ()
+	}
+	if !kept.is_empty() {
+		srv.zones[zone_idx].pending_deltas.insert(peer, move kept)
 	}
 	let merged = match srv.zones[zone_idx].peer_epochs.lookup(peer) {
 		.Some(cur) => {
-			let n = if pending.len() > cur.len() { pending.len() } else { cur.len() }
+			let n = if acked_epochs.len() > cur.len() { acked_epochs.len() } else { cur.len() }
 			let out: Vec<u64> = Vec.with_capacity<u64>(n)
 			for i in 0u64..n {
 				let a = if i < cur.len() { cur[i] } else { 0u64 }
-				let b = if i < pending.len() { pending[i] } else { 0u64 }
+				let b = if i < acked_epochs.len() { acked_epochs[i] } else { 0u64 }
 				out.push(if b > a { b } else { a })
 			}
 			out
 		}
-		.None => pending,
+		.None => acked_epochs,
 	}
 	srv.zones[zone_idx].peer_epochs.insert(peer, merged)
 }
@@ -93,22 +149,38 @@ pub fn server_native.remove_zone_peer<W>(
 		return ()
 	}
 	let _ = srv.zones[zone_idx].peer_epochs.remove(peer)
-	let _ = srv.zones[zone_idx].pending_epochs.remove(peer)
+	let _ = srv.zones[zone_idx].pending_deltas.remove(peer)
+	let _ = srv.zones[zone_idx].last_delta_seq.remove(peer)
 }
-priv fn parse_bind_ipv4(host: str) -> std.sys.Ipv4Addr {
+
+priv fn parse_bind_ipv4(host: str) -> std.sys.Ipv4Addr fails { std.sys.IoError } {
 	let h = host.trim()
-	if h.is_empty() || h == "localhost" || h == "127.0.0.1" {
+	if h == "localhost" || h == "127.0.0.1" {
 		return std.sys.Ipv4Addr.LOCALHOST
 	}
 	if h == "0.0.0.0" || h == "*" {
 		return std.sys.Ipv4Addr.UNSPECIFIED
 	}
-	try { std.sys.Ipv4Addr.parse(h)? } catch { std.Malformed { .. } => std.sys.Ipv4Addr.LOCALHOST }
+	if h.is_empty() {
+		fail std.sys.io(std.sys.IoKind.Invalid, host)
+	}
+	try { std.sys.Ipv4Addr.parse(h)? } catch { std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, host) }
+}
+
+priv fn parse_connect_ipv4(host: str) -> std.sys.Ipv4Addr fails { std.sys.IoError } {
+	let h = host.trim()
+	if h == "localhost" || h == "127.0.0.1" {
+		return std.sys.Ipv4Addr.LOCALHOST
+	}
+	if h.is_empty() || h == "*" {
+		fail std.sys.io(std.sys.IoKind.Invalid, host)
+	}
+	try { std.sys.Ipv4Addr.parse(h)? } catch { std.Malformed { .. } => fail std.sys.io(std.sys.IoKind.Invalid, host) }
 }
 
 /// Binds a live IPv4 TCP listener on `host:port` (pass `"0.0.0.0"` for all interfaces, `0` for an ephemeral port).
 pub fn server_native.tcp_listen(host: str, port: u16) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
-	let addr = std.sys.SocketAddr.V4 { ip: parse_bind_ipv4(host), port: port }
+	let addr = std.sys.SocketAddr.V4 { ip: parse_bind_ipv4(host)?, port: port }
 	let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64i32 })?
 	errdefer std.sys.Net.close_quiet(move listener)
 	let bound_port = std.sys.Net.local_port(listener)?
@@ -116,7 +188,7 @@ pub fn server_native.tcp_listen(host: str, port: u16) -> (std.os.Fd, u16) needs 
 }
 
 pub fn server_native.tcp_connect(host: str, port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
-	let addr = std.sys.SocketAddr.V4 { ip: parse_bind_ipv4(host), port: port }
+	let addr = std.sys.SocketAddr.V4 { ip: parse_connect_ipv4(host)?, port: port }
 	std.sys.Net.connect(addr, .None)?
 }
 
@@ -129,9 +201,17 @@ pub fn server_native.tcp_connect_loopback(port: u16) -> std.os.Fd needs { std.sy
 	server_native.tcp_connect("127.0.0.1", port)?
 }
 
+pub const server_native.WS_MAX_FRAME_BYTES: u64 = 4_194_304u64
+
 /// Sends a length-prefixed RFC 6455 binary WebSocket frame over a live TCP socket.
 pub fn server_native.send_ws_binary_socket(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+	if payload.len() > server_native.WS_MAX_FRAME_BYTES {
+		fail std.sys.io(std.sys.IoKind.Invalid, "ws frame exceeds limit")
+	}
 	let frame = net.ws_encode_binary_frame(payload)
+	if frame.len() == 0u64 || frame.len() > server_native.WS_MAX_FRAME_BYTES {
+		fail std.sys.io(std.sys.IoKind.Invalid, "ws frame exceeds limit")
+	}
 	let hdr = std.bytes.Bytes.with_capacity(4u64 + frame.len())
 	hdr.push_u32_be(frame.len().to_u32())
 	hdr.push_bytes(frame.view_of())
@@ -139,30 +219,46 @@ pub fn server_native.send_ws_binary_socket(fd: std.os.Fd, payload: [u8]) needs {
 }
 
 /// Receives one length-prefixed RFC 6455 binary WebSocket frame from a live TCP socket.
+/// Returns `.None` only on clean end of stream between frames; fails with `IoError` on oversized, malformed, or truncated frames.
 pub fn server_native.recv_ws_binary_socket(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } fails { std.sys.IoError } {
 	let hdr = std.bytes.Bytes.with_capacity(4u64)
 	while hdr.len() < 4u64 {
 		let got = std.sys.Net.recv_upto(fd, mut hdr, 4u64 - hdr.len())?
-		if got == 0u64 { return .None }
+		if got == 0u64 {
+			if hdr.len() == 0u64 {
+				return .None
+			}
+			fail std.sys.io(std.sys.IoKind.UnexpectedEof, "truncated ws frame header")
+		}
 	}
 	let v0 = hdr.view_of()
 	let frame_len = (v0[0].to_u64() << 24u64) | (v0[1].to_u64() << 16u64) | (v0[2].to_u64() << 8u64) | v0[3].to_u64()
-	if frame_len == 0u64 || frame_len > 4_194_304u64 { return .None }
+	if frame_len == 0u64 || frame_len > server_native.WS_MAX_FRAME_BYTES {
+		fail std.sys.io(std.sys.IoKind.Invalid, "ws frame exceeds limit")
+	}
 	let body = std.bytes.Bytes.with_capacity(frame_len)
 	while body.len() < frame_len {
 		let got = std.sys.Net.recv_upto(fd, mut body, frame_len - body.len())?
-		if got == 0u64 { return .None }
+		if got == 0u64 {
+			fail std.sys.io(std.sys.IoKind.UnexpectedEof, "truncated ws frame body")
+		}
 	}
-	net.ws_decode_binary_frame(body.view_of())
+	let .Some(decoded) = net.ws_decode_binary_frame(body.view_of()) else {
+		fail std.sys.io(std.sys.IoKind.Invalid, "malformed ws binary frame")
+	}
+	.Some(decoded)
 }
 
 pub const server_native.TCP_MAX_FRAME_BYTES: u64 = 16_777_216u64
+pub const server_native.TCP_MAX_TX_BUFFER_BYTES: u64 = 67_108_864u64
 
-/// Persistent TCP stream remainder buffer with O(1) read cursor and protocol-error close flag
-/// so coalesced packets and partial nonblocking reads are preserved without quadratic copies.
+/// Persistent TCP stream remainder buffer with O(1) read cursor, outbound partial-write buffer,
+/// and protocol-error close flag so coalesced packets and partial nonblocking I/O never corrupt framing.
 pub struct server_native.TcpRecvState {
 	pub buf: Vec<u8>
 	pub read_off: u64
+	pub tx_buf: std.bytes.Bytes
+	pub tx_off: u64
 	pub closed: bool
 }
 
@@ -170,6 +266,8 @@ pub fn server_native.tcp_recv_state_new() -> u64 {
 	std.hot.box_new<server_native.TcpRecvState>(server_native.TcpRecvState {
 		buf: [],
 		read_off: 0u64,
+		tx_buf: std.bytes.Bytes.new(),
+		tx_off: 0u64,
 		closed: false,
 	})
 }
@@ -227,23 +325,97 @@ priv fn tcp_try_pop_packet(mut st: server_native.TcpRecvState, peer_id: u64) -> 
 	.Packet(net.NetPacket { peer: peer_id, payload: move out })
 }
 
+priv fn tcp_flush_tx(fd: std.os.Fd, rx_box: u64) -> bool needs { std.sys.Net } {
+	let (should_shutdown, drained) = std.hot.with_box_mut<server_native.TcpRecvState, (bool, bool)>(rx_box) { mut st =>
+		if st.closed {
+			return (false, false)
+		}
+		let failed_hard = false
+		while st.tx_off < st.tx_buf.len() {
+			let res: Result<u64, std.sys.IoError> = try {
+				.Ok(std.sys.Net.send_from(fd, st.tx_buf, st.tx_off)?)
+			} catch {
+				err => .Err(err),
+			}
+			match res {
+				.Ok(n) => {
+					if n == 0u64 {
+						failed_hard = true
+						break
+					}
+					st.tx_off += n
+				}
+				.Err(err) => {
+					if err.kind == .WouldBlock {
+						break
+					}
+					failed_hard = true
+					break
+				}
+			}
+		}
+		if failed_hard {
+			st.closed = true
+			st.tx_buf.clear()
+			st.tx_off = 0u64
+			(true, false)
+		} else {
+			if st.tx_off == st.tx_buf.len() {
+				st.tx_buf.clear()
+				st.tx_off = 0u64
+				(false, true)
+			} else {
+				if st.tx_off >= 65_536u64 && st.tx_off * 2u64 >= st.tx_buf.len() {
+					let rem_len = st.tx_buf.len() - st.tx_off
+					let rem = std.bytes.Bytes.with_capacity(rem_len)
+					rem.push_bytes(st.tx_buf.view_range(st.tx_off, st.tx_buf.len()))
+					st.tx_buf = move rem
+					st.tx_off = 0u64
+				}
+				(false, false)
+			}
+		}
+	}
+	if should_shutdown {
+		let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+	}
+	drained
+}
+
+/// Flushes any buffered outbound TCP frame bytes. Returns `true` when the outbound buffer is empty and open.
+pub fn server_native.tcp_flush(fd: std.os.Fd, rx_box: u64) -> bool needs { std.sys.Net } {
+	tcp_flush_tx(fd, rx_box)
+}
+
 priv fn tcp_send_framed(fd: std.os.Fd, rx_box: u64, payload: [u8]) needs { std.sys.Net } {
 	if payload.len() > server_native.TCP_MAX_FRAME_BYTES {
 		return ()
 	}
-	let is_closed = std.hot.with_box_mut<server_native.TcpRecvState, bool>(rx_box) { mut st =>
-		st.closed
+	let should_shutdown = std.hot.with_box_mut<server_native.TcpRecvState, bool>(rx_box) { mut st =>
+		if st.closed {
+			return false
+		}
+		let pending = st.tx_buf.len() - st.tx_off
+		let frame_bytes = 4u64 + payload.len()
+		if pending > server_native.TCP_MAX_TX_BUFFER_BYTES || frame_bytes > server_native.TCP_MAX_TX_BUFFER_BYTES - pending {
+			st.closed = true
+			st.tx_buf.clear()
+			st.tx_off = 0u64
+			return true
+		}
+		st.tx_buf.push_u32_be(payload.len().to_u32())
+		st.tx_buf.push_bytes(payload)
+		false
 	}
-	if is_closed {
+	if should_shutdown {
+		let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
 		return ()
 	}
-	let hdr = std.bytes.Bytes.with_capacity(4u64 + payload.len())
-	hdr.push_u32_be(payload.len().to_u32())
-	hdr.push_bytes(payload)
-	let _ = try { std.sys.Net.send(fd, hdr.view_of())?; true } catch { std.sys.IoError { .. } => false }
+	let _ = tcp_flush_tx(fd, rx_box)
 }
 
 priv fn tcp_recv_buffered(peer_id: u64, fd: std.os.Fd, rx_box: u64) -> Option<net.NetPacket> needs { std.sys.Net } {
+	let _ = tcp_flush_tx(fd, rx_box)
 	let initial = std.hot.with_box_mut<server_native.TcpRecvState, TcpPopResult>(rx_box) { mut st =>
 		tcp_try_pop_packet(mut st, peer_id)
 	}
@@ -282,11 +454,23 @@ priv fn tcp_recv_buffered(peer_id: u64, fd: std.os.Fd, rx_box: u64) -> Option<ne
 	.None
 }
 
+priv fn tcp_peer_drop(fd: std.os.Fd, rx_box: u64) needs { std.sys.Net } {
+	if !tcp_flush_tx(fd, rx_box) {
+		let has_unsent = std.hot.with_box_mut<server_native.TcpRecvState, bool>(rx_box) { mut st =>
+			st.tx_off < st.tx_buf.len()
+		}
+		if has_unsent {
+			let _ = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+		}
+	}
+	server_native.tcp_recv_state_drop(rx_box)
+}
+
 /// Live OS TCP socket `net.Transport` layer with a persistent userspace remainder buffer
 /// so coalesced packets and partial non-blocking reads are never discarded.
 pub layer Transport.TcpPeer(peer_id: u64, fd: std.os.Fd): net.Transport needs { std.sys.Net } {
 	let rx_box: u64 = server_native.tcp_recv_state_new()
-	defer server_native.tcp_recv_state_drop(rx_box)
+	defer tcp_peer_drop(fd, rx_box)
 	fn send(_peer: u64, payload: [u8]) {
 		tcp_send_framed(fd, rx_box, payload)
 	}
@@ -314,6 +498,9 @@ pub const server_native.UDP_MAX_MESSAGE_BYTES: u64 = 307_200u64
 pub const server_native.UDP_PENDING_TIMEOUT_US: u64 = 5_000_000u64
 pub const server_native.UDP_MAX_PENDING: u64 = 64u64
 priv const UDP_RECV_HISTORY_WINDOW: u32 = 4096u32
+priv const UDP_FRAG_SACK_IDX: u16 = 1u16
+priv const UDP_FRAG_SACK_BYTES: u16 = 32u16
+priv const UDP_BURST_FRAGS: u16 = 32u16
 
 priv fn seq_add(a: u32, delta: u32) -> u32 {
 	((a.to_u64() + delta.to_u64()) & 0xFFFF_FFFFu64).to_u32()
@@ -347,7 +534,7 @@ pub fn server_native.udp_bind(host: str, port: u16) -> (std.os.Fd, u16) needs { 
 	let fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
 	errdefer std.sys.Net.close_quiet(move fd)
 	std.sys.Net.set_nonblocking(fd, true)?
-	let addr = std.sys.SocketAddr.V4 { ip: parse_bind_ipv4(host), port: port }
+	let addr = std.sys.SocketAddr.V4 { ip: parse_bind_ipv4(host)?, port: port }
 	std.sys.Net.bind(fd, addr)?
 	let bound_port = std.sys.Net.local_port(fd)?
 	(move fd, bound_port)
@@ -394,18 +581,32 @@ pub fn server_native.udp_header_decode(bytes: [u8]) -> Option<server_native.UdpH
 	let frag_total = ((bytes[16].to_u16() << 8u16) | bytes[17].to_u16())
 	let payload_len = ((bytes[18].to_u16() << 8u16) | bytes[19].to_u16())
 	if frag_total == 0u16 {
-		if frag_idx != 0u16 || payload_len != 0u16 {
-			return .None
+		if frag_idx == 0u16 && payload_len == 0u16 {
+			return .Some(server_native.UdpHeader {
+				magic: magic,
+				seq: seq,
+				ack: ack,
+				ack_bits: ack_bits,
+				frag_idx: 0u16,
+				frag_total: 0u16,
+				payload_len: 0u16,
+			})
 		}
-		return .Some(server_native.UdpHeader {
-			magic: magic,
-			seq: seq,
-			ack: ack,
-			ack_bits: ack_bits,
-			frag_idx: 0u16,
-			frag_total: 0u16,
-			payload_len: 0u16,
-		})
+		if frag_idx == UDP_FRAG_SACK_IDX
+			&& payload_len == UDP_FRAG_SACK_BYTES
+			&& bytes.len() >= server_native.UDP_HEADER_BYTES + UDP_FRAG_SACK_BYTES.to_u64()
+		{
+			return .Some(server_native.UdpHeader {
+				magic: magic,
+				seq: seq,
+				ack: ack,
+				ack_bits: ack_bits,
+				frag_idx: frag_idx,
+				frag_total: 0u16,
+				payload_len: payload_len,
+			})
+		}
+		return .None
 	}
 	if frag_total > server_native.UDP_MAX_FRAGMENTS || frag_idx >= frag_total {
 		return .None
@@ -526,6 +727,9 @@ pub struct server_native.ReliableQueueItem {
 	pub payload: Vec<u8>
 	pub last_sent_us: u64
 	pub retries: u32
+	pub frag_total: u16
+	pub next_frag: u16
+	pub frag_acked: Vec<bool>
 }
 
 pub struct server_native.UdpPeerState {
@@ -556,6 +760,130 @@ pub fn server_native.UdpPeerState.new() -> server_native.UdpPeerState {
 		ack_dirty: false,
 		last_ack_remote_seq: 0u32,
 	}
+}
+
+priv fn udp_frag_count(payload_len: u64) -> u16 {
+	if payload_len == 0u64 {
+		return 1u16
+	}
+	((payload_len + server_native.UDP_MAX_PAYLOAD - 1u64) / server_native.UDP_MAX_PAYLOAD).to_u16()
+}
+
+priv fn udp_send_single_frag(
+	fd: std.os.Fd,
+	remote: std.sys.SocketAddr,
+	seq: u32,
+	ack: u32,
+	ack_bits: u32,
+	payload: [u8],
+	frag_idx: u16,
+	frag_total: u16,
+) needs { std.sys.Net } {
+	let start = frag_idx.to_u64() * server_native.UDP_MAX_PAYLOAD
+	let total_len = payload.len()
+	let rem = if total_len > start { total_len - start } else { 0u64 }
+	let chunk_len = if rem > server_native.UDP_MAX_PAYLOAD { server_native.UDP_MAX_PAYLOAD } else { rem }
+	let pkt = std.bytes.Bytes.with_capacity(server_native.UDP_HEADER_BYTES + chunk_len)
+	server_native.udp_header_encode(
+		server_native.UdpHeader {
+			magic: server_native.UDP_MAGIC,
+			seq: seq,
+			ack: ack,
+			ack_bits: ack_bits,
+			frag_idx: frag_idx,
+			frag_total: frag_total,
+			payload_len: chunk_len.to_u16(),
+		},
+		mut pkt,
+	)
+	if chunk_len > 0u64 {
+		pkt.push_bytes(payload[start..(start + chunk_len)])
+	}
+	let _ = try {
+		let _ = std.sys.Net.send_to(fd, remote, pkt.view_of())?
+		true
+	} catch {
+		std.sys.IoError { .. } => false,
+	}
+}
+
+priv fn udp_send_frag_sack(
+	fd: std.os.Fd,
+	remote: std.sys.SocketAddr,
+	msg_seq: u32,
+	ack: u32,
+	ack_bits: u32,
+	parts: Vec<Option<Vec<u8>>>,
+) needs { std.sys.Net } {
+	let pkt = std.bytes.Bytes.with_capacity(server_native.UDP_HEADER_BYTES + UDP_FRAG_SACK_BYTES.to_u64())
+	server_native.udp_header_encode(
+		server_native.UdpHeader {
+			magic: server_native.UDP_MAGIC,
+			seq: msg_seq,
+			ack: ack,
+			ack_bits: ack_bits,
+			frag_idx: UDP_FRAG_SACK_IDX,
+			frag_total: 0u16,
+			payload_len: UDP_FRAG_SACK_BYTES,
+		},
+		mut pkt,
+	)
+	for byte_i in 0u64..UDP_FRAG_SACK_BYTES.to_u64() {
+		let mask: u8 = 0u8
+		for bit in 0u64..8u64 {
+			let fi = byte_i * 8u64 + bit
+			if fi < parts.len() && parts[fi].is_some() {
+				mask = mask | (1u8 << bit.to_u8())
+			}
+		}
+		pkt.push_byte(mask)
+	}
+	let _ = try {
+		let _ = std.sys.Net.send_to(fd, remote, pkt.view_of())?
+		true
+	} catch {
+		std.sys.IoError { .. } => false,
+	}
+}
+
+priv fn udp_in_flight_unacked(item: server_native.ReliableQueueItem) -> u16 {
+	let count: u16 = 0u16
+	let limit = item.next_frag.to_u64()
+	for fi in 0u64..limit {
+		if fi < item.frag_acked.len() && !item.frag_acked[fi] {
+			count += 1u16
+		}
+	}
+	count
+}
+
+priv fn udp_pace_send_item(
+	fd: std.os.Fd,
+	remote: std.sys.SocketAddr,
+	mut item: server_native.ReliableQueueItem,
+	ack: u32,
+	ack_bits: u32,
+	now_us: u64,
+) -> bool needs { std.sys.Net } {
+	if item.next_frag >= item.frag_total {
+		return false
+	}
+	let in_flight = udp_in_flight_unacked(item)
+	if in_flight >= UDP_BURST_FRAGS {
+		return false
+	}
+	let budget = UDP_BURST_FRAGS - in_flight
+	let sent_any = false
+	while budget > 0u16 && item.next_frag < item.frag_total {
+		udp_send_single_frag(fd, remote, item.seq, ack, ack_bits, item.payload.view_of(), item.next_frag, item.frag_total)
+		item.next_frag += 1u16
+		budget -= 1u16
+		sent_any = true
+	}
+	if sent_any {
+		item.last_sent_us = now_us
+	}
+	sent_any
 }
 
 priv fn udp_send_frags_raw(fd: std.os.Fd, remote: std.sys.SocketAddr, seq: u32, ack: u32, ack_bits: u32, payload: [u8]) needs { std.sys.Net } {
@@ -742,7 +1070,11 @@ pub fn server_native.UdpPeerState.send_reliable(
 	}
 	let (seq, ack) = st.channel.next_outbound(now_us)
 	let ack_bits = if st.channel.has_remote { st.channel.ack_bits } else { 0u32 }
-	udp_send_frags_raw(fd, remote, seq, ack, ack_bits, payload)
+	let frag_total = udp_frag_count(payload.len())
+	let initial_end = if frag_total > UDP_BURST_FRAGS { UDP_BURST_FRAGS } else { frag_total }
+	for fi in 0u16..initial_end {
+		udp_send_single_frag(fd, remote, seq, ack, ack_bits, payload, fi, frag_total)
+	}
 	if st.channel.has_remote {
 		st.last_ack_remote_seq = st.channel.remote_seq
 		st.ack_dirty = false
@@ -751,17 +1083,25 @@ pub fn server_native.UdpPeerState.send_reliable(
 	for i in 0u64..payload.len() {
 		copy.push(payload[i])
 	}
+	let frag_acked: Vec<bool> = Vec.with_capacity<bool>(frag_total.to_u64())
+	for _ in 0u64..frag_total.to_u64() {
+		frag_acked.push(false)
+	}
 	st.retransmit_queue.push(server_native.ReliableQueueItem {
 		seq: seq,
 		payload: move copy,
 		last_sent_us: now_us,
 		retries: 0u32,
+		frag_total: frag_total,
+		next_frag: initial_end,
+		frag_acked: move frag_acked,
 	})
 	seq
 }
 
-/// Prunes acknowledged reliable packets, flushes any pending pure ACK, and retransmits any unacknowledged
-/// packets whose RTO elapsed. Unacknowledged items are never dropped. Returns the number of packets retransmitted.
+/// Prunes acknowledged reliable packets, flushes any pending pure ACK, paces unsent bursts,
+/// and retransmits only unacknowledged fragments whose RTO elapsed. Unacknowledged items are never dropped.
+/// Returns the number of packets retransmitted.
 pub fn server_native.UdpPeerState.tick_retransmit(
 	mut st: server_native.UdpPeerState,
 	fd: std.os.Fd,
@@ -776,23 +1116,36 @@ pub fn server_native.UdpPeerState.tick_retransmit(
 		if st.channel.is_acked(item.seq) {
 			continue
 		}
-		if now_us >= item.last_sent_us && (now_us - item.last_sent_us) >= st.rto_us {
-			udp_send_frags_raw(fd, remote, item.seq, st.channel.remote_seq, ack_bits, item.payload.view_of())
+		let paced = udp_pace_send_item(fd, remote, mut item, st.channel.remote_seq, ack_bits, now_us)
+		if paced && st.channel.has_remote {
+			st.last_ack_remote_seq = st.channel.remote_seq
+			st.ack_dirty = false
+		}
+		if !paced && now_us >= item.last_sent_us && (now_us - item.last_sent_us) >= st.rto_us {
+			let sent_count: u16 = 0u16
+			let limit = item.next_frag.to_u64()
+			for fi in 0u64..limit {
+				if sent_count >= UDP_BURST_FRAGS {
+					break
+				}
+				if fi < item.frag_acked.len() && !item.frag_acked[fi] {
+					udp_send_single_frag(fd, remote, item.seq, st.channel.remote_seq, ack_bits, item.payload.view_of(), fi.to_u16(), item.frag_total)
+					sent_count += 1u16
+				}
+			}
+			if sent_count == 0u16 && item.frag_total > 0u16 {
+				udp_send_single_frag(fd, remote, item.seq, st.channel.remote_seq, ack_bits, item.payload.view_of(), 0u16, item.frag_total)
+			}
 			if st.channel.has_remote {
 				st.last_ack_remote_seq = st.channel.remote_seq
 				st.ack_dirty = false
 			}
 			resent += 1u64
 			st.retransmits_sent += 1u64
-			kept.push(server_native.ReliableQueueItem {
-				seq: item.seq,
-				payload: item.payload,
-				last_sent_us: now_us,
-				retries: item.retries + 1u32,
-			})
-		} else {
-			kept.push(item)
+			item.last_sent_us = now_us
+			item.retries += 1u32
 		}
+		kept.push(move item)
 	}
 	st.retransmit_queue = kept
 	if st.ack_dirty && st.channel.has_remote {
@@ -801,6 +1154,49 @@ pub fn server_native.UdpPeerState.tick_retransmit(
 		st.ack_dirty = false
 	}
 	resent
+}
+
+priv fn udp_apply_frag_sack(
+	mut st: server_native.UdpPeerState,
+	fd: std.os.Fd,
+	remote: std.sys.SocketAddr,
+	msg_seq: u32,
+	bitmap: [u8],
+	send_acks: bool,
+	now_us: u64,
+) needs { std.sys.Net } {
+	let ack_bits = if st.channel.has_remote { st.channel.ack_bits } else { 0u32 }
+	for i in 0u64..st.retransmit_queue.len() {
+		if st.retransmit_queue[i].seq != msg_seq {
+			continue
+		}
+		let ft = st.retransmit_queue[i].frag_total.to_u64()
+		for byte_i in 0u64..bitmap.len() {
+			let b = bitmap[byte_i]
+			if b == 0u8 {
+				continue
+			}
+			for bit in 0u64..8u64 {
+				if (b & (1u8 << bit.to_u8())) != 0u8 {
+					let fi = byte_i * 8u64 + bit
+					if fi < ft && fi < st.retransmit_queue[i].frag_acked.len() {
+						st.retransmit_queue[i].frag_acked[fi] = true
+					}
+				}
+			}
+		}
+		if send_acks {
+			let item = st.retransmit_queue[i].clone()
+			if udp_pace_send_item(fd, remote, mut item, st.channel.remote_seq, ack_bits, now_us) {
+				st.retransmit_queue[i] = move item
+				if st.channel.has_remote {
+					st.last_ack_remote_seq = st.channel.remote_seq
+					st.ack_dirty = false
+				}
+			}
+		}
+		break
+	}
 }
 
 priv fn udp_drain_socket(
@@ -813,6 +1209,7 @@ priv fn udp_drain_socket(
 ) needs { std.sys.Net } {
 	udp_prune_pending(mut st, now_us)
 	let max_dg = server_native.UDP_HEADER_BYTES + server_native.UDP_MAX_PAYLOAD
+	let sack_seqs: Vec<u32> = []
 	for _ in 0u32..512u32 {
 		let dg = std.bytes.Bytes.with_capacity(max_dg)
 		let info_opt: Option<std.sys.DatagramInfo> = try {
@@ -830,6 +1227,11 @@ priv fn udp_drain_socket(
 		if h.frag_total == 0u16 {
 			udp_prune_retransmit_with_ack(mut st, h.ack, h.ack_bits)
 			st.channel.on_ack(h.ack, h.ack_bits, now_us)
+			if h.frag_idx == UDP_FRAG_SACK_IDX {
+				let bm_start = server_native.UDP_HEADER_BYTES
+				let bm_end = bm_start + UDP_FRAG_SACK_BYTES.to_u64()
+				udp_apply_frag_sack(mut st, fd, remote, h.seq, v[bm_start..bm_end], send_acks, now_us)
+			}
 			continue
 		}
 
@@ -905,12 +1307,29 @@ priv fn udp_drain_socket(
 			udp_accept_completed(mut st, peer_id, fd, remote, send_acks, h.seq, h.ack, h.ack_bits, move assembled, now_us)
 		} else {
 			st.pending.insert(h.seq, move asm)
+			if send_acks && !sack_seqs.contains(h.seq) {
+				sack_seqs.push(h.seq)
+			}
 		}
 	}
-	if send_acks && st.ack_dirty && st.channel.has_remote {
-		udp_send_pure_ack(fd, remote, st.channel.remote_seq, st.channel.ack_bits)
-		st.last_ack_remote_seq = st.channel.remote_seq
-		st.ack_dirty = false
+	if send_acks {
+		let sack_ack = if st.channel.has_remote { st.channel.remote_seq } else { 0u32 }
+		let sack_ack_bits = if st.channel.has_remote { st.channel.ack_bits } else { 0u32 }
+		for si in 0u64..sack_seqs.len() {
+			let sseq = sack_seqs[si]
+			if st.pending.lookup(sseq) is .Some(asm) {
+				udp_send_frag_sack(fd, remote, sseq, sack_ack, sack_ack_bits, asm.parts)
+				if st.channel.has_remote {
+					st.last_ack_remote_seq = st.channel.remote_seq
+					st.ack_dirty = false
+				}
+			}
+		}
+		if st.ack_dirty && st.channel.has_remote {
+			udp_send_pure_ack(fd, remote, st.channel.remote_seq, st.channel.ack_bits)
+			st.last_ack_remote_seq = st.channel.remote_seq
+			st.ack_dirty = false
+		}
 	}
 }
 
@@ -1523,17 +1942,21 @@ test "server_native replicates zone independently per peer and advances epochs o
 	defer net.sim_transport_drop(tbox)
 	provide { net.Transport.Sim(tbox) } {
 		let b1 = server_native.replicate_zone_to_peer(mut srv, 0u64, 1u64)
+		let seq1 = server_native.last_zone_delta_seq(srv, 0u64, 1u64)
 		let b2 = server_native.replicate_zone_to_peer(mut srv, 0u64, 2u64)
-		assert(b1 > 0u64 && b2 == b1)
+		let seq2 = server_native.last_zone_delta_seq(srv, 0u64, 2u64)
+		assert(b1 > 0u64 && b2 == b1 && seq1 > 0u64 && seq2 > seq1)
 
 		let b1_retry = server_native.replicate_zone_to_peer(mut srv, 0u64, 1u64)
-		assert(b1_retry == b1)
+		let seq1_retry = server_native.last_zone_delta_seq(srv, 0u64, 1u64)
+		assert(b1_retry == b1 && seq1_retry > seq1)
 
-		server_native.ack_zone_peer(mut srv, 0u64, 1u64)
+		server_native.ack_zone_peer(mut srv, 0u64, 1u64, seq1_retry)
 		assert(server_native.replicate_zone_to_peer(mut srv, 0u64, 1u64) == 0u64)
 		assert(server_native.replicate_zone_to_peer(mut srv, 0u64, 2u64) == b2)
 
-		server_native.ack_zone_peer(mut srv, 0u64, 2u64)
+		let seq2_retry = server_native.last_zone_delta_seq(srv, 0u64, 2u64)
+		server_native.ack_zone_peer(mut srv, 0u64, 2u64, seq2_retry)
 		assert(server_native.replicate_zone_to_peer(mut srv, 0u64, 2u64) == 0u64)
 		server_native.remove_zone_peer(mut srv, 0u64, 2u64)
 		assert(server_native.replicate_zone_to_peer(mut srv, 0u64, 2u64) == b2)
@@ -1936,5 +2359,234 @@ test "server_native TCP closes on oversize header, buffers nonblocking partial h
 		}
 		let rem3 = std.hot.with_box_mut<server_native.TcpRecvState, u64>(rx_many) { mut st => st.buf.len() }
 		assert(rem3 == 0u64)
+	}
+}
+
+test "server_native buffers partial TCP writes, rejects invalid hosts, limits WS frames on both sides, and preserves zone deltas on late ack" {
+	provide { std.sys.Net.Live } {
+		let (l_host, p_host) = server_native.tcp_listen_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move l_host)
+		for bad in ["game.example.com", "10.0.0.300", "::1", "192.168.1", "", "*"] {
+			let connected = try {
+				let fd = server_native.tcp_connect(bad, p_host)?
+				std.sys.Net.close_quiet(move fd)
+				true
+			} catch {
+				std.sys.IoError { kind, .. } => {
+					assert(kind == .Invalid)
+					false
+				}
+			}
+			assert(!connected)
+		}
+		let bad_listen = try {
+			let (fd, _) = server_native.tcp_listen("game.example.com", 0u16)?
+			std.sys.Net.close_quiet(move fd)
+			true
+		} catch {
+			std.sys.IoError { kind, .. } => {
+				assert(kind == .Invalid)
+				false
+			}
+		}
+		assert(!bad_listen)
+		let bad_udp = try {
+			let (fd, _) = server_native.udp_bind("10.0.0.300", 0u16)?
+			std.sys.Net.close_quiet(move fd)
+			true
+		} catch {
+			std.sys.IoError { kind, .. } => {
+				assert(kind == .Invalid)
+				false
+			}
+		}
+		assert(!bad_udp)
+
+		let (l_tcp, p_tcp) = server_native.tcp_listen_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move l_tcp)
+		let c_tcp = server_native.tcp_connect_loopback(p_tcp)?
+		defer std.sys.Net.close_quiet(move c_tcp)
+		let s_tcp = std.sys.Net.accept(l_tcp)?
+		defer std.sys.Net.close_quiet(move s_tcp)
+		std.sys.Net.set_nonblocking(s_tcp, true)?
+		std.sys.Net.set_nonblocking(c_tcp, true)?
+
+		let tx_box = server_native.tcp_recv_state_new()
+		defer server_native.tcp_recv_state_drop(tx_box)
+		let rx_box = server_native.tcp_recv_state_new()
+		defer server_native.tcp_recv_state_drop(rx_box)
+
+		let big_frame = Vec.zeroed_u8(300_000u64)
+		for i in 0u64..300_000u64 {
+			big_frame[i] = ((i * 7u64 + 3u64) & 255u64).to_u8()
+		}
+		provide { server_native.Transport.TcpPeerBuffered(1u64, s_tcp, tx_box) } {
+			for fi in 0u8..39u8 {
+				big_frame[0] = fi
+				net.Transport.send(1u64, big_frame.view_of())
+			}
+			for mi in 0u8..100u8 {
+				net.Transport.send(1u64, [0xAAu8, mi, 0x55u8])
+			}
+		}
+
+		let got_big: u64 = 0u64
+		let got_small: u64 = 0u64
+		for _ in 0u32..4096u32 {
+			let _ = server_native.tcp_flush(s_tcp, tx_box)
+			provide { server_native.Transport.TcpPeerBuffered(1u64, c_tcp, rx_box) } {
+				while net.Transport.recv() is .Some(pkt) {
+					if pkt.payload.len() == 300_000u64 {
+						assert(pkt.payload[0] == got_big.to_u8())
+						assert(pkt.payload[299_999] == big_frame[299_999])
+						got_big += 1u64
+					} else {
+						assert(pkt.payload.len() == 3u64)
+						assert(pkt.payload[0] == 0xAAu8 && pkt.payload[1] == got_small.to_u8() && pkt.payload[2] == 0x55u8)
+						got_small += 1u64
+					}
+				}
+			}
+			if got_big == 39u64 && got_small == 100u64 {
+				break
+			}
+		}
+		assert(got_big == 39u64 && got_small == 100u64)
+		assert(server_native.tcp_flush(s_tcp, tx_box))
+
+		let (l_ws, p_ws) = server_native.tcp_listen_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move l_ws)
+		let c_ws = server_native.tcp_connect_loopback(p_ws)?
+		defer std.sys.Net.close_quiet(move c_ws)
+		let s_ws = std.sys.Net.accept(l_ws)?
+		defer std.sys.Net.close_quiet(move s_ws)
+
+		let too_big_ws = Vec.zeroed_u8(server_native.WS_MAX_FRAME_BYTES)
+		let ws_send_ok = try {
+			server_native.send_ws_binary_socket(s_ws, too_big_ws.view_of())?
+			true
+		} catch {
+			std.sys.IoError { kind, .. } => {
+				assert(kind == .Invalid)
+				false
+			}
+		}
+		assert(!ws_send_ok)
+
+		server_native.send_ws_binary_socket(s_ws, [1u8, 2u8, 3u8])?
+		let .Some(ws_ok) = server_native.recv_ws_binary_socket(c_ws)? else { assert(false); return () }
+		assert(ws_ok == [1u8, 2u8, 3u8])
+
+		let bad_hdr = std.bytes.Bytes.with_capacity(4u64)
+		bad_hdr.push_u32_be((server_native.WS_MAX_FRAME_BYTES + 1u64).to_u32())
+		std.sys.Net.send(s_ws, bad_hdr.view_of())?
+		let ws_recv_ok = try {
+			let _ = server_native.recv_ws_binary_socket(c_ws)?
+			true
+		} catch {
+			std.sys.IoError { kind, .. } => {
+				assert(kind == .Invalid)
+				false
+			}
+		}
+		assert(!ws_recv_ok)
+
+		let (l_eof, p_eof) = server_native.tcp_listen_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move l_eof)
+		let c_eof = server_native.tcp_connect_loopback(p_eof)?
+		defer std.sys.Net.close_quiet(move c_eof)
+		let s_eof = std.sys.Net.accept(l_eof)?
+		defer std.sys.Net.close_quiet(move s_eof)
+		std.sys.Net.shutdown_write(s_eof)?
+		assert(server_native.recv_ws_binary_socket(c_eof)?.is_none())
+	}
+
+	let srv = server_native.MultiZoneServer.new<ZoneWorld>()
+	let _ = srv.add_zone("late_ack_zone", make_populated_zone(1u64, 0.0f32))
+	let client = ZoneWorld { entities: ecs.Entities.new(), actors: RepActor.Columns.new() }
+	let tbox = net.sim_transport_new()
+	defer net.sim_transport_drop(tbox)
+
+	provide { net.Transport.Sim(tbox) } {
+		let b1 = server_native.replicate_zone_to_peer(mut srv, 0u64, 7u64)
+		let seq1 = server_native.last_zone_delta_seq(srv, 0u64, 7u64)
+		assert(b1 > 0u64 && seq1 > 0u64)
+		let .Some(p1) = net.Transport.recv() else { assert(false); return () }
+		let .Some(r1) = net.ws_decode_binary_frame(p1.payload.view_of()) else { assert(false); return () }
+		let .Some(d1) = ecs.unpack_value<net.WorldDelta>(r1.view_of()) else { assert(false); return () }
+		assert(net.apply_world_delta(mut client, d1))
+		assert(client.actors.px[0] == 0.0f32)
+
+		srv.zones[0].tick = 2u64
+		srv.zones[0].world.actors.px[0] = 777.0f32
+		srv.zones[0].world.actors.mark_changed(2u64)
+		let b2 = server_native.replicate_zone_to_peer(mut srv, 0u64, 7u64)
+		let seq2 = server_native.last_zone_delta_seq(srv, 0u64, 7u64)
+		assert(b2 > 0u64 && seq2 > seq1)
+		let _ = net.Transport.recv()
+
+		server_native.ack_zone_peer(mut srv, 0u64, 7u64, seq1)
+		let b3 = server_native.replicate_zone_to_peer(mut srv, 0u64, 7u64)
+		let seq3 = server_native.last_zone_delta_seq(srv, 0u64, 7u64)
+		assert(b3 > 0u64 && seq3 > seq2)
+		let .Some(p3) = net.Transport.recv() else { assert(false); return () }
+		let .Some(r3) = net.ws_decode_binary_frame(p3.payload.view_of()) else { assert(false); return () }
+		let .Some(d3) = ecs.unpack_value<net.WorldDelta>(r3.view_of()) else { assert(false); return () }
+		assert(net.apply_world_delta(mut client, d3))
+		assert(client.actors.px[0] == 777.0f32)
+
+		server_native.ack_zone_peer(mut srv, 0u64, 7u64, seq3)
+		assert(server_native.replicate_zone_to_peer(mut srv, 0u64, 7u64) == 0u64)
+	}
+}
+
+test "server_native delivers 150 KB and 307200-byte reliable UDP messages over loopback with burst pacing and fragment SACK" {
+	provide { std.sys.Net.Live } {
+		let (a_fd, a_port) = server_native.udp_bind_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move a_fd)
+		let (b_fd, b_port) = server_native.udp_bind_loopback(0u16)?
+		defer std.sys.Net.close_quiet(move b_fd)
+		let a_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: a_port }
+		let b_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: b_port }
+
+		let a_box = server_native.udp_peer_state_new()
+		defer server_native.udp_peer_state_drop(a_box)
+		let b_box = server_native.udp_peer_state_new()
+		defer server_native.udp_peer_state_drop(b_box)
+
+		for size in [150_000u64, server_native.UDP_MAX_MESSAGE_BYTES] {
+			let payload = Vec.zeroed_u8(size)
+			for i in 0u64..size {
+				payload[i] = ((i * 31u64 + 17u64) & 255u64).to_u8()
+			}
+			provide { server_native.Transport.UdpReliablePeer(1u64, a_fd, b_addr, a_box) } {
+				net.Transport.send(1u64, payload.view_of())
+			}
+			if size == server_native.UDP_MAX_MESSAGE_BYTES {
+				let drop_buf = std.bytes.Bytes.with_capacity(1300u64)
+				let _ = try { let _ = std.sys.Net.recv_from(b_fd, mut drop_buf, 1300u64)?; true } catch { std.sys.IoError { .. } => false }
+				let drop_buf2 = std.bytes.Bytes.with_capacity(1300u64)
+				let _ = try { let _ = std.sys.Net.recv_from(b_fd, mut drop_buf2, 1300u64)?; true } catch { std.sys.IoError { .. } => false }
+			}
+			let delivered: Option<Vec<u8>> = .None
+			for _ in 0u32..512u32 {
+				provide { server_native.Transport.UdpReliablePeer(1u64, b_fd, a_addr, b_box) } {
+					if net.Transport.recv() is .Some(pkt) {
+						delivered = .Some(pkt.payload)
+					}
+				}
+				provide { server_native.Transport.UdpReliablePeer(1u64, a_fd, b_addr, a_box) } {
+					let _ = net.Transport.recv()
+				}
+				let rem = std.hot.with_box_mut<server_native.UdpPeerState, u64>(a_box) { mut st => st.retransmit_queue.len() }
+				if delivered.is_some() && rem == 0u64 {
+					break
+				}
+			}
+			let .Some(got) = delivered else { assert(false); return () }
+			assert(got == payload)
+			let rem_end = std.hot.with_box_mut<server_native.UdpPeerState, u64>(a_box) { mut st => st.retransmit_queue.len() }
+			assert(rem_end == 0u64)
+		}
 	}
 }

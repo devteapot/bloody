@@ -18,6 +18,7 @@ pub extern service NativeShim {
 	fn acquire_swapchain(dev: u64) -> u64 = "bgn_acquire_swapchain"
 	fn present_swapchain(dev: u64) -> u32 = "bgn_present_swapchain"
 	fn error_count(dev: u64) -> u32 = "bgn_error_count"
+	fn poll_error(dev: u64) -> u32 = "bgn_poll_error"
 	fn backend_type(dev: u64) -> u32 = "bgn_backend_type"
 	fn create_buffer(dev: u64, size: u64, usage: u64) -> u64 = "bgn_create_buffer"
 	fn destroy_buffer(buf: u64) = "bgn_destroy_buffer"
@@ -371,8 +372,8 @@ pub layer Gpu.Native(dev: u64): gpu_api.Gpu needs { gpu_native.NativeShim } {
 		}
 	}
 	fn poll_error() -> Option<gpu_api.Error> {
-		let c = gpu_native.NativeShim.error_count(dev)
-		if c > 0u32 { .Some(gpu_api.Error.DeviceError("wgpu uncaptured error")) } else { .None }
+		let has_new = gpu_native.NativeShim.poll_error(dev)
+		if has_new != 0u32 { .Some(gpu_api.Error.DeviceError("wgpu uncaptured error")) } else { .None }
 	}
 	fn configure_swapchain(desc: gpu_api.SwapchainDesc) fails { gpu_api.Error } {
 		let ok = gpu_native.NativeShim.configure_surface(dev, desc.width, desc.height, fmt_code(desc.format), if desc.vsync { 1u32 } else { 0u32 })
@@ -1274,5 +1275,111 @@ fn main() {
 			assert(std.bytes.load_u32_le(outm.view_of(), 0u64) == 16u32)
 		}
 		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}
+
+test "gpu_native preserves adjacent bytes on unaligned write_buffer, renders to mipmapped targets, and clears poll_error on read" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 8u64,
+				usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST | gpu_api.BUF_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move buf)
+			let rb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 8u64,
+				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move rb)
+
+			gpu_api.Gpu.write_buffer(mut buf, 0u64, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+			gpu_api.Gpu.write_buffer(mut buf, 0u64, [9u8])
+			let e1 = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.copy_buffer(mut e1, buf, 0u64, rb, 0u64, 8u64)
+			let c1 = gpu_api.Gpu.finish(move e1)
+			let f1 = gpu_api.Gpu.submit(move c1)?
+			gpu_api.Gpu.release_fence(move f1)
+			let t1 = gpu_api.Gpu.request_readback(rb, 0u64, 8u64)?
+			let out1 = Vec.zeroed_u8(8u64)
+			let p1 = gpu_api.Gpu.poll_readback(move t1, mut out1.items.slice_mut(0u64, 8u64))
+			let _ = gpu_api.readback_finish(move p1)
+			assert(out1 == [9u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])
+
+			gpu_api.Gpu.write_buffer(mut buf, 3u64, [77u8, 88u8])
+			let e2 = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.copy_buffer(mut e2, buf, 0u64, rb, 0u64, 8u64)
+			let c2 = gpu_api.Gpu.finish(move e2)
+			let f2 = gpu_api.Gpu.submit(move c2)?
+			gpu_api.Gpu.release_fence(move f2)
+			let t2 = gpu_api.Gpu.request_readback(rb, 0u64, 8u64)?
+			let out2 = Vec.zeroed_u8(8u64)
+			let p2 = gpu_api.Gpu.poll_readback(move t2, mut out2.items.slice_mut(0u64, 8u64))
+			let _ = gpu_api.readback_finish(move p2)
+			assert(out2 == [9u8, 2u8, 3u8, 77u8, 88u8, 6u8, 7u8, 8u8])
+
+			let mip_rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 64u32,
+				height: 64u32,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC | gpu_api.TEX_SAMPLED,
+				mip_levels: 2u32,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move mip_rt)
+			let px_rb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 256u64 * 64u64,
+				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move px_rb)
+			let em = gpu_api.Gpu.begin_encoder()
+			let rp = gpu_api.Gpu.begin_render(move em, gpu_api.RenderPassDesc {
+				color: mip_rt.target(),
+				clear: gpu_api.ClearColor { r: 1.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+			})
+			let em2 = gpu_api.Gpu.end_render(move rp)
+			gpu_api.Gpu.copy_tex_to_buf(
+				mut em2,
+				mip_rt,
+				px_rb,
+				gpu_api.RowLayout { offset: 0u64, bytes_per_row: 256u32, rows_per_image: 64u32 },
+			)
+			let cm = gpu_api.Gpu.finish(move em2)
+			let fm = gpu_api.Gpu.submit(move cm)?
+			gpu_api.Gpu.release_fence(move fm)
+			let tm = gpu_api.Gpu.request_readback(px_rb, 0u64, 4u64)?
+			let px = Vec.zeroed_u8(4u64)
+			let pm = gpu_api.Gpu.poll_readback(move tm, mut px.items.slice_mut(0u64, 4u64))
+			let _ = gpu_api.readback_finish(move pm)
+			assert(px == [255u8, 0u8, 0u8, 255u8])
+			assert(gpu_api.Gpu.poll_error().is_none())
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+
+		let err_dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(err_dev)
+		provide { gpu_native.Gpu.Native(err_dev) } {
+			assert(gpu_api.Gpu.poll_error().is_none())
+			let _ = try {
+				let big = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 20000u32,
+					height: 20000u32,
+					format: .Rgba8Unorm,
+					usage: gpu_api.TEX_RENDER_ATTACHMENT,
+				})?
+				gpu_api.Gpu.destroy_texture(move big)
+				true
+			} catch {
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(gpu_api.Gpu.poll_error().is_some())
+			assert(gpu_api.Gpu.poll_error().is_none())
+			let ok_enc = gpu_api.Gpu.begin_encoder()
+			let ok_cmd = gpu_api.Gpu.finish(move ok_enc)
+			let ok_f = gpu_api.Gpu.submit(move ok_cmd)?
+			gpu_api.Gpu.release_fence(move ok_f)
+			assert(gpu_api.Gpu.poll_error().is_none())
+		}
 	}
 }

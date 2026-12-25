@@ -61,13 +61,155 @@ priv fn collect_created_subtree(dir_path: str, mut out: Vec<str>) needs { std.sy
 
 pub linear struct hot_reload_native.NativeWatcher {
 	priv inner: watch.Watch
+	priv flat: watch.Watch
 	priv entries: Vec<WatchedEntry>
 }
 
-priv fn open_watch_inner() -> watch.Watch needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn open_watch_inner(recursive: bool) -> watch.Watch needs { std.sys.Fs } fails { std.sys.IoError } {
 	let cfg = watch.Config.new()
 	cfg.coalesce_ms = 0u64
+	if !recursive {
+		cfg.ignore = ["*/"]
+	}
 	watch.Watch.open(move cfg)?
+}
+
+priv fn attach_in_pool(mut w: hot_reload_native.NativeWatcher, recursive: bool, attach_dir: str) -> Option<u32> needs { std.sys.Fs } {
+	if recursive {
+		w.inner.attach(attach_dir)
+	} else {
+		w.flat.attach(attach_dir)
+	}
+}
+
+priv fn has_active_root(w: hot_reload_native.NativeWatcher, attach_dir: str, recursive: bool) -> bool {
+	for i in 0..w.entries.len() {
+		if !w.entries[i].detached && w.entries[i].recursive == recursive && w.entries[i].attach_dir == attach_dir {
+			return true
+		}
+	}
+	false
+}
+
+priv fn rebuild_watch_pool(mut w: hot_reload_native.NativeWatcher, recursive: bool) needs { std.sys.Fs } {
+	let fresh_opt: Option<watch.Watch> = try {
+		Option.Some(open_watch_inner(recursive)?)
+	} catch {
+		std.sys.IoError { .. } => Option.None,
+	}
+	let .Some(fresh) = move fresh_opt else {
+		return ()
+	}
+	let attached = Map.new<str, u32>()
+	for i in 0..w.entries.len() {
+		if w.entries[i].recursive != recursive || w.entries[i].detached {
+			continue
+		}
+		let attach_dir = w.entries[i].attach_dir.clone()
+		if attached.lookup(attach_dir) is .Some(existing_rid) {
+			w.entries[i].root_id = existing_rid
+			if canonical_attach_root(attach_dir) is .Some(canon) {
+				w.entries[i].canonical_root = canon
+			}
+			w.entries[i].file_id = dir_file_id(attach_dir)
+			continue
+		}
+		if canonical_attach_root(attach_dir) is .Some(canon) {
+			if fresh.attach(attach_dir) is .Some(new_id) {
+				attached.insert(attach_dir.clone(), new_id)
+				w.entries[i].root_id = new_id
+				w.entries[i].canonical_root = canon
+				w.entries[i].file_id = dir_file_id(attach_dir)
+			} else {
+				w.entries[i].detached = true
+				w.entries[i].file_id = .None
+			}
+		} else {
+			w.entries[i].detached = true
+			w.entries[i].file_id = .None
+		}
+	}
+	if recursive {
+		let old = std.mem.replace<watch.Watch>(mut w.inner, move fresh)
+		watch.Watch.close(move old)
+	} else {
+		let old = std.mem.replace<watch.Watch>(mut w.flat, move fresh)
+		watch.Watch.close(move old)
+	}
+}
+
+priv fn drain_pool_events(
+	mut pool: watch.Watch,
+	recursive: bool,
+	mut entries: Vec<WatchedEntry>,
+	skip_old: Vec<bool>,
+	mut out: Vec<str>,
+	mut seen: Set<str>,
+) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
+	let events: Vec<watch.Event> = []
+	let _ = pool.next_batch(mut events, 0u64) ?? 0u64
+	let overflows: Vec<watch.Overflow> = []
+	let _ = pool.take_overflow(mut overflows)
+	for i in 0..events.len() {
+		let ev_path = events[i].path
+		let is_created_dir = if recursive && (events[i].kind is watch.Kind.Create) {
+			try {
+				let st = std.sys.Fs.lstat(ev_path)?
+				st.kind is std.sys.FileKind.Dir
+			} catch {
+				std.sys.IoError { .. } => false,
+			}
+		} else {
+			false
+		}
+		let subtree: Vec<str> = []
+		if is_created_dir {
+			collect_created_subtree(ev_path, mut subtree)
+		}
+		for j in 0..entries.len() {
+			if entries[j].recursive != recursive || skip_old[j] {
+				continue
+			}
+			if remap_entry_event(entries[j], ev_path) is .Some(mapped) {
+				push_unique(mut out, mut seen, mapped)
+			}
+			if is_created_dir && entries[j].recursive {
+				for k in 0..subtree.len() {
+					if remap_entry_event(entries[j], subtree[k]) is .Some(mapped_child) {
+						push_unique(mut out, mut seen, mapped_child)
+					}
+				}
+			}
+		}
+	}
+	for i in 0..overflows.len() {
+		let ov_id = overflows[i].root_id
+		for j in 0..entries.len() {
+			if entries[j].recursive == recursive && !skip_old[j] && !entries[j].detached && entries[j].root_id == ov_id {
+				push_unique(mut out, mut seen, entries[j].caller_path.clone())
+				let attach_dir = entries[j].attach_dir.clone()
+				if dir_file_id(attach_dir) is .Some(new_fid) {
+					if canonical_attach_root(attach_dir) is .Some(canon) {
+						if pool.attach(attach_dir) is .Some(new_id) {
+							entries[j].root_id = new_id
+							entries[j].canonical_root = canon
+							entries[j].file_id = .Some(new_fid)
+							entries[j].detached = false
+						} else {
+							entries[j].detached = true
+							entries[j].file_id = .None
+						}
+					} else {
+						entries[j].detached = true
+						entries[j].file_id = .None
+					}
+				} else {
+					entries[j].detached = true
+					entries[j].file_id = .None
+				}
+			}
+		}
+	}
 }
 
 priv fn trim_caller_path(path: str) -> str {
@@ -214,10 +356,29 @@ priv fn watch_impl(mut w: hot_reload_native.NativeWatcher, path: str, recursive:
 		if w.entries[i].caller_path == trimmed {
 			if is_dir && recursive && !w.entries[i].recursive {
 				w.entries[i].recursive = true
-			}
-			if w.entries[i].detached {
 				if canonical_attach_root(attach_dir) is .Some(canon) {
 					if w.inner.attach(attach_dir) is .Some(rid) {
+						w.entries[i].root_id = rid
+						w.entries[i].canonical_root = canon
+						w.entries[i].file_id = dir_file_id(attach_dir)
+						w.entries[i].detached = false
+					} else {
+						w.entries[i].detached = true
+						w.entries[i].file_id = .None
+					}
+				} else {
+					w.entries[i].detached = true
+					w.entries[i].file_id = .None
+				}
+				if !has_active_root(w, attach_dir, false) {
+					rebuild_watch_pool(mut w, false)
+				}
+				return true
+			}
+			if w.entries[i].detached {
+				let entry_rec = w.entries[i].recursive
+				if canonical_attach_root(attach_dir) is .Some(canon) {
+					if attach_in_pool(mut w, entry_rec, attach_dir) is .Some(rid) {
 						w.entries[i].root_id = rid
 						w.entries[i].canonical_root = canon
 						w.entries[i].file_id = dir_file_id(attach_dir)
@@ -231,7 +392,7 @@ priv fn watch_impl(mut w: hot_reload_native.NativeWatcher, path: str, recursive:
 	let .Some(canonical_root) = canonical_attach_root(attach_dir) else {
 		return false
 	}
-	let .Some(root_id) = w.inner.attach(attach_dir) else {
+	let .Some(root_id) = attach_in_pool(mut w, recursive, attach_dir) else {
 		return false
 	}
 	let file_id = dir_file_id(attach_dir)
@@ -249,16 +410,19 @@ priv fn watch_impl(mut w: hot_reload_native.NativeWatcher, path: str, recursive:
 }
 
 pub fn hot_reload_native.NativeWatcher.open() -> hot_reload_native.NativeWatcher needs { std.sys.Fs } fails { std.sys.IoError } {
-	let inner = open_watch_inner()?
+	let inner = open_watch_inner(true)?
+	errdefer watch.Watch.close(move inner)
+	let flat = open_watch_inner(false)?
 	hot_reload_native.NativeWatcher {
 		inner: move inner,
+		flat: move flat,
 		entries: [],
 	}
 }
 
 /// Watches a single file or a directory non-recursively.
 ///
-/// Single files are watched by attaching their parent directory and filtering events to that file name.
+/// Single files are watched by attaching their parent directory non-recursively and filtering events to that file name.
 pub fn hot_reload_native.NativeWatcher.watch(mut w: hot_reload_native.NativeWatcher, path: str) -> bool needs { std.sys.Fs } {
 	watch_impl(mut w, path, false)
 }
@@ -267,7 +431,7 @@ pub fn hot_reload_native.NativeWatcher.watch_recursive(mut w: hot_reload_native.
 	watch_impl(mut w, path, true)
 }
 
-/// Stops reporting changes for `path`. Returns false when `path` is not currently watched.
+/// Stops reporting changes for `path` and detaches any OS watch root no longer used by another entry.
 pub fn hot_reload_native.NativeWatcher.unwatch(mut w: hot_reload_native.NativeWatcher, path: str) -> bool needs { std.sys.Fs } {
 	if path.is_empty() {
 		return false
@@ -275,10 +439,16 @@ pub fn hot_reload_native.NativeWatcher.unwatch(mut w: hot_reload_native.NativeWa
 	let trimmed = trim_caller_path(path)
 	let kept: Vec<WatchedEntry> = []
 	let removed = false
+	let removed_dir = ""
+	let removed_rec = false
+	let removed_detached = true
 	for i in 0..w.entries.len() {
 		let e = w.entries[i]
 		if !removed && e.caller_path == trimmed {
 			removed = true
+			removed_dir = e.attach_dir.clone()
+			removed_rec = e.recursive
+			removed_detached = e.detached
 		} else {
 			kept.push(WatchedEntry {
 				root_id: e.root_id,
@@ -299,19 +469,8 @@ pub fn hot_reload_native.NativeWatcher.unwatch(mut w: hot_reload_native.NativeWa
 		return false
 	}
 	w.entries = move kept
-	if w.entries.is_empty() {
-		let fresh_opt: Option<watch.Watch> = try {
-			Option.Some(open_watch_inner()?)
-		} catch {
-			std.sys.IoError { .. } => Option.None,
-		}
-		match move fresh_opt {
-			.Some(fresh) => {
-				let old = std.mem.replace<watch.Watch>(mut w.inner, move fresh)
-				watch.Watch.close(move old)
-			}
-			.None => (),
-		}
+	if !removed_detached && !has_active_root(w, removed_dir, removed_rec) {
+		rebuild_watch_pool(mut w, removed_rec)
 	}
 	true
 }
@@ -322,16 +481,25 @@ pub fn hot_reload_native.NativeWatcher.unwatch(mut w: hot_reload_native.NativeWa
 pub fn hot_reload_native.NativeWatcher.poll_changed(mut w: hot_reload_native.NativeWatcher) -> Vec<str> needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
 	let out: Vec<str> = []
 	let seen = Set.new<str>()
-	for i in 0..w.entries.len() {
+	let n = w.entries.len()
+	let skip_old: Vec<bool> = Vec.with_capacity<bool>(n)
+	for _ in 0..n {
+		skip_old.push(false)
+	}
+	let need_rebuild_rec = false
+	let need_rebuild_flat = false
+	for i in 0..n {
 		let attach_dir = w.entries[i].attach_dir.clone()
+		let entry_rec = w.entries[i].recursive
 		if w.entries[i].detached {
 			if dir_file_id(attach_dir) is .Some(new_fid) {
 				if canonical_attach_root(attach_dir) is .Some(canon) {
-					if w.inner.attach(attach_dir) is .Some(new_id) {
+					if attach_in_pool(mut w, entry_rec, attach_dir) is .Some(new_id) {
 						w.entries[i].root_id = new_id
 						w.entries[i].canonical_root = canon
 						w.entries[i].file_id = .Some(new_fid)
 						w.entries[i].detached = false
+						skip_old[i] = true
 						push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
 					}
 				}
@@ -342,97 +510,61 @@ pub fn hot_reload_native.NativeWatcher.poll_changed(mut w: hot_reload_native.Nat
 				.None => {
 					w.entries[i].detached = true
 					w.entries[i].file_id = .None
+					skip_old[i] = true
+					if entry_rec {
+						need_rebuild_rec = true
+					} else {
+						need_rebuild_flat = true
+					}
 					push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
 				}
 				.Some(fid) => {
 					if !file_ids_equal(w.entries[i].file_id, .Some(fid)) {
-						if canonical_attach_root(attach_dir) is .Some(canon) {
-							if w.inner.attach(attach_dir) is .Some(new_id) {
-								w.entries[i].root_id = new_id
-								w.entries[i].canonical_root = canon
-								w.entries[i].file_id = .Some(fid)
-								push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
-							} else {
-								w.entries[i].detached = true
-								w.entries[i].file_id = .None
-								push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	if w.entries.is_empty() {
-		return out
-	}
-	let events: Vec<watch.Event> = []
-	let _ = w.inner.next_batch(mut events, 0u64) ?? 0u64
-	let overflows: Vec<watch.Overflow> = []
-	let _ = w.inner.take_overflow(mut overflows)
-	for i in 0..events.len() {
-		let ev_path = events[i].path
-		let is_created_dir = if events[i].kind is watch.Kind.Create {
-			try {
-				let st = std.sys.Fs.lstat(ev_path)?
-				st.kind is std.sys.FileKind.Dir
-			} catch {
-				std.sys.IoError { .. } => false,
-			}
-		} else {
-			false
-		}
-		let subtree: Vec<str> = []
-		if is_created_dir {
-			collect_created_subtree(ev_path, mut subtree)
-		}
-		for j in 0..w.entries.len() {
-			if remap_entry_event(w.entries[j], ev_path) is .Some(mapped) {
-				push_unique(mut out, mut seen, mapped)
-			}
-			if is_created_dir && w.entries[j].recursive {
-				for k in 0..subtree.len() {
-					if remap_entry_event(w.entries[j], subtree[k]) is .Some(mapped_child) {
-						push_unique(mut out, mut seen, mapped_child)
-					}
-				}
-			}
-		}
-	}
-	for i in 0..overflows.len() {
-		let ov_id = overflows[i].root_id
-		for j in 0..w.entries.len() {
-			if !w.entries[j].detached && w.entries[j].root_id == ov_id {
-				push_unique(mut out, mut seen, w.entries[j].caller_path.clone())
-				let attach_dir = w.entries[j].attach_dir.clone()
-				if dir_file_id(attach_dir) is .Some(new_fid) {
-					if canonical_attach_root(attach_dir) is .Some(canon) {
-						if w.inner.attach(attach_dir) is .Some(new_id) {
-							w.entries[j].root_id = new_id
-							w.entries[j].canonical_root = canon
-							w.entries[j].file_id = .Some(new_fid)
-							w.entries[j].detached = false
+						w.entries[i].file_id = .Some(fid)
+						skip_old[i] = true
+						if entry_rec {
+							need_rebuild_rec = true
 						} else {
-							w.entries[j].detached = true
-							w.entries[j].file_id = .None
+							need_rebuild_flat = true
 						}
-					} else {
-						w.entries[j].detached = true
-						w.entries[j].file_id = .None
+						push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
 					}
-				} else {
-					w.entries[j].detached = true
-					w.entries[j].file_id = .None
 				}
 			}
 		}
+	}
+	if n > 0u64 {
+		let has_rec_keep = false
+		let has_flat_keep = false
+		for i in 0..n {
+			if !skip_old[i] && !w.entries[i].detached {
+				if w.entries[i].recursive {
+					has_rec_keep = true
+				} else {
+					has_flat_keep = true
+				}
+			}
+		}
+		if has_rec_keep {
+			drain_pool_events(mut w.inner, true, mut w.entries, skip_old, mut out, mut seen)
+		}
+		if has_flat_keep {
+			drain_pool_events(mut w.flat, false, mut w.entries, skip_old, mut out, mut seen)
+		}
+	}
+	if need_rebuild_rec {
+		rebuild_watch_pool(mut w, true)
+	}
+	if need_rebuild_flat {
+		rebuild_watch_pool(mut w, false)
 	}
 	out
 }
 
 pub fn hot_reload_native.NativeWatcher.close(move w: hot_reload_native.NativeWatcher) needs { std.sys.Fs } {
-	let hot_reload_native.NativeWatcher { inner, entries: _ } = move w
+	let hot_reload_native.NativeWatcher { inner, flat, entries: _ } = move w
 	watch.Watch.close(move inner)
+	watch.Watch.close(move flat)
 }
 
 priv const POLL_DEADLINE_MS: u64 = 3000u64
@@ -878,7 +1010,7 @@ test "hot_reload_native handles multiple watched files in one directory, selecti
 		assert(w.watch(file_b))
 		drain_quiet(mut w)
 
-		w.inner.overflow()
+		w.flat.overflow()
 		let ov = poll_until_all(mut w, [file_a.clone(), file_b.clone()], POLL_DEADLINE_MS)
 		assert(ov.contains(file_a))
 		assert(ov.contains(file_b))
@@ -928,5 +1060,66 @@ test "hot_reload_native preserves separate user watches across overlapping recur
 
 		std.sys.write_text(file_x, "x2")?
 		assert(poll_until_contains(mut w, file_x, POLL_DEADLINE_MS).contains(file_x))
+	}
+}
+
+test "hot_reload_native watches files flatly, detaches OS watches on unwatch, and ignores stale displaced roots" {
+	provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live } {
+		let tmp = std.r#test.TempDir.with_prefix("bloody_watch_r2")?
+		defer std.r#test.TempDir.close_quiet(move tmp)
+
+		let keep = "${tmp.path()}/keep"
+		let busy = "${tmp.path()}/busy"
+		let target = "${busy}/target.txt"
+		std.sys.Fs.make_dir_all(keep)?
+		for i in 0u32..40u32 {
+			std.sys.Fs.make_dir_all("${busy}/sub_${i}")?
+		}
+		std.sys.write_text(target, "v0")?
+		std.sys.write_text("${keep}/k.txt", "k0")?
+
+		let w = hot_reload_native.NativeWatcher.open()?
+		defer hot_reload_native.NativeWatcher.close(move w)
+		assert(w.watch(keep))
+		assert(w.inner.count() + w.flat.count() == 1u64)
+
+		assert(w.watch(target))
+		assert(w.inner.count() + w.flat.count() == 2u64)
+
+		assert(w.unwatch(target))
+		assert(w.inner.count() + w.flat.count() == 1u64)
+
+		assert(w.watch_recursive(busy))
+		assert(w.inner.count() + w.flat.count() == 42u64)
+		assert(w.unwatch(busy))
+		assert(w.inner.count() + w.flat.count() == 1u64)
+
+		drain_quiet(mut w)
+		std.sys.write_text("${keep}/k.txt", "k1")?
+		assert(poll_until_contains(mut w, "${keep}/k.txt", POLL_DEADLINE_MS).contains("${keep}/k.txt"))
+
+		let p_dir = "${tmp.path()}/p"
+		let q_dir = "${tmp.path()}/q"
+		let p_root = "${p_dir}/root"
+		let p_file = "${p_root}/f.txt"
+		std.sys.Fs.make_dir_all(p_root)?
+		std.sys.write_text(p_file, "f0")?
+
+		let w2 = hot_reload_native.NativeWatcher.open()?
+		defer hot_reload_native.NativeWatcher.close(move w2)
+		assert(w2.watch_recursive(p_root))
+		drain_quiet(mut w2)
+
+		std.sys.Fs.rename(p_dir, q_dir)?
+		std.sys.Fs.make_dir_all(p_root)?
+		std.sys.write_text(p_file, "f1")?
+		assert(poll_until_contains(mut w2, p_root, POLL_DEADLINE_MS).contains(p_root))
+		drain_quiet(mut w2)
+
+		std.sys.write_text("${q_dir}/root/f.txt", "stale_edit")?
+		assert(poll_quiet(mut w2, QUIET_WINDOW_MS.to_u64()).is_empty())
+
+		std.sys.write_text(p_file, "live_edit")?
+		assert(poll_until_contains(mut w2, p_file, POLL_DEADLINE_MS).contains(p_file))
 	}
 }
