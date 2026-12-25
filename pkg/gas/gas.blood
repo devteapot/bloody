@@ -275,6 +275,11 @@ pub struct gas.ActiveEffect {
 	pub age_s: f64 = 0.0
 	pub rem_initialized: bool = false
 	pub expired: bool = false
+	pub base_period_accum_s: f32 = 0.0f32
+	pub base_elapsed_s: f64 = 0.0
+	pub base_pulses_fired: u64 = 0u64
+	pub base_age_s: f64 = 0.0
+	pub base_clock_init: bool = false
 }
 
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
@@ -753,45 +758,219 @@ priv fn sort_effect_indices_by_seq(effects: Vec<gas.ActiveEffect>, mut idxs: Vec
 	}
 }
 
+priv fn advance_periodic_clock(ef: gas.ActiveEffect, dt64_in: f64) -> gas.ActiveEffect {
+	let dt64 = if dt64_in.is_finite() && dt64_in > 0.0 { dt64_in } else { 0.0 }
+	if dt64 <= 0.0 {
+		return ef
+	}
+	let finite_rem = ef.remaining_s >= 0.0f32 && ef.remaining_s.is_finite()
+	let rem64 = resolve_rem64(ef)
+	let eff_dt64 = effective_step_dt64(ef, dt64)
+	let next_rem64 = if ef.remaining_s < 0.0f32 {
+		-1.0
+	} else if finite_rem {
+		rem64 - dt64
+	} else {
+		0.0
+	}
+	let keep = ef.remaining_s < 0.0f32 || (finite_rem && next_rem64 > 1.0e-9)
+	let next_rem32 = if ef.remaining_s < 0.0f32 {
+		ef.remaining_s
+	} else if next_rem64 > 0.0 {
+		next_rem64.to_f32()
+	} else {
+		0.0f32
+	}
+	let out = ef
+	out.remaining_s = next_rem32
+	out.rem_f64 = next_rem64
+	out.rem_initialized = true
+	out.expired = !keep
+
+	let base_accum = if ef.period_accum_s.is_finite() && ef.period_accum_s >= 0.0f32 {
+		ef.period_accum_s
+	} else {
+		0.0f32
+	}
+	if !ef.period_s.is_finite() || ef.period_s <= 0.0f32 || eff_dt64 <= 0.0 {
+		out.period_accum_s = base_accum
+		return out
+	}
+	let period64 = effective_period_f64(ef.period_s)
+	let prev_elapsed = if ef.elapsed_s.is_finite() && ef.elapsed_s > 0.0 {
+		ef.elapsed_s
+	} else if ef.pulses_fired == 0u64 && base_accum > 0.0f32 {
+		base_accum.to_f64()
+	} else {
+		0.0
+	}
+	let next_elapsed = prev_elapsed + eff_dt64
+	if !next_elapsed.is_finite() {
+		out.period_accum_s = 0.0f32
+		out.elapsed_s = 0.0
+		out.pulses_fired = 0u64
+		return out
+	}
+	let rel_tol = next_elapsed * 1.0e-6
+	let min_tol = period64 * 1.0e-6
+	let max_tol = period64 * 1.0e-3
+	let raw_tol = if rel_tol > min_tol { rel_tol } else { min_tol }
+	let tol = if raw_tol > max_tol { max_tol } else { raw_tol }
+	let raw_total = ((next_elapsed + tol) / period64).floor()
+	if !raw_total.is_finite() || raw_total <= ef.pulses_fired.to_f64() {
+		let rem_acc = next_elapsed - (ef.pulses_fired.to_f64() * period64)
+		out.period_accum_s = if rem_acc > 0.0 && rem_acc.is_finite() { rem_acc.to_f32() } else { 0.0f32 }
+		out.elapsed_s = next_elapsed
+		return out
+	}
+	if raw_total > 9007199254740991.0 {
+		out.period_accum_s = 0.0f32
+		out.elapsed_s = 0.0
+		out.pulses_fired = 0u64
+		return out
+	}
+	let next_fired = raw_total.to_u64()
+	let rem_acc = next_elapsed - (next_fired.to_f64() * period64)
+	out.period_accum_s = if rem_acc > 0.0 && rem_acc.is_finite() { rem_acc.to_f32() } else { 0.0f32 }
+	if ef.remaining_s < 0.0f32 && next_fired >= 1024u64 {
+		out.elapsed_s = if rem_acc > 0.0 && rem_acc.is_finite() { rem_acc } else { 0.0 }
+		out.pulses_fired = 0u64
+	} else {
+		out.elapsed_s = next_elapsed
+		out.pulses_fired = next_fired
+	}
+	out
+}
+
+priv fn restore_entry_at_base(ef: gas.ActiveEffect) -> (gas.ActiveEffect, f64) {
+	let age = if ef.age_s.is_finite() && ef.age_s > 0.0 { ef.age_s } else { 0.0 }
+	let base_age = if ef.base_clock_init && ef.base_age_s.is_finite() && ef.base_age_s > 0.0 {
+		if ef.base_age_s < age { ef.base_age_s } else { age }
+	} else if ef.base_clock_init {
+		0.0
+	} else {
+		age
+	}
+	let t_ago = age - base_age
+	let out = ef
+	if ef.base_clock_init {
+		out.period_accum_s = ef.base_period_accum_s
+		out.elapsed_s = ef.base_elapsed_s
+		out.pulses_fired = ef.base_pulses_fired
+	}
+	if ef.remaining_s < 0.0f32 {
+		out.rem_f64 = -1.0
+		out.rem_initialized = true
+		out.expired = false
+	} else if ef.remaining_s.is_finite() {
+		let rem_now = resolve_rem64(ef)
+		let rem_base = rem_now + t_ago
+		out.rem_f64 = rem_base
+		out.remaining_s = if rem_base > 0.0 { rem_base.to_f32() } else { 0.0f32 }
+		out.rem_initialized = true
+		out.expired = if t_ago > 0.0 { !(rem_base > 1.0e-9) } else { ef.expired }
+	} else {
+		out.rem_f64 = 0.0
+		out.remaining_s = 0.0f32
+		out.rem_initialized = true
+		out.expired = true
+	}
+	(out, t_ago)
+}
+
+priv fn entry_alive_now(ef: gas.ActiveEffect) -> bool {
+	if ef.remaining_s < 0.0f32 {
+		true
+	} else if !ef.remaining_s.is_finite() {
+		false
+	} else if !ef.expired {
+		true
+	} else {
+		resolve_rem64(ef) > 1.0e-9
+	}
+}
+
+priv fn fold_group_with_checkpoint(
+	effects: Vec<gas.ActiveEffect>,
+	idxs: Vec<u64>,
+	cut_t_ago_in: f64,
+	require_alive_now: bool,
+) -> Option<gas.ActiveEffect> {
+	let r = idxs.len()
+	if r == 0u64 {
+		return .None
+	}
+	let first_raw = effects[idxs[0u64]]
+	let (cur, cur_t_ago) = restore_entry_at_base(first_raw)
+	let first_cap = if cur.max_stacks == 0u32 { 1u32 } else { cur.max_stacks }
+	let first_st = if cur.stacks == 0u32 { 1u32 } else { cur.stacks }
+	cur.stacks = if cur.stack_policy == gas.STACK_ADD_STACK && first_st > first_cap { first_cap } else { first_st }
+	cur.max_stacks = first_cap
+
+	for i in 1u64..r {
+		let next_raw = effects[idxs[i]]
+		let (next_base, next_t_ago) = restore_entry_at_base(next_raw)
+		let dt_seg = if cur_t_ago > next_t_ago { cur_t_ago - next_t_ago } else { 0.0 }
+		if dt_seg > 0.0 {
+			cur = advance_periodic_clock(cur, dt_seg)
+			cur_t_ago = next_t_ago
+		}
+		let next_cap = if next_base.max_stacks == 0u32 { 1u32 } else { next_base.max_stacks }
+		let next_st = if next_base.stacks == 0u32 { 1u32 } else { next_base.stacks }
+		let fresh_st = if next_base.stack_policy == gas.STACK_ADD_STACK && next_st > next_cap { next_cap } else { next_st }
+		if entry_alive_now(cur) {
+			cur = merge_two_grouped(cur, next_base, true)
+		} else {
+			cur = next_base
+			cur.stacks = fresh_st
+			cur.max_stacks = next_cap
+		}
+		cur_t_ago = next_t_ago
+	}
+
+	let cut_t_ago = if cut_t_ago_in.is_finite() && cut_t_ago_in > 0.0 {
+		if cut_t_ago_in < cur_t_ago { cut_t_ago_in } else { cur_t_ago }
+	} else {
+		0.0
+	}
+	let dt_to_cut = if cur_t_ago > cut_t_ago { cur_t_ago - cut_t_ago } else { 0.0 }
+	if dt_to_cut > 0.0 {
+		cur = advance_periodic_clock(cur, dt_to_cut)
+		cur_t_ago = cut_t_ago
+	}
+	let ck_acc = cur.period_accum_s
+	let ck_el = cur.elapsed_s
+	let ck_fired = cur.pulses_fired
+
+	if cur_t_ago > 0.0 {
+		cur = advance_periodic_clock(cur, cur_t_ago)
+	}
+
+	let last_raw = effects[idxs[r - 1u64]]
+	let last_age = if last_raw.age_s.is_finite() && last_raw.age_s > 0.0 { last_raw.age_s } else { 0.0 }
+	cur.remaining_s = last_raw.remaining_s
+	cur.rem_f64 = last_raw.rem_f64
+	cur.age_s = last_raw.age_s
+	cur.rem_initialized = last_raw.rem_initialized
+	cur.expired = last_raw.expired
+	cur.base_period_accum_s = ck_acc
+	cur.base_elapsed_s = ck_el
+	cur.base_pulses_fired = ck_fired
+	cur.base_age_s = if last_age > cut_t_ago { last_age - cut_t_ago } else { 0.0 }
+	cur.base_clock_init = true
+
+	if require_alive_now && cur.expired {
+		return .None
+	}
+	.Some(cur)
+}
+
 priv fn fold_group_by_indices(
 	effects: Vec<gas.ActiveEffect>,
 	idxs: Vec<u64>,
 	require_alive_now: bool,
 ) -> Option<gas.ActiveEffect> {
-	if idxs.is_empty() {
-		return .None
-	}
-	let cur_opt: Option<gas.ActiveEffect> = .None
-	for i in 0u64..idxs.len() {
-		let next = effects[idxs[i]]
-		let cap = if next.max_stacks == 0u32 { 1u32 } else { next.max_stacks }
-		let next_st = if next.stacks == 0u32 { 1u32 } else { next.stacks }
-		let fresh_st = if next.stack_policy == gas.STACK_ADD_STACK && next_st > cap { cap } else { next_st }
-		match cur_opt {
-			.None => {
-				let init = next
-				init.stacks = fresh_st
-				init.max_stacks = cap
-				cur_opt = .Some(init)
-			}
-			.Some(prev) => {
-				if entry_alive_at_next(prev, next) {
-					let unstepped = next.age_s == 0.0 && next.elapsed_s == 0.0 && next.pulses_fired == 0u64
-					cur_opt = .Some(merge_two_grouped(prev, next, unstepped))
-				} else {
-					let init = next
-					init.stacks = fresh_st
-					init.max_stacks = cap
-					cur_opt = .Some(init)
-				}
-			}
-		}
-	}
-	let .Some(final_ef) = cur_opt else { return .None }
-	if require_alive_now && final_ef.expired {
-		return .None
-	}
-	.Some(final_ef)
+	fold_group_with_checkpoint(effects, idxs, 0.0, require_alive_now)
 }
 
 priv fn collapse_and_prune_effects(mut effects: Vec<gas.ActiveEffect>) {
@@ -843,7 +1022,14 @@ priv fn collapse_and_prune_effects(mut effects: Vec<gas.ActiveEffect>) {
 			for k in 0u64..prefix_len {
 				prefix_idxs.push(group_idxs[k])
 			}
-			if fold_group_by_indices(effects, prefix_idxs, false) is .Some(merged_conf) {
+			let cut_t_ago = 0.0
+			for k in prefix_len..group_idxs.len() {
+				let later_age = effects[group_idxs[k]].age_s
+				if later_age.is_finite() && later_age > cut_t_ago {
+					cut_t_ago = later_age
+				}
+			}
+			if fold_group_with_checkpoint(effects, prefix_idxs, cut_t_ago, false) is .Some(merged_conf) {
 				if !merged_conf.expired {
 					out.push(merged_conf)
 				} else {
@@ -963,6 +1149,11 @@ pub fn gas.apply_effect(mut effects: Vec<gas.ActiveEffect>, ef: gas.ActiveEffect
 		age_s: 0.0,
 		rem_initialized: true,
 		expired: false,
+		base_period_accum_s: ef.period_accum_s,
+		base_elapsed_s: ef.elapsed_s,
+		base_pulses_fired: ef.pulses_fired,
+		base_age_s: 0.0,
+		base_clock_init: true,
 	}
 	effects.push(entry)
 	if !is_grouped_effect(entry) {
@@ -1382,73 +1573,29 @@ priv struct gas.PulseEvent {
 }
 
 priv fn advance_entry_timer(ef: gas.ActiveEffect, dt: f32) -> gas.ActiveEffect {
-	let finite_rem = ef.remaining_s >= 0.0f32 && ef.remaining_s.is_finite()
-	let rem64 = resolve_rem64(ef)
 	let dt64 = if dt.is_finite() && dt > 0.0f32 { dt.to_f64() } else { 0.0 }
-	let next_rem64 = if ef.remaining_s < 0.0f32 {
-		-1.0
-	} else if finite_rem {
-		rem64 - dt64
-	} else {
-		0.0
-	}
-	let keep = ef.remaining_s < 0.0f32 || (finite_rem && next_rem64 > 1.0e-9)
-	let next_rem32 = if ef.remaining_s < 0.0f32 {
-		ef.remaining_s
-	} else if next_rem64 > 0.0 {
-		next_rem64.to_f32()
-	} else {
-		0.0f32
-	}
 	let prev_age = if ef.age_s.is_finite() && ef.age_s > 0.0 { ef.age_s } else { 0.0 }
-	let next_age = prev_age + dt64
-	let out = ef
-	out.remaining_s = next_rem32
-	out.rem_f64 = next_rem64
-	out.age_s = next_age
-	out.rem_initialized = true
-	out.expired = !keep
-	out
-}
-
-priv fn sync_entry_periodic_state(
-	prev_ef: gas.ActiveEffect,
-	advanced_ef: gas.ActiveEffect,
-	stepped_eff_opt: Option<gas.ActiveEffect>,
-	eff_dt64: f64,
-	dt64: f64,
-) -> gas.ActiveEffect {
-	if !prev_ef.period_s.is_finite() || prev_ef.period_s <= 0.0f32 {
-		return advanced_ef
+	let seeded = ef
+	if !seeded.base_clock_init {
+		seeded.base_period_accum_s = seeded.period_accum_s
+		seeded.base_elapsed_s = seeded.elapsed_s
+		seeded.base_pulses_fired = seeded.pulses_fired
+		seeded.base_age_s = prev_age
+		seeded.base_clock_init = true
 	}
-	let out = advanced_ef
-	if stepped_eff_opt is .Some(stepped_eff) {
-		let (p_acc, p_el, p_fired) = rebase_period_state(stepped_eff, prev_ef.period_s)
-		out.period_accum_s = p_acc
-		out.elapsed_s = p_el
-		out.pulses_fired = p_fired
+	let out = if dt64 > 0.0 {
+		advance_periodic_clock(seeded, dt64)
+	} else {
+		let finite_rem = seeded.remaining_s >= 0.0f32 && seeded.remaining_s.is_finite()
+		let rem64 = resolve_rem64(seeded)
+		let keep = seeded.remaining_s < 0.0f32 || (finite_rem && rem64 > 1.0e-9)
+		let o = seeded
+		o.rem_f64 = rem64
+		o.rem_initialized = true
+		o.expired = !keep
+		o
 	}
-	let tail_dt = dt64 - eff_dt64
-	if tail_dt > 0.0 && !prev_ef.expired {
-		let entry_eff_dt = effective_step_dt64(prev_ef, dt64)
-		let extra_dt = entry_eff_dt - eff_dt64
-		if extra_dt > 0.0 {
-			let cur_el = if out.elapsed_s.is_finite() && out.elapsed_s > 0.0 {
-				out.elapsed_s
-			} else if out.pulses_fired == 0u64 && out.period_accum_s.is_finite() && out.period_accum_s > 0.0f32 {
-				out.period_accum_s.to_f64()
-			} else {
-				0.0
-			}
-			let next_el = cur_el + extra_dt
-			if next_el.is_finite() {
-				let p64 = effective_period_f64(prev_ef.period_s)
-				let rem_acc = next_el - (out.pulses_fired.to_f64() * p64)
-				out.elapsed_s = next_el
-				out.period_accum_s = if rem_acc > 0.0 && rem_acc.is_finite() { rem_acc.to_f32() } else { 0.0f32 }
-			}
-		}
-	}
+	out.age_s = prev_age + dt64
 	out
 }
 
@@ -1507,46 +1654,16 @@ priv fn step_active_effects(
 		sort_effect_indices_by_seq(effects, mut group_idxs)
 		let m = group_idxs.len()
 		let eff_before = fold_group_by_indices(effects, group_idxs, true)
-		let last_k = m - 1u64
-		let handled_last = false
 		if eff_before is .Some(eff) {
 			if eff.period_s.is_finite() && eff.period_s > 0.0f32 {
-				let eff_dt64 = effective_step_dt64(eff, dt64)
-				let (pulses, accum, next_el, next_fired, next_rem64, next_rem32, keep) = step_periodic_effect(eff, safe_dt)
+				let (pulses, _, _, _, _, _, _) = step_periodic_effect(eff, safe_dt)
 				if pulses > 0u32 {
 					pulses_out.push(gas.PulseEvent { effect: eff, count: pulses })
 				}
-				let stepped_eff = eff
-				stepped_eff.period_accum_s = accum
-				stepped_eff.elapsed_s = next_el
-				stepped_eff.pulses_fired = next_fired
-				for k in 0u64..last_k {
-					let prev_ef = effects[group_idxs[k]]
-					let adv = advance_entry_timer(prev_ef, safe_dt)
-					next_list.push(sync_entry_periodic_state(prev_ef, adv, .Some(stepped_eff), eff_dt64, dt64))
-				}
-				let last_ef = effects[group_idxs[last_k]]
-				let prev_age = if last_ef.age_s.is_finite() && last_ef.age_s > 0.0 { last_ef.age_s } else { 0.0 }
-				let updated = last_ef
-				updated.remaining_s = next_rem32
-				updated.instant = false
-				updated.period_accum_s = accum
-				updated.elapsed_s = next_el
-				updated.pulses_fired = next_fired
-				updated.rem_f64 = next_rem64
-				updated.age_s = prev_age + dt64
-				updated.rem_initialized = true
-				updated.expired = !keep
-				next_list.push(updated)
-				handled_last = true
 			}
 		}
-		if !handled_last {
-			for k in 0u64..m {
-				let prev_ef = effects[group_idxs[k]]
-				let adv = advance_entry_timer(prev_ef, safe_dt)
-				next_list.push(sync_entry_periodic_state(prev_ef, adv, .None, 0.0, dt64))
-			}
+		for k in 0u64..m {
+			next_list.push(advance_entry_timer(effects[group_idxs[k]], safe_dt))
 		}
 	}
 	effects = move next_list
