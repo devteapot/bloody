@@ -452,6 +452,8 @@ priv fn flac_decode_subframe(
 	.Some(samples)
 }
 
+priv const FLAC_MAX_TOTAL_SAMPLES: u64 = 67108864u64
+
 /// Decodes a FLAC lossless audio stream (`STREAMINFO`, `CONSTANT`, `VERBATIM`, `FIXED`, `LPC`,
 /// Rice/Rice2 residuals, and stereo decorrelation) into normalized `f32` `assets.AudioClipData`.
 pub fn assets.decode_flac_pcm(bytes: [u8]) -> Option<assets.AudioClipData> {
@@ -513,6 +515,10 @@ pub fn assets.decode_flac_pcm(bytes: [u8]) -> Option<assets.AudioClipData> {
 	if !has_streaminfo || si_sample_rate == 0u32 || si_channels == 0u16 || si_bps < 4u32 || si_bps > 24u32 {
 		return .None
 	}
+	let max_frames = FLAC_MAX_TOTAL_SAMPLES / si_channels.to_u64()
+	if si_total_samples > 0u64 && si_total_samples > max_frames {
+		return .None
+	}
 
 	let avail_audio_bytes = bytes.len() - pos
 	let raw_est = if si_total_samples > 0u64 && si_total_samples <= 16777216u64 {
@@ -523,6 +529,7 @@ pub fn assets.decode_flac_pcm(bytes: [u8]) -> Option<assets.AudioClipData> {
 	let cap_bound = avail_audio_bytes * 16u64
 	let cap_est = if raw_est < cap_bound { raw_est } else { cap_bound }
 	let out_samples = Vec.with_capacity<f32>(cap_est)
+	let decoded_frames: u64 = 0u64
 	let r = FlacBitReader { byte_pos: pos, bit_pos: 0u32 }
 
 	while r.byte_pos < bytes.len() {
@@ -659,6 +666,12 @@ pub fn assets.decode_flac_pcm(bytes: [u8]) -> Option<assets.AudioClipData> {
 		if flac_crc8(bytes, frame_start, header_end) != hdr_crc_u64.to_u8() {
 			return .None
 		}
+		if block_size > max_frames - decoded_frames {
+			return .None
+		}
+		if si_total_samples > 0u64 && block_size > si_total_samples - decoded_frames {
+			return .None
+		}
 
 		let ch_data: Vec<Vec<i64>> = Vec.with_capacity<Vec<i64>>(frame_channels)
 		for c in 0..frame_channels {
@@ -681,20 +694,36 @@ pub fn assets.decode_flac_pcm(bytes: [u8]) -> Option<assets.AudioClipData> {
 			return .None
 		}
 
+		let frame_half = (1u64 << (frame_bps - 1u32).to_u64()).to_i64()
+		let frame_min = -frame_half
+		let frame_max = frame_half - 1i64
 		if ch_assign == 8u64 {
 			for i in 0..block_size {
-				ch_data[1][i] = ch_data[0][i] - ch_data[1][i]
+				let right = ch_data[0][i] - ch_data[1][i]
+				if right < frame_min || right > frame_max {
+					return .None
+				}
+				ch_data[1][i] = right
 			}
 		} else if ch_assign == 9u64 {
 			for i in 0..block_size {
-				ch_data[0][i] = ch_data[0][i] + ch_data[1][i]
+				let left = ch_data[0][i] + ch_data[1][i]
+				if left < frame_min || left > frame_max {
+					return .None
+				}
+				ch_data[0][i] = left
 			}
 		} else if ch_assign == 10u64 {
 			for i in 0..block_size {
 				let side = ch_data[1][i]
 				let mid = (ch_data[0][i] << 1i64) | (side & 1i64)
-				ch_data[0][i] = aud_sar_i64(mid + side, 1u32)
-				ch_data[1][i] = aud_sar_i64(mid - side, 1u32)
+				let left = aud_sar_i64(mid + side, 1u32)
+				let right = aud_sar_i64(mid - side, 1u32)
+				if left < frame_min || left > frame_max || right < frame_min || right > frame_max {
+					return .None
+				}
+				ch_data[0][i] = left
+				ch_data[1][i] = right
 			}
 		}
 
@@ -704,9 +733,13 @@ pub fn assets.decode_flac_pcm(bytes: [u8]) -> Option<assets.AudioClipData> {
 				out_samples.push(ch_data[c][i].to_f32() / scale)
 			}
 		}
+		decoded_frames += block_size
 	}
 
 	if out_samples.is_empty() {
+		return .None
+	}
+	if si_total_samples > 0u64 && decoded_frames != si_total_samples {
 		return .None
 	}
 	.Some(assets.AudioClipData {
@@ -760,6 +793,7 @@ priv fn flac_bw_flush_zero(mut bw: FlacBitWriter) {
 }
 
 priv fn flac_write_streaminfo(mut bw: FlacBitWriter, sample_rate: u32, channels: u16, block_size: u16, total_samples: u64) {
+	let si_blk = if block_size < 16u16 { 16u16 } else { block_size }
 	bw.out.push(102u8)
 	bw.out.push(76u8)
 	bw.out.push(97u8)
@@ -768,8 +802,8 @@ priv fn flac_write_streaminfo(mut bw: FlacBitWriter, sample_rate: u32, channels:
 	bw.out.push(0u8)
 	bw.out.push(0u8)
 	bw.out.push(34u8)
-	flac_bw_write_bits(mut bw, block_size.to_u64(), 16u32)
-	flac_bw_write_bits(mut bw, block_size.to_u64(), 16u32)
+	flac_bw_write_bits(mut bw, si_blk.to_u64(), 16u32)
+	flac_bw_write_bits(mut bw, si_blk.to_u64(), 16u32)
 	flac_bw_write_bits(mut bw, 0u64, 24u32)
 	flac_bw_write_bits(mut bw, 0u64, 24u32)
 	flac_bw_write_bits(mut bw, sample_rate.to_u64(), 20u32)
@@ -1053,65 +1087,51 @@ pub struct assets.OpusHeader {
 	pub channel_mapping_family: u8
 }
 
-/// Computes the standard Ogg CRC-32 (non-reflected, polynomial `0x04C11DB7`, init 0, final XOR 0).
-pub fn assets.ogg_crc32(data: [u8]) -> u32 {
-	let crc: u32 = 0u32
-	for i in 0..data.len() {
-		crc = crc ^ (data[i].to_u32() << 24u32)
+priv fn ogg_crc32_table() -> Vec<u32> {
+	let tbl = Vec.with_capacity<u32>(256u64)
+	for i in 0..256u32 {
+		let r = i << 24u32
 		for _ in 0..8u32 {
-			if (crc & 0x80000000u32) != 0u32 {
-				crc = (crc << 1u32) ^ 0x04C11DB7u32
+			if (r & 0x80000000u32) != 0u32 {
+				r = (r << 1u32) ^ 0x04C11DB7u32
 			} else {
-				crc = crc << 1u32
+				r = r << 1u32
 			}
 		}
+		tbl.push(r)
+	}
+	tbl
+}
+
+/// Computes the standard Ogg CRC-32 (non-reflected, polynomial `0x04C11DB7`, init 0, final XOR 0).
+pub fn assets.ogg_crc32(data: [u8]) -> u32 {
+	let tbl = ogg_crc32_table()
+	let crc: u32 = 0u32
+	for i in 0..data.len() {
+		let idx = ((crc >> 24u32) ^ data[i].to_u32()) & 0xFFu32
+		crc = (crc << 8u32) ^ tbl[idx.to_u64()]
 	}
 	crc
 }
 
-priv fn ogg_page_crc_verify(bytes: [u8], page_start: u64, page_len: u64, expected: u32) -> bool {
+priv fn ogg_page_crc_verify(bytes: [u8], page_start: u64, page_len: u64, expected: u32, tbl: Vec<u32>) -> bool {
 	let crc: u32 = 0u32
 	for i in 0..page_len {
 		let b: u8 = if i >= 22u64 && i < 26u64 { 0u8 } else { bytes[page_start + i] }
-		crc = crc ^ (b.to_u32() << 24u32)
-		for _ in 0..8u32 {
-			if (crc & 0x80000000u32) != 0u32 {
-				crc = (crc << 1u32) ^ 0x04C11DB7u32
-			} else {
-				crc = crc << 1u32
-			}
-		}
+		let idx = ((crc >> 24u32) ^ b.to_u32()) & 0xFFu32
+		crc = (crc << 8u32) ^ tbl[idx.to_u64()]
 	}
 	crc == expected
-}
-
-priv fn ogg_has_valid_page_within(bytes: [u8], start: u64, limit: u64) -> bool {
-	let p = start
-	while p < limit && p + 27u64 <= bytes.len() {
-		if bytes[p] == 79u8 && bytes[p + 1u64] == 103u8 && bytes[p + 2u64] == 103u8 && bytes[p + 3u64] == 83u8 && bytes[p + 4u64] == 0u8 {
-			let nsegs = bytes[p + 26u64].to_u64()
-			if p + 27u64 + nsegs <= bytes.len() {
-				let plen: u64 = 0u64
-				for i in 0..nsegs {
-					plen += bytes[p + 27u64 + i].to_u64()
-				}
-				let tlen = 27u64 + nsegs + plen
-				if p + tlen <= bytes.len() {
-					let crc = aud_read_u32_le(bytes, p + 22u64)
-					if ogg_page_crc_verify(bytes, p, tlen, crc) {
-						return true
-					}
-				}
-			}
-		}
-		p += 1u64
-	}
-	false
 }
 
 /// Parses all valid `"OggS"` pages from a byte buffer, checking each page's CRC-32.
 pub fn assets.parse_ogg_pages(bytes: [u8]) -> Vec<assets.OggPage> {
 	let pages: Vec<assets.OggPage> = []
+	let crc_tbl = ogg_crc32_table()
+	let scanned_from: u64 = 0u64
+	let scanned_to: u64 = 0u64
+	let has_valid = false
+	let valid_pos: u64 = 0u64
 	let pos: u64 = 0u64
 	while pos + 27u64 <= bytes.len() {
 		if bytes[pos] != 79u8 || bytes[pos + 1u64] != 103u8 || bytes[pos + 2u64] != 103u8 || bytes[pos + 3u64] != 83u8 {
@@ -1145,10 +1165,56 @@ pub fn assets.parse_ogg_pages(bytes: [u8]) -> Vec<assets.OggPage> {
 			pos += 1u64
 			continue
 		}
-		let crc_ok = ogg_page_crc_verify(bytes, pos, total_len, crc)
-		if !crc_ok && ogg_has_valid_page_within(bytes, pos + 1u64, pos + total_len) {
-			pos += 1u64
-			continue
+		let crc_ok = if pos >= scanned_from && pos < scanned_to {
+			has_valid && valid_pos == pos
+		} else {
+			ogg_page_crc_verify(bytes, pos, total_len, crc, crc_tbl)
+		}
+		if !crc_ok {
+			let start = pos + 1u64
+			let limit = pos + total_len
+			let found_valid = false
+			if has_valid && valid_pos >= start {
+				found_valid = valid_pos < limit
+			} else {
+				if start > scanned_to {
+					scanned_from = start
+					scanned_to = start
+					has_valid = false
+				}
+				let p = if scanned_to > start { scanned_to } else { start }
+				while p < limit && p + 27u64 <= bytes.len() {
+					let is_ok = false
+					if bytes[p] == 79u8 && bytes[p + 1u64] == 103u8 && bytes[p + 2u64] == 103u8 && bytes[p + 3u64] == 83u8 && bytes[p + 4u64] == 0u8 {
+						let nsegs = bytes[p + 26u64].to_u64()
+						if p + 27u64 + nsegs <= bytes.len() {
+							let plen: u64 = 0u64
+							for i in 0..nsegs {
+								plen += bytes[p + 27u64 + i].to_u64()
+							}
+							let tlen = 27u64 + nsegs + plen
+							if p + tlen <= bytes.len() {
+								let pcrc = aud_read_u32_le(bytes, p + 22u64)
+								if ogg_page_crc_verify(bytes, p, tlen, pcrc, crc_tbl) {
+									is_ok = true
+								}
+							}
+						}
+					}
+					scanned_to = p + 1u64
+					if is_ok {
+						has_valid = true
+						valid_pos = p
+						found_valid = true
+						break
+					}
+					p += 1u64
+				}
+			}
+			if found_valid {
+				pos += 1u64
+				continue
+			}
 		}
 		let payload = Vec.with_capacity<u8>(payload_len)
 		let pstart = pos + 27u64 + num_segs
@@ -1562,14 +1628,14 @@ pub fn assets.parse_mp3_frames(bytes: [u8]) -> Vec<assets.Mp3FrameInfo> {
 }
 
 pub fn assets.mp3_duration_seconds(frames: [assets.Mp3FrameInfo]) -> f32 {
-	let total = 0.0f32
+	let total = 0.0
 	for i in 0..frames.len() {
 		let f = frames[i]
 		if f.sample_rate > 0u32 {
-			total = total + (f.samples_per_frame.to_f32() / f.sample_rate.to_f32())
+			total = total + (f.samples_per_frame.to_f64() / f.sample_rate.to_f64())
 		}
 	}
-	total
+	total.to_f32()
 }
 
 priv const QOA_MAGIC: u32 = 0x716F6166u32
