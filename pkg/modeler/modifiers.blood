@@ -363,7 +363,8 @@ pub fn modeler.apply_solidify(em: modeler.EditableMesh, thickness: f32) -> model
 	}
 	let inner_base = vcount.to_u32()
 	for i in 0u64..vcount {
-		let n = if vnorm[i].len_sq() > 1.0e-12f32 { vnorm[i].normalize() } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+		let nu = vnorm[i].unit()
+		let n = if nu.len_sq() > 0.5f32 { nu } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
 		let _ = out.add_vertex(em.positions[i].sub(n.scale(thickness)))
 	}
 
@@ -426,10 +427,238 @@ pub fn modeler.apply_taper(em: modeler.EditableMesh, axis: str, factor: f32) -> 
 	out
 }
 
+priv fn is_convex_quad(positions: Vec<spatial.Vec3>, f: Vec<u32>) -> bool {
+	let (fnorm, farea) = compute_face_normal_area(positions, f)
+	if farea <= 1.0e-20f32 {
+		return false
+	}
+	for k in 0u64..4u64 {
+		let p_prev = positions[f[(k + 3u64) % 4u64].to_u64()]
+		let p_curr = positions[f[k].to_u64()]
+		let p_next = positions[f[(k + 1u64) % 4u64].to_u64()]
+		let e0 = p_curr.sub(p_prev)
+		let e1 = p_next.sub(p_curr)
+		if e0.cross(e1).dot(fnorm) <= 0.0f32 {
+			return false
+		}
+	}
+	true
+}
+
+priv fn get_plane_cut_vertex(
+	mut out: modeler.EditableMesh,
+	mut edge_cuts: Map<SubdivEdgeKey, u32>,
+	axis: str,
+	cut: f32,
+	u: u32,
+	v: u32,
+) -> u32 {
+	let ek = make_subdiv_edge(u, v)
+	if edge_cuts.lookup(ek) is .Some(existing) {
+		return existing
+	}
+	let pa = out.positions[ek.a.to_u64()]
+	let pb = out.positions[ek.b.to_u64()]
+	let ca = axis_coord(pa, axis)
+	let cb = axis_coord(pb, axis)
+	let denom = cb - ca
+	let t = if std.f32.abs(denom) > 1.0e-20f32 {
+		std.f32.clamp((cut - ca) / denom, 0.0f32, 1.0f32)
+	} else {
+		0.5f32
+	}
+	let p = set_axis_coord(pa.add(pb.sub(pa).scale(t)), axis, cut)
+	let w = out.add_vertex(p)
+	let _ = edge_cuts.insert(ek, w)
+	w
+}
+
+priv fn emit_plane_split_poly(
+	mut out: modeler.EditableMesh,
+	mut edge_cuts: Map<SubdivEdgeKey, u32>,
+	sides: Vec<i32>,
+	poly: Vec<u32>,
+	smooth: bool,
+	mat_slot: u32,
+	axis: str,
+	cut: f32,
+) {
+	let n = poly.len()
+	let has_neg = false
+	let has_pos = false
+	for k in 0u64..n {
+		let s = sides[poly[k].to_u64()]
+		if s < 0i32 { has_neg = true }
+		if s > 0i32 { has_pos = true }
+	}
+	if !has_neg || !has_pos {
+		out.add_face(poly.clone(), smooth, mat_slot)
+		return ()
+	}
+	let neg: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+	let pos: Vec<u32> = Vec.with_capacity<u32>(n + 1u64)
+	for k in 0u64..n {
+		let u = poly[k]
+		let v = poly[(k + 1u64) % n]
+		let su = sides[u.to_u64()]
+		let sv = sides[v.to_u64()]
+		if su <= 0i32 {
+			neg.push(u)
+		}
+		if su >= 0i32 {
+			pos.push(u)
+		}
+		if (su < 0i32 && sv > 0i32) || (su > 0i32 && sv < 0i32) {
+			let w = get_plane_cut_vertex(mut out, mut edge_cuts, axis, cut, u, v)
+			neg.push(w)
+			pos.push(w)
+		}
+	}
+	if neg.len() >= 3u64 {
+		out.add_face(move neg, smooth, mat_slot)
+	}
+	if pos.len() >= 3u64 {
+		out.add_face(move pos, smooth, mat_slot)
+	}
+}
+
+priv fn slice_mesh_plane(em: modeler.EditableMesh, axis: str, cut: f32, eps: f32) -> (modeler.EditableMesh, bool) {
+	let vcount = em.positions.len()
+	let sides: Vec<i32> = Vec.with_capacity<i32>(vcount)
+	for i in 0u64..vcount {
+		let d = axis_coord(em.positions[i], axis) - cut
+		if d < -eps {
+			sides.push(-1i32)
+		} else if d > eps {
+			sides.push(1i32)
+		} else {
+			sides.push(0i32)
+		}
+	}
+
+	let any_cross = false
+	for fi in 0u64..em.faces.len() {
+		let f = em.faces[fi]
+		let has_neg = false
+		let has_pos = false
+		for k in 0u64..f.len() {
+			let s = sides[f[k].to_u64()]
+			if s < 0i32 { has_neg = true }
+			if s > 0i32 { has_pos = true }
+		}
+		if has_neg && has_pos {
+			any_cross = true
+			break
+		}
+	}
+	if !any_cross {
+		return (em.clone(), false)
+	}
+
+	let out = modeler.EditableMesh.new()
+	out.mat_names = em.mat_names.clone()
+	out.angle_normals = em.angle_normals
+	for i in 0u64..vcount {
+		let _ = out.add_vertex(em.positions[i])
+	}
+	let edge_cuts = Map.new<SubdivEdgeKey, u32>()
+
+	for fi in 0u64..em.faces.len() {
+		let f = em.faces[fi]
+		let sm = if fi < em.face_smooth.len() { em.face_smooth[fi] } else { true }
+		let mat_slot = if fi < em.face_mats.len() { em.face_mats[fi] } else { 0u32 }
+		let has_neg = false
+		let has_pos = false
+		let has_zero = false
+		for k in 0u64..f.len() {
+			let s = sides[f[k].to_u64()]
+			if s < 0i32 { has_neg = true }
+			else if s > 0i32 { has_pos = true }
+			else { has_zero = true }
+		}
+		if !has_neg || !has_pos {
+			out.add_face(f.clone(), sm, mat_slot)
+			continue
+		}
+		if f.len() == 3u64 {
+			emit_plane_split_poly(mut out, mut edge_cuts, sides, f.clone(), sm, mat_slot, axis, cut)
+		} else if f.len() == 4u64 && !has_zero && is_convex_quad(em.positions, f) {
+			let s0 = sides[f[0u64].to_u64()]
+			let s1 = sides[f[1u64].to_u64()]
+			let s2 = sides[f[2u64].to_u64()]
+			let s3 = sides[f[3u64].to_u64()]
+			let crossings: u32 = (if s0 != s1 { 1u32 } else { 0u32 })
+				+ (if s1 != s2 { 1u32 } else { 0u32 })
+				+ (if s2 != s3 { 1u32 } else { 0u32 })
+				+ (if s3 != s0 { 1u32 } else { 0u32 })
+			if crossings == 2u32 {
+				emit_plane_split_poly(mut out, mut edge_cuts, sides, f.clone(), sm, mat_slot, axis, cut)
+			} else {
+				let (fnorm, _) = compute_face_normal_area(em.positions, f)
+				let tris = triangulate_face_corners(em.positions, f, fnorm)
+				for ti in 0u64..tris.len() {
+					let (c0, c1, c2) = tris[ti]
+					emit_plane_split_poly(mut out, mut edge_cuts, sides, [f[c0], f[c1], f[c2]], sm, mat_slot, axis, cut)
+				}
+			}
+		} else {
+			let (fnorm, _) = compute_face_normal_area(em.positions, f)
+			let tris = triangulate_face_corners(em.positions, f, fnorm)
+			for ti in 0u64..tris.len() {
+				let (c0, c1, c2) = tris[ti]
+				emit_plane_split_poly(mut out, mut edge_cuts, sides, [f[c0], f[c1], f[c2]], sm, mat_slot, axis, cut)
+			}
+		}
+	}
+	(out, true)
+}
+
+priv fn ensure_axial_slices(em: modeler.EditableMesh, axis: str, lo: f32, hi: f32, angle_deg: f32) -> modeler.EditableMesh {
+	let span = hi - lo
+	if span <= 1.0e-6f32 || em.faces.is_empty() {
+		return em.clone()
+	}
+	let angle_slices = std.f32.ceil(std.f32.abs(angle_deg) / 15.0f32).to_u32()
+	let target_slices = if angle_slices > 8u32 { angle_slices } else { 8u32 }
+	let max_face_span = 0.0f32
+	for fi in 0u64..em.faces.len() {
+		let f = em.faces[fi]
+		if f.len() < 2u64 { continue }
+		let f_lo = axis_coord(em.positions[f[0u64].to_u64()], axis)
+		let f_hi = f_lo
+		for k in 1u64..f.len() {
+			let c = axis_coord(em.positions[f[k].to_u64()], axis)
+			if c < f_lo { f_lo = c }
+			if c > f_hi { f_hi = c }
+		}
+		if f_hi - f_lo > max_face_span {
+			max_face_span = f_hi - f_lo
+		}
+	}
+	let step = span / target_slices.to_f32()
+	if max_face_span <= step * 1.25f32 {
+		return em.clone()
+	}
+	let eps = span * 1.0e-5f32
+	let cur = em.clone()
+	let changed = false
+	for k in 1u32..target_slices {
+		let cut = lo + step * k.to_f32()
+		let (next, did_slice) = slice_mesh_plane(cur, axis, cut, eps)
+		cur = next
+		if did_slice {
+			changed = true
+		}
+	}
+	if changed {
+		cur.vertex_t.clear()
+	}
+	cur
+}
+
 pub fn modeler.apply_bend(em: modeler.EditableMesh, axis: str, bend_axis: str, angle_deg: f32) -> modeler.EditableMesh {
-	let out = em.clone()
-	if out.positions.is_empty() || std.f32.abs(angle_deg) <= 0.001f32 {
-		return out
+	if em.positions.is_empty() || std.f32.abs(angle_deg) <= 0.001f32 {
+		return em.clone()
 	}
 	let axis_c = canonical_axis(axis)
 	let bend_c = canonical_axis(bend_axis)
@@ -438,17 +667,18 @@ pub fn modeler.apply_bend(em: modeler.EditableMesh, axis: str, bend_axis: str, a
 	} else {
 		bend_c
 	}
-	let lo = axis_coord(out.positions[0u64], axis)
+	let lo = axis_coord(em.positions[0u64], axis)
 	let hi = lo
-	for i in 1u64..out.positions.len() {
-		let c = axis_coord(out.positions[i], axis)
+	for i in 1u64..em.positions.len() {
+		let c = axis_coord(em.positions[i], axis)
 		if c < lo { lo = c }
 		if c > hi { hi = c }
 	}
 	let span = hi - lo
 	if span <= 0.000001f32 {
-		return out
+		return em.clone()
 	}
+	let out = ensure_axial_slices(em, axis, lo, hi, angle_deg)
 	let mid = (lo + hi) * 0.5f32
 	let ang_rad = angle_deg * (std.f32.PI / 180.0f32)
 	let radius = span / ang_rad
@@ -467,21 +697,21 @@ pub fn modeler.apply_bend(em: modeler.EditableMesh, axis: str, bend_axis: str, a
 
 /// Twists `em` around `axis` linearly from `0` at min to `angle_deg` at max.
 pub fn modeler.apply_twist(em: modeler.EditableMesh, axis: str, angle_deg: f32) -> modeler.EditableMesh {
-	let out = em.clone()
-	if out.positions.is_empty() || std.f32.abs(angle_deg) <= 0.001f32 {
-		return out
+	if em.positions.is_empty() || std.f32.abs(angle_deg) <= 0.001f32 {
+		return em.clone()
 	}
-	let lo = axis_coord(out.positions[0u64], axis)
+	let lo = axis_coord(em.positions[0u64], axis)
 	let hi = lo
-	for i in 1u64..out.positions.len() {
-		let c = axis_coord(out.positions[i], axis)
+	for i in 1u64..em.positions.len() {
+		let c = axis_coord(em.positions[i], axis)
 		if c < lo { lo = c }
 		if c > hi { hi = c }
 	}
 	let span = hi - lo
 	if span <= 0.000001f32 {
-		return out
+		return em.clone()
 	}
+	let out = ensure_axial_slices(em, axis, lo, hi, angle_deg)
 	let ang_rad = angle_deg * (std.f32.PI / 180.0f32)
 	for p in mut out.positions {
 		let t = (axis_coord(p, axis) - lo) / span
