@@ -210,6 +210,12 @@ priv struct ui_layout.MeasuredSize {
 	pub h: f32
 }
 
+@derive(Copy)
+priv struct ui_layout.CachedHeight {
+	pub w: f32
+	pub h: f32
+}
+
 priv fn max_f32(a: f32, b: f32) -> f32 {
 	if a > b { a } else { b }
 }
@@ -436,31 +442,78 @@ priv fn measure_node(
 		}
 	} else {
 		let is_row = node.dir == ui_layout.FLEX_ROW
-		for i in 0..n_flow {
-			let kid = flow_kids[i]
-			let ks = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
-			let (ow, oh) = if nodes.get(kid) is .Some(kn) {
-				(
-					ks.w + sanitize_finite(kn.margin_l) + sanitize_finite(kn.margin_r),
-					ks.h + sanitize_finite(kn.margin_t) + sanitize_finite(kn.margin_b),
-				)
+		let has_explicit_w = node.width.is_finite() && node.width > 0.0f32
+		let has_max_w = node.max_w.is_finite() && node.max_w > 0.0f32
+		if is_row && node.flex_wrap && n_flow > 0u64 && (has_explicit_w || has_max_w) {
+			let box_w = if has_explicit_w {
+				clamp_size(node.width, node.min_w, node.max_w)
 			} else {
-				(ks.w, ks.h)
+				clamp_size(node.max_w, node.min_w, node.max_w)
 			}
-			if is_row {
-				content_w = content_w + ow
-				content_h = max_f32(content_h, oh)
-			} else {
-				content_w = max_f32(content_w, ow)
-				content_h = content_h + oh
+			let avail_w = max_f32(0.0f32, box_w - sanitize_finite(node.pad_l) - sanitize_finite(node.pad_r))
+			let line_start: u64 = 0u64
+			let acc_w = 0.0f32
+			let line_h = 0.0f32
+			let line_count: u64 = 0u64
+			for i in 0..n_flow {
+				let kid = flow_kids[i]
+				let ks = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+				let (ow, oh) = if nodes.get(kid) is .Some(kn) {
+					let exp_w = resolve_explicit_w(kn, avail_w)
+					let iw = clamp_size(if exp_w > 0.0f32 { exp_w } else { ks.w }, kn.min_w, kn.max_w)
+					(
+						iw + sanitize_finite(kn.margin_l) + sanitize_finite(kn.margin_r),
+						ks.h + sanitize_finite(kn.margin_t) + sanitize_finite(kn.margin_b),
+					)
+				} else {
+					(ks.w, ks.h)
+				}
+				let add_gap = if i > line_start { node_gap } else { 0.0f32 }
+				if i > line_start && acc_w + add_gap + ow > avail_w + 0.001f32 {
+					content_w = max_f32(content_w, acc_w)
+					content_h = content_h + line_h
+					line_count += 1u64
+					line_start = i
+					acc_w = ow
+					line_h = oh
+				} else {
+					acc_w = acc_w + add_gap + ow
+					line_h = max_f32(line_h, oh)
+				}
 			}
-		}
-		if n_flow > 1u64 {
-			let total_gap = node_gap * (n_flow - 1u64).to_f32()
-			if is_row {
-				content_w = content_w + total_gap
-			} else {
-				content_h = content_h + total_gap
+			content_w = max_f32(content_w, acc_w)
+			content_h = content_h + line_h
+			line_count += 1u64
+			if line_count > 1u64 {
+				content_h = content_h + node_gap * (line_count - 1u64).to_f32()
+			}
+		} else {
+			for i in 0..n_flow {
+				let kid = flow_kids[i]
+				let ks = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+				let (ow, oh) = if nodes.get(kid) is .Some(kn) {
+					(
+						ks.w + sanitize_finite(kn.margin_l) + sanitize_finite(kn.margin_r),
+						ks.h + sanitize_finite(kn.margin_t) + sanitize_finite(kn.margin_b),
+					)
+				} else {
+					(ks.w, ks.h)
+				}
+				if is_row {
+					content_w = content_w + ow
+					content_h = max_f32(content_h, oh)
+				} else {
+					content_w = max_f32(content_w, ow)
+					content_h = content_h + oh
+				}
+			}
+			if n_flow > 1u64 {
+				let total_gap = node_gap * (n_flow - 1u64).to_f32()
+				if is_row {
+					content_w = content_w + total_gap
+				} else {
+					content_h = content_h + total_gap
+				}
 			}
 		}
 	}
@@ -537,36 +590,351 @@ priv fn resolve_explicit_h(kn: ui_layout.UiNode, parent_inner_h: f32) -> f32 {
 	}
 }
 
-priv fn measure_wrapped_text_height_for_width(
-	node: ui_layout.UiNode,
+priv fn solve_flex_line_mains(
+	base_mains: Vec<f32>,
+	min_mains: Vec<f32>,
+	max_mains: Vec<f32>,
+	grows: Vec<f32>,
+	shrinks: Vec<f32>,
+	total_hypo: f32,
+	avail_no_gap_margin: f32,
+) -> Vec<f32> {
+	let l_count = base_mains.len()
+	let growing = total_hypo < avail_no_gap_margin
+
+	let final_mains: Vec<f32> = Vec.with_capacity<f32>(l_count)
+	let frozen: Vec<bool> = Vec.with_capacity<bool>(l_count)
+	let tentative: Vec<f32> = Vec.with_capacity<f32>(l_count)
+	let clamped_vals: Vec<f32> = Vec.with_capacity<f32>(l_count)
+	for k in 0..l_count {
+		let init_clamped = clamp_size(base_mains[k], min_mains[k], max_mains[k])
+		final_mains.push(init_clamped)
+		tentative.push(init_clamped)
+		clamped_vals.push(init_clamped)
+		let is_inflexible = if growing {
+			grows[k] <= 0.0f32
+		} else {
+			shrinks[k] <= 0.0f32 || base_mains[k] <= 0.0f32
+		}
+		frozen.push(is_inflexible)
+	}
+
+	for _ in 0..(l_count + 1u64) {
+		let unfrozen_count: u64 = 0u64
+		let frozen_sum = 0.0f32
+		let unfrozen_base_sum = 0.0f32
+		let sum_grow = 0.0f32
+		let sum_shrink_w = 0.0f32
+		for k in 0..l_count {
+			if frozen[k] {
+				frozen_sum = frozen_sum + final_mains[k]
+			} else {
+				unfrozen_count += 1u64
+				unfrozen_base_sum = unfrozen_base_sum + base_mains[k]
+				sum_grow = sum_grow + grows[k]
+				sum_shrink_w = sum_shrink_w + shrinks[k] * base_mains[k]
+			}
+		}
+		if unfrozen_count == 0u64 {
+			break
+		}
+		let rem_free = avail_no_gap_margin - frozen_sum - unfrozen_base_sum
+		let total_violation = 0.0f32
+		for k in 0..l_count {
+			if frozen[k] {
+				continue
+			}
+			let target_m = if growing {
+				if rem_free > 0.0f32 && sum_grow > 0.0f32 && sum_grow.is_finite() {
+					base_mains[k] + rem_free * (grows[k] / sum_grow)
+				} else {
+					base_mains[k]
+				}
+			} else {
+				if rem_free < 0.0f32 && sum_shrink_w > 0.0f32 && sum_shrink_w.is_finite() {
+					base_mains[k] + rem_free * ((shrinks[k] * base_mains[k]) / sum_shrink_w)
+				} else {
+					base_mains[k]
+				}
+			}
+			let c_m = clamp_size(target_m, min_mains[k], max_mains[k])
+			tentative[k] = target_m
+			clamped_vals[k] = c_m
+			total_violation = total_violation + (c_m - target_m)
+		}
+		let abs_viol = if total_violation < 0.0f32 { -total_violation } else { total_violation }
+		if abs_viol <= 0.0001f32 {
+			for k in 0..l_count {
+				if !frozen[k] {
+					final_mains[k] = clamped_vals[k]
+					frozen[k] = true
+				}
+			}
+			break
+		}
+		let froze_any = false
+		for k in 0..l_count {
+			if frozen[k] {
+				continue
+			}
+			if total_violation > 0.0f32 && clamped_vals[k] > tentative[k] + 0.0001f32 {
+				final_mains[k] = clamped_vals[k]
+				frozen[k] = true
+				froze_any = true
+			} else if total_violation < 0.0f32 && clamped_vals[k] < tentative[k] - 0.0001f32 {
+				final_mains[k] = clamped_vals[k]
+				frozen[k] = true
+				froze_any = true
+			}
+		}
+		if !froze_any {
+			for k in 0..l_count {
+				if !frozen[k] {
+					final_mains[k] = clamped_vals[k]
+					frozen[k] = true
+				}
+			}
+			break
+		}
+	}
+	final_mains
+}
+
+priv fn measure_height_for_width(
+	nodes: ui_layout.UiNode.Columns,
 	texts: ui_layout.UiTextTable,
 	font: render.FontAtlas,
+	use_text: bool,
+	children: ecs.Relation<ecs.ChildOf>,
+	measured: Map<ecs.Entity, ui_layout.MeasuredSize>,
 	e: ecs.Entity,
 	box_w: f32,
-	base_h: f32,
+	depth: u32,
+	mut visiting: Set<ecs.Entity>,
+	mut height_cache: Map<ecs.Entity, ui_layout.CachedHeight>,
 ) -> f32 {
+	let fallback_h = (measured.lookup(e) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }).h
+	let .Some(node) = nodes.get(e) else { return fallback_h }
+	if !node.visible {
+		return 0.0f32
+	}
 	if node.height.is_finite() && node.height > 0.0f32 {
-		return base_h
+		return clamp_size(node.height, node.min_h, node.max_h)
 	}
-	let .Some(txt) = texts.get(e) else { return base_h }
-	if !txt.wrap || txt.text.len() == 0u64 {
-		return base_h
+	let safe_w = sanitize_nonneg(box_w)
+	if height_cache.lookup(e) is .Some(cached) {
+		if cached.w == safe_w {
+			return cached.h
+		}
 	}
-	let fs = sanitize_nonneg(txt.font_size)
-	if fs <= 0.0f32 {
-		return base_h
+	if depth >= 64u32 || visiting.contains(e) {
+		return fallback_h
 	}
-	let lh = if txt.line_height.is_finite() && txt.line_height > 0.0f32 { txt.line_height } else { 1.25f32 }
-	let th = fs * lh
-	let pad_h = sanitize_finite(node.pad_l) + sanitize_finite(node.pad_r)
-	let avail_w = if box_w > pad_h { box_w - pad_h } else { box_w }
-	if !avail_w.is_finite() || avail_w <= 0.0f32 {
-		return base_h
+	let _ = visiting.insert(e)
+
+	let pad_l = sanitize_finite(node.pad_l)
+	let pad_r = sanitize_finite(node.pad_r)
+	let pad_t = sanitize_finite(node.pad_t)
+	let pad_b = sanitize_finite(node.pad_b)
+	let inner_w = max_f32(0.0f32, safe_w - pad_l - pad_r)
+	let node_gap = sanitize_finite(node.gap)
+
+	let kids = visible_children_of(nodes, children, e)
+	let flow_kids: Vec<ecs.Entity> = []
+	for i in 0..kids.len() {
+		let kid = kids[i]
+		if !visiting.contains(kid) {
+			if nodes.get(kid) is .Some(kn) {
+				if !kn.position_absolute {
+					flow_kids.push(kid)
+				}
+			}
+		}
 	}
-	let (line_count, _) = measure_wrapped_text_px(font, txt.text, avail_w, fs)
-	let lines = max_f32(1.0f32, line_count.to_f32())
-	let text_box_h = lines * th + sanitize_finite(node.pad_t) + sanitize_finite(node.pad_b)
-	clamp_size(max_f32(base_h, text_box_h), node.min_h, node.max_h)
+	let n_flow = flow_kids.len()
+	let content_h = 0.0f32
+
+	if n_flow > 0u64 && node.grid_cols > 0u32 {
+		let cols = node.grid_cols.to_u64()
+		let rows = if node.grid_rows > 0u32 {
+			node.grid_rows.to_u64()
+		} else {
+			(n_flow + cols - 1u64) / cols
+		}
+		let gap_x_total = if cols > 1u64 { node_gap * (cols - 1u64).to_f32() } else { 0.0f32 }
+		let cell_w = if cols > 0u64 { max_f32(0.0f32, (inner_w - gap_x_total) / cols.to_f32()) } else { 0.0f32 }
+		let max_cell_h = 0.0f32
+		for i in 0..n_flow {
+			let kid = flow_kids[i]
+			if nodes.get(kid) is .Some(kn) {
+				let ms = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+				let exp_w = resolve_explicit_w(kn, cell_w)
+				let kml = sanitize_finite(kn.margin_l)
+				let kmr = sanitize_finite(kn.margin_r)
+				let kmt = sanitize_finite(kn.margin_t)
+				let kmb = sanitize_finite(kn.margin_b)
+				let avail_cw = max_f32(0.0f32, cell_w - kml - kmr)
+				let raw_w = if exp_w > 0.0f32 {
+					exp_w
+				} else if node.align == ui_layout.ALIGN_STRETCH || ms.w <= 0.0f32 {
+					avail_cw
+				} else {
+					min_f32(ms.w, avail_cw)
+				}
+				let cw = clamp_size(raw_w, kn.min_w, kn.max_w)
+				let kh = if kn.height.is_finite() && kn.height > 0.0f32 {
+					clamp_size(kn.height, kn.min_h, kn.max_h)
+				} else {
+					measure_height_for_width(nodes, texts, font, use_text, children, measured, kid, cw, depth + 1u32, mut visiting, mut height_cache)
+				}
+				max_cell_h = max_f32(max_cell_h, kh + kmt + kmb)
+			}
+		}
+		if cols > 0u64 && rows > 0u64 {
+			content_h = max_cell_h * rows.to_f32() + node_gap * (rows - 1u64).to_f32()
+		}
+	} else if n_flow > 0u64 && node.dir == ui_layout.FLEX_ROW {
+		let line_starts: Vec<u64> = []
+		let line_ends: Vec<u64> = []
+		if !node.flex_wrap {
+			line_starts.push(0u64)
+			line_ends.push(n_flow)
+		} else {
+			let cur_start: u64 = 0u64
+			let acc_main = 0.0f32
+			for i in 0..n_flow {
+				let kid = flow_kids[i]
+				let .Some(kn) = nodes.get(kid) else { continue }
+				let ms = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+				let exp_m = resolve_explicit_w(kn, inner_w)
+				let margin_m = sanitize_finite(kn.margin_l) + sanitize_finite(kn.margin_r)
+				let item_m = clamp_size(if exp_m > 0.0f32 { exp_m } else { ms.w }, kn.min_w, kn.max_w) + margin_m
+				let add_gap = if i > cur_start { node_gap } else { 0.0f32 }
+				if i > cur_start && acc_main + add_gap + item_m > inner_w + 0.001f32 {
+					line_starts.push(cur_start)
+					line_ends.push(i)
+					cur_start = i
+					acc_main = item_m
+				} else {
+					acc_main = acc_main + add_gap + item_m
+				}
+			}
+			line_starts.push(cur_start)
+			line_ends.push(n_flow)
+		}
+
+		let n_lines = line_starts.len()
+		for li in 0..n_lines {
+			let l_start = line_starts[li]
+			let l_end = line_ends[li]
+			let l_count = l_end - l_start
+			let total_gap = if l_count > 1u64 { node_gap * (l_count - 1u64).to_f32() } else { 0.0f32 }
+
+			let base_mains: Vec<f32> = Vec.with_capacity<f32>(l_count)
+			let min_mains: Vec<f32> = Vec.with_capacity<f32>(l_count)
+			let max_mains: Vec<f32> = Vec.with_capacity<f32>(l_count)
+			let grows: Vec<f32> = Vec.with_capacity<f32>(l_count)
+			let shrinks: Vec<f32> = Vec.with_capacity<f32>(l_count)
+			let total_hypo = 0.0f32
+			let total_margins = 0.0f32
+
+			for k in 0..l_count {
+				let kid = flow_kids[l_start + k]
+				let .Some(kn) = nodes.get(kid) else {
+					base_mains.push(0.0f32)
+					min_mains.push(0.0f32)
+					max_mains.push(0.0f32)
+					grows.push(0.0f32)
+					shrinks.push(0.0f32)
+					continue
+				}
+				let ms = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+				let explicit_main = resolve_explicit_w(kn, inner_w)
+				let grow = sanitize_nonneg(kn.flex_grow)
+				let shrink = sanitize_nonneg(kn.flex_shrink)
+				let min_m = sanitize_nonneg(kn.min_w)
+				let max_m = sanitize_nonneg(kn.max_w)
+				let mm = sanitize_finite(kn.margin_l) + sanitize_finite(kn.margin_r)
+				let base_m = if explicit_main > 0.0f32 {
+					explicit_main
+				} else if grow > 0.0f32 {
+					0.0f32
+				} else {
+					ms.w
+				}
+				base_mains.push(base_m)
+				min_mains.push(min_m)
+				max_mains.push(max_m)
+				grows.push(grow)
+				shrinks.push(shrink)
+				total_hypo = total_hypo + clamp_size(base_m, min_m, max_m)
+				total_margins = total_margins + mm
+			}
+
+			let avail_no_gap_margin = max_f32(0.0f32, inner_w - total_gap - total_margins)
+			let final_mains = solve_flex_line_mains(base_mains, min_mains, max_mains, grows, shrinks, total_hypo, avail_no_gap_margin)
+
+			let line_h = 0.0f32
+			for k in 0..l_count {
+				let kid = flow_kids[l_start + k]
+				if nodes.get(kid) is .Some(kn) {
+					let kh = if kn.height.is_finite() && kn.height > 0.0f32 {
+						clamp_size(kn.height, kn.min_h, kn.max_h)
+					} else {
+						measure_height_for_width(nodes, texts, font, use_text, children, measured, kid, final_mains[k], depth + 1u32, mut visiting, mut height_cache)
+					}
+					let margin_c = sanitize_finite(kn.margin_t) + sanitize_finite(kn.margin_b)
+					line_h = max_f32(line_h, kh + margin_c)
+				}
+			}
+			content_h = content_h + line_h
+		}
+		if n_lines > 1u64 {
+			content_h = content_h + node_gap * (n_lines - 1u64).to_f32()
+		}
+	} else if n_flow > 0u64 {
+		for i in 0..n_flow {
+			let kid = flow_kids[i]
+			if nodes.get(kid) is .Some(kn) {
+				let ms = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
+				let cw = resolve_col_child_width(node.align, kn, ms.w, inner_w)
+				let kh = if kn.height.is_finite() && kn.height > 0.0f32 {
+					clamp_size(kn.height, kn.min_h, kn.max_h)
+				} else {
+					measure_height_for_width(nodes, texts, font, use_text, children, measured, kid, cw, depth + 1u32, mut visiting, mut height_cache)
+				}
+				content_h = content_h + kh + sanitize_finite(kn.margin_t) + sanitize_finite(kn.margin_b)
+			}
+		}
+		if n_flow > 1u64 {
+			content_h = content_h + node_gap * (n_flow - 1u64).to_f32()
+		}
+	}
+
+	if use_text {
+		if texts.get(e) is .Some(txt) {
+			if txt.text.len() > 0u64 {
+				let fs = sanitize_nonneg(txt.font_size)
+				if fs > 0.0f32 {
+					let lh = if txt.line_height.is_finite() && txt.line_height > 0.0f32 { txt.line_height } else { 1.25f32 }
+					let th = fs * lh
+					if txt.wrap && inner_w > 0.0f32 {
+						let (line_count, _) = measure_wrapped_text_px(font, txt.text, inner_w, fs)
+						let lines = max_f32(1.0f32, line_count.to_f32())
+						content_h = max_f32(content_h, lines * th)
+					} else {
+						content_h = max_f32(content_h, th)
+					}
+				}
+			}
+		}
+	}
+
+	let raw_h = max_f32(0.0f32, content_h) + pad_t + pad_b
+	let res_h = clamp_size(raw_h, node.min_h, node.max_h)
+	let _ = visiting.remove(e)
+	height_cache.insert(e, ui_layout.CachedHeight { w: safe_w, h: res_h })
+	res_h
 }
 
 priv fn resolve_col_child_width(
@@ -605,6 +973,7 @@ priv fn place_absolute_child(
 	parent_z: i32,
 	depth: u32,
 	mut visited: Set<ecs.Entity>,
+	mut height_cache: Map<ecs.Entity, ui_layout.CachedHeight>,
 	mut rects: ui_layout.UiRect.Columns,
 ) {
 	let ms = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
@@ -637,10 +1006,9 @@ priv fn place_absolute_child(
 		exp_h
 	} else if kn.has_top && kn.has_bottom {
 		max_f32(0.0f32, rh - kt - kb - mt - mb)
-	} else if use_text {
-		measure_wrapped_text_height_for_width(kn, texts, font, kid, cw, ms.h)
 	} else {
-		ms.h
+		let h_visiting = Set.new<ecs.Entity>()
+		measure_height_for_width(nodes, texts, font, use_text, children, measured, kid, cw, 0u32, mut h_visiting, mut height_cache)
 	}
 	let ch = clamp_size(raw_h, kn.min_h, kn.max_h)
 
@@ -655,7 +1023,7 @@ priv fn place_absolute_child(
 		ry + rh - kb - mb - ch
 	}
 
-	place_node(nodes, texts, font, use_text, children, measured, kid, cx, cy, cw, ch, child_clip, parent_z, depth + 1u32, mut visited, mut rects)
+	place_node(nodes, texts, font, use_text, children, measured, kid, cx, cy, cw, ch, child_clip, parent_z, depth + 1u32, mut visited, mut height_cache, mut rects)
 }
 
 priv fn place_node(
@@ -674,6 +1042,7 @@ priv fn place_node(
 	parent_z: i32,
 	depth: u32,
 	mut visited: Set<ecs.Entity>,
+	mut height_cache: Map<ecs.Entity, ui_layout.CachedHeight>,
 	mut rects: ui_layout.UiRect.Columns,
 ) {
 	if depth >= 64u32 {
@@ -789,10 +1158,11 @@ priv fn place_node(
 					min_f32(ms.w, avail_cw)
 				}
 				let cw = clamp_size(raw_w, kn.min_w, kn.max_w)
-				let eff_mh = if use_text {
-					measure_wrapped_text_height_for_width(kn, texts, font, kid, cw, ms.h)
-				} else {
+				let eff_mh = if exp_h > 0.0f32 {
 					ms.h
+				} else {
+					let h_visiting = Set.new<ecs.Entity>()
+					measure_height_for_width(nodes, texts, font, use_text, children, measured, kid, cw, 0u32, mut h_visiting, mut height_cache)
 				}
 				let raw_h = if exp_h > 0.0f32 {
 					exp_h
@@ -823,7 +1193,7 @@ priv fn place_node(
 					nodes, texts, font, use_text, children, measured, kid,
 					cell_x + kml + off_x,
 					cell_y + kmt + off_y,
-					cw, ch, child_clip, eff_z, depth + 1u32, mut visited, mut rects,
+					cw, ch, child_clip, eff_z, depth + 1u32, mut visited, mut height_cache, mut rects,
 				)
 			}
 		}
@@ -848,9 +1218,10 @@ priv fn place_node(
 				let exp_m = if is_row { resolve_explicit_w(kn, inner_w) } else { resolve_explicit_h(kn, inner_h) }
 				let meas_m = if is_row {
 					ms.w
-				} else if use_text && exp_m <= 0.0f32 {
+				} else if exp_m <= 0.0f32 {
 					let child_w = resolve_col_child_width(node.align, kn, ms.w, inner_w)
-					measure_wrapped_text_height_for_width(kn, texts, font, kid, child_w, ms.h)
+					let h_visiting = Set.new<ecs.Entity>()
+					measure_height_for_width(nodes, texts, font, use_text, children, measured, kid, child_w, 0u32, mut h_visiting, mut height_cache)
 				} else {
 					ms.h
 				}
@@ -911,9 +1282,10 @@ priv fn place_node(
 				let explicit_main = if is_row { resolve_explicit_w(kn, inner_w) } else { resolve_explicit_h(kn, inner_h) }
 				let meas_main = if is_row {
 					ms.w
-				} else if use_text && explicit_main <= 0.0f32 {
+				} else if explicit_main <= 0.0f32 {
 					let child_w = resolve_col_child_width(node.align, kn, ms.w, inner_w)
-					measure_wrapped_text_height_for_width(kn, texts, font, kid, child_w, ms.h)
+					let h_visiting = Set.new<ecs.Entity>()
+					measure_height_for_width(nodes, texts, font, use_text, children, measured, kid, child_w, 0u32, mut h_visiting, mut height_cache)
 				} else {
 					ms.h
 				}
@@ -944,103 +1316,7 @@ priv fn place_node(
 			}
 
 			let avail_no_gap_margin = max_f32(0.0f32, main_avail - total_gap - total_margins)
-			let growing = total_hypo < avail_no_gap_margin
-
-			let final_mains: Vec<f32> = Vec.with_capacity<f32>(l_count)
-			let frozen: Vec<bool> = Vec.with_capacity<bool>(l_count)
-			let tentative: Vec<f32> = Vec.with_capacity<f32>(l_count)
-			let clamped_vals: Vec<f32> = Vec.with_capacity<f32>(l_count)
-			for k in 0..l_count {
-				let init_clamped = clamp_size(base_mains[k], min_mains[k], max_mains[k])
-				final_mains.push(init_clamped)
-				tentative.push(init_clamped)
-				clamped_vals.push(init_clamped)
-				let is_inflexible = if growing {
-					grows[k] <= 0.0f32
-				} else {
-					shrinks[k] <= 0.0f32 || base_mains[k] <= 0.0f32
-				}
-				frozen.push(is_inflexible)
-			}
-
-			for _ in 0..(l_count + 1u64) {
-				let unfrozen_count: u64 = 0u64
-				let frozen_sum = 0.0f32
-				let unfrozen_base_sum = 0.0f32
-				let sum_grow = 0.0f32
-				let sum_shrink_w = 0.0f32
-				for k in 0..l_count {
-					if frozen[k] {
-						frozen_sum = frozen_sum + final_mains[k]
-					} else {
-						unfrozen_count += 1u64
-						unfrozen_base_sum = unfrozen_base_sum + base_mains[k]
-						sum_grow = sum_grow + grows[k]
-						sum_shrink_w = sum_shrink_w + shrinks[k] * base_mains[k]
-					}
-				}
-				if unfrozen_count == 0u64 {
-					break
-				}
-				let rem_free = avail_no_gap_margin - frozen_sum - unfrozen_base_sum
-				let total_violation = 0.0f32
-				for k in 0..l_count {
-					if frozen[k] {
-						continue
-					}
-					let target_m = if growing {
-						if rem_free > 0.0f32 && sum_grow > 0.0f32 && sum_grow.is_finite() {
-							base_mains[k] + rem_free * (grows[k] / sum_grow)
-						} else {
-							base_mains[k]
-						}
-					} else {
-						if rem_free < 0.0f32 && sum_shrink_w > 0.0f32 && sum_shrink_w.is_finite() {
-							base_mains[k] + rem_free * ((shrinks[k] * base_mains[k]) / sum_shrink_w)
-						} else {
-							base_mains[k]
-						}
-					}
-					let c_m = clamp_size(target_m, min_mains[k], max_mains[k])
-					tentative[k] = target_m
-					clamped_vals[k] = c_m
-					total_violation = total_violation + (c_m - target_m)
-				}
-				let abs_viol = if total_violation < 0.0f32 { -total_violation } else { total_violation }
-				if abs_viol <= 0.0001f32 {
-					for k in 0..l_count {
-						if !frozen[k] {
-							final_mains[k] = clamped_vals[k]
-							frozen[k] = true
-						}
-					}
-					break
-				}
-				let froze_any = false
-				for k in 0..l_count {
-					if frozen[k] {
-						continue
-					}
-					if total_violation > 0.0f32 && clamped_vals[k] > tentative[k] + 0.0001f32 {
-						final_mains[k] = clamped_vals[k]
-						frozen[k] = true
-						froze_any = true
-					} else if total_violation < 0.0f32 && clamped_vals[k] < tentative[k] - 0.0001f32 {
-						final_mains[k] = clamped_vals[k]
-						frozen[k] = true
-						froze_any = true
-					}
-				}
-				if !froze_any {
-					for k in 0..l_count {
-						if !frozen[k] {
-							final_mains[k] = clamped_vals[k]
-							frozen[k] = true
-						}
-					}
-					break
-				}
-			}
+			let final_mains = solve_flex_line_mains(base_mains, min_mains, max_mains, grows, shrinks, total_hypo, avail_no_gap_margin)
 
 			let used_main = total_gap + total_margins
 			for k in 0..l_count {
@@ -1059,11 +1335,8 @@ priv fn place_node(
 						let mc = if exp_c > 0.0f32 {
 							exp_c
 						} else if is_row {
-							if use_text {
-								measure_wrapped_text_height_for_width(kn, texts, font, kid, final_mains[k], ms.h)
-							} else {
-								ms.h
-							}
+							let h_visiting = Set.new<ecs.Entity>()
+							measure_height_for_width(nodes, texts, font, use_text, children, measured, kid, final_mains[k], 0u32, mut h_visiting, mut height_cache)
 						} else {
 							ms.w
 						}
@@ -1102,8 +1375,9 @@ priv fn place_node(
 				let ms = measured.lookup(kid) ?? ui_layout.MeasuredSize { w: 0.0f32, h: 0.0f32 }
 				let explicit_cross = if is_row { resolve_explicit_h(kn, inner_h) } else { resolve_explicit_w(kn, inner_w) }
 				let meas_cross = if is_row {
-					if use_text && explicit_cross <= 0.0f32 {
-						measure_wrapped_text_height_for_width(kn, texts, font, kid, final_mains[k], ms.h)
+					if explicit_cross <= 0.0f32 {
+						let h_visiting = Set.new<ecs.Entity>()
+						measure_height_for_width(nodes, texts, font, use_text, children, measured, kid, final_mains[k], 0u32, mut h_visiting, mut height_cache)
 					} else {
 						ms.h
 					}
@@ -1152,7 +1426,7 @@ priv fn place_node(
 				let cw = if is_row { cm } else { child_cross }
 				let ch = if is_row { child_cross } else { cm }
 
-				place_node(nodes, texts, font, use_text, children, measured, kid, cx, cy, cw, ch, child_clip, eff_z, depth + 1u32, mut visited, mut rects)
+				place_node(nodes, texts, font, use_text, children, measured, kid, cx, cy, cw, ch, child_clip, eff_z, depth + 1u32, mut visited, mut height_cache, mut rects)
 				cursor = cursor + cm + margin_mains[k] + step_gap
 			}
 			cross_cursor = cross_cursor + line_cross + node_gap
@@ -1162,7 +1436,7 @@ priv fn place_node(
 	for ai in 0..abs_kids.len() {
 		let kid = abs_kids[ai]
 		if nodes.get(kid) is .Some(kn) {
-			place_absolute_child(nodes, texts, font, use_text, children, measured, kid, kn, safe_rx, safe_ry, safe_rw, safe_rh, child_clip, eff_z, depth, mut visited, mut rects)
+			place_absolute_child(nodes, texts, font, use_text, children, measured, kid, kn, safe_rx, safe_ry, safe_rw, safe_rh, child_clip, eff_z, depth, mut visited, mut height_cache, mut rects)
 		}
 	}
 }
@@ -1208,11 +1482,12 @@ pub fn ui_layout.compute_layout_with_text(
 	let root_h = clamp_size(raw_rh, root_node.min_h, root_node.max_h)
 	let root_clip = ui_layout.UiClipRect { x: 0.0f32, y: 0.0f32, w: safe_vw, h: safe_vh }
 	let visited = Set.new<ecs.Entity>()
+	let height_cache = Map.new<ecs.Entity, ui_layout.CachedHeight>()
 	place_node(
 		nodes, texts, font, true, children, measured, root,
 		sanitize_finite(root_node.margin_l),
 		sanitize_finite(root_node.margin_t),
-		root_w, root_h, root_clip, 0i32, 0u32, mut visited, mut rects,
+		root_w, root_h, root_clip, 0i32, 0u32, mut visited, mut height_cache, mut rects,
 	)
 	rects
 }
@@ -1259,11 +1534,12 @@ pub fn ui_layout.compute_layout(
 	let root_h = clamp_size(raw_rh, root_node.min_h, root_node.max_h)
 	let root_clip = ui_layout.UiClipRect { x: 0.0f32, y: 0.0f32, w: safe_vw, h: safe_vh }
 	let visited = Set.new<ecs.Entity>()
+	let height_cache = Map.new<ecs.Entity, ui_layout.CachedHeight>()
 	place_node(
 		nodes, empty_texts, fb, false, children, measured, root,
 		sanitize_finite(root_node.margin_l),
 		sanitize_finite(root_node.margin_t),
-		root_w, root_h, root_clip, 0i32, 0u32, mut visited, mut rects,
+		root_w, root_h, root_clip, 0i32, 0u32, mut visited, mut height_cache, mut rects,
 	)
 	rects
 }

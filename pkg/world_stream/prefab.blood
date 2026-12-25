@@ -113,6 +113,7 @@ pub struct world_stream.PrefabOverride {
 	pub local_id: u32
 	pub table_name: str
 	pub json_val: str
+	pub layer: u64 = 0u64
 }
 
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
@@ -120,6 +121,7 @@ pub struct world_stream.PrefabFieldOverride {
 	pub local_id: u32
 	pub table_name: str
 	pub patch_json: str
+	pub layer: u64 = 0u64
 }
 
 @derive(std.Eq, std.Show, std.Json, bind.Pack)
@@ -387,14 +389,43 @@ pub fn world_stream.prefab_asset_id(prefab: world_stream.PrefabDef) -> assets.As
 	assets.AssetId.from_bytes(bytes.view_of())
 }
 
+priv fn saturating_add_layer(a: u64, b: u64) -> u64 {
+	if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+priv fn next_override_layer(base: world_stream.PrefabDef) -> u64 {
+	if base.overrides.is_empty() && base.field_overrides.is_empty() {
+		return 0u64
+	}
+	let max_l: u64 = 0u64
+	for i in 0..base.overrides.len() {
+		if base.overrides[i].layer > max_l {
+			max_l = base.overrides[i].layer
+		}
+	}
+	for i in 0..base.field_overrides.len() {
+		if base.field_overrides[i].layer > max_l {
+			max_l = base.field_overrides[i].layer
+		}
+	}
+	saturating_add_layer(max_l, 1u64)
+}
+
 pub fn world_stream.PrefabDef.with_overrides(
 	base: world_stream.PrefabDef,
 	name: str,
 	extra_overrides: Vec<world_stream.PrefabOverride>,
 ) -> world_stream.PrefabDef {
+	let next_l = next_override_layer(base)
 	let merged = base.overrides.clone()
 	for i in 0..extra_overrides.len() {
-		merged.push(extra_overrides[i].clone())
+		let ov = extra_overrides[i]
+		merged.push(world_stream.PrefabOverride {
+			local_id: ov.local_id,
+			table_name: ov.table_name.clone(),
+			json_val: ov.json_val.clone(),
+			layer: saturating_add_layer(next_l, ov.layer),
+		})
 	}
 	world_stream.PrefabDef {
 		name: name.clone(),
@@ -410,9 +441,16 @@ pub fn world_stream.PrefabDef.with_field_overrides(
 	name: str,
 	extra_field_overrides: Vec<world_stream.PrefabFieldOverride>,
 ) -> world_stream.PrefabDef {
+	let next_l = next_override_layer(base)
 	let merged = base.field_overrides.clone()
 	for i in 0..extra_field_overrides.len() {
-		merged.push(extra_field_overrides[i].clone())
+		let fov = extra_field_overrides[i]
+		merged.push(world_stream.PrefabFieldOverride {
+			local_id: fov.local_id,
+			table_name: fov.table_name.clone(),
+			patch_json: fov.patch_json.clone(),
+			layer: saturating_add_layer(next_l, fov.layer),
+		})
 	}
 	world_stream.PrefabDef {
 		name: name.clone(),
@@ -534,9 +572,53 @@ priv fn instantiate_prefab_core<W: ecs.Reflect>(
 			base_jsons.push(.Some(jval.clone()))
 		}
 
+		let step_layers: Vec<u64> = []
+		let step_is_field: Vec<bool> = []
+		let step_idxs: Vec<u64> = []
 		for o in 0..prefab.overrides.len() {
-			let ov = prefab.overrides[o]
-			if ov.local_id == node.local_id {
+			if prefab.overrides[o].local_id == node.local_id {
+				step_layers.push(prefab.overrides[o].layer)
+				step_is_field.push(false)
+				step_idxs.push(o)
+			}
+		}
+		for fo in 0..prefab.field_overrides.len() {
+			if prefab.field_overrides[fo].local_id == node.local_id {
+				step_layers.push(prefab.field_overrides[fo].layer)
+				step_is_field.push(true)
+				step_idxs.push(fo)
+			}
+		}
+		let n_steps = step_layers.len()
+		for i in 1..n_steps {
+			let cur_l = step_layers[i]
+			let cur_f = step_is_field[i]
+			let cur_idx = step_idxs[i]
+			let j = i
+			while j > 0u64 {
+				let prev_l = step_layers[j - 1u64]
+				let prev_f = step_is_field[j - 1u64]
+				let prev_idx = step_idxs[j - 1u64]
+				let swap = prev_l > cur_l
+					|| (prev_l == cur_l && prev_f && !cur_f)
+					|| (prev_l == cur_l && prev_f == cur_f && prev_idx > cur_idx)
+				if swap {
+					step_layers[j] = prev_l
+					step_is_field[j] = prev_f
+					step_idxs[j] = prev_idx
+					j -= 1u64
+				} else {
+					break
+				}
+			}
+			step_layers[j] = cur_l
+			step_is_field[j] = cur_f
+			step_idxs[j] = cur_idx
+		}
+
+		for si_step in 0..n_steps {
+			if !step_is_field[si_step] {
+				let ov = prefab.overrides[step_idxs[si_step]]
 				if !validate_single_json_value(ov.json_val) {
 					field_errors.push("malformed override on local_id=${ov.local_id} table='${ov.table_name}'")
 					continue
@@ -553,12 +635,8 @@ priv fn instantiate_prefab_core<W: ecs.Reflect>(
 					row_jsons.push(ov.json_val.clone())
 					base_jsons.push(.None)
 				}
-			}
-		}
-
-		for fo in 0..prefab.field_overrides.len() {
-			let fov = prefab.field_overrides[fo]
-			if fov.local_id == node.local_id {
+			} else {
+				let fov = prefab.field_overrides[step_idxs[si_step]]
 				let merged_existing = false
 				for ri in 0..row_tables.len() {
 					if row_tables[ri] == fov.table_name {
@@ -815,13 +893,26 @@ priv fn registry_expand_recursive<W: ecs.Reflect>(
 	let eff_def = if extra_overrides.is_empty() && extra_field_overrides.is_empty() {
 		base_def
 	} else {
+		let next_l = next_override_layer(base_def)
 		let merged_ov = base_def.overrides.clone()
 		for i in 0..extra_overrides.len() {
-			merged_ov.push(extra_overrides[i].clone())
+			let ov = extra_overrides[i]
+			merged_ov.push(world_stream.PrefabOverride {
+				local_id: ov.local_id,
+				table_name: ov.table_name.clone(),
+				json_val: ov.json_val.clone(),
+				layer: saturating_add_layer(next_l, ov.layer),
+			})
 		}
 		let merged_fov = base_def.field_overrides.clone()
 		for i in 0..extra_field_overrides.len() {
-			merged_fov.push(extra_field_overrides[i].clone())
+			let fov = extra_field_overrides[i]
+			merged_fov.push(world_stream.PrefabFieldOverride {
+				local_id: fov.local_id,
+				table_name: fov.table_name.clone(),
+				patch_json: fov.patch_json.clone(),
+				layer: saturating_add_layer(next_l, fov.layer),
+			})
 		}
 		world_stream.PrefabDef {
 			name: base_def.name.clone(),

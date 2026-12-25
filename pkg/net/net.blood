@@ -681,7 +681,77 @@ priv fn baseline_record_pending(mut baseline: net.ClientBaseline, move snap: net
 	baseline.pending.push(move snap)
 }
 
-/// Builds a binary `InterestDeltaBin` for `client_id` using `NetEntityMap` remapping,
+@derive(Copy, std.Eq, std.Json)
+@std.Json(deny_unknown_fields)
+priv struct net.WireEntityRef {
+	@std.Json(rename: "$$net_id")
+	pub net_id: u64
+}
+
+priv fn wire_ref_at_cursor(cur: std.json.Cursor) -> Option<net.WireEntityRef> {
+	try {
+		.Some(cur.decode<net.WireEntityRef>()?)
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+priv fn rewrite_entities_to_wire(json: str, active_net_by_entity: Map<ecs.Entity, u64>) -> str {
+	if !json.contains("$$index") {
+		return json.clone()
+	}
+	try {
+		ecs.rewrite_json_objects(json) { cur, mut out =>
+			if ecs.entity_at_cursor(cur) is .Some(src) {
+				let nid = active_net_by_entity.lookup(src) ?? 0u64
+				out.push_str(std.json.encode(net.WireEntityRef { net_id: nid }))
+				true
+			} else {
+				false
+			}
+		}?
+	} catch {
+		std.json.Bad { .. } => json.clone(),
+		std.Malformed { .. } => json.clone(),
+	}
+}
+
+priv fn rewrite_wire_to_local_entities<W: ecs.Reflect>(
+	w: W,
+	json: str,
+	net_map: net.NetEntityMap,
+) -> Option<str> {
+	if !json.contains("$$") && !json.contains("\\u") {
+		return .Some(json.clone())
+	}
+	try {
+		.Some(ecs.rewrite_json_objects(json) { cur, mut out =>
+			if wire_ref_at_cursor(cur) is .Some(wref) {
+				let resolved = if wref.net_id != 0u64 {
+					match net_map.local_of(net.NetId { id: wref.net_id }) {
+						.Some(local_e) => if ecs.Reflect.is_entity_alive(w, local_e) { local_e } else { ecs.ENTITY_INVALID },
+						.None => ecs.ENTITY_INVALID,
+					}
+				} else {
+					ecs.ENTITY_INVALID
+				}
+				out.push_str(std.json.encode(resolved))
+				true
+			} else if ecs.entity_at_cursor(cur).is_some() {
+				out.push_str(std.json.encode(ecs.ENTITY_INVALID))
+				true
+			} else {
+				false
+			}
+		}?)
+	} catch {
+		std.json.Bad { .. } => .None,
+		std.Malformed { .. } => .None,
+	}
+}
+
+/// Builds a binary `InterestDeltaBin` for `client_id` using `NetEntityMap` remapping
+/// (including embedded `ecs.Entity` references rewritten to `NetId` wire refs),
 /// `ReplicateMode.Owner` enforcement, ack + in-flight pending baseline diffing,
 /// per-component row tombstones, and `despawned` tombstones.
 /// The confirmed baseline only advances when `baseline.ack(tick)` is called.
@@ -698,6 +768,7 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 	let rows: Vec<net.BinRowDelta> = []
 	let alive_relevant: Vec<ecs.Entity> = []
 	let active_net_ids: Vec<u64> = []
+	let active_net_by_entity = Map.new<ecs.Entity, u64>()
 	let next_rows: Vec<net.RowTombstone> = []
 	let next_hashes = Map.new<u64, u64>()
 	let base_tick = baseline.acked_tick
@@ -707,6 +778,7 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 		if ecs.Reflect.is_entity_alive(w, e) && !entity_in_list(alive_relevant, e) {
 			alive_relevant.push(e)
 			let nid = net_map.register(e)
+			active_net_by_entity.insert(e, nid.id)
 			if !u64_in_list(active_net_ids, nid.id) {
 				active_net_ids.push(nid.id)
 			}
@@ -725,7 +797,8 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 				if mode == .Owner && !owners.is_owned_by(e, client_id) { continue }
 				let .Some(row_json) = ecs.Reflect.get_json(w, ti, e) else { continue }
 				let nid = net_map.register(e)
-				let rbytes = std.bytes.of_str(row_json)
+				let wire_json = rewrite_entities_to_wire(row_json, active_net_by_entity)
+				let rbytes = std.bytes.of_str(wire_json)
 				let rhash = hash_row_bytes(ti, nid.id, rbytes.view_of())
 				let rkey = baseline_row_key(ti, nid.id)
 				next_rows.push(net.RowTombstone { table_idx: ti, net_id: nid })
@@ -789,10 +862,18 @@ priv fn decode_utf8_bytes(bytes: [u8]) -> Option<str> {
 	}
 }
 
+priv struct net.DecodedRow {
+	pub table_idx: u64
+	pub net_id: net.NetId
+	pub local_entity: ecs.Entity
+	pub row_json: str
+}
+
 /// Applies a binary `InterestDeltaBin` into client world `w`, rejecting stale/implausible ticks
-/// and non-replicated tables, writing only rows present in the delta so untouched rows keep their
-/// `added_ticks` and `changed_ticks`, applying component removals and despawns, and counting only
-/// rows that decode and apply cleanly.
+/// and non-replicated tables, rewriting embedded `NetId` wire refs to local client entities,
+/// writing only rows present in the delta so untouched rows keep their `added_ticks` and
+/// `changed_ticks`, applying component removals and despawns, and counting only rows that
+/// decode and apply cleanly.
 pub fn net.apply_interest_delta_bin<W: ecs.Reflect>(
 	mut w: W,
 	delta: net.InterestDeltaBin,
@@ -829,7 +910,12 @@ pub fn net.apply_interest_delta_bin<W: ecs.Reflect>(
 
 	let applied: u64 = 0u64
 	let invalid_rows: u64 = 0u64
+	let candidates: Vec<net.DecodedRow> = Vec.with_capacity<net.DecodedRow>(delta.rows.len())
+	let newly_bound_ids: Vec<u64> = []
+	let newly_bound_ents: Vec<ecs.Entity> = []
 
+	// Pass 1: validate row metadata/UTF-8 and reserve local entities so forward and mutual
+	// entity references within the same delta resolve to the newly spawned local handles.
 	for ri in 0u64..delta.rows.len() {
 		let r = delta.rows[ri]
 		if r.net_id.id == 0u64 {
@@ -849,32 +935,55 @@ pub fn net.apply_interest_delta_bin<W: ecs.Reflect>(
 			invalid_rows += 1u64
 			continue
 		}
-
-		let newly_spawned = false
 		let local_e = match net_map.local_of(r.net_id) {
 			.Some(existing) => {
 				if ecs.Reflect.is_entity_alive(w, existing) {
 					existing
 				} else {
-					newly_spawned = true
-					ecs.Reflect.spawn_entity(mut w)
+					let spawned = ecs.Reflect.spawn_entity(mut w)
+					let _ = net_map.bind_remote(r.net_id, spawned)
+					newly_bound_ids.push(r.net_id.id)
+					newly_bound_ents.push(spawned)
+					spawned
 				}
 			}
 			.None => {
-				newly_spawned = true
-				ecs.Reflect.spawn_entity(mut w)
+				let spawned = ecs.Reflect.spawn_entity(mut w)
+				let _ = net_map.bind_remote(r.net_id, spawned)
+				newly_bound_ids.push(r.net_id.id)
+				newly_bound_ents.push(spawned)
+				spawned
 			}
 		}
-		if ecs.Reflect.set_json(mut w, r.table_idx, local_e, row_json, delta.tick) {
-			if newly_spawned {
-				let _ = net_map.bind_remote(r.net_id, local_e)
-			}
+		candidates.push(net.DecodedRow {
+			table_idx: r.table_idx,
+			net_id: r.net_id,
+			local_entity: local_e,
+			row_json: row_json,
+		})
+	}
+
+	// Pass 2: rewrite wire NetId references to local entities and apply rows.
+	let succeeded_nids = Set.new<u64>()
+	for ci in 0u64..candidates.len() {
+		let c = candidates[ci]
+		let .Some(local_json) = rewrite_wire_to_local_entities(w, c.row_json, net_map) else {
+			invalid_rows += 1u64
+			continue
+		}
+		if ecs.Reflect.set_json(mut w, c.table_idx, c.local_entity, local_json, delta.tick) {
+			let _ = succeeded_nids.insert(c.net_id.id)
 			applied += 1u64
 		} else {
-			if newly_spawned {
-				let _ = ecs.Reflect.despawn_entity(mut w, local_e, delta.tick)
-			}
 			invalid_rows += 1u64
+		}
+	}
+
+	// Pass 3: despawn any newly reserved entity whose rows all failed to decode or apply.
+	for ni in 0u64..newly_bound_ids.len() {
+		if !succeeded_nids.contains(newly_bound_ids[ni]) {
+			let _ = ecs.Reflect.despawn_entity(mut w, newly_bound_ents[ni], delta.tick)
+			let _ = net_map.remove_entity(newly_bound_ents[ni])
 		}
 	}
 
@@ -2298,4 +2407,84 @@ test "regression R2-S6-4 R2-S6-5 R2-S6-6 R2-S6-7 replicate policy, stale ticks, 
 	srv7.pos.insert(e7, net.InterestPos { x: 3.0f32, y: 0.0f32 }, 1u64)
 	assert(net.build_world_delta(srv7, 1u32, 2u64, mut seq_a).tables.len() == 1u64)
 	assert(net.build_world_delta_for_client(srv7, 1u32, 2u64, 1u64, empty_owners, mut seq_b).tables.len() == 1u64)
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct net.RefLink {
+	pub target: ecs.Entity
+	pub label: u32 = 0u32
+	pub peers: Vec<ecs.Entity> = []
+}
+
+@derive(ecs.World)
+priv struct net.EntityRefRepWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub links: ecs.Sparse<net.RefLink>
+}
+
+test "regression R4-S6-10 embedded ecs.Entity references remap through NetId across InterestDeltaBin" {
+	let srv = net.EntityRefRepWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Sparse.new<net.RefLink>(),
+	}
+	let srv_a = srv.entities.spawn()
+	let srv_b = srv.entities.spawn()
+	// Mutual references (A -> B and B -> A) plus self-reference in Vec<ecs.Entity>.
+	srv.links.insert(srv_a, net.RefLink { target: srv_b, label: 42u32, peers: [srv_b] }, 1u64)
+	srv.links.insert(srv_b, net.RefLink { target: srv_a, label: 77u32, peers: [srv_a, srv_b] }, 1u64)
+
+	// Give client a pre-existing local entity at index 0 with distinct data.
+	let cli = net.EntityRefRepWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Sparse.new<net.RefLink>(),
+	}
+	let cli_local = cli.entities.spawn()
+	cli.links.insert(cli_local, net.RefLink { target: ecs.ENTITY_INVALID, label: 999u32, peers: [] }, 0u64)
+
+	let owners = net.OwnerMap.new()
+	let srv_map = net.NetEntityMap.new()
+	let cli_map = net.NetEntityMap.new()
+	let baseline = net.ClientBaseline.new()
+
+	// Replicate B before A to verify forward references resolve within the same delta.
+	let d1 = net.build_interest_delta_bin(srv, 1u32, 1u64, 1u64, owners, mut srv_map, [srv_b, srv_a], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d1, mut cli_map) == 2u64)
+	assert(baseline.ack(1u64))
+
+	let .Some(nid_a) = srv_map.net_of(srv_a) else { assert(false); return () }
+	let .Some(nid_b) = srv_map.net_of(srv_b) else { assert(false); return () }
+	let .Some(cli_a) = cli_map.local_of(nid_a) else { assert(false); return () }
+	let .Some(cli_b) = cli_map.local_of(nid_b) else { assert(false); return () }
+	assert(cli_a != cli_local && cli_b != cli_local)
+
+	let .Some(link_b) = cli.links.get_cloned(cli_b) else { assert(false); return () }
+	assert(link_b.target == cli_a)
+	assert((cli.links.get_cloned(link_b.target) ?? net.RefLink { target: ecs.ENTITY_INVALID }).label == 42u32)
+	assert(link_b.peers.len() == 2u64 && link_b.peers[0] == cli_a && link_b.peers[1] == cli_b)
+
+	let .Some(link_a) = cli.links.get_cloned(cli_a) else { assert(false); return () }
+	assert(link_a.target == cli_b)
+	assert(link_a.peers.len() == 1u64 && link_a.peers[0] == cli_b)
+
+	// When A leaves interest, B's reference updates to ENTITY_INVALID instead of keeping a stale handle.
+	let d2 = net.build_interest_delta_bin(srv, 1u32, 2u64, 1u64, owners, mut srv_map, [srv_b], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d2, mut cli_map) == 1u64)
+	assert(baseline.ack(2u64))
+	let .Some(link_b2) = cli.links.get_cloned(cli_b) else { assert(false); return () }
+	assert(link_b2.target == ecs.ENTITY_INVALID)
+
+	// Untrusted packet smuggling raw local {"$index":0,"$gen":1} cannot bind to cli_local.
+	let forged_json = std.json.encode(net.RefLink { target: cli_local, label: 88u32, peers: [] })
+	let forged = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 3u64,
+		baseline_tick: 2u64,
+		rows: [net.BinRowDelta { table_idx: 0u64, net_id: nid_b, row_bytes: std.bytes.of_str(forged_json) }],
+		removed_rows: [],
+		despawned: [],
+	}
+	assert(net.apply_interest_delta_bin(mut cli, forged, mut cli_map) == 1u64)
+	let .Some(link_b3) = cli.links.get_cloned(cli_b) else { assert(false); return () }
+	assert(link_b3.target == ecs.ENTITY_INVALID)
 }

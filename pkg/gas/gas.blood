@@ -272,7 +272,9 @@ pub struct gas.ActiveEffect {
 	pub pulses_fired: u64 = 0u64
 	pub rem_f64: f64 = -2.0
 	pub apply_seq: u64 = 0u64
-	pub refresh_only: bool = false
+	pub age_s: f64 = 0.0
+	pub rem_initialized: bool = false
+	pub expired: bool = false
 }
 
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
@@ -365,27 +367,35 @@ priv fn pow_f32_u32(base: f32, exp: u32) -> f32 {
 	result
 }
 
-priv fn step_periodic_effect(ef: gas.ActiveEffect, dt: f32) -> (u32, f32, f64, u64, f64, f32, bool) {
-	let finite_rem = ef.remaining_s >= 0.0f32 && ef.remaining_s.is_finite()
-	let rem64 = if ef.remaining_s < 0.0f32 {
+priv fn resolve_rem64(ef: gas.ActiveEffect) -> f64 {
+	if ef.remaining_s < 0.0f32 {
 		-1.0
 	} else if !ef.remaining_s.is_finite() {
 		0.0
 	} else {
 		let r32 = ef.remaining_s.to_f64()
-		let scale = if ef.rem_f64 > 1.0 { ef.rem_f64 } else { 1.0 }
-		let diff = ef.rem_f64 - r32
-		let adiff = if diff < 0.0 { -diff } else { diff }
-		if ef.rem_f64 >= 0.0 && adiff <= scale * 1.0e-5 {
+		if ef.rem_initialized && ef.rem_f64 < 0.0 && ef.remaining_s == 0.0f32 {
 			ef.rem_f64
 		} else {
-			r32
+			let scale = if ef.rem_f64 > 1.0 { ef.rem_f64 } else { 1.0 }
+			let diff = ef.rem_f64 - r32
+			let adiff = if diff < 0.0 { -diff } else { diff }
+			if ef.rem_f64 >= 0.0 && adiff <= scale * 1.0e-5 {
+				ef.rem_f64
+			} else {
+				r32
+			}
 		}
 	}
+}
+
+priv fn step_periodic_effect(ef: gas.ActiveEffect, dt: f32) -> (u32, f32, f64, u64, f64, f32, bool) {
+	let finite_rem = ef.remaining_s >= 0.0f32 && ef.remaining_s.is_finite()
+	let rem64 = resolve_rem64(ef)
 	let dt64 = if dt.is_finite() && dt > 0.0f32 { dt.to_f64() } else { 0.0 }
 	let eff_dt64 = if ef.remaining_s < 0.0f32 {
 		dt64
-	} else if finite_rem {
+	} else if finite_rem && rem64 > 0.0 {
 		if dt64 < rem64 { dt64 } else { rem64 }
 	} else {
 		0.0
@@ -602,14 +612,18 @@ pub fn gas.AbilityLoadout.slots_for_entity(lo: gas.AbilityLoadout, e: ecs.Entity
 	out
 }
 
-priv fn effects_same_identity(cur: gas.ActiveEffect, ef: gas.ActiveEffect) -> bool {
-	if cur.target != ef.target {
+priv fn is_grouped_effect(ef: gas.ActiveEffect) -> bool {
+	!ef.instant && (ef.stack_policy == gas.STACK_REFRESH || ef.stack_policy == gas.STACK_ADD_STACK)
+}
+
+priv fn effects_same_identity(a: gas.ActiveEffect, b: gas.ActiveEffect) -> bool {
+	if a.target != b.target {
 		return false
 	}
-	if ef.effect_id != 0u32 {
-		cur.effect_id == ef.effect_id
+	if a.effect_id != 0u32 || b.effect_id != 0u32 {
+		a.effect_id == b.effect_id
 	} else {
-		cur.attr_id == ef.attr_id && cur.op == ef.op && cur.grants_tag == ef.grants_tag
+		a.attr_id == b.attr_id && a.op == b.op && a.grants_tag == b.grants_tag
 	}
 }
 
@@ -652,102 +666,267 @@ priv fn rebase_period_state(cur: gas.ActiveEffect, new_period_s: f32) -> (f32, f
 	(since_last.to_f32(), since_last, 0u64)
 }
 
-priv fn has_later_refresh_entry(effects: Vec<gas.ActiveEffect>, idx: u64) -> bool {
-	let ef = effects[idx]
-	if ef.stack_policy != gas.STACK_REFRESH {
+priv fn entry_alive_at_next(prev: gas.ActiveEffect, next: gas.ActiveEffect) -> bool {
+	if prev.remaining_s < 0.0f32 {
+		return true
+	}
+	if !prev.remaining_s.is_finite() {
 		return false
 	}
-	for k in 0u64..effects.len() {
-		if k == idx {
-			continue
-		}
-		let other = effects[k]
-		if other.stack_policy == gas.STACK_REFRESH && effects_same_identity(other, ef) {
-			if other.apply_seq > ef.apply_seq || (other.apply_seq == ef.apply_seq && k > idx) {
-				return true
-			}
-		}
+	if !prev.expired {
+		return true
 	}
-	false
+	let prev_rem = resolve_rem64(prev)
+	let next_age = if next.age_s.is_finite() && next.age_s > 0.0 { next.age_s } else { 0.0 }
+	prev_rem + next_age > 1.0e-9
 }
 
-priv fn trim_predicted_stacks_to_cap(mut effects: Vec<gas.ActiveEffect>, ef: gas.ActiveEffect, confirmed_stacks: u64, cap64: u64) -> u64 {
-	let room = if cap64 > confirmed_stacks { cap64 - confirmed_stacks } else { 0u64 }
-	let kept_pred: u64 = 0u64
-	let next_list: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
-	for i in 0u64..effects.len() {
-		let cur = effects[i]
-		if cur.prediction_key != 0u64 && cur.stack_policy == gas.STACK_ADD_STACK && effects_same_identity(cur, ef) {
-			if cur.refresh_only {
-				next_list.push(cur)
-				continue
+priv fn merge_two_grouped(
+	prev: gas.ActiveEffect,
+	next: gas.ActiveEffect,
+	rebase_period: bool,
+) -> gas.ActiveEffect {
+	let cap = if next.max_stacks == 0u32 { 1u32 } else { next.max_stacks }
+	let prev_st = if prev.stacks == 0u32 { 1u32 } else { prev.stacks }
+	let next_st = if next.stacks == 0u32 { 1u32 } else { next.stacks }
+	let combined_stacks = if next.stack_policy == gas.STACK_ADD_STACK {
+		let sum64 = prev_st.to_u64() + next_st.to_u64()
+		let cap64 = cap.to_u64()
+		let clamped64 = if sum64 > cap64 { cap64 } else { sum64 }
+		if clamped64 > std.u32.MAX.to_u64() { std.u32.MAX } else { clamped64.to_u32() }
+	} else {
+		prev_st
+	}
+	let (p_accum, p_elapsed, p_pulses) = if rebase_period {
+		rebase_period_state(prev, next.period_s)
+	} else {
+		(next.period_accum_s, next.elapsed_s, next.pulses_fired)
+	}
+	gas.ActiveEffect {
+		target: next.target,
+		attr_id: next.attr_id,
+		op: next.op,
+		magnitude: next.magnitude,
+		remaining_s: next.remaining_s,
+		grants_tag: next.grants_tag,
+		prediction_key: next.prediction_key,
+		stacks: combined_stacks,
+		effect_id: next.effect_id,
+		instant: false,
+		period_s: next.period_s,
+		period_accum_s: p_accum,
+		stack_policy: next.stack_policy,
+		max_stacks: cap,
+		elapsed_s: p_elapsed,
+		pulses_fired: p_pulses,
+		rem_f64: next.rem_f64,
+		apply_seq: next.apply_seq,
+		age_s: next.age_s,
+		rem_initialized: next.rem_initialized,
+		expired: next.expired,
+	}
+}
+
+priv fn sort_effect_indices_by_seq(effects: Vec<gas.ActiveEffect>, mut idxs: Vec<u64>) {
+	let n = idxs.len()
+	for i in 1u64..n {
+		let cur_idx = idxs[i]
+		let cur_seq = effects[cur_idx].apply_seq
+		let j = i
+		while j > 0u64 {
+			let prev_idx = idxs[j - 1u64]
+			let prev_seq = effects[prev_idx].apply_seq
+			if prev_seq > cur_seq || (prev_seq == cur_seq && prev_idx > cur_idx) {
+				idxs[j] = prev_idx
+				j -= 1u64
+			} else {
+				break
 			}
-			let cur_st = if cur.stacks == 0u32 { 1u32 } else { cur.stacks }
-			let avail = if room > kept_pred { room - kept_pred } else { 0u64 }
-			if avail == 0u64 {
-				next_list.push(gas.ActiveEffect {
-					target: cur.target,
-					attr_id: cur.attr_id,
-					op: cur.op,
-					magnitude: cur.magnitude,
-					remaining_s: cur.remaining_s,
-					grants_tag: cur.grants_tag,
-					prediction_key: cur.prediction_key,
-					stacks: cur_st,
-					effect_id: cur.effect_id,
-					instant: cur.instant,
-					period_s: cur.period_s,
-					period_accum_s: cur.period_accum_s,
-					stack_policy: cur.stack_policy,
-					max_stacks: cur.max_stacks,
-					elapsed_s: cur.elapsed_s,
-					pulses_fired: cur.pulses_fired,
-					rem_f64: cur.rem_f64,
-					apply_seq: cur.apply_seq,
-					refresh_only: true,
-				})
-				continue
+		}
+		idxs[j] = cur_idx
+	}
+}
+
+priv fn fold_group_by_indices(
+	effects: Vec<gas.ActiveEffect>,
+	idxs: Vec<u64>,
+	require_alive_now: bool,
+) -> Option<gas.ActiveEffect> {
+	if idxs.is_empty() {
+		return .None
+	}
+	let cur_opt: Option<gas.ActiveEffect> = .None
+	for i in 0u64..idxs.len() {
+		let next = effects[idxs[i]]
+		let cap = if next.max_stacks == 0u32 { 1u32 } else { next.max_stacks }
+		let next_st = if next.stacks == 0u32 { 1u32 } else { next.stacks }
+		let fresh_st = if next.stack_policy == gas.STACK_ADD_STACK && next_st > cap { cap } else { next_st }
+		match cur_opt {
+			.None => {
+				let init = next
+				init.stacks = fresh_st
+				init.max_stacks = cap
+				cur_opt = .Some(init)
 			}
-			let keep_st = if cur_st.to_u64() > avail { avail } else { cur_st.to_u64() }
-			kept_pred = kept_pred + keep_st
-			let keep_u32 = if keep_st > std.u32.MAX.to_u64() { std.u32.MAX } else { keep_st.to_u32() }
-			next_list.push(gas.ActiveEffect {
-				target: cur.target,
-				attr_id: cur.attr_id,
-				op: cur.op,
-				magnitude: cur.magnitude,
-				remaining_s: cur.remaining_s,
-				grants_tag: cur.grants_tag,
-				prediction_key: cur.prediction_key,
-				stacks: keep_u32,
-				effect_id: cur.effect_id,
-				instant: cur.instant,
-				period_s: cur.period_s,
-				period_accum_s: cur.period_accum_s,
-				stack_policy: cur.stack_policy,
-				max_stacks: cur.max_stacks,
-				elapsed_s: cur.elapsed_s,
-				pulses_fired: cur.pulses_fired,
-				rem_f64: cur.rem_f64,
-				apply_seq: cur.apply_seq,
-				refresh_only: false,
-			})
-		} else {
-			next_list.push(cur)
+			.Some(prev) => {
+				if entry_alive_at_next(prev, next) {
+					let unstepped = next.age_s == 0.0 && next.elapsed_s == 0.0 && next.pulses_fired == 0u64
+					cur_opt = .Some(merge_two_grouped(prev, next, unstepped))
+				} else {
+					let init = next
+					init.stacks = fresh_st
+					init.max_stacks = cap
+					cur_opt = .Some(init)
+				}
+			}
 		}
 	}
-	effects = move next_list
-	confirmed_stacks + kept_pred
+	let .Some(final_ef) = cur_opt else { return .None }
+	if require_alive_now && final_ef.expired {
+		return .None
+	}
+	.Some(final_ef)
+}
+
+priv fn collapse_and_prune_effects(mut effects: Vec<gas.ActiveEffect>) {
+	let n = effects.len()
+	if n == 0u64 {
+		return ()
+	}
+	let visited: Vec<bool> = Vec.with_capacity<bool>(n)
+	for _ in 0u64..n {
+		visited.push(false)
+	}
+	let out: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(n)
+	for i in 0u64..n {
+		if visited[i] {
+			continue
+		}
+		let ef = effects[i]
+		if !is_grouped_effect(ef) {
+			visited[i] = true
+			if !ef.expired {
+				out.push(ef)
+			}
+			continue
+		}
+		let group_idxs: Vec<u64> = []
+		for j in i..n {
+			if !visited[j] && is_grouped_effect(effects[j]) && effects_same_identity(ef, effects[j]) {
+				visited[j] = true
+				group_idxs.push(j)
+			}
+		}
+		sort_effect_indices_by_seq(effects, mut group_idxs)
+		let any_alive = for k in 0u64..group_idxs.len() {
+			if !effects[group_idxs[k]].expired {
+				break true
+			}
+		} else {
+			false
+		}
+		if !any_alive {
+			continue
+		}
+		let prefix_len: u64 = 0u64
+		while prefix_len < group_idxs.len() && effects[group_idxs[prefix_len]].prediction_key == 0u64 {
+			prefix_len += 1u64
+		}
+		if prefix_len > 0u64 {
+			let prefix_idxs: Vec<u64> = Vec.with_capacity<u64>(prefix_len)
+			for k in 0u64..prefix_len {
+				prefix_idxs.push(group_idxs[k])
+			}
+			if fold_group_by_indices(effects, prefix_idxs, false) is .Some(merged_conf) {
+				if !merged_conf.expired {
+					out.push(merged_conf)
+				} else {
+					let needed_later = for k in prefix_len..group_idxs.len() {
+						if entry_alive_at_next(merged_conf, effects[group_idxs[k]]) {
+							break true
+						}
+					} else {
+						false
+					}
+					if needed_later {
+						out.push(merged_conf)
+					}
+				}
+			}
+		}
+		for k in prefix_len..group_idxs.len() {
+			out.push(effects[group_idxs[k]])
+		}
+	}
+	let out_idxs: Vec<u64> = Vec.with_capacity<u64>(out.len())
+	for i in 0u64..out.len() {
+		out_idxs.push(i)
+	}
+	sort_effect_indices_by_seq(out, mut out_idxs)
+	let sorted: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(out.len())
+	for i in 0u64..out_idxs.len() {
+		sorted.push(out[out_idxs[i]])
+	}
+	effects = move sorted
+}
+
+priv fn resolve_effective_effects(effects: Vec<gas.ActiveEffect>) -> Vec<gas.ActiveEffect> {
+	let n = effects.len()
+	let visited: Vec<bool> = Vec.with_capacity<bool>(n)
+	for _ in 0u64..n {
+		visited.push(false)
+	}
+	let effs: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(n)
+	for i in 0u64..n {
+		if visited[i] {
+			continue
+		}
+		let ef = effects[i]
+		if !is_grouped_effect(ef) {
+			visited[i] = true
+			if !ef.expired {
+				effs.push(ef)
+			}
+			continue
+		}
+		let group_idxs: Vec<u64> = []
+		for j in i..n {
+			if !visited[j] && is_grouped_effect(effects[j]) && effects_same_identity(ef, effects[j]) {
+				visited[j] = true
+				group_idxs.push(j)
+			}
+		}
+		sort_effect_indices_by_seq(effects, mut group_idxs)
+		if fold_group_by_indices(effects, group_idxs, true) is .Some(folded) {
+			effs.push(folded)
+		}
+	}
+	let eff_idxs: Vec<u64> = Vec.with_capacity<u64>(effs.len())
+	for i in 0u64..effs.len() {
+		eff_idxs.push(i)
+	}
+	sort_effect_indices_by_seq(effs, mut eff_idxs)
+	let sorted: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effs.len())
+	for i in 0u64..eff_idxs.len() {
+		sorted.push(effs[eff_idxs[i]])
+	}
+	sorted
 }
 
 /// Applies an effect to `effects` respecting its stacking policy (`STACK_NONE`, `STACK_REFRESH`, `STACK_ADD_STACK`).
-/// Predicted stacks (`prediction_key != 0`) are stored as separate entries from confirmed entries so
-/// rollback removes only the predicted delta. Returns the resulting total stack count.
+/// Predicted applications (`prediction_key != 0`) are preserved as separate sequence-ordered entries so
+/// confirming or rolling back in any order converges identically to direct server application.
+/// Returns the resulting effective stack count for this effect.
 pub fn gas.apply_effect(mut effects: Vec<gas.ActiveEffect>, ef: gas.ActiveEffect) -> u32 {
 	let eff_stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
 	let cap = if ef.max_stacks == 0u32 { 1u32 } else { ef.max_stacks }
-	let cap64 = cap.to_u64()
-	let ef_rem64 = if ef.remaining_s.is_finite() { ef.remaining_s.to_f64() } else { -2.0 }
+	let ef_rem64 = if ef.remaining_s < 0.0f32 {
+		-1.0
+	} else if ef.remaining_s.is_finite() {
+		ef.remaining_s.to_f64()
+	} else {
+		0.0
+	}
 	let max_seq: u64 = 0u64
 	for i in 0u64..effects.len() {
 		if effects[i].apply_seq > max_seq {
@@ -755,225 +934,8 @@ pub fn gas.apply_effect(mut effects: Vec<gas.ActiveEffect>, ef: gas.ActiveEffect
 		}
 	}
 	let ef_seq = if ef.apply_seq > 0u64 { ef.apply_seq } else { max_seq + 1u64 }
-	if ef.stack_policy == gas.STACK_REFRESH || ef.stack_policy == gas.STACK_ADD_STACK {
-		let total_existing: u64 = 0u64
-		let confirmed_existing: u64 = 0u64
-		let same_key_idx: Option<u64> = .None
-		let has_any_match = false
-		for i in 0u64..effects.len() {
-			let cur = effects[i]
-			if effects_same_identity(cur, ef) {
-				has_any_match = true
-				let cur_st: u64 = if cur.refresh_only {
-					0u64
-				} else if cur.stacks == 0u32 {
-					1u64
-				} else {
-					cur.stacks.to_u64()
-				}
-				total_existing = total_existing + cur_st
-				if cur.prediction_key == 0u64 {
-					confirmed_existing = confirmed_existing + cur_st
-				}
-				if cur.prediction_key == ef.prediction_key && same_key_idx.is_none() {
-					same_key_idx = .Some(i)
-				}
-			}
-		}
-		if same_key_idx is .Some(idx) {
-			let cur = effects[idx]
-			let ef_is_newer = ef_seq >= cur.apply_seq
-			let eff_cap = if ef_is_newer {
-				cap
-			} else if cur.max_stacks == 0u32 {
-				1u32
-			} else {
-				cur.max_stacks
-			}
-			let eff_cap64 = eff_cap.to_u64()
-			let cur_st_u64: u64 = if cur.refresh_only {
-				0u64
-			} else if cur.stacks == 0u32 {
-				1u64
-			} else {
-				cur.stacks.to_u64()
-			}
-			let (next_stacks, next_refresh_only) = if ef.stack_policy == gas.STACK_ADD_STACK {
-				let others = if ef.prediction_key == 0u64 {
-					if confirmed_existing > cur_st_u64 { confirmed_existing - cur_st_u64 } else { 0u64 }
-				} else {
-					if total_existing > cur_st_u64 { total_existing - cur_st_u64 } else { 0u64 }
-				}
-				let room_for_entry = if eff_cap64 > others { eff_cap64 - others } else { cur_st_u64 }
-				if room_for_entry == 0u64 && ef.prediction_key != 0u64 {
-					let req = if eff_stacks > eff_cap { eff_cap } else { eff_stacks }
-					(req, true)
-				} else {
-					let sum64 = cur_st_u64 + eff_stacks.to_u64()
-					let clamped64 = if sum64 > room_for_entry { room_for_entry } else { sum64 }
-					let st_u32 = if clamped64 > std.u32.MAX.to_u64() { std.u32.MAX } else { clamped64.to_u32() }
-					(st_u32, false)
-				}
-			} else {
-				let st_u32 = if cur.stacks == 0u32 { 1u32 } else { cur.stacks }
-				(st_u32, false)
-			}
-			let next_mag = if ef_is_newer { ef.magnitude } else { cur.magnitude }
-			let next_rem_s = if ef_is_newer { ef.remaining_s } else { cur.remaining_s }
-			let next_rem_f64 = if ef_is_newer { ef_rem64 } else { cur.rem_f64 }
-			let next_tag = if ef_is_newer { ef.grants_tag } else { cur.grants_tag }
-			let next_period_s = if ef_is_newer { ef.period_s } else { cur.period_s }
-			let (next_accum, next_elapsed, next_pulses) = if ef_is_newer {
-				rebase_period_state(cur, ef.period_s)
-			} else {
-				(cur.period_accum_s, cur.elapsed_s, cur.pulses_fired)
-			}
-			let next_seq = if ef_is_newer { ef_seq } else { cur.apply_seq }
-			effects[idx] = gas.ActiveEffect {
-				target: cur.target,
-				attr_id: cur.attr_id,
-				op: cur.op,
-				magnitude: next_mag,
-				remaining_s: next_rem_s,
-				grants_tag: next_tag,
-				prediction_key: cur.prediction_key,
-				stacks: next_stacks,
-				effect_id: cur.effect_id,
-				instant: cur.instant,
-				period_s: next_period_s,
-				period_accum_s: next_accum,
-				stack_policy: ef.stack_policy,
-				max_stacks: eff_cap,
-				elapsed_s: next_elapsed,
-				pulses_fired: next_pulses,
-				rem_f64: next_rem_f64,
-				apply_seq: next_seq,
-				refresh_only: next_refresh_only,
-			}
-			if ef.prediction_key == 0u64 && ef.stack_policy == gas.STACK_ADD_STACK {
-				let new_conf = (confirmed_existing - cur_st_u64) + next_stacks.to_u64()
-				let total_after = trim_predicted_stacks_to_cap(mut effects, ef, new_conf, eff_cap64)
-				return if total_after > std.u32.MAX.to_u64() { std.u32.MAX } else { total_after.to_u32() }
-			}
-			if ef.stack_policy == gas.STACK_REFRESH {
-				return next_stacks
-			}
-			let contrib: u64 = if next_refresh_only { 0u64 } else { next_stacks.to_u64() }
-			let total_after = (total_existing - cur_st_u64) + contrib
-			return if total_after > std.u32.MAX.to_u64() { std.u32.MAX } else { total_after.to_u32() }
-		}
-		if has_any_match {
-			if ef.stack_policy == gas.STACK_REFRESH {
-				// Store separate entry (predicted refresh over confirmed, or confirmed over predicted)
-				// so rollback preserves confirmed state and confirm applies the refresh.
-				effects.push(gas.ActiveEffect {
-					target: ef.target,
-					attr_id: ef.attr_id,
-					op: ef.op,
-					magnitude: ef.magnitude,
-					remaining_s: ef.remaining_s,
-					grants_tag: ef.grants_tag,
-					prediction_key: ef.prediction_key,
-					stacks: eff_stacks,
-					effect_id: ef.effect_id,
-					instant: ef.instant,
-					period_s: ef.period_s,
-					period_accum_s: ef.period_accum_s,
-					stack_policy: ef.stack_policy,
-					max_stacks: cap,
-					elapsed_s: ef.elapsed_s,
-					pulses_fired: ef.pulses_fired,
-					rem_f64: ef_rem64,
-					apply_seq: ef_seq,
-					refresh_only: false,
-				})
-				return eff_stacks
-			}
-			// STACK_ADD_STACK: confirmed effects take priority over predicted stacks at cap.
-			if ef.prediction_key == 0u64 {
-				let add64 = if eff_stacks.to_u64() > cap64 { cap64 } else { eff_stacks.to_u64() }
-				let add_stacks = if add64 > std.u32.MAX.to_u64() { std.u32.MAX } else { add64.to_u32() }
-				effects.push(gas.ActiveEffect {
-					target: ef.target,
-					attr_id: ef.attr_id,
-					op: ef.op,
-					magnitude: ef.magnitude,
-					remaining_s: ef.remaining_s,
-					grants_tag: ef.grants_tag,
-					prediction_key: 0u64,
-					stacks: add_stacks,
-					effect_id: ef.effect_id,
-					instant: ef.instant,
-					period_s: ef.period_s,
-					period_accum_s: ef.period_accum_s,
-					stack_policy: ef.stack_policy,
-					max_stacks: cap,
-					elapsed_s: ef.elapsed_s,
-					pulses_fired: ef.pulses_fired,
-					rem_f64: ef_rem64,
-					apply_seq: ef_seq,
-					refresh_only: false,
-				})
-				let total_after = trim_predicted_stacks_to_cap(mut effects, ef, add64, cap64)
-				return if total_after > std.u32.MAX.to_u64() { std.u32.MAX } else { total_after.to_u32() }
-			}
-			// Predicted STACK_ADD_STACK: add only the delta stacks within max_stacks as a separate entry,
-			// or a zero-stack refresh entry when already at the cap so confirmation still refreshes duration.
-			if total_existing >= cap64 {
-				let req = if eff_stacks > cap { cap } else { eff_stacks }
-				effects.push(gas.ActiveEffect {
-					target: ef.target,
-					attr_id: ef.attr_id,
-					op: ef.op,
-					magnitude: ef.magnitude,
-					remaining_s: ef.remaining_s,
-					grants_tag: ef.grants_tag,
-					prediction_key: ef.prediction_key,
-					stacks: req,
-					effect_id: ef.effect_id,
-					instant: ef.instant,
-					period_s: ef.period_s,
-					period_accum_s: ef.period_accum_s,
-					stack_policy: ef.stack_policy,
-					max_stacks: cap,
-					elapsed_s: ef.elapsed_s,
-					pulses_fired: ef.pulses_fired,
-					rem_f64: ef_rem64,
-					apply_seq: ef_seq,
-					refresh_only: true,
-				})
-				return if total_existing > std.u32.MAX.to_u64() { std.u32.MAX } else { total_existing.to_u32() }
-			}
-			let room = cap64 - total_existing
-			let add64 = if eff_stacks.to_u64() > room { room } else { eff_stacks.to_u64() }
-			let add_stacks = if add64 > std.u32.MAX.to_u64() { std.u32.MAX } else { add64.to_u32() }
-			effects.push(gas.ActiveEffect {
-				target: ef.target,
-				attr_id: ef.attr_id,
-				op: ef.op,
-				magnitude: ef.magnitude,
-				remaining_s: ef.remaining_s,
-				grants_tag: ef.grants_tag,
-				prediction_key: ef.prediction_key,
-				stacks: add_stacks,
-				effect_id: ef.effect_id,
-				instant: ef.instant,
-				period_s: ef.period_s,
-				period_accum_s: ef.period_accum_s,
-				stack_policy: ef.stack_policy,
-				max_stacks: cap,
-				elapsed_s: ef.elapsed_s,
-				pulses_fired: ef.pulses_fired,
-				rem_f64: ef_rem64,
-				apply_seq: ef_seq,
-				refresh_only: false,
-			})
-			let total_after = total_existing + add_stacks.to_u64()
-			return if total_after > std.u32.MAX.to_u64() { std.u32.MAX } else { total_after.to_u32() }
-		}
-	}
-	let initial_stacks = if ef.stack_policy == gas.STACK_ADD_STACK && eff_stacks > cap { cap } else { eff_stacks }
-	effects.push(gas.ActiveEffect {
+	let entry_stacks = if ef.stack_policy == gas.STACK_ADD_STACK && eff_stacks > cap { cap } else { eff_stacks }
+	let entry = gas.ActiveEffect {
 		target: ef.target,
 		attr_id: ef.attr_id,
 		op: ef.op,
@@ -981,7 +943,7 @@ pub fn gas.apply_effect(mut effects: Vec<gas.ActiveEffect>, ef: gas.ActiveEffect
 		remaining_s: ef.remaining_s,
 		grants_tag: ef.grants_tag,
 		prediction_key: ef.prediction_key,
-		stacks: initial_stacks,
+		stacks: entry_stacks,
 		effect_id: ef.effect_id,
 		instant: ef.instant,
 		period_s: ef.period_s,
@@ -992,9 +954,26 @@ pub fn gas.apply_effect(mut effects: Vec<gas.ActiveEffect>, ef: gas.ActiveEffect
 		pulses_fired: ef.pulses_fired,
 		rem_f64: ef_rem64,
 		apply_seq: ef_seq,
-		refresh_only: false,
-	})
-	initial_stacks
+		age_s: 0.0,
+		rem_initialized: true,
+		expired: false,
+	}
+	effects.push(entry)
+	if !is_grouped_effect(entry) {
+		return entry.stacks
+	}
+	collapse_and_prune_effects(mut effects)
+	let group_idxs: Vec<u64> = []
+	for i in 0u64..effects.len() {
+		if is_grouped_effect(effects[i]) && effects_same_identity(entry, effects[i]) {
+			group_idxs.push(i)
+		}
+	}
+	sort_effect_indices_by_seq(effects, mut group_idxs)
+	match fold_group_by_indices(effects, group_idxs, false) {
+		.Some(folded) => folded.stacks,
+		.None => 0u32,
+	}
 }
 
 pub fn gas.try_activate_ability(
@@ -1368,7 +1347,7 @@ priv fn apply_base_mod_columns(mut attrs: gas.Attribute.Columns, ef: gas.ActiveE
 
 priv fn rebuild_entity_tags(
 	base_tags: Map<u64, gas.TagSet>,
-	effects: Vec<gas.ActiveEffect>,
+	effective: Vec<gas.ActiveEffect>,
 	reg: gas.TagRegistry,
 	mut entity_tags: Map<ecs.Entity, gas.TagSet>,
 ) {
@@ -1381,14 +1360,142 @@ priv fn rebuild_entity_tags(
 			entity_tags.insert(e, bt)
 		}
 	}
-	for i in 0u64..effects.len() {
-		let ef = effects[i]
-		if !ef.refresh_only && ef.grants_tag != gas.TAG_NONE {
+	for i in 0u64..effective.len() {
+		let ef = effective[i]
+		if ef.grants_tag != gas.TAG_NONE {
 			let ts = entity_tags.lookup(ef.target) ?? gas.TagSet.empty()
 			reg.add_tag_id(mut ts, ef.grants_tag)
 			entity_tags.insert(ef.target, ts)
 		}
 	}
+}
+
+priv struct gas.PulseEvent {
+	pub effect: gas.ActiveEffect
+	pub count: u32
+}
+
+priv fn advance_entry_timer(ef: gas.ActiveEffect, dt: f32) -> gas.ActiveEffect {
+	let finite_rem = ef.remaining_s >= 0.0f32 && ef.remaining_s.is_finite()
+	let rem64 = resolve_rem64(ef)
+	let dt64 = if dt.is_finite() && dt > 0.0f32 { dt.to_f64() } else { 0.0 }
+	let next_rem64 = if ef.remaining_s < 0.0f32 {
+		-1.0
+	} else if finite_rem {
+		rem64 - dt64
+	} else {
+		0.0
+	}
+	let keep = ef.remaining_s < 0.0f32 || (finite_rem && next_rem64 > 1.0e-9)
+	let next_rem32 = if ef.remaining_s < 0.0f32 {
+		ef.remaining_s
+	} else if next_rem64 > 0.0 {
+		next_rem64.to_f32()
+	} else {
+		0.0f32
+	}
+	let prev_age = if ef.age_s.is_finite() && ef.age_s > 0.0 { ef.age_s } else { 0.0 }
+	let next_age = prev_age + dt64
+	let out = ef
+	out.remaining_s = next_rem32
+	out.rem_f64 = next_rem64
+	out.age_s = next_age
+	out.rem_initialized = true
+	out.expired = !keep
+	out
+}
+
+priv fn step_active_effects(
+	mut effects: Vec<gas.ActiveEffect>,
+	safe_dt: f32,
+) -> Vec<gas.PulseEvent> {
+	let n = effects.len()
+	let dt64 = if safe_dt.is_finite() && safe_dt > 0.0f32 { safe_dt.to_f64() } else { 0.0 }
+	let visited: Vec<bool> = Vec.with_capacity<bool>(n)
+	for _ in 0u64..n {
+		visited.push(false)
+	}
+	let pulses_out: Vec<gas.PulseEvent> = []
+	let next_list: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(n)
+
+	for i in 0u64..n {
+		if visited[i] {
+			continue
+		}
+		let ef = effects[i]
+		if ef.instant {
+			visited[i] = true
+			pulses_out.push(gas.PulseEvent { effect: ef, count: 1u32 })
+			continue
+		}
+		if !is_grouped_effect(ef) {
+			visited[i] = true
+			let (pulses, accum, next_el, next_fired, next_rem64, next_rem32, keep) = step_periodic_effect(ef, safe_dt)
+			if pulses > 0u32 {
+				pulses_out.push(gas.PulseEvent { effect: ef, count: pulses })
+			}
+			if keep {
+				let prev_age = if ef.age_s.is_finite() && ef.age_s > 0.0 { ef.age_s } else { 0.0 }
+				let updated = ef
+				updated.remaining_s = next_rem32
+				updated.instant = false
+				updated.period_accum_s = accum
+				updated.elapsed_s = next_el
+				updated.pulses_fired = next_fired
+				updated.rem_f64 = next_rem64
+				updated.age_s = prev_age + dt64
+				updated.rem_initialized = true
+				updated.expired = false
+				next_list.push(updated)
+			}
+			continue
+		}
+		let group_idxs: Vec<u64> = []
+		for j in i..n {
+			if !visited[j] && is_grouped_effect(effects[j]) && effects_same_identity(ef, effects[j]) {
+				visited[j] = true
+				group_idxs.push(j)
+			}
+		}
+		sort_effect_indices_by_seq(effects, mut group_idxs)
+		let m = group_idxs.len()
+		let eff_before = fold_group_by_indices(effects, group_idxs, true)
+		let last_k = m - 1u64
+		let handled_last = false
+		if eff_before is .Some(eff) {
+			if eff.period_s.is_finite() && eff.period_s > 0.0f32 {
+				let (pulses, accum, next_el, next_fired, next_rem64, next_rem32, keep) = step_periodic_effect(eff, safe_dt)
+				if pulses > 0u32 {
+					pulses_out.push(gas.PulseEvent { effect: eff, count: pulses })
+				}
+				for k in 0u64..last_k {
+					next_list.push(advance_entry_timer(effects[group_idxs[k]], safe_dt))
+				}
+				let last_ef = effects[group_idxs[last_k]]
+				let prev_age = if last_ef.age_s.is_finite() && last_ef.age_s > 0.0 { last_ef.age_s } else { 0.0 }
+				let updated = last_ef
+				updated.remaining_s = next_rem32
+				updated.instant = false
+				updated.period_accum_s = accum
+				updated.elapsed_s = next_el
+				updated.pulses_fired = next_fired
+				updated.rem_f64 = next_rem64
+				updated.age_s = prev_age + dt64
+				updated.rem_initialized = true
+				updated.expired = !keep
+				next_list.push(updated)
+				handled_last = true
+			}
+		}
+		if !handled_last {
+			for k in 0u64..m {
+				next_list.push(advance_entry_timer(effects[group_idxs[k]], safe_dt))
+			}
+		}
+	}
+	effects = move next_list
+	collapse_and_prune_effects(mut effects)
+	pulses_out
 }
 
 pub fn gas.step_effects_with_base_tags(
@@ -1401,47 +1508,16 @@ pub fn gas.step_effects_with_base_tags(
 	tick: u64,
 ) {
 	let safe_dt = if dt.is_finite() && dt > 0.0f32 { dt } else { 0.0f32 }
-	let kept: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
-	for i in 0u64..effects.len() {
-		let ef = effects[i]
-		if ef.instant {
-			apply_base_mod_columns(mut attrs, ef)
-			continue
-		}
-		let shadowed = ef.refresh_only || has_later_refresh_entry(effects, i)
-		let (pulses, accum, next_el, next_fired, next_rem64, next_rem32, keep) = step_periodic_effect(ef, safe_dt)
-		if !shadowed {
-			for _ in 0u32..pulses {
-				apply_base_mod_columns(mut attrs, ef)
-			}
-		}
-		if keep {
-			kept.push(gas.ActiveEffect {
-				target: ef.target,
-				attr_id: ef.attr_id,
-				op: ef.op,
-				magnitude: ef.magnitude,
-				remaining_s: next_rem32,
-				grants_tag: ef.grants_tag,
-				prediction_key: ef.prediction_key,
-				stacks: ef.stacks,
-				effect_id: ef.effect_id,
-				instant: false,
-				period_s: ef.period_s,
-				period_accum_s: accum,
-				stack_policy: ef.stack_policy,
-				max_stacks: ef.max_stacks,
-				elapsed_s: next_el,
-				pulses_fired: next_fired,
-				rem_f64: next_rem64,
-				apply_seq: ef.apply_seq,
-				refresh_only: ef.refresh_only,
-			})
+	let pulses = step_active_effects(mut effects, safe_dt)
+	for pi in 0u64..pulses.len() {
+		let ev = pulses[pi]
+		for _ in 0u32..ev.count {
+			apply_base_mod_columns(mut attrs, ev.effect)
 		}
 	}
-	effects = move kept
 
-	rebuild_entity_tags(base_tags, effects, reg, mut entity_tags)
+	let effective = resolve_effective_effects(effects)
+	rebuild_entity_tags(base_tags, effective, reg, mut entity_tags)
 
 	for row in 0u64..attrs.len() {
 		let e = attrs.entities[row]
@@ -1452,21 +1528,22 @@ pub fn gas.step_effects_with_base_tags(
 		let mul_prod = 1.0f32
 		let has_override = false
 		let override_val = 0.0f32
+		let override_seq: u64 = 0u64
 
-		for j in 0u64..effects.len() {
-			let ef = effects[j]
+		for j in 0u64..effective.len() {
+			let ef = effective[j]
 			if ef.period_s <= 0.0f32 && ef.target == e && ef.attr_id == aid && ef.magnitude.is_finite() {
-				if ef.refresh_only || has_later_refresh_entry(effects, j) {
-					continue
-				}
 				let stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
 				if ef.op == gas.OP_ADD {
 					add_sum = add_sum + ef.magnitude * stacks.to_f32()
 				} else if ef.op == gas.OP_MUL {
 					mul_prod = mul_prod * pow_f32_u32(ef.magnitude, stacks)
 				} else if ef.op == gas.OP_OVERRIDE {
-					has_override = true
-					override_val = ef.magnitude
+					if !has_override || ef.apply_seq >= override_seq {
+						has_override = true
+						override_seq = ef.apply_seq
+						override_val = ef.magnitude
+					}
 				}
 			}
 		}
@@ -1504,47 +1581,16 @@ pub fn gas.step_bank_effects(
 	dt: f32,
 ) {
 	let safe_dt = if dt.is_finite() && dt > 0.0f32 { dt } else { 0.0f32 }
-	let kept: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
-	for i in 0u64..effects.len() {
-		let ef = effects[i]
-		if ef.instant {
-			let _ = bank.modify_base(ef.target, ef.attr_id, ef.op, ef.magnitude, ef.stacks)
-			continue
-		}
-		let shadowed = ef.refresh_only || has_later_refresh_entry(effects, i)
-		let (pulses, accum, next_el, next_fired, next_rem64, next_rem32, keep) = step_periodic_effect(ef, safe_dt)
-		if !shadowed {
-			for _ in 0u32..pulses {
-				let _ = bank.modify_base(ef.target, ef.attr_id, ef.op, ef.magnitude, ef.stacks)
-			}
-		}
-		if keep {
-			kept.push(gas.ActiveEffect {
-				target: ef.target,
-				attr_id: ef.attr_id,
-				op: ef.op,
-				magnitude: ef.magnitude,
-				remaining_s: next_rem32,
-				grants_tag: ef.grants_tag,
-				prediction_key: ef.prediction_key,
-				stacks: ef.stacks,
-				effect_id: ef.effect_id,
-				instant: false,
-				period_s: ef.period_s,
-				period_accum_s: accum,
-				stack_policy: ef.stack_policy,
-				max_stacks: ef.max_stacks,
-				elapsed_s: next_el,
-				pulses_fired: next_fired,
-				rem_f64: next_rem64,
-				apply_seq: ef.apply_seq,
-				refresh_only: ef.refresh_only,
-			})
+	let pulses = step_active_effects(mut effects, safe_dt)
+	for pi in 0u64..pulses.len() {
+		let ev = pulses[pi]
+		for _ in 0u32..ev.count {
+			let _ = bank.modify_base(ev.effect.target, ev.effect.attr_id, ev.effect.op, ev.effect.magnitude, ev.effect.stacks)
 		}
 	}
-	effects = move kept
 
-	rebuild_entity_tags(base_tags, effects, reg, mut entity_tags)
+	let effective = resolve_effective_effects(effects)
+	rebuild_entity_tags(base_tags, effective, reg, mut entity_tags)
 
 	for i in 0u64..bank.order.len() {
 		let key = bank.order[i]
@@ -1555,20 +1601,21 @@ pub fn gas.step_bank_effects(
 		let mul_prod = 1.0f32
 		let has_override = false
 		let override_val = 0.0f32
-		for j in 0u64..effects.len() {
-			let ef = effects[j]
+		let override_seq: u64 = 0u64
+		for j in 0u64..effective.len() {
+			let ef = effective[j]
 			if ef.period_s <= 0.0f32 && ef.target == key.entity && ef.attr_id == key.attr_id && ef.magnitude.is_finite() {
-				if ef.refresh_only || has_later_refresh_entry(effects, j) {
-					continue
-				}
 				let stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
 				if ef.op == gas.OP_ADD {
 					add_sum = add_sum + ef.magnitude * stacks.to_f32()
 				} else if ef.op == gas.OP_MUL {
 					mul_prod = mul_prod * pow_f32_u32(ef.magnitude, stacks)
 				} else if ef.op == gas.OP_OVERRIDE {
-					has_override = true
-					override_val = ef.magnitude
+					if !has_override || ef.apply_seq >= override_seq {
+						has_override = true
+						override_seq = ef.apply_seq
+						override_val = ef.magnitude
+					}
 				}
 			}
 		}
@@ -1599,31 +1646,12 @@ pub fn gas.rollback_prediction_key(mut effects: Vec<gas.ActiveEffect>, key: u64)
 		}
 	}
 	effects = move kept
+	collapse_and_prune_effects(mut effects)
 	removed
 }
 
-priv fn sort_effect_indices_by_seq(effects: Vec<gas.ActiveEffect>, mut idxs: Vec<u64>) {
-	let n = idxs.len()
-	for i in 1u64..n {
-		let cur_idx = idxs[i]
-		let cur_seq = effects[cur_idx].apply_seq
-		let j = i
-		while j > 0u64 {
-			let prev_idx = idxs[j - 1u64]
-			let prev_seq = effects[prev_idx].apply_seq
-			if prev_seq > cur_seq || (prev_seq == cur_seq && prev_idx > cur_idx) {
-				idxs[j] = prev_idx
-				j -= 1u64
-			} else {
-				break
-			}
-		}
-		idxs[j] = cur_idx
-	}
-}
-
 /// Confirms all predicted effects tagged with `key` (clearing their prediction key to `0` and
-/// merging stacked entries in application-sequence order regardless of confirmation order),
+/// folding confirmed stack groups in application-sequence order regardless of confirmation order),
 /// returning the count confirmed.
 pub fn gas.confirm_prediction_key(mut effects: Vec<gas.ActiveEffect>, key: u64) -> u64 {
 	if key == 0u64 {
@@ -1642,83 +1670,14 @@ pub fn gas.confirm_prediction_key(mut effects: Vec<gas.ActiveEffect>, key: u64) 
 			effects[i].apply_seq = i + 1u64
 		}
 	}
-	let confirmed_idxs: Vec<u64> = []
-	let promoted_idxs: Vec<u64> = []
-	let remaining_idxs: Vec<u64> = []
-	for i in 0u64..n {
-		let pk = effects[i].prediction_key
-		if pk == 0u64 {
-			confirmed_idxs.push(i)
-		} else if pk == key {
-			promoted_idxs.push(i)
-		} else {
-			remaining_idxs.push(i)
-		}
-	}
-	sort_effect_indices_by_seq(effects, mut confirmed_idxs)
-	sort_effect_indices_by_seq(effects, mut promoted_idxs)
-	sort_effect_indices_by_seq(effects, mut remaining_idxs)
-
 	let confirmed: u64 = 0u64
-	let rebuilt: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(n)
-	// Pass 1a: apply already-confirmed entries in sequence order.
-	for i in 0u64..confirmed_idxs.len() {
-		let _ = gas.apply_effect(mut rebuilt, effects[confirmed_idxs[i]])
-	}
-	// Pass 1b: merge newly-confirmed entries in sequence order.
-	for i in 0u64..promoted_idxs.len() {
-		let ef = effects[promoted_idxs[i]]
-		confirmed += 1u64
-		let promoted = gas.ActiveEffect {
-			target: ef.target,
-			attr_id: ef.attr_id,
-			op: ef.op,
-			magnitude: ef.magnitude,
-			remaining_s: ef.remaining_s,
-			grants_tag: ef.grants_tag,
-			prediction_key: 0u64,
-			stacks: ef.stacks,
-			effect_id: ef.effect_id,
-			instant: ef.instant,
-			period_s: ef.period_s,
-			period_accum_s: ef.period_accum_s,
-			stack_policy: ef.stack_policy,
-			max_stacks: ef.max_stacks,
-			elapsed_s: ef.elapsed_s,
-			pulses_fired: ef.pulses_fired,
-			rem_f64: ef.rem_f64,
-			apply_seq: ef.apply_seq,
-			refresh_only: false,
+	for i in 0u64..n {
+		if effects[i].prediction_key == key {
+			effects[i].prediction_key = 0u64
+			confirmed += 1u64
 		}
-		let _ = gas.apply_effect(mut rebuilt, promoted)
 	}
-	// Pass 2: re-apply remaining unconfirmed predicted entries in sequence order.
-	for i in 0u64..remaining_idxs.len() {
-		let ef = effects[remaining_idxs[i]]
-		let pred = gas.ActiveEffect {
-			target: ef.target,
-			attr_id: ef.attr_id,
-			op: ef.op,
-			magnitude: ef.magnitude,
-			remaining_s: ef.remaining_s,
-			grants_tag: ef.grants_tag,
-			prediction_key: ef.prediction_key,
-			stacks: ef.stacks,
-			effect_id: ef.effect_id,
-			instant: ef.instant,
-			period_s: ef.period_s,
-			period_accum_s: ef.period_accum_s,
-			stack_policy: ef.stack_policy,
-			max_stacks: ef.max_stacks,
-			elapsed_s: ef.elapsed_s,
-			pulses_fired: ef.pulses_fired,
-			rem_f64: ef.rem_f64,
-			apply_seq: ef.apply_seq,
-			refresh_only: false,
-		}
-		let _ = gas.apply_effect(mut rebuilt, pred)
-	}
-	effects = move rebuilt
+	collapse_and_prune_effects(mut effects)
 	confirmed
 }
 
