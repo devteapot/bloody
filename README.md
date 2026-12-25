@@ -192,9 +192,12 @@ blood build inspect_cli.main -o /tmp/inspect_cli
 /tmp/inspect_cli --port 7777 scene-edit @edit.json
 /tmp/inspect_cli --port 7777 play-start --live
 /tmp/inspect_cli --port 7777 hold -- git merge feature
+/tmp/inspect_cli --port 7777 wait scenes play
 ```
 
 `hold` exits with the status of the command. If the scenes do not load afterwards, it prints the problems, and it exits with 1 if the command itself succeeded. If it cannot reach the server, it does not run the command. Each call is a new connection, so a separate call cannot undo an earlier edit. To undo, send `scene.edit` and `scene.undo` as two lines of one `batch`.
+
+`wait` blocks until one of the listed keys changes, prints the result of `events.next`, and exits with 0. If the connection ends first, it exits with 1. It waits for changes from the moment it starts. To miss nothing between two calls, pass the numbers from the last result, for example `wait scenes play --since 14 --instance 9f86d081884c7d65`.
 
 A game gets the `serve` command from `agent_native.serve`, which needs an `agent_native.Game` implementation that hands out the app's world. See `games/arena3d/main.blood`. The caller also provides a `hot_reload.FileWatcher`: `hot_reload_native.FileWatcher.Native` to watch the scene files, or `hot_reload.FileWatcher.Null` to load changes only when a client runs into them.
 

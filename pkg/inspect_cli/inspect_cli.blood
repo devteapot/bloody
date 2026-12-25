@@ -198,6 +198,14 @@ pub fn inspect_cli.parse_args(args: [str]) -> inspect_cli.CliOptions {
 		} else if a == "--live" && !opts.positional.is_empty() && opts.positional[0] == "play-start" {
 			opts.positional.push(a.clone())
 			i += 1u64
+		} else if (a == "--since" || a == "--instance") && !opts.positional.is_empty() && opts.positional[0] == "wait" {
+			if i + 1u64 >= args.len {
+				opts.parse_error = "missing value for ${a}"
+				return opts
+			}
+			opts.positional.push(a.clone())
+			opts.positional.push(args[i + 1u64].clone())
+			i += 2u64
 		} else if a.starts_with("--") {
 			opts.parse_error = "unknown flag '${a}'"
 			return opts
@@ -209,12 +217,42 @@ pub fn inspect_cli.parse_args(args: [str]) -> inspect_cli.CliOptions {
 	opts
 }
 
+/// Builds the request of `wait <key>... [--since <seq> --instance <id>]`.
+priv fn build_wait(args: [str]) -> inspect_cli.BuildCallResult {
+	let p = agent_native.EventsNextParams { keys: [] }
+	let i: u64 = 0u64
+	while i < args.len {
+		if i + 1u64 < args.len && args[i] == "--instance" {
+			p.instance = args[i + 1u64].clone()
+			i += 2u64
+		} else if i + 1u64 < args.len && args[i] == "--since" {
+			p.since = try { .Some(std.num.parse_u64(args[i + 1u64])?) } catch {
+				std.Malformed { .. } | std.Overflow { .. } => return inspect_cli.BuildCallResult.Err { message: "invalid number '${args[i + 1u64]}' for --since" }
+			}
+			i += 2u64
+		} else {
+			p.keys.push(args[i].clone())
+			i += 1u64
+		}
+	}
+	if p.keys.is_empty() {
+		return inspect_cli.BuildCallResult.Err { message: "usage: wait <key>... [--since <seq> --instance <id>]" }
+	}
+	if p.since is .None != p.instance.is_empty() {
+		return inspect_cli.BuildCallResult.Err { message: "wait needs both --since and --instance, or neither" }
+	}
+	inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "events.next", params_json: std.json.encode(p) } }
+}
+
 /// Builds a JSON-RPC method and params payload from positional subcommand arguments.
 pub fn inspect_cli.build_call(pos: [str]) -> inspect_cli.BuildCallResult {
 	if pos.len == 0u64 {
 		return inspect_cli.BuildCallResult.Err { message: "missing command" }
 	}
 	let cmd = pos[0]
+	if cmd == "wait" {
+		return build_wait(pos[1u64..pos.len])
+	}
 	if cmd == "schema" {
 		return inspect_cli.BuildCallResult.Ok { spec: inspect_cli.RpcCallSpec { method: "world.schema", params_json: "{}" } }
 	}
@@ -658,7 +696,10 @@ priv fn help_text() -> str {
 	s.push("  play-start [--live]                    Start the game from the scene files. With --live, scene edits also reach it\n")
 	s.push("  play-stop                              Stop the game and discard its world\n")
 	s.push("  hold -- <command> [args...]            Keep the scenes from changing while <command> changes the files,\n")
-	s.push("                                         then load the files and exit with the status of <command>\n\n")
+	s.push("                                         then load the files and exit with the status of <command>\n")
+	s.push("  wait <key>...                          Wait until something changes, and print what. The keys are entities,\n")
+	s.push("                                         table:<name>, scenes, play, plugins, media, and viewport\n")
+	s.push("       [--since <seq> --instance <id>]   Start after an earlier result instead of now\n\n")
 	s.push("  An undo takes back the edits of its own connection, and each command above is a new connection.\n")
 	s.push("  To undo, send scene.edit and scene.undo as lines of the same batch.\n\n")
 	s.push("Entity and plugin commands:\n")
@@ -682,6 +723,7 @@ priv fn help_text() -> str {
 	s.push("  inspect_cli --port 7777 viewport --out /tmp/frame.png\n")
 	s.push("  inspect_cli step 10 | pong_native inspect\n")
 	s.push("  inspect_cli --port 7777 hold -- git merge feature\n")
+	s.push("  inspect_cli --port 7777 wait scenes play\n")
 	s
 }
 
@@ -729,6 +771,21 @@ priv fn resolve_command_at_files(pos: [str]) -> Option<(Vec<str>, str)> needs { 
 		}
 	}
 	.Some((out, ""))
+}
+
+/// Asks for the next change. Without a starting point in `params_json`, it first asks the server for the current one.
+priv fn call_wait(mut cli: agent_native.RpcClient, params_json: str) -> Option<agent.RpcResponse> needs { std.sys.Net } {
+	let p = try { std.json.decode<agent_native.EventsNextParams>(params_json)? } catch { std.json.Bad { .. } => return .None }
+	if p.since is .None {
+		let .Some(first) = cli.call("events.next", params_json) else { return .None }
+		if !first.ok {
+			return .Some(first)
+		}
+		let start = try { std.json.decode<agent_native.EventsNextResult>(first.result_json)? } catch { std.json.Bad { .. } => return .None }
+		p.since = .Some(start.seq)
+		p.instance = start.instance.clone()
+	}
+	cli.call("events.next", std.json.encode(p))
 }
 
 priv fn read_all_stdin() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -989,7 +1046,8 @@ pub fn inspect_cli.run_with_args(args: [str]) -> u8 needs { std.sys.Env, std.sys
 		cli.set_bearer_token(opts.token)
 	}
 
-	let .Some(resp) = cli.call(spec.method, spec.params_json) else {
+	let answer = if cmd == "wait" { call_wait(mut cli, spec.params_json) } else { cli.call(spec.method, spec.params_json) }
+	let .Some(resp) = answer else {
 		std.sys.Stdio.eprintln("error: no response from ${opts.host}:${opts.port}")
 		return 1u8
 	}
@@ -1302,10 +1360,10 @@ test "inspect_cli run_with_args supports --help, --format-only, and @file JSON l
 	}
 }
 
-/// Accepts one client, gives it one of `answers` for each request, and returns the methods that it asked for.
+/// Accepts one client, gives it one of `answers` for each request, and returns its requests.
 /// An answer of `.None` closes the connection.
 /// It returns an empty list if anything goes wrong.
-priv fn serve_answers(listener: std.os.Fd, answers: [Option<agent.RpcResponse>]) -> Vec<str> needs { std.sys.Net } {
+priv fn serve_answers(listener: std.os.Fd, answers: [Option<agent.RpcResponse>]) -> Vec<agent.RpcRequest> needs { std.sys.Net } {
 	try {
 		answer_client(listener, answers)?
 	} catch {
@@ -1313,24 +1371,24 @@ priv fn serve_answers(listener: std.os.Fd, answers: [Option<agent.RpcResponse>])
 	}
 }
 
-priv fn answer_client(listener: std.os.Fd, answers: [Option<agent.RpcResponse>]) -> Vec<str> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn answer_client(listener: std.os.Fd, answers: [Option<agent.RpcResponse>]) -> Vec<agent.RpcRequest> needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
 	let peer = std.sys.Net.accept(listener)?
 	defer std.sys.Net.close_quiet(move peer)
-	let methods: Vec<str> = []
+	let requests: Vec<agent.RpcRequest> = []
 	let inbox = std.bytes.Bytes.new()
 	for i in 0u64..answers.len {
 		while !inbox.to_str()?.ends_with("\n") {
 			if std.sys.Net.recv_upto(peer, mut inbox, 65536u64)? == 0u64 {
-				return methods
+				return requests
 			}
 		}
 		let req = std.json.decode<agent.RpcRequest>(inbox.to_str()?.trim())?
 		inbox.clear()
-		methods.push(req.method.clone())
-		let .Some(answer) = answers[i] else { return methods }
+		requests.push(req.clone())
+		let .Some(answer) = answers[i] else { return requests }
 		std.sys.Net.send(peer, "${std.json.encode(agent.RpcResponse { id: req.id, ..answer.clone() })}\n")?
 	}
-	methods
+	requests
 }
 
 priv fn ok_answer(result_json: str) -> Option<agent.RpcResponse> {
@@ -1346,8 +1404,9 @@ priv struct CliRun {
 	code: u8
 	stdout: str
 	stderr: str
-	/// The methods that reached the server.
+	/// The methods and the parameters of the requests that reached the server.
 	methods: Vec<str>
+	params: Vec<str>
 }
 
 /// Runs the CLI with `args` against a server that gives `answers`, with `stdin` as its input.
@@ -1364,13 +1423,19 @@ priv fn run_against(answers: [Option<agent.RpcResponse>], args: [str], stdin: st
 	provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
 		std.sys.Stdio.Capture.feed_text(stdin)
 		let code = 0u8
-		let methods: Vec<str> = []
+		let requests: Vec<agent.RpcRequest> = []
 		scope {
 			let server = fork { serve_answers(listener, answers) }
 			code = inspect_cli.run_with_args(all.view_of()) catch { std.sys.IoError { .. } => 255u8 }
-			methods = server.join_ok()
+			requests = server.join_ok()
 		}
-		CliRun { code: code, stdout: std.sys.Stdio.Capture.stdout_text()?, stderr: std.sys.Stdio.Capture.stderr_text()?, methods: methods }
+		CliRun {
+			code: code,
+			stdout: std.sys.Stdio.Capture.stdout_text()?,
+			stderr: std.sys.Stdio.Capture.stderr_text()?,
+			methods: [req.method.clone() for req in requests],
+			params: [req.params_json.clone() for req in requests],
+		}
 	}
 }
 
@@ -1457,6 +1522,8 @@ test "inspect_cli sends scene and play commands, and a batch can undo its own ed
 			("play-start", "play.start", "{\"live\":false}"),
 			("play-start --live", "play.start", "{\"live\":true}"),
 			("play-stop", "play.stop", "{}"),
+			("wait scenes table:bodies", "events.next", "{\"keys\":[\"scenes\",\"table:bodies\"],\"since\":null,\"instance\":\"\"}"),
+			("wait --since 7 scenes --instance ab12", "events.next", "{\"keys\":[\"scenes\"],\"since\":7,\"instance\":\"ab12\"}"),
 		] {
 			provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
 				let args: Vec<str> = [a.clone() for a in "--format-only ${command}".split(" ")]
@@ -1465,7 +1532,7 @@ test "inspect_cli sends scene and play commands, and a batch can undo its own ed
 				assert(req.method == method && req.params_json == params)
 			}
 		}
-		for command in ["scene-get yard", "scene-edit", "scene-edit {}", "scene-edit @/mem/none.json", "play-start now", "play-start --live now", "scene-list --live", "undo", "redo", "restore {}"] {
+		for command in ["scene-get yard", "scene-edit", "scene-edit {}", "scene-edit @/mem/none.json", "play-start now", "play-start --live now", "scene-list --live", "undo", "redo", "restore {}", "wait", "wait --since 7 --instance ab12", "wait play --since 7", "wait play --instance ab12", "wait play --since x --instance ab12", "wait play --instance ab12 --since", "scene-list --since 7"] {
 			provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
 				let args: Vec<str> = [a.clone() for a in "--format-only ${command}".split(" ")]
 				assert(inspect_cli.run_with_args(args.view_of())? == 1u8)
@@ -1484,5 +1551,28 @@ test "inspect_cli sends scene and play commands, and a batch can undo its own ed
 		assert(batch.code == 0u8 && batch.stdout == "[1]\n[2]\n" && batch.methods == ["scene.edit", "scene.undo"])
 		let half = run_against([ok_answer("[1]"), failed_answer("refused", details)], ["batch"], "${std.text.join(lines, "\n")}\n")?
 		assert(half.code == 1u8 && half.stdout == "[1]\n" && half.stderr == refused.stderr)
+	}
+}
+
+test "inspect_cli wait asks for a starting point and then for the next change" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.SystemProcess, std.tasks.PoolTasks } {
+		let start = ok_answer("{\"instance\":\"ab12\",\"seq\":7,\"changed\":[]}")
+		let news = "{\"instance\":\"ab12\",\"seq\":9,\"changed\":[\"play\"]}"
+		let run = run_against([start.clone(), ok_answer(news)], ["wait", "play", "scenes"], "")?
+		assert(run.code == 0u8 && run.stdout == "${news}\n" && run.stderr == "")
+		assert(run.methods == ["events.next", "events.next"])
+		// With a starting point there is one request, and it is the same as the second one above.
+		let next = run_against([ok_answer(news)], ["wait", "play", "scenes", "--since", "7", "--instance", "ab12"], "")?
+		assert(next.code == 0u8 && next.stdout == "${news}\n" && next.params == [run.params[1].clone()])
+
+		// The connection ends, before or after the starting point.
+		let gone: Option<agent.RpcResponse> = .None
+		for asked in 1u64..=2u64 {
+			let answers: Vec<Option<agent.RpcResponse>> = [start.clone(), gone.clone()]
+			let lost = run_against(answers.view_of()[2u64 - asked..2u64], ["wait", "play"], "")?
+			assert(lost.code == 1u8 && lost.stdout == "" && lost.stderr.contains("no response from") && lost.methods.len() == asked)
+		}
+		let unknown = run_against([failed_answer("unknown_key", "{\"key\":\"plai\"}")], ["wait", "plai"], "")?
+		assert(unknown.code == 1u8 && unknown.stderr == "error: unknown_key {\"key\":\"plai\"}\n" && unknown.methods.len() == 1u64)
 	}
 }
