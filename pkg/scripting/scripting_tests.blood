@@ -868,3 +868,151 @@ fn mod_float() { return -7.0 % 3.0 }
 		_ => assert(false),
 	}
 }
+
+// ---- Regression tests for R2-S6-9 through R2-S6-14 ----
+
+test "regression R2-S6-9 R2-S6-10 R2-S6-11 emit_command caps, zero-copy len/index with copy fuel, and atomic reload rollback" {
+	// R2-S6-9: emit_command charges allocation memory and caps pending command count.
+	let cmd_mem_src = "
+fn spam_big() {
+	let s = \"0123456789abcdef\"
+	for i in 0..14 {
+		s = s + s
+	}
+	for i in 0..2000 {
+		emit_command(\"p\", \"c\", s)
+	}
+	return 1
+}
+
+fn spam_count() {
+	for i in 0..2000 {
+		emit_command(\"p\", \"c\", \"\")
+	}
+	return 1
+}
+"
+	let rt_cmd = scripting.ScriptRuntime.default()
+	rt_cmd.load_source("cmd_caps", cmd_mem_src)?
+	match try rt_cmd.call_fn("cmd_caps", "spam_big", []) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		.Err(scripting.ScriptError.FuelExhausted { .. }) => (),
+		_ => assert(false),
+	}
+	assert(rt_cmd.vm.memory_bytes_used <= rt_cmd.vm.max_memory_bytes)
+	assert(rt_cmd.drain_commands().len() < 16u64)
+
+	match try rt_cmd.call_fn("cmd_caps", "spam_count", []) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		_ => assert(false),
+	}
+	assert(rt_cmd.drain_commands().len() == scripting.MAX_PENDING_COMMANDS)
+
+	// R2-S6-10: len(xs) and xs[i] avoid O(N) list cloning; whole-list copy charges fuel.
+	let list_src = "
+fn sum_len(xs) {
+	let s = 0
+	for i in 0..12000 {
+		s = s + len(xs)
+	}
+	return s
+}
+
+fn sum_idx(xs) {
+	let s = 0
+	for i in 0..2000 {
+		s = s + xs[i]
+	}
+	return s
+}
+
+fn copy_bomb(xs) {
+	let n = 0
+	for i in 0..12000 {
+		let y = xs
+		n += 1
+	}
+	return n
+}
+"
+	let rt_list = scripting.ScriptRuntime.default()
+	rt_list.load_source("list_perf", list_src)?
+	let big_list: Vec<scripting.ScriptValue> = Vec.with_capacity<scripting.ScriptValue>(40000u64)
+	for i in 0u64..40000u64 {
+		big_list.push(scripting.ScriptValue.Int(1i64))
+	}
+	let big_val = scripting.ScriptValue.List(move big_list)
+	assert(rt_list.call_fn("list_perf", "sum_len", [big_val.clone()])? == scripting.ScriptValue.Int(480000000i64))
+	assert(rt_list.call_fn("list_perf", "sum_idx", [big_val.clone()])? == scripting.ScriptValue.Int(2000i64))
+	match try rt_list.call_fn("list_perf", "copy_bomb", [big_val]) {
+		.Err(scripting.ScriptError.FuelExhausted { .. }) => (),
+		_ => assert(false),
+	}
+
+	// R2-S6-11: failed reload_source and load_source roll back queued logs and commands.
+	let rt_rel = scripting.ScriptRuntime.default()
+	rt_rel.load_source("mod_a", "let x = 1\nfn ok() { log_info(\"keep\"); emit_command(\"p\", \"ok\", \"{}\"); return x }")?
+	let _ = rt_rel.call_fn("mod_a", "ok", [])?
+	assert(rt_rel.vm.logs.len() == 1u64 && rt_rel.vm.pending_commands.len() == 1u64)
+
+	let bad_rel = "emit_command(\"p\", \"boom\", \"x\")\nlog_info(\"side\")\nlet q = 1 / 0"
+	assert((try rt_rel.reload_source("mod_a", bad_rel)).is_err())
+	assert(rt_rel.vm.logs.len() == 1u64 && rt_rel.vm.logs[0] == "keep")
+	assert(rt_rel.vm.pending_commands.len() == 1u64)
+
+	assert((try rt_rel.load_source("mod_b", bad_rel)).is_err())
+	assert(rt_rel.vm.logs.len() == 1u64)
+	assert(rt_rel.vm.pending_commands.len() == 1u64)
+}
+
+test "regression R2-S6-12 R2-S6-13 R2-S6-14 json_decode trailing input, exact float fmod, and push lvalue/eval order" {
+	// R2-S6-12: json_decode rejects trailing non-whitespace tokens, accepts trailing whitespace.
+	let bad_jsons: Vec<str> = ["1 junk", "[1] junk", "{\"a\":1} junk", "true false", "1 2"]
+	for i in 0u64..bad_jsons.len() {
+		match try scripting.json_to_value(bad_jsons[i]) {
+			.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+			_ => assert(false),
+		}
+	}
+	assert(scripting.json_to_value("  42 \n\t ")? == scripting.ScriptValue.Int(42i64))
+
+	// R2-S6-13: float % uses exact IEEE-754 fmod without precision loss on large quotients.
+	// R2-S6-14: push mutates nested field/index lvalues, evaluates element before reading target, and rejects rvalues.
+	let src = "
+fn mod_large() { return 100000000000000000000.0 % 3.0 }
+fn mod_large_neg() { return -100000000000000000000.0 % 3.0 }
+fn mod_neg_div() { return 7.0 % -3.0 }
+
+fn push_nested() {
+	let m = {\"items\": []}
+	push(m.items, 1)
+	let grid = [[10]]
+	push(grid[0], 20)
+	let xs = []
+	push(xs, push(xs, 1))
+	return [len(m.items), m.items[0], len(grid[0]), grid[0][1], len(xs), xs[0], len(xs[1])]
+}
+
+fn push_rvalue() {
+	return push([1, 2], 3)
+}
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("r2_low", src)?
+	assert(rt.call_fn("r2_low", "mod_large", [])? == scripting.ScriptValue.Float(1.0))
+	assert(rt.call_fn("r2_low", "mod_large_neg", [])? == scripting.ScriptValue.Float(-1.0))
+	assert(rt.call_fn("r2_low", "mod_neg_div", [])? == scripting.ScriptValue.Float(1.0))
+	assert(rt.call_fn("r2_low", "push_nested", [])? == scripting.ScriptValue.List([
+		scripting.ScriptValue.Int(1i64),
+		scripting.ScriptValue.Int(1i64),
+		scripting.ScriptValue.Int(2i64),
+		scripting.ScriptValue.Int(20i64),
+		scripting.ScriptValue.Int(2i64),
+		scripting.ScriptValue.Int(1i64),
+		scripting.ScriptValue.Int(1i64),
+	]))
+	match try rt.call_fn("r2_low", "push_rvalue", []) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		_ => assert(false),
+	}
+}

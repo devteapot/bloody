@@ -103,7 +103,7 @@ pub struct net.WorldDelta {
 	pub tables: Vec<net.TableDelta>
 }
 
-/// Captures only replicated tables whose write epoch advanced since `last_epochs`.
+/// Captures only replicated tables whose write sequence advanced since `last_epochs`.
 pub fn net.build_world_delta<W: ecs.Reflect>(
 	w: W,
 	zone_id: u32,
@@ -121,13 +121,14 @@ pub fn net.build_world_delta<W: ecs.Reflect>(
 	for i in 0..n {
 		if ecs.Reflect.table_info(w, i) is .Some(info) {
 			let mode = net.parse_replicate_policy(info.policy)
-			if mode != .None && info.epoch > last_epochs[i] {
+			let wseq = ecs.Reflect.table_write_seq(w, i)
+			if mode != .None && !(mode == .Owner && info.storage == "resource") && wseq > last_epochs[i] {
 				deltas.push(net.TableDelta {
 					table_idx: i,
 					epoch: info.epoch,
 					packed_bytes: ecs.Reflect.pack_table(w, i),
 				})
-				last_epochs[i] = info.epoch
+				last_epochs[i] = wseq
 			}
 		}
 	}
@@ -167,10 +168,45 @@ priv fn validate_packed_table_entities(packed: [u8], storage: str) -> bool {
 	true
 }
 
+priv fn stamp_packed_table_tick(packed: [u8], storage: str, tick: u64) -> Option<Vec<u8>> {
+	if storage == "resource" {
+		return .None
+	}
+	if storage == "relation" {
+		let .Some(rs) = ecs.unpack_value<ecs.RelationSnapshot>(packed) else {
+			return .None
+		}
+		if rs.epoch >= tick {
+			return .None
+		}
+		return .Some(ecs.pack_value(ecs.RelationSnapshot { epoch: tick, pairs: rs.pairs }))
+	}
+	let .Some(pt) = ecs.packed_table_decode(packed) else {
+		return .None
+	}
+	if pt.epoch >= tick {
+		return .None
+	}
+	.Some(ecs.packed_table_encode(tick, pt.entities, pt.blobs))
+}
+
 pub fn net.apply_world_delta<W: ecs.Reflect>(mut w: W, delta: net.WorldDelta) -> bool {
 	if delta.tick > net.MAX_VALID_TICK {
 		return false
 	}
+	let n = ecs.Reflect.table_count(w)
+	let max_rep_epoch: u64 = 0u64
+	for ti in 0u64..n {
+		if ecs.Reflect.table_info(w, ti) is .Some(info) {
+			if net.parse_replicate_policy(info.policy) != .None && info.epoch > max_rep_epoch {
+				max_rep_epoch = info.epoch
+			}
+		}
+	}
+	if delta.tick < max_rep_epoch {
+		return false
+	}
+
 	let ok = true
 	for i in 0..delta.tables.len() {
 		let td = delta.tables[i]
@@ -178,11 +214,24 @@ pub fn net.apply_world_delta<W: ecs.Reflect>(mut w: W, delta: net.WorldDelta) ->
 			ok = false
 			continue
 		}
+		let mode = net.parse_replicate_policy(info.policy)
+		if mode == .None || (mode == .Owner && info.storage == "resource") {
+			ok = false
+			continue
+		}
+		if delta.tick < info.epoch {
+			ok = false
+			continue
+		}
 		if !validate_packed_table_entities(td.packed_bytes.view_of(), info.storage) {
 			ok = false
 			continue
 		}
-		if !ecs.Reflect.unpack_table(mut w, td.table_idx, td.packed_bytes.view_of(), delta.tick) {
+		let applied_ok = match stamp_packed_table_tick(td.packed_bytes.view_of(), info.storage, delta.tick) {
+			.Some(stamped) => ecs.Reflect.unpack_table(mut w, td.table_idx, stamped.view_of(), delta.tick),
+			.None => ecs.Reflect.unpack_table(mut w, td.table_idx, td.packed_bytes.view_of(), delta.tick),
+		}
+		if !applied_ok {
 			ok = false
 		}
 	}
@@ -246,7 +295,8 @@ pub fn net.apply_interest_delta<W: ecs.Reflect>(mut w: W, delta: net.InterestDel
 		let .Some(info) = ecs.Reflect.table_info(w, r.table_idx) else {
 			continue
 		}
-		if info.storage == "relation" {
+		let mode = net.parse_replicate_policy(info.policy)
+		if mode == .None || info.storage == "relation" || (mode == .Owner && info.storage == "resource") {
 			continue
 		}
 		if delta.tick < info.epoch {
@@ -292,10 +342,13 @@ pub fn net.OwnerMap.clear_owner(mut m: net.OwnerMap, e: ecs.Entity) {
 	}
 }
 
-priv fn filter_packed_table_for_owner(packed: Vec<u8>, storage: str, client_id: u64, owners: net.OwnerMap) -> Vec<u8> {
+priv fn filter_packed_table_for_owner(packed: Vec<u8>, storage: str, client_id: u64, owners: net.OwnerMap) -> Option<Vec<u8>> {
+	if storage == "resource" {
+		return .None
+	}
 	if storage == "relation" {
 		let .Some(rs) = ecs.unpack_value<ecs.RelationSnapshot>(packed.view_of()) else {
-			return packed.clone()
+			return .None
 		}
 		let kept: Vec<ecs.RelationPair> = []
 		for i in 0u64..rs.pairs.len() {
@@ -303,10 +356,10 @@ priv fn filter_packed_table_for_owner(packed: Vec<u8>, storage: str, client_id: 
 				kept.push(rs.pairs[i])
 			}
 		}
-		return ecs.pack_value(ecs.RelationSnapshot { epoch: rs.epoch, pairs: kept })
+		return .Some(ecs.pack_value(ecs.RelationSnapshot { epoch: rs.epoch, pairs: kept }))
 	}
 	let .Some(pt) = ecs.packed_table_decode(packed.view_of()) else {
-		return packed.clone()
+		return .None
 	}
 	let ents: Vec<ecs.Entity> = []
 	let blobs: Vec<Vec<u8>> = []
@@ -317,7 +370,7 @@ priv fn filter_packed_table_for_owner(packed: Vec<u8>, storage: str, client_id: 
 			blobs.push(pt.blobs[i].clone())
 		}
 	}
-	ecs.packed_table_encode(pt.epoch, ents, blobs)
+	.Some(ecs.packed_table_encode(pt.epoch, ents, blobs))
 }
 
 /// Captures changed replicated tables for `client_id`, filtering `replicate=owner` tables
@@ -344,20 +397,28 @@ pub fn net.build_world_delta_for_client<W: ecs.Reflect>(
 	for i in 0u64..n {
 		if ecs.Reflect.table_info(w, i) is .Some(info) {
 			let mode = net.parse_replicate_policy(info.policy)
-			let should_send = mode != .None && (info.epoch > last_epochs[i] || (mode == .Owner && owner_changed))
+			let wseq = ecs.Reflect.table_write_seq(w, i)
+			let should_send = mode != .None && (wseq > last_epochs[i] || (mode == .Owner && owner_changed))
 			if should_send {
-				let raw = ecs.Reflect.pack_table(w, i)
-				let bytes = if mode == .Owner {
-					filter_packed_table_for_owner(raw, info.storage, client_id, owners)
+				if mode == .Owner {
+					if info.storage != "resource" {
+						let raw = ecs.Reflect.pack_table(w, i)
+						if filter_packed_table_for_owner(raw, info.storage, client_id, owners) is .Some(bytes) {
+							deltas.push(net.TableDelta {
+								table_idx: i,
+								epoch: info.epoch,
+								packed_bytes: bytes,
+							})
+						}
+					}
 				} else {
-					raw
+					deltas.push(net.TableDelta {
+						table_idx: i,
+						epoch: info.epoch,
+						packed_bytes: ecs.Reflect.pack_table(w, i),
+					})
 				}
-				deltas.push(net.TableDelta {
-					table_idx: i,
-					epoch: info.epoch,
-					packed_bytes: bytes,
-				})
-				last_epochs[i] = info.epoch
+				last_epochs[i] = wseq
 			}
 		}
 	}
@@ -387,7 +448,7 @@ pub fn net.build_interest_delta_for_client<W: ecs.Reflect>(
 						rows.push(net.EntityRowDelta { table_idx: ti, entity: e, json: j })
 					}
 				}
-			} else if mode == .Owner {
+			} else if mode == .Owner && info.storage != "resource" {
 				for ei in 0u64..relevant_entities.len() {
 					let e = relevant_entities[ei]
 					if owners.is_owned_by(e, client_id) {
@@ -416,7 +477,7 @@ pub struct net.RowTombstone {
 	pub net_id: net.NetId
 }
 
-/// Binary per-client interest delta carrying `bind.Pack` row payloads, `NetId` remapping,
+/// Binary per-client interest delta carrying UTF-8 JSON row payloads, `NetId` remapping,
 /// ack baseline tick, per-component `removed_rows` tombstones, and explicit `despawned` `NetId` tombstones.
 @derive(std.Eq, std.Show, bind.Pack)
 pub struct net.InterestDeltaBin {
@@ -445,6 +506,9 @@ pub struct net.ClientBaseline {
 	pub known_rows: Vec<net.RowTombstone>
 	pub row_hashes: Map<u64, u64>
 	pub pending: Vec<net.SentBaselineSnapshot>
+	pub pending_overflowed: bool = false
+	pub evicted_net_ids: Vec<u64> = []
+	pub evicted_rows: Vec<net.RowTombstone> = []
 }
 
 priv const MAX_PENDING_BASELINES: u64 = 64u64
@@ -456,6 +520,9 @@ pub fn net.ClientBaseline.new() -> net.ClientBaseline {
 		known_rows: [],
 		row_hashes: Map.new<u64, u64>(),
 		pending: [],
+		pending_overflowed: false,
+		evicted_net_ids: [],
+		evicted_rows: [],
 	}
 }
 
@@ -488,6 +555,9 @@ pub fn net.ClientBaseline.ack(mut b: net.ClientBaseline, tick: u64) -> bool {
 		}
 	}
 	b.pending = kept
+	b.pending_overflowed = false
+	b.evicted_net_ids.clear()
+	b.evicted_rows.clear()
 	true
 }
 
@@ -540,6 +610,49 @@ priv fn u64_in_list(list: Vec<u64>, v: u64) -> bool {
 	false
 }
 
+priv fn row_matches_all_baselines(baseline: net.ClientBaseline, rkey: u64, rhash: u64) -> bool {
+	if baseline.pending_overflowed {
+		return false
+	}
+	if baseline.row_hashes.lookup(rkey) != .Some(rhash) {
+		return false
+	}
+	for pi in 0u64..baseline.pending.len() {
+		if baseline.pending[pi].row_hashes.lookup(rkey) != .Some(rhash) {
+			return false
+		}
+	}
+	true
+}
+
+priv fn collect_despawned_from(known: Vec<u64>, active_net_ids: Vec<u64>, mut despawned: Vec<u64>) {
+	for ki in 0u64..known.len() {
+		let prev_id = known[ki]
+		if !u64_in_list(active_net_ids, prev_id) && !u64_in_list(despawned, prev_id) {
+			despawned.push(prev_id)
+		}
+	}
+}
+
+priv fn collect_removed_rows_from(
+	known: Vec<net.RowTombstone>,
+	active_net_ids: Vec<u64>,
+	next_hashes: Map<u64, u64>,
+	mut seen_removed: Set<u64>,
+	mut removed_rows: Vec<net.RowTombstone>,
+) {
+	for ri in 0u64..known.len() {
+		let prev_row = known[ri]
+		if !u64_in_list(active_net_ids, prev_row.net_id.id) {
+			continue
+		}
+		let rkey = baseline_row_key(prev_row.table_idx, prev_row.net_id.id)
+		if !next_hashes.contains(rkey) && seen_removed.insert(rkey) {
+			removed_rows.push(prev_row)
+		}
+	}
+}
+
 priv fn baseline_record_pending(mut baseline: net.ClientBaseline, move snap: net.SentBaselineSnapshot) {
 	for i in 0u64..baseline.pending.len() {
 		if baseline.pending[i].tick == snap.tick {
@@ -548,6 +661,17 @@ priv fn baseline_record_pending(mut baseline: net.ClientBaseline, move snap: net
 		}
 	}
 	if baseline.pending.len() >= MAX_PENDING_BASELINES {
+		let evicted = baseline.pending[0].clone()
+		baseline.pending_overflowed = true
+		for ki in 0u64..evicted.known_net_ids.len() {
+			let eid = evicted.known_net_ids[ki]
+			if !u64_in_list(baseline.evicted_net_ids, eid) {
+				baseline.evicted_net_ids.push(eid)
+			}
+		}
+		for ri in 0u64..evicted.known_rows.len() {
+			baseline.evicted_rows.push(evicted.known_rows[ri])
+		}
 		let trimmed: Vec<net.SentBaselineSnapshot> = Vec.with_capacity<net.SentBaselineSnapshot>(MAX_PENDING_BASELINES)
 		for i in 1u64..baseline.pending.len() {
 			trimmed.push(baseline.pending[i].clone())
@@ -558,8 +682,9 @@ priv fn baseline_record_pending(mut baseline: net.ClientBaseline, move snap: net
 }
 
 /// Builds a binary `InterestDeltaBin` for `client_id` using `NetEntityMap` remapping,
-/// `ReplicateMode.Owner` enforcement, confirmed ack-baseline diffing, per-component row tombstones,
-/// and `despawned` tombstones. The confirmed baseline only advances when `baseline.ack(tick)` is called.
+/// `ReplicateMode.Owner` enforcement, ack + in-flight pending baseline diffing,
+/// per-component row tombstones, and `despawned` tombstones.
+/// The confirmed baseline only advances when `baseline.ack(tick)` is called.
 pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 	w: W,
 	zone_id: u32,
@@ -571,6 +696,7 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 	mut baseline: net.ClientBaseline,
 ) -> net.InterestDeltaBin {
 	let rows: Vec<net.BinRowDelta> = []
+	let alive_relevant: Vec<ecs.Entity> = []
 	let active_net_ids: Vec<u64> = []
 	let next_rows: Vec<net.RowTombstone> = []
 	let next_hashes = Map.new<u64, u64>()
@@ -578,7 +704,8 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 
 	for ei in 0u64..relevant_entities.len() {
 		let e = relevant_entities[ei]
-		if ecs.Reflect.is_entity_alive(w, e) {
+		if ecs.Reflect.is_entity_alive(w, e) && !entity_in_list(alive_relevant, e) {
+			alive_relevant.push(e)
 			let nid = net_map.register(e)
 			if !u64_in_list(active_net_ids, nid.id) {
 				active_net_ids.push(nid.id)
@@ -593,19 +720,17 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 			if mode == .None || info.storage == "relation" || info.storage == "resource" {
 				continue
 			}
-			let packed = ecs.Reflect.pack_table(w, ti)
-			let .Some(pt) = ecs.packed_table_decode(packed.view_of()) else { continue }
-			for ri in 0u64..pt.entities.len() {
-				let e = pt.entities[ri]
-				if !entity_in_list(relevant_entities, e) { continue }
+			for ei in 0u64..alive_relevant.len() {
+				let e = alive_relevant[ei]
 				if mode == .Owner && !owners.is_owned_by(e, client_id) { continue }
+				let .Some(row_json) = ecs.Reflect.get_json(w, ti, e) else { continue }
 				let nid = net_map.register(e)
-				let rbytes = pt.blobs[ri].clone()
+				let rbytes = std.bytes.of_str(row_json)
 				let rhash = hash_row_bytes(ti, nid.id, rbytes.view_of())
 				let rkey = baseline_row_key(ti, nid.id)
 				next_rows.push(net.RowTombstone { table_idx: ti, net_id: nid })
 				next_hashes.insert(rkey, rhash)
-				if baseline.row_hashes.lookup(rkey) != .Some(rhash) {
+				if !row_matches_all_baselines(baseline, rkey, rhash) {
 					rows.push(net.BinRowDelta {
 						table_idx: ti,
 						net_id: nid,
@@ -617,24 +742,20 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 	}
 
 	let despawned: Vec<u64> = []
-	for ki in 0u64..baseline.known_net_ids.len() {
-		let prev_id = baseline.known_net_ids[ki]
-		if !u64_in_list(active_net_ids, prev_id) {
-			despawned.push(prev_id)
-		}
+	collect_despawned_from(baseline.known_net_ids, active_net_ids, mut despawned)
+	collect_despawned_from(baseline.evicted_net_ids, active_net_ids, mut despawned)
+	for pi in 0u64..baseline.pending.len() {
+		collect_despawned_from(baseline.pending[pi].known_net_ids, active_net_ids, mut despawned)
 	}
 
-	// Emit per-component row tombstones for still-live entities whose row was removed or revoked.
+	// Emit per-component row tombstones for still-live entities whose row was removed or revoked
+	// relative to the confirmed baseline or any in-flight pending snapshot.
 	let removed_rows: Vec<net.RowTombstone> = []
-	for ri in 0u64..baseline.known_rows.len() {
-		let prev_row = baseline.known_rows[ri]
-		if !u64_in_list(active_net_ids, prev_row.net_id.id) {
-			continue
-		}
-		let rkey = baseline_row_key(prev_row.table_idx, prev_row.net_id.id)
-		if !next_hashes.contains(rkey) {
-			removed_rows.push(prev_row)
-		}
+	let seen_removed = Set.new<u64>()
+	collect_removed_rows_from(baseline.known_rows, active_net_ids, next_hashes, mut seen_removed, mut removed_rows)
+	collect_removed_rows_from(baseline.evicted_rows, active_net_ids, next_hashes, mut seen_removed, mut removed_rows)
+	for pi in 0u64..baseline.pending.len() {
+		collect_removed_rows_from(baseline.pending[pi].known_rows, active_net_ids, next_hashes, mut seen_removed, mut removed_rows)
 	}
 
 	// Record sent snapshot as pending; confirmed baseline advances only on `baseline.ack(tick)`.
@@ -658,9 +779,20 @@ pub fn net.build_interest_delta_bin<W: ecs.Reflect>(
 	}
 }
 
-/// Applies a binary `InterestDeltaBin` into client world `w`, rejecting stale/implausible ticks,
-/// validating row payloads before spawning entities, applying component removals and despawns,
-/// and counting only rows that actually unpack cleanly.
+priv fn decode_utf8_bytes(bytes: [u8]) -> Option<str> {
+	let buf = std.bytes.Bytes.with_capacity(bytes.len())
+	buf.push_bytes(bytes)
+	try {
+		.Some(buf.to_str()?)
+	} catch {
+		std.Malformed { .. } => .None,
+	}
+}
+
+/// Applies a binary `InterestDeltaBin` into client world `w`, rejecting stale/implausible ticks
+/// and non-replicated tables, writing only rows present in the delta so untouched rows keep their
+/// `added_ticks` and `changed_ticks`, applying component removals and despawns, and counting only
+/// rows that decode and apply cleanly.
 pub fn net.apply_interest_delta_bin<W: ecs.Reflect>(
 	mut w: W,
 	delta: net.InterestDeltaBin,
@@ -686,7 +818,8 @@ pub fn net.apply_interest_delta_bin<W: ecs.Reflect>(
 	for ri in 0u64..delta.removed_rows.len() {
 		let rm = delta.removed_rows[ri]
 		if ecs.Reflect.table_info(w, rm.table_idx) is .Some(info) {
-			if info.storage != "relation" && info.storage != "resource" {
+			let mode = net.parse_replicate_policy(info.policy)
+			if mode != .None && info.storage != "relation" && info.storage != "resource" {
 				if net_map.local_of(rm.net_id) is .Some(local_e) {
 					let _ = ecs.Reflect.remove_row(mut w, rm.table_idx, local_e, delta.tick)
 				}
@@ -694,96 +827,54 @@ pub fn net.apply_interest_delta_bin<W: ecs.Reflect>(
 		}
 	}
 
-	let tcount = ecs.Reflect.table_count(w)
 	let applied: u64 = 0u64
 	let invalid_rows: u64 = 0u64
-	let probe_ent = ecs.Entity { index: 0u32, gen: 1u32 }
 
-	for ti in 0u64..tcount {
-		let has_any = for ri in 0u64..delta.rows.len() {
-			if delta.rows[ri].table_idx == ti {
-				break true
-			}
-		} else {
-			false
+	for ri in 0u64..delta.rows.len() {
+		let r = delta.rows[ri]
+		if r.net_id.id == 0u64 {
+			invalid_rows += 1u64
+			continue
 		}
-		if !has_any { continue }
-
-		let .Some(info) = ecs.Reflect.table_info(w, ti) else { continue }
-		if info.storage == "relation" || info.storage == "resource" {
+		let .Some(info) = ecs.Reflect.table_info(w, r.table_idx) else {
+			invalid_rows += 1u64
+			continue
+		}
+		let mode = net.parse_replicate_policy(info.policy)
+		if mode == .None || info.storage == "relation" || info.storage == "resource" {
+			invalid_rows += 1u64
+			continue
+		}
+		let .Some(row_json) = decode_utf8_bytes(r.row_bytes.view_of()) else {
 			invalid_rows += 1u64
 			continue
 		}
 
-		let cur_packed = ecs.Reflect.pack_table(w, ti)
-		let cur_epoch: u64 = 0u64
-		let ents: Vec<ecs.Entity> = []
-		let blobs: Vec<Vec<u8>> = []
-		if ecs.packed_table_decode(cur_packed.view_of()) is .Some(pt) {
-			cur_epoch = pt.epoch
-			ents = pt.entities
-			blobs = pt.blobs
-		}
-
-		// Probe each row payload before spawning any entity or mutating net_map.
-		let valid_indices: Vec<u64> = []
-		for ri in 0u64..delta.rows.len() {
-			let r = delta.rows[ri]
-			if r.table_idx != ti { continue }
-			if r.net_id.id == 0u64 {
-				invalid_rows += 1u64
-				continue
-			}
-			let probe_bytes = ecs.packed_table_encode(cur_epoch, [probe_ent], [r.row_bytes.clone()])
-			if ecs.Reflect.unpack_table(mut w, ti, probe_bytes.view_of(), delta.tick) {
-				valid_indices.push(ri)
-			} else {
-				invalid_rows += 1u64
-			}
-		}
-
-		if valid_indices.is_empty() {
-			// Restore original table state cleanly after failed probes.
-			let _ = ecs.Reflect.unpack_table(mut w, ti, cur_packed.view_of(), delta.tick)
-			continue
-		}
-
-		for vi in 0u64..valid_indices.len() {
-			let r = delta.rows[valid_indices[vi]]
-			let local_e = match net_map.local_of(r.net_id) {
-				.Some(existing) => existing,
-				.None => {
-					let spawned = ecs.Reflect.spawn_entity(mut w)
-					let _ = net_map.bind_remote(r.net_id, spawned)
-					spawned
+		let newly_spawned = false
+		let local_e = match net_map.local_of(r.net_id) {
+			.Some(existing) => {
+				if ecs.Reflect.is_entity_alive(w, existing) {
+					existing
+				} else {
+					newly_spawned = true
+					ecs.Reflect.spawn_entity(mut w)
 				}
 			}
-			let found = for idx in 0u64..ents.len() {
-				if ents[idx] == local_e {
-					blobs[idx] = r.row_bytes.clone()
-					break true
-				}
-			} else {
-				false
-			}
-			if !found {
-				ents.push(local_e)
-				blobs.push(r.row_bytes.clone())
+			.None => {
+				newly_spawned = true
+				ecs.Reflect.spawn_entity(mut w)
 			}
 		}
-
-		let next_epoch = if delta.tick > cur_epoch {
-			delta.tick
-		} else if cur_epoch < std.u64.MAX {
-			cur_epoch + 1u64
+		if ecs.Reflect.set_json(mut w, r.table_idx, local_e, row_json, delta.tick) {
+			if newly_spawned {
+				let _ = net_map.bind_remote(r.net_id, local_e)
+			}
+			applied += 1u64
 		} else {
-			std.u64.MAX
-		}
-		let merged = ecs.packed_table_encode(next_epoch, ents, blobs)
-		if ecs.Reflect.unpack_table(mut w, ti, merged.view_of(), delta.tick) {
-			applied += valid_indices.len()
-		} else {
-			let _ = ecs.Reflect.unpack_table(mut w, ti, cur_packed.view_of(), delta.tick)
+			if newly_spawned {
+				let _ = ecs.Reflect.despawn_entity(mut w, local_e, delta.tick)
+			}
+			invalid_rows += 1u64
 		}
 	}
 
@@ -1732,7 +1823,7 @@ test "regression S6-13 untrusted remote entity indices are capped without massiv
 test "regression S6-14 implausible u64 MAX tick is rejected cleanly without overflow" {
 	let cli = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
 	let cli_map = net.NetEntityMap.new()
-	let row_bytes = ecs.pack_value(net.InterestPos { x: 3.0f32, y: 4.0f32 })
+	let row_bytes = std.bytes.of_str(std.json.encode(net.InterestPos { x: 3.0f32, y: 4.0f32 }))
 	let bad_bin = net.InterestDeltaBin {
 		zone_id: 1u32,
 		tick: std.u64.MAX,
@@ -1957,4 +2048,251 @@ test "regression S6-21 LagCompensationHistory replaces duplicate tick frame" {
 	assert(hist.frames.len() == 1u64)
 	let .Some(boxes) = hist.query_rewind(5u64) else { assert(false); return () }
 	assert(boxes.len() == 1u64 && boxes[0].entity == e)
+}
+
+// ---- Regression tests for R2-S6-1 through R2-S6-8 ----
+
+@derive(ecs.World)
+priv struct net.PolicyAndResWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub pos: net.InterestPos.Columns
+	@ecs.World(policy: "replicate=none")
+	pub hidden: net.OwnerSecret.Columns
+	@ecs.World(policy: "replicate=owner")
+	pub res_secret: ecs.Resource<net.OwnerSecret>
+}
+
+test "regression R2-S6-1 R2-S6-8 InterestDeltaBin converges across unacked despawns, removals, and reverts and preserves untouched row ticks" {
+	let srv = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let e1 = srv.entities.spawn()
+	let e2 = srv.entities.spawn()
+	srv.pos.insert(e1, net.InterestPos { x: 1.0f32, y: 0.0f32 }, 1u64)
+	srv.pos.insert(e2, net.InterestPos { x: 2.0f32, y: 0.0f32 }, 1u64)
+
+	let owners = net.OwnerMap.new()
+	owners.set_owner(e1, 10u64)
+	owners.set_owner(e2, 10u64)
+	let srv_map = net.NetEntityMap.new()
+	let cli_map = net.NetEntityMap.new()
+	let baseline = net.ClientBaseline.new()
+	let cli = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+
+	// Case 1: unacked entity spawn followed by departure/despawn before ack 1 arrives.
+	let d1 = net.build_interest_delta_bin(srv, 1u32, 1u64, 10u64, owners, mut srv_map, [e1, e2], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d1, mut cli_map) == 2u64)
+	let d2 = net.build_interest_delta_bin(srv, 1u32, 2u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(d2.despawned.len() == 1u64)
+	let _ = net.apply_interest_delta_bin(mut cli, d2, mut cli_map)
+	assert(baseline.ack(1u64))
+	assert(baseline.ack(2u64))
+	assert(cli.pos.len() == 1u64)
+
+	// Case 2: component added in unacked tick 3 then removed in tick 4 before ack 3 arrives.
+	srv.secrets.insert(e1, net.OwnerSecret { gold: 42u32 }, 3u64)
+	let d3 = net.build_interest_delta_bin(srv, 1u32, 3u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d3, mut cli_map) == 1u64)
+	assert(cli.secrets.len() == 1u64)
+	assert(srv.secrets.remove(e1, 4u64))
+	let d4 = net.build_interest_delta_bin(srv, 1u32, 4u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(d4.removed_rows.len() == 1u64)
+	let _ = net.apply_interest_delta_bin(mut cli, d4, mut cli_map)
+	assert(baseline.ack(3u64))
+	assert(baseline.ack(4u64))
+	assert(cli.secrets.len() == 0u64)
+
+	// Case 3: acked x=1.0, unacked x=2.0, then revert to x=1.0 before ack arrives.
+	srv.pos.insert(e1, net.InterestPos { x: 2.0f32, y: 0.0f32 }, 5u64)
+	let d5 = net.build_interest_delta_bin(srv, 1u32, 5u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d5, mut cli_map) == 1u64)
+	srv.pos.insert(e1, net.InterestPos { x: 1.0f32, y: 0.0f32 }, 6u64)
+	let d6 = net.build_interest_delta_bin(srv, 1u32, 6u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(d6.rows.len() == 1u64)
+	assert(net.apply_interest_delta_bin(mut cli, d6, mut cli_map) == 1u64)
+	let .Some(nid1) = srv_map.net_of(e1) else { assert(false); return () }
+	let .Some(cli_e1) = cli_map.local_of(nid1) else { assert(false); return () }
+	assert(cli.pos.get(cli_e1) == .Some(net.InterestPos { x: 1.0f32, y: 0.0f32 }))
+
+	// R2-S6-8: 5 rows on client, delta changes 1 row -> untouched 4 rows keep original added_ticks/changed_ticks.
+	let srv8 = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let ents8: Vec<ecs.Entity> = []
+	for i in 0u64..5u64 {
+		let e = srv8.entities.spawn()
+		srv8.pos.insert(e, net.InterestPos { x: i.to_f32(), y: 0.0f32 }, 1u64)
+		ents8.push(e)
+	}
+	let cli8 = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let sm8 = net.NetEntityMap.new()
+	let cm8 = net.NetEntityMap.new()
+	let bl8 = net.ClientBaseline.new()
+	let o8 = net.OwnerMap.new()
+	let b8_1 = net.build_interest_delta_bin(srv8, 1u32, 1u64, 1u64, o8, mut sm8, ents8.clone(), mut bl8)
+	assert(net.apply_interest_delta_bin(mut cli8, b8_1, mut cm8) == 5u64)
+	assert(bl8.ack(1u64))
+
+	srv8.pos.insert(ents8[2], net.InterestPos { x: 99.0f32, y: 0.0f32 }, 5u64)
+	let b8_2 = net.build_interest_delta_bin(srv8, 1u32, 5u64, 1u64, o8, mut sm8, ents8.clone(), mut bl8)
+	assert(b8_2.rows.len() == 1u64)
+	assert(net.apply_interest_delta_bin(mut cli8, b8_2, mut cm8) == 1u64)
+
+	let changed_after_1 = cli8.pos.changed_since(1u64)
+	let added_after_1 = cli8.pos.added_since(1u64)
+	assert(changed_after_1.len() == 1u64)
+	assert(added_after_1.is_empty())
+	let .Some(nid_2) = sm8.net_of(ents8[2]) else { assert(false); return () }
+	let .Some(cli_e2) = cm8.local_of(nid_2) else { assert(false); return () }
+	assert(changed_after_1[0] == cli_e2)
+}
+
+test "regression R2-S6-2 R2-S6-3 NetPlugin flush_transport enforces owner isolation and per-peer epochs" {
+	let srv = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let a = srv.entities.spawn()
+	let b = srv.entities.spawn()
+	srv.pos.insert(a, net.InterestPos { x: 1.0f32, y: 0.0f32 }, 1u64)
+	srv.pos.insert(b, net.InterestPos { x: 2.0f32, y: 0.0f32 }, 1u64)
+	srv.secrets.insert(a, net.OwnerSecret { gold: 111u32 }, 1u64)
+	srv.secrets.insert(b, net.OwnerSecret { gold: 9999u32 }, 1u64)
+
+	// R2-S6-3: flushing peer 10 then peer 20 on the same tick sends data to both peers.
+	let plug = net.NetPlugin.new()
+	plug.owners.set_owner(a, 10u64)
+	plug.owners.set_owner(b, 20u64)
+	let box10 = net.sim_transport_new()
+	defer net.sim_transport_drop(box10)
+	let box20 = net.sim_transport_new()
+	defer net.sim_transport_drop(box20)
+
+	let srv_a = srv.clone()
+	let srv_b = srv.clone()
+	let bytes10: u64 = 0u64
+	let bytes20: u64 = 0u64
+	provide { net.Transport.Sim(box10) } {
+		let (s, app) = plug.flush_transport(mut srv_a, 10u64, 1u32, 1u64)
+		bytes10 = s
+		assert(app == 1u64)
+	}
+	provide { net.Transport.Sim(box20) } {
+		let (s, app) = plug.flush_transport(mut srv_b, 20u64, 1u32, 1u64)
+		bytes20 = s
+		assert(app == 1u64)
+	}
+	assert(bytes10 > 0u64 && bytes20 > 0u64)
+
+	// R2-S6-2: peer 10 receives only its own secret (a=111) and not peer 20's secret (b=9999);
+	// peer 20 receives only its own secret (b=9999) and not peer 10's secret (a=111).
+	assert(srv_a.secrets.get(a) == .Some(net.OwnerSecret { gold: 111u32 }))
+	assert(srv_a.secrets.get(b) == .None)
+	assert(srv_b.secrets.get(b) == .Some(net.OwnerSecret { gold: 9999u32 }))
+	assert(srv_b.secrets.get(a) == .None)
+}
+
+test "regression R2-S6-4 R2-S6-5 R2-S6-6 R2-S6-7 replicate policy, stale ticks, owner resource fail-closed, and write_seq tracking" {
+	// R2-S6-4: replicate=none table rejected by apply_world_delta, apply_interest_delta, and apply_interest_delta_bin.
+	let cli = net.PolicyAndResWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		hidden: net.OwnerSecret.Columns.new(),
+		res_secret: ecs.Resource.new<net.OwnerSecret>(net.OwnerSecret { gold: 0u32 }, 0u64),
+	}
+	let e = cli.entities.spawn()
+	let packed_hidden = ecs.packed_table_encode(1u64, [e], [ecs.pack_value(net.OwnerSecret { gold: 666u32 })])
+	let wd_hidden = net.WorldDelta {
+		zone_id: 1u32,
+		tick: 1u64,
+		tables: [net.TableDelta { table_idx: 1u64, epoch: 1u64, packed_bytes: packed_hidden }],
+	}
+	assert(!net.apply_world_delta(mut cli, wd_hidden))
+	assert(cli.hidden.len() == 0u64)
+
+	let id_hidden = net.InterestDelta {
+		zone_id: 1u32,
+		tick: 1u64,
+		rows: [net.EntityRowDelta { table_idx: 1u64, entity: e, json: "{\"gold\":666}" }],
+	}
+	assert(net.apply_interest_delta(mut cli, id_hidden) == 0u64)
+	assert(cli.hidden.len() == 0u64)
+
+	let cli_map = net.NetEntityMap.new()
+	let bin_hidden = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 1u64,
+		baseline_tick: 0u64,
+		rows: [net.BinRowDelta {
+			table_idx: 1u64,
+			net_id: net.NetId { id: 1u64 },
+			row_bytes: std.bytes.of_str("{\"gold\":666}"),
+		}],
+		removed_rows: [],
+		despawned: [],
+	}
+	assert(net.apply_interest_delta_bin(mut cli, bin_hidden, mut cli_map) == 0u64)
+	assert(cli.hidden.len() == 0u64)
+
+	// R2-S6-5: apply_world_delta rejects stale tick (apply tick 5 then tick 4 -> stays at 5.0).
+	let srv5 = net.PolicyAndResWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		hidden: net.OwnerSecret.Columns.new(),
+		res_secret: ecs.Resource.new<net.OwnerSecret>(net.OwnerSecret { gold: 0u32 }, 0u64),
+	}
+	let ep = srv5.entities.spawn()
+	srv5.pos.insert(ep, net.InterestPos { x: 4.0f32, y: 0.0f32 }, 4u64)
+	let ep4: Vec<u64> = []
+	let wd4 = net.build_world_delta(srv5, 1u32, 4u64, mut ep4)
+	srv5.pos.insert(ep, net.InterestPos { x: 5.0f32, y: 0.0f32 }, 5u64)
+	let ep5: Vec<u64> = []
+	let wd5 = net.build_world_delta(srv5, 1u32, 5u64, mut ep5)
+	assert(net.apply_world_delta(mut cli, wd5))
+	assert(!net.apply_world_delta(mut cli, wd4))
+	assert(cli.pos.get(ep) == .Some(net.InterestPos { x: 5.0f32, y: 0.0f32 }))
+
+	// R2-S6-6: replicate=owner on ecs.Resource never leaks to clients (fail closed).
+	srv5.res_secret.set(net.OwnerSecret { gold: 77u32 }, 6u64)
+	let empty_owners = net.OwnerMap.new()
+	let ep_res: Vec<u64> = []
+	let wd_res = net.build_world_delta_for_client(srv5, 1u32, 6u64, 10u64, empty_owners, mut ep_res)
+	for ti in 0u64..wd_res.tables.len() {
+		assert(wd_res.tables[ti].table_idx != 2u64)
+	}
+	let id_res = net.build_interest_delta_for_client(srv5, 1u32, 6u64, 10u64, empty_owners, [ep])
+	for ri in 0u64..id_res.rows.len() {
+		assert(id_res.rows[ri].table_idx != 2u64)
+	}
+	let forged_res = net.WorldDelta {
+		zone_id: 1u32,
+		tick: 7u64,
+		tables: [net.TableDelta { table_idx: 2u64, epoch: 7u64, packed_bytes: ecs.Reflect.pack_table(srv5, 2u64) }],
+	}
+	assert(!net.apply_world_delta(mut cli, forged_res))
+	assert(cli.res_secret.value.gold == 0u32)
+
+	// R2-S6-7: table_write_seq catches tick-0 inserts and same-tick second writes.
+	let srv7 = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let e7 = srv7.entities.spawn()
+	srv7.pos.insert(e7, net.InterestPos { x: 1.0f32, y: 0.0f32 }, 0u64)
+	let seq_a: Vec<u64> = []
+	let seq_b: Vec<u64> = []
+	let d_t0 = net.build_world_delta(srv7, 1u32, 0u64, mut seq_a)
+	let d_t0_cli = net.build_world_delta_for_client(srv7, 1u32, 0u64, 1u64, empty_owners, mut seq_b)
+	assert(d_t0.tables.len() == 1u64 && d_t0_cli.tables.len() == 1u64)
+
+	srv7.pos.insert(e7, net.InterestPos { x: 2.0f32, y: 0.0f32 }, 1u64)
+	assert(net.build_world_delta(srv7, 1u32, 1u64, mut seq_a).tables.len() == 1u64)
+	assert(net.build_world_delta_for_client(srv7, 1u32, 1u64, 1u64, empty_owners, mut seq_b).tables.len() == 1u64)
+	// Second write at the same tick 1 after the tick 1 flush must still be emitted on next delta.
+	srv7.pos.insert(e7, net.InterestPos { x: 3.0f32, y: 0.0f32 }, 1u64)
+	assert(net.build_world_delta(srv7, 1u32, 2u64, mut seq_a).tables.len() == 1u64)
+	assert(net.build_world_delta_for_client(srv7, 1u32, 2u64, 1u64, empty_owners, mut seq_b).tables.len() == 1u64)
 }

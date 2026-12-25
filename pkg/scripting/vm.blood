@@ -192,6 +192,7 @@ pub fn scripting.value_to_vec3(v: scripting.ScriptValue) -> Option<spatial.Vec3>
 
 pub const scripting.MAX_VALUE_DEPTH: u64 = 64u64
 pub const scripting.DEFAULT_MAX_MEMORY_BYTES: u64 = 1048576u64
+pub const scripting.MAX_PENDING_COMMANDS: u64 = 1024u64
 priv const MAX_EVAL_STACK_DEPTH: u64 = 256u64
 
 pub struct scripting.ScriptVm {
@@ -234,9 +235,13 @@ pub fn scripting.ScriptVm.drain_commands(mut vm: scripting.ScriptVm) -> Vec<agen
 	std.mem.take(mut vm.pending_commands)
 }
 
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+	if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
 priv fn vm_consume_fuel_n(mut vm: scripting.ScriptVm, cost: u64) fails { scripting.ScriptError } {
-	vm.steps_used = if cost > std.u64.MAX - vm.steps_used { std.u64.MAX } else { vm.steps_used + cost }
-	vm.total_steps = if cost > std.u64.MAX - vm.total_steps { std.u64.MAX } else { vm.total_steps + cost }
+	vm.steps_used = saturating_add_u64(vm.steps_used, cost)
+	vm.total_steps = saturating_add_u64(vm.total_steps, cost)
 	if vm.steps_used > vm.max_steps {
 		fail scripting.ScriptError.FuelExhausted { max_steps: vm.max_steps }
 	}
@@ -472,6 +477,7 @@ priv fn vm_exec_top_stmts(
 }
 
 /// Loads a script module from source and executes its top-level statements to initialize globals.
+/// Parse or runtime failures leave prior logs and pending commands untouched.
 pub fn scripting.ScriptRuntime.load_source(
 	mut rt: scripting.ScriptRuntime,
 	name: str,
@@ -480,6 +486,16 @@ pub fn scripting.ScriptRuntime.load_source(
 	errdefer { rt.error_count += 1u64 }
 	let m = scripting.parse_module(name, src)?
 	let gmap = Map.new<str, scripting.ScriptValue>()
+	let saved_logs_len = rt.vm.logs.len()
+	let saved_cmds_len = rt.vm.pending_commands.len()
+	errdefer {
+		while rt.vm.logs.len() > saved_logs_len {
+			let _ = rt.vm.logs.try_pop()
+		}
+		while rt.vm.pending_commands.len() > saved_cmds_len {
+			let _ = rt.vm.pending_commands.try_pop()
+		}
+	}
 	vm_exec_top_stmts(mut rt.vm, m, mut gmap)?
 	rt.modules.insert(name.clone(), move m)
 	rt.globals.insert(name.clone(), move gmap)
@@ -487,7 +503,7 @@ pub fn scripting.ScriptRuntime.load_source(
 
 /// Hot-reloads a script module from source while preserving all existing global variables.
 /// New globals are initialized using the full top-level initializer sequence (matching a fresh load);
-/// parse or runtime failures leave the prior module and globals intact.
+/// parse or runtime failures leave the prior module, globals, logs, and pending commands intact.
 pub fn scripting.ScriptRuntime.reload_source(
 	mut rt: scripting.ScriptRuntime,
 	name: str,
@@ -500,6 +516,16 @@ pub fn scripting.ScriptRuntime.reload_source(
 	}
 	let gmap = rt.globals.lookup(name) ?? Map.new<str, scripting.ScriptValue>()
 	let fresh_gmap = Map.new<str, scripting.ScriptValue>()
+	let saved_logs_len = rt.vm.logs.len()
+	let saved_cmds_len = rt.vm.pending_commands.len()
+	errdefer {
+		while rt.vm.logs.len() > saved_logs_len {
+			let _ = rt.vm.logs.try_pop()
+		}
+		while rt.vm.pending_commands.len() > saved_cmds_len {
+			let _ = rt.vm.pending_commands.try_pop()
+		}
+	}
 	vm_exec_top_stmts(mut rt.vm, new_mod, mut fresh_gmap)?
 	let fresh_keys = fresh_gmap.keys_view()
 	for i in 0u64..fresh_keys.len() {
@@ -594,6 +620,62 @@ pub fn scripting.eval_runtime_fn<W: ecs.Reflect>(
 	let res = vm_call_user_fn(mut rt.vm, m, mut gmap, fn_name, args, mut w, mode, tick)?
 	rt.globals.insert(module_name.clone(), move gmap)
 	res
+}
+
+priv fn env_lookup_view(
+	globals: Map<str, scripting.ScriptValue>,
+	locals: Vec<Map<str, scripting.ScriptValue>>,
+	name: str,
+) -> Option<view scripting.ScriptValue> from { globals, locals } {
+	let idx = locals.len()
+	while idx > 0u64 {
+		idx -= 1u64
+		if locals[idx].get_view(name) is .Some(v) {
+			return .Some(v)
+		}
+	}
+	globals.get_view(name)
+}
+
+priv fn vm_charge_copy_fuel(
+	mut vm: scripting.ScriptVm,
+	v: scripting.ScriptValue,
+	depth: u64,
+) fails { scripting.ScriptError } {
+	if depth > scripting.MAX_VALUE_DEPTH {
+		return ()
+	}
+	match v {
+		scripting.ScriptValue.Str(s) => vm_charge_bytes(mut vm, s.len())?,
+		scripting.ScriptValue.List(xs) => {
+			let extra = xs.len() / 8u64
+			if extra > 0u64 {
+				vm_consume_fuel_n(mut vm, extra)?
+			}
+			for i in 0u64..xs.len() {
+				match xs[i] {
+					scripting.ScriptValue.Str(_) => vm_charge_copy_fuel(mut vm, xs[i], depth + 1u64)?,
+					scripting.ScriptValue.List(_) => vm_charge_copy_fuel(mut vm, xs[i], depth + 1u64)?,
+					scripting.ScriptValue.Map(_) => vm_charge_copy_fuel(mut vm, xs[i], depth + 1u64)?,
+					_ => (),
+				}
+			}
+		}
+		scripting.ScriptValue.Map(mm) => {
+			let extra = mm.len() / 4u64
+			if extra > 0u64 {
+				vm_consume_fuel_n(mut vm, extra)?
+			}
+			let keys = mm.keys_view()
+			for i in 0u64..keys.len() {
+				vm_charge_bytes(mut vm, keys[i].len())?
+				if mm.get_view(keys[i]) is .Some(val_view) {
+					vm_charge_copy_fuel(mut vm, val_view, depth + 1u64)?
+				}
+			}
+		}
+		_ => (),
+	}
 }
 
 priv fn env_lookup(
@@ -1379,7 +1461,7 @@ priv fn eval_binary_op(
 							col: col,
 						}
 					}
-					scripting.ScriptValue.Float(fa - std.f64.trunc(fa / fb) * fb)
+					scripting.ScriptValue.Float(fa % fb)
 				}
 				scripting.BinOp.Lt => scripting.ScriptValue.Bool(fa < fb),
 				scripting.BinOp.Le => scripting.ScriptValue.Bool(fa <= fb),
@@ -1655,6 +1737,13 @@ priv fn eval_std_builtin(
 	}
 	if name == "emit_command" {
 		expect_arity(name, args, 3u64, line, col)?
+		if vm.pending_commands.len() >= scripting.MAX_PENDING_COMMANDS {
+			fail scripting.ScriptError.RuntimeError {
+				message: "pending command limit exceeded (${scripting.MAX_PENDING_COMMANDS})",
+				line: line,
+				col: col,
+			}
+		}
 		let .Some(plugin_id) = args[0].as_str() else {
 			fail scripting.ScriptError.RuntimeError { message: "emit_command() plugin_id must be a string", line: line, col: col }
 		}
@@ -1665,6 +1754,11 @@ priv fn eval_std_builtin(
 			scripting.ScriptValue.Str(s) => s,
 			other => scripting.value_to_json(other),
 		}
+		let cost = saturating_add_u64(
+			saturating_add_u64(plugin_id.len(), cmd_id.len()),
+			saturating_add_u64(params_json.len(), 64u64),
+		)
+		vm_charge_alloc(mut vm, cost, line, col)?
 		vm.pending_commands.push(agent.PluginEventEnvelope {
 			plugin_id: plugin_id,
 			event: agent.StudioEvent.Command { command_id: cmd_id, params_json: params_json },
@@ -1696,14 +1790,15 @@ priv fn vm_eval_expr<W: ecs.Reflect>(
 		scripting.ScriptExpr.Float(v) => scripting.ScriptValue.Float(v),
 		scripting.ScriptExpr.Str(s) => scripting.ScriptValue.Str(s),
 		scripting.ScriptExpr.Ident(name) => {
-			let .Some(v) = env_lookup(globals, locals, name) else {
+			let .Some(v_view) = env_lookup_view(globals, locals, name) else {
 				fail scripting.ScriptError.RuntimeError {
 					message: "undefined variable '${name}'",
 					line: span.line,
 					col: span.col,
 				}
 			}
-			v
+			vm_charge_copy_fuel(mut vm, v_view, 0u64)?
+			v_view.to_owned()
 		}
 		scripting.ScriptExpr.List(items) => {
 			vm_charge_alloc(mut vm, 32u64, span.line, span.col)?
@@ -1779,6 +1874,89 @@ priv fn vm_eval_expr<W: ecs.Reflect>(
 			eval_binary_op(mut vm, op, lv, rv, span.line, span.col)?
 		}
 		scripting.ScriptExpr.Index { target, index } => {
+			if m.exprs[target.to_u64()] is scripting.ScriptExpr.Ident(tname) {
+				vm_consume_fuel(mut vm)?
+				let iv = vm_eval_expr(mut vm, m, mut globals, mut locals, index, mut w, mode, tick)?
+				let .Some(tv_view) = env_lookup_view(globals, locals, tname) else {
+					let tspan = m.expr_spans[target.to_u64()]
+					fail scripting.ScriptError.RuntimeError {
+						message: "undefined variable '${tname}'",
+						line: tspan.line,
+						col: tspan.col,
+					}
+				}
+				return match tv_view {
+					scripting.ScriptValue.List(xs) => {
+						let .Some(ii) = iv.as_int() else {
+							fail scripting.ScriptError.RuntimeError {
+								message: "list index must be an int",
+								line: span.line,
+								col: span.col,
+							}
+						}
+						if ii < 0i64 || ii.to_u64() >= xs.len() {
+							fail scripting.ScriptError.RuntimeError {
+								message: "list index ${ii} out of bounds (len ${xs.len()})",
+								line: span.line,
+								col: span.col,
+							}
+						}
+						let ui = ii.to_u64()
+						vm_charge_copy_fuel(mut vm, xs[ui], 0u64)?
+						xs[ui].clone()
+					}
+					scripting.ScriptValue.Map(mm) => {
+						let .Some(key) = iv.as_str() else {
+							fail scripting.ScriptError.RuntimeError {
+								message: "map index must be a string",
+								line: span.line,
+								col: span.col,
+							}
+						}
+						match mm.get_view(key) {
+							.Some(v_view) => {
+								vm_charge_copy_fuel(mut vm, v_view, 0u64)?
+								v_view.to_owned()
+							}
+							.None => scripting.ScriptValue.Null,
+						}
+					}
+					scripting.ScriptValue.Str(s) => {
+						let .Some(ii) = iv.as_int() else {
+							fail scripting.ScriptError.RuntimeError {
+								message: "string index must be an int",
+								line: span.line,
+								col: span.col,
+							}
+						}
+						if ii < 0i64 || ii.to_u64() >= s.len() {
+							fail scripting.ScriptError.RuntimeError {
+								message: "string index ${ii} out of bounds",
+								line: span.line,
+								col: span.col,
+							}
+						}
+						let u = ii.to_u64()
+						let b = std.bytes.Bytes.with_capacity(1u64)
+						b.push_byte(s.byte(u))
+						let ch = try {
+							b.to_str()?
+						} catch {
+							std.Malformed { .. } => fail scripting.ScriptError.RuntimeError {
+								message: "string byte at index ${ii} is not valid UTF-8",
+								line: span.line,
+								col: span.col,
+							},
+						}
+						scripting.ScriptValue.Str(ch)
+					}
+					_ => fail scripting.ScriptError.RuntimeError {
+						message: "cannot index value of type ${tv_view.type_name()}",
+						line: span.line,
+						col: span.col,
+					},
+				}
+			}
 			let tv = vm_eval_expr(mut vm, m, mut globals, mut locals, target, mut w, mode, tick)?
 			let iv = vm_eval_expr(mut vm, m, mut globals, mut locals, index, mut w, mode, tick)?
 			match tv {
@@ -1846,6 +2024,44 @@ priv fn vm_eval_expr<W: ecs.Reflect>(
 			}
 		}
 		scripting.ScriptExpr.Field { target, name } => {
+			if m.exprs[target.to_u64()] is scripting.ScriptExpr.Ident(tname) {
+				vm_consume_fuel(mut vm)?
+				let .Some(tv_view) = env_lookup_view(globals, locals, tname) else {
+					let tspan = m.expr_spans[target.to_u64()]
+					fail scripting.ScriptError.RuntimeError {
+						message: "undefined variable '${tname}'",
+						line: tspan.line,
+						col: tspan.col,
+					}
+				}
+				return match tv_view {
+					scripting.ScriptValue.Map(mm) => match mm.get_view(name) {
+						.Some(v_view) => {
+							vm_charge_copy_fuel(mut vm, v_view, 0u64)?
+							v_view.to_owned()
+						}
+						.None => scripting.ScriptValue.Null,
+					},
+					scripting.ScriptValue.Entity(e) => {
+						if name == "index" {
+							scripting.ScriptValue.Int(e.index.to_i64())
+						} else if name == "gen" {
+							scripting.ScriptValue.Int(e.gen.to_i64())
+						} else {
+							fail scripting.ScriptError.RuntimeError {
+								message: "entity has no field '${name}'",
+								line: span.line,
+								col: span.col,
+							}
+						}
+					}
+					_ => fail scripting.ScriptError.RuntimeError {
+						message: "cannot access field '${name}' on ${tv_view.type_name()}",
+						line: span.line,
+						col: span.col,
+					},
+				}
+			}
 			let tv = vm_eval_expr(mut vm, m, mut globals, mut locals, target, mut w, mode, tick)?
 			match tv {
 				scripting.ScriptValue.Map(mm) => mm.lookup(name) ?? scripting.ScriptValue.Null,
@@ -1870,6 +2086,29 @@ priv fn vm_eval_expr<W: ecs.Reflect>(
 			}
 		}
 		scripting.ScriptExpr.Call { callee, args } => {
+			if callee == "len" && args.len() == 1u64 {
+				if m.exprs[args[0].to_u64()] is scripting.ScriptExpr.Ident(vname) {
+					vm_consume_fuel(mut vm)?
+					let .Some(v_view) = env_lookup_view(globals, locals, vname) else {
+						let aspan = m.expr_spans[args[0].to_u64()]
+						fail scripting.ScriptError.RuntimeError {
+							message: "undefined variable '${vname}'",
+							line: aspan.line,
+							col: aspan.col,
+						}
+					}
+					return match v_view {
+						scripting.ScriptValue.Str(s) => scripting.ScriptValue.Int(s.len().to_i64()),
+						scripting.ScriptValue.List(xs) => scripting.ScriptValue.Int(xs.len().to_i64()),
+						scripting.ScriptValue.Map(mm) => scripting.ScriptValue.Int(mm.len().to_i64()),
+						_ => fail scripting.ScriptError.RuntimeError {
+							message: "len() expects str, list, or map",
+							line: span.line,
+							col: span.col,
+						},
+					}
+				}
+			}
 			if callee == "push" {
 				if args.len() != 2u64 {
 					fail scripting.ScriptError.RuntimeError {
@@ -1878,9 +2117,42 @@ priv fn vm_eval_expr<W: ecs.Reflect>(
 						col: span.col,
 					}
 				}
-				let list_val = vm_eval_expr(mut vm, m, mut globals, mut locals, args[0], mut w, mode, tick)?
+				let steps: Vec<LValueStep> = []
+				let root_name = collect_lvalue_path(
+					mut vm, m, mut globals, mut locals, args[0], mut steps, mut w, mode, tick, span.line, span.col,
+				)?
 				let elem_val = vm_eval_expr(mut vm, m, mut globals, mut locals, args[1], mut w, mode, tick)?
-				vm_check_value(mut vm, elem_val, scripting.MAX_VALUE_DEPTH - 1u64, span.line, span.col)?
+				if steps.len() + 1u64 > scripting.MAX_VALUE_DEPTH {
+					fail scripting.ScriptError.RuntimeError {
+						message: "value nesting depth limit exceeded (max ${scripting.MAX_VALUE_DEPTH})",
+						line: span.line,
+						col: span.col,
+					}
+				}
+				vm_check_value(mut vm, elem_val, scripting.MAX_VALUE_DEPTH - steps.len() - 1u64, span.line, span.col)?
+				let .Some(root_val) = env_lookup(globals, locals, root_name) else {
+					fail scripting.ScriptError.RuntimeError {
+						message: "undefined variable '${root_name}'",
+						line: span.line,
+						col: span.col,
+					}
+				}
+				if steps.is_empty() {
+					let updated = match root_val {
+						scripting.ScriptValue.List(xs) => {
+							xs.push(move elem_val)
+							scripting.ScriptValue.List(xs)
+						}
+						_ => fail scripting.ScriptError.RuntimeError {
+							message: "push() first argument must be a list",
+							line: span.line,
+							col: span.col,
+						},
+					}
+					let _ = env_assign(mut globals, mut locals, root_name, updated.clone())
+					return updated
+				}
+				let list_val = read_nested_value(root_val, steps, 0u64, span.line, span.col)?
 				let updated = match list_val {
 					scripting.ScriptValue.List(xs) => {
 						xs.push(move elem_val)
@@ -1892,12 +2164,8 @@ priv fn vm_eval_expr<W: ecs.Reflect>(
 						col: span.col,
 					},
 				}
-				match m.exprs[args[0].to_u64()].clone() {
-					scripting.ScriptExpr.Ident(vname) => {
-						let _ = env_assign(mut globals, mut locals, vname, updated.clone())
-					}
-					_ => (),
-				}
+				let new_root = apply_nested_mutation(move root_val, steps, 0u64, updated.clone(), span.line, span.col)?
+				let _ = env_assign(mut globals, mut locals, root_name, move new_root)
 				return updated
 			}
 
