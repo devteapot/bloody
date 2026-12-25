@@ -5,6 +5,7 @@ pub struct diagnostics.ScopeSample {
 	pub name: str
 	pub duration_us: u64
 	pub tick: u64
+	pub frame_seq: u64 = 0u64
 }
 
 @derive(Copy, std.Eq, std.Show, std.Json)
@@ -44,6 +45,7 @@ pub struct diagnostics.Profiler {
 	pub max_scopes: u64
 	pub scopes: Vec<diagnostics.ScopeSample>
 	pub scope_write_idx: u64
+	priv unbound_scopes: u64 = 0u64
 }
 
 priv const MAX_PROFILER_WINDOW: u64 = 100_000u64
@@ -65,6 +67,7 @@ pub fn diagnostics.Profiler.new(window_size: u64) -> diagnostics.Profiler {
 		max_scopes: cap * 4u64,
 		scopes: [],
 		scope_write_idx: 0u64,
+		unbound_scopes: 0u64,
 	}
 }
 
@@ -76,18 +79,54 @@ pub fn diagnostics.Profiler.record_frame(mut p: diagnostics.Profiler, metrics: d
 	}
 	p.write_idx = (p.write_idx + 1u64) % p.window_size
 	p.total_frames += 1u64
+	if p.unbound_scopes > 0u64 {
+		for i in 0u64..p.scopes.len() {
+			if p.scopes[i].frame_seq == 0u64 && p.scopes[i].tick == metrics.tick {
+				p.scopes[i].frame_seq = p.total_frames
+				if p.unbound_scopes > 0u64 {
+					p.unbound_scopes -= 1u64
+				}
+			}
+		}
+	}
+}
+
+priv fn profiler_find_frame_seq_for_tick(p: diagnostics.Profiler, tick: u64) -> u64 {
+	let n = p.frames.len()
+	if n == 0u64 || p.total_frames < n {
+		return 0u64
+	}
+	let frame_start = if n < p.window_size { 0u64 } else { p.write_idx }
+	let first_seq = p.total_frames - n + 1u64
+	let k = n
+	while k > 0u64 {
+		k -= 1u64
+		let idx = (frame_start + k) % n
+		if p.frames[idx].tick == tick {
+			return first_seq + k
+		}
+	}
+	0u64
 }
 
 pub fn diagnostics.Profiler.record_scope(mut p: diagnostics.Profiler, name: str, duration_us: u64, tick: u64) {
+	let fseq = profiler_find_frame_seq_for_tick(p, tick)
 	let sample = diagnostics.ScopeSample {
 		name: name.clone(),
 		duration_us: duration_us,
 		tick: tick,
+		frame_seq: fseq,
 	}
 	if p.scopes.len() < p.max_scopes {
 		p.scopes.push(move sample)
 	} else {
+		if p.scopes[p.scope_write_idx].frame_seq == 0u64 && p.unbound_scopes > 0u64 {
+			p.unbound_scopes -= 1u64
+		}
 		p.scopes[p.scope_write_idx] = move sample
+	}
+	if fseq == 0u64 {
+		p.unbound_scopes += 1u64
 	}
 	p.scope_write_idx = (p.scope_write_idx + 1u64) % p.max_scopes
 }
@@ -184,12 +223,17 @@ pub fn diagnostics.Profiler.export_chrome_trace_json(p: diagnostics.Profiler) ->
 
 	let fn_count = p.frames.len()
 	let frame_start = if fn_count < p.window_size { 0u64 } else { p.write_idx }
-	let tick_ts = Map.new<u64, u64>()
+	let first_seq = if fn_count > 0u64 && p.total_frames >= fn_count {
+		p.total_frames - fn_count + 1u64
+	} else {
+		1u64
+	}
+	let frame_ts = Map.new<u64, u64>()
 	let cur_ts: u64 = 0u64
 	for offset in 0u64..fn_count {
 		let idx = (frame_start + offset) % fn_count
 		let fm = p.frames[idx]
-		tick_ts.insert(fm.tick, cur_ts)
+		frame_ts.insert(first_seq + offset, cur_ts)
 		if !first { out.push_str(",") }
 		first = false
 		let dur = if fm.frame_us == 0u64 { 1u64 } else { fm.frame_us }
@@ -200,20 +244,22 @@ pub fn diagnostics.Profiler.export_chrome_trace_json(p: diagnostics.Profiler) ->
 	let sc_count = p.scopes.len()
 	let scope_start = if sc_count < p.max_scopes { 0u64 } else { p.scope_write_idx }
 	let scope_offsets = Map.new<u64, u64>()
-	let fallback_ts: u64 = 0u64
+	let unattached_ts: u64 = cur_ts
 	for offset in 0u64..sc_count {
 		let idx = (scope_start + offset) % sc_count
 		let sc = p.scopes[idx]
-		let base_ts = match tick_ts.lookup(sc.tick) {
-			.Some(t) => t,
-			.None => fallback_ts,
-		}
-		let sub_off = scope_offsets.lookup(sc.tick) ?? 0u64
-		let ts = std.u64.saturating_add(base_ts, sub_off)
 		let dur = if sc.duration_us == 0u64 { 1u64 } else { sc.duration_us }
-		scope_offsets.insert(sc.tick, std.u64.saturating_add(sub_off, dur))
-		if tick_ts.lookup(sc.tick).is_none() {
-			fallback_ts = std.u64.saturating_add(fallback_ts, dur)
+		let ts: u64 = 0u64
+		if sc.frame_seq > 0u64 {
+			let .Some(base_ts) = frame_ts.lookup(sc.frame_seq) else {
+				continue
+			}
+			let sub_off = scope_offsets.lookup(sc.frame_seq) ?? 0u64
+			ts = std.u64.saturating_add(base_ts, sub_off)
+			scope_offsets.insert(sc.frame_seq, std.u64.saturating_add(sub_off, dur))
+		} else {
+			ts = unattached_ts
+			unattached_ts = std.u64.saturating_add(unattached_ts, dur)
 		}
 		if !first { out.push_str(",") }
 		first = false
@@ -249,12 +295,12 @@ pub fn diagnostics.Profiler.estimate_world_memory_by_rows<W: ecs.Reflect>(
 	let entity_count = ecs.Reflect.live_entities(w).len()
 	let tcount = ecs.Reflect.table_count(w)
 	let table_stats: Vec<diagnostics.TableMemoryStat> = Vec.with_capacity<diagnostics.TableMemoryStat>(tcount)
-	let total_bytes: u64 = entity_count * 16u64
+	let total_bytes: u64 = std.u64.saturating_mul(entity_count, 16u64)
 	for i in 0u64..tcount {
 		if ecs.Reflect.table_info(w, i) is .Some(info) {
 			let bpr = est_bytes_per_row(info.storage, avg_row_bytes)
-			let tbytes = info.row_count * bpr
-			total_bytes += tbytes
+			let tbytes = std.u64.saturating_mul(info.row_count, bpr)
+			total_bytes = std.u64.saturating_add(total_bytes, tbytes)
 			table_stats.push(diagnostics.TableMemoryStat {
 				name: info.name,
 				storage: info.storage,
@@ -282,12 +328,12 @@ pub fn diagnostics.Profiler.inspect_world_memory<W: ecs.Reflect>(w: W) -> diagno
 	let entity_count = entities.len()
 	let tcount = ecs.Reflect.table_count(w)
 	let table_stats: Vec<diagnostics.TableMemoryStat> = Vec.with_capacity<diagnostics.TableMemoryStat>(tcount)
-	let total_bytes: u64 = entity_count * 16u64
+	let total_bytes: u64 = std.u64.saturating_mul(entity_count, 16u64)
 
 	for i in 0..tcount {
 		let packed = ecs.Reflect.pack_table(w, i)
 		let tbytes = packed.len()
-		total_bytes += tbytes
+		total_bytes = std.u64.saturating_add(total_bytes, tbytes)
 		if ecs.Reflect.table_info(w, i) is .Some(info) {
 			table_stats.push(diagnostics.TableMemoryStat {
 				name: info.name,
@@ -324,13 +370,15 @@ pub fn diagnostics.DebugGizmos.new() -> diagnostics.DebugGizmos {
 }
 
 pub fn diagnostics.DebugGizmos.with_style(line_radius: f32, emissive: f32) -> diagnostics.DebugGizmos {
-	let r = if line_radius < 0.001f32 { 0.001f32 } else { line_radius }
-	diagnostics.DebugGizmos { line_radius: r, emissive: emissive, segments_drawn: 0u64, overlay: false }
+	let r = if !std.f32.is_finite(line_radius) || line_radius < 0.001f32 { 0.001f32 } else { line_radius }
+	let em = if std.f32.is_finite(emissive) { emissive } else { 1.4f32 }
+	diagnostics.DebugGizmos { line_radius: r, emissive: em, segments_drawn: 0u64, overlay: false }
 }
 
 pub fn diagnostics.DebugGizmos.with_overlay(line_radius: f32, emissive: f32, overlay: bool) -> diagnostics.DebugGizmos {
-	let r = if line_radius < 0.001f32 { 0.001f32 } else { line_radius }
-	diagnostics.DebugGizmos { line_radius: r, emissive: emissive, segments_drawn: 0u64, overlay: overlay }
+	let r = if !std.f32.is_finite(line_radius) || line_radius < 0.001f32 { 0.001f32 } else { line_radius }
+	let em = if std.f32.is_finite(emissive) { emissive } else { 1.4f32 }
+	diagnostics.DebugGizmos { line_radius: r, emissive: em, segments_drawn: 0u64, overlay: overlay }
 }
 
 pub fn diagnostics.DebugGizmos.set_overlay(mut g: diagnostics.DebugGizmos, overlay: bool) {
@@ -351,7 +399,9 @@ pub fn diagnostics.DebugGizmos.draw_line(
 	if !vec3_is_finite(a) || !vec3_is_finite(b) {
 		return ()
 	}
-	let em = if g.overlay { g.emissive * 1.25f32 } else { g.emissive }
+	let r = if std.f32.is_finite(g.line_radius) && g.line_radius >= 0.001f32 { g.line_radius } else { 0.001f32 }
+	let base_em = if std.f32.is_finite(g.emissive) { g.emissive } else { 1.4f32 }
+	let em = if g.overlay { base_em * 1.25f32 } else { base_em }
 	let bias = if g.overlay { 0.002f32 } else { 0.0f32 }
 	let pa = if g.overlay { spatial.Vec3.new(a.x, a.y + bias, a.z) } else { a }
 	let pb = if g.overlay { spatial.Vec3.new(b.x, b.y + bias, b.z) } else { b }
@@ -360,7 +410,7 @@ pub fn diagnostics.DebugGizmos.draw_line(
 		return ()
 	}
 	let before_tris = mesh.tri_count()
-	mesh.push_wire_edge(pa, pb, g.line_radius, color, em)
+	mesh.push_wire_edge(pa, pb, r, color, em)
 	if mesh.tri_count() > before_tris {
 		g.segments_drawn += 1u64
 	}
@@ -405,7 +455,7 @@ pub fn diagnostics.DebugGizmos.draw_sphere(
 	color: render.Color,
 ) {
 	let n = if segments < 8u32 { 8u32 } else { segments }
-	let r = if radius < 0.001f32 { 0.001f32 } else { radius }
+	let r = if !std.f32.is_finite(radius) || radius < 0.001f32 { 0.001f32 } else { radius }
 	for i in 0..n {
 		let a0 = (i.to_f32() / n.to_f32()) * std.f32.TAU
 		let a1 = ((i + 1u32).to_f32() / n.to_f32()) * std.f32.TAU
@@ -440,7 +490,7 @@ pub fn diagnostics.DebugGizmos.draw_axes(
 	origin: spatial.Vec3,
 	length: f32,
 ) {
-	let l = if length < 0.01f32 { 1.0f32 } else { length }
+	let l = if !std.f32.is_finite(length) || length < 0.01f32 { 1.0f32 } else { length }
 	g.draw_line(mut mesh, origin, origin.add(spatial.Vec3.new(l, 0.0f32, 0.0f32)), render.Color.rgb(1.0f32, 0.2f32, 0.2f32))
 	g.draw_line(mut mesh, origin, origin.add(spatial.Vec3.new(0.0f32, l, 0.0f32)), render.Color.rgb(0.2f32, 1.0f32, 0.25f32))
 	g.draw_line(mut mesh, origin, origin.add(spatial.Vec3.new(0.0f32, 0.0f32, l)), render.Color.rgb(0.25f32, 0.45f32, 1.0f32))
@@ -455,7 +505,7 @@ pub fn diagnostics.DebugGizmos.draw_ray(
 	color: render.Color,
 ) {
 	let d = dir.normalize()
-	if d.len() <= 0.0001f32 || length <= 0.001f32 {
+	if d.len() <= 0.0001f32 || !std.f32.is_finite(length) || length <= 0.001f32 {
 		return ()
 	}
 	let tip = origin.add(d.scale(length))
@@ -480,15 +530,14 @@ pub fn diagnostics.DebugGizmos.draw_frustum(
 	aspect: f32,
 	color: render.Color,
 ) {
-	let fwd = cam.target.sub(cam.eye).normalize()
-	let right = fwd.cross(cam.up).normalize()
-	let up = right.cross(fwd).normalize()
-	let asp = if aspect < 0.1f32 { 1.0f32 } else { aspect }
-	let half_fov = std.f32.clamp(cam.fov_y_rad * 0.5f32, 0.05f32, 1.45f32)
+	let (right, up, fwd) = spatial.camera_basis_rh(cam.eye, cam.target, cam.up)
+	let asp = if !std.f32.is_finite(aspect) || aspect < 0.1f32 { 1.0f32 } else { aspect }
+	let raw_fov = if std.f32.is_finite(cam.fov_y_rad) { cam.fov_y_rad } else { 0.9f32 }
+	let half_fov = std.f32.clamp(raw_fov * 0.5f32, 0.05f32, 1.45f32)
 	let tan_half = std.f32.tan(half_fov)
 
-	let zn = if cam.z_near < 0.01f32 { 0.1f32 } else { cam.z_near }
-	let zf = if cam.z_far <= zn { zn + 10.0f32 } else { cam.z_far }
+	let zn = if !std.f32.is_finite(cam.z_near) || cam.z_near < 0.01f32 { 0.1f32 } else { cam.z_near }
+	let zf = if !std.f32.is_finite(cam.z_far) || cam.z_far <= zn { zn + 10.0f32 } else { cam.z_far }
 
 	let nh = tan_half * zn
 	let nw = nh * asp
@@ -544,7 +593,7 @@ pub fn diagnostics.DebugGizmos.draw_arrow(
 ) {
 	let delta = end.sub(start)
 	let length = delta.len()
-	if length <= 0.0001f32 {
+	if !std.f32.is_finite(length) || length <= 0.0001f32 {
 		return ()
 	}
 	let (dir, u, v) = ortho_basis(delta)
@@ -568,7 +617,7 @@ pub fn diagnostics.DebugGizmos.draw_circle(
 	color: render.Color,
 ) {
 	let n = if segments < 6u32 { 6u32 } else { segments }
-	let r = if radius < 0.001f32 { 0.001f32 } else { radius }
+	let r = if !std.f32.is_finite(radius) || radius < 0.001f32 { 0.001f32 } else { radius }
 	let (_axis, u, v) = ortho_basis(normal)
 	for i in 0u32..n {
 		let a0 = (i.to_f32() / n.to_f32()) * std.f32.TAU
@@ -589,7 +638,7 @@ pub fn diagnostics.DebugGizmos.draw_grid(
 	color: render.Color,
 ) {
 	let divs = if divisions < 1u32 { 1u32 } else { divisions }
-	let he = if half_extent < 0.01f32 { 1.0f32 } else { half_extent }
+	let he = if !std.f32.is_finite(half_extent) || half_extent < 0.01f32 { 1.0f32 } else { half_extent }
 	let step = (he * 2.0f32) / divs.to_f32()
 	for i in 0u32..=divs {
 		let off = -he + i.to_f32() * step
@@ -619,7 +668,7 @@ pub fn diagnostics.DebugGizmos.draw_capsule(
 	color: render.Color,
 ) {
 	let n = if segments < 8u32 { 8u32 } else { segments }
-	let r = if radius < 0.001f32 { 0.001f32 } else { radius }
+	let r = if !std.f32.is_finite(radius) || radius < 0.001f32 { 0.001f32 } else { radius }
 	let delta = p1.sub(p0)
 	let (axis, u, v) = if delta.len() > 0.0001f32 {
 		ortho_basis(delta)
@@ -658,7 +707,7 @@ pub fn diagnostics.DebugGizmos2D.new() -> diagnostics.DebugGizmos2D {
 }
 
 pub fn diagnostics.DebugGizmos2D.with_width(line_width: f32) -> diagnostics.DebugGizmos2D {
-	let w = if line_width < 0.001f32 { 0.001f32 } else { line_width }
+	let w = if !std.f32.is_finite(line_width) || line_width < 0.001f32 { 0.001f32 } else { line_width }
 	diagnostics.DebugGizmos2D { line_width: w, segments_drawn: 0u64 }
 }
 
@@ -674,15 +723,15 @@ pub fn diagnostics.DebugGizmos2D.draw_line(
 	{
 		return ()
 	}
-	let dx = b.x - a.x
-	let dy = b.y - a.y
-	let len = std.f32.sqrt(dx * dx + dy * dy)
+	let delta = b.sub(a)
+	let len = delta.len()
 	if !std.f32.is_finite(len) || len <= 0.00001f32 {
 		return ()
 	}
-	let hw = g.line_width * 0.5f32
-	let nx = (-dy / len) * hw
-	let ny = (dx / len) * hw
+	let w = if std.f32.is_finite(g.line_width) && g.line_width >= 0.001f32 { g.line_width } else { 0.001f32 }
+	let hw = w * 0.5f32
+	let nx = (-delta.y / len) * hw
+	let ny = (delta.x / len) * hw
 	rw.push_poly_2d(
 		a.x + nx, a.y + ny,
 		b.x + nx, b.y + ny,
@@ -726,7 +775,7 @@ pub fn diagnostics.DebugGizmos2D.draw_circle(
 	color: render.Color,
 ) {
 	let n = if segments < 6u32 { 6u32 } else { segments }
-	let r = if radius < 0.001f32 { 0.001f32 } else { radius }
+	let r = if !std.f32.is_finite(radius) || radius < 0.001f32 { 0.001f32 } else { radius }
 	for i in 0u32..n {
 		let a0 = (i.to_f32() / n.to_f32()) * std.f32.TAU
 		let a1 = ((i + 1u32).to_f32() / n.to_f32()) * std.f32.TAU
@@ -768,7 +817,7 @@ pub fn diagnostics.DebugGizmos2D.draw_crosshair(
 	size: f32,
 	color: render.Color,
 ) {
-	let h = if size < 0.002f32 { 0.02f32 } else { size * 0.5f32 }
+	let h = if !std.f32.is_finite(size) || size < 0.002f32 { 0.02f32 } else { size * 0.5f32 }
 	g.draw_line(mut rw, spatial.Vec2.new(center.x - h, center.y), spatial.Vec2.new(center.x + h, center.y), color)
 	g.draw_line(mut rw, spatial.Vec2.new(center.x, center.y - h), spatial.Vec2.new(center.x, center.y + h), color)
 }
@@ -1119,30 +1168,32 @@ pub fn diagnostics.DiagnosticsStore.stats(store: diagnostics.DiagnosticsStore, n
 		return .None
 	}
 	let start = if n < s.capacity { 0u64 } else { s.write_idx }
-	let sum = 0.0
+	let mean = 0.0
+	let finite_n: u64 = 0u64
 	let lo = 0.0
 	let hi = 0.0
 	let latest = 0.0
-	let has_finite = false
 	let sorted: Vec<f64> = Vec.with_capacity<f64>(n)
 	for offset in 0u64..n {
 		let idx = (start + offset) % n
 		let v = s.samples[idx]
 		if std.f64.is_finite(v) {
-			if !has_finite {
+			finite_n += 1u64
+			if finite_n == 1u64 {
 				lo = v
 				hi = v
-				has_finite = true
+				mean = v
 			} else {
 				if v < lo { lo = v }
 				if v > hi { hi = v }
+				let kf = finite_n.to_f64()
+				mean = mean + (v / kf - mean / kf)
 			}
-			sum += v
 			latest = v
 			sorted.push(v)
 		}
 	}
-	if !has_finite {
+	if finite_n == 0u64 {
 		return .None
 	}
 	let m = sorted.len()
@@ -1152,7 +1203,7 @@ pub fn diagnostics.DiagnosticsStore.stats(store: diagnostics.DiagnosticsStore, n
 	.Some(diagnostics.MetricStats {
 		count: m,
 		latest: latest,
-		avg: sum / m.to_f64(),
+		avg: mean,
 		min: lo,
 		max: hi,
 		p95: sorted[idx],

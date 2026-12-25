@@ -136,6 +136,7 @@ pub fn plugin.sync_world_view<W: ecs.Reflect>(w: W, mut view: plugin.WorldView) 
 			|| view.table_write_seqs[ti] != wseq
 			|| view.table_row_counts[ti] != rc
 			|| view.table_hashes[ti] != digest
+			|| (ents_changed && !is_res && rc > 0u64)
 		if dirty {
 			any_table_changed = true
 		}
@@ -273,6 +274,10 @@ pub fn plugin.PluginCtx.world_table_rows(ctx: plugin.PluginCtx, table_name: str)
 	out
 }
 
+priv fn decode_json_opt<T: std.Json>(js: str) -> Option<T> {
+	try { .Some(std.json.decode<T>(js)?) } catch { std.json.Bad { .. } => .None }
+}
+
 /// Queues a JSON write to `(table_name, e)` and updates `ctx.world` immediately for component
 /// tables so later plugins in the same stage observe the write before commands flush.
 /// Ignores unknown tables (logging them) and writes to entities not live in `ctx.world`
@@ -283,6 +288,8 @@ pub fn plugin.PluginCtx.world_table_rows(ctx: plugin.PluginCtx, table_name: str)
 pub fn plugin.PluginCtx.world_set_json(mut ctx: plugin.PluginCtx, table_name: str, e: ecs.Entity, json: str) {
 	let found_table = false
 	let is_resource = false
+	let is_relation = false
+	let is_child_of = false
 	let found_ti: u64 = 0u64
 	for ti in 0u64..ctx.world.schema.tables.len() {
 		if ctx.world.schema.tables[ti].name == table_name {
@@ -290,6 +297,9 @@ pub fn plugin.PluginCtx.world_set_json(mut ctx: plugin.PluginCtx, table_name: st
 			found_ti = ti
 			if ctx.world.schema.tables[ti].storage == "resource" {
 				is_resource = true
+			} else if ctx.world.schema.tables[ti].storage == "relation" {
+				is_relation = true
+				is_child_of = ctx.world.schema.tables[ti].relation == "ecs.ChildOf"
 			}
 			break
 		}
@@ -313,6 +323,82 @@ pub fn plugin.PluginCtx.world_set_json(mut ctx: plugin.PluginCtx, table_name: st
 		.None => Map.new<u64, str>(),
 	}
 	let existed = row_map.lookup(e.to_u64()).is_some()
+	if is_relation {
+		if decode_json_opt<ecs.Entity>(json) is .Some(obj) {
+			if ctx.world.entities.contains(obj) && !(is_child_of && obj == e) {
+				let next_objs: Vec<ecs.Entity> = if is_child_of {
+					[obj]
+				} else {
+					let existing: Vec<ecs.Entity> = match row_map.lookup(e.to_u64()) {
+						.Some(prev_js) => decode_json_opt<Vec<ecs.Entity>>(prev_js) ?? [],
+						.None => [],
+					}
+					if !existing.contains(obj) {
+						existing.push(obj)
+					}
+					existing
+				}
+				let _ = row_map.insert(e.to_u64(), std.json.encode(next_objs))
+				let _ = ctx.world.tables.insert(table_name.clone(), move row_map)
+				if !existed {
+					let ents = match ctx.world.table_entities.remove(table_name) {
+						.Some(v) => v,
+						.None => [],
+					}
+					ents.push(e)
+					let _ = ctx.world.table_entities.insert(table_name.clone(), move ents)
+				}
+				return ()
+			}
+			let _ = ctx.world.tables.insert(table_name.clone(), move row_map)
+			return ()
+		}
+		if decode_json_opt<Vec<ecs.Entity>>(json) is .Some(objs) {
+			let valid = true
+			let dedup: Vec<ecs.Entity> = []
+			for j in 0u64..objs.len() {
+				let obj = objs[j]
+				if !ctx.world.entities.contains(obj) || (is_child_of && obj == e) {
+					valid = false
+					break
+				}
+				if !dedup.contains(obj) {
+					dedup.push(obj)
+				}
+			}
+			if !valid {
+				let _ = ctx.world.tables.insert(table_name.clone(), move row_map)
+				return ()
+			}
+			if dedup.is_empty() {
+				let _ = row_map.remove(e.to_u64())
+				let _ = ctx.world.tables.insert(table_name.clone(), move row_map)
+				if existed {
+					if ctx.world.table_entities.remove(table_name) is .Some(tents) {
+						let kept_t: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(tents.len())
+						for j in 0u64..tents.len() {
+							if tents[j] != e { kept_t.push(tents[j]) }
+						}
+						let _ = ctx.world.table_entities.insert(table_name.clone(), move kept_t)
+					}
+				}
+				return ()
+			}
+			let _ = row_map.insert(e.to_u64(), std.json.encode(dedup))
+			let _ = ctx.world.tables.insert(table_name.clone(), move row_map)
+			if !existed {
+				let ents = match ctx.world.table_entities.remove(table_name) {
+					.Some(v) => v,
+					.None => [],
+				}
+				ents.push(e)
+				let _ = ctx.world.table_entities.insert(table_name.clone(), move ents)
+			}
+			return ()
+		}
+		let _ = ctx.world.tables.insert(table_name.clone(), move row_map)
+		return ()
+	}
 	let _ = row_map.insert(e.to_u64(), json.clone())
 	let _ = ctx.world.tables.insert(table_name.clone(), move row_map)
 	if !existed {
@@ -352,13 +438,46 @@ pub fn plugin.PluginCtx.world_despawn(mut ctx: plugin.PluginCtx, e: ecs.Entity) 
 	let key = e.to_u64()
 	for ti in 0u64..ctx.world.schema.tables.len() {
 		let tname = ctx.world.schema.tables[ti].name
+		let is_rel = ctx.world.schema.tables[ti].storage == "relation"
 		if ctx.world.tables.remove(tname) is .Some(row_map) {
-			if row_map.remove(key).is_some() && ti < ctx.world.table_write_seqs.len() {
+			let dirty = row_map.remove(key).is_some()
+			if ctx.world.table_entities.remove(tname) is .Some(tents) {
+				let kept_t: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(tents.len())
+				for j in 0u64..tents.len() {
+					let te = tents[j]
+					if te == e {
+						continue
+					}
+					if is_rel {
+						if row_map.lookup(te.to_u64()) is .Some(js) {
+							if decode_json_opt<Vec<ecs.Entity>>(js) is .Some(objs) {
+								if objs.contains(e) {
+									dirty = true
+									let filt: Vec<ecs.Entity> = []
+									for k in 0u64..objs.len() {
+										if objs[k] != e {
+											filt.push(objs[k])
+										}
+									}
+									if filt.is_empty() {
+										let _ = row_map.remove(te.to_u64())
+										continue
+									} else {
+										let _ = row_map.insert(te.to_u64(), std.json.encode(filt))
+									}
+								}
+							}
+						}
+					}
+					kept_t.push(te)
+				}
+				let _ = ctx.world.table_entities.insert(tname.clone(), move kept_t)
+			}
+			if dirty && ti < ctx.world.table_write_seqs.len() {
 				ctx.world.table_write_seqs[ti] = 0xFFFF_FFFF_FFFF_FFFFu64
 			}
 			let _ = ctx.world.tables.insert(tname.clone(), move row_map)
-		}
-		if ctx.world.table_entities.remove(tname) is .Some(tents) {
+		} else if ctx.world.table_entities.remove(tname) is .Some(tents) {
 			let kept_t: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(tents.len())
 			for j in 0u64..tents.len() {
 				if tents[j] != e { kept_t.push(tents[j]) }
@@ -601,6 +720,41 @@ pub fn plugin.clear_unflushed_commands(mut ctx: plugin.PluginCtx) {
 	if !ctx.commands.is_empty() {
 		ctx.commands.clear()
 	}
+	let has_placeholder = for i in 0u64..ctx.world.entities.len() {
+		if ctx.world.entities[i].gen == 0u32 {
+			break true
+		}
+	} else {
+		false
+	}
+	if !has_placeholder {
+		return ()
+	}
+	let kept: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(ctx.world.entities.len())
+	for i in 0u64..ctx.world.entities.len() {
+		if ctx.world.entities[i].gen != 0u32 {
+			kept.push(ctx.world.entities[i])
+		}
+	}
+	ctx.world.entities = kept
+	ctx.world.entities_write_seq = 0xFFFF_FFFF_FFFF_FFFFu64
+	for ti in 0u64..ctx.world.schema.tables.len() {
+		let tname = ctx.world.schema.tables[ti].name
+		if ctx.world.tables.remove(tname) is .Some(row_map) {
+			if ctx.world.table_entities.remove(tname) is .Some(tents) {
+				let kept_t: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(tents.len())
+				for j in 0u64..tents.len() {
+					if tents[j].gen != 0u32 {
+						kept_t.push(tents[j])
+					} else {
+						let _ = row_map.remove(tents[j].to_u64())
+					}
+				}
+				let _ = ctx.world.table_entities.insert(tname.clone(), move kept_t)
+			}
+			let _ = ctx.world.tables.insert(tname.clone(), move row_map)
+		}
+	}
 }
 
 pub fn plugin.collect_studio_contribution(
@@ -786,12 +940,14 @@ pub fn plugin.AppLoop.sync_studio<A: plugin.AppRunner>(mut lp: plugin.AppLoop, a
 	plugin.AppRunner.sync_studio_all(app, query, mut lp.extensions, mut lp.media_catalog)
 }
 
-/// Shuts down all plugins in reverse order.
+/// Shuts down all plugins in reverse order, flushes/clears pending commands, and invalidates cached world state.
 pub fn plugin.AppLoop.shutdown<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut app: A) {
 	if !lp.initialized {
 		return ()
 	}
 	plugin.AppRunner.shutdown_all(mut app, mut lp.ctx)
+	plugin.clear_unflushed_commands(mut lp.ctx)
+	lp.ctx.world.invalidate()
 	lp.initialized = false
 }
 
