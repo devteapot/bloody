@@ -1,0 +1,309 @@
+/// Signed parallel paths and cubic offsetting adapted from Bloodshot (parallel.blood + offset.blood).
+namespace path2d;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum path2d.OffsetJoin {
+	Miter
+	Round
+	Bevel
+}
+
+@derive(Copy, std.Show)
+pub struct path2d.OffsetPath {
+	pub amount: f32 = 0.0f32
+	pub join: path2d.OffsetJoin = .Miter
+	pub miter_limit: f32 = 4.0f32
+}
+
+@derive(Copy)
+priv struct OffsetEdge {
+	pub b: path2d.Cubic2D
+	pub u: spatial.Vec2
+	pub v: spatial.Vec2
+	pub line: bool
+}
+
+priv fn make_offset_edge(b: path2d.Cubic2D) -> OffsetEdge {
+	let chord = p2_sub(b.p1, b.p0)
+	if p2_straight(b) {
+		let unit = p2_unit(chord)
+		return OffsetEdge { b: b, u: unit, v: unit, line: true }
+	}
+	let u = if !p2_eq(b.c1, b.p0) {
+		p2_sub(b.c1, b.p0)
+	} else if !p2_eq(b.c2, b.p0) {
+		p2_sub(b.c2, b.p0)
+	} else {
+		chord
+	}
+	let v = if !p2_eq(b.c2, b.p1) {
+		p2_sub(b.p1, b.c2)
+	} else if !p2_eq(b.c1, b.p1) {
+		p2_sub(b.p1, b.c1)
+	} else {
+		chord
+	}
+	OffsetEdge { b: b, u: p2_unit(u), v: p2_unit(v), line: false }
+}
+
+priv fn parallel_at(e: OffsetEdge, t: f32, d: f32) -> (spatial.Vec2, spatial.Vec2) {
+	let b = e.b
+	if e.line {
+		return (p2_add_scaled(p2_lerp(b.p0, b.p1, t), p2_normal(e.u), d), p2_sub(b.p1, b.p0))
+	}
+	let (q, a) = path2d.cubic_derivatives(b, t)
+	let len = std.f32.sqrt(p2_dot(q, q))
+	let at = path2d.cubic_eval(b, t)
+	if len <= 1.0e-8f32 {
+		let u = if t < 0.5f32 { e.u } else { e.v }
+		let slope = p2_dist(b.p0, b.p1)
+		return (p2_add_scaled(at, p2_normal(u), d), spatial.Vec2.new(u.x * slope, u.y * slope))
+	}
+	let scale = 3.0f32 + 2.0f32 * d * p2_cross(q, a) / (len * len * len)
+	(p2_add_scaled(at, p2_normal(q), d / len), spatial.Vec2.new(q.x * scale, q.y * scale))
+}
+
+priv fn fit_normal_cubic(e: OffsetEdge) -> path2d.Cubic2D {
+	let n = p2_normal(e.u)
+	let m = p2_normal(e.v)
+	let turn = p2_cross(e.u, e.v)
+	let sum = 1.0f32 + p2_dot(e.u, e.v)
+	let k = if sum > 1.0e-6f32 { (4.0f32 / 3.0f32) * turn / (sum + std.f32.sqrt(2.0f32 * sum)) } else { 0.0f32 }
+	path2d.Cubic2D { p0: n, c1: p2_add_scaled(n, e.u, k), c2: p2_add_scaled(m, e.v, -k), p1: m }
+}
+
+priv fn normal_fits(b: path2d.Cubic2D, fit: path2d.Cubic2D, d: f32) -> bool {
+	let samples: [f32; 3] = [0.5f32, 0.25f32, 0.75f32]
+	for i in 0u64..3u64 {
+		let t = samples[i]
+		let (q, _) = path2d.cubic_derivatives(b, t)
+		let err = p2_sub(path2d.cubic_eval(fit, t), p2_normal(p2_unit(q)))
+		if p2_dot(err, err) * d * d > 0.000025f32 {
+			return false
+		}
+	}
+	true
+}
+
+priv fn parallel_curve(e: OffsetEdge, d: f32, end: spatial.Vec2, depth: u64, mut out: path2d.Path2D) {
+	if e.line {
+		if !p2_eq(out.tip(), end) {
+			out.line_to(end)
+		}
+		return ()
+	}
+	let b = e.b
+	let fit = fit_normal_cubic(e)
+	if depth == 0u64 || normal_fits(b, fit, d) {
+		out.cubic_to(p2_add_scaled(b.c1, fit.c1, d), p2_add_scaled(b.c2, fit.c2, d), end)
+		return ()
+	}
+	let (a, c) = path2d.cubic_split(b, 0.5f32)
+	let left = make_offset_edge(a)
+	let right = make_offset_edge(c)
+	let split = p2_add_scaled(a.p1, p2_normal(left.v), d)
+	parallel_curve(left, d, split, depth - 1u64, mut out)
+	if p2_dot(left.v, right.u) < 0.9999f32 {
+		out.line_to(p2_add_scaled(c.p0, p2_normal(right.u), d))
+	}
+	parallel_curve(right, d, end, depth - 1u64, mut out)
+}
+
+@derive(Copy)
+priv struct OffsetJoinState {
+	pub a: spatial.Vec2
+	pub b: spatial.Vec2
+	pub ta: f32 = 1.0f32
+	pub tb: f32 = 0.0f32
+	pub kind: path2d.OffsetJoin = .Bevel
+	pub apex: spatial.Vec2 = spatial.Vec2 { x: 0.0f32, y: 0.0f32 }
+}
+
+priv fn join_meet(pt: spatial.Vec2) -> OffsetJoinState {
+	OffsetJoinState { a: pt, b: pt }
+}
+
+priv fn inner_join(a: OffsetEdge, b: OffsetEdge, d: f32, fallback: OffsetJoinState) -> OffsetJoinState {
+	let ta = 1.0f32
+	let tb = 0.0f32
+	for _ in 0u64..10u64 {
+		let (p, u) = parallel_at(a, ta, d)
+		let (q, v) = parallel_at(b, tb, d)
+		let gap = p2_sub(q, p)
+		if p2_dot(gap, gap) < 1.0e-6f32 {
+			let meet = p2_mid(p, q)
+			return OffsetJoinState { a: meet, b: meet, ta: ta, tb: tb }
+		}
+		let det = p2_cross(u, v)
+		if std.f32.abs(det) < 1.0e-10f32 {
+			break
+		}
+		ta = ta + p2_cross(gap, v) / det
+		tb = tb + p2_cross(gap, u) / det
+		if !(ta >= 0.0f32 && ta <= 1.0f32 && tb >= 0.0f32 && tb <= 1.0f32) {
+			break
+		}
+	}
+	fallback
+}
+
+priv fn compute_offset_join(a: OffsetEdge, b: OffsetEdge, d: f32, join: path2d.OffsetJoin, limit: f32) -> OffsetJoinState {
+	let pt = a.b.p1
+	let u = a.v
+	let v = b.u
+	let sum = spatial.Vec2.new(u.x + v.x, u.y + v.y)
+	let den = 0.5f32 * p2_dot(sum, sum)
+	let turn = p2_cross(u, v)
+	let inner = turn * d < 0.0f32
+	let miter = join == .Miter && limit * limit * den >= 2.0f32
+	let left = p2_add_scaled(pt, p2_normal(u), d)
+	let right = p2_add_scaled(pt, p2_normal(v), d)
+	if den > 1.0e-10f32 {
+		let tip = p2_add_scaled(pt, p2_normal(sum), d / den)
+		if std.f32.abs(turn) < 1.0e-6f32 && den > 1.0f32 {
+			return join_meet(tip)
+		}
+		if inner || miter {
+			if a.line && b.line {
+				return join_meet(tip)
+			}
+			if inner {
+				return inner_join(a, b, d, OffsetJoinState { a: left, b: right })
+			}
+			return OffsetJoinState {
+				a: if a.line { tip } else { left },
+				b: if b.line { tip } else { right },
+				kind: .Miter,
+				apex: tip,
+			}
+		}
+	}
+	let kind = if join == .Round { path2d.OffsetJoin.Round } else { path2d.OffsetJoin.Bevel }
+	OffsetJoinState { a: left, b: right, kind: kind, apex: pt }
+}
+
+priv fn emit_offset_join(j: OffsetJoinState, d: f32, mut out: path2d.Path2D) {
+	if p2_eq(j.a, j.b) {
+		return ()
+	}
+	match j.kind {
+		.Bevel => out.line_to(j.b),
+		.Miter => {
+			if !p2_eq(j.a, j.apex) {
+				out.line_to(j.apex)
+			}
+			if !p2_eq(j.b, j.apex) {
+				out.line_to(j.b)
+			}
+		},
+		.Round => {
+			let a = p2_sub(j.a, j.apex)
+			let b = p2_sub(j.b, j.apex)
+			let start = std.f64.atan2(a.y.to_f64(), a.x.to_f64())
+			let sweep = std.f64.abs(std.f64.atan2(p2_cross(a, b).to_f64(), p2_dot(a, b).to_f64()))
+			p2_arc_to(j.apex, std.f32.abs(d), start, if d < 0.0f32 { -sweep } else { sweep }, j.b, mut out)
+		},
+	}
+}
+
+priv fn offset_consumed(p: path2d.Path2D, c: path2d.PathContour, diameter: f32) -> bool {
+	let lo = c.start
+	let hi = lo
+	for i in c.first..(c.first + c.count) {
+		let b = p.segments[i].curve
+		let pts: [spatial.Vec2; 3] = [b.c1, b.c2, b.p1]
+		for k in 0u64..3u64 {
+			let pt = pts[k]
+			lo.x = std.f32.min(lo.x, pt.x)
+			lo.y = std.f32.min(lo.y, pt.y)
+			hi.x = std.f32.max(hi.x, pt.x)
+			hi.y = std.f32.max(hi.y, pt.y)
+		}
+		if hi.x - lo.x > diameter && hi.y - lo.y > diameter {
+			return false
+		}
+	}
+	true
+}
+
+priv fn offset_span(e: OffsetEdge, d: f32, start: OffsetJoinState, end: OffsetJoinState, mut out: path2d.Path2D) {
+	if e.line || start.tb >= end.ta {
+		if !p2_eq(start.b, end.a) {
+			out.line_to(end.a)
+		}
+		return ()
+	}
+	let b = e.b
+	if end.ta < 1.0f32 {
+		b = path2d.cubic_split(b, end.ta).0
+	}
+	if start.tb > 0.0f32 {
+		b = path2d.cubic_split(b, start.tb / end.ta).1
+	}
+	parallel_curve(make_offset_edge(b), d, end.a, 9u64, mut out)
+}
+
+pub fn path2d.Path2D.offset_path(p: path2d.Path2D, spec: path2d.OffsetPath) -> path2d.Path2D {
+	let out = path2d.Path2D.new()
+	p.offset_path_into(spec, mut out)
+	out
+}
+
+pub fn path2d.Path2D.offset_path_into(p: path2d.Path2D, spec: path2d.OffsetPath, mut out: path2d.Path2D) {
+	let amount = p2_scalar(spec.amount)
+	if amount == 0.0f32 {
+		path_copy_into(p, mut out)
+		return ()
+	}
+	out.clear()
+	let limit = std.f32.max(1.0f32, p2_scalar(spec.miter_limit))
+	for ci in 0u64..p.contours.len() {
+		let c = p.contours[ci]
+		let stop = c.first + c.count
+		let i = path_next_edge(p, c, c.first)
+		if i >= stop {
+			continue
+		}
+		let collapsed = c.closed && amount < 0.0f32 && c.area != 0.0
+		if collapsed && offset_consumed(p, c, -2.0f32 * amount) {
+			continue
+		}
+		let d = if c.closed && c.area < 0.0 { -amount } else { amount }
+		let e = make_offset_edge(p.segments[i].curve)
+		let seam = if c.closed {
+			let last = make_offset_edge(p.segments[path_last_edge(p, c)].curve)
+			compute_offset_join(last, e, d, spec.join, limit)
+		} else {
+			join_meet(p2_add_scaled(e.b.p0, p2_normal(e.u), d))
+		}
+		let start = seam
+		let mark = out.segments.len()
+		out.move_to(start.b)
+		while i < stop {
+			let next = path_next_edge(p, c, i + 1u64)
+			let other = if next < stop { make_offset_edge(p.segments[next].curve) } else { e }
+			let end = if next < stop {
+				compute_offset_join(e, other, d, spec.join, limit)
+			} else if c.closed {
+				seam
+			} else {
+				join_meet(p2_add_scaled(e.b.p1, p2_normal(e.v), d))
+			}
+			if collapsed && (!e.line || p2_dot(p2_sub(end.a, start.b), e.u) > 0.0f32) {
+				collapsed = false
+			}
+			offset_span(e, d, start, end, mut out)
+			emit_offset_join(end, d, mut out)
+			start = end
+			e = other
+			i = next
+		}
+		if collapsed {
+			let n = out.contours.len() - 1u64
+			out.contours.truncate(n)
+			out.segments.truncate(mark)
+		} else if c.closed {
+			out.close()
+		}
+	}
+}

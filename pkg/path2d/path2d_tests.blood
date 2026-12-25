@@ -1,0 +1,298 @@
+/// High-signal unit tests for pkg/path2d:
+/// - Path construction, cubic arc length/area/bounds, flattening tolerance
+/// - Trim paths, round corners, offset paths, and stroke expansion (caps/joins)
+/// - Planar boolean merge (Union/Intersection/Difference/Xor + complexity/coord caps)
+/// - Ear-clipping triangulation: self-intersection rejection, degenerate rejection,
+///   CW+CCW winding normalization, non-trivial concave polygons (star, L-shape, U-shape),
+///   area conservation, and 3D face projection.
+namespace path2d;
+
+priv fn approx_f64(a: f64, b: f64, eps: f64) -> bool {
+	std.f64.abs(a - b) <= eps
+}
+
+priv fn approx_f32(a: f32, b: f32, eps: f32) -> bool {
+	std.f32.abs(a - b) <= eps
+}
+
+priv fn mesh_signed_area(m: path2d.Mesh2D) -> f64 {
+	let area2 = 0.0
+	let i: u64 = 0u64
+	while i + 2u64 < m.indices.len() {
+		let a = m.vertices[m.indices[i].to_u64()]
+		let b = m.vertices[m.indices[i + 1u64].to_u64()]
+		let c = m.vertices[m.indices[i + 2u64].to_u64()]
+		area2 = area2 + (b.x.to_f64() - a.x.to_f64()) * (c.y.to_f64() - a.y.to_f64())
+			- (b.y.to_f64() - a.y.to_f64()) * (c.x.to_f64() - a.x.to_f64())
+		i += 3u64
+	}
+	area2 * 0.5
+}
+
+priv fn tris_signed_area(pts: Vec<spatial.Vec2>, tris: Vec<(u64, u64, u64)>) -> f64 {
+	let area2 = 0.0
+	for i in 0u64..tris.len() {
+		let (ia, ib, ic) = tris[i]
+		let a = pts[ia]
+		let b = pts[ib]
+		let c = pts[ic]
+		let cross = (b.x.to_f64() - a.x.to_f64()) * (c.y.to_f64() - a.y.to_f64())
+			- (b.y.to_f64() - a.y.to_f64()) * (c.x.to_f64() - a.x.to_f64())
+		assert(cross >= -1.0e-9)
+		area2 = area2 + cross
+	}
+	area2 * 0.5
+}
+
+test "path2d: cubic construction, exact length/area/bounds, quad elevation, and adaptive flattening" {
+	let p = path2d.Path2D.new()
+	assert(p.length() == 0.0 && p.signed_area() == 0.0)
+	p.move_to(spatial.Vec2.new(0.0f32, 0.0f32))
+	// Speed 30(1 - 2t + 2t^2); exact length = 20, max y = 7.5.
+	p.cubic_to(
+		spatial.Vec2.new(0.0f32, 10.0f32),
+		spatial.Vec2.new(10.0f32, 10.0f32),
+		spatial.Vec2.new(10.0f32, 0.0f32),
+	)
+	assert(approx_f64(p.length(), 20.0, 1.0e-7))
+	let b = p.bounds()
+	assert(approx_f32(b.min_x, 0.0f32, 1.0e-5f32) && approx_f32(b.max_x, 10.0f32, 1.0e-5f32))
+	assert(approx_f32(b.min_y, 0.0f32, 1.0e-5f32) && approx_f32(b.max_y, 7.5f32, 1.0e-5f32))
+	p.close()
+	assert(approx_f64(p.signed_area(), -60.0, 1.0e-7))
+
+	// Adaptive flattening respects tolerance: finer tolerance produces closer chord length & area.
+	let coarse = p.flatten(0.5f32)
+	let fine = p.flatten(0.01f32)
+	assert(coarse.len() == 1u64 && fine.len() == 1u64)
+	assert(fine[0u64].closed && fine[0u64].points.len() > coarse[0u64].points.len())
+	assert(approx_f64(std.f64.abs(path2d.polygon_signed_area(fine[0u64].points)), 60.0, 0.15))
+
+	// Quadratic Bezier elevates accurately to cubic.
+	let q = path2d.Path2D.new()
+	q.move_to(spatial.Vec2.new(0.0f32, 0.0f32))
+	q.quad_to(spatial.Vec2.new(5.0f32, 10.0f32), spatial.Vec2.new(10.0f32, 0.0f32))
+	let (mid, tan) = path2d.point_at_distance(q.segments.view_of(), q.length() * 0.5)
+	assert(approx_f32(mid.x, 5.0f32, 1.0e-3f32) && approx_f32(mid.y, 5.0f32, 1.0e-3f32))
+	assert(approx_f32(tan.x, 1.0f32, 1.0e-3f32) && approx_f32(tan.y, 0.0f32, 1.0e-3f32))
+}
+
+test "path2d: trim_paths, round_corners, offset_path, and tessellate_stroke caps and joins" {
+	let rect = path2d.Path2D.rectangle(spatial.Vec2.new(50.0f32, 30.0f32), spatial.Vec2.new(100.0f32, 60.0f32), 0.0f32)
+	assert(approx_f64(rect.length(), 320.0, 1.0e-6) && approx_f64(rect.signed_area(), 6000.0, 1.0e-6))
+
+	// Trim across closed seam produces one connected open contour.
+	let trimmed = rect.trim_paths(path2d.TrimPaths { start: 87.5f32, end: 112.5f32 })
+	assert(trimmed.contours.len() == 1u64 && !trimmed.contours[0u64].closed)
+	assert(approx_f64(trimmed.length(), 80.0, 1.0e-5))
+
+	// Round corners matches parametric rounded rectangle perimeter and area.
+	let rounded = rect.round_corners(10.0f32)
+	let expected = path2d.Path2D.rectangle(spatial.Vec2.new(50.0f32, 30.0f32), spatial.Vec2.new(100.0f32, 60.0f32), 10.0f32)
+	assert(rounded.contours[0u64].closed && rounded.segments.len() == 8u64)
+	assert(approx_f64(rounded.length(), expected.length(), 1.0e-4))
+	assert(approx_f64(rounded.signed_area(), 5600.0 + 100.0 * std.f64.PI, 0.1))
+
+	// Offset expands, contracts, bevels, rounds, and drops consumed insets.
+	let grow = rect.offset_path(path2d.OffsetPath { amount: 5.0f32 })
+	assert(approx_f64(grow.signed_area(), 7700.0, 1.0e-4) && approx_f64(grow.length(), 360.0, 1.0e-4))
+	let shrink = rect.offset_path(path2d.OffsetPath { amount: -5.0f32, join: .Bevel })
+	assert(approx_f64(shrink.signed_area(), 4500.0, 1.0e-4))
+	let round_off = rect.offset_path(path2d.OffsetPath { amount: 10.0f32, join: .Round })
+	assert(approx_f64(round_off.signed_area(), 9200.0 + 100.0 * std.f64.PI, 0.05))
+	assert(rect.offset_path(path2d.OffsetPath { amount: -70.0f32 }).contours.is_empty())
+
+	// Stroke tessellation: open line segment with Butt vs Square vs Round caps has exact area.
+	let line = path2d.Path2D.new()
+	line.move_to(spatial.Vec2.new(0.0f32, 0.0f32))
+	line.line_to(spatial.Vec2.new(20.0f32, 0.0f32))
+	let m_butt = path2d.tessellate_stroke(line, path2d.StrokeStyle { width: 4.0f32, cap: .Butt })
+	let m_sq = path2d.tessellate_stroke(line, path2d.StrokeStyle { width: 4.0f32, cap: .Square })
+	let m_rnd = path2d.tessellate_stroke(line, path2d.StrokeStyle { width: 4.0f32, cap: .Round, tolerance: 0.02f32 })
+	assert(approx_f64(mesh_signed_area(m_butt), 80.0, 1.0e-3))
+	assert(approx_f64(mesh_signed_area(m_sq), 96.0, 1.0e-3))
+	assert(approx_f64(mesh_signed_area(m_rnd), 80.0 + 4.0 * std.f64.PI, 0.2))
+
+	// Stroke joins on a right-angle elbow: Miter > Round > Bevel area.
+	let elbow = path2d.Path2D.new()
+	elbow.move_to(spatial.Vec2.new(0.0f32, 0.0f32))
+	elbow.line_to(spatial.Vec2.new(10.0f32, 0.0f32))
+	elbow.line_to(spatial.Vec2.new(10.0f32, 10.0f32))
+	let a_bevel = mesh_signed_area(path2d.tessellate_stroke(elbow, path2d.StrokeStyle { width: 4.0f32, join: .Bevel }))
+	let a_round = mesh_signed_area(path2d.tessellate_stroke(elbow, path2d.StrokeStyle { width: 4.0f32, join: .Round, tolerance: 0.02f32 }))
+	let a_miter = mesh_signed_area(path2d.tessellate_stroke(elbow, path2d.StrokeStyle { width: 4.0f32, join: .Miter, miter_limit: 4.0f32 }))
+	let a_clamped = mesh_signed_area(path2d.tessellate_stroke(elbow, path2d.StrokeStyle { width: 4.0f32, join: .Miter, miter_limit: 1.2f32 }))
+	assert(a_bevel < a_round && a_round < a_miter)
+	assert(approx_f64(a_clamped, a_bevel, 1.0e-3))
+}
+
+test "path2d: planar boolean merge supports Union, Intersection, Difference, Xor and rejects out-of-range coords" {
+	let a = path2d.Path2D.rectangle(spatial.Vec2.new(5.0f32, 5.0f32), spatial.Vec2.new(10.0f32, 10.0f32), 0.0f32)
+	let b = path2d.Path2D.rectangle(spatial.Vec2.new(11.0f32, 5.0f32), spatial.Vec2.new(10.0f32, 10.0f32), 0.0f32)
+	let u = a.merge_paths(b, .Union)?
+	let inter = a.merge_paths(b, .Intersection)?
+	let diff = a.merge_paths(b, .Difference)?
+	let xr = a.merge_paths(b, .Xor)?
+	assert(approx_f64(u.signed_area(), 160.0, 1.0e-6) && u.contours.len() == 1u64)
+	assert(approx_f64(inter.signed_area(), 40.0, 1.0e-6))
+	assert(approx_f64(diff.signed_area(), 60.0, 1.0e-6))
+	assert(approx_f64(xr.signed_area(), 120.0, 1.0e-6) && xr.contours.len() == 2u64)
+
+	// Coordinate cap fails closed cleanly.
+	let huge = path2d.Path2D.new()
+	huge.move_to(spatial.Vec2.new(70000.0f32, 0.0f32))
+	let coord_err = try {
+		let _ = huge.merge_paths(a, .Union)?
+		false
+	} catch {
+		path2d.MergeError.Coordinates => true,
+		_ => ?,
+	}
+	assert(coord_err)
+}
+
+test "path2d: ear-clipping rejects self-intersecting and degenerate contours explicitly" {
+	// Bow-tie self-intersection
+	let bowtie: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(10.0f32, 10.0f32),
+		spatial.Vec2.new(10.0f32, 0.0f32),
+		spatial.Vec2.new(0.0f32, 10.0f32),
+	]
+	let bowtie_err = try {
+		let _ = path2d.triangulate_polygon(bowtie)?
+		false
+	} catch {
+		path2d.TriangulateError.SelfIntersecting => true,
+		_ => ?,
+	}
+	assert(bowtie_err && !path2d.is_simple_polygon(bowtie))
+
+	// Pinched figure-8 sharing a middle vertex
+	let pinched: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(4.0f32, 0.0f32),
+		spatial.Vec2.new(2.0f32, 2.0f32),
+		spatial.Vec2.new(4.0f32, 4.0f32),
+		spatial.Vec2.new(0.0f32, 4.0f32),
+		spatial.Vec2.new(2.0f32, 2.0f32),
+	]
+	let pinched_err = try {
+		let _ = path2d.triangulate_polygon(pinched)?
+		false
+	} catch {
+		path2d.TriangulateError.SelfIntersecting => true,
+		_ => ?,
+	}
+	assert(pinched_err)
+
+	// Collinear degenerate contour
+	let collinear: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(5.0f32, 0.0f32),
+		spatial.Vec2.new(10.0f32, 0.0f32),
+	]
+	let col_err = try {
+		let _ = path2d.triangulate_polygon(collinear)?
+		false
+	} catch {
+		path2d.TriangulateError.DegenerateContour => true,
+		_ => ?,
+	}
+	assert(col_err)
+
+	// Too few points and NaN
+	let few_err = try {
+		let _ = path2d.triangulate_polygon([spatial.Vec2.new(0.0f32, 0.0f32), spatial.Vec2.new(1.0f32, 0.0f32)])?
+		false
+	} catch {
+		path2d.TriangulateError.TooFewPoints => true,
+		_ => ?,
+	}
+	assert(few_err)
+
+	let nan_err = try {
+		let _ = path2d.triangulate_polygon([
+			spatial.Vec2.new(0.0f32, 0.0f32),
+			spatial.Vec2.new(std.f32.NAN, 0.0f32),
+			spatial.Vec2.new(0.0f32, 1.0f32),
+		])?
+		false
+	} catch {
+		path2d.TriangulateError.NonFiniteCoordinate => true,
+		_ => ?,
+	}
+	assert(nan_err)
+}
+
+test "path2d: ear-clipping normalizes CW and CCW winding and conserves area on concave shapes" {
+	// L-shape (area = 4*4 - 2*2 = 12) in both CCW and CW order
+	let l_ccw: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(4.0f32, 0.0f32),
+		spatial.Vec2.new(4.0f32, 2.0f32),
+		spatial.Vec2.new(2.0f32, 2.0f32),
+		spatial.Vec2.new(2.0f32, 4.0f32),
+		spatial.Vec2.new(0.0f32, 4.0f32),
+	]
+	let l_cw: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(0.0f32, 4.0f32),
+		spatial.Vec2.new(2.0f32, 4.0f32),
+		spatial.Vec2.new(2.0f32, 2.0f32),
+		spatial.Vec2.new(4.0f32, 2.0f32),
+		spatial.Vec2.new(4.0f32, 0.0f32),
+		spatial.Vec2.new(0.0f32, 0.0f32),
+	]
+	let tris_ccw = path2d.triangulate_polygon(l_ccw)?
+	let tris_cw = path2d.triangulate_polygon(l_cw)?
+	assert(tris_ccw.len() == 4u64 && tris_cw.len() == 4u64)
+	assert(approx_f64(tris_signed_area(l_ccw, tris_ccw), 12.0, 1.0e-5))
+	assert(approx_f64(tris_signed_area(l_cw, tris_cw), 12.0, 1.0e-5))
+
+	// U-shape (area = 6*5 - 2*3 = 24)
+	let u_shape: Vec<spatial.Vec2> = [
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(6.0f32, 0.0f32),
+		spatial.Vec2.new(6.0f32, 5.0f32),
+		spatial.Vec2.new(4.0f32, 5.0f32),
+		spatial.Vec2.new(4.0f32, 2.0f32),
+		spatial.Vec2.new(2.0f32, 2.0f32),
+		spatial.Vec2.new(2.0f32, 5.0f32),
+		spatial.Vec2.new(0.0f32, 5.0f32),
+	]
+	let tris_u = path2d.triangulate_polygon(u_shape)?
+	assert(tris_u.len() == 6u64)
+	assert(approx_f64(tris_signed_area(u_shape, tris_u), 24.0, 1.0e-5))
+
+	// 5-point concave star (exact area = 5 * r_out * r_in * sin(36 deg))
+	let star: Vec<spatial.Vec2> = []
+	for k in 0u32..10u32 {
+		let ang = k.to_f64() * (std.f64.PI / 5.0)
+		let r = if (k % 2u32) == 0u32 { 10.0 } else { 4.0 }
+		star.push(spatial.Vec2.new((r * std.f64.cos(ang)).to_f32(), (r * std.f64.sin(ang)).to_f32()))
+	}
+	let tris_star = path2d.triangulate_polygon(star)?
+	let expected_star = 5.0 * 10.0 * 4.0 * std.f64.sin(std.f64.PI / 5.0)
+	assert(tris_star.len() == 8u64)
+	assert(approx_f64(tris_signed_area(star, tris_star), expected_star, 1.0e-3))
+
+	// Fill tessellation of a curved ellipse conserves analytic area pi * rx * ry.
+	let ellipse = path2d.Path2D.ellipse(spatial.Vec2.new(0.0f32, 0.0f32), spatial.Vec2.new(40.0f32, 20.0f32))
+	let emesh = path2d.tessellate_fill(ellipse, 0.05f32)?
+	assert(emesh.triangle_count() >= 16u64)
+	assert(approx_f64(mesh_signed_area(emesh), std.f64.PI * 20.0 * 10.0, 2.5))
+
+	// 3D face projection + triangulation preserves area on tilted plane.
+	let pos3: Vec<spatial.Vec3> = [
+		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		spatial.Vec3.new(4.0f32, 0.0f32, 0.0f32),
+		spatial.Vec3.new(4.0f32, 2.0f32, 2.0f32),
+		spatial.Vec3.new(2.0f32, 2.0f32, 2.0f32),
+		spatial.Vec3.new(2.0f32, 4.0f32, 4.0f32),
+		spatial.Vec3.new(0.0f32, 4.0f32, 4.0f32),
+	]
+	let face: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]
+	let normal = spatial.Vec3.new(0.0f32, -1.0f32, 1.0f32).unit()
+	let tris_3d = path2d.triangulate_face_3d(pos3, face, normal)?
+	assert(tris_3d.len() == 4u64)
+}

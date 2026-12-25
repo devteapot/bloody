@@ -46,8 +46,17 @@ pub struct render.ClipRect2D {
 /// counterclockwise. Circles and rounded corners are only circular when the target is square.
 ///
 /// Rectangles take their smallest `x` and `y` corner in both modes. In NDC that is the bottom-left corner.
+@derive(Copy)
+priv struct Draw2DEntry {
+	pub is_tri: bool
+	pub index: u64
+}
+
+priv const DRAW2D_MESH_CACHE_LIMIT: u64 = 256u64
+
 pub struct render.Draw2D {
 	pub quads: Vec<render.Quad2D>
+	pub triangles: Vec<render.Triangle2D>
 	pub transform: render.Affine2D
 	pub transform_stack: Vec<render.Affine2D>
 	pub clip_stack: Vec<render.ClipRect2D>
@@ -56,12 +65,17 @@ pub struct render.Draw2D {
 	/// Viewport size in pixels, or `(0, 0)` for an NDC builder.
 	pub view_w: f32
 	pub view_h: f32
+	pub path_cache_hits: u64
+	pub path_cache_misses: u64
+	priv order: Vec<Draw2DEntry>
+	priv mesh_cache: Map<u64, path2d.Mesh2D>
 	priv glyphs: render.RenderWorld
 }
 
 priv fn draw2d_new(view_w: f32, view_h: f32) -> render.Draw2D {
 	render.Draw2D {
 		quads: [],
+		triangles: [],
 		transform: render.Affine2D {},
 		transform_stack: [],
 		clip_stack: [],
@@ -69,6 +83,10 @@ priv fn draw2d_new(view_w: f32, view_h: f32) -> render.Draw2D {
 		font: render.FontAtlas.fallback(),
 		view_w: view_w,
 		view_h: view_h,
+		path_cache_hits: 0u64,
+		path_cache_misses: 0u64,
+		order: [],
+		mesh_cache: Map.new<u64, path2d.Mesh2D>(),
 		glyphs: render.RenderWorld.new(),
 	}
 }
@@ -87,13 +105,81 @@ priv fn draw2d_is_ndc(d: render.Draw2D) -> bool {
 	d.view_w <= 0.0f32
 }
 
-/// Appends all recorded quads to `rw.quads_2d` in draw order and empties the builder.
-/// Transform, clip, blend, and font state stay as they are.
-pub fn render.Draw2D.flush_into(mut d: render.Draw2D, mut rw: render.RenderWorld) {
-	for i in 0..d.quads.len() {
-		rw.quads_2d.push(d.quads[i])
-	}
+/// Clears all recorded quads and triangles without altering transform, clip, blend, font, or path cache.
+pub fn render.Draw2D.clear(mut d: render.Draw2D) {
 	d.quads.clear()
+	d.triangles.clear()
+	d.order.clear()
+}
+
+/// Clears cached CPU path tessellations and resets cache counters.
+pub fn render.Draw2D.clear_path_cache(mut d: render.Draw2D) {
+	d.mesh_cache = Map.new<u64, path2d.Mesh2D>()
+	d.path_cache_hits = 0u64
+	d.path_cache_misses = 0u64
+}
+
+/// Appends all recorded quads and triangles to `rw.quads_2d` in exact draw order and empties the builder.
+/// Transform, clip, blend, font, and path cache state stay as they are.
+pub fn render.Draw2D.flush_into(mut d: render.Draw2D, mut rw: render.RenderWorld) {
+	if d.order.is_empty() {
+		for i in 0..d.quads.len() {
+			rw.quads_2d.push(d.quads[i])
+		}
+	} else {
+		for i in 0u64..d.order.len() {
+			let entry = d.order[i]
+			if entry.is_tri {
+				if entry.index < d.triangles.len() {
+					let t = d.triangles[entry.index]
+					let sh = if t.texture_id == render.TEX_WHITE { render.SHAPE_RECT } else { render.SHAPE_TEXTURED }
+					rw.quads_2d.push(render.Quad2D {
+						cx: (t.a.x + t.b.x + t.c.x) / 3.0f32,
+						cy: (t.a.y + t.b.y + t.c.y) / 3.0f32,
+						color: t.a.color,
+						shape: sh,
+						texture_id: t.texture_id,
+						u0: t.a.u, v0: t.a.v, u1: t.b.u, v1: t.b.v,
+						custom_corners: true,
+						px0: t.a.x, py0: t.a.y,
+						px1: t.b.x, py1: t.b.y,
+						px2: t.c.x, py2: t.c.y,
+						px3: t.c.x, py3: t.c.y,
+						blend_mode: t.blend_mode,
+						scissor_x: t.scissor_x,
+						scissor_y: t.scissor_y,
+						scissor_w: t.scissor_w,
+						scissor_h: t.scissor_h,
+					})
+				}
+			} else if entry.index < d.quads.len() {
+				rw.quads_2d.push(d.quads[entry.index])
+			}
+		}
+	}
+	d.clear()
+}
+
+/// Submits all recorded quads (6 verts each) and triangles (3 verts each) directly into `cache`
+/// in exact draw order without degenerate triangle padding, then empties the builder.
+pub fn render.Draw2D.flush_into_batch(mut d: render.Draw2D, mut cache: render.Batch2DCache) {
+	if d.order.is_empty() {
+		for i in 0..d.quads.len() {
+			cache.push_quad(d.quads[i])
+		}
+	} else {
+		for i in 0u64..d.order.len() {
+			let entry = d.order[i]
+			if entry.is_tri {
+				if entry.index < d.triangles.len() {
+					cache.push_triangle(d.triangles[entry.index])
+				}
+			} else if entry.index < d.quads.len() {
+				cache.push_quad(d.quads[entry.index])
+			}
+		}
+	}
+	d.clear()
 }
 
 pub fn render.Draw2D.push_transform(mut d: render.Draw2D) {
@@ -218,7 +304,202 @@ priv fn draw2d_emit_corners(
 		out.px2 = nx2; out.py2 = ny2
 		out.px3 = nx3; out.py3 = ny3
 	}
+	let q_idx = d.quads.len()
 	d.quads.push(out)
+	d.order.push(Draw2DEntry { is_tri: false, index: q_idx })
+}
+
+priv fn draw2d_to_ndc_transform(d: render.Draw2D) -> render.Affine2D {
+	let to_ndc = if draw2d_is_ndc(d) {
+		render.Affine2D {}
+	} else {
+		render.Affine2D { a: 2.0f32 / d.view_w, d: -2.0f32 / d.view_h, tx: -1.0f32, ty: 1.0f32 }
+	}
+	to_ndc.then_inner(d.transform)
+}
+
+@overflow(wrap)
+priv fn draw2d_hash_mix(h: u64, v: u64) -> u64 {
+	(h ^ v) * 1099511628211u64
+}
+
+priv fn draw2d_hash_f32(h: u64, v: f32) -> u64 {
+	let canon = if v == 0.0f32 { 0.0f32 } else { v }
+	draw2d_hash_mix(h, std.f32.to_bits(canon).to_u64())
+}
+
+priv fn draw2d_fill_cache_key(path: path2d.Path2D, tolerance: f32) -> u64 {
+	let h = draw2d_hash_mix(path.geometry_hash(), 0x4649_4C4Cu64)
+	draw2d_hash_f32(h, tolerance)
+}
+
+priv fn draw2d_stroke_cache_key(path: path2d.Path2D, style: path2d.StrokeStyle) -> u64 {
+	let h = draw2d_hash_mix(path.geometry_hash(), 0x5354_524Bu64)
+	h = draw2d_hash_f32(h, style.width)
+	let cap_tag: u64 = match style.cap {
+		.Butt => 0u64,
+		.Round => 1u64,
+		.Square => 2u64,
+	}
+	let join_tag: u64 = match style.join {
+		.Miter => 0u64,
+		.Round => 1u64,
+		.Bevel => 2u64,
+	}
+	h = draw2d_hash_mix(h, cap_tag)
+	h = draw2d_hash_mix(h, join_tag)
+	h = draw2d_hash_f32(h, style.miter_limit)
+	draw2d_hash_f32(h, style.tolerance)
+}
+
+priv fn draw2d_cache_insert(mut d: render.Draw2D, key: u64, move mesh: path2d.Mesh2D) {
+	if d.mesh_cache.len() >= DRAW2D_MESH_CACHE_LIMIT {
+		d.mesh_cache = Map.new<u64, path2d.Mesh2D>()
+	}
+	let _ = d.mesh_cache.insert(key, move mesh)
+}
+
+/// Emits a single solid triangle in current drawing coordinates, respecting transform, clip, and blend mode.
+pub fn render.Draw2D.triangle(
+	mut d: render.Draw2D,
+	a: spatial.Vec2,
+	b: spatial.Vec2,
+	c: spatial.Vec2,
+	color: render.Color,
+) {
+	let sx: u32 = 0u32
+	let sy: u32 = 0u32
+	let sw: u32 = 0u32
+	let sh: u32 = 0u32
+	if !d.clip_stack.is_empty() {
+		let r = d.clip_stack[d.clip_stack.len() - 1u64]
+		if r.x1 <= r.x0 || r.y1 <= r.y0 {
+			return ()
+		}
+		sx = r.x0
+		sy = r.y0
+		sw = r.x1 - r.x0
+		sh = r.y1 - r.y0
+	}
+	let m = draw2d_to_ndc_transform(d)
+	let (ax, ay) = m.apply(a.x, a.y)
+	let (bx, by) = m.apply(b.x, b.y)
+	let (cx, cy) = m.apply(c.x, c.y)
+	let t_idx = d.triangles.len()
+	d.triangles.push(render.Triangle2D {
+		a: render.Vertex2D { x: ax, y: ay, color: color },
+		b: render.Vertex2D { x: bx, y: by, color: color },
+		c: render.Vertex2D { x: cx, y: cy, color: color },
+		texture_id: render.TEX_WHITE,
+		blend_mode: d.blend_mode,
+		scissor_x: sx,
+		scissor_y: sy,
+		scissor_w: sw,
+		scissor_h: sh,
+	})
+	d.order.push(Draw2DEntry { is_tri: true, index: t_idx })
+}
+
+/// Emits an indexed 2D triangle mesh in current drawing coordinates, respecting transform, clip, and blend mode.
+pub fn render.Draw2D.fill_mesh_2d(mut d: render.Draw2D, mesh: path2d.Mesh2D, color: render.Color) {
+	if mesh.indices.len() < 3u64 || mesh.vertices.is_empty() {
+		return ()
+	}
+	let sx: u32 = 0u32
+	let sy: u32 = 0u32
+	let sw: u32 = 0u32
+	let sh: u32 = 0u32
+	if !d.clip_stack.is_empty() {
+		let r = d.clip_stack[d.clip_stack.len() - 1u64]
+		if r.x1 <= r.x0 || r.y1 <= r.y0 {
+			return ()
+		}
+		sx = r.x0
+		sy = r.y0
+		sw = r.x1 - r.x0
+		sh = r.y1 - r.y0
+	}
+	let m = draw2d_to_ndc_transform(d)
+	let vlen = mesh.vertices.len()
+	let ndc: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(vlen)
+	for vi in 0u64..vlen {
+		let p = mesh.vertices[vi]
+		let (nx, ny) = m.apply(p.x, p.y)
+		ndc.push(spatial.Vec2.new(nx, ny))
+	}
+	let i: u64 = 0u64
+	while i + 2u64 < mesh.indices.len() {
+		let i0 = mesh.indices[i].to_u64()
+		let i1 = mesh.indices[i + 1u64].to_u64()
+		let i2 = mesh.indices[i + 2u64].to_u64()
+		if i0 < vlen && i1 < vlen && i2 < vlen {
+			let p0 = ndc[i0]
+			let p1 = ndc[i1]
+			let p2 = ndc[i2]
+			let t_idx = d.triangles.len()
+			d.triangles.push(render.Triangle2D {
+				a: render.Vertex2D { x: p0.x, y: p0.y, color: color },
+				b: render.Vertex2D { x: p1.x, y: p1.y, color: color },
+				c: render.Vertex2D { x: p2.x, y: p2.y, color: color },
+				texture_id: render.TEX_WHITE,
+				blend_mode: d.blend_mode,
+				scissor_x: sx,
+				scissor_y: sy,
+				scissor_w: sw,
+				scissor_h: sh,
+			})
+			d.order.push(Draw2DEntry { is_tri: true, index: t_idx })
+		}
+		i += 3u64
+	}
+}
+
+/// Fills a `path2d.Path2D` using cached CPU triangulation with an explicit curve-flattening `tolerance`.
+pub fn render.Draw2D.fill_path_with_tolerance(
+	mut d: render.Draw2D,
+	path: path2d.Path2D,
+	tolerance: f32,
+	color: render.Color,
+) -> () fails { path2d.TriangulateError } {
+	let key = draw2d_fill_cache_key(path, tolerance)
+	if d.mesh_cache.get_view(key) is .Some(cached) {
+		d.path_cache_hits += 1u64
+		d.fill_mesh_2d(cached, color)
+		return ()
+	}
+	let mesh = path2d.tessellate_fill(path, tolerance)?
+	d.path_cache_misses += 1u64
+	d.fill_mesh_2d(mesh, color)
+	draw2d_cache_insert(mut d, key, move mesh)
+}
+
+/// Fills a `path2d.Path2D` using cached CPU triangulation with default tolerance (`0.25` px or `0.002` NDC).
+pub fn render.Draw2D.fill_path(
+	mut d: render.Draw2D,
+	path: path2d.Path2D,
+	color: render.Color,
+) -> () fails { path2d.TriangulateError } {
+	let tol = if draw2d_is_ndc(d) { 0.002f32 } else { 0.25f32 }
+	d.fill_path_with_tolerance(path, tol, color)?
+}
+
+/// Strokes a `path2d.Path2D` using cached CPU stroke expansion with the configured caps, joins, and width.
+pub fn render.Draw2D.stroke_path(
+	mut d: render.Draw2D,
+	path: path2d.Path2D,
+	style: path2d.StrokeStyle,
+	color: render.Color,
+) {
+	let key = draw2d_stroke_cache_key(path, style)
+	if d.mesh_cache.get_view(key) is .Some(cached) {
+		d.path_cache_hits += 1u64
+		d.fill_mesh_2d(cached, color)
+		return ()
+	}
+	let mesh = path2d.tessellate_stroke(path, style)
+	d.path_cache_misses += 1u64
+	d.fill_mesh_2d(mesh, color)
+	draw2d_cache_insert(mut d, key, move mesh)
 }
 
 priv fn draw2d_emit_rect(mut d: render.Draw2D, x: f32, y: f32, w: f32, h: f32, q: render.Quad2D) {
@@ -696,4 +977,94 @@ test "render.Draw2D text matches push_text_px layout and follows the transform" 
 	let nd = render.Draw2D.new_ndc()
 	nd.text(-0.5f32, 0.5f32, 0.1f32, "A", ink)
 	assert(near(nd.quads[0].cx - nd.quads[0].half_w, -0.5f32) && near(nd.quads[0].cy + nd.quads[0].half_h, 0.5f32))
+}
+
+test "render.Draw2D fill_path, stroke_path, CPU tessellation cache, and ordered Batch2DCache flush" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let blue = render.Color.rgb(0.0f32, 0.0f32, 1.0f32)
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let d = render.Draw2D.new_viewport(200.0f32, 100.0f32)
+
+	let star = path2d.Path2D.polystar(path2d.PolyStar {
+		kind: .Star,
+		center: spatial.Vec2.new(100.0f32, 50.0f32),
+		points: 5.0f32,
+		outer_radius: 30.0f32,
+		inner_radius: 12.0f32,
+	})
+	d.rect(0.0f32, 0.0f32, 200.0f32, 100.0f32, white)
+	d.fill_path(star, red)?
+	assert(d.path_cache_misses == 1u64 && d.path_cache_hits == 0u64)
+	assert(d.triangles.len() == 8u64)
+
+	// Re-drawing the same path under a different transform and color hits the CPU tessellation cache.
+	d.push_transform()
+	d.translate(10.0f32, 5.0f32)
+	d.fill_path(star, blue)?
+	d.pop_transform()
+	assert(d.path_cache_misses == 1u64 && d.path_cache_hits == 1u64)
+	assert(d.triangles.len() == 16u64)
+
+	// Stroked path caches per style, respects clip rects and blend mode.
+	let stroke_a = path2d.StrokeStyle { width: 4.0f32, cap: .Round, join: .Bevel, tolerance: 0.25f32 }
+	let stroke_b = path2d.StrokeStyle { width: 6.0f32, cap: .Square, join: .Miter, tolerance: 0.25f32 }
+	d.push_clip(20.0f32, 10.0f32, 160.0f32, 80.0f32)
+	d.set_blend_mode(.Additive)
+	d.stroke_path(star, stroke_a, white)
+	assert(d.path_cache_misses == 2u64 && d.path_cache_hits == 1u64)
+	let after_stroke1 = d.triangles.len()
+	assert(after_stroke1 > 16u64)
+	assert(d.triangles[16u64].blend_mode == .Additive)
+	assert(d.triangles[16u64].scissor_x == 20u32 && d.triangles[16u64].scissor_w == 160u32)
+
+	d.stroke_path(star, stroke_a, red)
+	assert(d.path_cache_misses == 2u64 && d.path_cache_hits == 2u64)
+	d.stroke_path(star, stroke_b, blue)
+	assert(d.path_cache_misses == 3u64 && d.path_cache_hits == 2u64)
+	d.pop_clip()
+	d.set_blend_mode(.Alpha)
+	d.rect(0.0f32, 0.0f32, 10.0f32, 10.0f32, blue)
+
+	// Self-intersecting path fails explicitly without emitting broken fallback triangles.
+	let bowtie = path2d.Path2D.new()
+	bowtie.add_points([
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(20.0f32, 20.0f32),
+		spatial.Vec2.new(20.0f32, 0.0f32),
+		spatial.Vec2.new(0.0f32, 20.0f32),
+	], true)
+	let before_bad = d.triangles.len()
+	let rejected = try {
+		d.fill_path(bowtie, red)?
+		false
+	} catch {
+		path2d.TriangulateError.SelfIntersecting => true,
+		_ => ?,
+	}
+	assert(rejected && d.triangles.len() == before_bad)
+
+	// Flushing into Batch2DCache submits quads (6 verts) and triangles (3 verts) in exact interleaved order:
+	// [Alpha rect + 16 Alpha fill tris] -> [Additive clipped stroke tris] -> [Alpha rect] = 3 GPU runs.
+	let expected_verts = (2u64 * 6u64 + d.triangles.len() * 3u64).to_u32()
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+		let rw = render.RenderWorld.new()
+		d.flush_into_batch(mut cache)
+		assert(d.quads.is_empty() && d.triangles.is_empty())
+		assert(cache.pending_vertex_count() == expected_verts)
+		assert(cache.pending_run_count() == 3u32)
+		let runs = render.render_2d_swapchain_cached(mut cache, rw, mut scratch)?
+		assert(runs == 3u32 && scratch.last_verts == expected_verts)
+	}
+
+	// flush_into(mut rw) also emits paths in order into RenderWorld.quads_2d.
+	d.rect(0.0f32, 0.0f32, 20.0f32, 20.0f32, white)
+	d.fill_path(star, red)?
+	let rw2 = render.RenderWorld.new()
+	d.flush_into(mut rw2)
+	assert(rw2.quads_2d.len() == 9u64)
 }

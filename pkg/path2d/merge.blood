@@ -1,0 +1,541 @@
+/// Authoring-time planar boolean operations (Union, Intersection, Difference, Xor) on Path2D.
+/// Adapted from Bloodshot (merge_edges.blood + merge.blood).
+/// Samples are snapped to a 1/256 lattice; coordinates including handles must fit within +-65536.
+/// Complexity is bounded by fixed edge, cut, and sweep visit caps so hostile inputs fail closed.
+namespace path2d;
+
+pub const path2d.MERGE_TOLERANCE_PX: f64 = 0.03125
+priv const MERGE_EDGES: u64 = 32768u64
+priv const MERGE_CUTS: u64 = 65536u64
+priv const MERGE_VISITS: u64 = 4_000_000u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum path2d.MergeError {
+	Coordinates
+	Complexity
+	Topology
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum path2d.MergeMode {
+	Union
+	Intersection
+	Difference
+	Xor
+}
+
+@derive(Copy)
+priv struct MergeEdge {
+	pub a: spatial.Vec2
+	pub b: spatial.Vec2
+	pub wa: i64
+	pub wb: i64
+}
+
+@derive(Copy)
+priv struct MergeCut {
+	pub edge: u64
+	pub along: f64
+	pub pt: spatial.Vec2
+}
+
+@derive(Copy)
+priv struct MergeProbe {
+	pub x: f64
+	pub y: f64
+	pub edge: u64
+}
+
+@derive(Copy)
+priv struct MergeArc {
+	pub a: spatial.Vec2
+	pub b: spatial.Vec2
+	pub next: u64 = 0u64
+	pub node: u64 = 0u64
+	pub slot: u64 = 0u64
+	pub ready: bool = false
+}
+
+pub struct path2d.MergeScratch {
+	priv edges: Vec<MergeEdge>
+	priv cuts: Vec<MergeCut>
+	priv probes: Vec<MergeProbe>
+	priv active: Vec<u64>
+	priv arcs: Vec<MergeArc>
+}
+
+pub fn path2d.MergeScratch.new() -> path2d.MergeScratch {
+	path2d.MergeScratch {
+		edges: [],
+		cuts: [],
+		probes: [],
+		active: [],
+		arcs: [],
+	}
+}
+
+priv fn merge_before(a: spatial.Vec2, b: spatial.Vec2) -> bool {
+	a.x < b.x || (a.x == b.x && a.y < b.y)
+}
+
+priv fn merge_order(a: spatial.Vec2, b: spatial.Vec2) -> std.Ordering {
+	if merge_before(a, b) {
+		std.Ordering.Less
+	} else if merge_before(b, a) {
+		std.Ordering.Greater
+	} else {
+		std.Ordering.Equal
+	}
+}
+
+priv fn merge_side(a: spatial.Vec2, b: spatial.Vec2, p: spatial.Vec2) -> f64 {
+	(b.x.to_f64() - a.x.to_f64()) * (p.y.to_f64() - a.y.to_f64())
+		- (b.y.to_f64() - a.y.to_f64()) * (p.x.to_f64() - a.x.to_f64())
+}
+
+priv fn merge_coord(x: f64) -> f32 {
+	let snapped = std.f64.round(x * 256.0)
+	if snapped == 0.0 { 0.0f32 } else { (snapped / 256.0).to_f32() }
+}
+
+priv fn merge_snap(p: spatial.Vec2) -> spatial.Vec2 {
+	spatial.Vec2.new(merge_coord(p.x.to_f64()), merge_coord(p.y.to_f64()))
+}
+
+priv fn merge_valid(p: spatial.Vec2) -> bool {
+	std.f32.is_finite(p.x) && std.f32.is_finite(p.y)
+		&& std.f32.abs(p.x) <= 65536.0f32 && std.f32.abs(p.y) <= 65536.0f32
+}
+
+priv fn make_merge_edge(a: spatial.Vec2, b: spatial.Vec2, wa: i64, wb: i64) -> MergeEdge {
+	if merge_before(a, b) {
+		MergeEdge { a: a, b: b, wa: wa, wb: wb }
+	} else {
+		MergeEdge { a: b, b: a, wa: -wa, wb: -wb }
+	}
+}
+
+priv fn merge_steps(b: path2d.Cubic2D) -> u64 {
+	if p2_is_line(b) {
+		return 1u64
+	}
+	let x = b.c1.x.to_f64() - b.p0.x.to_f64()
+	let y = b.c1.y.to_f64() - b.p0.y.to_f64()
+	let u = b.c2.x.to_f64() - b.c1.x.to_f64()
+	let v = b.c2.y.to_f64() - b.c1.y.to_f64()
+	let z = b.p1.x.to_f64() - b.c2.x.to_f64()
+	let w = b.p1.y.to_f64() - b.c2.y.to_f64()
+	let a = (u - x) * (u - x) + (v - y) * (v - y)
+	let c = (z - u) * (z - u) + (w - v) * (w - v)
+	let dd = std.f64.sqrt(std.f64.max(a, c))
+	let n = std.f64.ceil(std.f64.sqrt(1.5 * dd / path2d.MERGE_TOLERANCE_PX)).to_u64()
+	if n > 1u64 { n } else { 1u64 }
+}
+
+priv fn merge_sample(b: path2d.Cubic2D, i: u64, n: u64) -> spatial.Vec2 {
+	if i == n {
+		return merge_snap(b.p1)
+	}
+	let u = (n - i).to_f64()
+	let v = i.to_f64()
+	let a = u * u * u
+	let c = 3.0 * u * u * v
+	let d = 3.0 * v * v * u
+	let e = v * v * v
+	let denom = n.to_f64() * n.to_f64() * n.to_f64()
+	let x = (a * b.p0.x.to_f64() + e * b.p1.x.to_f64()) + (c * b.c1.x.to_f64() + d * b.c2.x.to_f64())
+	let y = (a * b.p0.y.to_f64() + e * b.p1.y.to_f64()) + (c * b.c1.y.to_f64() + d * b.c2.y.to_f64())
+	spatial.Vec2.new(merge_coord(x / denom), merge_coord(y / denom))
+}
+
+priv fn merge_flatten(p: path2d.Path2D, wa: i64, wb: i64, mut room: u64, mut edges: Vec<MergeEdge>) fails { path2d.MergeError } {
+	if p.contours.len() > MERGE_EDGES || p.segments.len() > MERGE_EDGES {
+		fail path2d.MergeError.Complexity
+	}
+	for ci in 0u64..p.contours.len() {
+		let c = p.contours[ci]
+		if c.first > p.segments.len() || c.count > p.segments.len() - c.first {
+			fail path2d.MergeError.Topology
+		}
+		if !merge_valid(c.start) {
+			fail path2d.MergeError.Coordinates
+		}
+		let first = merge_snap(c.start)
+		let prev = first
+		for ix in c.first..(c.first + c.count) {
+			let b = p.segments[ix].curve
+			if !merge_valid(b.p0) || !merge_valid(b.p1) || !merge_valid(b.c1) || !merge_valid(b.c2) {
+				fail path2d.MergeError.Coordinates
+			}
+			if !p2_eq(merge_snap(b.p0), prev) {
+				fail path2d.MergeError.Topology
+			}
+			let n = merge_steps(b)
+			if n > room {
+				fail path2d.MergeError.Complexity
+			}
+			room -= n
+			for i in 1u64..(n + 1u64) {
+				let pt = merge_sample(b, i, n)
+				if !p2_eq(pt, prev) {
+					edges.push(make_merge_edge(prev, pt, wa, wb))
+				}
+				prev = pt
+			}
+		}
+		if !p2_eq(prev, first) {
+			if room == 0u64 {
+				fail path2d.MergeError.Complexity
+			}
+			room -= 1u64
+			edges.push(make_merge_edge(prev, first, wa, wb))
+		}
+	}
+}
+
+priv fn merge_coalesce(mut edges: Vec<MergeEdge>) {
+	edges.sort_by() { a, b =>
+		if p2_eq(a.a, b.a) { merge_order(a.b, b.b) } else { merge_order(a.a, b.a) }
+	}
+	let i: u64 = 0u64
+	let w: u64 = 0u64
+	while i < edges.len() {
+		let e = edges[i]
+		i += 1u64
+		while i < edges.len() && p2_eq(edges[i].a, e.a) && p2_eq(edges[i].b, e.b) {
+			e.wa += edges[i].wa
+			e.wb += edges[i].wb
+			i += 1u64
+		}
+		if e.wa != 0i64 || e.wb != 0i64 {
+			edges[w] = e
+			w += 1u64
+		}
+	}
+	edges.truncate(w)
+}
+
+priv fn merge_cut(e: MergeEdge, edge: u64, pt: spatial.Vec2, mut cuts: Vec<MergeCut>) fails { path2d.MergeError } {
+	if p2_eq(pt, e.a) || p2_eq(pt, e.b) {
+		return ()
+	}
+	if cuts.len() >= MERGE_CUTS {
+		fail path2d.MergeError.Complexity
+	}
+	let along = (pt.x.to_f64() - e.a.x.to_f64()) * (e.b.x.to_f64() - e.a.x.to_f64())
+		+ (pt.y.to_f64() - e.a.y.to_f64()) * (e.b.y.to_f64() - e.a.y.to_f64())
+	cuts.push(MergeCut { edge: edge, along: along, pt: pt })
+}
+
+priv fn merge_same_side(a: f64, b: f64) -> bool {
+	(a > 0.0 && b > 0.0) || (a < 0.0 && b < 0.0)
+}
+
+priv fn merge_intersect(a: MergeEdge, b: MergeEdge, i: u64, j: u64, mut cuts: Vec<MergeCut>) fails { path2d.MergeError } {
+	let s = merge_side(a.a, a.b, b.a)
+	let t = merge_side(a.a, a.b, b.b)
+	if merge_same_side(s, t) {
+		return ()
+	}
+	if s == 0.0 && t == 0.0 {
+		merge_cut(a, i, b.a, mut cuts)?
+		if merge_before(b.b, a.b) {
+			merge_cut(a, i, b.b, mut cuts)?
+		} else {
+			merge_cut(b, j, a.b, mut cuts)?
+		}
+		return ()
+	}
+	let u = merge_side(b.a, b.b, a.a)
+	let v = merge_side(b.a, b.b, a.b)
+	if merge_same_side(u, v) {
+		return ()
+	}
+	let pt = if s == 0.0 {
+		b.a
+	} else if t == 0.0 {
+		b.b
+	} else if u == 0.0 {
+		a.a
+	} else if v == 0.0 {
+		a.b
+	} else {
+		let h = u / (u - v)
+		spatial.Vec2.new(
+			merge_coord(a.a.x.to_f64() + h * (a.b.x.to_f64() - a.a.x.to_f64())),
+			merge_coord(a.a.y.to_f64() + h * (a.b.y.to_f64() - a.a.y.to_f64())),
+		)
+	}
+	merge_cut(a, i, pt, mut cuts)?
+	merge_cut(b, j, pt, mut cuts)?
+}
+
+priv fn merge_find_cuts(edges: Vec<MergeEdge>, mut visits: u64, mut cuts: Vec<MergeCut>) fails { path2d.MergeError } {
+	cuts.clear()
+	for i in 0u64..edges.len() {
+		let a = edges[i]
+		let lo = std.f32.min(a.a.y, a.b.y)
+		let hi = std.f32.max(a.a.y, a.b.y)
+		for j in (i + 1u64)..edges.len() {
+			let b = edges[j]
+			if !merge_before(b.a, a.b) {
+				break
+			}
+			if visits == 0u64 {
+				fail path2d.MergeError.Complexity
+			}
+			visits -= 1u64
+			if (b.a.y > hi && b.b.y > hi) || (b.a.y < lo && b.b.y < lo) {
+				continue
+			}
+			merge_intersect(a, b, i, j, mut cuts)?
+		}
+	}
+}
+
+priv fn merge_split(mut cuts: Vec<MergeCut>, mut edges: Vec<MergeEdge>) fails { path2d.MergeError } {
+	cuts.sort_by() { a, b =>
+		if a.edge < b.edge { std.Ordering.Less }
+		else if a.edge > b.edge { std.Ordering.Greater }
+		else if a.along < b.along { std.Ordering.Less }
+		else if a.along > b.along { std.Ordering.Greater }
+		else { merge_order(a.pt, b.pt) }
+	}
+	let i: u64 = 0u64
+	while i < cuts.len() {
+		let index = cuts[i].edge
+		let e = edges[index]
+		let prev = e.a
+		while i < cuts.len() && cuts[i].edge == index {
+			let pt = cuts[i].pt
+			i += 1u64
+			if p2_eq(prev, pt) {
+				continue
+			}
+			if edges.len() >= MERGE_EDGES {
+				fail path2d.MergeError.Complexity
+			}
+			edges.push(make_merge_edge(prev, pt, e.wa, e.wb))
+			prev = pt
+		}
+		edges[index] = make_merge_edge(prev, e.b, e.wa, e.wb)
+	}
+}
+
+priv fn merge_arrange(mut edges: Vec<MergeEdge>, mut cuts: Vec<MergeCut>, mut visits: u64) fails { path2d.MergeError } {
+	for pass in 0u64..5u64 {
+		merge_coalesce(mut edges)
+		merge_find_cuts(edges, mut visits, mut cuts)?
+		if cuts.is_empty() {
+			return ()
+		}
+		if pass == 4u64 {
+			fail path2d.MergeError.Topology
+		}
+		merge_split(mut cuts, mut edges)?
+	}
+}
+
+priv fn merge_inside(a: i64, b: i64, mode: path2d.MergeMode) -> bool {
+	match mode {
+		.Union => a != 0i64 || b != 0i64,
+		.Intersection => a != 0i64 && b != 0i64,
+		.Difference => a != 0i64 && b == 0i64,
+		.Xor => (a != 0i64) != (b != 0i64),
+	}
+}
+
+priv fn merge_reached(pt: spatial.Vec2, q: MergeProbe) -> bool {
+	pt.x.to_f64() < q.x || (pt.x.to_f64() == q.x && pt.y.to_f64() <= q.y)
+}
+
+priv fn merge_classify(mode: path2d.MergeMode, mut s: path2d.MergeScratch, mut visits: u64) fails { path2d.MergeError } {
+	s.probes.clear()
+	s.active.clear()
+	s.arcs.clear()
+	for i in 0u64..s.edges.len() {
+		let e = s.edges[i]
+		s.probes.push(MergeProbe {
+			x: 0.5 * (e.a.x.to_f64() + e.b.x.to_f64()),
+			y: 0.5 * (e.a.y.to_f64() + e.b.y.to_f64()),
+			edge: i,
+		})
+	}
+	s.probes.sort_by() { a, b =>
+		if a.x < b.x || (a.x == b.x && a.y < b.y) { std.Ordering.Less }
+		else if a.x > b.x || (a.x == b.x && a.y > b.y) { std.Ordering.Greater }
+		else { std.Ordering.Equal }
+	}
+	let start: u64 = 0u64
+	for i in 0u64..s.probes.len() {
+		let q = s.probes[i]
+		while start < s.edges.len() && merge_reached(s.edges[start].a, q) {
+			s.active.push(start)
+			start += 1u64
+		}
+		if s.active.len() > visits {
+			fail path2d.MergeError.Complexity
+		}
+		visits -= s.active.len()
+		let wa: i64 = 0i64
+		let wb: i64 = 0i64
+		let keep: u64 = 0u64
+		for j in 0u64..s.active.len() {
+			let k = s.active[j]
+			let e = s.edges[k]
+			if merge_reached(e.b, q) {
+				continue
+			}
+			s.active[keep] = k
+			keep += 1u64
+			let dx = e.b.x.to_f64() - e.a.x.to_f64()
+			let dy = e.b.y.to_f64() - e.a.y.to_f64()
+			if dx * (q.y - e.a.y.to_f64()) > dy * (q.x - e.a.x.to_f64()) {
+				wa += e.wa
+				wb += e.wb
+			}
+		}
+		s.active.truncate(keep)
+		let e = s.edges[q.edge]
+		let left = merge_inside(wa, wb, mode)
+		let right = merge_inside(wa + e.wa, wb + e.wb, mode)
+		if left == right {
+			continue
+		}
+		if right {
+			s.arcs.push(MergeArc { a: e.a, b: e.b })
+		} else {
+			s.arcs.push(MergeArc { a: e.b, b: e.a })
+		}
+	}
+}
+
+priv fn merge_first_turn(from: spatial.Vec2, at: spatial.Vec2, best: spatial.Vec2, other: spatial.Vec2) -> bool {
+	let a = merge_side(at, from, best) < 0.0
+	let b = merge_side(at, from, other) < 0.0
+	if a != b {
+		return b
+	}
+	merge_side(at, best, other) > 0.0
+}
+
+priv fn merge_link(mut arcs: Vec<MergeArc>, mut visits: u64) fails { path2d.MergeError } {
+	arcs.sort_by() { a, b =>
+		if p2_eq(a.a, b.a) { merge_order(a.b, b.b) } else { merge_order(a.a, b.a) }
+	}
+	for i in 0u64..arcs.len() {
+		let e = arcs[i]
+		let lo: u64 = 0u64
+		let hi = arcs.len()
+		while lo < hi {
+			let mid = lo + (hi - lo) / 2u64
+			if merge_before(arcs[mid].a, e.b) {
+				lo = mid + 1u64
+			} else {
+				hi = mid
+			}
+		}
+		if lo == arcs.len() || !p2_eq(arcs[lo].a, e.b) {
+			fail path2d.MergeError.Topology
+		}
+		let best = lo
+		let j = lo + 1u64
+		while j < arcs.len() && p2_eq(arcs[j].a, e.b) {
+			if visits == 0u64 {
+				fail path2d.MergeError.Complexity
+			}
+			visits -= 1u64
+			if merge_first_turn(e.a, e.b, arcs[best].b, arcs[j].b) {
+				best = j
+			}
+			j += 1u64
+		}
+		if arcs[best].ready {
+			fail path2d.MergeError.Topology
+		}
+		arcs[best].ready = true
+		arcs[best].node = lo
+		arcs[i].next = best
+	}
+}
+
+priv fn merge_ring(arcs: Vec<MergeArc>, stack: Vec<u64>, first: u64, mut out: path2d.Path2D) {
+	let n = stack.len()
+	if n - first < 3u64 {
+		return ()
+	}
+	let count: u64 = 0u64
+	let before = out.segments.len()
+	for i in first..n {
+		let prev = arcs[stack[if i == first { n - 1u64 } else { i - 1u64 }]]
+		let e = arcs[stack[i]]
+		if merge_side(prev.a, e.a, e.b) == 0.0 {
+			continue
+		}
+		if count == 0u64 {
+			out.move_to(e.a)
+		} else {
+			out.line_to(e.a)
+		}
+		count += 1u64
+	}
+	if count == 0u64 {
+		return ()
+	}
+	out.close()
+	let ci = out.contours.len() - 1u64
+	if count < 3u64 || out.contours[ci].area == 0.0 {
+		out.contours.truncate(ci)
+		out.segments.truncate(before)
+	}
+}
+
+priv fn merge_trace(mut arcs: Vec<MergeArc>, mut stack: Vec<u64>, mut out: path2d.Path2D) {
+	stack.clear()
+	for first in 0u64..arcs.len() {
+		let i = first
+		while arcs[i].ready {
+			arcs[i].ready = false
+			let node = arcs[i].node
+			stack.push(i)
+			arcs[node].slot = stack.len()
+			i = arcs[i].next
+			let slot = arcs[arcs[i].node].slot
+			if slot == 0u64 {
+				continue
+			}
+			merge_ring(arcs, stack, slot - 1u64, mut out)
+			for j in (slot - 1u64)..stack.len() {
+				let v = arcs[stack[j]].node
+				arcs[v].slot = 0u64
+			}
+			stack.truncate(slot - 1u64)
+		}
+	}
+}
+
+pub fn path2d.Path2D.merge_paths(a: path2d.Path2D, b: path2d.Path2D, mode: path2d.MergeMode) -> path2d.Path2D fails { path2d.MergeError } {
+	let scratch = path2d.MergeScratch.new()
+	let out = path2d.Path2D.new()
+	a.merge_paths_into(b, mode, mut scratch, mut out)?
+	out
+}
+
+pub fn path2d.Path2D.merge_paths_into(
+	a: path2d.Path2D,
+	b: path2d.Path2D,
+	mode: path2d.MergeMode,
+	mut scratch: path2d.MergeScratch,
+	mut out: path2d.Path2D,
+) fails { path2d.MergeError } {
+	out.clear()
+	scratch.edges.clear()
+	let room = MERGE_EDGES
+	let visits = MERGE_VISITS
+	merge_flatten(a, 1i64, 0i64, mut room, mut scratch.edges)?
+	merge_flatten(b, 0i64, 1i64, mut room, mut scratch.edges)?
+	merge_arrange(mut scratch.edges, mut scratch.cuts, mut visits)?
+	merge_classify(mode, mut scratch, mut visits)?
+	merge_link(mut scratch.arcs, mut visits)?
+	merge_trace(mut scratch.arcs, mut scratch.active, mut out)
+}

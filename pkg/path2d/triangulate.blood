@@ -1,0 +1,378 @@
+/// Validated 2D ear-clipping triangulation and 3D face projection helpers.
+/// Validates contour simplicity up front, normalizes CW/CCW winding automatically,
+/// and removes clipped vertices in place via a doubly-linked index ring (O(n^2), no per-ear allocations).
+namespace path2d;
+
+@derive(Copy, std.Eq, std.Show)
+pub enum path2d.TriangulateError {
+	TooFewPoints
+	NonFiniteCoordinate
+	DegenerateContour
+	SelfIntersecting
+}
+
+@derive(Copy)
+priv struct Pt64 {
+	pub x: f64
+	pub y: f64
+}
+
+priv fn pt64_cross(a: Pt64, b: Pt64, c: Pt64) -> f64 {
+	(b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn pt64_dist_sq(a: Pt64, b: Pt64) -> f64 {
+	let dx = b.x - a.x
+	let dy = b.y - a.y
+	dx * dx + dy * dy
+}
+
+priv fn pt64_point_on_segment(p: Pt64, a: Pt64, b: Pt64, tol_sq: f64) -> bool {
+	let abx = b.x - a.x
+	let aby = b.y - a.y
+	let ab_len_sq = abx * abx + aby * aby
+	if ab_len_sq <= 1.0e-24 {
+		return pt64_dist_sq(p, a) <= tol_sq
+	}
+	let t = std.f64.clamp(((p.x - a.x) * abx + (p.y - a.y) * aby) / ab_len_sq, 0.0, 1.0)
+	let qx = a.x + abx * t
+	let qy = a.y + aby * t
+	let dx = p.x - qx
+	let dy = p.y - qy
+	dx * dx + dy * dy <= tol_sq
+}
+
+priv fn pt64_segments_intersect(a: Pt64, b: Pt64, c: Pt64, d: Pt64) -> bool {
+	let eps_box = 1.0e-9
+	let a_min_x = std.f64.min(a.x, b.x) - eps_box
+	let a_max_x = std.f64.max(a.x, b.x) + eps_box
+	let c_min_x = std.f64.min(c.x, d.x)
+	let c_max_x = std.f64.max(c.x, d.x)
+	if a_max_x < c_min_x || c_max_x < a_min_x {
+		return false
+	}
+	let a_min_y = std.f64.min(a.y, b.y) - eps_box
+	let a_max_y = std.f64.max(a.y, b.y) + eps_box
+	let c_min_y = std.f64.min(c.y, d.y)
+	let c_max_y = std.f64.max(c.y, d.y)
+	if a_max_y < c_min_y || c_max_y < a_min_y {
+		return false
+	}
+
+	let tol_orient = 1.0e-12
+	let o1 = pt64_cross(a, b, c)
+	let o2 = pt64_cross(a, b, d)
+	let o3 = pt64_cross(c, d, a)
+	let o4 = pt64_cross(c, d, b)
+	let straddle_ab = (o1 > tol_orient && o2 < -tol_orient) || (o1 < -tol_orient && o2 > tol_orient)
+	let straddle_cd = (o3 > tol_orient && o4 < -tol_orient) || (o3 < -tol_orient && o4 > tol_orient)
+	if straddle_ab && straddle_cd {
+		return true
+	}
+
+	let tol_sq = 1.0e-18
+	pt64_point_on_segment(c, a, b, tol_sq)
+		|| pt64_point_on_segment(d, a, b, tol_sq)
+		|| pt64_point_on_segment(a, c, d, tol_sq)
+		|| pt64_point_on_segment(b, c, d, tol_sq)
+}
+
+priv fn pt64_in_tri(p: Pt64, a: Pt64, b: Pt64, c: Pt64) -> bool {
+	let tol = -1.0e-12
+	pt64_cross(a, b, p) >= tol
+		&& pt64_cross(b, c, p) >= tol
+		&& pt64_cross(c, a, p) >= tol
+}
+
+/// Computes the signed area of a 2D polygon in f64 (positive for CCW in +Y-up coordinates).
+pub fn path2d.polygon_signed_area(pts: Vec<spatial.Vec2>) -> f64 {
+	let n = pts.len()
+	if n < 3u64 {
+		return 0.0
+	}
+	let ox = pts[0u64].x.to_f64()
+	let oy = pts[0u64].y.to_f64()
+	let sum = 0.0
+	for i in 0u64..n {
+		let a = pts[i]
+		let b = pts[(i + 1u64) % n]
+		let ax = a.x.to_f64() - ox
+		let ay = a.y.to_f64() - oy
+		let bx = b.x.to_f64() - ox
+		let by = b.y.to_f64() - oy
+		sum = sum + (ax * by - ay * bx)
+	}
+	sum * 0.5
+}
+
+/// Validates and normalizes `pts` into `[-1, 1]` f64 coordinates, returning `(norm, signed_area2)`.
+priv fn validate_simple_contour(pts: Vec<spatial.Vec2>) -> (Vec<Pt64>, f64) fails { path2d.TriangulateError } {
+	let n = pts.len()
+	if n < 3u64 {
+		fail path2d.TriangulateError.TooFewPoints
+	}
+	for i in 0u64..n {
+		if !std.f32.is_finite(pts[i].x) || !std.f32.is_finite(pts[i].y) {
+			fail path2d.TriangulateError.NonFiniteCoordinate
+		}
+	}
+
+	let ox = pts[0u64].x.to_f64()
+	let oy = pts[0u64].y.to_f64()
+	let max_ext = 0.0
+	for i in 1u64..n {
+		let ax = std.f64.abs(pts[i].x.to_f64() - ox)
+		let ay = std.f64.abs(pts[i].y.to_f64() - oy)
+		if ax > max_ext {
+			max_ext = ax
+		}
+		if ay > max_ext {
+			max_ext = ay
+		}
+	}
+	if !std.f64.is_finite(max_ext) || max_ext <= 1.0e-30 {
+		fail path2d.TriangulateError.DegenerateContour
+	}
+
+	let inv = 1.0 / max_ext
+	let norm: Vec<Pt64> = Vec.with_capacity<Pt64>(n)
+	for i in 0u64..n {
+		norm.push(Pt64 {
+			x: (pts[i].x.to_f64() - ox) * inv,
+			y: (pts[i].y.to_f64() - oy) * inv,
+		})
+	}
+
+	let area2 = 0.0
+	for i in 0u64..n {
+		let a = norm[i]
+		let b = norm[(i + 1u64) % n]
+		if pt64_dist_sq(a, b) <= 1.0e-18 {
+			fail path2d.TriangulateError.DegenerateContour
+		}
+		area2 = area2 + (a.x * b.y - a.y * b.x)
+	}
+
+	// Reject all-collinear contours as degenerate before checking edge crossings.
+	let all_collinear = true
+	let p_a = norm[0u64]
+	let p_b = norm[1u64]
+	for i in 2u64..n {
+		if std.f64.abs(pt64_cross(p_a, p_b, norm[i])) > 1.0e-12 {
+			all_collinear = false
+			break
+		}
+	}
+	if all_collinear {
+		fail path2d.TriangulateError.DegenerateContour
+	}
+
+	// Check every non-adjacent edge pair for crossings, touching contacts, or pinched vertices
+	// before checking zero net area so symmetric bow-ties report SelfIntersecting.
+	if n > 3u64 {
+		for i in 0u64..n {
+			let a = norm[i]
+			let b = norm[(i + 1u64) % n]
+			let j_end = if i == 0u64 { n - 1u64 } else { n }
+			let j = i + 2u64
+			while j < j_end {
+				let c = norm[j]
+				let d = norm[(j + 1u64) % n]
+				if pt64_segments_intersect(a, b, c, d) {
+					fail path2d.TriangulateError.SelfIntersecting
+				}
+				j += 1u64
+			}
+		}
+	}
+
+	// Reject 180-degree backtracking spikes where adjacent edges overlap along the same line.
+	for i in 0u64..n {
+		let prev = norm[(i + n - 1u64) % n]
+		let curr = norm[i]
+		let next = norm[(i + 1u64) % n]
+		let ux = curr.x - prev.x
+		let uy = curr.y - prev.y
+		let vx = next.x - curr.x
+		let vy = next.y - curr.y
+		let dot = ux * vx + uy * vy
+		if dot < 0.0 {
+			let cr = ux * vy - uy * vx
+			let u_sq = ux * ux + uy * uy
+			let v_sq = vx * vx + vy * vy
+			if cr * cr <= 1.0e-18 * u_sq * v_sq {
+				fail path2d.TriangulateError.SelfIntersecting
+			}
+		}
+	}
+
+	if !std.f64.is_finite(area2) || std.f64.abs(area2) <= 1.0e-12 {
+		fail path2d.TriangulateError.DegenerateContour
+	}
+
+	(norm, area2)
+}
+
+/// Returns true when `pts` forms a non-degenerate simple polygon (CW or CCW).
+pub fn path2d.is_simple_polygon(pts: Vec<spatial.Vec2>) -> bool {
+	match try validate_simple_contour(pts) {
+		.Ok(_) => true,
+		.Err(_) => false,
+	}
+}
+
+/// Triangulates a simple 2D polygon (CW or CCW) into CCW corner-index triples `(i0, i1, i2)`.
+/// Fails with an explicit `TriangulateError` on degenerate or self-intersecting contours.
+pub fn path2d.triangulate_polygon(pts: Vec<spatial.Vec2>) -> Vec<(u64, u64, u64)> fails { path2d.TriangulateError } {
+	let (norm, area2) = validate_simple_contour(pts)?
+	let n = norm.len()
+	let tris: Vec<(u64, u64, u64)> = Vec.with_capacity< (u64, u64, u64) >(n - 2u64)
+	if n == 3u64 {
+		if area2 > 0.0 {
+			tris.push((0u64, 1u64, 2u64))
+		} else {
+			tris.push((0u64, 2u64, 1u64))
+		}
+		return tris
+	}
+
+	// Doubly-linked circular index ring normalized to CCW winding (in-place O(1) ear removal).
+	let prev_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+	let next_idx: Vec<u64> = Vec.with_capacity<u64>(n)
+	if area2 > 0.0 {
+		for i in 0u64..n {
+			prev_idx.push((i + n - 1u64) % n)
+			next_idx.push((i + 1u64) % n)
+		}
+	} else {
+		for i in 0u64..n {
+			prev_idx.push((i + 1u64) % n)
+			next_idx.push((i + n - 1u64) % n)
+		}
+	}
+
+	let ear_eps = 1.0e-12
+	let head = 0u64
+	let rem = n
+	while rem > 3u64 {
+		let clipped = false
+		// Pass 1: strictly convex ear with no remaining vertex inside.
+		let curr = head
+		for _ in 0u64..rem {
+			let p = prev_idx[curr]
+			let nx = next_idx[curr]
+			let a = norm[p]
+			let b = norm[curr]
+			let c = norm[nx]
+			if pt64_cross(a, b, c) > ear_eps {
+				let min_x = std.f64.min(a.x, std.f64.min(b.x, c.x)) - 1.0e-12
+				let max_x = std.f64.max(a.x, std.f64.max(b.x, c.x)) + 1.0e-12
+				let min_y = std.f64.min(a.y, std.f64.min(b.y, c.y)) - 1.0e-12
+				let max_y = std.f64.max(a.y, std.f64.max(b.y, c.y)) + 1.0e-12
+				let has_inside = false
+				let v = next_idx[nx]
+				while v != p {
+					let pv = norm[v]
+					if pv.x >= min_x && pv.x <= max_x && pv.y >= min_y && pv.y <= max_y {
+						if pt64_in_tri(pv, a, b, c) {
+							has_inside = true
+							break
+						}
+					}
+					v = next_idx[v]
+				}
+				if !has_inside {
+					tris.push((p, curr, nx))
+					next_idx[p] = nx
+					prev_idx[nx] = p
+					head = nx
+					rem -= 1u64
+					clipped = true
+					break
+				}
+			}
+			curr = nx
+		}
+		if !clipped {
+			// Pass 2: allow valid collinear boundary vertices (cross >= -ear_eps) with no interior point.
+			curr = head
+			for _ in 0u64..rem {
+				let p = prev_idx[curr]
+				let nx = next_idx[curr]
+				let a = norm[p]
+				let b = norm[curr]
+				let c = norm[nx]
+				if pt64_cross(a, b, c) >= -ear_eps {
+					let has_inside = false
+					let v = next_idx[nx]
+					while v != p {
+						if pt64_in_tri(norm[v], a, b, c) {
+							has_inside = true
+							break
+						}
+						v = next_idx[v]
+					}
+					if !has_inside {
+						tris.push((p, curr, nx))
+						next_idx[p] = nx
+						prev_idx[nx] = p
+						head = nx
+						rem -= 1u64
+						clipped = true
+						break
+					}
+				}
+				curr = nx
+			}
+		}
+		if !clipped {
+			fail path2d.TriangulateError.DegenerateContour
+		}
+	}
+
+	if rem == 3u64 {
+		let p = prev_idx[head]
+		let nx = next_idx[head]
+		tris.push((p, head, nx))
+	}
+	tris
+}
+
+/// Projects a 3D polygon face onto an orthonormal 2D plane perpendicular to `face_normal`.
+/// `(u_ax, v_ax, face_normal)` is right-handed so CCW faces around `face_normal` stay CCW in 2D.
+pub fn path2d.project_face_to_2d(
+	positions: Vec<spatial.Vec3>,
+	face: Vec<u32>,
+	face_normal: spatial.Vec3,
+) -> Vec<spatial.Vec2> {
+	let n = face.len()
+	let proj: Vec<spatial.Vec2> = Vec.with_capacity<spatial.Vec2>(n)
+	if n == 0u64 {
+		return proj
+	}
+	let fn_u = face_normal.unit()
+	let normal = if fn_u.len_sq() > 0.5f32 { fn_u } else { spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32) }
+	let ref_v = if std.f32.abs(normal.y) < 0.9f32 {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else {
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	}
+	let u_ax = ref_v.cross(normal).unit()
+	let v_ax = normal.cross(u_ax).unit()
+	let p0 = positions[face[0u64].to_u64()]
+	for i in 0u64..n {
+		let rel = positions[face[i].to_u64()].sub(p0)
+		proj.push(spatial.Vec2.new(rel.dot(u_ax), rel.dot(v_ax)))
+	}
+	proj
+}
+
+/// Projects a 3D face onto its normal plane and triangulates its corner indices via `triangulate_polygon`.
+pub fn path2d.triangulate_face_3d(
+	positions: Vec<spatial.Vec3>,
+	face: Vec<u32>,
+	face_normal: spatial.Vec3,
+) -> Vec<(u64, u64, u64)> fails { path2d.TriangulateError } {
+	let proj = path2d.project_face_to_2d(positions, face, face_normal)
+	path2d.triangulate_polygon(proj)?
+}
