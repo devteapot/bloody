@@ -125,6 +125,13 @@ def _parse_cli_output(subcmd: str, proc: subprocess.CompletedProcess[str]) -> di
     }
 
 
+def _finite(val: float, label: str) -> float:
+    f = float(val)
+    if not math.isfinite(f):
+        raise ValueError(f"{label} must be finite, got {val}")
+    return f
+
+
 # ---------------------------------------------------------------------------
 # Plain-Python 2D animation and geometry helpers
 # ---------------------------------------------------------------------------
@@ -306,15 +313,22 @@ def solve_fk(
     return {bname: solved[bname] for bname in order}
 
 
-def _foot_local_to_world(
+def foot_local_to_world(
     ankle: tuple[float, float],
     pitch_deg: float,
     lx: float,
     ly: float,
 ) -> tuple[float, float]:
-    rad = math.radians(pitch_deg)
+    """Transforms a local foot-frame offset `(lx, ly)` into world-space canvas coordinates.
+
+    In canvas coordinates (+X right, +Y down), computes
+    `ankle + R(pitch_deg) * (lx, ly)`, the forward rigid transform inverted by
+    `ankle_from_contact`.
+    """
+    rad = math.radians(float(pitch_deg))
     c, s = math.cos(rad), math.sin(rad)
-    return (ankle[0] + lx * c - ly * s, ankle[1] + lx * s + ly * c)
+    lx_f, ly_f = float(lx), float(ly)
+    return (float(ankle[0]) + lx_f * c - ly_f * s, float(ankle[1]) + lx_f * s + ly_f * c)
 
 
 def ankle_from_contact(
@@ -349,6 +363,10 @@ def foot_roll_pose(
     toe_offset: float,
     ankle_height: float,
     stance_end: float = 0.5,
+    heel_strike_deg: float = -16.0,
+    toe_off_deg: float = 22.0,
+    heel_frac: float = 0.28,
+    toe_frac: float = 0.72,
 ) -> dict[str, Any]:
     """Computes a rigid heel-strike, flat-stance, toe-off, and swing foot pose over `phase in [0, 1)`.
 
@@ -358,28 +376,40 @@ def foot_roll_pose(
 
     During stance (`phase <= stance_end`):
       - Stance is centered on `center_x` (`start_x = center_x + travel_px * stance_end * 0.5`).
+      - `heel_frac` and `toe_frac` (satisfying `0.0 <= heel_frac <= toe_frac <= 1.0`) split stance
+        into heel-strike (`p < stance_end * heel_frac`, pitching from `heel_strike_deg` to `0.0`),
+        flat stance (`stance_end * heel_frac <= p <= stance_end * toe_frac`, `pitch_deg == 0.0`),
+        and toe-off (`p > stance_end * toe_frac`, pitching from `0.0` to `toe_off_deg`).
       - The planted contact point (`heel`, both, or `toe`) stays at `y == ground_y` and moves
         backward at exact `-travel_px` per cycle with zero slip.
     During swing (`phase > stance_end`):
       - The ankle interpolates smoothly from toe-off to heel-strike with vertical arc `lift_px`,
         and both `heel[1] <= ground_y` and `toe[1] <= ground_y` hold strictly.
     """
+    heel_strike_f = _finite(heel_strike_deg, "heel_strike_deg")
+    toe_off_f = _finite(toe_off_deg, "toe_off_deg")
+    heel_frac_f = _finite(heel_frac, "heel_frac")
+    toe_frac_f = _finite(toe_frac, "toe_frac")
+    if not (0.0 <= heel_frac_f <= toe_frac_f <= 1.0):
+        raise ValueError(
+            f"heel_frac and toe_frac must satisfy 0.0 <= heel_frac <= toe_frac <= 1.0, "
+            f"got heel_frac={heel_frac}, toe_frac={toe_frac}"
+        )
+
     p = phase % 1.0
-    heel_strike_deg = -16.0
-    toe_off_deg = 22.0
     start_x = center_x + travel_px * stance_end * 0.5
     end_x = start_x - travel_px * stance_end
 
     if p <= stance_end:
         stance_x = start_x - travel_px * p
-        heel_phase = stance_end * 0.28
-        toe_phase = stance_end * 0.72
+        heel_phase = stance_end * heel_frac_f
+        toe_phase = stance_end * toe_frac_f
         if p < heel_phase:
             u = p / max(heel_phase, 1e-6)
-            pitch_deg = heel_strike_deg * (1.0 - u)
+            pitch_deg = heel_strike_f * (1.0 - u)
             heel = (stance_x - heel_offset, ground_y)
             ankle = ankle_from_contact(heel, pitch_deg, -heel_offset, ankle_height)
-            toe = _foot_local_to_world(ankle, pitch_deg, toe_offset, ankle_height)
+            toe = foot_local_to_world(ankle, pitch_deg, toe_offset, ankle_height)
             contact = "heel"
         elif p <= toe_phase:
             pitch_deg = 0.0
@@ -389,22 +419,22 @@ def foot_roll_pose(
             contact = "both"
         else:
             u = (p - toe_phase) / max(stance_end - toe_phase, 1e-6)
-            pitch_deg = toe_off_deg * u
+            pitch_deg = toe_off_f * u
             toe = (stance_x + toe_offset, ground_y)
             ankle = ankle_from_contact(toe, pitch_deg, toe_offset, ankle_height)
-            heel = _foot_local_to_world(ankle, pitch_deg, -heel_offset, ankle_height)
+            heel = foot_local_to_world(ankle, pitch_deg, -heel_offset, ankle_height)
             contact = "toe"
     else:
         u = (p - stance_end) / max(1.0 - stance_end, 1e-6)
         s = 0.5 - 0.5 * math.cos(math.pi * u)
-        ankle_toe_off = ankle_from_contact((end_x + toe_offset, ground_y), toe_off_deg, toe_offset, ankle_height)
-        ankle_heel_strike = ankle_from_contact((start_x - heel_offset, ground_y), heel_strike_deg, -heel_offset, ankle_height)
+        ankle_toe_off = ankle_from_contact((end_x + toe_offset, ground_y), toe_off_f, toe_offset, ankle_height)
+        ankle_heel_strike = ankle_from_contact((start_x - heel_offset, ground_y), heel_strike_f, -heel_offset, ankle_height)
         ax = ankle_toe_off[0] + (ankle_heel_strike[0] - ankle_toe_off[0]) * s
         ay = ankle_toe_off[1] + (ankle_heel_strike[1] - ankle_toe_off[1]) * s - lift_px * math.sin(math.pi * u)
-        pitch_deg = toe_off_deg * (1.0 - s) + heel_strike_deg * s
+        pitch_deg = toe_off_f * (1.0 - s) + heel_strike_f * s
         ankle = (ax, ay)
-        heel = _foot_local_to_world(ankle, pitch_deg, -heel_offset, ankle_height)
-        toe = _foot_local_to_world(ankle, pitch_deg, toe_offset, ankle_height)
+        heel = foot_local_to_world(ankle, pitch_deg, -heel_offset, ankle_height)
+        toe = foot_local_to_world(ankle, pitch_deg, toe_offset, ankle_height)
         # Enforce strict non-penetration even for very small lift_px.
         excess = max(heel[1], toe[1]) - ground_y
         if excess > 0.0:
@@ -864,6 +894,7 @@ def damped_spring_chain(
     return recorded
 
 
+@overload
 def scalar_spring(
     targets: Sequence[float] | Callable[[float], float],
     n_frames: int | None = None,
@@ -877,7 +908,44 @@ def scalar_spring(
     substeps: int = 6,
     min_value: float | Sequence[float] | None = None,
     max_value: float | Sequence[float] | None = None,
-) -> list[float]:
+    return_vel: Literal[False] = False,
+) -> list[float]: ...
+
+
+@overload
+def scalar_spring(
+    targets: Sequence[float] | Callable[[float], float],
+    n_frames: int | None = None,
+    dt: float | Sequence[float] = 0.08,
+    stiffness: float = 24.0,
+    damping: float = 4.5,
+    loop: bool = False,
+    initial_value: float | None = None,
+    initial_vel: float = 0.0,
+    warmup_cycles: int = 8,
+    substeps: int = 6,
+    min_value: float | Sequence[float] | None = None,
+    max_value: float | Sequence[float] | None = None,
+    *,
+    return_vel: Literal[True],
+) -> tuple[list[float], list[float]]: ...
+
+
+def scalar_spring(
+    targets: Sequence[float] | Callable[[float], float],
+    n_frames: int | None = None,
+    dt: float | Sequence[float] = 0.08,
+    stiffness: float = 24.0,
+    damping: float = 4.5,
+    loop: bool = False,
+    initial_value: float | None = None,
+    initial_vel: float = 0.0,
+    warmup_cycles: int = 8,
+    substeps: int = 6,
+    min_value: float | Sequence[float] | None = None,
+    max_value: float | Sequence[float] | None = None,
+    return_vel: bool = False,
+) -> list[float] | tuple[list[float], list[float]]:
     """Integrates a 1D damped spring following `targets` for secondary motion (bobs, squash lag).
 
     Uses unconditionally A-stable 2nd-order Crank-Nicolson (trapezoidal) integration.
@@ -890,7 +958,8 @@ def scalar_spring(
     `n_frames - 1` when `loop=False`. Optional `min_value` and `max_value` accept either a
     scalar float or a per-frame sequence of length `n_frames` (linearly interpolated across
     substeps, wrapping across the loop seam when `loop=True`) to clamp each integration step
-    and every returned value.
+    and every returned value. Pass `return_vel=True` to return `(values, velocities)` for
+    clip-to-clip velocity handoff via `initial_value` and `initial_vel`.
     """
     if isinstance(dt, (str, bytes)):
         raise TypeError("dt must be a float or a sequence of floats, not str or bytes")
@@ -960,7 +1029,7 @@ def scalar_spring(
                     raise ValueError(f"min_value ({lo_i}) must be <= max_value ({hi_i}) at frame {i}")
 
     if count == 0:
-        return []
+        return ([], []) if return_vel else []
 
     base_substeps = max(1, int(substeps))
     dt_is_seq = isinstance(dt, Sequence)
@@ -1053,9 +1122,10 @@ def scalar_spring(
         v = float(initial_vel)
         warmup_i = max(0, int(warmup_cycles))
 
-        def _run_scalar_period(record: bool) -> list[float]:
+        def _run_scalar_period(record: bool) -> tuple[list[float], list[float]]:
             nonlocal x, v
             rec: list[float] = []
+            rec_vel: list[float] = []
             for fi in range(count):
                 if record:
                     rec.append(
@@ -1065,6 +1135,8 @@ def scalar_spring(
                             _bound_at(max_seq, max_scalar, max_is_seq, fi, 0.0),
                         )
                     )
+                    if return_vel:
+                        rec_vel.append(v)
                 frame_dt = dt_seq[fi] if dt_is_seq else dt_scalar
                 h = frame_dt / float(substeps_i)
                 base_s = fi * substeps_i
@@ -1075,11 +1147,14 @@ def scalar_spring(
                     lo = _bound_at(min_seq, min_scalar, min_is_seq, fi, frac_next)
                     hi = _bound_at(max_seq, max_scalar, max_is_seq, fi, frac_next)
                     x, v = _step(x, v, cached_targets[s_cur], cached_targets[s_next], h, lo, hi)
-            return rec
+            return rec, rec_vel
 
         for _ in range(warmup_i):
             _run_scalar_period(record=False)
-        return _run_scalar_period(record=True)
+        recorded, recorded_vel = _run_scalar_period(record=True)
+        if return_vel:
+            return recorded, recorded_vel
+        return recorded
 
     t0 = float(targets(0.0)) if is_callable else seq[0]
     x = _clamp(
@@ -1089,6 +1164,7 @@ def scalar_spring(
     )
     v = float(initial_vel)
     recorded: list[float] = [x]
+    recorded_vel: list[float] = [v] if return_vel else []
     for fi in range(1, count):
         frame_dt = dt_seq[fi - 1] if dt_is_seq else dt_scalar
         h = frame_dt / float(substeps_i)
@@ -1121,6 +1197,10 @@ def scalar_spring(
                 _bound_at(max_seq, max_scalar, max_is_seq, fi, 0.0),
             )
         )
+        if return_vel:
+            recorded_vel.append(v)
+    if return_vel:
+        return recorded, recorded_vel
     return recorded
 
 
@@ -1449,17 +1529,30 @@ def shape_poly(
 ) -> dict[str, Any]:
     d: dict[str, Any] = {
         "kind": "poly",
-        "points": [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in points],
+        "points": [
+            [round(_finite(p[0], "poly point x"), 3), round(_finite(p[1], "poly point y"), 3)]
+            for p in points
+        ],
     }
     if normal is not None:
-        d["normal"] = [round(float(normal[0]), 4), round(float(normal[1]), 4)]
+        d["normal"] = [
+            round(_finite(normal[0], "poly normal x"), 4),
+            round(_finite(normal[1], "poly normal y"), 4),
+        ]
     return d
 
 
 def shape_stroke(points: Sequence[tuple[float, float, float]]) -> dict[str, Any]:
     return {
         "kind": "stroke",
-        "stroke_points": [[round(float(p[0]), 3), round(float(p[1]), 3), round(float(p[2]), 3)] for p in points],
+        "stroke_points": [
+            [
+                round(_finite(p[0], "stroke point x"), 3),
+                round(_finite(p[1], "stroke point y"), 3),
+                round(_finite(p[2], "stroke point r"), 3),
+            ]
+            for p in points
+        ],
     }
 
 
@@ -1470,11 +1563,11 @@ def shape_ellipse(
 ) -> dict[str, Any]:
     return {
         "kind": "ellipse",
-        "cx": round(float(center[0]), 3),
-        "cy": round(float(center[1]), 3),
-        "rx": round(float(radii[0]), 3),
-        "ry": round(float(radii[1]), 3),
-        "rot_deg": round(float(rot_deg), 3),
+        "cx": round(_finite(center[0], "ellipse cx"), 3),
+        "cy": round(_finite(center[1], "ellipse cy"), 3),
+        "rx": round(_finite(radii[0], "ellipse rx"), 3),
+        "ry": round(_finite(radii[1], "ellipse ry"), 3),
+        "rot_deg": round(_finite(rot_deg, "ellipse rot_deg"), 3),
     }
 
 
@@ -1486,8 +1579,8 @@ def shape_stamp(
 ) -> dict[str, Any]:
     d: dict[str, Any] = {
         "kind": "stamp",
-        "x": round(float(at[0]), 3),
-        "y": round(float(at[1]), 3),
+        "x": round(_finite(at[0], "stamp x"), 3),
+        "y": round(_finite(at[1], "stamp y"), 3),
         "rows": list(rows),
     }
     if legend:
@@ -1504,11 +1597,13 @@ def outline(
     group: str = "",
 ) -> dict[str, Any]:
     """Constructs a part outline spec matching `OutlineSpec`."""
-    d: dict[str, Any] = {"width": round(float(width), 3)}
+    w = _finite(width, "outline width")
+    ml = _finite(miter_limit, "outline miter_limit")
+    d: dict[str, Any] = {"width": round(w, 3)}
     if color:
         d["color"] = str(color)
-    if miter_limit > 0.0:
-        d["miter_limit"] = round(float(miter_limit), 3)
+    if ml > 0.0:
+        d["miter_limit"] = round(ml, 3)
     if group:
         d["group"] = str(group)
     return d
@@ -1517,8 +1612,8 @@ def outline(
 def shade(lit_depth: float = 0.0, shade_depth: float = 0.0) -> dict[str, Any]:
     """Constructs a part shading spec matching `ShadeSpec`."""
     return {
-        "lit_depth": round(float(lit_depth), 3),
-        "shade_depth": round(float(shade_depth), 3),
+        "lit_depth": round(_finite(lit_depth, "shade lit_depth"), 3),
+        "shade_depth": round(_finite(shade_depth, "shade shade_depth"), 3),
     }
 
 
@@ -1550,10 +1645,10 @@ def box(tag: str, x: float, y: float, w: float, h: float) -> dict[str, Any]:
     """
     return {
         "tag": str(tag),
-        "x": round(float(x), 3),
-        "y": round(float(y), 3),
-        "w": round(float(w), 3),
-        "h": round(float(h), 3),
+        "x": round(_finite(x, "box x"), 3),
+        "y": round(_finite(y, "box y"), 3),
+        "w": round(_finite(w, "box w"), 3),
+        "h": round(_finite(h, "box h"), 3),
     }
 
 
@@ -1566,9 +1661,9 @@ def socket_override(
     """Constructs a per-frame world-space socket override."""
     return {
         "name": str(name),
-        "x": round(float(x), 3),
-        "y": round(float(y), 3),
-        "rot_deg": round(float(rot_deg), 3),
+        "x": round(_finite(x, "socket x"), 3),
+        "y": round(_finite(y, "socket y"), 3),
+        "rot_deg": round(_finite(rot_deg, "socket rot_deg"), 3),
     }
 
 
@@ -1606,24 +1701,32 @@ class ClipBuilder:
                 fr["bones"] = [
                     {
                         "bone": k,
-                        "x": round(float(v[0]), 3),
-                        "y": round(float(v[1]), 3),
-                        "rot_deg": round(float(v[2]), 3),
+                        "x": round(_finite(v[0], f"bone '{k}' x"), 3),
+                        "y": round(_finite(v[1], f"bone '{k}' y"), 3),
+                        "rot_deg": round(_finite(v[2], f"bone '{k}' rot_deg"), 3),
                     }
                     for k, v in bones.items()
                 ]
             else:
-                fr["bones"] = list(bones)
+                fr["bones"] = [
+                    {
+                        **b,
+                        "x": round(_finite(b["x"], f"bone '{b.get('bone', '')}' x"), 3),
+                        "y": round(_finite(b["y"], f"bone '{b.get('bone', '')}' y"), 3),
+                        "rot_deg": round(_finite(b.get("rot_deg", 0.0), f"bone '{b.get('bone', '')}' rot_deg"), 3),
+                    }
+                    for b in bones
+                ]
         if overrides:
             fr["overrides"] = list(overrides)
         if boxes:
             fr["boxes"] = [
                 {
                     "tag": str(b["tag"]),
-                    "x": round(float(b["x"]), 3),
-                    "y": round(float(b["y"]), 3),
-                    "w": round(float(b["w"]), 3),
-                    "h": round(float(b["h"]), 3),
+                    "x": round(_finite(b["x"], "box x"), 3),
+                    "y": round(_finite(b["y"], "box y"), 3),
+                    "w": round(_finite(b["w"], "box w"), 3),
+                    "h": round(_finite(b["h"], "box h"), 3),
                 }
                 for b in boxes
             ]
@@ -1631,9 +1734,9 @@ class ClipBuilder:
             fr["sockets"] = [
                 {
                     "name": str(s["name"]),
-                    "x": round(float(s["x"]), 3),
-                    "y": round(float(s["y"]), 3),
-                    "rot_deg": round(float(s.get("rot_deg", 0.0)), 3),
+                    "x": round(_finite(s["x"], f"socket '{s['name']}' x"), 3),
+                    "y": round(_finite(s["y"], f"socket '{s['name']}' y"), 3),
+                    "rot_deg": round(_finite(s.get("rot_deg", 0.0), f"socket '{s['name']}' rot_deg"), 3),
                 }
                 for s in sockets
             ]
@@ -1658,7 +1761,7 @@ class ClipBuilder:
             "socket": str(socket),
             "start_frame": int(start_frame),
             "end_frame": int(end_frame),
-            "ground_y": round(float(ground_y), 3),
+            "ground_y": round(_finite(ground_y, "contact ground_y"), 3),
         }
         if part:
             entry["part"] = str(part)
@@ -1682,10 +1785,10 @@ class Sprite:
         self.name = name
         self.width = int(width)
         self.height = int(height)
-        self.pivot = (float(pivot[0]), float(pivot[1]))
+        self.pivot = (_finite(pivot[0], "pivot x"), _finite(pivot[1], "pivot y"))
         self.mode = mode
         self.supersample = int(supersample) if supersample is not None else (1 if mode == "pixel" else 8)
-        self.light_dir = (float(light_dir[0]), float(light_dir[1]))
+        self.light_dir = (_finite(light_dir[0], "light_dir x"), _finite(light_dir[1], "light_dir y"))
         self.fill_pinholes = bool(fill_pinholes)
         if max_colors is not None:
             if isinstance(max_colors, bool):
@@ -1744,9 +1847,9 @@ class Sprite:
     ) -> str:
         entry: dict[str, Any] = {
             "id": id,
-            "x": round(float(at[0]), 3),
-            "y": round(float(at[1]), 3),
-            "rot_deg": round(float(rot_deg), 3),
+            "x": round(_finite(at[0], f"bone '{id}' x"), 3),
+            "y": round(_finite(at[1], f"bone '{id}' y"), 3),
+            "rot_deg": round(_finite(rot_deg, f"bone '{id}' rot_deg"), 3),
         }
         if parent:
             entry["parent"] = parent
@@ -1762,9 +1865,9 @@ class Sprite:
     ) -> str:
         entry: dict[str, Any] = {
             "name": name,
-            "x": round(float(at[0]), 3),
-            "y": round(float(at[1]), 3),
-            "rot_deg": round(float(rot_deg), 3),
+            "x": round(_finite(at[0], f"socket '{name}' x"), 3),
+            "y": round(_finite(at[1], f"socket '{name}' y"), 3),
+            "rot_deg": round(_finite(rot_deg, f"socket '{name}' rot_deg"), 3),
         }
         if bone:
             entry["bone"] = bone
@@ -1916,7 +2019,7 @@ class Sprite:
             "name": name,
             "loop": bool(loop),
             "facing": facing,
-            "travel_px": round(float(travel_px), 3),
+            "travel_px": round(_finite(travel_px, f"clip '{name}' travel_px"), 3),
             "frames": [],
             "contacts": [],
         }
@@ -1959,8 +2062,8 @@ class Sprite:
 
     def to_json(self, indent: int | None = None, compact: bool = False) -> str:
         if compact:
-            return json.dumps(self.to_dict(), indent=None, separators=(",", ":"))
-        return json.dumps(self.to_dict(), indent=indent)
+            return json.dumps(self.to_dict(), indent=None, separators=(",", ":"), allow_nan=False)
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
     def save(
         self,
@@ -1994,9 +2097,17 @@ class Sprite:
                 raise SpriteError(data, stage=str(data.get("stage") or subcmd))
             return proc.returncode, data
 
-    def validate(self, bin_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-        """Validates the document via the CLI and returns the structured report dict."""
-        _, data = self._run_cli("validate", bin_path=bin_path, allow_fail=True)
+    def validate(
+        self,
+        strict: bool = False,
+        bin_path: str | os.PathLike[str] | None = None,
+    ) -> dict[str, Any]:
+        """Validates the document via the CLI and returns the structured report dict.
+
+        Pass `strict=True` to forward `--strict` to the CLI so warnings also fail validation.
+        """
+        args: list[str] = ["--strict"] if strict else []
+        _, data = self._run_cli("validate", args, bin_path=bin_path, allow_fail=True)
         return data
 
     def render(
@@ -2064,6 +2175,9 @@ class Sprite:
         strict: bool = False,
         treadmill: bool = False,
         max_cols: int = 0,
+        name: str | None = None,
+        keep_sheet: bool = False,
+        socket_labels: bool = False,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         """Builds atlas PNG, manifest, APNG, contact sheet, and runs audit by default.
@@ -2073,7 +2187,10 @@ class Sprite:
         to skip auditing. Pass `strict=True` to forward `--strict` to the CLI and raise
         `SpriteError` if the CLI exits non-zero or reports warnings or errors. Pass
         `treadmill=True` to emit scrolling ground-reference APNGs for clips with non-zero
-        `travel_px`. Pass `max_cols > 0` to cap contact-sheet columns per row.
+        `travel_px`. Pass `max_cols > 0` to cap contact-sheet columns per row. Pass `name`
+        to override the output filename stem, `keep_sheet=True` to keep the contact sheet
+        when an audit fails, and `socket_labels=True` to draw socket name labels on contact
+        sheet overlays.
         """
         args = ["--out-dir", str(out_dir), "--sheet-layout", str(sheet_layout)]
         if not audit:
@@ -2087,6 +2204,12 @@ class Sprite:
             if max_cols_i <= 0:
                 raise ValueError(f"max_cols must be > 0, got {max_cols}")
             args.extend(["--max-cols", str(max_cols_i)])
+        if name:
+            args.extend(["--name", str(name)])
+        if keep_sheet:
+            args.append("--keep-sheet")
+        if socket_labels:
+            args.append("--socket-labels")
         rc, data = self._run_cli("build", args, bin_path=bin_path, allow_fail=True)
         has_warnings = bool(data.get("audit_warnings")) or bool(data.get("warnings"))
         has_errors = bool(data.get("audit_errors")) or bool(data.get("errors"))

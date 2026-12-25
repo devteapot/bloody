@@ -10,6 +10,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 import zlib
 
 from pkg.sprite_author.sdk import bloody_sprite as bs
@@ -18,17 +19,6 @@ from pkg.sprite_author.sdk.examples.vector_knight import build_vector_knight
 
 
 BINARY = Path(__file__).resolve().parents[3] / "target" / "sprite_author_native"
-
-
-def _foot_local_to_world(
-    ankle: tuple[float, float],
-    pitch_deg: float,
-    lx: float,
-    ly: float,
-) -> tuple[float, float]:
-    rad = math.radians(pitch_deg)
-    c, s = math.cos(rad), math.sin(rad)
-    return (ankle[0] + lx * c - ly * s, ankle[1] + lx * s + ly * c)
 
 
 def _polygon_area(points: list[tuple[float, float]]) -> float:
@@ -198,8 +188,8 @@ class TestSpriteSdkHelpers(unittest.TestCase):
                         center_x, ground, ph, travel, lift_px, heel_off, toe_off, ankle_h, stance_end=stance_end
                     )
                     # Rigid ankle -> heel/toe relationship
-                    exp_heel = _foot_local_to_world(pose["ankle"], pose["pitch_deg"], -heel_off, ankle_h)
-                    exp_toe = _foot_local_to_world(pose["ankle"], pose["pitch_deg"], toe_off, ankle_h)
+                    exp_heel = bs.foot_local_to_world(pose["ankle"], pose["pitch_deg"], -heel_off, ankle_h)
+                    exp_toe = bs.foot_local_to_world(pose["ankle"], pose["pitch_deg"], toe_off, ankle_h)
                     self.assertAlmostEqual(pose["heel"][0], exp_heel[0], places=4)
                     self.assertAlmostEqual(pose["heel"][1], exp_heel[1], places=4)
                     self.assertAlmostEqual(pose["toe"][0], exp_toe[0], places=4)
@@ -577,9 +567,11 @@ class TestSpriteSdkHelpers(unittest.TestCase):
             self.assertEqual(json.loads(compact_text), json.loads(default_text))
             self.assertEqual(json.loads(compact_text), s.to_dict())
 
-    def test_ankle_from_contact_public_and_exact_inverse(self) -> None:
+    def test_ankle_from_contact_and_foot_local_to_world_exact_inverse(self) -> None:
         self.assertFalse(hasattr(bs, "_ankle_from_contact"))
+        self.assertFalse(hasattr(bs, "_foot_local_to_world"))
         self.assertTrue(callable(bs.ankle_from_contact))
+        self.assertTrue(callable(bs.foot_local_to_world))
 
         for contact_xy, pitch_deg, lx, ly in (
             ((120.0, 224.0), -16.0, -8.0, 10.0),
@@ -588,7 +580,7 @@ class TestSpriteSdkHelpers(unittest.TestCase):
             ((80.0, 90.0), 90.0, 5.0, 12.0),
         ):
             ankle = bs.ankle_from_contact(contact_xy, pitch_deg, lx, ly)
-            recovered = _foot_local_to_world(ankle, pitch_deg, lx, ly)
+            recovered = bs.foot_local_to_world(ankle, pitch_deg, lx, ly)
             self.assertAlmostEqual(recovered[0], contact_xy[0], places=6)
             self.assertAlmostEqual(recovered[1], contact_xy[1], places=6)
 
@@ -605,6 +597,67 @@ class TestSpriteSdkHelpers(unittest.TestCase):
                 inv = bs.ankle_from_contact(pose["toe"], pose["pitch_deg"], toe_off, ankle_h)
             self.assertAlmostEqual(inv[0], pose["ankle"][0], places=6)
             self.assertAlmostEqual(inv[1], pose["ankle"][1], places=6)
+
+    def test_foot_roll_pose_custom_angles_windows_and_validation(self) -> None:
+        ground = 224.0
+        heel_off = 8.0
+        toe_off = 12.0
+        ankle_h = 10.0
+
+        # Custom heel/toe angles and 0.25..0.75 window hit exact 0.0 deg flat stance
+        # at phase = 0.125 (frame 1 of an 8-frame walk with stance_end = 0.5).
+        p0 = bs.foot_roll_pose(
+            128.0, ground, 0.0, 64.0, 15.0, heel_off, toe_off, ankle_h,
+            stance_end=0.5, heel_strike_deg=-24.0, toe_off_deg=30.0, heel_frac=0.25, toe_frac=0.75,
+        )
+        self.assertEqual(p0["contact"], "heel")
+        self.assertAlmostEqual(p0["pitch_deg"], -24.0, places=6)
+
+        p1 = bs.foot_roll_pose(
+            128.0, ground, 0.125, 64.0, 15.0, heel_off, toe_off, ankle_h,
+            stance_end=0.5, heel_strike_deg=-24.0, toe_off_deg=30.0, heel_frac=0.25, toe_frac=0.75,
+        )
+        self.assertEqual(p1["contact"], "both")
+        self.assertAlmostEqual(p1["pitch_deg"], 0.0, places=6)
+
+        p3 = bs.foot_roll_pose(
+            128.0, ground, 0.375, 64.0, 15.0, heel_off, toe_off, ankle_h,
+            stance_end=0.5, heel_strike_deg=-24.0, toe_off_deg=30.0, heel_frac=0.25, toe_frac=0.75,
+        )
+        self.assertEqual(p3["contact"], "both")
+        self.assertAlmostEqual(p3["pitch_deg"], 0.0, places=6)
+
+        p4 = bs.foot_roll_pose(
+            128.0, ground, 0.5, 64.0, 15.0, heel_off, toe_off, ankle_h,
+            stance_end=0.5, heel_strike_deg=-24.0, toe_off_deg=30.0, heel_frac=0.25, toe_frac=0.75,
+        )
+        self.assertEqual(p4["contact"], "toe")
+        self.assertAlmostEqual(p4["pitch_deg"], 30.0, places=6)
+
+        for pose in (p0, p1, p3, p4):
+            self.assertAlmostEqual(
+                bs.foot_local_to_world(pose["ankle"], pose["pitch_deg"], -heel_off, ankle_h)[0],
+                pose["heel"][0],
+                places=5,
+            )
+            self.assertAlmostEqual(
+                bs.foot_local_to_world(pose["ankle"], pose["pitch_deg"], toe_off, ankle_h)[1],
+                pose["toe"][1],
+                places=5,
+            )
+
+        # Invalid fraction ordering, out-of-range fractions, and non-finite args raise ValueError.
+        for bad_kwargs in (
+            {"heel_frac": 0.8, "toe_frac": 0.2},
+            {"heel_frac": -0.1, "toe_frac": 0.5},
+            {"heel_frac": 0.2, "toe_frac": 1.1},
+            {"heel_strike_deg": float("nan")},
+            {"toe_off_deg": float("inf")},
+            {"heel_frac": float("nan")},
+            {"toe_frac": float("-inf")},
+        ):
+            with self.assertRaises(ValueError):
+                bs.foot_roll_pose(128.0, ground, 0.25, 64.0, 15.0, heel_off, toe_off, ankle_h, **bad_kwargs)
 
     def test_sprite_part_public_and_fill_pinholes_serialization(self) -> None:
         self.assertFalse(hasattr(bs.Sprite, "_add_part"))
@@ -1025,6 +1078,173 @@ class TestSpriteSdkHelpers(unittest.TestCase):
             with self.assertRaises(ValueError):
                 bs.Sprite("mc_bad", 32, 32, (16, 28), mode="pixel", max_colors=bad)  # type: ignore[arg-type]
 
+    def test_non_finite_coordinates_rejected_in_constructors_and_to_json(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            with self.assertRaises(ValueError):
+                bs.shape_poly([(0.0, 0.0), (bad, 1.0), (1.0, 1.0)])
+            with self.assertRaises(ValueError):
+                bs.shape_poly([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)], normal=(bad, 1.0))
+            with self.assertRaises(ValueError):
+                bs.shape_stroke([(0.0, 0.0, bad), (5.0, 0.0, 1.0)])
+            with self.assertRaises(ValueError):
+                bs.shape_ellipse((bad, 0.0), (4.0, 4.0))
+            with self.assertRaises(ValueError):
+                bs.shape_stamp((0.0, bad), ["A"])
+            with self.assertRaises(ValueError):
+                bs.outline(bad, "ink")
+            with self.assertRaises(ValueError):
+                bs.outline(1.0, "ink", miter_limit=bad)
+            with self.assertRaises(ValueError):
+                bs.shade(bad, 1.0)
+            with self.assertRaises(ValueError):
+                bs.box("hit", bad, 0.0, 10.0, 10.0)
+            with self.assertRaises(ValueError):
+                bs.socket_override("foot", 0.0, bad)
+            with self.assertRaises(ValueError):
+                bs.Sprite("bad_pivot", 32, 32, (bad, 28.0))
+            with self.assertRaises(ValueError):
+                bs.Sprite("bad_light", 32, 32, (16.0, 28.0), light_dir=(0.0, bad))
+
+            sp = bs.Sprite("nf_test", 32, 32, (16.0, 28.0))
+            with self.assertRaises(ValueError):
+                sp.bone("root", at=(bad, 0.0))
+            with self.assertRaises(ValueError):
+                sp.bone("root", at=(0.0, 0.0), rot_deg=bad)
+            with self.assertRaises(ValueError):
+                sp.socket("s", at=(0.0, bad))
+            with self.assertRaises(ValueError):
+                sp.clip("walk", travel_px=bad)
+
+            cl = sp.clip("idle")
+            with self.assertRaises(ValueError):
+                cl.frame(100, bones={"root": (bad, 0.0, 0.0)})
+            with self.assertRaises(ValueError):
+                cl.frame(100, bones=[{"bone": "root", "x": 0.0, "y": bad, "rot_deg": 0.0}])
+            with self.assertRaises(ValueError):
+                cl.frame(100, boxes=[{"tag": "hit", "x": 0.0, "y": 0.0, "w": bad, "h": 4.0}])
+            with self.assertRaises(ValueError):
+                cl.frame(100, sockets=[{"name": "s", "x": 0.0, "y": 0.0, "rot_deg": bad}])
+            with self.assertRaises(ValueError):
+                cl.contact("foot", 0, 0, bad)
+
+            # Raw dict injection is still blocked by allow_nan=False in Sprite.to_json().
+            raw_sp = bs.Sprite("raw_nan", 32, 32, (16.0, 28.0))
+            raw_sp._parts.append({"id": "p", "order": 0, "visible": True, "shape": {"kind": "poly", "points": [[bad, 0.0]]}})
+            with self.assertRaises(ValueError):
+                raw_sp.to_json()
+            with self.assertRaises(ValueError):
+                raw_sp.to_json(compact=True)
+
+    def test_scalar_spring_return_vel_handoff_loop_and_oneshot(self) -> None:
+        self.assertEqual(bs.scalar_spring([], return_vel=True), ([], []))
+
+        # One-shot velocity handoff matches an uninterrupted integration exactly.
+        targets = [0.0, 12.0, 12.0, 12.0, -4.0, -4.0, 6.0, 6.0, 0.0, 0.0]
+        full_vals, full_vels = bs.scalar_spring(
+            targets, dt=0.08, stiffness=45.0, damping=5.0, loop=False, initial_value=0.0, return_vel=True
+        )
+        self.assertEqual(len(full_vals), len(targets))
+        self.assertEqual(len(full_vels), len(targets))
+
+        vals1, vels1 = bs.scalar_spring(
+            targets[:5], dt=0.08, stiffness=45.0, damping=5.0, loop=False, initial_value=0.0, return_vel=True
+        )
+        vals2, vels2 = bs.scalar_spring(
+            targets[4:],
+            dt=0.08,
+            stiffness=45.0,
+            damping=5.0,
+            loop=False,
+            initial_value=vals1[-1],
+            initial_vel=vels1[-1],
+            return_vel=True,
+        )
+        for v_got, v_exp in zip(vals2, full_vals[4:]):
+            self.assertAlmostEqual(v_got, v_exp, places=6)
+        for vel_got, vel_exp in zip(vels2, full_vels[4:]):
+            self.assertAlmostEqual(vel_got, vel_exp, places=6)
+
+        # Looping spring returns velocities that continue smoothly across the loop seam into one-shot.
+        n_frames = 8
+        fn = lambda p: 10.0 * math.sin(2.0 * math.pi * p)
+        loop_vals, loop_vels = bs.scalar_spring(
+            fn, n_frames=n_frames, dt=0.08, stiffness=40.0, damping=4.0, loop=True, return_vel=True
+        )
+        self.assertEqual(len(loop_vals), n_frames)
+        self.assertEqual(len(loop_vels), n_frames)
+        self.assertGreater(abs(loop_vels[-1]), 1.0)
+
+        cont_targets = [fn(7.0 / n_frames), fn(0.0), fn(1.0 / n_frames)]
+        cont_with_vel, cont_vels = bs.scalar_spring(
+            cont_targets,
+            dt=0.08,
+            stiffness=40.0,
+            damping=4.0,
+            loop=False,
+            initial_value=loop_vals[-1],
+            initial_vel=loop_vels[-1],
+            return_vel=True,
+        )
+        cont_zero_vel = bs.scalar_spring(
+            cont_targets,
+            dt=0.08,
+            stiffness=40.0,
+            damping=4.0,
+            loop=False,
+            initial_value=loop_vals[-1],
+            initial_vel=0.0,
+        )
+        self.assertEqual(len(cont_vels), 3)
+        self.assertAlmostEqual(cont_with_vel[0], loop_vals[-1], places=6)
+        self.assertAlmostEqual(cont_vels[0], loop_vels[-1], places=6)
+        # Continuing with the loop's ending velocity tracks frame 0 closely (much better than zero velocity).
+        err_with_vel = abs(cont_with_vel[1] - loop_vals[0])
+        err_zero_vel = abs(cont_zero_vel[1] - loop_vals[0])
+        self.assertLess(err_with_vel, 0.25)
+        self.assertLess(err_with_vel * 5.0, err_zero_vel)
+
+    def test_validate_and_build_forward_v8_cli_flags(self) -> None:
+        sp = bs.Sprite("cli_flags", 32, 32, (16.0, 28.0))
+        sp.clip("idle").frame(100)
+
+        with mock.patch.object(sp, "_run_cli", return_value=(0, {"ok": True})) as m_run:
+            sp.validate()
+            m_run.assert_called_with("validate", [], bin_path=None, allow_fail=True)
+
+            sp.validate(strict=True)
+            m_run.assert_called_with("validate", ["--strict"], bin_path=None, allow_fail=True)
+
+            sp.build("out_dir")
+            m_run.assert_called_with(
+                "build",
+                ["--out-dir", "out_dir", "--sheet-layout", "dual"],
+                bin_path=None,
+                allow_fail=True,
+            )
+
+            sp.build(
+                "out_dir",
+                sheet_layout="overlay",
+                name="alt_name",
+                keep_sheet=True,
+                socket_labels=True,
+            )
+            m_run.assert_called_with(
+                "build",
+                [
+                    "--out-dir",
+                    "out_dir",
+                    "--sheet-layout",
+                    "overlay",
+                    "--name",
+                    "alt_name",
+                    "--keep-sheet",
+                    "--socket-labels",
+                ],
+                bin_path=None,
+                allow_fail=True,
+            )
+
 
 class TestReferenceKnightsAndCli(unittest.TestCase):
     def _require_binary(self) -> Path:
@@ -1368,7 +1588,6 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
         def _make_pinhole_sprite(fill_pinholes: bool) -> bs.Sprite:
             sp = bs.Sprite("v6_cli", 32, 32, (16, 24), mode="pixel", fill_pinholes=fill_pinholes)
             sp.palette("A", "#4477AA")
-            sp.material("m", base="A")
             sp.socket("foot", at=(16, 24))
             # Ring stamp around a 1-px pinhole at (16, 16) resting cleanly on y = 24.
             sp.part(
@@ -1405,17 +1624,51 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
             [{"x": 16, "y": 16, "kind": "pinhole", "size": 1}],
         )
 
-        # With fill_pinholes=True, build --strict passes and exports clip contacts in the manifest.
+        # With fill_pinholes=True, build --strict passes, reports filled_pinholes coords,
+        # supports --name and --socket-labels, and exports clip contacts in the manifest.
         with tempfile.TemporaryDirectory(prefix="bloody_v6_cli_") as tmp:
-            brep = _make_pinhole_sprite(True).build(Path(tmp), audit=True, strict=True, bin_path=binary)
+            brep = _make_pinhole_sprite(True).build(
+                Path(tmp),
+                audit=True,
+                strict=True,
+                name="v8_renamed",
+                socket_labels=True,
+                bin_path=binary,
+            )
             self.assertTrue(brep["ok"])
             self.assertTrue(brep["audit_passed"])
             self.assertEqual(brep["audit_warnings"], 0)
+            self.assertEqual(brep["pinholes_filled"], 1)
+            self.assertTrue(Path(brep["png"]).name == "v8_renamed.png")
+            audit_disk = json.loads(Path(brep["audit_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(
+                audit_disk["filled_pinholes"],
+                [{"clip": "idle", "frame": 0, "x": 16, "y": 16}],
+            )
             manifest = json.loads(Path(brep["manifest"]).read_text(encoding="utf-8"))
             self.assertEqual(
                 manifest["clips"][0]["contacts"],
                 [{"socket": "foot", "part": "body", "start_frame": 0, "end_frame": 0, "ground_y": 24}],
             )
+
+            # Failed strict build with keep_sheet=True writes a fresh contact sheet while removing stale atlas.
+            with self.assertRaises(bs.SpriteError) as ctx_keep:
+                _make_pinhole_sprite(False).build(
+                    Path(tmp),
+                    audit=True,
+                    strict=True,
+                    name="v8_renamed",
+                    keep_sheet=True,
+                    bin_path=binary,
+                )
+            self.assertFalse(Path(brep["png"]).exists())
+            self.assertTrue(Path(ctx_keep.exception.report["sheet"]).is_file())
+
+        # validate(strict=True) fails on unused palette entry while strict=False passes with a warning.
+        unused_pal = _make_pinhole_sprite(True)
+        unused_pal.palette("unused_k", "#123456")
+        self.assertTrue(unused_pal.validate(strict=False, bin_path=binary)["ok"])
+        self.assertFalse(unused_pal.validate(strict=True, bin_path=binary)["ok"])
 
     def test_stamp_omitted_legend_uses_single_char_palette_keys(self) -> None:
         binary = self._require_binary()
