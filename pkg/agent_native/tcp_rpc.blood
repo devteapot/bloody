@@ -572,15 +572,33 @@ priv fn poll_app_prefix<A: plugin.AppRunner + ecs.Reflect>(
 
 	let before_tick = lp.ctx.tick
 	let tick_counter = before_tick
-	let (handled, pending_out_bytes) = srv.poll_once(mut app, mut tick_counter, frame_us) { mut _app, move ctrl, mut t =>
-		match ctrl {
-			agent.ControlAction.Step { ticks } => {
-				let room = std.u64.MAX - t
-				t = if ticks > room { std.u64.MAX } else { t + ticks }
+	srv.start_poll()
+	let served = srv.requests_served
+	loop {
+		while srv.next_request() is .Some((at, req)) {
+			if req.method == "events.next" {
+				srv.start_wait(at, req, app, false)
+				continue
 			}
-			agent.ControlAction.InjectInput { .. } => {}
+			let out = srv.dispatch_studio_or_agent(mut app, req, tick_counter, frame_us)
+			if out.control is .Some(ctrl) {
+				match move ctrl {
+					agent.ControlAction.Step { ticks } => {
+						let room = std.u64.MAX - tick_counter
+						tick_counter = if ticks > room { std.u64.MAX } else { tick_counter + ticks }
+					}
+					agent.ControlAction.InjectInput { frame } => {
+						lp.ctx.input = frame
+					}
+				}
+			}
+			srv.reply(at, out.response_json)
 		}
+		note_host_events(mut srv, app)
+		if !srv.answer_events() { break }
 	}
+	let pending_out_bytes = srv.finish_poll()
+	let handled = srv.requests_served - served
 	let pending_steps = if tick_counter > before_tick { tick_counter - before_tick } else { 0u64 }
 	lp.ctx.paused = srv.paused
 
@@ -824,10 +842,19 @@ pub fn agent_native.RpcClient.take_response(mut cli: agent_native.RpcClient) -> 
 }
 
 pub fn agent_native.RpcClient.call(mut cli: agent_native.RpcClient, method: str, params_json: str) -> Option<agent.RpcResponse> needs { std.sys.Net } {
-	let id = cli.send(method, params_json)
+	cli.call_for_world(method, params_json, .None)
+}
+
+pub fn agent_native.RpcClient.call_for_world(
+	mut cli: agent_native.RpcClient,
+	method: str,
+	params_json: str,
+	world_seq: Option<u64>,
+) -> Option<agent.RpcResponse> needs { std.sys.Net } {
+	let id = cli.send_for_world(method, params_json, world_seq)
 	loop {
 		let .Some(resp) = cli.take_response() else { return .None }
-		if resp.id == id { return .Some(resp) }
+		if resp.id == id || (resp.id == 0u64 && !resp.ok) { return .Some(resp) }
 		if resp.id > id {
 			break_connection(mut cli)
 			return .None
@@ -1564,5 +1591,45 @@ test "RpcClient.connect and RpcServer.bind reject unresolvable or invalid hosts"
 			std.sys.IoError { .. } => false,
 		}
 		assert(!bound_bad)
+	}
+}
+
+test "poll_with_app applies sim.input and RpcClient.call returns ID-0 server errors" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "InputAndErr")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let app = RpcBridgeApp {
+			world: w,
+			demo: RpcBridgePlugin { gain: 1.0f32, enabled: true, commands_seen: 0u64, fixed_steps: 0u64, last_item_x: 0 },
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+		let inp = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "sim.input", params_json: "{\"axis_y\":2.0,\"action_bits\":5}" })}\n"
+		std.sys.Net.send(cli.fd, inp)?
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 1u64 && pend == 0u64 { break }
+		}
+		assert(lp.ctx.input.axis_y == 2.0f32 && lp.ctx.input.action_bits == 5u64)
+		let rx = std.bytes.Bytes.with_capacity(256u64)
+		let resp = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(resp.ok)
+
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4i32 })?
+		defer std.sys.Net.close_quiet(move listener)
+		std.sys.Net.set_nonblocking(listener, true)?
+		let err_port = std.sys.Net.local_port(listener)?
+		let c2 = agent_native.RpcClient.connect_loopback(err_port)?
+		defer agent_native.RpcClient.close(move c2)
+		let peer = wait_accept(listener)?
+		defer std.sys.Net.close_quiet(move peer)
+		std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":0,\"ok\":false,\"result_json\":\"\",\"error\":\"request_too_large\"}\n")?
+		let .Some(r0) = c2.call("scene.edit", "{}") else { assert(false); return () }
+		assert(!r0.ok && r0.id == 0u64 && r0.error == "request_too_large")
 	}
 }
