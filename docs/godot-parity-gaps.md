@@ -1,6 +1,6 @@
 # Bloody vs. Godot 4.3 and 4.4 feature parity gap analysis
 
-This report compares the 37 Bloody packages under `pkg/` (`ls -1 pkg`) against Godot 4.3 and 4.4, focusing on Godot workflows and remaining gaps.
+This report compares the 41 Bloody packages under `pkg/` (`ls -1 pkg`) against Godot 4.3 and 4.4, focusing on Godot workflows and remaining gaps.
 
 ## 1. Godot 4 vs. Bloody parity matrix
 

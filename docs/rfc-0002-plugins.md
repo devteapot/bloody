@@ -72,8 +72,6 @@ Plugins remain `caps: []` with zero `pkg/ui` or GPU dependencies. They participa
 - **Plugin to Studio (`agent.StudioContribution`).** Declares placement slots (`Workspace`, `InspectorSection`, `DockPanel`, `ToolbarGroup`), typed widgets (`Metric`, `Button`, `Toggle`, `Slider`, `Select`, `TextInput`, `ProgressBar`, `Sparkline`, `TreeList`, `CodeEditor`, `PreviewImage`), read-only `ExtOverlay` annotations, draggable viewport `ExtHandle` targets, and custom `assets.MediaAssetEntry` items.
 - **Studio to plugin (`agent.StudioEvent`).** Delivers typed interactions over `studio.plugin_event`: `Command`, `WidgetChanged`, `EntitySelected`, `HandleDragged`, `ViewportClick`, `AssetSelected`, and `PlayStateChanged`.
 
-Legacy `agent.StudioExtension` descriptors convert directly into `DockPanel` `StudioContribution` values for backwards compatibility.
-
 ### WorldView refresh, fixed-step callbacks, and `sim.step` RPC batching
 
 - **Monotonic `table_write_seq` and `entities_write_seq` WorldView sync.** Every `ecs.Table`, `ecs.Resource<T>`, and `ecs.Entities` tracks a monotonic `write_seq: u64` incremented by every tracked mutation. `plugin.sync_world_view` compares `ecs.Reflect.entities_write_seq` and `ecs.Reflect.table_write_seq` per table, allocating nothing when unchanged, refreshing `entities` when entity membership changes, re-encoding only modified tables regardless of tick, row index, or pause state, and doing zero JSON work on read-only RPCs. Resource tables encode once under `ecs.ENTITY_INVALID`, `ecs.apply_commands` skips entity liveness checks for resource tables, and `ecs.Resource<T>` reads use `world_get<ecs.Resource<T>>` with `ecs.ENTITY_INVALID` and observe `world_set` writes after the stage flush and sync.
