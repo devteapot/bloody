@@ -11,7 +11,21 @@ priv struct WalkSpan {
 	pub gx: i32
 	pub gz: i32
 	pub y: f32
+	pub grad_x: f32
+	pub grad_z: f32
 	pub merged: bool
+}
+
+priv fn raster_coord_safe(v: f32, inv_cs: f32) -> Option<i64> {
+	if v != v || inv_cs != inv_cs {
+		return .None
+	}
+	let scaled = v.to_f64() * inv_cs.to_f64()
+	if scaled != scaled || scaled < -1000000000.0f64 || scaled > 1000000000.0f64 {
+		return .None
+	}
+	let i = scaled.to_i64()
+	.Some(if scaled < i.to_f64() { i - 1i64 } else { i })
 }
 
 priv fn barycentric_xz(
@@ -80,7 +94,10 @@ pub fn nav.NavMesh.from_triangles(
 
 	let vn = verts.len()
 	let tri_count = indices.len() / 3u64
+	let max_tri_cells: i64 = 262144i64
+	let max_total_spans: u64 = 262144u64
 	for t in 0..tri_count {
+		if spans.len() >= max_total_spans { break }
 		let i0 = indices[t * 3u64].to_u64()
 		let i1 = indices[t * 3u64 + 1u64].to_u64()
 		let i2 = indices[t * 3u64 + 2u64].to_u64()
@@ -91,31 +108,40 @@ pub fn nav.NavMesh.from_triangles(
 		let c = verts[i2]
 		let nrm = b.sub(a).cross(c.sub(a))
 		let nlen = nrm.len()
-		if nlen <= 1e-6f32 { continue }
+		if !(nlen > 1e-6f32) { continue }
 		let ny = nrm.y / nlen
-		if ny < min_ny {
+		if !(ny >= min_ny) || nrm.y <= 1e-7f32 {
 			continue
 		}
+		let tri_gx = -nrm.x / nrm.y
+		let tri_gz = -nrm.z / nrm.y
 
 		let min_x = std.f32.min(a.x, std.f32.min(b.x, c.x))
 		let max_x = std.f32.max(a.x, std.f32.max(b.x, c.x))
 		let min_z = std.f32.min(a.z, std.f32.min(b.z, c.z))
 		let max_z = std.f32.max(a.z, std.f32.max(b.z, c.z))
 
-		let gx0 = std.f32.floor(min_x * inv_cs).to_i32()
-		let gx1 = std.f32.floor(max_x * inv_cs).to_i32()
-		let gz0 = std.f32.floor(min_z * inv_cs).to_i32()
-		let gz1 = std.f32.floor(max_z * inv_cs).to_i32()
+		let .Some(gx0) = raster_coord_safe(min_x, inv_cs) else { continue }
+		let .Some(gx1) = raster_coord_safe(max_x, inv_cs) else { continue }
+		let .Some(gz0) = raster_coord_safe(min_z, inv_cs) else { continue }
+		let .Some(gz1) = raster_coord_safe(max_z, inv_cs) else { continue }
+		let span_x = gx1 - gx0 + 1i64
+		let span_z = gz1 - gz0 + 1i64
+		if span_x <= 0i64 || span_z <= 0i64 || span_x > max_tri_cells || span_z > max_tri_cells || span_x * span_z > max_tri_cells {
+			continue
+		}
 
 		let gz = gz0
-		while gz <= gz1 {
+		while gz <= gz1 && spans.len() < max_total_spans {
 			let cz = (gz.to_f32() + 0.5f32) * cs
 			let gx = gx0
-			while gx <= gx1 {
+			while gx <= gx1 && spans.len() < max_total_spans {
 				let cx = (gx.to_f32() + 0.5f32) * cs
 				if barycentric_xz(cx, cz, a.x, a.z, b.x, b.z, c.x, c.z) is .Some((u, v, w)) {
 					let y_val = u * a.y + v * b.y + w * c.y
-					let key = RasterCellKey { gx: gx, gz: gz }
+					let gx32 = gx.to_i32()
+					let gz32 = gz.to_i32()
+					let key = RasterCellKey { gx: gx32, gz: gz32 }
 					match cell_map.lookup(key) {
 						.Some(existing) => {
 							let merged_into = for k in 0..existing.len() {
@@ -123,6 +149,8 @@ pub fn nav.NavMesh.from_triangles(
 								if std.f32.abs(spans[sid].y - y_val) <= layer_merge_h {
 									if y_val > spans[sid].y {
 										spans[sid].y = y_val
+										spans[sid].grad_x = tri_gx
+										spans[sid].grad_z = tri_gz
 									}
 									break true
 								}
@@ -131,7 +159,7 @@ pub fn nav.NavMesh.from_triangles(
 							}
 							if !merged_into {
 								let sid = spans.len()
-								spans.push(WalkSpan { gx: gx, gz: gz, y: y_val, merged: false })
+								spans.push(WalkSpan { gx: gx32, gz: gz32, y: y_val, grad_x: tri_gx, grad_z: tri_gz, merged: false })
 								let next_list = existing.clone()
 								next_list.push(sid)
 								cell_map.insert(key, next_list)
@@ -139,23 +167,26 @@ pub fn nav.NavMesh.from_triangles(
 						}
 						.None => {
 							let sid = spans.len()
-							spans.push(WalkSpan { gx: gx, gz: gz, y: y_val, merged: false })
+							spans.push(WalkSpan { gx: gx32, gz: gz32, y: y_val, grad_x: tri_gx, grad_z: tri_gz, merged: false })
 							cell_map.insert(key, [sid])
 						}
 					}
 				}
-				gx += 1i32
+				gx += 1i64
 			}
-			gz += 1i32
+			gz += 1i64
 		}
 	}
 
 	let coplanar_tol = 0.05f32
+	let max_merge_cells: i32 = 4i32
 	let polys: Vec<nav.NavPoly> = []
 	let poly_x0: Vec<f32> = []
 	let poly_z0: Vec<f32> = []
 	let poly_x1: Vec<f32> = []
 	let poly_z1: Vec<f32> = []
+	let poly_gx: Vec<f32> = []
+	let poly_gz: Vec<f32> = []
 
 	for s_idx in 0..spans.len() {
 		if spans[s_idx].merged { continue }
@@ -164,13 +195,13 @@ pub fn nav.NavMesh.from_triangles(
 		let base_y = spans[s_idx].y
 
 		let w_cells: i32 = 1i32
-		while find_unmerged_span(spans.view_of(), cell_map, gx0 + w_cells, gz0, base_y, coplanar_tol).is_some() {
+		while w_cells < max_merge_cells && find_unmerged_span(spans.view_of(), cell_map, gx0 + w_cells, gz0, base_y, coplanar_tol).is_some() {
 			w_cells += 1i32
 		}
 
 		let h_cells: i32 = 1i32
 		let can_grow = true
-		while can_grow {
+		while can_grow && h_cells < max_merge_cells {
 			let dx: i32 = 0i32
 			while dx < w_cells {
 				if find_unmerged_span(spans.view_of(), cell_map, gx0 + dx, gz0 + h_cells, base_y, coplanar_tol).is_none() {
@@ -185,6 +216,8 @@ pub fn nav.NavMesh.from_triangles(
 		}
 
 		let sum_y = 0.0f32
+		let sum_gx = 0.0f32
+		let sum_gz = 0.0f32
 		let cnt_y = 0.0f32
 		let dz: i32 = 0i32
 		while dz < h_cells {
@@ -193,6 +226,8 @@ pub fn nav.NavMesh.from_triangles(
 				if find_unmerged_span(spans.view_of(), cell_map, gx0 + dx, gz0 + dz, base_y, coplanar_tol) is .Some(sid) {
 					spans[sid].merged = true
 					sum_y = sum_y + spans[sid].y
+					sum_gx = sum_gx + spans[sid].grad_x
+					sum_gz = sum_gz + spans[sid].grad_z
 					cnt_y = cnt_y + 1.0f32
 				}
 				dx += 1i32
@@ -201,6 +236,8 @@ pub fn nav.NavMesh.from_triangles(
 		}
 
 		let elev = if cnt_y > 0.0f32 { sum_y / cnt_y } else { base_y }
+		let mean_gx = if cnt_y > 0.0f32 { sum_gx / cnt_y } else { 0.0f32 }
+		let mean_gz = if cnt_y > 0.0f32 { sum_gz / cnt_y } else { 0.0f32 }
 		let rx0 = gx0.to_f32() * cs
 		let rz0 = gz0.to_f32() * cs
 		let rx1 = (gx0 + w_cells).to_f32() * cs
@@ -223,32 +260,44 @@ pub fn nav.NavMesh.from_triangles(
 		poly_z0.push(rz0)
 		poly_x1.push(rx1)
 		poly_z1.push(rz1)
+		poly_gx.push(mean_gx)
+		poly_gz.push(mean_gz)
 	}
 
 	let np = polys.len()
 	let edge_eps = 0.01f32
 	for i in 0..np {
+		let ci = polys[i].centroid
 		let j = i + 1u64
 		while j < np {
-			if std.f32.abs(polys[i].elevation - polys[j].elevation) <= step_h {
-				let x_touch_ij = std.f32.abs(poly_x1[i] - poly_x0[j]) <= edge_eps
-				let x_touch_ji = std.f32.abs(poly_x1[j] - poly_x0[i]) <= edge_eps
-				if x_touch_ij || x_touch_ji {
-					let ov_z0 = std.f32.max(poly_z0[i], poly_z0[j])
-					let ov_z1 = std.f32.min(poly_z1[i], poly_z1[j])
-					if ov_z1 - ov_z0 > edge_eps {
-						let ex = if x_touch_ij { poly_x1[i] } else { poly_x0[i] }
+			let cj = polys[j].centroid
+			let x_touch_ij = std.f32.abs(poly_x1[i] - poly_x0[j]) <= edge_eps
+			let x_touch_ji = std.f32.abs(poly_x1[j] - poly_x0[i]) <= edge_eps
+			if x_touch_ij || x_touch_ji {
+				let ov_z0 = std.f32.max(poly_z0[i], poly_z0[j])
+				let ov_z1 = std.f32.min(poly_z1[i], poly_z1[j])
+				if ov_z1 - ov_z0 > edge_eps {
+					let ex = if x_touch_ij { poly_x1[i] } else { poly_x0[i] }
+					let mid_z = 0.5f32 * (ov_z0 + ov_z1)
+					let yi = polys[i].elevation + poly_gx[i] * (ex - ci.x) + poly_gz[i] * (mid_z - ci.y)
+					let yj = polys[j].elevation + poly_gx[j] * (ex - cj.x) + poly_gz[j] * (mid_z - cj.y)
+					if std.f32.abs(yi - yj) <= step_h + 0.02f32 {
 						polys[i].portals.push(nav.Portal { neighbor: j, ax: ex, az: ov_z0, bx: ex, bz: ov_z1 })
 						polys[j].portals.push(nav.Portal { neighbor: i, ax: ex, az: ov_z1, bx: ex, bz: ov_z0 })
 					}
 				}
-				let z_touch_ij = std.f32.abs(poly_z1[i] - poly_z0[j]) <= edge_eps
-				let z_touch_ji = std.f32.abs(poly_z1[j] - poly_z0[i]) <= edge_eps
-				if z_touch_ij || z_touch_ji {
-					let ov_x0 = std.f32.max(poly_x0[i], poly_x0[j])
-					let ov_x1 = std.f32.min(poly_x1[i], poly_x1[j])
-					if ov_x1 - ov_x0 > edge_eps {
-						let ez = if z_touch_ij { poly_z1[i] } else { poly_z0[i] }
+			}
+			let z_touch_ij = std.f32.abs(poly_z1[i] - poly_z0[j]) <= edge_eps
+			let z_touch_ji = std.f32.abs(poly_z1[j] - poly_z0[i]) <= edge_eps
+			if z_touch_ij || z_touch_ji {
+				let ov_x0 = std.f32.max(poly_x0[i], poly_x0[j])
+				let ov_x1 = std.f32.min(poly_x1[i], poly_x1[j])
+				if ov_x1 - ov_x0 > edge_eps {
+					let ez = if z_touch_ij { poly_z1[i] } else { poly_z0[i] }
+					let mid_x = 0.5f32 * (ov_x0 + ov_x1)
+					let yi = polys[i].elevation + poly_gx[i] * (mid_x - ci.x) + poly_gz[i] * (ez - ci.y)
+					let yj = polys[j].elevation + poly_gx[j] * (mid_x - cj.x) + poly_gz[j] * (ez - cj.y)
+					if std.f32.abs(yi - yj) <= step_h + 0.02f32 {
 						polys[i].portals.push(nav.Portal { neighbor: j, ax: ov_x0, az: ez, bx: ov_x1, bz: ez })
 						polys[j].portals.push(nav.Portal { neighbor: i, ax: ov_x1, az: ez, bx: ov_x0, bz: ez })
 					}
@@ -287,7 +336,7 @@ pub struct nav.ObstacleSegment {
 }
 
 priv fn poly_overlaps_obstacle(poly: nav.NavPoly, obs: nav.DynamicObstacle) -> bool {
-	if !obs.active { return false }
+	if !obs.active || poly.verts.is_empty() { return false }
 	let p_min_x = std.f32.INFINITY
 	let p_max_x = std.f32.NEG_INFINITY
 	let p_min_z = std.f32.INFINITY
@@ -299,8 +348,12 @@ priv fn poly_overlaps_obstacle(poly: nav.NavPoly, obs: nav.DynamicObstacle) -> b
 		if v.y < p_min_z { p_min_z = v.y }
 		if v.y > p_max_z { p_max_z = v.y }
 	}
+	if !(p_min_x <= p_max_x && p_min_z <= p_max_z) {
+		return false
+	}
 	match obs.shape {
 		.Circle => {
+			if !(obs.radius > 0.0f32) { return false }
 			let cx = std.f32.clamp(obs.x, p_min_x, p_max_x)
 			let cz = std.f32.clamp(obs.z, p_min_z, p_max_z)
 			let dx = obs.x - cx
@@ -308,6 +361,7 @@ priv fn poly_overlaps_obstacle(poly: nav.NavPoly, obs: nav.DynamicObstacle) -> b
 			(dx * dx + dz * dz) < obs.radius * obs.radius
 		}
 		.Box => {
+			if !(obs.half_x > 0.0f32 && obs.half_z > 0.0f32) { return false }
 			let ox0 = obs.x - obs.half_x
 			let ox1 = obs.x + obs.half_x
 			let oz0 = obs.z - obs.half_z
@@ -395,6 +449,7 @@ priv fn closest_point_on_segment_2d(p: spatial.Vec2, a: spatial.Vec2, b: spatial
 }
 
 /// Clamps `(x, z)` to stay within the nearest non-blocked polygon of `mesh`.
+/// If all polygons are blocked, clamps to the nearest polygon geometry so points remain on the mesh.
 pub fn nav.clamp_point_to_navmesh(mesh: nav.NavMesh, x: f32, z: f32) -> spatial.Vec2 {
 	let n = mesh.polys.len()
 	let p = spatial.Vec2.new(x, z)
@@ -411,11 +466,36 @@ pub fn nav.clamp_point_to_navmesh(mesh: nav.NavMesh, x: f32, z: f32) -> spatial.
 
 	let best = p
 	let best_d2 = std.f32.INFINITY
+	let found_unblocked = false
 	for i in 0..n {
 		if (mesh.polys[i].flags & nav.NAV_FLAG_BLOCKED) != 0u32 { continue }
 		let verts = mesh.polys[i].verts
 		let vn = verts.len()
 		if vn < 3u64 { continue }
+		found_unblocked = true
+		for e in 0..vn {
+			let cp = closest_point_on_segment_2d(p, verts[e], verts[(e + 1u64) % vn])
+			let dx = cp.x - p.x
+			let dz = cp.y - p.y
+			let d2 = dx * dx + dz * dz
+			if d2 < best_d2 {
+				best_d2 = d2
+				best = cp
+			}
+		}
+	}
+	if found_unblocked {
+		return best
+	}
+
+	// No unblocked polygon exists; fall back to clamping onto any valid polygon boundary.
+	for i in 0..n {
+		let verts = mesh.polys[i].verts
+		let vn = verts.len()
+		if vn < 3u64 { continue }
+		if point_in_convex_poly(p, verts.view_of()) {
+			return p
+		}
 		for e in 0..vn {
 			let cp = closest_point_on_segment_2d(p, verts[e], verts[(e + 1u64) % vn])
 			let dx = cp.x - p.x
@@ -430,6 +510,15 @@ pub fn nav.clamp_point_to_navmesh(mesh: nav.NavMesh, x: f32, z: f32) -> spatial.
 	best
 }
 
+priv fn mesh_has_walkable_poly(mesh: nav.NavMesh) -> bool {
+	for i in 0..mesh.polys.len() {
+		if (mesh.polys[i].flags & nav.NAV_FLAG_BLOCKED) == 0u32 && mesh.polys[i].verts.len() >= 3u64 {
+			return true
+		}
+	}
+	false
+}
+
 pub fn nav.step_crowd_on_navmesh(
 	mut agents: nav.NavAgent.Columns,
 	mut corridors: Vec<nav.NavAgentCorridor>,
@@ -441,6 +530,14 @@ pub fn nav.step_crowd_on_navmesh(
 ) {
 	let n = agents.len()
 	if n == 0u64 {
+		return ()
+	}
+	if !mesh_has_walkable_poly(mesh) {
+		for i in 0..n {
+			agents.vx[i] = 0.0f32
+			agents.vz[i] = 0.0f32
+		}
+		agents.mark_changed(tick)
 		return ()
 	}
 
