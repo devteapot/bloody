@@ -143,9 +143,10 @@ export function attachWebInput(canvas, handlers = {}) {
   let pointerLocked = false;
 
   const activeTouches = new Map();
+  let prevTwoFingerId0 = null;
+  let prevTwoFingerId1 = null;
   let prevTwoFingerDist = 0;
   let prevTwoFingerAngle = 0;
-  let hadTwoFingers = false;
   let pinchDelta = 0;
   let rotateDelta = 0;
   let imeActive = false;
@@ -166,19 +167,23 @@ export function attachWebInput(canvas, handlers = {}) {
       if (t.alive) live.push(t);
     }
     if (live.length >= 2) {
+      const id0 = live[0].id;
+      const id1 = live[1].id;
       const dx = live[1].x - live[0].x;
       const dy = live[1].y - live[0].y;
       const dist = Math.hypot(dx, dy);
       const angle = Math.atan2(dy, dx);
-      if (hadTwoFingers && prevTwoFingerDist > 1e-4 && dist > 1e-4) {
+      if (id0 === prevTwoFingerId0 && id1 === prevTwoFingerId1 && prevTwoFingerDist > 1e-4 && dist > 1e-4) {
         pinchDelta += (dist / prevTwoFingerDist) - 1.0;
         rotateDelta += wrapAnglePi(angle - prevTwoFingerAngle);
       }
+      prevTwoFingerId0 = id0;
+      prevTwoFingerId1 = id1;
       prevTwoFingerDist = dist;
       prevTwoFingerAngle = angle;
-      hadTwoFingers = true;
     } else {
-      hadTwoFingers = false;
+      prevTwoFingerId0 = null;
+      prevTwoFingerId1 = null;
       prevTwoFingerDist = 0;
       prevTwoFingerAngle = 0;
     }
@@ -252,7 +257,10 @@ export function attachWebInput(canvas, handlers = {}) {
         t.queue.push({ x: t.x, y: t.y, phase: 3 });
       }
     }
-    hadTwoFingers = false;
+    prevTwoFingerId0 = null;
+    prevTwoFingerId1 = null;
+    prevTwoFingerDist = 0;
+    prevTwoFingerAngle = 0;
     imeActive = false;
     imePreedit = "";
   }
@@ -956,10 +964,16 @@ export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", 
       return queuedFlush;
     },
     clear() {
+      const startGen = wasmExports.storage_dirty_gen() >>> 0;
       return serialize(() => {
-        const empty = () => { putInWasm(new Uint8Array(0)); };
+        const finishClear = () => {
+          loadFailed = false;
+          if ((wasmExports.storage_dirty_gen() >>> 0) === startGen) {
+            putInWasm(new Uint8Array(0));
+          }
+        };
         const removed = backend().removeItem(storageKey);
-        return isThenable(removed) ? removed.then(empty) : empty();
+        return isThenable(removed) ? removed.then(finishClear) : finishClear();
       });
     },
   };

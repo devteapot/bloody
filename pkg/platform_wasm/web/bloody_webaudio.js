@@ -36,6 +36,7 @@ const MAX_STREAM_SOURCES = 16;
 const MIN_SAMPLE_RATE = 3000;
 const MAX_SAMPLE_RATE = 768000;
 const MAX_CHANNELS = 32;
+const MAX_DELAY_SEC = 5.0;
 // Matches native ban_osc in pkg/audio_native/csrc/audio_native_shim.c.
 const TONE_WAVEFORMS = Object.freeze(["triangle", "sine", "sawtooth", "square"]);
 
@@ -833,8 +834,8 @@ export class BloodyWebAudio {
       this.busDry[bus].gain.value = 0.0;
       this.busFilters[bus] = filter;
     } else if (kind === 2) {
-      const delay = this.ctx.createDelay(1.0);
-      delay.delayTime.value = clampFinite(p0 * 0.001, 0.001, 1.0, 0.1);
+      const delay = this.ctx.createDelay(MAX_DELAY_SEC);
+      delay.delayTime.value = clampFinite(p0 * 0.001, 0.001, MAX_DELAY_SEC, 0.1);
       const fb = this.ctx.createGain();
       fb.gain.value = clampFinite(p1, 0, 0.95, 0);
       const wet = this.ctx.createGain();

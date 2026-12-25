@@ -58,6 +58,7 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
     textures: [],
     destroyedTextures: 0,
     writeTextures: [],
+    externalImageCopies: [],
     samplers: [],
     shaders: [],
     renderPipelines: [],
@@ -122,6 +123,12 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
         size,
       });
     },
+    copyExternalImageToTexture(src, dst, size) {
+      assert.equal(dst?.texture?.__kind, "texture", "copyExternalImageToTexture requires valid GPUTexture");
+      assert.ok(!dst.texture.destroyed, "copyExternalImageToTexture called on destroyed texture");
+      assert.ok(src?.source, "copyExternalImageToTexture requires source");
+      log.externalImageCopies.push({ id: dst.texture.id, source: src.source, premultipliedAlpha: dst.premultipliedAlpha, size });
+    },
     submit(commandBuffers) {
       assert.ok(Array.isArray(commandBuffers) && commandBuffers.length > 0, "queue.submit requires non-empty commandBuffers");
       for (const cb of commandBuffers) {
@@ -164,6 +171,7 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
         id: nextHandle++,
         width: desc.size[0],
         height: desc.size[1],
+        layers: desc.size[2] ?? 1,
         format: desc.format,
         usage: desc.usage,
         mipLevelCount: desc.mipLevelCount ?? 1,
@@ -171,6 +179,10 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
         destroyed: false,
         createView(viewDesc) {
           assert.ok(!this.destroyed, "createView called on destroyed texture");
+          const baseMipLevel = viewDesc?.baseMipLevel ?? 0;
+          const mipLevelCount = viewDesc?.mipLevelCount ?? (this.mipLevelCount - baseMipLevel);
+          const baseArrayLayer = viewDesc?.baseArrayLayer ?? 0;
+          const arrayLayerCount = viewDesc?.arrayLayerCount ?? (this.layers - baseArrayLayer);
           return {
             __kind: "textureView",
             isSwapchain: false,
@@ -180,6 +192,11 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             height: this.height,
             format: this.format,
             dimension: viewDesc?.dimension ?? "2d",
+            baseMipLevel,
+            mipLevelCount,
+            baseArrayLayer,
+            arrayLayerCount,
+            aspect: viewDesc?.aspect ?? "all",
           };
         },
         destroy() {
@@ -294,6 +311,16 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             e.resource?.__kind === "textureView" || e.resource?.__kind === "sampler",
             `invalid bindGroup resource: ${JSON.stringify(e.resource)}`,
           );
+          if (
+            e.resource?.__kind === "textureView" &&
+            e.resource.format?.includes("depth") &&
+            e.resource.format?.includes("stencil")
+          ) {
+            assert.ok(
+              e.resource.aspect === "depth-only" || e.resource.aspect === "stencil-only",
+              `depth-stencil texture view bound for sampling must select a single aspect, got "${e.resource.aspect}"`,
+            );
+          }
         }
       }
       if (allowedBindings) {
@@ -324,7 +351,16 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             assert.equal(ca.view?.__kind, "textureView", "colorAttachment.view must be GPUTextureView");
             if (ca.view.texture) {
               assert.ok((ca.view.texture.usage & 0x0010) !== 0, "color attachment lacks RENDER_ATTACHMENT usage");
+              assert.equal(ca.view.dimension, "2d", "color attachment view must have dimension '2d'");
+              assert.equal(ca.view.mipLevelCount, 1, `color attachment mipLevelCount must be 1, got ${ca.view.mipLevelCount}`);
+              assert.equal(ca.view.arrayLayerCount, 1, `color attachment arrayLayerCount must be 1, got ${ca.view.arrayLayerCount}`);
               usedResources.add(ca.view.texture);
+            }
+            if (ca.resolveTarget?.texture) {
+              assert.equal(ca.resolveTarget.dimension, "2d", "resolveTarget view must have dimension '2d'");
+              assert.equal(ca.resolveTarget.mipLevelCount, 1, `resolveTarget mipLevelCount must be 1, got ${ca.resolveTarget.mipLevelCount}`);
+              assert.equal(ca.resolveTarget.arrayLayerCount, 1, `resolveTarget arrayLayerCount must be 1, got ${ca.resolveTarget.arrayLayerCount}`);
+              usedResources.add(ca.resolveTarget.texture);
             }
             if (passW === 0 && ca.view.width > 0) {
               passW = ca.view.width;
@@ -336,6 +372,10 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             assert.equal(dsa.view?.__kind, "textureView");
             if (dsa.view.texture) {
               assert.ok((dsa.view.texture.usage & 0x0010) !== 0, "depth attachment lacks RENDER_ATTACHMENT usage");
+              assert.equal(dsa.view.dimension, "2d", "depth attachment view must have dimension '2d'");
+              assert.equal(dsa.view.mipLevelCount, 1, `depth attachment mipLevelCount must be 1, got ${dsa.view.mipLevelCount}`);
+              assert.equal(dsa.view.arrayLayerCount, 1, `depth attachment arrayLayerCount must be 1, got ${dsa.view.arrayLayerCount}`);
+              assert.equal(dsa.view.aspect, "all", `depth attachment aspect must be 'all', got ${dsa.view.aspect}`);
               usedResources.add(dsa.view.texture);
             }
             if (passW === 0 && dsa.view.width > 0) {
@@ -485,6 +525,7 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
           assert.equal(dst?.__kind, "buffer");
           assert.ok(!src.destroyed && !dst.destroyed);
           assert.ok(srcOff + size <= src.size && dstOff + size <= dst.size);
+          dst.bytes.set(src.bytes.subarray(srcOff, srcOff + size), dstOff);
           log.bufferCopies.push({ srcId: src.id, srcOff, dstId: dst.id, dstOff, size });
         },
         finish() {
@@ -1368,6 +1409,191 @@ class CmdBuilder {
     rFallback.destroy();
   } finally {
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+    globalThis.GPUShaderStage = prevStage;
+    globalThis.GPUTextureUsage = prevTexUsage;
+    globalThis.GPUBufferUsage = prevBufUsage;
+  }
+}
+
+// 10. Round 3 regressions: R3-S8-3, R3-S8-4, R3-S8-6, R3-S8-15
+
+// R3-S8-3: mipmapped and layered color/depth attachments use single-mip, single-layer 2d views
+{
+  const m = createStrictMockGpuDevice("bgra8unorm");
+  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
+  const b = new CmdBuilder()
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(10).u(64).u(64).u(0).q(0x14).u(7).u(1))      // 7-mip color
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(11).u(64).u(64).u(2).q(0x14).u(3).u(1))      // 3-mip depth
+    .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(12).u(64).u(64).u(4).u(1).u(0).q(0x14).u(1).u(1)) // 4-layer color
+    .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(13).u(64).u(64).u(4).u(1).u(2).q(0x14).u(1).u(1)) // 4-layer depth
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(14).u(64).u(64).u(0).q(0x10).u(1).u(4))      // MSAA color
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(10).u(0).u(0).f(0).f(0).f(0).f(1).u(1).u(11).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(12).u(0).u(0).f(0).f(0).f(0).f(1).u(1).u(13).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(14).u(10).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(2).u(0).u(0).u(10).f(0).f(0).f(0).f(1).u(12).f(0).f(0).f(0).f(1).u(1).u(13).u(0).u(0).f(1))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.SUBMIT);
+  ex.executeBytes(b.bytes());
+  assert.equal(m.log.renderPasses.length, 4, "R3-S8-3: mipmapped and layered render passes must all succeed");
+  ex.destroy();
+}
+
+// R3-S8-4: unaligned WRITE_BUF preserves neighboring bytes for odd lengths, unaligned offsets, and buffer copies
+{
+  const m = createStrictMockGpuDevice("bgra8unorm");
+  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
+  const b = new CmdBuilder()
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(1).q(8).q(0x0c)) // COPY_SRC | COPY_DST
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(2).q(8).q(0x0c))
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(3).q(8).q(0x08))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(8).raw([1, 2, 3, 4, 5, 6, 7, 8]))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(5).raw([9, 9, 9, 9, 9]))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(2).u(0).u(8).raw([1, 2, 3, 4, 5, 6, 7, 8]))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(2).u(2).u(4).raw([9, 9, 9, 9]))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(2).u(5).u(1).raw([42]))
+    .op(WASM_OP.COPY_BUFFER, (p) => p.u(1).q(0).u(3).q(0).q(8))
+    .op(WASM_OP.SUBMIT);
+  ex.executeBytes(b.bytes());
+  assert.deepEqual([...ex.resources.buffers.get(1).bytes], [9, 9, 9, 9, 9, 6, 7, 8],
+    "R3-S8-4: 5-byte write at offset 0 must preserve trailing bytes");
+  assert.deepEqual([...ex.resources.buffers.get(2).bytes], [1, 2, 9, 9, 9, 42, 7, 8],
+    "R3-S8-4: unaligned offset writes must preserve leading and trailing bytes");
+
+  // Unaligned write after COPY_BUFFER must preserve copied neighboring bytes
+  const b2 = new CmdBuilder()
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(3).u(1).u(3).raw([77, 78, 79]));
+  ex.executeBytes(b2.bytes());
+  assert.deepEqual([...ex.resources.buffers.get(3).bytes], [9, 77, 78, 79, 9, 6, 7, 8],
+    "R3-S8-4: unaligned write after COPY_BUFFER must preserve copied bytes");
+  ex.destroy();
+}
+
+// R3-S8-6: depth24plus-stencil8 textures bind with aspect='depth-only' for sampling and aspect='all' as depth attachment
+{
+  const m = createStrictMockGpuDevice("bgra8unorm");
+  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
+  const wgsl = `
+@group(0) @binding(0) var d2d: texture_depth_2d;
+@group(0) @binding(1) var darr: texture_depth_2d_array;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs() -> @location(0) vec4<f32> {
+  let a = textureLoad(d2d, vec2<i32>(0, 0), 0);
+  let b = textureLoad(darr, vec2<i32>(0, 0), 0, 0);
+  return vec4<f32>(a + b, 0.0, 0.0, 1.0);
+}
+`;
+  const b = new CmdBuilder()
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(wgsl))
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(20).u(16).u(16).u(10).q(0x14).u(1).u(1)) // depth24plus-stencil8
+    .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(21).u(16).u(16).u(2).u(1).u(10).q(0x14).u(1).u(1)) // 2d-array depth24plus-stencil8
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(2).u(0).u(2).u(20).q(0).q(0).u(1).u(2).u(21).q(0).q(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(1).u(20).u(0).u(0).f(1).u(1))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
+    .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.SUBMIT);
+  ex.executeBytes(b.bytes());
+  assert.equal(m.log.renderPasses[0].desc.depthStencilAttachment.view.aspect, "all");
+  assert.equal(m.log.bindGroups[0].entries[0].resource.aspect, "depth-only",
+    "R3-S8-6: depth24plus-stencil8 binding must use depth-only view");
+  assert.equal(m.log.bindGroups[0].entries[1].resource.aspect, "depth-only",
+    "R3-S8-6: depth24plus-stencil8 array binding must use depth-only view");
+  assert.equal(m.log.bindGroups[0].entries[1].resource.dimension, "2d-array");
+  ex.destroy();
+}
+
+// R3-S8-15: bloody_web2d.js WebGPU backend uploads HTMLImageElement directly and falls back to 2D canvas if rejected
+{
+  const prevNav = globalThis.navigator;
+  const prevDoc = globalThis.document;
+  const prevImg = globalThis.HTMLImageElement;
+  const prevStage = globalThis.GPUShaderStage;
+  const prevTexUsage = globalThis.GPUTextureUsage;
+  const prevBufUsage = globalThis.GPUBufferUsage;
+  try {
+    globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
+    globalThis.GPUTextureUsage = { COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
+    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
+    class FakeImage {
+      constructor(w, h) { this.naturalWidth = w; this.naturalHeight = h; this.width = w; this.height = h; }
+    }
+    globalThis.HTMLImageElement = FakeImage;
+
+    // Direct copyExternalImageToTexture acceptance
+    const m1 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ requestDevice: async () => m1.device }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const fakeCanvas = {
+      width: 64,
+      height: 64,
+      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m1.ctx.getCurrentTexture() } : null),
+    };
+    const w2d1 = await createBloodyWeb2D(fakeCanvas);
+    const img = new FakeImage(16, 12);
+    w2d1.setTexture(9, img);
+    assert.equal(m1.log.externalImageCopies.length, 1, "R3-S8-15: HTMLImageElement must be uploaded via copyExternalImageToTexture");
+    assert.equal(m1.log.externalImageCopies[0].source, img);
+    assert.deepEqual(m1.log.externalImageCopies[0].size, [16, 12]);
+
+    // Fallback when a browser rejects HTMLImageElement in copyExternalImageToTexture
+    const m2 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
+    const origCopy = m2.device.queue.copyExternalImageToTexture;
+    m2.device.queue.copyExternalImageToTexture = (src, dst, size) => {
+      if (src.source instanceof FakeImage) throw new TypeError("HTMLImageElement unsupported");
+      origCopy(src, dst, size);
+    };
+    let drawn = null;
+    globalThis.document = {
+      createElement(tag) {
+        assert.equal(tag, "canvas");
+        return {
+          width: 0,
+          height: 0,
+          getContext(kind) {
+            assert.equal(kind, "2d");
+            return { drawImage(s, x, y, w, h) { drawn = { s, x, y, w, h }; } };
+          },
+        };
+      },
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ requestDevice: async () => m2.device }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const fakeCanvas2 = {
+      width: 64,
+      height: 64,
+      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m2.ctx.getCurrentTexture() } : null),
+    };
+    const w2d2 = await createBloodyWeb2D(fakeCanvas2);
+    w2d2.setTexture(9, img);
+    assert.deepEqual(drawn, { s: img, x: 0, y: 0, w: 16, h: 12 },
+      "R3-S8-15: rejected HTMLImageElement must be rasterized onto a 2D canvas");
+    assert.equal(m2.log.externalImageCopies.length, 1);
+    assert.deepEqual(m2.log.externalImageCopies[0].size, [16, 12]);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+    globalThis.document = prevDoc;
+    globalThis.HTMLImageElement = prevImg;
     globalThis.GPUShaderStage = prevStage;
     globalThis.GPUTextureUsage = prevTexUsage;
     globalThis.GPUBufferUsage = prevBufUsage;

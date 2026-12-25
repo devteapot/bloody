@@ -156,9 +156,21 @@ function clampScissorRect(x, y, w, h, maxW, maxH) {
   return { x: cx, y: cy, w: cw, h: ch };
 }
 
+const ATTACHMENT_VIEW_DESC = Object.freeze({
+  dimension: "2d",
+  baseMipLevel: 0,
+  mipLevelCount: 1,
+  baseArrayLayer: 0,
+  arrayLayerCount: 1,
+});
+
+function createAttachmentView(texture) {
+  return texture.createView(ATTACHMENT_VIEW_DESC);
+}
+
 function buildDepthStencilAttachment(drec, depthLoadOp, depthStoreOp, depthClearValue) {
   const att = {
-    view: drec.texture.createView(),
+    view: createAttachmentView(drec.texture),
     depthLoadOp,
     depthStoreOp,
     depthClearValue,
@@ -220,6 +232,7 @@ function storeOpFromCode(code) {
 
 export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
   const buffers = new Map();
+  const bufferMeta = new Map();
   const textures = new Map();
   const shaders = new Map();
   const renderPipelines = new Map();
@@ -405,8 +418,15 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         if (!texRec) {
           throw new Error(`Bloody WebGPU: bind group ${bgId} references unknown texture ${e.handle}`);
         }
-        const view = texRec.dimension && texRec.dimension !== "2d"
-          ? texRec.texture.createView({ dimension: texRec.dimension })
+        const viewDesc = {};
+        if (texRec.dimension && texRec.dimension !== "2d") {
+          viewDesc.dimension = texRec.dimension;
+        }
+        if (texRec.format && texRec.format.includes("depth") && texRec.format.includes("stencil")) {
+          viewDesc.aspect = "depth-only";
+        }
+        const view = Object.keys(viewDesc).length > 0
+          ? texRec.texture.createView(viewDesc)
           : texRec.texture.createView();
         entries.push({ binding: e.binding, resource: view });
       } else if (e.kind === BG_KIND_SAMPLER) {
@@ -432,15 +452,21 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     bufferCopies: 0,
   };
 
-  function writeBufferAligned(buf, bufOffset, data) {
+  function writeUnifiedBuffer(bufId, buf, bufOffset, data) {
     if (data.byteLength === 0) return;
-    if ((data.byteLength & 3) === 0) {
+    const meta = bufferMeta.get(bufId);
+    const endOff = bufOffset + data.byteLength;
+    if (!meta || endOff > meta.alignedSize) {
       device.queue.writeBuffer(buf, bufOffset, data);
-    } else {
-      const padded = new Uint8Array((data.byteLength + 3) & ~3);
-      padded.set(data);
-      device.queue.writeBuffer(buf, bufOffset, padded);
+      return;
     }
+    if (!meta.shadow) {
+      meta.shadow = new Uint8Array(meta.alignedSize);
+    }
+    meta.shadow.set(data, bufOffset);
+    const alignedStart = Math.floor(bufOffset / 4) * 4;
+    const alignedEnd = Math.ceil(endOff / 4) * 4;
+    device.queue.writeBuffer(buf, alignedStart, meta.shadow.subarray(alignedStart, alignedEnd));
   }
 
   function executeRange(dv, u8, startOff, byteLen) {
@@ -614,7 +640,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const data = u8.subarray(off + 12, off + 12 + dataLen);
           const unifiedBuf = buffers.get(bufId);
           if (unifiedBuf) {
-            writeBufferAligned(unifiedBuf, bufOffset, data);
+            writeUnifiedBuffer(bufId, unifiedBuf, bufOffset, data);
           } else if (dataLen > 0) {
             const l2d = ensureLegacy2D();
             if (bufOffset === 0) {
@@ -632,7 +658,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
                 });
                 l2d.vbufCursor = 0;
               }
-              writeBufferAligned(l2d.vbuf, l2d.vbufCursor, l2d.stage.subarray(0, alignedLen));
+              device.queue.writeBuffer(l2d.vbuf, l2d.vbufCursor, l2d.stage.subarray(0, alignedLen));
               l2d.lastWriteVbuf = l2d.vbuf;
               l2d.lastWriteOffset = l2d.vbufCursor;
               l2d.vbufCursor += alignedLen;
@@ -656,12 +682,12 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
                   size: l2d.vbufSize,
                   usage: BUF_USAGE_VERTEX | BUF_USAGE_COPY_DST,
                 });
-                writeBufferAligned(l2d.vbuf, 0, l2d.stage.subarray(0, totalAligned));
+                device.queue.writeBuffer(l2d.vbuf, 0, l2d.stage.subarray(0, totalAligned));
                 l2d.vbufCursor = totalAligned;
                 l2d.lastWriteVbuf = l2d.vbuf;
                 l2d.lastWriteOffset = 0;
               } else {
-                writeBufferAligned(
+                device.queue.writeBuffer(
                   l2d.lastWriteVbuf,
                   l2d.lastWriteOffset + alignedStart,
                   l2d.stage.subarray(alignedStart, alignedEnd),
@@ -847,7 +873,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             rec = { texture, width: w, height: h, format: "rgba8unorm", dimension: "2d" };
             textures.set(rtId, rec);
           }
-          legacyRtView = rec.texture.createView();
+          legacyRtView = createAttachmentView(rec.texture);
           legacyRtW = w;
           legacyRtH = h;
           legacyRtFormat = rec.format || "rgba8unorm";
@@ -891,6 +917,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const alignedSize = size > 0 ? Math.ceil(size / 4) * 4 : 4;
           const buf = device.createBuffer({ size: alignedSize, usage });
           buffers.set(id, buf);
+          bufferMeta.set(id, { alignedSize, usage, shadow: null });
           break;
         }
         case WASM_OP.DESTROY_BUFFER: {
@@ -900,6 +927,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             scheduleDestroy(buf);
             buffers.delete(id);
           }
+          bufferMeta.delete(id);
           invalidateBindGroupsForResource(BG_KIND_BUFFER, id);
           break;
         }
@@ -909,8 +937,8 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const height = dv.getUint32(off + 8, true);
           const texFormat = textureFormatFromCode(dv.getUint32(off + 12, true));
           const usage = readU64Le(dv, off + 16);
-          const mipLevelCount = dv.getUint32(off + 24, true);
-          const sampleCount = dv.getUint32(off + 28, true);
+          const mipLevelCount = Math.max(1, dv.getUint32(off + 24, true));
+          const sampleCount = Math.max(1, dv.getUint32(off + 28, true));
           const prev = textures.get(id);
           if (prev) {
             scheduleDestroy(prev.texture);
@@ -1123,7 +1151,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
               if (!rec) {
                 throw new Error(`Bloody WebGPU: render pass references unknown color texture ${colorTexId}`);
               }
-              colorView = rec.texture.createView();
+              colorView = createAttachmentView(rec.texture);
               activePassWidth = rec.width || 0;
               activePassHeight = rec.height || 0;
             }
@@ -1315,6 +1343,20 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           }
           const enc = ensureEncoder();
           enc.copyBufferToBuffer(srcBuf, srcOff, dstBuf, dstOff, copyLen);
+          const srcMeta = bufferMeta.get(srcId);
+          const dstMeta = bufferMeta.get(dstId);
+          if (srcMeta?.shadow && dstMeta && copyLen > 0) {
+            if (!dstMeta.shadow && (dstMeta.usage & BUF_USAGE_COPY_DST) !== 0) {
+              dstMeta.shadow = new Uint8Array(dstMeta.alignedSize);
+            }
+            if (
+              dstMeta.shadow &&
+              srcOff + copyLen <= srcMeta.shadow.byteLength &&
+              dstOff + copyLen <= dstMeta.shadow.byteLength
+            ) {
+              dstMeta.shadow.set(srcMeta.shadow.subarray(srcOff, srcOff + copyLen), dstOff);
+            }
+          }
           stats.bufferCopies++;
           break;
         }
@@ -1472,7 +1514,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             if (!resRec) {
               throw new Error(`Bloody WebGPU: MSAA pass references unknown resolve texture ${resolveTexId}`);
             }
-            resolveView = resRec.texture.createView();
+            resolveView = createAttachmentView(resRec.texture);
           }
           const enc = ensureEncoder();
           activePassWidth = msaaRec.width || 0;
@@ -1480,7 +1522,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           activePassIsSwapchain = false;
           const passDesc = {
             colorAttachments: [{
-              view: msaaRec.texture.createView(),
+              view: createAttachmentView(msaaRec.texture),
               resolveTarget: resolveView,
               loadOp,
               storeOp,
@@ -1628,7 +1670,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             } else {
               const rec = textures.get(texId);
               if (!rec) throw new Error(`Bloody WebGPU: MRT pass references unknown color texture ${texId}`);
-              view = rec.texture.createView();
+              view = createAttachmentView(rec.texture);
               if (activePassWidth === 0) {
                 activePassWidth = rec.width || 0;
                 activePassHeight = rec.height || 0;
@@ -1745,6 +1787,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     destroy() {
       for (const b of buffers.values()) b.destroy();
       buffers.clear();
+      bufferMeta.clear();
       for (const t of textures.values()) t.texture.destroy();
       textures.clear();
       shaders.clear();

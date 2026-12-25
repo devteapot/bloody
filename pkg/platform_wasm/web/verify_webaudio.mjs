@@ -458,6 +458,20 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.equal(trackSrc.stopped, true, "S8-86: UNLOAD_CLIP must stop bus track source");
 }
 
+// R3-S8-11: bus delay supports up to 5000 ms (5.0 s) matching audio_api.blood
+{
+  const audio = await newAudio();
+  send(audio, [AUDIO_OP.SET_BUS_FX, u(0), u(2), f(2000), f(0.25), f(1.0)]);
+  assert.ok(Math.abs(audio.busDelays[0].delayTime.value - 2.0) < 1e-5,
+    `R3-S8-11: expected 2.0s delay, got ${audio.busDelays[0].delayTime.value}`);
+  send(audio, [AUDIO_OP.SET_BUS_FX, u(0), u(2), f(5000), f(0.25), f(1.0)]);
+  assert.ok(Math.abs(audio.busDelays[0].delayTime.value - 5.0) < 1e-5,
+    `R3-S8-11: expected 5.0s delay, got ${audio.busDelays[0].delayTime.value}`);
+  send(audio, [AUDIO_OP.SET_BUS_FX, u(0), u(2), f(9000), f(0.25), f(1.0)]);
+  assert.ok(Math.abs(audio.busDelays[0].delayTime.value - 5.0) < 1e-5,
+    `R3-S8-11: delay above 5000ms must clamp to 5.0s, got ${audio.busDelays[0].delayTime.value}`);
+}
+
 {
   globalThis.window = {};
   const audio = new BloodyWebAudio();
@@ -466,4 +480,4 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   await audio.unlock();
 }
 
-console.log("ok: bloody_webaudio.js sub-regions, ended voices, clip readiness, and S8-79..S8-86 regressions");
+console.log("ok: bloody_webaudio.js sub-regions, ended voices, clip readiness, S8-79..S8-86, and R3-S8-11 regressions");

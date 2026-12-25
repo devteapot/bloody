@@ -996,6 +996,89 @@ check("R2-S8-39: mountBloodyWebGpu clears held keys on blur and visibility hide"
   }
 });
 
+check("R3-S8-10: async storage clear() preserves a save written while removeItem is pending", async () => {
+  const removes = [];
+  const items = new Map();
+  const store = {
+    binary: true,
+    items,
+    getItem: async (key) => items.get(key) ?? null,
+    setItem: async (key, bytes) => { items.set(key, bytes); },
+    removeItem: (key) => new Promise((resolve) => {
+      removes.push(() => { items.delete(key); resolve(); });
+    }),
+  };
+
+  // Case 1: write a new save while clear() removeItem is in flight, then flush
+  const wasm = fakeWasm();
+  const driver = createStorageDriver(wasm, "slot", store);
+  wasm.write(pattern(12, 1));
+  await driver.flush();
+  await settle();
+  const clearing = driver.clear();
+  assert.equal(removes.length, 1, "R3-S8-10: removeItem must be in flight");
+  const newer = pattern(24, 9);
+  wasm.write(newer);
+  removes.shift()();
+  await clearing;
+  assert.deepEqual(wasm.read(), newer, "R3-S8-10: clear() must not erase a newer save in Wasm");
+  assert.equal(await driver.flush(), true, "R3-S8-10: flush() must persist the newer save");
+  assert.deepEqual(store.items.get("slot"), newer, "R3-S8-10: backend must hold the newer save");
+
+  // Case 2: rejected load followed by clear() + write before removeItem resolves
+  store.items.set("slot", pattern(5000, 3));
+  const smallWasm = fakeWasm({ maxBytes: 64 });
+  const smallDriver = createStorageDriver(smallWasm, "slot", store);
+  await assert.rejects(smallDriver.load(), /rejected the 5000-byte save/);
+  const clearing2 = smallDriver.clear();
+  const fresh = pattern(16, 5);
+  smallWasm.write(fresh);
+  await settle();
+  removes.shift()();
+  await clearing2;
+  assert.deepEqual(smallWasm.read(), fresh);
+  assert.equal(await smallDriver.flush(), true, "R3-S8-10: clear() must clear loadFailed even when skipping empty load");
+  assert.deepEqual(store.items.get("slot"), fresh);
+
+  // Case 3: normal async clear() with no new write still empties Wasm
+  await settle();
+  const clearing3 = smallDriver.clear();
+  await settle();
+  removes.shift()();
+  await clearing3;
+  assert.equal(smallWasm.st.len, 0);
+  assert.equal(await smallDriver.flush(), false);
+});
+
+check("R3-S8-14: lifting one of three fingers resets two-finger gesture baseline without false pinch or rotation", () => {
+  const canvas = new FakeElement("canvas");
+  const input = attachWebInput(canvas);
+
+  canvas.fire("touchstart", { changedTouches: [{ identifier: 0, clientX: 100, clientY: 100 }] });
+  canvas.fire("touchstart", { changedTouches: [{ identifier: 1, clientX: 200, clientY: 100 }] });
+  canvas.fire("touchstart", { changedTouches: [{ identifier: 2, clientX: 200, clientY: 500 }] });
+  assert.deepEqual(input.getGestures(), { pinchDelta: 0, rotateDelta: 0 });
+
+  // Lift the first finger without moving the other two: pair shifts from (1,2) to (2,3)
+  canvas.fire("touchend", { changedTouches: [{ identifier: 0, clientX: 100, clientY: 100 }] });
+  assert.deepEqual(input.getGestures(), { pinchDelta: 0, rotateDelta: 0 },
+    "R3-S8-14: lifting one of three fingers must produce zero pinch and rotation");
+
+  // Moving the remaining pair now tracks normally from the new (2,3) baseline
+  canvas.fire("touchmove", { changedTouches: [{ identifier: 2, clientX: 200, clientY: 900 }] });
+  const after = input.getGestures();
+  assert.ok(Math.abs(after.pinchDelta - 1.0) < 1e-6, `expected pinchDelta 1.0, got ${after.pinchDelta}`);
+  assert.ok(Math.abs(after.rotateDelta) < 1e-6, `expected rotateDelta 0, got ${after.rotateDelta}`);
+
+  // Touch a new finger and lift the middle one: pair shifts from (2,3) to (2,4) with zero spike
+  canvas.fire("touchstart", { changedTouches: [{ identifier: 3, clientX: 600, clientY: 100 }] });
+  canvas.fire("touchend", { changedTouches: [{ identifier: 2, clientX: 200, clientY: 900 }] });
+  assert.deepEqual(input.getGestures(), { pinchDelta: 0, rotateDelta: 0 },
+    "R3-S8-14: lifting second tracked finger must also produce zero pinch and rotation");
+
+  input.detach();
+});
+
 for (const [name, fn] of checks) {
   try {
     await fn();
