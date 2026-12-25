@@ -6,8 +6,57 @@ priv struct WatchedEntry {
 	pub canonical_root: str
 	pub caller_path: str
 	pub filter_file: Option<str>
+	pub file_id: Option<std.sys.FileId>
 	pub recursive: bool
 	pub detached: bool
+}
+
+priv fn dir_file_id(dir_path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+	try {
+		let info = std.sys.Fs.stat(dir_path)?
+		if info.kind is std.sys.FileKind.Dir {
+			info.file_id()
+		} else {
+			.None
+		}
+	} catch {
+		std.sys.IoError { .. } => .None,
+	}
+}
+
+priv fn file_ids_equal(a: Option<std.sys.FileId>, b: Option<std.sys.FileId>) -> bool {
+	match (a, b) {
+		(.Some(x), .Some(y)) => x == y,
+		(.None, .None) => true,
+		_ => false,
+	}
+}
+
+priv fn collect_created_subtree(dir_path: str, mut out: Vec<str>) needs { std.sys.Fs } {
+	let stack: Vec<str> = [dir_path.clone()]
+	let visited: u64 = 0u64
+	while !stack.is_empty() && visited < 4096u64 {
+		let cur = stack.pop() ?? break
+		visited += 1u64
+		let entries = try {
+			std.sys.Fs.list(cur)?
+		} catch {
+			std.sys.IoError { .. } => continue,
+		}
+		for entry in entries {
+			let child = join_caller_path(cur, entry.name)
+			out.push(child.clone())
+			let is_dir = try {
+				let st = std.sys.Fs.lstat(child)?
+				st.kind is std.sys.FileKind.Dir
+			} catch {
+				std.sys.IoError { .. } => false,
+			}
+			if is_dir {
+				stack.push(child)
+			}
+		}
+	}
 }
 
 pub linear struct hot_reload_native.NativeWatcher {
@@ -171,6 +220,7 @@ priv fn watch_impl(mut w: hot_reload_native.NativeWatcher, path: str, recursive:
 					if w.inner.attach(attach_dir) is .Some(rid) {
 						w.entries[i].root_id = rid
 						w.entries[i].canonical_root = canon
+						w.entries[i].file_id = dir_file_id(attach_dir)
 						w.entries[i].detached = false
 					}
 				}
@@ -184,12 +234,14 @@ priv fn watch_impl(mut w: hot_reload_native.NativeWatcher, path: str, recursive:
 	let .Some(root_id) = w.inner.attach(attach_dir) else {
 		return false
 	}
+	let file_id = dir_file_id(attach_dir)
 	w.entries.push(WatchedEntry {
 		root_id,
 		attach_dir,
 		canonical_root,
 		caller_path: trimmed,
 		filter_file,
+		file_id,
 		recursive,
 		detached: false,
 	})
@@ -237,6 +289,7 @@ pub fn hot_reload_native.NativeWatcher.unwatch(mut w: hot_reload_native.NativeWa
 					.Some(f) => .Some(f.clone()),
 					.None => .None,
 				},
+				file_id: e.file_id,
 				recursive: e.recursive,
 				detached: e.detached,
 			})
@@ -270,14 +323,42 @@ pub fn hot_reload_native.NativeWatcher.poll_changed(mut w: hot_reload_native.Nat
 	let out: Vec<str> = []
 	let seen = Set.new<str>()
 	for i in 0..w.entries.len() {
+		let attach_dir = w.entries[i].attach_dir.clone()
 		if w.entries[i].detached {
-			let attach_dir = w.entries[i].attach_dir.clone()
-			if canonical_attach_root(attach_dir) is .Some(canon) {
-				if w.inner.attach(attach_dir) is .Some(new_id) {
-					w.entries[i].root_id = new_id
-					w.entries[i].canonical_root = canon
-					w.entries[i].detached = false
+			if dir_file_id(attach_dir) is .Some(new_fid) {
+				if canonical_attach_root(attach_dir) is .Some(canon) {
+					if w.inner.attach(attach_dir) is .Some(new_id) {
+						w.entries[i].root_id = new_id
+						w.entries[i].canonical_root = canon
+						w.entries[i].file_id = .Some(new_fid)
+						w.entries[i].detached = false
+						push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
+					}
+				}
+			}
+		} else {
+			let cur_fid = dir_file_id(attach_dir)
+			match cur_fid {
+				.None => {
+					w.entries[i].detached = true
+					w.entries[i].file_id = .None
 					push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
+				}
+				.Some(fid) => {
+					if !file_ids_equal(w.entries[i].file_id, .Some(fid)) {
+						if canonical_attach_root(attach_dir) is .Some(canon) {
+							if w.inner.attach(attach_dir) is .Some(new_id) {
+								w.entries[i].root_id = new_id
+								w.entries[i].canonical_root = canon
+								w.entries[i].file_id = .Some(fid)
+								push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
+							} else {
+								w.entries[i].detached = true
+								w.entries[i].file_id = .None
+								push_unique(mut out, mut seen, w.entries[i].caller_path.clone())
+							}
+						}
+					}
 				}
 			}
 		}
@@ -291,9 +372,30 @@ pub fn hot_reload_native.NativeWatcher.poll_changed(mut w: hot_reload_native.Nat
 	let _ = w.inner.take_overflow(mut overflows)
 	for i in 0..events.len() {
 		let ev_path = events[i].path
+		let is_created_dir = if events[i].kind is watch.Kind.Create {
+			try {
+				let st = std.sys.Fs.lstat(ev_path)?
+				st.kind is std.sys.FileKind.Dir
+			} catch {
+				std.sys.IoError { .. } => false,
+			}
+		} else {
+			false
+		}
+		let subtree: Vec<str> = []
+		if is_created_dir {
+			collect_created_subtree(ev_path, mut subtree)
+		}
 		for j in 0..w.entries.len() {
 			if remap_entry_event(w.entries[j], ev_path) is .Some(mapped) {
 				push_unique(mut out, mut seen, mapped)
+			}
+			if is_created_dir && w.entries[j].recursive {
+				for k in 0..subtree.len() {
+					if remap_entry_event(w.entries[j], subtree[k]) is .Some(mapped_child) {
+						push_unique(mut out, mut seen, mapped_child)
+					}
+				}
 			}
 		}
 	}
@@ -303,16 +405,24 @@ pub fn hot_reload_native.NativeWatcher.poll_changed(mut w: hot_reload_native.Nat
 			if !w.entries[j].detached && w.entries[j].root_id == ov_id {
 				push_unique(mut out, mut seen, w.entries[j].caller_path.clone())
 				let attach_dir = w.entries[j].attach_dir.clone()
-				if canonical_attach_root(attach_dir) is .Some(canon) {
-					if w.inner.attach(attach_dir) is .Some(new_id) {
-						w.entries[j].root_id = new_id
-						w.entries[j].canonical_root = canon
-						w.entries[j].detached = false
+				if dir_file_id(attach_dir) is .Some(new_fid) {
+					if canonical_attach_root(attach_dir) is .Some(canon) {
+						if w.inner.attach(attach_dir) is .Some(new_id) {
+							w.entries[j].root_id = new_id
+							w.entries[j].canonical_root = canon
+							w.entries[j].file_id = .Some(new_fid)
+							w.entries[j].detached = false
+						} else {
+							w.entries[j].detached = true
+							w.entries[j].file_id = .None
+						}
 					} else {
 						w.entries[j].detached = true
+						w.entries[j].file_id = .None
 					}
 				} else {
 					w.entries[j].detached = true
+					w.entries[j].file_id = .None
 				}
 			}
 		}
@@ -446,6 +556,7 @@ test "hot_reload_native remaps canonical roots to caller paths and applies file 
 		canonical_root: "/private/workspace/games/arena3d/scenes",
 		caller_path: "games/arena3d/scenes",
 		filter_file: .None,
+		file_id: .None,
 		recursive: true,
 		detached: false,
 	}
@@ -459,6 +570,7 @@ test "hot_reload_native remaps canonical roots to caller paths and applies file 
 		canonical_root: "/private/tmp/watched",
 		caller_path: "/tmp/watched",
 		filter_file: .None,
+		file_id: .None,
 		recursive: false,
 		detached: false,
 	}
@@ -471,6 +583,7 @@ test "hot_reload_native remaps canonical roots to caller paths and applies file 
 		canonical_root: "/private/tmp/watched",
 		caller_path: "/tmp/watched/shader.wgsl",
 		filter_file: .Some("shader.wgsl"),
+		file_id: .None,
 		recursive: false,
 		detached: false,
 	}
