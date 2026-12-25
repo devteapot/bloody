@@ -43,476 +43,254 @@ priv fn hdr_to_rgba8(hdr: assets.HdrImageData) -> assets.TextureData {
 	assets.TextureData { width: hdr.width, height: hdr.height, rgba: rgba }
 }
 
-priv fn gltf_clip_duration(ga: assets.GltfAnimation, node_count: u64) -> f32 {
-	let max_t = -1.0f32
-	for i in 0u64..ga.channels.len() {
-		let ch = ga.channels[i]
-		let .Some(node) = ch.target_node else { continue }
-		let si = ch.sampler.to_u64()
-		if node.to_u64() >= node_count || si >= ga.samplers.len() { continue }
-		let times = ga.samplers[si].input_times.view_of()
-		if times.is_empty() { continue }
-		let last_t = times[times.len() - 1u64]
-		if std.f32.is_finite(last_t) && last_t >= 0.0f32 && last_t > max_t { max_t = last_t }
+/// Joins every triangle primitive of the scene into one mesh. The nodes place the vertices, except those of a skinned
+/// node, which glTF places with its joints. Returns the mesh, the number of primitives and the most morph targets on one.
+priv fn merge_gltf_meshes(sc: assets.GltfSceneData) -> (assets.MeshData, u32, u32) {
+	let parts: Vec<(u64, spatial.Mat4)> = []
+	let placed: Vec<bool> = [false for _ in 0..sc.meshes.len()]
+	for ni in 0..sc.nodes.len() {
+		let .Some(mesh) = sc.nodes[ni].mesh else { continue }
+		let mi = mesh.to_u64()
+		if mi >= sc.meshes.len() { continue }
+		let model = spatial.Mat4.identity()
+		if sc.nodes[ni].skin.is_none() {
+			let node = ni
+			for _ in 0..sc.nodes.len() {
+				model = sc.nodes[node].local_matrix().mul(model)
+				let parent = sc.nodes[node].parent
+				if parent < 0i32 || parent.to_u64() >= sc.nodes.len() { break }
+				node = parent.to_u64()
+			}
+		}
+		placed[mi] = true
+		parts.push((mi, model))
 	}
-	if max_t < 0.0f32 { 1.0f32 } else { max_t }
+	for mi in 0..sc.meshes.len() { if !placed[mi] { parts.push((mi, spatial.Mat4.identity())) } }
+
+	let out = assets.MeshData { vertices: [], indices: [] }
+	let prim_n = 0u32
+	let morph_n = 0u32
+	for (mi, m) in parts {
+		let x = spatial.Vec3.new(m.m[0], m.m[1], m.m[2])
+		let y = spatial.Vec3.new(m.m[4], m.m[5], m.m[6])
+		let z = spatial.Vec3.new(m.m[8], m.m[9], m.m[10])
+		let is_mirrored = x.dot(y.cross(z)) < 0.0f32
+		let side = if is_mirrored { -1.0f32 } else { 1.0f32 }
+		let (nx, ny, nz) = (y.cross(z).scale(side), z.cross(x).scale(side), x.cross(y).scale(side))
+		for prim in sc.meshes[mi].primitives {
+			if prim.mode != 4u32 || prim.mesh.vertices.is_empty() { continue }
+			prim_n += 1u32
+			morph_n = std.num.max(morph_n, prim.targets.len().to_u32())
+			let base = out.vertices.len().to_u32()
+			for v in prim.mesh.vertices {
+				let p = m.mul_vec4(spatial.Vec4 { x: v.px, y: v.py, z: v.pz })
+				let n = nx.scale(v.nx).add(ny.scale(v.ny)).add(nz.scale(v.nz)).normalize()
+				out.vertices.push(assets.Vertex3D { px: p.x, py: p.y, pz: p.z, nx: n.x, ny: n.y, nz: n.z, u: v.u, v: v.v })
+			}
+			let inds = prim.mesh.indices
+			for t in 0..inds.len() / 3u64 {
+				out.indices.push(base + inds[t * 3u64])
+				out.indices.push(base + inds[t * 3u64 + if is_mirrored { 2u64 } else { 1u64 }])
+				out.indices.push(base + inds[t * 3u64 + if is_mirrored { 1u64 } else { 2u64 }])
+			}
+		}
+	}
+	(move out, prim_n, morph_n)
 }
-priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32) needs { std.sys.Fs, platform_native.WindowShim } {
-	if dir.is_empty() || depth > 2u32 { return () }
-	let entries = try {
-		std.sys.Fs.list(dir)?
-	} catch {
-		std.sys.IoError { .. } => return (),
+
+/// The upper-case file extension, without the period.
+priv fn file_format(name: str) -> str {
+	let parts = name.split(".")
+	parts[parts.len() - 1u64].upper()
+}
+
+priv fn disk_item(name: str, path: str, category: u32, metrics: str, ref_idx: u64) -> studio.AssetItem {
+	studio.AssetItem { name: name.clone(), path: path.clone(), category: category, format: file_format(path), metrics: metrics.clone(), status: "disk", ref_idx: ref_idx }
+}
+
+priv fn decode_texture_file(low: str, raw: [u8]) -> Option<assets.TextureData> needs { platform_native.WindowShim } {
+	if low.ends_with(".tga") { return assets.decode_tga_rgba8(raw) }
+	if low.ends_with(".bmp") { return assets.decode_bmp_rgba8(raw) }
+	if low.ends_with(".jpg") || low.ends_with(".jpeg") { return assets.decode_jpeg_rgba8(raw) }
+	if low.ends_with(".dds") {
+		let .Some(packed) = assets.decode_dds(raw) else { return .None }
+		return assets.decompress_bcn_to_rgba8(packed, 0u64)
 	}
-	for i in 0u64..entries.len() {
-		let ent = entries[i]
+	if low.ends_with(".ktx2") {
+		let .Some(packed) = assets.decode_ktx2(raw) else { return .None }
+		return assets.decompress_bcn_to_rgba8(packed, 0u64)
+	}
+	if low.ends_with(".hdr") {
+		let .Some(hdr) = assets.decode_hdr_rgbe(raw) else { return .None }
+		return .Some(hdr_to_rgba8(hdr))
+	}
+	platform_native.decode_image_rgba8(raw)
+}
+
+/// Adds a decoded file to the workspaces. Returns false if the file is not valid.
+priv fn add_model_file(mut st: studio.State, name: str, path: str, raw: [u8]) -> bool {
+	let .Some(sc) = assets.decode_gltf_scene(raw) else { return false }
+	let (mesh, prim_n, morph_n) = merge_gltf_meshes(sc)
+	if prim_n > 0u32 {
+		let bone_n = if sc.skins.is_empty() { 0u32 } else { sc.skins[0].joints.len().to_u32() }
+		let entry = studio.make_model_entry(name, file_format(name), move mesh, prim_n, bone_n, morph_n)
+		entry.disk = true
+		st.assets_ws.items.push(disk_item(name, path, studio.ASSET_CAT_MODELS, "${entry.tri_count} tris", st.model_ws.models.len()))
+		st.model_ws.models.push(move entry)
+	}
+	if sc.animations.is_empty() && sc.skins.is_empty() { return true }
+	let first = st.anim_ws.assets.len()
+	if !studio.register_gltf_rig(mut st.anim_ws, move sc, name) { return true }
+	st.anim_ws.sources[st.anim_ws.sources.len() - 1u64].disk = true
+	for index in first..st.anim_ws.assets.len() {
+		let (si, ci) = st.anim_ws.assets[index]
+		let clips = st.anim_ws.sources[si].rig.clips
+		let clip_name = if ci < clips.len() { clips[ci].name.clone() } else { name.clone() }
+		let details = if ci >= clips.len() { "Rest pose" } else if clips[ci].tracks.len() == 1u64 { "1 track" } else { "${clips[ci].tracks.len()} tracks" }
+		st.assets_ws.items.push(disk_item(clip_name, path, studio.ASSET_CAT_ANIMATIONS, details, index))
+	}
+	true
+}
+
+priv fn add_texture_file(mut st: studio.State, name: str, path: str, raw: [u8]) -> bool needs { platform_native.WindowShim } {
+	let low = name.lower()
+	let .Some(data) = decode_texture_file(low, raw) else { return false }
+	let is_image = low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".jpg") || low.ends_with(".jpeg")
+	st.assets_ws.items.push(disk_item(name, path, if is_image { studio.ASSET_CAT_IMAGES } else { studio.ASSET_CAT_TEXTURES }, "${data.width}x${data.height}", st.tex_ws.textures.len()))
+	st.tex_ws.textures.push(studio.TextureEntry { name: name.clone(), format: file_format(name), is_srgb: true, data: move data, disk: true })
+	true
+}
+
+priv fn add_audio_file(mut st: studio.State, name: str, path: str, raw: [u8]) -> bool {
+	let .Some(clip) = assets.decode_audio_auto(raw) else { return false }
+	if clip.channels == 0u16 || clip.sample_rate == 0u32 { return false }
+	let peaks = assets.compute_waveform_peaks(clip.samples.view_of(), clip.channels, 64u64)
+	let duration = clip_duration_sec(clip)
+	let entry = studio.AudioAssetData { name: name.clone(), clip: move clip, peaks: peaks, duration_sec: duration }
+	st.assets_ws.items.push(disk_item(name, path, studio.ASSET_CAT_AUDIO, audio_metrics(entry), st.assets_ws.audio_clips.len()))
+	st.assets_ws.audio_clips.push(move entry)
+	true
+}
+
+priv fn has_ending(name: str, endings: Vec<str>) -> bool { endings.any({ e => name.ends_with(e) }) }
+
+/// Adds the files in `dir` and in two levels of folders below it. Puts the names of files that it cannot read in `failed`.
+priv fn scan_dir_entries(mut st: studio.State, dir: str, depth: u32, mut failed: Vec<str>) needs { std.sys.Fs, platform_native.WindowShim } {
+	let entries = try { std.sys.Fs.list(dir)? } catch {
+		std.sys.IoError { .. } => { failed.push(dir.clone()); return () }
+	}
+	for ent in entries {
 		if ent.hidden || ent.name.starts_with(".") { continue }
-		let full = if dir.ends_with("/") { "${dir}${ent.name}" } else { "${dir}/${ent.name}" }
+		let path = if dir.ends_with("/") { "${dir}${ent.name}" } else { "${dir}/${ent.name}" }
 		if ent.kind == std.sys.FileKind.Dir {
-			scan_dir_entries(mut st, full, depth + 1u32)
+			if depth < 2u32 { scan_dir_entries(mut st, path, depth + 1u32, mut failed) }
 			continue
 		}
 		if ent.kind != std.sys.FileKind.File { continue }
 		let low = ent.name.lower()
+		let is_model = has_ending(low, [".glb", ".gltf"])
+		let is_texture = has_ending(low, [".png", ".webp", ".tga", ".bmp", ".hdr", ".jpg", ".jpeg", ".dds", ".ktx2"])
+		if is_model || is_texture || has_ending(low, [".wav", ".flac", ".qoa"]) {
+			let raw = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+			let is_added = if is_model { add_model_file(mut st, ent.name, path, raw.view_of()) }
+				else if is_texture { add_texture_file(mut st, ent.name, path, raw.view_of()) }
+				else { add_audio_file(mut st, ent.name, path, raw.view_of()) }
+			if !is_added { failed.push(ent.name.clone()) }
+			continue
+		}
+		let category = if has_ending(low, [".bvid", ".mp4", ".webm"]) { studio.ASSET_CAT_VIDEO }
+			else if has_ending(low, [".ttf", ".otf"]) { studio.ASSET_CAT_FONTS }
+			else if low.ends_with(".wgsl") { studio.ASSET_CAT_SHADERS }
+			else if low.ends_with(".scene.json") { studio.ASSET_CAT_SCENES }
+			else { continue }
+		let size = try { fmt_bytes(std.sys.Fs.stat(path)?.len) } catch { std.sys.IoError { .. } => "" }
+		st.assets_ws.items.push(disk_item(ent.name, path, category, size, NO_ASSET_REF))
+	}
+}
 
-		if low.ends_with(".glb") || low.ends_with(".gltf") {
-			let raw = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => [] }
-			if !raw.is_empty() {
-				if assets.decode_gltf_scene(raw.view_of()) is .Some(sc) {
-					let prim_count: u32 = 0u32
-					let first_mesh: Option<assets.MeshData> = .None
-					let morph_n: u32 = 0u32
-					for mi in 0u64..sc.meshes.len() {
-						let gm = sc.meshes[mi]
-						prim_count += gm.primitives.len().to_u32()
-						for pi in 0u64..gm.primitives.len() {
-							let pr = gm.primitives[pi]
-							if pr.targets.len().to_u32() > morph_n { morph_n = pr.targets.len().to_u32() }
-							if first_mesh.is_none() { first_mesh = .Some(pr.mesh.clone()) }
-						}
-					}
-					let bones_n: u32 = if !sc.skins.is_empty() { sc.skins[0].joints.len().to_u32() } else { 0u32 }
-					if first_mesh is .Some(md) {
-						let m_idx = st.model_ws.models.len()
-						let me = studio.make_model_entry(ent.name, if low.ends_with(".glb") { "GLB" } else { "GLTF" }, .None, move md, if prim_count > 0u32 { prim_count } else { 1u32 }, bones_n, morph_n)
-						me.from_disk = true
-						me.path = full.clone()
-						let met = "${me.vertex_count}v ${me.tri_count} tris"
-						st.model_ws.models.push(move me)
-						st.assets_ws.items.push(studio.AssetItem {
-							name: ent.name.clone(),
-							path: full.clone(),
-							category: studio.ASSET_CAT_MODELS,
-							format: if low.ends_with(".glb") { "GLB" } else { "GLTF" },
-							metrics: met,
-							status: "disk",
-							ref_idx: .Some(m_idx),
-							is_disk: true,
-						})
-					}
-					if sc.animations.is_empty() && sc.skins.is_empty() { continue }
-					let first = st.anim_ws.assets.len()
-					if !studio.register_gltf_rig(mut st.anim_ws, move sc, ent.name) { continue }
-					let src_idx = st.anim_ws.sources.len() - 1u64
-					st.anim_ws.sources[src_idx].from_disk = true
-					st.anim_ws.sources[src_idx].path = full.clone()
-					for index in first..st.anim_ws.assets.len() {
-						let (si, ci) = st.anim_ws.assets[index]
-						let source = st.anim_ws.sources[si]
-						let rest = source.rig.clips.is_empty()
-						st.assets_ws.items.push(studio.AssetItem {
-							name: if rest { ent.name.clone() } else { source.rig.clips[ci].name.clone() },
-							path: full.clone(),
-							category: studio.ASSET_CAT_ANIMATIONS,
-							format: if low.ends_with(".glb") { "GLB" } else { "GLTF" },
-							metrics: if rest { "Rest pose" } else { "${source.rig.clips[ci].tracks.len()} tracks" },
-							status: "disk",
-							ref_idx: .Some(index),
-							is_disk: true,
-						})
-					}
-				}
-			}
-		} else if low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".tga") || low.ends_with(".bmp") || low.ends_with(".hdr") || low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".dds") || low.ends_with(".ktx2") {
-			let raw = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => [] }
-			if !raw.is_empty() {
-				let decoded: Option<assets.TextureData> = if low.ends_with(".tga") {
-					assets.decode_tga_rgba8(raw.view_of())
-				} else if low.ends_with(".bmp") {
-					assets.decode_bmp_rgba8(raw.view_of())
-				} else if low.ends_with(".jpg") || low.ends_with(".jpeg") {
-					assets.decode_jpeg_rgba8(raw.view_of())
-				} else if low.ends_with(".dds") {
-					if assets.decode_dds(raw.view_of()) is .Some(ct) { assets.decompress_bcn_to_rgba8(ct, 0u64) } else { .None }
-				} else if low.ends_with(".ktx2") {
-					if assets.decode_ktx2(raw.view_of()) is .Some(ct) { assets.decompress_bcn_to_rgba8(ct, 0u64) } else { .None }
-				} else if low.ends_with(".hdr") {
-					if assets.decode_hdr_rgbe(raw.view_of()) is .Some(h) { .Some(hdr_to_rgba8(h)) } else { .None }
-				} else {
-					platform_native.decode_image_rgba8(raw.view_of())
-				}
-				if decoded is .Some(td) {
-					let fmt = if low.ends_with(".hdr") { "HDR" } else if low.ends_with(".dds") { "DDS" } else if low.ends_with(".ktx2") { "KTX2" } else if low.ends_with(".jpg") || low.ends_with(".jpeg") { "JPEG" } else if low.ends_with(".tga") { "TGA" } else if low.ends_with(".bmp") { "BMP" } else if low.ends_with(".webp") { "WEBP" } else { "PNG" }
-					let t_idx = st.tex_ws.textures.len()
-					let dims = "${td.width}x${td.height}"
-					st.tex_ws.textures.push(studio.TextureEntry { name: ent.name.clone(), path: full.clone(), format: fmt.clone(), is_srgb: !low.ends_with(".hdr"), data: move td, from_disk: true })
-					st.assets_ws.items.push(studio.AssetItem {
-						name: ent.name.clone(),
-						path: full.clone(),
-						category: if low.ends_with(".png") || low.ends_with(".webp") || low.ends_with(".jpg") || low.ends_with(".jpeg") { studio.ASSET_CAT_IMAGES } else { studio.ASSET_CAT_TEXTURES },
-						format: fmt,
-						metrics: dims,
-						status: "disk",
-						ref_idx: .Some(t_idx),
-						is_disk: true,
-					})
-				}
-			}
-		} else if low.ends_with(".wav") || low.ends_with(".flac") || low.ends_with(".qoa") {
-			let raw = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => [] }
-			if !raw.is_empty() {
-				if assets.decode_audio_auto(raw.view_of()) is .Some(clip) {
-					let ch = if clip.channels > 0u16 { clip.channels.to_u64() } else { 1u64 }
-					let sr = if clip.sample_rate > 0u32 { clip.sample_rate } else { 44100u32 }
-					let frames = clip.samples.len() / ch
-					let dur = frames.to_f32() / sr.to_f32()
-					let (peaks, peak_amp) = studio.compute_waveform_peaks(clip.samples.view_of(), 64u64)
-					let a_idx = st.assets_ws.audio_clips.len()
-					let afmt = if low.ends_with(".flac") { "FLAC" } else if low.ends_with(".qoa") { "QOA" } else { "WAV" }
-					st.assets_ws.audio_clips.push(studio.AudioAssetData {
-						name: ent.name.clone(),
-						clip: move clip,
-						peaks: peaks,
-						duration_sec: dur,
-						peak_amp: peak_amp,
-					})
-					st.assets_ws.items.push(studio.AssetItem {
-						name: ent.name.clone(),
-						path: full.clone(),
-						category: studio.ASSET_CAT_AUDIO,
-						format: afmt,
-						metrics: "${sr}Hz ${ch}ch",
-						status: "disk",
-						ref_idx: .Some(a_idx),
-						is_disk: true,
-					})
-				}
-			}
-		} else if low.ends_with(".bvid") || low.ends_with(".mp4") || low.ends_with(".webm") {
-			let v_idx = st.assets_ws.video_seqs.len()
-			st.assets_ws.video_seqs.push(studio.VideoSequenceMeta {
-				name: ent.name.clone(),
-				width: 240u32,
-				height: 135u32,
-				fps: 24u32,
-				frame_count: 60u32,
-				pattern_kind: (v_idx % 2u64).to_u32(),
-			})
-			st.assets_ws.items.push(studio.AssetItem {
-				name: ent.name.clone(),
-				path: full.clone(),
-				category: studio.ASSET_CAT_VIDEO,
-				format: if low.ends_with(".bvid") { "BVID" } else if low.ends_with(".mp4") { "MP4" } else { "WEBM" },
-				metrics: "240x135 24fps",
-				status: "disk",
-				ref_idx: .Some(v_idx),
-				is_disk: true,
-			})
-		} else if low.ends_with(".ttf") || low.ends_with(".otf") {
-			st.assets_ws.items.push(studio.AssetItem {
-				name: ent.name.clone(),
-				path: full.clone(),
-				category: studio.ASSET_CAT_FONTS,
-				format: if low.ends_with(".ttf") { "TTF" } else { "OTF" },
-				metrics: "vector font",
-				status: "disk",
-				ref_idx: .Some(5u64),
-				is_disk: true,
-			})
-		} else if low.ends_with(".wgsl") {
-			st.assets_ws.items.push(studio.AssetItem {
-				name: ent.name.clone(),
-				path: full.clone(),
-				category: studio.ASSET_CAT_SHADERS,
-				format: "WGSL",
-				metrics: "shader source",
-				status: "disk",
-				ref_idx: .None,
-				is_disk: true,
-			})
-		} else if low.ends_with(".scene.json") {
-			st.assets_ws.items.push(studio.AssetItem {
-				name: ent.name.clone(),
-				path: full.clone(),
-				category: studio.ASSET_CAT_SCENES,
-				format: "JSON",
-				metrics: "scene file",
-				status: "disk",
-				ref_idx: .None,
-				is_disk: true,
-			})
+/// Removes everything that an earlier scan added, so that a new scan does not add it twice.
+priv fn remove_disk_assets(mut st: studio.State) {
+	retain_assets(mut st.assets_ws, |it| it.is_remote || it.status != "disk")
+	st.model_ws.models = st.model_ws.models.filter({ m => !m.disk })
+	st.tex_ws.textures = st.tex_ws.textures.filter({ t => !t.disk })
+	let moved_to: Vec<Option<u64>> = []
+	let kept: Vec<studio.AnimSource> = []
+	for source in move std.mem.take(mut st.anim_ws.sources) {
+		if source.disk { moved_to.push(.None) } else {
+			moved_to.push(.Some(kept.len()))
+			kept.push(move source)
+		}
+	}
+	let clips: Vec<(u64, u64)> = []
+	for (si, ci) in st.anim_ws.assets { if moved_to[si] is .Some(to) { clips.push((to, ci)) } }
+	st.anim_ws.assets = move clips
+	st.anim_ws.sources = move kept
+	if st.anim_ws.active_set < moved_to.len() {
+		match moved_to[st.anim_ws.active_set] {
+			.Some(to) => st.anim_ws.active_set = to
+			.None => studio.unload_anim_source(mut st.anim_ws)
 		}
 	}
 }
 
-priv struct SavedAssetKey {
-	name: str
-	path: str
-	category: u32
-	occurrence: u64
-}
-
-priv fn save_selected_asset(aws: studio.AssetsWorkspaceState) -> Option<SavedAssetKey> {
-	if aws.selected_item >= aws.items.len() { return .None }
-	let sel = aws.items[aws.selected_item]
-	let occ: u64 = 0u64
-	for i in 0u64..aws.selected_item {
-		let it = aws.items[i]
-		if it.name == sel.name && it.path == sel.path && it.category == sel.category {
-			occ += 1u64
-		}
-	}
-	.Some(SavedAssetKey {
-		name: sel.name.clone(),
-		path: sel.path.clone(),
-		category: sel.category,
-		occurrence: occ,
-	})
-}
-
-priv struct SavedDiskSelection {
-	asset_item: Option<SavedAssetKey> = .None
-	model_path: str = ""
-	tex_path: str = ""
-	anim_path: str = ""
-	anim_clip_name: str = ""
-	anim_clip_idx: Option<u64> = .None
-	anim_pose: str = ""
-	anim_playhead_sec: f32 = 0.0f32
-	anim_playing: bool = false
-	anim_looping: bool = false
-	anim_speed: f32 = 1.0f32
-	anim_bone_name: str = ""
-	anim_shading: str = "pbr"
-	anim_overlay: str = "skeleton"
-}
-
-priv fn clear_disk_assets(mut st: studio.State) -> SavedDiskSelection {
-	let saved = SavedDiskSelection { asset_item: save_selected_asset(st.assets_ws) }
-	if st.model_ws.selected_idx < st.model_ws.models.len() && st.model_ws.models[st.model_ws.selected_idx].from_disk {
-		saved.model_path = st.model_ws.models[st.model_ws.selected_idx].path.clone()
-	}
-	if st.tex_ws.selected_idx < st.tex_ws.textures.len() && st.tex_ws.textures[st.tex_ws.selected_idx].from_disk {
-		saved.tex_path = st.tex_ws.textures[st.tex_ws.selected_idx].path.clone()
-	}
-	if st.anim_ws.active_set < st.anim_ws.sources.len() && st.anim_ws.sources[st.anim_ws.active_set].from_disk {
-		saved.anim_path = st.anim_ws.sources[st.anim_ws.active_set].path.clone()
-		if st.anim_ws.selected_clip < st.anim_ws.clips.len() {
-			saved.anim_clip_name = st.anim_ws.clips[st.anim_ws.selected_clip].name.clone()
-			saved.anim_clip_idx = .Some(st.anim_ws.selected_clip)
-		}
-		saved.anim_pose = st.anim_ws.pose.clone()
-		saved.anim_playhead_sec = st.anim_ws.playhead_sec
-		saved.anim_playing = st.anim_ws.playing
-		saved.anim_looping = st.anim_ws.looping
-		saved.anim_speed = st.anim_ws.speed
-		if st.anim_ws.selected_bone < st.anim_ws.skeleton.names.len() {
-			saved.anim_bone_name = st.anim_ws.skeleton.names[st.anim_ws.selected_bone].clone()
-		}
-		saved.anim_shading = st.anim_ws.shading.clone()
-		saved.anim_overlay = st.anim_ws.overlay.clone()
-	}
-
-	st.model_ws.models = [m.clone() for m in st.model_ws.models if !m.from_disk]
-	if st.model_ws.selected_idx >= st.model_ws.models.len() {
-		st.model_ws.selected_idx = 0u64
-		st.model_ws.dirty = true
-	}
-	st.tex_ws.textures = [t.clone() for t in st.tex_ws.textures if !t.from_disk]
-	if st.tex_ws.selected_idx >= st.tex_ws.textures.len() {
-		st.tex_ws.selected_idx = 0u64
-		studio.refresh_texture_stats(mut st.tex_ws)
-	}
-	let old_sources = std.mem.take(mut st.anim_ws.sources)
-	let old_assets = std.mem.take(mut st.anim_ws.assets)
-	let kept_sources: Vec<studio.AnimSource> = []
-	let remap: Vec<Option<u64>> = []
-	for i in 0u64..old_sources.len() {
-		if old_sources[i].from_disk {
-			remap.push(.None)
-		} else {
-			remap.push(.Some(kept_sources.len()))
-			kept_sources.push(old_sources[i].clone())
-		}
-	}
-	let kept_assets: Vec<(u64, u64)> = []
-	for (si, ci) in old_assets {
-		if si < remap.len() && remap[si] is .Some(new_si) {
-			kept_assets.push((new_si, ci))
-		}
-	}
-	st.anim_ws.sources = kept_sources
-	st.anim_ws.assets = kept_assets
-	if st.anim_ws.active_set < remap.len() {
-		st.anim_ws.active_set = match remap[st.anim_ws.active_set] {
-			.Some(new_si) => new_si
-			.None => std.u64.MAX
-		}
-	} else {
-		st.anim_ws.active_set = std.u64.MAX
-	}
-
-	let old_items = std.mem.take(mut st.assets_ws.items)
-	let old_clips = std.mem.take(mut st.assets_ws.audio_clips)
-	let old_videos = std.mem.take(mut st.assets_ws.video_seqs)
-	let kept_items: Vec<studio.AssetItem> = []
-	let kept_clips: Vec<studio.AudioAssetData> = []
-	let kept_videos: Vec<studio.VideoSequenceMeta> = []
-	for item in old_items {
-		if item.is_disk { continue }
-		if item.category == studio.ASSET_CAT_AUDIO && item.ref_idx is .Some(ridx) && ridx < old_clips.len() {
-			let next_idx = kept_clips.len()
-			kept_clips.push(old_clips[ridx].clone())
-			kept_items.push(studio.AssetItem { ref_idx: .Some(next_idx), ..item.clone() })
-		} else if item.category == studio.ASSET_CAT_VIDEO && item.ref_idx is .Some(ridx) && ridx < old_videos.len() {
-			let next_idx = kept_videos.len()
-			kept_videos.push(old_videos[ridx].clone())
-			kept_items.push(studio.AssetItem { ref_idx: .Some(next_idx), ..item.clone() })
-		} else {
-			kept_items.push(item.clone())
-		}
-	}
-	st.assets_ws.items = kept_items
-	st.assets_ws.audio_clips = kept_clips
-	st.assets_ws.video_seqs = kept_videos
-	saved
-}
-
-priv fn restore_disk_workspace_selections(mut st: studio.State, saved: SavedDiskSelection, was_rescan: bool, first_new_anim: u64) {
-	if !saved.model_path.is_empty() {
-		for i in 0u64..st.model_ws.models.len() {
-			if st.model_ws.models[i].from_disk && st.model_ws.models[i].path == saved.model_path {
-				st.model_ws.selected_idx = i
-				st.model_ws.dirty = true
-				break
-			}
-		}
-	}
-	if !saved.tex_path.is_empty() {
-		for i in 0u64..st.tex_ws.textures.len() {
-			if st.tex_ws.textures[i].from_disk && st.tex_ws.textures[i].path == saved.tex_path {
-				st.tex_ws.selected_idx = i
-				studio.refresh_texture_stats(mut st.tex_ws)
-				break
-			}
-		}
-	}
-	if !saved.anim_path.is_empty() {
-		let found_src: Option<u64> = .None
-		for i in 0u64..st.anim_ws.sources.len() {
-			if st.anim_ws.sources[i].from_disk && st.anim_ws.sources[i].path == saved.anim_path {
-				found_src = .Some(i)
-				break
-			}
-		}
-		if found_src is .Some(si) {
-			let clips = st.anim_ws.sources[si].rig.clips
-			let clip_idx: Option<u64> = .None
-			if saved.anim_clip_idx is .Some(prev_ci) {
-				if prev_ci < clips.len() && clips[prev_ci].name == saved.anim_clip_name {
-					clip_idx = .Some(prev_ci)
-				} else if !saved.anim_clip_name.is_empty() {
-					for ci in 0u64..clips.len() {
-						if clips[ci].name == saved.anim_clip_name {
-							clip_idx = .Some(ci)
-							break
-						}
-					}
-				}
-			}
-			let target_clip = match clip_idx {
-				.Some(ci) => ci
-				.None => if saved.anim_clip_idx.is_none() && !saved.anim_pose.is_empty() { clips.len() } else { 0u64 }
-			}
-			studio.select_anim_source(mut st.anim_ws, si, target_clip)
-			if clip_idx is .Some(ci) && ci < st.anim_ws.clips.len() {
-				let dur = st.anim_ws.clips[ci].duration
-				let ph = if std.f32.is_finite(saved.anim_playhead_sec) { saved.anim_playhead_sec } else { 0.0f32 }
-				st.anim_ws.playhead_sec = if dur > 0.0f32 { std.f32.clamp(ph, 0.0f32, dur) } else { 0.0f32 }
-				st.anim_ws.playing = saved.anim_playing
-				st.anim_ws.looping = saved.anim_looping
-				st.anim_ws.speed = saved.anim_speed
-			} else if saved.anim_clip_idx.is_none() && !saved.anim_pose.is_empty() {
-				st.anim_ws.pose = saved.anim_pose.clone()
-			}
-			if !saved.anim_bone_name.is_empty() {
-				for bi in 0u64..st.anim_ws.skeleton.names.len() {
-					if st.anim_ws.skeleton.names[bi] == saved.anim_bone_name {
-						st.anim_ws.selected_bone = bi
-						break
-					}
-				}
-			}
-			st.anim_ws.shading = saved.anim_shading.clone()
-			st.anim_ws.overlay = saved.anim_overlay.clone()
-			studio.eval_animation_pose(mut st.anim_ws)
-			return ()
-		}
-	}
-	if !was_rescan && saved.anim_path.is_empty() && first_new_anim < st.anim_ws.sources.len() {
-		studio.select_anim_source(mut st.anim_ws, first_new_anim, 0u64)
-	} else if st.anim_ws.active_set >= st.anim_ws.sources.len() {
-		if !st.anim_ws.sources.is_empty() {
-			studio.select_anim_source(mut st.anim_ws, 0u64, 0u64)
-		} else {
-			studio.unload_anim_source(mut st.anim_ws)
-		}
-	}
-}
-
-priv fn restore_selected_asset(mut aws: studio.AssetsWorkspaceState, selected: Option<SavedAssetKey>) {
-	let found_sel: Option<u64> = .None
-	if selected is .Some(key) {
-		let seen: u64 = 0u64
-		for i in 0u64..aws.items.len() {
-			let it = aws.items[i]
-			if it.name == key.name && it.path == key.path && it.category == key.category {
-				if seen == key.occurrence {
-					found_sel = .Some(i)
-					break
-				}
-				seen += 1u64
-			}
-		}
-	}
-	match found_sel {
-		.Some(idx) => {
-			aws.selected_item = idx
-			if aws.items[idx].category != studio.ASSET_CAT_AUDIO {
-				studio.stop_asset_audio(mut aws)
-			}
-		}
-		.None => {
-			studio.stop_asset_audio(mut aws)
-			aws.audio_playhead = 0.0f32
-			aws.video_playing = false
-			aws.selected_item = 0u64
-		}
-	}
-	aws.preview_dirty = true
+/// Finds the selected entry again after a scan. It keeps the old position if the name there is the same.
+priv fn find_again(names: Vec<str>, name: str, old: u64) -> u64 {
+	if old < names.len() && names[old] == name { return old }
+	names.find_index({ n => n == name }) ?? 0u64
 }
 
 priv fn scan_assets_dir(mut st: studio.State) needs { std.sys.Fs, platform_native.WindowShim } {
-	if !st.assets_dir.is_empty() {
-		let was_rescan = st.assets_ws.rescan_requested
-		let saved = clear_disk_assets(mut st)
-		let first = st.anim_ws.sources.len()
-		scan_dir_entries(mut st, st.assets_dir.clone(), 0u32)
-		replace_remote_items(mut st.assets_ws)
-		restore_disk_workspace_selections(mut st, saved, was_rescan, first)
-		restore_selected_asset(mut st.assets_ws, saved.asset_item)
+	let is_rescan = std.mem.replace(mut st.assets_ws.rescan_requested, false)
+	if st.assets_dir.is_empty() { return () }
+	let (asset_name, asset_path) = match st.assets_ws.items.get_cloned(st.assets_ws.selected_item) {
+		.Some(it) => (it.name, it.path)
+		.None => ("", "")
 	}
-	st.assets_ws.rescan_requested = false
+	let model = if st.model_ws.models.get_cloned(st.model_ws.selected_idx) is .Some(m) { m.name } else { "" }
+	let texture = if st.tex_ws.textures.get_cloned(st.tex_ws.selected_idx) is .Some(t) { t.name } else { "" }
+	let old_set = st.anim_ws.active_set
+	let old_clip = st.anim_ws.selected_clip
+	let old_rig = if old_set < st.anim_ws.sources.len() { st.anim_ws.sources[old_set].name.clone() } else { "" }
+
+	remove_disk_assets(mut st)
+	let is_rig_gone = st.anim_ws.active_set >= st.anim_ws.sources.len()
+	let first_rig = st.anim_ws.sources.len()
+	let failed: Vec<str> = []
+	scan_dir_entries(mut st, st.assets_dir.clone(), 0u32, mut failed)
+	if !failed.is_empty() {
+		note(mut st, "Could not read ${std.text.join(failed, ", ")}.")
+	}
+
+	reselect_asset(mut st.assets_ws, asset_name, asset_path)
+	st.model_ws.selected_idx = find_again([m.name.clone() for m in st.model_ws.models], model, st.model_ws.selected_idx)
+	st.model_ws.dirty = true
+	st.tex_ws.selected_idx = find_again([t.name.clone() for t in st.tex_ws.textures], texture, st.tex_ws.selected_idx)
+	studio.refresh_texture_stats(mut st.tex_ws)
+	if is_rescan && is_rig_gone {
+		studio.select_anim_source(mut st.anim_ws, find_again([a.name.clone() for a in st.anim_ws.sources], old_rig, old_set), old_clip)
+	} else if !is_rescan && first_rig < st.anim_ws.sources.len() {
+		studio.select_anim_source(mut st.anim_ws, first_rig, 0u64)
+	}
+}
+
+/// Draws the preview of the selected asset. It is `None` if the asset has no preview.
+priv fn render_asset_preview(st: studio.State, mut cache: render.GpuCache) -> Option<(Vec<u8>, u64, u64)> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let aws = st.assets_ws
+	if !studio.filtered_asset_indices(aws).contains(aws.selected_item) { return .None }
+	let sel = aws.items[aws.selected_item]
+	if selected_video(aws) is .Some(i) { return .Some(studio.gen_video_sequence_frame(aws.video_seqs[i], aws.video_frame)) }
+	if sel.category == studio.ASSET_CAT_TEXTURES || sel.category == studio.ASSET_CAT_IMAGES || sel.category == studio.ASSET_CAT_FONTS {
+		if sel.ref_idx >= st.tex_ws.textures.len() { return .None }
+		let tex = st.tex_ws.textures[sel.ref_idx].data
+		return .Some((tex.rgba.clone(), tex.width.to_u64(), tex.height.to_u64()))
+	}
+	if sel.category == studio.ASSET_CAT_MODELS && sel.ref_idx < st.model_ws.models.len() {
+		let mw = studio.ModelWorkspaceState.empty()
+		mw.models.push(st.model_ws.models[sel.ref_idx].clone())
+		let (w, h) = (MEDIA_W.to_u32() * 2u32, MEDIA_H.to_u32() * 2u32)
+		return .Some((render.render_pbr_offscreen_cached(mut cache, studio.build_model_preview_scene(mw), w, h)?, w.to_u64(), h.to_u64()))
+	}
+	.None
 }
 
 priv fn sync_workspace_gpu_previews(
@@ -521,14 +299,17 @@ priv fn sync_workspace_gpu_previews(
 	mut cache: render.GpuCache,
 ) needs { ui.WindowHost, gpu_api.Gpu } fails { gpu_api.Error } {
 	if st.active_workspace == studio.WS_ANIMATION && st.anim_ws.dirty && !st.anim_ws.live && st.anim_ws.shading != "skeleton" && st.anim_ws.active_set < st.anim_ws.sources.len() {
-		let scene = studio.build_anim_preview_scene(st.anim_ws)
-		let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 736u32, 414u32)?
-		st.anim_ws.preview_image = win.replace_image(st.anim_ws.preview_image, rgba.view_of(), 736u64, 414u64)
+		let (w, h) = (studio.ANIM_VP_W.to_u32(), studio.ANIM_VP_H.to_u32())
+		let rgba = render.render_pbr_offscreen_cached(mut cache, studio.build_anim_preview_scene(st.anim_ws), w, h)?
+		st.anim_ws.preview_image = win.replace_image(st.anim_ws.preview_image, rgba.view_of(), w.to_u64(), h.to_u64())
 		st.anim_ws.dirty = false
 	} else if st.active_workspace == studio.WS_MODELS && st.model_ws.dirty {
-		let scene = studio.build_model_preview_scene(st.model_ws)
-		let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 736u32, 520u32)?
-		st.model_ws.preview_image = win.replace_image(st.model_ws.preview_image, rgba.view_of(), 736u64, 520u64)
+		if !st.model_ws.models.is_empty() {
+			let (w, h) = (studio.MODEL_VP_W.to_u32(), studio.MODEL_VP_H.to_u32())
+			let rgba = render.render_pbr_offscreen_cached(mut cache, studio.build_model_preview_scene(st.model_ws), w, h)?
+			if st.model_ws.shading_mode == studio.SHADING_WIREFRAME { studio.draw_wireframe(st.model_ws, mut rgba, w.to_u64(), h.to_u64()) }
+			st.model_ws.preview_image = win.replace_image(st.model_ws.preview_image, rgba.view_of(), w.to_u64(), h.to_u64())
+		}
 		st.model_ws.dirty = false
 	} else if st.active_workspace == studio.WS_TEXTURES && st.tex_ws.dirty {
 		if st.tex_ws.selected_idx < st.tex_ws.textures.len() {
@@ -540,25 +321,10 @@ priv fn sync_workspace_gpu_previews(
 		}
 		st.tex_ws.dirty = false
 	} else if st.active_workspace == studio.WS_ASSETS && st.assets_ws.preview_dirty {
-		if st.assets_ws.selected_item < st.assets_ws.items.len() {
-			let sel = st.assets_ws.items[st.assets_ws.selected_item]
-			if sel.ref_idx is .Some(ridx) {
-				if sel.category == studio.ASSET_CAT_VIDEO && ridx < st.assets_ws.video_seqs.len() {
-					let (rgba, w, h) = studio.gen_video_sequence_frame(st.assets_ws.video_seqs[ridx], st.assets_ws.video_frame)
-					st.assets_ws.preview_image = win.replace_image(st.assets_ws.preview_image, rgba.view_of(), w, h)
-				} else if (sel.category == studio.ASSET_CAT_TEXTURES || sel.category == studio.ASSET_CAT_IMAGES || sel.category == studio.ASSET_CAT_FONTS) && ridx < st.tex_ws.textures.len() {
-					let td = st.tex_ws.textures[ridx].data
-					st.assets_ws.preview_image = win.replace_image(st.assets_ws.preview_image, td.rgba.view_of(), td.width.to_u64(), td.height.to_u64())
-				} else if sel.category == studio.ASSET_CAT_MODELS && ridx < st.model_ws.models.len() {
-					let prev_idx = st.model_ws.selected_idx
-					st.model_ws.selected_idx = ridx
-					let scene = studio.build_model_preview_scene(st.model_ws)
-					st.model_ws.selected_idx = prev_idx
-					let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 320u32, 180u32)?
-					st.assets_ws.preview_image = win.replace_image(st.assets_ws.preview_image, rgba.view_of(), 320u64, 180u64)
-				}
-			}
-		}
+		let old = std.mem.replace(mut st.assets_ws.preview_image, ui.ImageId.none())
+		if render_asset_preview(st, mut cache)? is .Some((rgba, w, h)) {
+			st.assets_ws.preview_image = win.replace_image(old, rgba.view_of(), w, h)
+		} else if !old.is_none() { win.release_image(old) }
 		st.assets_ws.preview_dirty = false
 	}
 }
@@ -574,146 +340,56 @@ priv fn media_kind_to_asset_cat(kind: assets.MediaKind) -> u32 {
 		.Scene => studio.ASSET_CAT_SCENES,
 		.Font => studio.ASSET_CAT_FONTS,
 		.Shader => studio.ASSET_CAT_SHADERS,
-		_ => studio.ASSET_CAT_SCENES,
+		.Other => studio.ASSET_CAT_OTHER,
 	}
 }
 
-priv fn replace_remote_items(mut aws: studio.AssetsWorkspaceState) {
-	let old_items = std.mem.take(mut aws.items)
-	let old_clips = std.mem.take(mut aws.audio_clips)
-	let local_items: Vec<studio.AssetItem> = []
-	let local_clips: Vec<studio.AudioAssetData> = []
-	for item in old_items {
-		if item.is_remote { continue }
-		if item.category == studio.ASSET_CAT_AUDIO && item.ref_idx is .Some(ridx) && ridx < old_clips.len() {
-			let next_idx = local_clips.len()
-			local_clips.push(old_clips[ridx].clone())
-			local_items.push(studio.AssetItem { ref_idx: .Some(next_idx), ..item.clone() })
-		} else {
-			local_items.push(item.clone())
-		}
+/// The `ref_idx` of an asset that no other workspace can open.
+priv const NO_ASSET_REF: u64 = 0xffff_ffff_ffff_ffffu64
+
+priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalog) {
+	let (old_name, old_path) = match st.assets_ws.items.get_cloned(st.assets_ws.selected_item) {
+		.Some(item) => (item.name, item.path)
+		.None => ("", "")
 	}
-	aws.items = local_items
-	aws.audio_clips = local_clips
-	for entry in aws.remote_catalog.entries {
+	retain_assets(mut st.assets_ws, |it| !it.is_remote)
+	for entry in cat.entries {
 		if entry.id == "modeler.animation" { continue }
+		if st.assets_ws.items.any({ it => if entry.path.is_empty() { it.name == entry.name } else { it.path == entry.path } }) { continue }
 		let category = media_kind_to_asset_cat(entry.kind)
-		let is_dup = aws.items.any({ item =>
-			if item.category != category {
-				false
-			} else if !entry.path.is_empty() && !item.path.is_empty() {
-				item.path == entry.path && (category != studio.ASSET_CAT_ANIMATIONS || item.name == entry.name)
-			} else {
-				item.name == entry.name
-			}
-		})
-		if is_dup { continue }
 		let metrics = if entry.width > 0u32 && entry.height > 0u32 {
 			"${entry.width}x${entry.height}"
 		} else if entry.sample_rate > 0u32 {
-			"${entry.sample_rate / 1000u32}kHz"
+			"${fmt_f1(entry.sample_rate.to_f32() / 1000.0f32)} kHz"
 		} else if entry.triangle_count > 0u32 {
 			"${entry.triangle_count} tris"
 		} else if entry.bone_count > 0u32 {
 			"${entry.bone_count} bones"
-		} else {
-			"${entry.byte_size}B"
-		}
-		let ref_idx: Option<u64> = .None
+		} else if entry.byte_size > 0u64 {
+			fmt_bytes(entry.byte_size)
+		} else { "" }
+		let ref_idx = NO_ASSET_REF
 		if category == studio.ASSET_CAT_AUDIO && !entry.waveform_peaks.is_empty() {
-			let peak = 0.0f32
-			for p in entry.waveform_peaks { peak = std.f32.max(peak, p) }
-			ref_idx = .Some(aws.audio_clips.len())
-			aws.audio_clips.push(studio.AudioAssetData {
+			ref_idx = st.assets_ws.audio_clips.len()
+			st.assets_ws.audio_clips.push(studio.AudioAssetData {
 				name: entry.name.clone(),
-				clip: assets.AudioClipData {
-					sample_rate: if entry.sample_rate > 0u32 { entry.sample_rate } else { 48000u32 },
-					channels: if entry.channels > 0u16 { entry.channels } else { 1u16 },
-					samples: [],
-				},
+				clip: assets.AudioClipData { sample_rate: entry.sample_rate, channels: entry.channels, samples: [] },
 				peaks: entry.waveform_peaks.clone(),
-				duration_sec: if entry.duration_s > 0.0f32 { entry.duration_s } else { 1.0f32 },
-				peak_amp: peak,
+				duration_sec: entry.duration_s,
 			})
 		}
-		aws.items.push(studio.AssetItem {
+		st.assets_ws.items.push(studio.AssetItem {
 			name: entry.name.clone(),
 			path: entry.path.clone(),
 			category: category,
 			format: entry.format.clone(),
 			metrics: metrics,
-			status: if entry.load_state.is_empty() { "rpc" } else { entry.load_state.clone() },
+			status: entry.load_state.clone(),
 			ref_idx: ref_idx,
 			is_remote: true,
 		})
 	}
-}
-
-priv fn merge_remote_media_catalog(mut st: studio.State, cat: assets.MediaCatalog) {
-	let selected = save_selected_asset(st.assets_ws)
-	st.assets_ws.remote_catalog = cat.clone()
-	replace_remote_items(mut st.assets_ws)
-	restore_selected_asset(mut st.assets_ws, selected)
-}
-
-priv fn sync_asset_audio(
-	mut aws: studio.AssetsWorkspaceState,
-	mut active_voice: u32,
-	mut uploaded_clip: u32,
-) needs { audio_api.Audio } {
-	if aws.audio_needs_stop {
-		if active_voice != 0u32 {
-			audio_api.Audio.stop(audio_api.VoiceId { id: active_voice })
-			active_voice = 0u32
-		}
-		aws.audio_needs_stop = false
-	}
-	if aws.audio_needs_trigger {
-		if active_voice != 0u32 {
-			audio_api.Audio.stop(audio_api.VoiceId { id: active_voice })
-			active_voice = 0u32
-		}
-		if uploaded_clip != 0u32 {
-			audio_api.Audio.unload_clip(uploaded_clip)
-			uploaded_clip = 0u32
-		}
-		if aws.selected_item < aws.items.len() {
-			let it = aws.items[aws.selected_item]
-			if it.category == studio.ASSET_CAT_AUDIO && it.ref_idx is .Some(ridx) && ridx < aws.audio_clips.len() {
-				let ac = aws.audio_clips[ridx]
-				let ch = if ac.clip.channels > 0u16 { ac.clip.channels.to_u64() } else { 1u64 }
-				let clip_frames = ac.clip.samples.len() / ch
-				if clip_frames > 0u64 && ac.clip.sample_rate > 0u32 {
-					uploaded_clip = audio_api.Audio.upload_clip(ac.clip.samples.view_of(), ac.clip.sample_rate, ac.clip.channels)
-					let clamped = if std.f32.is_finite(aws.audio_playhead) {
-						std.f32.clamp(aws.audio_playhead, 0.0f32, 1.0f32)
-					} else {
-						0.0f32
-					}
-					if aws.audio_looping {
-						active_voice = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
-							clip_id: uploaded_clip,
-							gain: 0.7f32,
-							looping: true,
-						})
-						let start_frame = std.f32.round(clamped * clip_frames.to_f32()).to_u64()
-						if active_voice != 0u32 && start_frame > 0u64 {
-							audio_api.Audio.seek_voice(active_voice, start_frame % clip_frames)
-						}
-					} else {
-						let clip_dur = clip_frames.to_f32() / ac.clip.sample_rate.to_f32()
-						active_voice = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
-							clip_id: uploaded_clip,
-							gain: 0.7f32,
-							looping: false,
-							start_sec: clamped * clip_dur,
-						})
-					}
-				}
-			}
-		}
-		aws.audio_needs_trigger = false
-	}
+	reselect_asset(mut st.assets_ws, old_name, old_path)
 }
 
 @derive(std.Json)
@@ -789,6 +465,7 @@ priv fn sync_animation_media(mut aw: studio.AnimWorkspaceState, entry: assets.Me
 }
 
 priv fn clear_live_animation(mut aw: studio.AnimWorkspaceState) {
+	if aw.live_version == 0u64 { return () }
 	aw.live_version = 0u64
 	for i in 0..aw.sources.len() {
 		if !aw.sources[i].live { continue }
@@ -800,13 +477,8 @@ priv fn clear_live_animation(mut aw: studio.AnimWorkspaceState) {
 		}
 		if aw.live {
 			studio.unload_anim_source(mut aw)
-		} else if aw.active_set == last {
-			aw.active_set = i
-		}
+		} else if aw.active_set == last { aw.active_set = i }
 		break
-	}
-	if aw.live {
-		studio.unload_anim_source(mut aw)
 	}
 }
 
@@ -836,11 +508,10 @@ priv fn animation_rpc(aw: studio.AnimWorkspaceState, msg: studio.Msg) -> Option<
 		.AnimScrubStart { .. } => "scrub",
 		.AnimScrub { .. } => "scrub",
 		.AnimResetTime => "scrub",
-		.PluginWidgetChanged { plugin_id, widget_id, .. } => {
-			if plugin_id != "studio.animation" { return .None }
-			if widget_id == "source" { if aw.pose.is_empty() { "set_clip" } else { "set_pose" } }
-			else { widget_id.clone() }
-		}
+		.AnimSetShading { .. } => "set_shading",
+		.AnimSetOverlay { .. } => "set_overlay",
+		.AnimSetPose { .. } => "set_pose",
+		.AnimSelectSource { .. } => if aw.pose.is_empty() { "set_clip" } else { "set_pose" },
 		_ => return .None,
 	}
 	let params = if id == "set_pose" {
@@ -863,17 +534,12 @@ priv fn animation_rpc(aw: studio.AnimWorkspaceState, msg: studio.Msg) -> Option<
 }
 
 priv fn decode_picture(format: str, width: u32, height: u32, data_b64: str) -> Option<assets.TextureData> needs { platform_native.WindowShim } {
-	if format == "rgba" {
-		let .Some(expected) = agent.checked_rgba_bytes(width, height) else { return .None }
-		let raw = try { std.enc.base64_decode_vec(data_b64, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => return .None }
-		if raw.len() < expected { return .None }
-		return .Some(assets.TextureData { width: width, height: height, rgba: move raw })
-	}
-	if format == "png" {
-		let raw = try { std.enc.base64_decode_vec(data_b64, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => return .None }
-		return platform_native.decode_image_rgba8(raw.view_of())
-	}
-	.None
+	let raw = try { std.enc.base64_decode_vec(data_b64, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => return .None }
+	if format == "png" { return platform_native.decode_image_rgba8(raw.view_of()) }
+	if format != "rgba" { return .None }
+	let .Some(need) = agent.checked_rgba_bytes(width, height) else { return .None }
+	if raw.len() < need { return .None }
+	.Some(assets.TextureData { width: width, height: height, rgba: move raw })
 }
 
 priv fn show_pictures(mut st: studio.State, mut win: ui.Window) -> bool needs { ui.WindowHost, platform_native.WindowShim } {
@@ -885,12 +551,16 @@ priv fn show_pictures(mut st: studio.State, mut win: ui.Window) -> bool needs { 
 			st.viewport_image = ui.ImageId.none()
 		}
 		st.viewport_label = ""
+		st.viewport_w = 0u32
+		st.viewport_h = 0u32
 		if had_picture { any = true }
 	}
 	if std.mem.take(mut st.new_picture) is .Some(p) {
 		if decode_picture(p.format, p.width, p.height, p.data_b64) is .Some(td) {
 			st.viewport_image = win.replace_image(st.viewport_image, td.rgba.view_of(), td.width.to_u64(), td.height.to_u64())
-			st.viewport_label = if p.seq > 0u64 { "Picture ${p.seq}, ${td.width}x${td.height}" } else { "Static frame ${td.width}x${td.height}" }
+			st.viewport_label = "${td.width}x${td.height}"
+			st.viewport_w = td.width
+			st.viewport_h = td.height
 			any = true
 		}
 	}
@@ -930,18 +600,19 @@ priv fn select_first(mut s: studio.Session, mut st: studio.State) {
 	}
 }
 
+/// Returns the workspace and, for `plugin:<id>`, the plugin id.
 priv fn parse_ws_arg(arg: str) -> Option<(u32, str)> {
 	if arg.starts_with("plugin:") {
-		let id = arg[7u64..arg.len()].trim()
-		if id.is_empty() { return .None }
-		return .Some((studio.WS_PLUGIN, id.clone()))
+		if arg.len() == 7u64 { return .None }
+		return .Some((studio.WS_PLUGIN, arg[7u64..arg.len()].clone()))
 	}
 	let .Some(ws) = studio.parse_workspace_name(arg) else { return .None }
 	.Some((ws, ""))
 }
 
-priv fn has_plugin_workspace(st: studio.State, id: str) -> bool {
-	studio.workspace_contributions(st).any({ c => c.id == id })
+priv fn open_error_text(port: u16, kind: std.sys.IoKind) -> str {
+	if kind == (std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) { "No server at 127.0.0.1:${port}." }
+	else { "Could not connect to 127.0.0.1:${port}." }
 }
 
 priv fn parent_dir_of(path: str) -> Option<str> {
@@ -969,49 +640,25 @@ priv fn render_native_ui_png(mut st: studio.State, mut cache: render.GpuCache, o
 		std.sys.Stdio.eprintln("error: ${err}")
 		return false
 	}
-	let sh = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Scale1x })
+	let sh = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x })
 	defer sh.close()
-	if !sh.is_open() {
-		std.sys.Stdio.eprintln("error: could not open headless window for ${out_path}")
-		return false
-	}
+	if !sh.is_open() { return false }
 	let _ = show_pictures(mut st, mut sh)
 	sync_workspace_gpu_previews(mut st, mut sh, mut cache)?
 	let sc = ui.Scene.open<studio.Msg>(1024, studio.VIEW_W, studio.VIEW_H)
 	let kind = sc.step_host_text_with(st, mut sh, sh.host_text(), studio.draw)
 	let _ = sh.flush_offscreen(sc.slab.v.decl.bytes.view_of(), kind, false)
-	let wrote = sh.screenshot(out_path)
-	if !wrote {
-		std.sys.Stdio.eprintln("error: failed to write screenshot ${out_path}")
-	}
-	wrote
+	sh.screenshot(out_path)
 }
 
-priv const CLI_USAGE: str = "Usage:\n  studio demo [out.png] [--workspace <name>] [--assets-dir <dir>]\n  studio attach [port] [--viewport <png>] [--out <png>] [--2d] [--workspace <name>] [--assets-dir <dir>]\n\nOptions:\n  -h, --help            Show this help message\n  --workspace <name>    scene, animation, models, textures, assets, or plugin:<id>\n  --assets-dir <dir>    Scan an additional directory for local assets\n  --viewport <png>      Initial viewport image for attach mode\n  --out <png>           Render one headless frame to a PNG instead of opening a window\n  --2d                  Use 2D gizmo mode in attach mode\n"
+priv const CLI_USAGE: str = "Usage:\n  studio demo [out.png] [--workspace <name>] [--assets-dir <dir>]\n  studio attach [port] [--out <png>] [--2d] [--workspace <name>] [--assets-dir <dir>]\n\nOptions:\n  -h, --help            Show this help message\n  --workspace <name>    scene, animation, models, textures, assets, or plugin:<id>\n  --assets-dir <dir>    Scan an additional directory for local assets\n  --out <png>           Render one headless frame to a PNG instead of opening a window\n  --2d                  Use 2D gizmo mode in attach mode\n"
 
 @derive(std.Eq, std.Show)
 priv enum CliAction {
 	Help
 	Error { message: str }
 	Demo { out_path: str, ws_id: u32, plugin_ws_id: str, assets_dir: str }
-	Attach { port: u16, vp_path: str, out_path: str, is_3d: bool, ws_id: u32, plugin_ws_id: str, assets_dir: str }
-}
-
-priv fn parse_attach_port(raw: str) -> Option<u16> {
-	let t = raw.trim()
-	if t.is_empty() { return .None }
-	for i in 0u64..t.len() {
-		let b = t.byte(i)
-		if b < 48u8 || b > 57u8 { return .None }
-	}
-	let v = try {
-		std.num.parse_u64(t)?
-	} catch {
-		std.Malformed => return .None,
-		std.Overflow => return .None,
-	}
-	if v < 1u64 || v > 65535u64 { return .None }
-	.Some(v.to_u16())
+	Attach { port: u16, out_path: str, is_3d: bool, ws_id: u32, plugin_ws_id: str, assets_dir: str }
 }
 
 priv fn parse_cli(args: Vec<str>) -> CliAction {
@@ -1034,16 +681,20 @@ priv fn parse_cli(args: Vec<str>) -> CliAction {
 		return CliAction.Error { message: "Unknown flag: ${cmd}" }
 	}
 	if cmd == "attach" {
-		let port: u16 = 7777u16
+		let port_u64: u64 = 7777u64
 		let i: u64 = 1u64
 		if args.len() > 1u64 && !args[1].starts_with("-") {
-			let .Some(p) = parse_attach_port(args[1]) else {
+			port_u64 = try {
+				std.num.parse_u64(args[1])?
+			} catch {
+				std.Malformed => return CliAction.Error { message: "Invalid port: ${args[1]}" }
+				std.Overflow => return CliAction.Error { message: "Invalid port: ${args[1]}" }
+			}
+			if port_u64 < 1u64 || port_u64 > 65535u64 {
 				return CliAction.Error { message: "Invalid port: ${args[1]}" }
 			}
-			port = p
 			i = 2u64
 		}
-		let vp_path = ""
 		let out_path = ""
 		let is_3d = true
 		let ws_id: u32 = studio.WS_SCENE
@@ -1051,19 +702,13 @@ priv fn parse_cli(args: Vec<str>) -> CliAction {
 		let assets_dir = ""
 		while i < args.len() {
 			let a = args[i]
-			if a == "--viewport" {
-				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --viewport" } }
-				vp_path = args[i + 1u64].clone()
-				i += 2u64
-			} else if a == "--out" {
+			if a == "--out" {
 				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --out" } }
 				out_path = args[i + 1u64].clone()
 				i += 2u64
 			} else if a == "--workspace" {
 				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --workspace" } }
-				let .Some((wid, pid)) = parse_ws_arg(args[i + 1u64]) else {
-					return CliAction.Error { message: "Unknown workspace: ${args[i + 1u64]}" }
-				}
+				let .Some((wid, pid)) = parse_ws_arg(args[i + 1u64]) else { return CliAction.Error { message: "Unknown workspace: ${args[i + 1u64]}" } }
 				ws_id = wid
 				plugin_ws_id = pid
 				i += 2u64
@@ -1081,8 +726,7 @@ priv fn parse_cli(args: Vec<str>) -> CliAction {
 			}
 		}
 		return CliAction.Attach {
-			port: port,
-			vp_path: vp_path,
+			port: port_u64.to_u16(),
 			out_path: out_path,
 			is_3d: is_3d,
 			ws_id: ws_id,
@@ -1097,14 +741,13 @@ priv fn parse_cli(args: Vec<str>) -> CliAction {
 	let ws_id: u32 = studio.WS_SCENE
 	let plugin_ws_id = ""
 	let assets_dir = ""
+	let has_out_path = false
 	let ai: u64 = 1u64
 	while ai < args.len() {
 		let a = args[ai]
 		if a == "--workspace" {
 			if ai + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --workspace" } }
-			let .Some((wid, pid)) = parse_ws_arg(args[ai + 1u64]) else {
-				return CliAction.Error { message: "Unknown workspace: ${args[ai + 1u64]}" }
-			}
+			let .Some((wid, pid)) = parse_ws_arg(args[ai + 1u64]) else { return CliAction.Error { message: "Unknown workspace: ${args[ai + 1u64]}" } }
 			ws_id = wid
 			plugin_ws_id = pid
 			ai += 2u64
@@ -1114,8 +757,11 @@ priv fn parse_cli(args: Vec<str>) -> CliAction {
 			ai += 2u64
 		} else if a.starts_with("--") || a.starts_with("-") {
 			return CliAction.Error { message: "Unknown flag: ${a}" }
+		} else if has_out_path {
+			return CliAction.Error { message: "Unexpected argument: ${a}" }
 		} else {
 			out_path = a.clone()
+			has_out_path = true
 			ai += 1u64
 		}
 	}
@@ -1139,22 +785,22 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									std.sys.Stdio.eprintln("${message}\n${CLI_USAGE}")
 									return 2u8
 								}
-								.Attach { port, vp_path, out_path, is_3d, ws_id, plugin_ws_id, assets_dir } => {
-								let s = studio.Session.open(port)?
+								.Attach { port, out_path, is_3d, ws_id, plugin_ws_id, assets_dir } => {
+								let s = try { studio.Session.open(port)? } catch {
+									std.sys.IoError { kind, .. } => {
+										std.sys.Stdio.eprintln(open_error_text(port, kind))
+										return 1u8
+									}
+								}
 								defer s.close()
 
 								let st = studio.State.new("127.0.0.1:${port}", "Bloody game")
 								st.active_workspace = ws_id
 								st.active_plugin_ws = plugin_ws_id
 								st.assets_dir = assets_dir
+								st.assets_ws = studio.AssetsWorkspaceState.empty()
 								st.gizmo.is_3d = is_3d
 								scan_assets_dir(mut st)
-								if !vp_path.is_empty() {
-									if platform_native.load_image_file(vp_path) is .Some(td) {
-										st.new_picture = .Some(agent.ViewportFrameResult { has_frame: true, format: "rgba", width: td.width, height: td.height, data_b64: std.enc.base64_str(td.rgba, std.enc.Base64.Standard) })
-									}
-								}
-
 								let dev = gpu_native.device_init(false)?
 								defer gpu_native.device_shutdown(dev)
 
@@ -1173,9 +819,11 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 											let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
 											let ev_buf = std.buf.filled<ui.engine.HostEvent>(32u64, empty_ev)
 											let clock = std.time.Timer.start()
+											let last_ns = clock.elapsed_ns()
 											while !sc.quit {
 												sync_workspace_gpu_previews(mut st, mut win, mut cache)?
 												let kind = sc.step_host_text_with(st, mut win, win.host_text(), studio.draw)
+												let was_typing = std.mem.replace(mut st.is_typing, studio.is_typing(sc))
 												if !(kind is ui.engine.FrameKind.Idle) || win.has_pending_submit() || win.needs_active_disarm(sc.wants_frame()) {
 													let _ = win.present(mut sc, kind, sc.wants_frame())
 												}
@@ -1187,6 +835,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 													})
 												}
 												if !alive { break }
+												st.is_typing = studio.is_typing(sc)
 												let queued = std.mem.take(mut st.pending_msgs)
 												for msg in queued {
 													s.handle(mut st, msg.clone())
@@ -1195,9 +844,39 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 												if st.assets_ws.rescan_requested {
 													scan_assets_dir(mut st)
 												}
-												sync_asset_audio(mut st.assets_ws, mut active_voice, mut uploaded_clip)
-												let was_typing = std.mem.replace(mut st.is_typing, studio.is_typing(sc))
-												let is_moving = studio.step_workspaces_tick(mut st, 0.016f32)
+												if st.assets_ws.audio_needs_stop {
+													if active_voice != 0u32 {
+														audio_api.Audio.stop(audio_api.VoiceId { id: active_voice })
+														active_voice = 0u32
+													}
+													st.assets_ws.audio_needs_stop = false
+												}
+												if st.assets_ws.audio_needs_trigger {
+													if active_voice != 0u32 {
+														audio_api.Audio.stop(audio_api.VoiceId { id: active_voice })
+														active_voice = 0u32
+													}
+													if uploaded_clip != 0u32 {
+														audio_api.Audio.unload_clip(uploaded_clip)
+														uploaded_clip = 0u32
+													}
+													if st.assets_ws.audio_playing && playable_clip(st.assets_ws) is .Some(idx) {
+														let clip = st.assets_ws.audio_clips[idx].clip
+														uploaded_clip = audio_api.Audio.upload_clip(clip.samples.view_of(), clip.sample_rate, clip.channels)
+														active_voice = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+															clip_id: uploaded_clip,
+															gain: 0.7f32,
+															looping: st.assets_ws.audio_looping,
+														})
+														let frames = clip.samples.len() / clip.channels.to_u64()
+														let start = (st.assets_ws.audio_playhead * frames.to_f32()).to_u64()
+														if active_voice != 0u32 && start > 0u64 { audio_api.Audio.seek_voice(active_voice, start) }
+													}
+													st.assets_ws.audio_needs_trigger = false
+												}
+												let now_ns = clock.elapsed_ns()
+												let is_moving = studio.step_workspaces_tick(mut st, (now_ns - last_ns).to_f32() / 1000000000.0f32)
+												last_ns = now_ns
 												let has_news = s.step(mut st, clock.elapsed_ms())
 												let has_pictures = show_pictures(mut st, mut win)
 												if !queued.is_empty() || had_plugin_events || st.is_typing != was_typing || is_moving || has_news || has_pictures { sc.invalidate() }
@@ -1213,10 +892,6 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								if !is_loaded || !load_all(mut s, mut st, || {}) {
 									std.sys.Stdio.write_out("Studio could not load everything from 127.0.0.1:${port}.\n")?
 									return 1u8
-								}
-								if ws_id == studio.WS_PLUGIN && !has_plugin_workspace(st, st.active_plugin_ws) {
-									std.sys.Stdio.eprintln("error: unknown plugin workspace 'plugin:${st.active_plugin_ws}'")
-									return 2u8
 								}
 								let ok = provide { gpu_native.Gpu.Native(dev) } {
 									let cache = render.GpuCache.init()?
@@ -1305,7 +980,6 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 
 							let dev = gpu_native.device_init(false)?
 							defer gpu_native.device_shutdown(dev)
-							let unknown_plugin = false
 							let ok = provide { gpu_native.Gpu.Native(dev) } {
 								let cache = render.GpuCache.init()?
 								defer render.GpuCache.destroy(move cache)
@@ -1317,17 +991,9 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								defer s.close()
 								let is_loaded = load_all(mut s, mut st) { let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} } }
 								select_first(mut s, mut st)
-								let ready = is_loaded && load_all(mut s, mut st) { let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} } }
-								if ready && ws_id == studio.WS_PLUGIN && !has_plugin_workspace(st, st.active_plugin_ws) {
-									unknown_plugin = true
-									false
-								} else {
-									ready && render_native_ui_png(mut st, mut cache, out_path)?
-								}
-							}
-							if unknown_plugin {
-								std.sys.Stdio.eprintln("error: unknown plugin workspace 'plugin:${st.active_plugin_ws}'")
-								return 2u8
+								is_loaded
+									&& load_all(mut s, mut st) { let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} } }
+									&& render_native_ui_png(mut st, mut cache, out_path)?
 							}
 							let errs = gpu_native.device_error_count(dev)
 							let ws_disp = if ws_id == studio.WS_PLUGIN && !st.active_plugin_ws.is_empty() {
@@ -1346,66 +1012,6 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 		}
 	}
 }
-test "glTF clip duration sets the scrub range for a short clip" {
-	let ga = assets.GltfAnimation {
-		samplers: [assets.GltfAnimSampler { input_times: [0.0f32, 0.25f32] }],
-		channels: [assets.GltfAnimChannel { sampler: 0u32, target_node: .Some(0u32) }],
-	}
-	let duration = gltf_clip_duration(ga, 1u64)
-	assert(duration == 0.25f32)
-	let st = studio.State.new("127.0.0.1:7777", "Scrub")
-	st.anim_ws.clips = [anim.AnimClip { name: "Short", duration: duration, looping: true, tracks: [], events: [] }]
-	assert(studio.handle_workspace_msg(mut st, studio.Msg.AnimSelectClip { idx: 0u64 }))
-	assert(studio.handle_workspace_msg(mut st, studio.Msg.AnimScrubStart { frac: 0.5f32 }))
-	assert(st.anim_ws.playhead_sec == 0.125f32)
-}
-
-test "glTF clip duration uses the latest referenced end time without rebasing" {
-	let ga = assets.GltfAnimation {
-		samplers: [
-			assets.GltfAnimSampler { input_times: [0.0f32, 2.0f32] },
-			assets.GltfAnimSampler { input_times: [0.0f32, 0.25f32] },
-		],
-		channels: [assets.GltfAnimChannel { sampler: 1u32, target_node: .Some(0u32) }],
-	}
-	assert(gltf_clip_duration(ga, 2u64) == 0.25f32)
-	ga.samplers[1].input_times = [0.25f32, 0.75f32]
-	assert(gltf_clip_duration(ga, 2u64) == 0.75f32)
-	ga.samplers.push(assets.GltfAnimSampler { input_times: [0.5f32, 1.5f32] })
-	ga.channels.push(assets.GltfAnimChannel { sampler: 2u32, target_node: .Some(1u32) })
-	ga.channels.push(assets.GltfAnimChannel { sampler: 1u32, target_node: .Some(1u32), target_path: .Scale })
-	assert(gltf_clip_duration(ga, 2u64) == 1.5f32)
-}
-
-test "glTF clip duration preserves a single timestamp including zero" {
-	let ga = assets.GltfAnimation {
-		samplers: [assets.GltfAnimSampler { input_times: [0.0f32] }],
-		channels: [assets.GltfAnimChannel { sampler: 0u32, target_node: .Some(0u32) }],
-	}
-	assert(gltf_clip_duration(ga, 1u64) == 0.0f32)
-	ga.samplers[0].input_times = [0.375f32]
-	assert(gltf_clip_duration(ga, 1u64) == 0.375f32)
-}
-
-test "glTF clip duration falls back only when no channel has a usable end time" {
-	let ga = assets.GltfAnimation {}
-	assert(gltf_clip_duration(ga, 2u64) == 1.0f32)
-	ga.samplers = [assets.GltfAnimSampler { input_times: [2.0f32] }, assets.GltfAnimSampler {}]
-	ga.channels = [
-		assets.GltfAnimChannel { sampler: 0u32 },
-		assets.GltfAnimChannel { sampler: 0u32, target_node: .Some(2u32) },
-		assets.GltfAnimChannel { sampler: 2u32, target_node: .Some(0u32) },
-		assets.GltfAnimChannel { sampler: 1u32, target_node: .Some(1u32) },
-	]
-	assert(gltf_clip_duration(ga, 2u64) == 1.0f32)
-	let invalid: Vec<f32> = [-1.0f32, std.f32.from_bits(0x7f800000u32), std.f32.from_bits(0x7fc00000u32)]
-	for i in 0u64..invalid.len() {
-		ga.samplers[1].input_times = [invalid[i]]
-		assert(gltf_clip_duration(ga, 2u64) == 1.0f32)
-	}
-	ga.samplers[1].input_times = [0.5f32]
-	assert(gltf_clip_duration(ga, 2u64) == 0.5f32)
-}
 
 test "parse_cli handles help, valid demo/attach args, and rejects unknown flags" {
 	assert(parse_cli(["-h"]) == CliAction.Help)
@@ -1418,6 +1024,12 @@ test "parse_cli handles help, valid demo/attach args, and rejects unknown flags"
 	assert(parse_cli(["attach", "--bogus"]) is CliAction.Error { .. })
 	assert(parse_cli(["demo", "--workspace"]) is CliAction.Error { .. })
 	assert(parse_cli(["attach", "notaport"]) is CliAction.Error { .. })
+	for cmd in ["demo", "attach"] {
+		assert(parse_cli([cmd.clone(), "--workspace", "bogus"]) == CliAction.Error { message: "Unknown workspace: bogus" })
+		assert(parse_cli([cmd.clone(), "--workspace", "plugin:"]) == CliAction.Error { message: "Unknown workspace: plugin:" })
+	}
+	assert(parse_cli(["demo", "a.png", "b.png"]) == CliAction.Error { message: "Unexpected argument: b.png" })
+	assert(parse_cli(["attach", "--viewport", "a.png"]) == CliAction.Error { message: "Unknown flag: --viewport" })
 	assert(parse_cli([]) == CliAction.Demo {
 		out_path: "/tmp/bloody-proofs/studio_native_ui_pbr.png",
 		ws_id: studio.WS_SCENE,
@@ -1432,7 +1044,6 @@ test "parse_cli handles help, valid demo/attach args, and rejects unknown flags"
 	})
 	assert(parse_cli(["attach", "8080", "--2d", "--out", "cap.png", "--workspace", "plugin:nav"]) == CliAction.Attach {
 		port: 8080u16,
-		vp_path: "",
 		out_path: "cap.png",
 		is_3d: false,
 		ws_id: studio.WS_PLUGIN,
@@ -1441,23 +1052,12 @@ test "parse_cli handles help, valid demo/attach args, and rejects unknown flags"
 	})
 	assert(parse_cli(["attach", "--out", "cap.png"]) == CliAction.Attach {
 		port: 7777u16,
-		vp_path: "",
 		out_path: "cap.png",
 		is_3d: true,
 		ws_id: studio.WS_SCENE,
 		plugin_ws_id: "",
 		assets_dir: "",
 	})
-}
-
-test "parse_attach_port rejects invalid and out-of-range ports" {
-	assert(parse_attach_port("1") == .Some(1u16))
-	assert(parse_attach_port("7777") == .Some(7777u16))
-	assert(parse_attach_port("65535") == .Some(65535u16))
-	for bad in ["0", "65536", "70000", "abc", "-1", "", "7777x", "999999999999999999999"] {
-		assert(parse_attach_port(bad).is_none())
-		assert(parse_cli(["attach", bad.clone()]) is CliAction.Error { .. })
-	}
 }
 
 test "attached animation uses the served rig and sends playback, pose, shading and overlay commands" {
@@ -1484,13 +1084,13 @@ test "attached animation uses the served rig and sends playback, pose, shading a
 	assert(st.anim_ws.overlay == "axes" && st.anim_ws.shading == "bone_weights")
 	let messages: Vec<studio.Msg> = [
 		.AnimTogglePlay, .AnimScrubStart { frac: 0.25f32 }, .AnimSelectBone { idx: 1u64 },
-		.PluginWidgetChanged { plugin_id: "studio.animation", widget_id: "set_overlay", value_json: "\"skeleton\"" },
-		.PluginWidgetChanged { plugin_id: "studio.animation", widget_id: "set_pose", value_json: "\"neutral\"" },
+		.AnimSetShading { shading: "clay" }, .AnimSetOverlay { overlay: "skeleton" }, .AnimSetPose { pose: "neutral" },
 	]
-	let commands: Vec<str> = ["set_clip", "scrub", "set_shading", "set_overlay", "set_pose"]
+	let commands: Vec<str> = ["set_clip", "scrub", "set_shading", "set_shading", "set_overlay", "set_pose"]
 	let expected: Vec<str> = [
 		"{\"clip\":\"Slide\",\"time\":0.25,\"playing\":false,\"speed\":0.5}",
 		"{\"time\":0.125}", "{\"mode\":\"bone_weights\",\"bone\":\"Base\"}",
+		"{\"mode\":\"clay\",\"bone\":\"Base\"}",
 		"{\"skeleton\":true,\"axes\":false}", "{\"pose\":\"neutral\"}",
 	]
 	for i in 0..messages.len() {
@@ -1506,371 +1106,87 @@ test "attached animation uses the served rig and sends playback, pose, shading a
 	assert(animation_rpc(st.anim_ws, .AnimTogglePlay).is_none())
 }
 
-test "scan_assets_dir replaces disk entries on rescan and merge_remote_media_catalog keeps distinct paths" {
-	provide { std.sys.MemFs, platform_native.WindowShim } {
-		std.sys.Fs.make_dir_all("/scan")?
-		let glb = assets.encode_glb_scene(assets.reordered_skin_fixture())
-		std.sys.Fs.write("/scan/one.glb", glb)?
-		std.sys.Fs.write("/scan/v.mp4", std.bytes.of_str("video"))?
-		std.sys.Fs.write("/scan/s.wgsl", std.bytes.of_str("// shader"))?
+priv fn triangle_primitive() -> assets.GltfPrimitive {
+	let points: Vec<(f32, f32)> = [(0.0f32, 0.0f32), (1.0f32, 0.0f32), (0.0f32, 1.0f32)]
+	let vertices = [assets.Vertex3D { px: p.0, py: p.1, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 0.0f32, v: 0.0f32 } for p in points]
+	assets.GltfPrimitive { mesh: assets.MeshData { vertices: vertices, indices: [0u32, 1u32, 2u32] } }
+}
 
+test "a model import joins all primitives and places them with their nodes" {
+	let sc = assets.GltfSceneData {}
+	sc.meshes = [assets.GltfMesh { primitives: [triangle_primitive(), triangle_primitive()] }]
+	sc.nodes = [
+		assets.GltfNode { children: [1u32], translation: spatial.Vec3 { x: 10.0f32 } },
+		assets.GltfNode { parent: 0i32, mesh: .Some(0u32), translation: spatial.Vec3 { y: 5.0f32 } },
+		assets.GltfNode { mesh: .Some(0u32), scale: spatial.Vec3 { x: -1.0f32, y: 1.0f32, z: 1.0f32 } },
+	]
+	let (mesh, prim_n, _) = merge_gltf_meshes(sc)
+	assert(prim_n == 4u32 && mesh.vertices.len() == 12u64 && mesh.indices.len() == 12u64)
+	assert(mesh.vertices[0].px == 10.0f32 && mesh.vertices[0].py == 5.0f32)
+	assert(mesh.indices[3] == 3u32 && mesh.indices[5] == 5u32)
+	assert(mesh.vertices[7].px == -1.0f32 && mesh.vertices[7].nz == 1.0f32)
+	assert(mesh.indices[6] == 6u32 && mesh.indices[7] == 8u32 && mesh.indices[8] == 7u32)
+}
+
+test "a second scan of the assets folder adds nothing twice and reports broken files" {
+	provide { std.sys.MemFs, platform_native.WindowShim } {
+		std.sys.Fs.make_dir_all("/art/sub")?
+		std.sys.Fs.write("/art/rig.glb", assets.encode_glb_scene(assets.reordered_skin_fixture()))?
+		std.sys.Fs.write("/art/broken.glb", [1u8, 2u8, 3u8])?
+		std.sys.Fs.write("/art/clip.mp4", Vec.zeroed_u8(2048u64))?
+		std.sys.Fs.write("/art/sub/text.ttf", Vec.zeroed_u8(10u64))?
+		std.sys.Fs.write("/art/tone.wav", assets.encode_wav_pcm16(assets.AudioClipData { sample_rate: 8000u32, channels: 1u16, samples: [0.5f32 for _ in 0..800u64] }))?
 		let st = studio.State.new("local", "Scan")
-		st.assets_dir = "/scan"
-		let base_items = st.assets_ws.items.len()
-		let base_models = st.model_ws.models.len()
-		let base_anims = st.anim_ws.sources.len()
-		let base_videos = st.assets_ws.video_seqs.len()
-
+		st.assets_dir = "/art"
+		let clip_n = st.assets_ws.audio_clips.len()
 		scan_assets_dir(mut st)
-		let c1_items = st.assets_ws.items.len()
-		assert(c1_items == base_items + 4u64)
-		assert(st.model_ws.models.len() == base_models + 1u64)
-		assert(st.anim_ws.sources.len() == base_anims + 1u64)
-		assert(st.assets_ws.video_seqs.len() == base_videos + 1u64)
+		assert(st.notices == ["Could not read broken.glb."])
+		let found: Vec<(str, u32, str, bool)> = []
+		for it in st.assets_ws.items { if it.status == "disk" { found.push((it.name.clone(), it.category, it.metrics.clone(), it.ref_idx == NO_ASSET_REF)) } }
+		assert(found.len() == 5u64)
+		assert(found.contains(("clip.mp4", studio.ASSET_CAT_VIDEO, "2.0 KB", true)))
+		assert(found.contains(("text.ttf", studio.ASSET_CAT_FONTS, "10 B", true)))
+		assert(st.assets_ws.video_seqs.len() == 2u64 && st.assets_ws.audio_clips.len() == clip_n + 1u64)
+		assert(st.anim_ws.sources.len() == 2u64 && st.anim_ws.active_set == 1u64)
 
-		st.assets_ws.rescan_requested = true
-		scan_assets_dir(mut st)
-		assert(st.assets_ws.items.len() == c1_items)
-		assert(st.model_ws.models.len() == base_models + 1u64)
-		assert(st.anim_ws.sources.len() == base_anims + 1u64)
-		assert(st.assets_ws.video_seqs.len() == base_videos + 1u64)
-
-		std.sys.Fs.remove("/scan/v.mp4")?
-		st.assets_ws.rescan_requested = true
-		scan_assets_dir(mut st)
-		assert(st.assets_ws.items.len() == c1_items - 1u64)
-		assert(st.assets_ws.video_seqs.len() == base_videos)
-		assert(!st.assets_ws.items.any({ it => it.name == "v.mp4" }))
-
-		merge_remote_media_catalog(mut st, assets.MediaCatalog {
-			entries: [
-				assets.MediaAssetEntry { id: "a1", name: "albedo.png", path: "crate/albedo.png", kind: .Texture, format: "PNG" },
-				assets.MediaAssetEntry { id: "a2", name: "albedo.png", path: "wall/albedo.png", kind: .Texture, format: "PNG" },
-				assets.MediaAssetEntry { id: "a3", name: "albedo.png", path: "floor/albedo.png", kind: .Texture, format: "PNG" },
-				assets.MediaAssetEntry { id: "a4", name: "albedo.png", path: "crate/albedo.png", kind: .Texture, format: "PNG" },
-				assets.MediaAssetEntry { id: "m", name: "hero.glb", path: "models/hero.glb", kind: .Model, format: "GLB" },
-				assets.MediaAssetEntry { id: "a", name: "Run", path: "models/hero.glb", kind: .Animation, format: "GLB" },
-				assets.MediaAssetEntry { id: "a_walk", name: "Walk", path: "models/hero.glb", kind: .Animation, format: "GLB" },
-				assets.MediaAssetEntry { id: "sfx:jump", name: "jump", path: "", kind: .Audio, format: "WAV" },
-				assets.MediaAssetEntry { id: "clip:jump", name: "jump", path: "", kind: .Animation, format: "ANIM" },
-			],
-		})
-		assert(st.assets_ws.items.count({ it => it.name == "albedo.png" }) == 3u64)
-		assert(st.assets_ws.items.any({ it => it.path == "models/hero.glb" && it.category == studio.ASSET_CAT_MODELS && it.name == "hero.glb" }))
-		assert(st.assets_ws.items.any({ it => it.path == "models/hero.glb" && it.category == studio.ASSET_CAT_ANIMATIONS && it.name == "Run" }))
-		assert(st.assets_ws.items.any({ it => it.path == "models/hero.glb" && it.category == studio.ASSET_CAT_ANIMATIONS && it.name == "Walk" }))
-		assert(st.assets_ws.items.any({ it => it.path.is_empty() && it.name == "jump" && it.category == studio.ASSET_CAT_AUDIO }))
-		assert(st.assets_ws.items.any({ it => it.path.is_empty() && it.name == "jump" && it.category == studio.ASSET_CAT_ANIMATIONS }))
+		st.model_ws.selected_idx = st.model_ws.models.len() - 1u64
+		let tone = st.assets_ws.items.find_index({ it => it.name == "tone.wav" }) ?? 0u64
+		assert(tone > 0u64 && studio.handle_workspace_msg(mut st, .AssetsSelectItem { idx: tone }))
+		let before = (st.assets_ws.items.len(), st.model_ws.models.len(), st.tex_ws.textures.len())
+		std.sys.Fs.remove("/art/clip.mp4")?
+		for _ in 0..3u64 {
+			assert(studio.handle_workspace_msg(mut st, .AssetsRescan))
+			scan_assets_dir(mut st)
+		}
+		assert(!st.assets_ws.rescan_requested)
+		assert((st.assets_ws.items.len() + 1u64, st.model_ws.models.len(), st.tex_ws.textures.len()) == before)
+		assert(st.assets_ws.audio_clips.len() == clip_n + 1u64 && st.anim_ws.sources.len() == 2u64 && st.anim_ws.assets.len() == 2u64)
+		assert(st.model_ws.models[st.model_ws.selected_idx].name == "rig.glb" && st.anim_ws.active_set == 1u64)
+		assert(st.assets_ws.items[st.assets_ws.selected_item].name == "tone.wav")
+		assert(playable_clip(st.assets_ws) == .Some(clip_n))
 	}
 }
 
-test "sync_animation_media rejects malformed clips, keeps local rig on updates, and clears missing live rigs" {
-	let st = studio.State.new("local", "AnimGuard")
-	let rig = anim.rig_from_gltf(assets.reordered_skin_fixture())
-
-	let bad_pos_clip = anim.AnimClip {
-		name: "BadPos",
-		duration: 1.0f32,
-		tracks: [anim.BoneTrack {
-			bone_index: 0u32,
-			translation: anim.Vec3Curve { times: [0.0f32, 1.0f32], values: [spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)] },
-		}],
-	}
-	let bad_rot_clip = anim.AnimClip {
-		name: "BadRot",
-		duration: 1.0f32,
-		tracks: [anim.BoneTrack {
-			bone_index: 0u32,
-			rotation: anim.QuatCurve { times: [0.0f32, 1.0f32], values: [] },
-		}],
-	}
-	let neg_dur_clip = anim.AnimClip { name: "Neg", duration: -0.5f32, tracks: [] }
-	for (ver, clip) in [(1u64, bad_pos_clip), (2u64, bad_rot_clip), (3u64, neg_dur_clip)] {
-		let bad_meta = AnimationMetadata {
-			names: rig.skeleton.names.clone(), parents: rig.skeleton.parents.clone(),
-			rest: rig.skeleton.rest_poses.clone(), clips: [clip.clone()],
-			poses: [], transforms: [],
-		}
-		let tr = AnimationTransport {
-			version: ver, playing: false, speed: 1.0f32, pose: "", clip: bad_meta.clips[0].name.clone(),
-			time: 0.0f32, shading: "pbr", debug_bone: "", overlay: "",
-		}
-		sync_animation_media(mut st.anim_ws, assets.MediaAssetEntry {
-			id: "modeler.animation", name: "Bad", tags: [std.json.encode(tr), std.json.encode(bad_meta)],
-		})
-		assert(!st.anim_ws.live && st.anim_ws.live_version == 0u64)
-	}
-
-	let good_meta = AnimationMetadata {
-		names: rig.skeleton.names.clone(), parents: rig.skeleton.parents.clone(),
-		rest: rig.skeleton.rest_poses.clone(), clips: rig.clips.clone(),
-		poses: ["neutral"], transforms: [rig.skeleton.rest_poses.clone()],
-	}
-	let tr1 = AnimationTransport {
-		version: 1u64, playing: true, speed: 1.0f32, pose: "", clip: "Slide",
-		time: 0.1f32, shading: "pbr", debug_bone: "", overlay: "",
-	}
-	let c = agent.StudioContribution {
-		id: "bloody.modeler", name: "3D Modeler",
-		media_entries: [assets.MediaAssetEntry {
-			id: "modeler.animation", name: "Live", tags: [std.json.encode(tr1), std.json.encode(good_meta)],
-		}],
-	}
-	sync_animation_contribution(mut st.anim_ws, c)
-	assert(st.anim_ws.live && st.anim_ws.active_set == 1u64)
-
-	studio.select_anim_source(mut st.anim_ws, 0u64, 0u64)
-	assert(!st.anim_ws.live && st.anim_ws.active_set == 0u64)
-	let tr2 = AnimationTransport { version: 2u64, ..tr1.clone() }
-	c.media_entries = [assets.MediaAssetEntry {
-		id: "modeler.animation", name: "Live", tags: [std.json.encode(tr2), std.json.encode(good_meta)],
-	}]
-	sync_animation_contribution(mut st.anim_ws, c)
-	assert(!st.anim_ws.live && st.anim_ws.active_set == 0u64 && st.anim_ws.live_version == 2u64)
-
-	studio.select_anim_source(mut st.anim_ws, 1u64, 0u64)
-	st.anim_ws.live_version = 0u64
-	c.media_entries = []
-	sync_animation_contribution(mut st.anim_ws, c)
-	assert(!st.anim_ws.live && st.anim_ws.skeleton.names.is_empty())
-}
-
-test "parse_cli rejects unknown workspaces and ensure_parent_dir creates missing output directories" {
-	assert(parse_cli(["demo", "--workspace", "bogus"]) is CliAction.Error { .. })
-	assert(parse_cli(["attach", "--workspace", "bogus"]) is CliAction.Error { .. })
-	assert(parse_cli(["demo", "--workspace", "plugin:"]) is CliAction.Error { .. })
-	let st = studio.State.new("local", "WsCheck")
-	st.contributions = studio.demo_contributions()
-	assert(!has_plugin_workspace(st, "nope"))
-	assert(has_plugin_workspace(st, "bloody.scripting"))
-
-	provide { std.sys.MemFs } {
-		assert(ensure_parent_dir("/missing/nested/proof.png").is_none())
-		assert(std.sys.Fs.exists("/missing/nested")?)
+test "the game's media catalog maps every kind and matches local files by path" {
+	assert(media_kind_to_asset_cat(.Shader) == studio.ASSET_CAT_SHADERS && media_kind_to_asset_cat(.Other) == studio.ASSET_CAT_OTHER)
+	let st = studio.State.new("local", "Catalog")
+	st.assets_ws = studio.AssetsWorkspaceState.empty()
+	assert(st.assets_ws.items.is_empty() && st.assets_ws.audio_clips.is_empty() && st.assets_ws.video_seqs.is_empty())
+	st.assets_ws.items.push(disk_item("hit.wav", "a/hit.wav", studio.ASSET_CAT_AUDIO, "", NO_ASSET_REF))
+	let cat = assets.MediaCatalog { entries: [
+		assets.MediaAssetEntry { id: "1", name: "hit.wav", path: "a/hit.wav", kind: .Audio },
+		assets.MediaAssetEntry { id: "2", name: "hit.wav", path: "b/hit.wav", kind: .Audio },
+		assets.MediaAssetEntry { id: "3", name: "hit.wav", kind: .Audio },
+		assets.MediaAssetEntry { id: "4", name: "sky", kind: .Shader },
+	] }
+	for _ in 0..2u64 {
+		merge_remote_media_catalog(mut st, cat)
+		assert([it.path.clone() for it in st.assets_ws.items] == ["a/hit.wav", "b/hit.wav", ""])
+		assert(st.assets_ws.items[2].category == studio.ASSET_CAT_SHADERS)
 	}
 }
 
-test "sync_asset_audio honors playhead seek, loop toggle, and stops removed remote audio" {
-	let sim_h = audio_api.sim_state_new()
-	defer audio_api.sim_state_drop(sim_h)
-	provide { audio_api.Audio.Sim(sim_h) } {
-		let st = studio.State.new("local", "AudioVoice")
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.SelectWorkspace { ws: studio.WS_ASSETS }))
-		let samples: Vec<f32> = Vec.with_capacity<f32>(1000u64)
-		for _ in 0u64..1000u64 { samples.push(0.5f32) }
-		let clip_idx = st.assets_ws.audio_clips.len()
-		st.assets_ws.audio_clips.push(studio.AudioAssetData {
-			name: "tone.wav",
-			clip: assets.AudioClipData { sample_rate: 1000u32, channels: 1u16, samples: samples },
-			peaks: [0.5f32],
-			duration_sec: 1.0f32,
-			peak_amp: 0.5f32,
-		})
-		let item_idx = st.assets_ws.items.len()
-		st.assets_ws.items.push(studio.AssetItem {
-			name: "tone.wav",
-			path: "audio/tone.wav",
-			category: studio.ASSET_CAT_AUDIO,
-			format: "WAV",
-			metrics: "1000Hz 1ch",
-			status: "ready",
-			ref_idx: .Some(clip_idx),
-		})
-
-		let active_voice: u32 = 0u32
-		let uploaded_clip: u32 = 0u32
-		let mix_buf = std.buf.filled<f32>(600u64, 0.0f32)
-
-		// Seek to 0.75 while playing: voice starts at 0.75 s and ends within 0.30 s (300 frames).
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.AssetsSelectItem { idx: item_idx }))
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.AssetsAudioTogglePlay))
-		sync_asset_audio(mut st.assets_ws, mut active_voice, mut uploaded_clip)
-		assert(active_voice != 0u32 && audio_api.Audio.voice_is_playing(active_voice))
-
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.AssetsAudioSeek { frac: 0.75f32 }))
-		sync_asset_audio(mut st.assets_ws, mut active_voice, mut uploaded_clip)
-		assert(active_voice != 0u32 && audio_api.Audio.voice_is_playing(active_voice))
-		let mix_slice = std.buf.slice_mut<f32>(mut mix_buf, 0u64, 600u64)
-		let _ = audio_api.Audio.mix_block(1000u32, mut mix_slice)
-		assert(!audio_api.Audio.voice_is_playing(active_voice))
-
-		// Toggle Loop on during playback: restarted voice keeps playing past the 1.0 s clip length.
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.AssetsAudioStop))
-		sync_asset_audio(mut st.assets_ws, mut active_voice, mut uploaded_clip)
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.AssetsAudioTogglePlay))
-		sync_asset_audio(mut st.assets_ws, mut active_voice, mut uploaded_clip)
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.AssetsAudioToggleLoop))
-		assert(st.assets_ws.audio_needs_trigger)
-		sync_asset_audio(mut st.assets_ws, mut active_voice, mut uploaded_clip)
-		assert(active_voice != 0u32)
-		for _ in 0u32..8u32 {
-			let _ = audio_api.Audio.mix_block(1000u32, mut mix_slice)
-		}
-		assert(audio_api.Audio.voice_is_playing(active_voice))
-
-		// Built-in synth audio clips match their reported duration at 48 kHz and stay active past 0.1 s.
-		for ac in st.assets_ws.audio_clips.slice(0u64, 3u64) {
-			let ch = ac.clip.channels.to_u64()
-			let expected_frames = std.f32.round(ac.duration_sec * ac.clip.sample_rate.to_f32()).to_u64()
-			assert(ac.clip.samples.len() == expected_frames * ch)
-		}
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.AssetsAudioStop))
-		sync_asset_audio(mut st.assets_ws, mut active_voice, mut uploaded_clip)
-		st.assets_ws.audio_looping = false
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.AssetsSelectItem { idx: 2u64 }))
-		assert(st.assets_ws.items[2].name == "ambient_pad.wav")
-		assert(studio.handle_workspace_msg(mut st, studio.Msg.AssetsAudioTogglePlay))
-		sync_asset_audio(mut st.assets_ws, mut active_voice, mut uploaded_clip)
-		let pad_buf = std.buf.filled<f32>(9600u64, 0.0f32)
-		let pad_slice = std.buf.slice_mut<f32>(mut pad_buf, 0u64, 9600u64)
-		let _ = audio_api.Audio.mix_block(48000u32, mut pad_slice)
-		assert(audio_api.Audio.voice_is_playing(active_voice))
-	}
-
-	// Removing a playing remote audio entry stops playback and flags audio_needs_stop.
-	let st2 = studio.State.new("local", "RemoteStop")
-	let horn = assets.MediaAssetEntry { id: "horn", name: "horn", kind: .Audio, waveform_peaks: [0.5f32], duration_s: 1.5f32 }
-	merge_remote_media_catalog(mut st2, assets.MediaCatalog { entries: [horn] })
-	let horn_idx = st2.assets_ws.items.len() - 1u64
-	assert(st2.assets_ws.items[horn_idx].name == "horn")
-	assert(studio.handle_workspace_msg(mut st2, studio.Msg.AssetsSelectItem { idx: horn_idx }))
-	assert(studio.handle_workspace_msg(mut st2, studio.Msg.AssetsAudioTogglePlay))
-	st2.assets_ws.audio_needs_trigger = false
-	st2.assets_ws.audio_needs_stop = false
-	merge_remote_media_catalog(mut st2, assets.MediaCatalog {})
-	assert(!st2.assets_ws.audio_playing && st2.assets_ws.audio_needs_stop && st2.assets_ws.selected_item == 0u64)
-}
-
-test "rescan preserves disk rig, model, texture selections and deduplicates against remote catalog" {
-	provide { std.sys.MemFs, platform_native.WindowShim } {
-		std.sys.Fs.make_dir_all("/rescan")?
-		let glb = assets.encode_glb_scene(assets.reordered_skin_fixture())
-		std.sys.Fs.write("/rescan/a.glb", glb)?
-		std.sys.Fs.write("/rescan/b.glb", glb)?
-		let tex_a_data = assets.gen_checker_texture(8u32, 8u32, 4u32)
-		let tex_b_data = assets.gen_brick_texture(8u32, 8u32)
-		let jpg_a = assets.encode_jpeg_baseline_test(tex_a_data.width, tex_a_data.height, tex_a_data.rgba.view_of())
-		let jpg_b = assets.encode_jpeg_baseline_test(tex_b_data.width, tex_b_data.height, tex_b_data.rgba.view_of())
-		std.sys.Fs.write("/rescan/a.jpg", jpg_a)?
-		std.sys.Fs.write("/rescan/b.jpg", jpg_b)?
-
-		let st = studio.State.new("local", "RescanKeep")
-		st.assets_dir = "/rescan"
-		scan_assets_dir(mut st)
-
-		// Select b.glb rig + playhead 0.1, b.glb model, and b.jpg texture.
-		let rig_b: Option<u64> = .None
-		for i in 0u64..st.anim_ws.sources.len() {
-			if st.anim_ws.sources[i].path == "/rescan/b.glb" { rig_b = .Some(i) }
-		}
-		let .Some(rbi) = rig_b else { assert(false); return () }
-		studio.select_anim_source(mut st.anim_ws, rbi, 0u64)
-		st.anim_ws.playhead_sec = 0.1f32
-		studio.eval_animation_pose(mut st.anim_ws)
-
-		let mod_b: Option<u64> = .None
-		for i in 0u64..st.model_ws.models.len() {
-			if st.model_ws.models[i].path == "/rescan/b.glb" { mod_b = .Some(i) }
-		}
-		let .Some(mbi) = mod_b else { assert(false); return () }
-		st.model_ws.selected_idx = mbi
-
-		let tex_b: Option<u64> = .None
-		for i in 0u64..st.tex_ws.textures.len() {
-			if st.tex_ws.textures[i].path == "/rescan/b.jpg" { tex_b = .Some(i) }
-		}
-		let .Some(tbi) = tex_b else { assert(false); return () }
-		st.tex_ws.selected_idx = tbi
-
-		st.assets_ws.rescan_requested = true
-		scan_assets_dir(mut st)
-		assert(st.anim_ws.sources[st.anim_ws.active_set].path == "/rescan/b.glb")
-		assert(std.f32.abs(st.anim_ws.playhead_sec - 0.1f32) < 0.0001f32)
-		assert(st.model_ws.models[st.model_ws.selected_idx].path == "/rescan/b.glb")
-		assert(st.tex_ws.textures[st.tex_ws.selected_idx].path == "/rescan/b.jpg")
-
-		// Remote catalog deduplication across disk file creation and deletion on rescan.
-		let remote_cat = assets.MediaCatalog {
-			entries: [assets.MediaAssetEntry { id: "sh1", name: "s.wgsl", path: "/rescan/s.wgsl", kind: .Shader, format: "WGSL" }],
-		}
-		merge_remote_media_catalog(mut st, remote_cat)
-		assert(st.assets_ws.items.count({ it => it.path == "/rescan/s.wgsl" }) == 1u64)
-
-		std.sys.Fs.write("/rescan/s.wgsl", std.bytes.of_str("// shader"))?
-		st.assets_ws.rescan_requested = true
-		scan_assets_dir(mut st)
-		assert(st.assets_ws.items.count({ it => it.path == "/rescan/s.wgsl" }) == 1u64)
-		assert(st.assets_ws.items.any({ it => it.path == "/rescan/s.wgsl" && it.is_disk }))
-
-		merge_remote_media_catalog(mut st, remote_cat)
-		assert(st.assets_ws.items.count({ it => it.path == "/rescan/s.wgsl" }) == 1u64)
-
-		std.sys.Fs.remove("/rescan/s.wgsl")?
-		st.assets_ws.rescan_requested = true
-		scan_assets_dir(mut st)
-		assert(st.assets_ws.items.count({ it => it.path == "/rescan/s.wgsl" }) == 1u64)
-		assert(st.assets_ws.items.any({ it => it.path == "/rescan/s.wgsl" && it.is_remote }))
-
-		// Skinned GLB without clips keeps the Animation asset selected across rescan and catalog merge.
-		let noclip_scene = assets.reordered_skin_fixture()
-		noclip_scene.animations = []
-		std.sys.Fs.write("/rescan/skinned_only.glb", assets.encode_glb_scene(noclip_scene))?
-
-		// GLB with two clips sharing the name "Slide" (0.5 s and 2.0 s) preserves the second clip in both workspaces.
-		let dup_scene = assets.reordered_skin_fixture()
-		let long_slide = dup_scene.animations[0].clone()
-		long_slide.samplers[0].input_times = [0.0f32, 2.0f32]
-		dup_scene.animations.push(long_slide)
-		std.sys.Fs.write("/rescan/dup_clips.glb", assets.encode_glb_scene(dup_scene))?
-
-		st.assets_ws.rescan_requested = true
-		scan_assets_dir(mut st)
-
-		let noclip_anim_idx: Option<u64> = .None
-		for i in 0u64..st.assets_ws.items.len() {
-			let it = st.assets_ws.items[i]
-			if it.path == "/rescan/skinned_only.glb" && it.category == studio.ASSET_CAT_ANIMATIONS {
-				noclip_anim_idx = .Some(i)
-			}
-		}
-		let .Some(nai) = noclip_anim_idx else { assert(false); return () }
-		st.assets_ws.selected_item = nai
-		st.assets_ws.rescan_requested = true
-		scan_assets_dir(mut st)
-		assert(st.assets_ws.items[st.assets_ws.selected_item].path == "/rescan/skinned_only.glb")
-		assert(st.assets_ws.items[st.assets_ws.selected_item].category == studio.ASSET_CAT_ANIMATIONS)
-		merge_remote_media_catalog(mut st, remote_cat)
-		assert(st.assets_ws.items[st.assets_ws.selected_item].path == "/rescan/skinned_only.glb")
-		assert(st.assets_ws.items[st.assets_ws.selected_item].category == studio.ASSET_CAT_ANIMATIONS)
-
-		let dup_clip_items: Vec<u64> = []
-		for i in 0u64..st.assets_ws.items.len() {
-			let it = st.assets_ws.items[i]
-			if it.path == "/rescan/dup_clips.glb" && it.category == studio.ASSET_CAT_ANIMATIONS {
-				dup_clip_items.push(i)
-			}
-		}
-		assert(dup_clip_items.len() == 2u64)
-		let second_clip_item = dup_clip_items[1]
-		st.assets_ws.selected_item = second_clip_item
-
-		let dup_src: Option<u64> = .None
-		for i in 0u64..st.anim_ws.sources.len() {
-			if st.anim_ws.sources[i].path == "/rescan/dup_clips.glb" { dup_src = .Some(i) }
-		}
-		let .Some(dsi) = dup_src else { assert(false); return () }
-		studio.select_anim_source(mut st.anim_ws, dsi, 1u64)
-		st.anim_ws.playhead_sec = 1.5f32
-		studio.eval_animation_pose(mut st.anim_ws)
-
-		st.assets_ws.rescan_requested = true
-		scan_assets_dir(mut st)
-		assert(st.assets_ws.selected_item == second_clip_item)
-		assert(st.anim_ws.sources[st.anim_ws.active_set].path == "/rescan/dup_clips.glb")
-		assert(st.anim_ws.selected_clip == 1u64)
-		assert(std.f32.abs(st.anim_ws.playhead_sec - 1.5f32) < 0.0001f32)
-
-		merge_remote_media_catalog(mut st, remote_cat)
-		assert(st.assets_ws.selected_item == second_clip_item)
-	}
+test "a refused connection gives a plain message" {
+	assert(open_error_text(7777u16, std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) == "No server at 127.0.0.1:7777.")
+	assert(open_error_text(7777u16, .TimedOut) == "Could not connect to 127.0.0.1:7777.")
 }

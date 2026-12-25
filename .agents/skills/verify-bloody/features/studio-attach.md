@@ -26,7 +26,7 @@ Preconditions:
 - **Headless attach snapshot.** Run `control-bloody studio-snap "$ARTIFACTS/studio_attach.png"`. Exit code is `0`, and `$ARTIFACTS/studio_attach.png` is a valid non-empty PNG image.
 - **Second concurrent attach.** Run `control-bloody studio-snap "$ARTIFACTS/studio_attach_2.png"` while the same server stays up, then run `control-bloody doctor`. Both PNGs are valid and the server remains healthy.
 - **CLI help and unknown flag check.** Run `"${BLOODY_VERIFY_BIN_DIR:-/tmp/bloody-verify-bin}/bloody_studio" --help` (exits `0`, prints usage) and `"${BLOODY_VERIFY_BIN_DIR:-/tmp/bloody-verify-bin}/bloody_studio" --bogus` (exits `2`, prints error to stderr).
-- **Proof.** Verify PNG magic bytes and dimensions (`1280x720`) of `$ARTIFACTS/studio_attach.png` and keep the PNG and CLI output in `$ARTIFACTS/`.
+- **Proof.** Verify PNG magic bytes and dimensions (`2560x1440` at 2x backing scale) of `$ARTIFACTS/studio_attach.png` and keep the PNG and CLI output in `$ARTIFACTS/`.
 
 ## Gotchas
 

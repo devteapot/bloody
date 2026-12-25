@@ -25,9 +25,24 @@ priv enum studio.Part {
 	Picture
 }
 
+priv fn part_name(part: Part) -> str {
+	match part {
+		.Schema => "schema"
+		.Scenes => "scenes"
+		.Entities => "entities"
+		.Links => "hierarchy"
+		.FileRows => "components"
+		.WorldRows => "running components"
+		.Contributions => "extensions"
+		.Previews => "extension preview"
+		.Media => "media catalog"
+		.Picture => "viewport frame"
+	}
+}
+
 priv fn pause_ms(part: Part) -> u64 {
 	match part {
-		.Contributions | .Previews | .Schema => 250u64,
+		.Contributions | .Previews => 250u64,
 		_ => 100u64,
 	}
 }
@@ -45,6 +60,7 @@ priv enum studio.Done {
 	Drag { id: u64, of: studio.Selection, table: str, moved: str }
 	Spawn
 	Delete { of: studio.Selection }
+	Remove { of: studio.Selection, table: str }
 	Pause { paused: bool }
 }
 
@@ -65,6 +81,8 @@ priv struct studio.Loaded {
 	part: Part
 	of: studio.Selection
 	json: str
+	/// Why the server refused the request, or an empty text.
+	error: str = ""
 }
 
 pub linear struct studio.Session {
@@ -85,7 +103,6 @@ pub linear struct studio.Session {
 	priv wait_sent_ms: Option<u64>
 	priv next_try_ms: u64
 	priv was_lost: bool
-	priv was_showing_row_counts: bool
 	priv is_selection_new: bool
 	priv next_drag_id: u64
 }
@@ -108,7 +125,7 @@ pub fn studio.Session.open(port: u16) -> studio.Session needs { std.sys.Net } fa
 		phase: .Greeting,
 		asked: [],
 		parts: [PartState { part: part, is_due: false, sent_ms: .None } for part in [
-			Part.Schema, Part.Scenes, Part.Entities, Part.Links, Part.FileRows, Part.WorldRows,
+			Part.Scenes, Part.Entities, Part.Links, Part.FileRows, Part.WorldRows,
 			Part.Contributions, Part.Previews, Part.Media, Part.Picture,
 		]],
 		loaded: [],
@@ -122,7 +139,6 @@ pub fn studio.Session.open(port: u16) -> studio.Session needs { std.sys.Net } fa
 		wait_sent_ms: .None,
 		next_try_ms: 0u64,
 		was_lost: false,
-		was_showing_row_counts: false,
 		is_selection_new: false,
 		next_drag_id: 0u64,
 	}
@@ -144,10 +160,15 @@ pub fn studio.Session.is_loaded(s: studio.Session) -> bool {
 /// Takes the answers that have arrived and sends what is due. `now_ms` is any clock that does not go back.
 /// It returns true if `st` may have changed.
 pub fn studio.Session.step(mut s: studio.Session, mut st: studio.State, now_ms: u64) -> bool needs { std.sys.Net } {
+	trim_console(mut st)
 	if s.phase is .Lost {
 		if now_ms < s.next_try_ms { return false }
 		s.next_try_ms = now_ms + RETRY_MS
-		if !reopen(mut s) { return false }
+		if !reopen(mut s) {
+			let had_error = !st.connect_error.is_empty()
+			st.connect_error = ""
+			return had_error
+		}
 	}
 	let news = false
 	while s.ask.take_response() is .Some(resp) {
@@ -159,6 +180,7 @@ pub fn studio.Session.step(mut s: studio.Session, mut st: studio.State, now_ms: 
 		let asked = s.asked[0].purpose.clone()
 		s.asked = s.asked.slice(1u64, s.asked.len())
 		take_answer(mut s, mut st, asked, resp)
+		show_pending(s, mut st)
 	}
 	while s.wait.take_response() is .Some(resp) {
 		news = true
@@ -195,17 +217,36 @@ priv fn send_for_world(mut s: studio.Session, method: str, params: str, world_se
 	s.asked.push(Asked { id: id, purpose: purpose.clone() })
 }
 
+/// Tells the window which edits the server has not yet answered, so that it does not offer them again.
+priv fn show_pending(s: studio.Session, mut st: studio.State) {
+	let out: Vec<(studio.Selection, str)> = []
+	for asked in s.asked {
+		if asked.purpose is .Act { done, .. } {
+			match done {
+				.Draft { of, table, .. } => out.push((of.clone(), table.clone()))
+				.Remove { of, table } => out.push((of.clone(), table.clone()))
+				.Delete { of } => out.push((of.clone(), ""))
+				_ => {}
+			}
+		}
+	}
+	st.pending_edits = move out
+}
+
 priv fn lose(mut s: studio.Session, mut st: studio.State) {
 	for asked in s.asked {
 		if asked.purpose is .Act { what, .. } {
-			note(mut st, "The connection ended before the server answered ${what}. Check whether the change is there.")
+			note_error(mut st, "The connection ended before the server answered ${what}. Check whether the change is there.")
 		}
 	}
 	studio.cancel_drag(mut st)
+	if st.connected { s.was_lost = true }
 	st.connected = false
 	st.anim_ws.live_version = 0u64
+	st.dragging_slider_plugin = ""
+	st.dragging_slider_id = ""
+	st.pending_edits = []
 	s.phase = .Lost
-	s.was_lost = true
 	s.asked = []
 	s.loaded = []
 	s.is_loading = false
@@ -239,7 +280,7 @@ priv fn wanted_keys(st: studio.State) -> Vec<str> {
 	if st.active_workspace == studio.WS_SCENE {
 		out.push("entities")
 		out.push("viewport")
-		let reads_all = studio.shows_world_rows(st) || shows_row_counts(st)
+		let reads_all = studio.shows_world_rows(st)
 		for table in st.schema.tables {
 			if reads_all || table.relation == "ecs.ChildOf" { out.push("table:${table.name}") }
 		}
@@ -247,16 +288,7 @@ priv fn wanted_keys(st: studio.State) -> Vec<str> {
 	out
 }
 
-priv fn shows_row_counts(st: studio.State) -> bool {
-	st.active_workspace == studio.WS_SCENE && st.bottom_tab == 1u32
-}
-
 priv fn send_wait(mut s: studio.Session, st: studio.State, now_ms: u64) needs { std.sys.Net } {
-	let showing_counts = shows_row_counts(st)
-	if showing_counts && !s.was_showing_row_counts {
-		load_soon(mut s, .Schema, true)
-	}
-	s.was_showing_row_counts = showing_counts
 	let keys = wanted_keys(st)
 	if keys != s.keys {
 		if s.is_waiting {
@@ -288,7 +320,8 @@ priv fn take_events(mut s: studio.Session, mut st: studio.State, resp: agent.Rpc
 		std.json.decode<agent_native.EventsNextResult>(resp.result_json)?
 	} catch {
 		std.json.Bad { .. } => {
-			st.console_lines.push("<- error: events.next ${resp.error} ${resp.result_json}")
+			log_line(mut st, "<- error: events.next ${resp.error}")
+			if s.phase is .Starting && !resp.ok { st.connect_error = plain_code(resp.error) }
 			s.wait.broken = true
 			return ()
 		}
@@ -317,11 +350,12 @@ priv fn take_events(mut s: studio.Session, mut st: studio.State, resp: agent.Rpc
 	}
 	s.phase = .Running
 	st.connected = true
+	st.connect_error = ""
 	if s.was_lost {
 		s.was_lost = false
-		note(mut st, "Studio is connected again. The undo history of the old connection is gone.")
+		note(mut st, if studio.has_scenes(st) { "Studio is connected again. The undo history of the old connection is gone." } else { "Studio is connected again." })
 	} else {
-		st.console_lines.push("<- connected to ${st.endpoint}")
+		log_line(mut st, "<- connected to ${st.endpoint}")
 	}
 	for key in s.keys {
 		load_key(mut s, st, key, true)
@@ -341,7 +375,6 @@ priv fn load_key(mut s: studio.Session, st: studio.State, key: str, now: bool) {
 		"viewport" => load_soon(mut s, .Picture, now)
 		_ => {
 			if parent_tables(st).any({ t => key == "table:${t}" }) { load_soon(mut s, .Links, now) }
-			if shows_row_counts(st) { load_soon(mut s, .Schema, now) }
 			if studio.shows_world_rows(st) { load_soon(mut s, .WorldRows, now) }
 		}
 	}
@@ -359,7 +392,8 @@ priv fn load_soon(mut s: studio.Session, part: Part, now: bool) {
 priv fn requests_for(st: studio.State, part: Part) -> Vec<(str, str)> {
 	let shows_scene = st.active_workspace == studio.WS_SCENE
 	match part {
-		.Schema => if shows_row_counts(st) { [("world.schema", "{}")] } else { [] }
+		// The greeting asks for the schema. A server that starts again greets again.
+		.Schema => []
 		.Scenes => if studio.has_scenes(st) { [("scene.list", "{}")] } else { [] }
 		.Entities => if shows_scene { [("world.entities", "{}")] } else { [] }
 		.Links => if shows_scene && !parent_tables(st).is_empty() { [("studio.hierarchy", "{}")] } else { [] }
@@ -416,22 +450,37 @@ priv fn send_round(mut s: studio.Session, st: studio.State, now_ms: u64) needs {
 
 priv fn take_answer(mut s: studio.Session, mut st: studio.State, purpose: Purpose, resp: agent.RpcResponse) needs { std.sys.Net } {
 	match purpose {
-		.Load { part, of } => if resp.ok { s.loaded.push(Loaded { part: part, of: of.clone(), json: resp.result_json.clone() }) }
+		.Load { part, of } => {
+			if !resp.ok && s.phase is .Greeting { return refuse_studio(mut s, mut st, resp) }
+			s.loaded.push(Loaded { part: part, of: of.clone(), json: resp.result_json.clone(), error: if resp.ok { "" } else { plain_code(resp.error) } })
+		}
 		.EndOfRound => {
 			take_status(mut s, mut st, resp)
 			end_round(mut s, mut st)
 		}
 		.Status => take_status(mut s, mut st, resp)
 		.Act { what, done } => finish_act(mut s, mut st, what, done, resp)
-		.PluginEvent => if !resp.ok { st.console_lines.push("<- error: studio.plugin_event ${resp.error}") }
+		.PluginEvent => if !resp.ok { log_line(mut st, "<- error: studio.plugin_event ${resp.error}") }
 	}
 }
 
+/// `unknown_method` as words. An answer without a code is still a refusal.
+priv fn plain_code(code: str) -> str {
+	if code.is_empty() { "no reason given" } else { code.replace("_", " ") }
+}
+
+priv fn refuse_studio(mut s: studio.Session, mut st: studio.State, resp: agent.RpcResponse) {
+	st.connect_error = plain_code(resp.error)
+	s.ask.broken = true
+}
+
 priv fn take_status(mut s: studio.Session, mut st: studio.State, resp: agent.RpcResponse) {
+	if !resp.ok { return refuse_studio(mut s, mut st, resp) }
 	let status = try {
 		std.json.decode<scene_native.StudioStatus>(resp.result_json)?
 	} catch {
 		std.json.Bad { .. } => {
+			st.connect_error = "its status is not valid"
 			s.ask.broken = true
 			return ()
 		}
@@ -439,8 +488,9 @@ priv fn take_status(mut s: studio.Session, mut st: studio.State, resp: agent.Rpc
 	let is_other_world = status.world_seq != st.status.world_seq
 	st.status = status
 	if is_other_world { forget_world(mut st) }
-	st.profiler_us.push(st.status.frame_us)
-	if st.profiler_us.len() > 20u64 { st.profiler_us = st.profiler_us.slice(1u64, st.profiler_us.len()) }
+	if st.status.frame_us > 0u64 { st.profiler_us.push(st.status.frame_us) }
+	let n = st.profiler_us.len()
+	if n > PROFILER_SAMPLES { st.profiler_us = st.profiler_us.slice(n - PROFILER_SAMPLES, n) }
 }
 
 priv fn forget_world(mut st: studio.State) {
@@ -450,11 +500,11 @@ priv fn forget_world(mut st: studio.State) {
 	st.listing.world_seq = 0u64
 	st.tree = [row.clone() for row in st.tree if !(row.selection is .Live { .. })]
 	st.drafts = [d.clone() for d in st.drafts if !(d.of is .Live { .. })]
-	if st.selection is .Live { .. } { lose_selection(mut st, "belonged to a world that was replaced") }
+	if st.selection is .Live { .. } { lose_selection(mut st) }
 }
 
-priv fn lose_selection(mut st: studio.State, why: str) {
-	note(mut st, "${st.selection.label()} ${why}. Nothing is selected now.")
+priv fn lose_selection(mut st: studio.State) {
+	note(mut st, "${st.selection.label()} no longer exists.")
 	clear_selection(mut st)
 }
 
@@ -463,9 +513,10 @@ priv fn clear_selection(mut st: studio.State) {
 	st.selection = .None
 	st.rows = []
 	st.rows_of = .None
+	st.rows_load_error = ""
 	st.world_rows = []
 	st.selected_table = ""
-	st.is_adding = false
+	st.open_select_key = ""
 }
 
 priv fn end_round(mut s: studio.Session, mut st: studio.State) needs { std.sys.Net } {
@@ -480,7 +531,6 @@ priv fn end_round(mut s: studio.Session, mut st: studio.State) needs { std.sys.N
 		if tree_dirty { st.tree = studio.build_tree(st.listing, st.entities, st.links) }
 		s.phase = .Starting
 		s.keys = wanted_keys(st)
-		s.was_showing_row_counts = shows_row_counts(st)
 		let _ = s.wait.send("events.next", std.json.encode(agent_native.EventsNextParams { keys: s.keys.clone() }))
 		s.is_waiting = true
 		return ()
@@ -500,7 +550,43 @@ priv fn end_round(mut s: studio.Session, mut st: studio.State) needs { std.sys.N
 	}
 }
 
+/// Decodes each contribution on its own, so that one that this Studio cannot read does not hide the others.
+priv fn read_contributions(mut st: studio.State, json: str) -> Vec<agent.StudioContribution> fails { std.json.Bad, std.Malformed } {
+	let out: Vec<agent.StudioContribution> = []
+	let list = std.json.Cursor.new(json)
+	while list.next_elem()? is .Some(item) {
+		let raw = std.text.from_utf8_slice(item.raw()?)?
+		let c = try {
+			std.json.decode<agent.StudioContribution>(raw)?
+		} catch {
+			std.json.Bad { .. } => {
+				log_line(mut st, "<- error: extension ${out.len() + 1u64} is not valid")
+				continue
+			}
+		}
+		for i in 0..c.widgets.len() {
+			if c.widgets[i].clone() is agent.StudioWidget.Slider { id, label, value, min, max, step } {
+				let lo = std.f32.min(min, max)
+				let hi = std.f32.max(min, max)
+				c.widgets[i] = agent.StudioWidget.Slider { id: id, label: label, value: std.f32.clamp(value, lo, hi), min: lo, max: hi, step: step }
+			}
+		}
+		out.push(c)
+	}
+	out
+}
+
+priv fn fail_part(mut st: studio.State, answer: Loaded) {
+	let line = "<- error: could not load ${part_name(answer.part)}, ${answer.error}"
+	if st.console_lines.is_empty() || st.console_lines[st.console_lines.len() - 1u64] != line { log_line(mut st, line) }
+	if (answer.part == .FileRows || answer.part == .WorldRows) && answer.of == st.selection { st.rows_load_error = answer.error.clone() }
+}
+
 priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -> bool {
+	if !answer.error.is_empty() {
+		fail_part(mut st, answer)
+		return false
+	}
 	try {
 		match answer.part {
 			.Schema => {
@@ -511,7 +597,7 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -
 				let old = studio.handle_of(st, st.selection)
 				st.listing = std.json.decode<scene_native.SceneListing>(answer.json)?
 				if st.selection is .InScene { scene, id } {
-					if find_listed(st.listing, scene, id) is .None { lose_selection(mut st, "was deleted") }
+					if find_listed(st.listing, scene, id) is .None { lose_selection(mut st) }
 				}
 				if studio.handle_of(st, st.selection) != old {
 					st.world_rows = []
@@ -522,7 +608,7 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -
 			.Entities => {
 				st.entities = std.json.decode<Vec<ecs.Entity>>(answer.json)?
 				if st.selection is .Live { entity } {
-					if !st.entities.contains(entity) { lose_selection(mut st, "was removed") }
+					if !st.entities.contains(entity) { lose_selection(mut st) }
 				}
 				true
 			}
@@ -534,6 +620,7 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -
 				if answer.of == st.selection {
 					st.rows = std.json.decode<scene_native.SceneEntityRows>(answer.json)?.rows
 					st.rows_of = answer.of.clone()
+					st.rows_load_error = ""
 					pick_table(mut st)
 				}
 				false
@@ -544,6 +631,7 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -
 					if st.selection is .Live { .. } {
 						st.rows = rows
 						st.rows_of = answer.of.clone()
+						st.rows_load_error = ""
 						pick_table(mut st)
 					} else if st.status.playing {
 						st.world_rows = rows
@@ -552,12 +640,11 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -
 				false
 			}
 			.Contributions => {
-				if s.asked.any({ a => a.purpose is .PluginEvent }) {
+				if s.asked.any({ a => a.purpose is .PluginEvent }) || !st.dragging_slider_id.is_empty() {
 					load_soon(mut s, .Contributions, false)
 					return false
 				}
-				st.contributions = std.json.decode<Vec<agent.StudioContribution>>(answer.json)?
-				studio.sanitize_contributions(mut st.contributions)
+				st.contributions = read_contributions(mut st, answer.json)?
 				let has_modeler = false
 				for c in st.contributions {
 					if c.id == "bloody.modeler" {
@@ -568,7 +655,7 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -
 				if !has_modeler {
 					clear_live_animation(mut st.anim_ws)
 				}
-				if st.selected_ext_idx >= studio.dock_contributions(st).len() { st.selected_ext_idx = 0u64 }
+				if !studio.dock_contributions(st).any({ c => c.id == st.selected_ext_id }) { st.selected_ext_id = "" }
 				load_soon(mut s, .Previews, false)
 				false
 			}
@@ -606,8 +693,8 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -
 			}
 		}
 	} catch {
-		std.json.Bad { .. } => {
-			st.console_lines.push("<- error: the answer for ${answer.part} is not valid")
+		std.json.Bad { .. } | std.Malformed => {
+			fail_part(mut st, Loaded { error: "the answer is not valid", ..answer.clone() })
 			false
 		}
 	}
@@ -619,9 +706,10 @@ priv fn act_with_world(mut s: studio.Session, mut st: studio.State, what: str, m
 		note(mut st, "${what} needs a connection to the server.")
 		return ()
 	}
-	st.console_lines.push("-> ${method} ${what}")
+	log_line(mut st, "-> ${method} ${what}")
 	send_for_world(mut s, method, params, world_seq, Purpose.Act { what: what.clone(), done: done.clone() })
 	send(mut s, "studio.status", "{}", Purpose.Status)
+	show_pending(s, mut st)
 }
 
 priv fn act(mut s: studio.Session, mut st: studio.State, what: str, method: str, params: str, done: Done) needs { std.sys.Net } {
@@ -652,16 +740,35 @@ pub fn studio.Session.flush_plugin_events(mut s: studio.Session, mut st: studio.
 	!events.is_empty()
 }
 
-priv fn failure(st: studio.State, resp: agent.RpcResponse) -> Option<str> {
+priv fn tx_reason(message: str) -> str {
+	if message.starts_with("unknown_table:") { return "The server has no such component." }
+	match message {
+		"dead_entity" => "The entity no longer exists."
+		"not_found" => "The entity or its component no longer exists."
+		"invalid_table_or_json" => "The text does not match the component."
+		"no_transform_component" | "no_matching_transform_fields" => "The component has no field that this tool changes."
+		_ => "The server answered ${plain_code(message)}."
+	}
+}
+
+/// An edit says which row it expects. The scene refuses it if the file holds another one.
+priv fn is_conflict(p: scene.Problem) -> bool { p.cause.contains("was expected to hold") }
+
+priv fn refusal(refused: scene.Refused, done: Done) -> str {
+	if refused.problems.any({ p => is_conflict(p) }) {
+		return if done is .Draft { .. } { "The row changed on the server. Discard your draft to load it." } else { "The row changed on the server." }
+	}
+	let causes = [if p.file.is_empty() { p.cause.replace("`", "") } else { "${p.scene}/${p.file}: ${p.cause.replace("`", "")}" } for p in refused.problems]
+	if causes.is_empty() { "The server refused it." } else { std.text.join(causes, "\n") }
+}
+
+priv fn failure(done: Done, resp: agent.RpcResponse) -> Option<str> {
 	if resp.ok {
 		let tx = try { std.json.decode<agent.TxResult>(resp.result_json)? } catch { std.json.Bad { .. } => return .None }
-		return if tx.ok { .None } else { .Some("The server refused it with `${tx.message}`.") }
+		return if tx.ok { .None } else { .Some(tx_reason(tx.message)) }
 	}
 	.Some(match resp.error {
-		"refused" => {
-			let refused = try { std.json.decode<scene.Refused>(resp.result_json)? } catch { std.json.Bad { .. } => scene.Refused { problems: [] } }
-			std.text.join([p.line(st.status.scenes_dir) for p in refused.problems], "\n")
-		}
+		"refused" => refusal(try { std.json.decode<scene.Refused>(resp.result_json)? } catch { std.json.Bad { .. } => scene.Refused { problems: [] } }, done)
 		"disk_changed" | "disk_failed" => {
 			let disk = try { std.json.decode<scene_native.DiskDetails>(resp.result_json)? } catch { std.json.Bad { .. } => scene_native.DiskDetails { paths: [], reloaded: false, problems: [] } }
 			let files = std.text.join(disk.paths, ", ")
@@ -673,7 +780,7 @@ priv fn failure(st: studio.State, resp: agent.RpcResponse) -> Option<str> {
 		"not_playing" => "The game is stopped."
 		"already_playing" => "The game is already playing."
 		"nothing_to_undo" | "nothing_to_redo" => "This connection has no such edit."
-		_ => "${resp.error} ${resp.result_json}"
+		_ => "The server answered ${plain_code(resp.error)}."
 	})
 }
 
@@ -688,15 +795,15 @@ priv fn delta_after(deltas: Vec<scene.Delta>, of: studio.Selection, table: str) 
 }
 
 priv fn finish_act(mut s: studio.Session, mut st: studio.State, what: str, done: Done, resp: agent.RpcResponse) needs { std.sys.Net } {
-	if failure(st, resp) is .Some(reason) {
-		note(mut st, "${what} failed. ${reason}")
+	if failure(done, resp) is .Some(reason) {
+		note_error(mut st, "${what} failed. ${reason}")
 		match done {
 			.Drag { id, .. } => if st.drag is .Some(drag) && drag.id == id { studio.cancel_drag(mut st) }
 			_ => if !resp.ok && resp.error == "world_changed" { studio.cancel_drag(mut st) }
 		}
 		return ()
 	}
-	st.console_lines.push("<- ok")
+	log_line(mut st, "<- ok")
 	let deltas = try { std.json.decode<Vec<scene.Delta>>(resp.result_json)? } catch { std.json.Bad { .. } => Vec.new<scene.Delta>() }
 	show_deltas(mut st, deltas)
 	match done {
@@ -730,7 +837,15 @@ priv fn finish_act(mut s: studio.Session, mut st: studio.State, what: str, done:
 				if tx.spawned is .Some(e) { s.select(mut st, studio.Selection.Live { entity: e }) }
 			}
 		}
-		.Delete { of } => if st.selection == of { clear_selection(mut st) }
+		.Delete { of } => {
+			st.drafts = [d.clone() for d in st.drafts if d.of != of]
+			if st.selection == of { clear_selection(mut st) }
+		}
+		.Remove { of, table } => {
+			st.drafts = [d.clone() for d in st.drafts if d.of != of || d.table != table]
+			if st.rows_of == of { st.rows = [row.clone() for row in st.rows if row.table != table] }
+			if st.selection == of { pick_table(mut st) }
+		}
 		.Pause { paused } => send_plugin_event(mut s, "*", agent.StudioEvent.PlayStateChanged { paused: paused, tick: st.status.tick })
 	}
 }
@@ -746,6 +861,7 @@ pub fn studio.Session.select(mut s: studio.Session, mut st: studio.State, sel: s
 }
 
 pub fn studio.Session.handle(mut s: studio.Session, mut st: studio.State, move msg: studio.Msg) needs { std.sys.Net } {
+	studio.close_select(mut st, msg)
 	if studio.handle_workspace_msg(mut st, msg.clone()) {
 		if animation_rpc(st.anim_ws, msg) is .Some(ev) {
 			if st.connected { send_plugin_event(mut s, "bloody.modeler", ev) }
@@ -753,6 +869,9 @@ pub fn studio.Session.handle(mut s: studio.Session, mut st: studio.State, move m
 		if st.active_workspace != studio.WS_PLUGIN { st.active_plugin_ws = "" }
 		return ()
 	}
+	// apply_plugin_msg may toggle these too, so the toggles below start from the values before it ran.
+	let ext_was_collapsed = st.ext_collapsed
+	let ext_picker_was_open = st.ext_picker_open
 	if studio.apply_plugin_msg(mut st, msg.clone()) is .Some((plugin_id, event)) {
 		if st.connected { send_plugin_event(mut s, plugin_id, event) }
 		return ()
@@ -782,6 +901,7 @@ pub fn studio.Session.handle(mut s: studio.Session, mut st: studio.State, move m
 			}
 		}
 		.DeleteSelected => {
+			if studio.is_pending(st, st.selection, "") { return () }
 			let what = "Delete ${st.selection.label()}"
 			let done = Done.Delete { of: st.selection.clone() }
 			match st.selection.clone() {
@@ -790,17 +910,19 @@ pub fn studio.Session.handle(mut s: studio.Session, mut st: studio.State, move m
 				.Live { entity } => act_on_world(mut s, mut st, what, "world.despawn", std.json.encode(agent.EntityParam { entity: entity }), done)
 			}
 		}
-		.Undo => if has_scenes { act(mut s, mut st, "Undo", "scene.undo", "{}", .Nothing) }
-		.Redo => if has_scenes { act(mut s, mut st, "Redo", "scene.redo", "{}", .Nothing) }
+		.Undo => if has_scenes && st.connected && !st.status.held && st.status.undo_depth > 0u64 { act(mut s, mut st, "Undo", "scene.undo", "{}", .Nothing) }
+		.Redo => if has_scenes && st.connected && !st.status.held && st.status.redo_depth > 0u64 { act(mut s, mut st, "Redo", "scene.redo", "{}", .Nothing) }
 		.SelectEntity { selection } => {
 			st.notices = []
 			s.select(mut st, selection)
 		}
-		.SelectScene { name } => st.target_scene = name
+		.SelectScene { name } => {
+			st.notices = []
+			st.target_scene = name
+		}
 		.SelectComponent { table } => st.selected_table = table
-		.ToggleAddComponent => st.is_adding = !st.is_adding
+		.ToggleSelect { key } => st.open_select_key = if st.open_select_key == key { "" } else { key }
 		.AddComponent { table } => {
-			st.is_adding = false
 			st.selected_table = table.clone()
 			if studio.current_draft(st) is .None {
 				let is_relation = st.schema.tables.any({ t => t.name == table && !t.relation.is_empty() })
@@ -808,21 +930,27 @@ pub fn studio.Session.handle(mut s: studio.Session, mut st: studio.State, move m
 			}
 		}
 		.RemoveComponent { table } => {
+			if studio.is_pending(st, st.selection, table) { return () }
 			let what = "Remove ${table}"
+			let done = Done.Remove { of: st.selection.clone(), table: table.clone() }
 			match st.selection.clone() {
 				.None => {}
 				.InScene { scene: name, id } => {
 					if find_row(st.rows, table) is .Some(row) {
-						edit(mut s, mut st, what, scene.Change.RemoveRow { scene: name, id: id, table: table, before: row }, .Nothing)
+						edit(mut s, mut st, what, scene.Change.RemoveRow { scene: name, id: id, table: table, before: row }, done)
 					}
 				}
-				.Live { entity } => act_on_world(mut s, mut st, what, "studio.remove_component", std.json.encode(agent.RemoveComponentParams { table_name: table, entity: entity }), .Nothing)
+				.Live { entity } => act_on_world(mut s, mut st, what, "studio.remove_component", std.json.encode(agent.RemoveComponentParams { table_name: table, entity: entity }), done)
 			}
 		}
 		.EditInspectorJson { value } => studio.type_text(mut st, value)
-		.DiscardDraft => studio.discard_draft(mut st)
+		.DiscardDraft => {
+			if studio.current_draft(st) is .None { st.editing_inspector = false }
+			studio.discard_draft(mut st)
+		}
 		.ApplyInspectorPatch => {
 			let .Some(draft) = studio.current_draft(st) else { return () }
+			if studio.is_pending(st, draft.of, draft.table) { return () }
 			let what = "Apply ${draft.table}"
 			let done = Done.Draft { of: draft.of.clone(), table: draft.table.clone(), text: draft.text.clone() }
 			match draft.of {
@@ -835,8 +963,15 @@ pub fn studio.Session.handle(mut s: studio.Session, mut st: studio.State, move m
 		.GizmoDrag { x, y } => studio.move_drag(mut st, x, y)
 		.GizmoCancel => if st.drag is .Some(drag) && !drag.is_sent { studio.cancel_drag(mut st) }
 		.GizmoRelease => release_drag(mut s, mut st)
-		.SelectExtension { idx } => st.selected_ext_idx = idx
-		.SelectBottomTab { tab } => st.bottom_tab = tab
+		.GizmoHover { axis } => if st.drag is .None { st.gizmo.hovered_axis = axis }
+		.SelectExtension { id } => {
+			st.selected_ext_id = id
+			st.ext_picker_open = false
+		}
+		.ToggleExtensions => st.ext_collapsed = !ext_was_collapsed
+		.ToggleExtPicker => st.ext_picker_open = !ext_picker_was_open
+		.ToggleProblems => st.problems_expanded = !st.problems_expanded
+		.ToggleEditInspector => st.editing_inspector = !st.editing_inspector
 		.DismissNotices => st.notices = []
 		_ => {}
 	}
@@ -846,14 +981,23 @@ priv fn release_drag(mut s: studio.Session, mut st: studio.State) needs { std.sy
 	let .Some(drag) = st.drag.clone() else { return () }
 	if drag.is_sent { return () }
 	let moved = drag.moved()
-	if moved == drag.before || (drag.dx == 0.0 && drag.dy == 0.0 && drag.dz == 0.0) || !studio.can_edit(st) {
+	if (drag.dx == 0.0 && drag.dy == 0.0 && drag.dz == 0.0) || !studio.can_edit(st) {
+		studio.cancel_drag(mut st)
+		return ()
+	}
+	if moved == drag.before {
+		let field = match drag.mode { "rotate" => "rotation", "scale" => "scale", _ => "position" }
+		let has_field = agent.moved_row(drag.before, drag.mode, drag.dx, drag.dy, drag.dz).is_some()
+		st.notices = []
+		note(mut st, if has_field { "The ${field} of ${drag.table} did not change." } else { "${drag.table} has no ${field}." })
 		studio.cancel_drag(mut st)
 		return ()
 	}
 	s.next_drag_id += 1u64
 	let drag_id = s.next_drag_id
 	st.drag = .Some(studio.Drag { id: drag_id, is_sent: true, ..drag.clone() })
-	let what = "Move ${drag.of.label()}"
+	let verb = match drag.mode { "rotate" => "Rotate", "scale" => "Scale", _ => "Move" }
+	let what = "${verb} ${drag.of.label()}"
 	let done = Done.Drag { id: drag_id, of: drag.of.clone(), table: drag.table.clone(), moved: moved.clone() }
 	match drag.of {
 		.None => {}
