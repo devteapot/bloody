@@ -538,3 +538,124 @@ test "WorldView entities_write_seq replaces component-free placeholders and supp
 	}
 	assert(res1.value.speed == 7.5f32)
 }
+
+test "S2-33 WorldView refreshes after world rollback even when write_seq matches" {
+	let w1 = PluginTestWorld { entities: ecs.Entities.new(), positions: PluginTestPos.Columns.new() }
+	let e0 = w1.entities.spawn()
+	w1.positions.insert(e0, PluginTestPos { x: 1.0f32, y: 0.0f32 }, 1u64)
+
+	// Clone a rollback checkpoint before diverging.
+	let w_saved = w1.clone()
+	w1.positions.insert(e0, PluginTestPos { x: 2.0f32, y: 0.0f32 }, 2u64)
+
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.sync_world_view(w1, mut ctx.world)
+	assert(ctx.world_get<PluginTestPos>("positions", e0) == .Some(PluginTestPos { x: 2.0f32, y: 0.0f32 }))
+
+	// Roll back to w_saved and mutate once so write_seq matches w1's write_seq with different data.
+	let w_rolled = move w_saved
+	w_rolled.positions.insert(e0, PluginTestPos { x: 99.0f32, y: 0.0f32 }, 2u64)
+	assert(ecs.Reflect.table_write_seq(w_rolled, 0u64) == ecs.Reflect.table_write_seq(w1, 0u64))
+
+	plugin.sync_world_view(w_rolled, mut ctx.world)
+	assert(ctx.world_get<PluginTestPos>("positions", e0) == .Some(PluginTestPos { x: 99.0f32, y: 0.0f32 }))
+}
+
+priv struct DtCapturePlugin {
+	pub observed_dts: Vec<f32>
+}
+
+impl plugin.Plugin for DtCapturePlugin {
+	fn meta(_p: DtCapturePlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "dt.capture", name: "Dt Capture", version: "1.0" }
+	}
+	fn init(mut _p: DtCapturePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut _p: DtCapturePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn update(mut p: DtCapturePlugin, mut ctx: plugin.PluginCtx) {
+		p.observed_dts.push(ctx.dt)
+	}
+	fn post_update(mut _p: DtCapturePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: DtCapturePlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(_p: DtCapturePlugin, _q: agent.StudioQuery) -> Option<agent.StudioContribution> { .None }
+	fn on_studio_event(mut _p: DtCapturePlugin, _ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool { false }
+	fn shutdown(mut _p: DtCapturePlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct DtCaptureApp {
+	@plugin.App(order: "10")
+	pub cap: DtCapturePlugin
+}
+
+test "S2-34 AppLoop sanitizes NaN, negative, infinite, and huge dt before plugins run" {
+	let app = DtCaptureApp { cap: DtCapturePlugin { observed_dts: [] } }
+	let lp = plugin.AppLoop.new(60u32)
+	assert(lp.startup(mut app).ok)
+
+	let nan = std.f32.INFINITY - std.f32.INFINITY
+	let _ = lp.step_frame(mut app, nan, input.InputFrame.empty(1u64), input.HidKeys.empty())
+	let _ = lp.step_frame(mut app, -5.0f32, input.InputFrame.empty(2u64), input.HidKeys.empty())
+	let _ = lp.step_frame(mut app, std.f32.INFINITY, input.InputFrame.empty(3u64), input.HidKeys.empty())
+	let _ = lp.step_frame(mut app, 1.0e30f32, input.InputFrame.empty(4u64), input.HidKeys.empty())
+
+	assert(app.cap.observed_dts.len() == 4u64)
+	assert(app.cap.observed_dts[0] == 0.0f32)
+	assert(app.cap.observed_dts[1] == 0.0f32)
+	assert(app.cap.observed_dts[2] == 0.0f32)
+	assert(std.f32.is_finite(app.cap.observed_dts[3]) && app.cap.observed_dts[3] > 0.0f32 && app.cap.observed_dts[3] <= 10.0f32)
+}
+
+test "S2-52 parse_order_str accepts valid signed integers and rejects malformed or overflowing text" {
+	assert(plugin.parse_order_str("0") == .Some(0i64))
+	assert(plugin.parse_order_str("20") == .Some(20i64))
+	assert(plugin.parse_order_str(" -42 ") == .Some(-42i64))
+	assert(plugin.parse_order_str("9223372036854775807") == .Some(std.i64.MAX))
+	assert(plugin.parse_order_str("-9223372036854775808") == .Some(std.i64.MIN))
+
+	assert(plugin.parse_order_str("") is .None)
+	assert(plugin.parse_order_str("-") is .None)
+	assert(plugin.parse_order_str("1O") is .None)
+	assert(plugin.parse_order_str("abc") is .None)
+	assert(plugin.parse_order_str("+5") is .None)
+	assert(plugin.parse_order_str("10.5") is .None)
+	assert(plugin.parse_order_str("9223372036854775808") is .None)
+	assert(plugin.parse_order_str("-9223372036854775809") is .None)
+	assert(plugin.parse_order_str("99999999999999999999") is .None)
+}
+
+test "S2-53 self-after validation, unknown table rejection, despawn-write guard, and uninitialized step_frame guard" {
+	// 1. Self-after is rejected by both validate_manifests and validate_execution_order.
+	let self_after_meta = [plugin.PluginMeta { id: "a", name: "A", after: ["a"] }]
+	assert(!plugin.validate_manifests(self_after_meta).ok)
+	assert(!plugin.validate_execution_order(self_after_meta).ok)
+
+	// 2. world_set_json with misspelled table ignores write, creates no ghost table, and logs it.
+	let w = PluginTestWorld { entities: ecs.Entities.new(), positions: PluginTestPos.Columns.new() }
+	let e0 = w.entities.spawn()
+	w.positions.insert(e0, PluginTestPos { x: 1.0f32, y: 2.0f32 }, 1u64)
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	plugin.sync_world_view(w, mut ctx.world)
+	ctx.world_set_json("posisions_typo", e0, "{\"x\":9.0,\"y\":9.0}")
+	assert(!ctx.world_has_table("posisions_typo"))
+	assert(ctx.world_get_json("posisions_typo", e0).is_none())
+	assert(!ctx.logs.is_empty() && ctx.logs[ctx.logs.len() - 1u64].contains("posisions_typo"))
+
+	// 3. world_set_json after world_despawn in the same stage does not resurrect row.
+	ctx.world_despawn(e0)
+	ctx.world_set_json("positions", e0, "{\"x\":5.0,\"y\":5.0}")
+	assert(ctx.world_entity_count() == 0u64)
+	assert(ctx.world_table_rows("positions").is_empty())
+	assert(ctx.world_get_json("positions", e0).is_none())
+
+	// 4. After a refused startup, step_frame does not run fixed_update or update on uninitialized plugins.
+	let bad = BadOrderApp {
+		consumer: CounterPlugin { id: "consumer", dep: "provider", gain: 1.0f32, enabled: true, fixed_ticks: 0u64, updates: 0u64, posts: 0u64, initialized: false, shut_down: false, last_handle_x: 0.0f32 },
+		provider: CounterPlugin { id: "provider", dep: "", gain: 1.0f32, enabled: true, fixed_ticks: 0u64, updates: 0u64, posts: 0u64, initialized: false, shut_down: false, last_handle_x: 0.0f32 },
+	}
+	let bad_lp = plugin.AppLoop.new(60u32)
+	assert(!bad_lp.startup(mut bad).ok)
+	let steps = bad_lp.step_frame(mut bad, 0.05f32, input.InputFrame.empty(1u64), input.HidKeys.empty())
+	assert(steps == 0u32)
+	assert(bad.consumer.fixed_ticks == 0u64 && bad.consumer.updates == 0u64 && bad.consumer.posts == 0u64)
+	assert(bad.provider.fixed_ticks == 0u64 && bad.provider.updates == 0u64 && bad.provider.posts == 0u64)
+}

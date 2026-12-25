@@ -95,13 +95,45 @@ pub struct camera.CameraBrain {
 	pub impulses: Vec<camera.CameraImpulse>
 }
 
+priv const MAX_CAMERA_IMPULSES: u64 = 64u64
+
+priv fn world_pos_is_finite(p: spatial.WorldPos) -> bool {
+	std.f64.is_finite(p.x) && std.f64.is_finite(p.y) && std.f64.is_finite(p.z)
+}
+
+priv fn clamp_near_far(near_z: f32, far_z: f32) -> (f32, f32) {
+	let n = if std.f32.is_finite(near_z) && near_z > 0.0001f32 { near_z } else { 0.1f32 }
+	let f = if std.f32.is_finite(far_z) && far_z > n + 0.1f32 { far_z } else { n + 100.0f32 }
+	(n, f)
+}
+
+priv fn clamp_fov_y(fov_y: f32) -> f32 {
+	if std.f32.is_finite(fov_y) && fov_y > 0.05f32 && fov_y < 3.09f32 {
+		fov_y
+	} else {
+		0.9f32
+	}
+}
+
+priv fn impulse_is_valid(imp: camera.CameraImpulse) -> bool {
+	std.f32.is_finite(imp.strength)
+		&& std.f32.is_finite(imp.decay)
+		&& std.f32.is_finite(imp.phase)
+		&& std.f32.is_finite(imp.dir_x)
+		&& std.f32.is_finite(imp.dir_y)
+		&& std.f32.is_finite(imp.dir_z)
+		&& imp.strength > 0.0005f32
+		&& imp.decay > 0.0f32
+}
+
 pub fn camera.CameraBrain.new(blend_duration: f32) -> camera.CameraBrain {
 	let zero = spatial.WorldPos.new(0.0, 0.0, 0.0)
+	let dur = if std.f32.is_finite(blend_duration) && blend_duration >= 0.0f32 { blend_duration } else { 0.0f32 }
 	camera.CameraBrain {
 		current_entity: ecs.ENTITY_INVALID,
 		prev_entity: ecs.ENTITY_INVALID,
 		initialized: false,
-		blend_duration: if blend_duration >= 0.0f32 { blend_duration } else { 0.0f32 },
+		blend_duration: dur,
 		blend_progress: 1.0f32,
 		prev_pos: zero,
 		prev_target: zero,
@@ -112,9 +144,24 @@ pub fn camera.CameraBrain.new(blend_duration: f32) -> camera.CameraBrain {
 }
 
 pub fn camera.CameraBrain.add_impulse(mut brain: camera.CameraBrain, imp: camera.CameraImpulse) {
-	if imp.strength > 0.0005f32 {
-		brain.impulses.push(imp)
+	if !impulse_is_valid(imp) {
+		return ()
 	}
+	if brain.impulses.len() >= MAX_CAMERA_IMPULSES {
+		let min_idx: u64 = 0u64
+		let min_str = brain.impulses[0].strength
+		for i in 1..brain.impulses.len() {
+			if brain.impulses[i].strength < min_str {
+				min_str = brain.impulses[i].strength
+				min_idx = i
+			}
+		}
+		if imp.strength > min_str {
+			brain.impulses[min_idx] = imp
+		}
+		return ()
+	}
+	brain.impulses.push(imp)
 }
 
 priv fn smoothstep01(t: f32) -> f32 {
@@ -130,23 +177,45 @@ priv fn lerp_world_pos(a: spatial.WorldPos, b: spatial.WorldPos, t: f64) -> spat
 	}
 }
 
-/// Selects the highest-priority active virtual camera row.
-pub fn camera.select_active_row(vcams: camera.VirtualCamera.Columns) -> Option<u64> {
+priv fn entity_precedes(a: ecs.Entity, b: ecs.Entity) -> bool {
+	a.index < b.index || (a.index == b.index && a.gen < b.gen)
+}
+
+priv fn select_active_row_prefer(vcams: camera.VirtualCamera.Columns, current: ecs.Entity) -> Option<u64> {
 	let found = false
 	let best_row: u64 = 0u64
 	let best_prio: i32 = 0i32
+	let best_ent = ecs.ENTITY_INVALID
 	let n = vcams.len()
 	for i in 0..n {
 		if vcams.active[i] {
 			let prio = vcams.priority[i]
-			if !found || prio > best_prio {
+			let ent = vcams.entities[i]
+			let better = if !found {
+				true
+			} else if prio != best_prio {
+				prio > best_prio
+			} else if ent == current {
+				best_ent != current
+			} else if best_ent == current {
+				false
+			} else {
+				entity_precedes(ent, best_ent)
+			}
+			if better {
 				found = true
 				best_row = i
 				best_prio = prio
+				best_ent = ent
 			}
 		}
 	}
 	if found { .Some(best_row) } else { .None }
+}
+
+/// Selects the highest-priority active virtual camera row, breaking ties deterministically by entity id.
+pub fn camera.select_active_row(vcams: camera.VirtualCamera.Columns) -> Option<u64> {
+	select_active_row_prefer(vcams, ecs.ENTITY_INVALID)
 }
 
 pub fn camera.step_brain(
@@ -155,25 +224,103 @@ pub fn camera.step_brain(
 	dt: f32,
 	clock: f32,
 ) -> render.Camera3D {
-	let step = if dt > 0.0f32 { dt } else { 0.0f32 }
-	let .Some(row) = camera.select_active_row(vcams) else {
+	let step = if std.f32.is_finite(dt) && dt > 0.0f32 { dt } else { 0.0f32 }
+	let clk = if std.f32.is_finite(clock) { clock } else { 0.0f32 }
+	let preferred = if brain.initialized { brain.current_entity } else { ecs.ENTITY_INVALID }
+	let .Some(row) = select_active_row_prefer(vcams, preferred) else {
 		return render.Camera3D.default()
 	}
 
 	let active_ent = vcams.entities[row]
-	let desired_pos = spatial.WorldPos.new(
+	let raw_pos = spatial.WorldPos.new(
 		vcams.px[row] + vcams.offset_x[row].to_f64(),
 		vcams.py[row] + vcams.offset_y[row].to_f64(),
 		vcams.pz[row] + vcams.offset_z[row].to_f64(),
 	)
-	let desired_target = spatial.WorldPos.new(
+	let raw_target = spatial.WorldPos.new(
 		vcams.target_x[row],
 		vcams.target_y[row],
 		vcams.target_z[row],
 	)
-	let desired_fov = vcams.fov_y[row]
-	let desired_near = vcams.near_z[row]
-	let desired_far = vcams.far_z[row]
+	let raw_fov = vcams.fov_y[row]
+	let raw_near = vcams.near_z[row]
+	let raw_far = vcams.far_z[row]
+
+	let default_pos = spatial.WorldPos.new(0.0, 2.0, 6.0)
+	let default_target = spatial.WorldPos.new(0.0, 0.0, 0.0)
+
+	// Recover from any previously non-finite internal brain state.
+	if !std.f32.is_finite(brain.blend_duration) || brain.blend_duration < 0.0f32 {
+		brain.blend_duration = 0.0f32
+	}
+	if !std.f32.is_finite(brain.blend_progress) {
+		brain.blend_progress = 1.0f32
+	}
+	if !world_pos_is_finite(brain.damped_pos) {
+		brain.damped_pos = if world_pos_is_finite(raw_pos) { raw_pos } else { default_pos }
+	}
+	if !world_pos_is_finite(brain.damped_target) {
+		brain.damped_target = if world_pos_is_finite(raw_target) { raw_target } else { default_target }
+	}
+	if !std.f32.is_finite(brain.damped_fov_y) {
+		brain.damped_fov_y = clamp_fov_y(raw_fov)
+	}
+	if !std.f32.is_finite(brain.damped_near_z) || !std.f32.is_finite(brain.damped_far_z) {
+		let (cn, cf) = clamp_near_far(raw_near, raw_far)
+		brain.damped_near_z = cn
+		brain.damped_far_z = cf
+	}
+	if !world_pos_is_finite(brain.prev_pos) {
+		brain.prev_pos = brain.damped_pos
+	}
+	if !world_pos_is_finite(brain.prev_target) {
+		brain.prev_target = brain.damped_target
+	}
+	if !std.f32.is_finite(brain.prev_fov_y) {
+		brain.prev_fov_y = brain.damped_fov_y
+	}
+	if !std.f32.is_finite(brain.prev_near_z) {
+		brain.prev_near_z = brain.damped_near_z
+	}
+	if !std.f32.is_finite(brain.prev_far_z) {
+		brain.prev_far_z = brain.damped_far_z
+	}
+
+	let desired_pos = if world_pos_is_finite(raw_pos) {
+		raw_pos
+	} else if brain.initialized {
+		brain.damped_pos
+	} else {
+		default_pos
+	}
+	let desired_target = if world_pos_is_finite(raw_target) {
+		raw_target
+	} else if brain.initialized {
+		brain.damped_target
+	} else {
+		default_target
+	}
+	let desired_fov = if std.f32.is_finite(raw_fov) {
+		raw_fov
+	} else if brain.initialized {
+		brain.damped_fov_y
+	} else {
+		0.9f32
+	}
+	let desired_near = if std.f32.is_finite(raw_near) {
+		raw_near
+	} else if brain.initialized {
+		brain.damped_near_z
+	} else {
+		0.1f32
+	}
+	let desired_far = if std.f32.is_finite(raw_far) {
+		raw_far
+	} else if brain.initialized {
+		brain.damped_far_z
+	} else {
+		500.0f32
+	}
 
 	if !brain.initialized {
 		brain.current_entity = active_ent
@@ -207,7 +354,7 @@ pub fn camera.step_brain(
 		brain.blend_progress = if brain.blend_duration > 0.0001f32 { 0.0f32 } else { 1.0f32 }
 	} else {
 		let damp = vcams.damping[row]
-		let alpha = if damp <= 0.0f32 {
+		let alpha = if !std.f32.is_finite(damp) || damp <= 0.0f32 {
 			1.0f32
 		} else if step <= 0.0f32 {
 			0.0f32
@@ -240,27 +387,31 @@ pub fn camera.step_brain(
 	let sy = 0.0f32
 	let sz = 0.0f32
 	let amp = vcams.shake_amp[row]
-	if amp > 0.000001f32 {
-		let freq = vcams.shake_freq[row]
-		sx = sx + amp * std.f32.sin(clock * freq)
-		sy = sy + amp * std.f32.cos(clock * freq * 1.37f32)
-		sz = sz + amp * std.f32.sin(clock * freq * 0.73f32) * 0.5f32
+	let freq = vcams.shake_freq[row]
+	if std.f32.is_finite(amp) && amp > 0.000001f32 && std.f32.is_finite(freq) {
+		sx = sx + amp * std.f32.sin(clk * freq)
+		sy = sy + amp * std.f32.cos(clk * freq * 1.37f32)
+		sz = sz + amp * std.f32.sin(clk * freq * 0.73f32) * 0.5f32
 	}
 
 	let i: u64 = 0u64
 	while i < brain.impulses.len() {
 		let imp = brain.impulses[i]
+		if !impulse_is_valid(imp) {
+			ecs.vec_swap_remove_drop(mut brain.impulses, i)
+			continue
+		}
 		let osc = std.f32.cos(imp.phase)
 		sx = sx + imp.dir_x * imp.strength * osc
 		sy = sy + imp.dir_y * imp.strength * osc
 		sz = sz + imp.dir_z * imp.strength * osc
-		let next_str = if imp.decay > 0.0f32 && step > 0.0f32 {
+		let next_str = if step > 0.0f32 {
 			imp.strength * std.f32.exp(-imp.decay * step)
 		} else {
 			imp.strength
 		}
 		let next_phase = imp.phase + step * 35.0f32
-		if next_str <= 0.0005f32 {
+		if !std.f32.is_finite(next_str) || !std.f32.is_finite(next_phase) || next_str <= 0.0005f32 {
 			ecs.vec_swap_remove_drop(mut brain.impulses, i)
 		} else {
 			brain.impulses[i] = camera.CameraImpulse {
@@ -275,7 +426,11 @@ pub fn camera.step_brain(
 		}
 	}
 
-	let shake = spatial.Vec3.new(sx, sy, sz)
+	let shake = spatial.Vec3.new(
+		if std.f32.is_finite(sx) { sx } else { 0.0f32 },
+		if std.f32.is_finite(sy) { sy } else { 0.0f32 },
+		if std.f32.is_finite(sz) { sz } else { 0.0f32 },
+	)
 	let origin = final_target
 	let rel_eye = final_pos.to_camera_relative(origin).add(shake)
 	let rel_target = shake.scale(0.35f32)
@@ -288,43 +443,48 @@ pub fn camera.step_brain(
 	} else {
 		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
 	}
+	let (clamped_near, clamped_far) = clamp_near_far(final_near, final_far)
 
 	render.Camera3D {
 		origin: origin,
 		eye: rel_eye,
 		target: rel_target,
 		up: up,
-		fov_y_rad: if final_fov > 0.05f32 { final_fov } else { 0.9f32 },
-		z_near: if final_near > 0.0001f32 { final_near } else { 0.1f32 },
-		z_far: if final_far > final_near + 0.1f32 { final_far } else { final_near + 100.0f32 },
+		fov_y_rad: clamp_fov_y(final_fov),
+		z_near: clamped_near,
+		z_far: clamped_far,
 	}
 }
 
 /// Right-handed orthographic projection matrix for WebGPU `[0, 1]` depth range.
 pub fn camera.ortho_rh_zo(half_w: f32, half_h: f32, z_near: f32, z_far: f32) -> spatial.Mat4 {
-	let hw = if half_w > 0.0001f32 { half_w } else { 1.0f32 }
-	let hh = if half_h > 0.0001f32 { half_h } else { 1.0f32 }
-	let inv_nf = 1.0f32 / (z_near - z_far)
+	let hw = if std.f32.is_finite(half_w) && half_w > 0.0001f32 { half_w } else { 1.0f32 }
+	let hh = if std.f32.is_finite(half_h) && half_h > 0.0001f32 { half_h } else { 1.0f32 }
+	let (nz, fz) = clamp_near_far(z_near, z_far)
+	let inv_nf = 1.0f32 / (nz - fz)
 	spatial.Mat4 {
 		m: [
 			1.0f32 / hw, 0.0f32, 0.0f32, 0.0f32,
 			0.0f32, 1.0f32 / hh, 0.0f32, 0.0f32,
 			0.0f32, 0.0f32, inv_nf, 0.0f32,
-			0.0f32, 0.0f32, z_near * inv_nf, 1.0f32,
+			0.0f32, 0.0f32, nz * inv_nf, 1.0f32,
 		],
 	}
 }
 
 pub fn camera.ActiveCamera.view_proj(cam: camera.ActiveCamera, target_aspect: f32) -> spatial.Mat4 {
-	let vp_w = if cam.viewport.w > 0.0001f32 { cam.viewport.w } else { 1.0f32 }
-	let vp_h = if cam.viewport.h > 0.0001f32 { cam.viewport.h } else { 1.0f32 }
-	let aspect = target_aspect * (vp_w / vp_h)
+	let vp_w = if std.f32.is_finite(cam.viewport.w) && cam.viewport.w > 0.0001f32 { cam.viewport.w } else { 1.0f32 }
+	let vp_h = if std.f32.is_finite(cam.viewport.h) && cam.viewport.h > 0.0001f32 { cam.viewport.h } else { 1.0f32 }
+	let base_aspect = if std.f32.is_finite(target_aspect) && target_aspect > 0.0001f32 { target_aspect } else { 1.0f32 }
+	let raw_aspect = base_aspect * (vp_w / vp_h)
+	let aspect = if std.f32.is_finite(raw_aspect) && raw_aspect > 0.0001f32 { raw_aspect } else { 1.0f32 }
 	let view = spatial.Mat4.look_at_rh(cam.camera_3d.eye, cam.camera_3d.target, cam.camera_3d.up)
+	let (nz, fz) = clamp_near_far(cam.camera_3d.z_near, cam.camera_3d.z_far)
 	let proj = if cam.proj_mode == camera.PROJ_ORTHOGRAPHIC {
-		let half_h = (if cam.ortho_scale > 0.001f32 { cam.ortho_scale } else { 10.0f32 }) * 0.5f32
-		camera.ortho_rh_zo(half_h * aspect, half_h, cam.camera_3d.z_near, cam.camera_3d.z_far)
+		let half_h = (if std.f32.is_finite(cam.ortho_scale) && cam.ortho_scale > 0.001f32 { cam.ortho_scale } else { 10.0f32 }) * 0.5f32
+		camera.ortho_rh_zo(half_h * aspect, half_h, nz, fz)
 	} else {
-		spatial.Mat4.perspective_rh_zo(cam.camera_3d.fov_y_rad, aspect, cam.camera_3d.z_near, cam.camera_3d.z_far)
+		spatial.Mat4.perspective_rh_zo(clamp_fov_y(cam.camera_3d.fov_y_rad), aspect, nz, fz)
 	}
 	proj.mul(view)
 }
@@ -337,13 +497,13 @@ pub fn camera.viewport_to_world_ray(
 	nx: f32,
 	ny: f32,
 ) -> (spatial.Vec3, spatial.Vec3) {
-	let a = if aspect > 0.0001f32 { aspect } else { 1.0f32 }
+	let a = if std.f32.is_finite(aspect) && aspect > 0.0001f32 { aspect } else { 1.0f32 }
 	let fwd = cam.target.sub(cam.eye).normalize()
 	let right = fwd.cross(cam.up).normalize()
 	let cam_up = right.cross(fwd).normalize()
 	let ndc_x = nx * 2.0f32 - 1.0f32
 	let ndc_y = 1.0f32 - ny * 2.0f32
-	let half_fov = cam.fov_y_rad * 0.5f32
+	let half_fov = clamp_fov_y(cam.fov_y_rad) * 0.5f32
 	let tan_half = std.f32.sin(half_fov) / std.f32.max(std.f32.cos(half_fov), 0.0001f32)
 	let dir = fwd
 		.add(right.scale(ndc_x * tan_half * a))
@@ -360,18 +520,20 @@ pub fn camera.ActiveCamera.viewport_to_world_ray(
 	nx: f32,
 	ny: f32,
 ) -> (spatial.Vec3, spatial.Vec3) {
-	let vp_w = if cam.viewport.w > 0.0001f32 { cam.viewport.w } else { 1.0f32 }
-	let vp_h = if cam.viewport.h > 0.0001f32 { cam.viewport.h } else { 1.0f32 }
+	let vp_w = if std.f32.is_finite(cam.viewport.w) && cam.viewport.w > 0.0001f32 { cam.viewport.w } else { 1.0f32 }
+	let vp_h = if std.f32.is_finite(cam.viewport.h) && cam.viewport.h > 0.0001f32 { cam.viewport.h } else { 1.0f32 }
+	let base_aspect = if std.f32.is_finite(target_aspect) && target_aspect > 0.0001f32 { target_aspect } else { 1.0f32 }
 	let local_nx = (nx - cam.viewport.x) / vp_w
 	let local_ny = (ny - cam.viewport.y) / vp_h
-	let aspect = target_aspect * (vp_w / vp_h)
+	let raw_aspect = base_aspect * (vp_w / vp_h)
+	let aspect = if std.f32.is_finite(raw_aspect) && raw_aspect > 0.0001f32 { raw_aspect } else { 1.0f32 }
 	if cam.proj_mode == camera.PROJ_ORTHOGRAPHIC {
 		let fwd = cam.camera_3d.target.sub(cam.camera_3d.eye).normalize()
 		let right = fwd.cross(cam.camera_3d.up).normalize()
 		let cam_up = right.cross(fwd).normalize()
 		let ndc_x = local_nx * 2.0f32 - 1.0f32
 		let ndc_y = 1.0f32 - local_ny * 2.0f32
-		let half_h = (if cam.ortho_scale > 0.001f32 { cam.ortho_scale } else { 10.0f32 }) * 0.5f32
+		let half_h = (if std.f32.is_finite(cam.ortho_scale) && cam.ortho_scale > 0.001f32 { cam.ortho_scale } else { 10.0f32 }) * 0.5f32
 		let half_w = half_h * aspect
 		let orig = cam.camera_3d.eye
 			.add(right.scale(ndc_x * half_w))
@@ -398,7 +560,9 @@ pub fn camera.extract_active_cameras(vcams: camera.VirtualCamera.Columns) -> Vec
 				vcams.target_y[row],
 				vcams.target_z[row],
 			)
-			let rel_eye = pos.to_camera_relative(target)
+			let safe_pos = if world_pos_is_finite(pos) { pos } else { spatial.WorldPos.new(0.0, 2.0, 6.0) }
+			let safe_target = if world_pos_is_finite(target) { target } else { spatial.WorldPos.new(0.0, 0.0, 0.0) }
+			let rel_eye = safe_pos.to_camera_relative(safe_target)
 			let rel_target = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
 			if rel_target.sub(rel_eye).len_sq() <= 0.000001f32 {
 				rel_eye = spatial.Vec3.new(rel_eye.x, rel_eye.y, rel_eye.z + 0.1f32)
@@ -409,20 +573,18 @@ pub fn camera.extract_active_cameras(vcams: camera.VirtualCamera.Columns) -> Vec
 			} else {
 				spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
 			}
-			let fov = vcams.fov_y[row]
-			let nz = vcams.near_z[row]
-			let fz = vcams.far_z[row]
+			let (clamped_near, clamped_far) = clamp_near_far(vcams.near_z[row], vcams.far_z[row])
 			out.push(camera.ActiveCamera {
 				entity: vcams.entities[row],
 				priority: vcams.priority[row],
 				camera_3d: render.Camera3D {
-					origin: target,
+					origin: safe_target,
 					eye: rel_eye,
 					target: rel_target,
 					up: up,
-					fov_y_rad: if fov > 0.05f32 { fov } else { 0.9f32 },
-					z_near: if nz > 0.0001f32 { nz } else { 0.1f32 },
-					z_far: if fz > nz + 0.1f32 { fz } else { nz + 100.0f32 },
+					fov_y_rad: clamp_fov_y(vcams.fov_y[row]),
+					z_near: clamped_near,
+					z_far: clamped_far,
 				},
 				proj_mode: vcams.proj_mode[row],
 				ortho_scale: vcams.ortho_scale[row],
@@ -442,7 +604,10 @@ pub fn camera.extract_active_cameras(vcams: camera.VirtualCamera.Columns) -> Vec
 	while i < out.len() {
 		let key = out[i]
 		let j = i
-		while j > 0u64 && out[j - 1u64].priority > key.priority {
+		while j > 0u64
+			&& (out[j - 1u64].priority > key.priority
+				|| (out[j - 1u64].priority == key.priority && entity_precedes(key.entity, out[j - 1u64].entity)))
+		{
 			out[j] = out[j - 1u64]
 			j -= 1u64
 		}
