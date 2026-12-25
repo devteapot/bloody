@@ -40,6 +40,8 @@ pub struct agent_native.Instance<A, W> {
 	priv is_frame_old: bool
 	/// Why the last load of the files failed. A load that succeeds empties it.
 	priv problems: Vec<scene.Problem>
+	/// At least one client holds the scenes.
+	priv is_held: bool
 	/// The files changed outside the server, and the edit app has not been compared with them since.
 	priv is_recheck_due: bool
 	/// How long the files have been left alone, in seconds. It counts only while `is_recheck_due` is set.
@@ -93,6 +95,7 @@ pub fn agent_native.Instance.open<A: plugin.AppRunner + agent_native.Game<W>, W:
 		world_seq: 1u64,
 		session: agent.AgentSession.new(),
 		problems: [],
+		is_held: false,
 		is_recheck_due: false,
 		quiet_s: 0.0f32,
 		own_writes: [],
@@ -146,6 +149,8 @@ pub fn agent_native.Instance.poll<A: plugin.AppRunner + ecs.Reflect + agent_nati
 		reply(mut srv, at, response)
 	}
 	let _ = finish_poll(mut srv)
+	// A holder may have closed its connection.
+	checked = end_hold(mut inst, mut srv) || checked
 	checked || steps > 0u32 || srv.requests_served > served
 }
 
@@ -192,6 +197,9 @@ priv fn answer<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.
 	req: agent.RpcRequest,
 ) -> str needs { std.sys.Fs, std.sys.Random } {
 	try {
+		if inst.is_held && (req.method == "scene.edit" || req.method == "scene.undo" || req.method == "scene.redo" || req.method == "play.start") {
+			fail Failure { code: "held" }
+		}
 		let result: str = match req.method {
 			"scene.list" => std.json.encode(list_scenes(inst)),
 			"scene.get" => {
@@ -205,6 +213,19 @@ priv fn answer<A: plugin.AppRunner + ecs.Reflect + agent_native.Game<W>, W: ecs.
 			}
 			"scene.undo" => std.json.encode(change_scenes(mut inst, mut srv, at, SceneStep.Undo)?),
 			"scene.redo" => std.json.encode(change_scenes(mut inst, mut srv, at, SceneStep.Redo)?),
+			"scene.hold" => {
+				srv.peers[at].is_holding = true
+				inst.is_held = true
+				std.json.encode(instance_status(inst, srv, at))
+			}
+			"scene.release" => {
+				if !srv.peers[at].is_holding {
+					fail Failure { code: "not_held" }
+				}
+				srv.peers[at].is_holding = false
+				let _ = end_hold(mut inst, mut srv)
+				std.json.encode(instance_status(inst, srv, at))
+			}
 			"play.start" => {
 				let p = params<agent_native.PlayParams>(req)?
 				start_play(mut inst, mut srv, p.live)?
@@ -390,6 +411,7 @@ priv fn instance_status<A: ecs.Reflect, W>(inst: agent_native.Instance<A, W>, sr
 		live: inst.live,
 		files_newer: inst.files_newer,
 		world_seq: inst.world_seq,
+		held: inst.is_held,
 		problems: inst.problems.clone(),
 		scenes_dir: inst.root.clone(),
 		..studio_status(srv, inst.session, inst.apps[shown].app, inst.apps[shown].lp.ctx.tick, inst.frame_us)
@@ -495,6 +517,27 @@ priv fn request_recheck<A, W>(mut inst: agent_native.Instance<A, W>) {
 	}
 }
 
+/// Lets the scenes change again if no client holds them any more, and loads the files if they changed in the meantime.
+/// It returns true if it compared all files.
+priv fn end_hold<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: agent_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+) -> bool needs { std.sys.Fs } {
+	if !inst.is_held {
+		return false
+	}
+	let at: u64 = 0u64
+	while at < srv.peers.len() {
+		if srv.peers[at].is_holding {
+			return false
+		}
+		at += 1u64
+	}
+	inst.is_held = false
+	recheck(mut inst, mut srv)
+	true
+}
+
 /// Asks the watcher what changed, and loads the files again once they have been quiet for `QUIET_S`.
 /// It returns true if it compared all files.
 priv fn check_files<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
@@ -502,8 +545,13 @@ priv fn check_files<A: plugin.AppRunner + agent_native.Game<W>, W: ecs.Reflect +
 	mut srv: agent_native.RpcServer,
 	dt: f32,
 ) -> bool needs { std.sys.Fs, hot_reload.FileWatcher } {
+	let changed = hot_reload.FileWatcher.poll_changed()
+	if inst.is_held {
+		// `end_hold` compares all files.
+		return false
+	}
 	inst.quiet_s += dt
-	for path in hot_reload.FileWatcher.poll_changed() {
+	for path in changed {
 		if is_outside_change(inst, path) {
 			inst.is_recheck_due = true
 			inst.quiet_s = 0.0f32

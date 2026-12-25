@@ -673,6 +673,96 @@ test "a scene directory that appears or disappears is loaded or unloaded" {
 	}
 }
 
+test "while a client holds the scenes, nobody can change them or start the game" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(ROCK, ROCK_4, ROCK_5))?.ok)
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(ROCK, ROCK_5, ROCK_6))?.ok)
+		assert(ask(mut inst, mut srv, mut b, "scene.undo", "{}")?.ok && ask(mut inst, mut srv, mut b, "play.start", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "scene.release", "{}")?.error == "not_held")
+
+		// A second hold by the same client changes nothing.
+		assert(done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "scene.hold", "{}")?)?.held)
+		assert(ask(mut inst, mut srv, mut a, "scene.hold", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.error == "held")
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.error == "held")
+		assert(ask(mut inst, mut srv, mut b, "scene.undo", "{}")?.error == "held")
+		assert(ask(mut inst, mut srv, mut b, "scene.redo", "{}")?.error == "held")
+		assert(ask(mut inst, mut srv, mut b, "scene.release", "{}")?.error == "not_held")
+		assert(read_entity(SHIP)?.contains("\"x\":1.0") && read_entity(ROCK)?.contains("\"x\":5.0"))
+
+		// Reads, the running game and Stop keep working.
+		assert(ask(mut inst, mut srv, mut b, "scene.list", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut b, "scene.get", "{'scene':'yard','id':'rock-00000003'}")?.ok)
+		run_ticks(mut inst, mut srv, 3u64)
+		let status = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut b, "studio.status", "{}")?)?
+		assert(status.held && status.playing && status.tick >= 3u64)
+		assert(ask(mut inst, mut srv, mut b, "play.stop", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut b, "play.start", "{}")?.error == "held")
+
+		// The scenes are free again after the last of two holds.
+		assert(ask(mut inst, mut srv, mut b, "scene.hold", "{}")?.ok)
+		assert(done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut a, "scene.release", "{}")?)?.held)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.error == "held")
+		let last = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut b, "scene.release", "{}")?)?
+		// The files did not change, so nothing was loaded again. Play and Stop raised the number to 3.
+		assert(!last.held && last.world_seq == 3u64)
+		assert(ask(mut inst, mut srv, mut a, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+		assert(ask(mut inst, mut srv, mut b, "scene.redo", "{}")?.ok && ask(mut inst, mut srv, mut b, "play.start", "{}")?.ok)
+	}
+}
+
+test "files that change during a hold are loaded when it ends" {
+	let watcher = hot_reload.mock_watcher_new()
+	defer hot_reload.mock_watcher_drop(watcher)
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Mock(watcher) } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Mini")?
+		defer agent_native.RpcServer.close(move srv)
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+
+		// The first change comes just before the hold.
+		move_rock(watcher, "5.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini))
+		assert(ask(mut inst, mut srv, mut b, "scene.hold", "{}")?.ok)
+		assert(!inst.poll(mut srv, 9.0f32, draw_mini))
+		move_rock(watcher, "6.0")?
+		assert(!inst.poll(mut srv, 0.0f32, draw_mini) && !inst.poll(mut srv, 9.0f32, draw_mini))
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 4.0, hp: 5i64 }))
+		let status = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut b, "scene.release", "{}")?)?
+		assert(!status.held && status.world_seq == 2u64 && status.problems.is_empty())
+		assert(body(inst, 0u64, ROCK) == .Some(MiniBody { x: 6.0, hp: 5i64 }))
+		assert(!inst.poll(mut srv, 9.0f32, draw_mini))
+
+		// A client that closes its connection ends its hold. The files do not load this time.
+		if true {
+			let a = agent_native.RpcClient.connect_loopback(srv.port)?
+			defer agent_native.RpcClient.close(move a)
+			assert(ask(mut inst, mut srv, mut a, "scene.hold", "{}")?.ok)
+			move_rock(watcher, "'far'")?
+			assert(!inst.poll(mut srv, 9.0f32, draw_mini) && inst.problems.is_empty())
+		}
+		for _ in 0u32..200000u32 {
+			if inst.poll(mut srv, 0.0f32, draw_mini) { break }
+		}
+		assert(!inst.is_held && inst.problems.len() == 1u64)
+		assert(ask(mut inst, mut srv, mut b, "scene.edit", set_body(SHIP, SHIP_1, SHIP_2))?.ok)
+
+		// A release returns the problems.
+		assert(ask(mut inst, mut srv, mut b, "scene.hold", "{}")?.ok)
+		write_entity(CREW, "{'child_of':[{'$$ref':'gone-00000009'}]}")?
+		let broken = done<agent_native.StudioStatus>(ask(mut inst, mut srv, mut b, "scene.release", "{}")?)?
+		assert(!broken.held && broken.problems.len() == 2u64 && broken.world_seq == 2u64)
+	}
+}
+
 test "panels, media and the viewport show one app at a time" {
 	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed, hot_reload.FileWatcher.Null } {
 		let inst = open_mini()?

@@ -147,12 +147,15 @@ Each request is one line of JSON, and `params_json` is a string that holds the p
 | `scene.get` | `{"scene":"station","id":"core-a1f3086c"}` | The rows that the file of this entity holds. |
 | `scene.edit` | `{"changes":[{"Delete":{"scene":"station","id":"core-a1f3086c"}}]}` | What changed in each row. The other changes are `SetRow`, `RemoveRow`, and `Spawn`. |
 | `scene.undo`, `scene.redo` | `{}` | What changed in each row. A client undoes only its own edits, and only until it disconnects. |
+| `scene.hold`, `scene.release` | `{}` | The status. Between the two, the server leaves the scene files alone. |
 | `play.start` | `{"live":false}` | The status. The game starts at tick 0 from the scene files. |
 | `play.stop` | `{}` | The status. The game's world is discarded. |
 
 An edit writes the files before it answers. `SetRow` and `RemoveRow` carry the row that the client last saw in `before`, and the server refuses the edit if the file holds something else. If somebody changed those files outside the server, the server refuses the edit with `disk_changed` and loads the files again.
 
 The server watches the scene files. When they change outside the server, for example through `git checkout`, it waits until they have been left alone for 0.1 seconds and then loads them once. The undo histories of the clients stay. If the files do not load, the scenes keep what they held before, and `studio.status` lists the reasons in `problems` until a load succeeds. Entities whose files are fine can still be edited. `world_seq` in the status increases with each load while the game is stopped, and the live handles from before it are then invalid.
+
+A client sends `scene.hold` before it changes many files, for example with `git merge`. Until the same client sends `scene.release` or closes its connection, `scene.edit`, `scene.undo`, `scene.redo`, and `play.start` fail with `held` for every client, and the server loads no files. Several clients can hold at the same time. When the last hold ends, the server compares all files once and loads them if they differ. The status that `scene.release` returns has the `problems`, and `held` is true if another client still holds.
 
 `play.start` builds a second copy of the game, so nothing from the simulation reaches the files. While the game plays, `world.*`, `sim.*`, and `studio.*` requests use that copy. While it is stopped, requests that would change the world fail with `not_playing`. With `"live":true`, scene edits also apply to the running game, and only the fields that an edit changed are overwritten.
 
