@@ -517,9 +517,14 @@ struct VsOut {
 }
 
 fn pbr_vertex(inst: PbrInstanceData, wp: vec4<f32>, m: mat4x4<f32>, normal: vec3<f32>, uv: vec2<f32>) -> VsOut {
-	let a = m[0].xyz;
-	let b = m[1].xyz;
-	let c = m[2].xyz;
+	let a0 = m[0].xyz;
+	let b0 = m[1].xyz;
+	let c0 = m[2].xyz;
+	let col_max2 = max(max(dot(a0, a0), dot(b0, b0)), dot(c0, c0));
+	let col_inv = select(1.0, inverseSqrt(col_max2), col_max2 > 1e-36);
+	let a = a0 * col_inv;
+	let b = b0 * col_inv;
+	let c = c0 * col_inv;
 	let cofactor = cross(b, c);
 	let det = dot(a, cofactor);
 	let det_sign = select(1.0, -1.0, det < 0.0);
@@ -786,27 +791,42 @@ fn sample_cascade_pcss(
 	return lit / 16.0;
 }
 
+fn cascade_in_bounds(light_vp: mat4x4<f32>, world_pos: vec3<f32>, n: vec3<f32>, normal_bias: f32) -> bool {
+	let offset_pos = world_pos + n * normal_bias;
+	let lc = light_vp * vec4<f32>(offset_pos, 1.0);
+	let ndc = lc.xyz / max(lc.w, 0.0001);
+	let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+	return uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0;
+}
+
 fn sample_shadow_csm(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, dp1: vec3<f32>, dp2: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
 	let near_bias = select(0.035, frame.shadow_params.x, frame.shadow_params.x > 0.0);
 	let far_bias = select(0.08, frame.shadow_params.z, frame.shadow_params.z > 0.0);
+	let in_near = cascade_in_bounds(frame.light_vp_near, world_pos, n, near_bias);
 	if (frame.shadow_params.y > 0.5) {
+		if (in_near) {
+			return sample_cascade_pcss(
+				shadow_map_near, frame.light_vp_near, world_pos, n, l, dp1, dp2, frag_xy,
+				near_bias, frame.shadow_extent.x, frame.shadow_extent.y, true,
+			);
+		}
 		return sample_cascade_pcss(
-			shadow_map_near, frame.light_vp_near, world_pos, n, l, dp1, dp2, frag_xy,
-			near_bias, frame.shadow_extent.x, frame.shadow_extent.y, true,
+			shadow_map_far, frame.light_vp_far, world_pos, n, l, dp1, dp2, frag_xy,
+			far_bias, frame.shadow_extent.z, frame.shadow_extent.w, true,
 		);
 	}
 	let cam_dist = length(frame.cam_eye_exposure.xyz - world_pos);
 	let split = max(frame.ambient_csm_split.w, 2.0);
 	let blend_start = split * 0.85;
-	if (cam_dist <= blend_start) {
-		return sample_cascade_pcss(
-			shadow_map_near, frame.light_vp_near, world_pos, n, l, dp1, dp2, frag_xy,
-			near_bias, frame.shadow_extent.x, frame.shadow_extent.y, false,
-		);
-	} else if (cam_dist >= split) {
+	if (!in_near || cam_dist >= split) {
 		return sample_cascade_pcss(
 			shadow_map_far, frame.light_vp_far, world_pos, n, l, dp1, dp2, frag_xy,
 			far_bias, frame.shadow_extent.z, frame.shadow_extent.w, false,
+		);
+	} else if (cam_dist <= blend_start) {
+		return sample_cascade_pcss(
+			shadow_map_near, frame.light_vp_near, world_pos, n, l, dp1, dp2, frag_xy,
+			near_bias, frame.shadow_extent.x, frame.shadow_extent.y, false,
 		);
 	}
 	let s_near = sample_cascade_pcss(
@@ -942,10 +962,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 	if (has_normal) {
 		let dp2perp = cross(dp2, n);
 		let dp1perp = cross(n, dp1);
-		let t_vec = dp2perp * duv1.x + dp1perp * duv2.x;
+		let t_vec = -(dp2perp * duv1.x + dp1perp * duv2.x);
 		let b_vec = dp2perp * duv1.y + dp1perp * duv2.y;
 		let max_len = max(dot(t_vec, t_vec), dot(b_vec, b_vec));
-		if (max_len > 0.000001) {
+		if (max_len > 1e-30) {
 			let invmax = inverseSqrt(max_len);
 			let t_n = t_vec * invmax;
 			let b_n = b_vec * invmax;
@@ -3223,7 +3243,11 @@ pub fn render.compute_csm_cascades(scene: render.PbrScene) -> render.CsmCascades
 		let near_view = spatial.Mat4.look_at_rh(near_eye, center, up)
 		let near_proj = pbr_ortho_rh_zo(-r, r, -r, r, z_near, z_far)
 
-		let far_r = r * 2.5f32
+		let far_r = if scene.shadow_bounds_radius > 0.0f32 {
+			r * 2.5f32
+		} else {
+			std.f32.max(r * 2.5f32, split * 2.8f32)
+		}
 		let far_z_far = std.f32.max(far_r * 6.0f32, 0.5f32)
 		let far_dist = (z_near + far_z_far) * 0.5f32
 		let far_eye = center.add(sun.scale(far_dist))
@@ -3304,7 +3328,11 @@ priv fn pbr_pack_frame_uniforms(scene: render.PbrScene, aspect: f32, csm: render
 		let r = csm.fitted_radius * 1.35f32
 		near_w = 2.0f32 * r
 		near_depth_range = std.f32.max(r * 6.0f32, 0.2f32) - 0.1f32
-		let far_r = r * 2.5f32
+		let far_r = if scene.shadow_bounds_radius > 0.0f32 {
+			r * 2.5f32
+		} else {
+			std.f32.max(r * 2.5f32, csm.split_dist * 2.8f32)
+		}
 		far_w = 2.0f32 * far_r
 		far_depth_range = std.f32.max(far_r * 6.0f32, 0.5f32) - 0.1f32
 	}
@@ -3581,6 +3609,57 @@ priv fn mat4_det3(m: spatial.Mat4) -> f32 {
 	a.dot(b.cross(c))
 }
 
+priv fn skinned_draw_is_mirrored(model: spatial.Mat4, pal_mats: [spatial.Mat4], smesh: render.SkinnedMeshData) -> bool {
+	let model_neg = mat4_det3(model) < 0.0f32
+	if pal_mats.is_empty() {
+		return model_neg
+	}
+	let has_pos = false
+	let has_neg = false
+	for i in 0..pal_mats.len() {
+		let det = mat4_det3(pal_mats[i])
+		if det < 0.0f32 {
+			has_neg = true
+		} else if det > 0.0f32 {
+			has_pos = true
+		}
+	}
+	if !has_neg {
+		return model_neg
+	}
+	if !has_pos {
+		return !model_neg
+	}
+	let last = pal_mats.len() - 1u64
+	let pos_weight = 0.0f32
+	let neg_weight = 0.0f32
+	for i in 0..smesh.vertices.len() {
+		let v = smesh.vertices[i]
+		let j0 = if v.j0.to_u64() <= last { v.j0.to_u64() } else { last }
+		let j1 = if v.j1.to_u64() <= last { v.j1.to_u64() } else { last }
+		let j2 = if v.j2.to_u64() <= last { v.j2.to_u64() } else { last }
+		let j3 = if v.j3.to_u64() <= last { v.j3.to_u64() } else { last }
+		if v.w0 > 0.0f32 {
+			let d = mat4_det3(pal_mats[j0])
+			if d < 0.0f32 { neg_weight += v.w0 } else if d > 0.0f32 { pos_weight += v.w0 }
+		}
+		if v.w1 > 0.0f32 {
+			let d = mat4_det3(pal_mats[j1])
+			if d < 0.0f32 { neg_weight += v.w1 } else if d > 0.0f32 { pos_weight += v.w1 }
+		}
+		if v.w2 > 0.0f32 {
+			let d = mat4_det3(pal_mats[j2])
+			if d < 0.0f32 { neg_weight += v.w2 } else if d > 0.0f32 { pos_weight += v.w2 }
+		}
+		if v.w3 > 0.0f32 {
+			let d = mat4_det3(pal_mats[j3])
+			if d < 0.0f32 { neg_weight += v.w3 } else if d > 0.0f32 { pos_weight += v.w3 }
+		}
+	}
+	let pal_neg = neg_weight > pos_weight
+	model_neg != pal_neg
+}
+
 priv fn pbr_bounds(model: spatial.Mat4, center: spatial.Vec3, radius: f32) -> (spatial.Vec3, f32) {
 	let c = model.mul_vec4(spatial.Vec4 { x: center.x, y: center.y, z: center.z, w: 1.0f32 })
 	let x = spatial.Vec3.new(model.m[0], model.m[1], model.m[2])
@@ -3658,7 +3737,7 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 				mesh_id: d.mesh_id, model: d.model, material: d.material,
 				debug_mode: d.debug_mode, debug_bone: d.debug_bone,
 				joint_base: bases[pid], joint_count: pal_mats.len().to_u32(),
-				mirrored: mat4_det3(d.model) < 0.0f32,
+				mirrored: skinned_draw_is_mirrored(d.model, pal_mats.view_of(), smesh),
 			}
 		} else {
 			let d = scene.draws[ri]
@@ -3841,11 +3920,13 @@ priv fn pbr_masked_shadow_pass(
 	cache: render.GpuCache,
 	batches: Vec<PbrBatch>,
 	uniform: gpu_api.Buffer,
+	prepass: bool,
 	mut keep_bgs: Vec<gpu_api.BindGroup>,
 ) needs { gpu_api.Gpu } {
 	for i in 0..batches.len() {
 		let key = batches[i].key
 		if !key.masked || key.pipe_kind == 2u32 { continue }
+		if prepass && key.shadow_only { continue }
 		let builder = gpu_api.Gpu.begin_bind_group()
 		gpu_api.Gpu.bind_buffer(mut builder, 0u32, uniform, 0u64, 64u64)
 		gpu_api.Gpu.bind_buffer(mut builder, 2u32, cache.instance_buf, 0u64, cache.instance_capacity)
@@ -4047,12 +4128,16 @@ priv fn pbr_execute_3pass_cached(
 	}
 
 	let has_masked_shadow = false
+	let has_masked_prepass = false
 	let pbr_bgs = Vec.new_linear<gpu_api.BindGroup>()
 	defer pbr_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 	for bi in 0..batches.len() {
 		let key = batches[bi].key
 		if key.masked && key.pipe_kind != 2u32 {
 			has_masked_shadow = true
+			if !key.shadow_only {
+				has_masked_prepass = true
+			}
 		}
 		let tslot = pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.tex_id)?
 		batches[bi].albedo_tex_slot = tslot
@@ -4150,7 +4235,7 @@ priv fn pbr_execute_3pass_cached(
 				depth_only: false,
 			},
 		)
-		pbr_masked_shadow_pass(mut pass_sh_near_m, cache, batches, cache.u_shadow_near_buf, mut masked_shadow_bgs)
+		pbr_masked_shadow_pass(mut pass_sh_near_m, cache, batches, cache.u_shadow_near_buf, false, mut masked_shadow_bgs)
 		gpu_api.Gpu.end_render(move pass_sh_near_m)
 	} else {
 		move enc1_raw
@@ -4181,7 +4266,7 @@ priv fn pbr_execute_3pass_cached(
 				depth_only: false,
 			},
 		)
-		pbr_masked_shadow_pass(mut pass_sh_far_m, cache, batches, cache.u_shadow_far_buf, mut masked_shadow_bgs)
+		pbr_masked_shadow_pass(mut pass_sh_far_m, cache, batches, cache.u_shadow_far_buf, false, mut masked_shadow_bgs)
 		gpu_api.Gpu.end_render(move pass_sh_far_m)
 	} else {
 		move enc2_raw
@@ -4199,7 +4284,24 @@ priv fn pbr_execute_3pass_cached(
 		},
 	)
 	pbr_depth_pass(mut pass_prepass, cache, batches, cache.u_prepass_buf, true)
-	let enc_pre = gpu_api.Gpu.end_render(move pass_prepass)
+	let enc_pre_raw = gpu_api.Gpu.end_render(move pass_prepass)
+	let enc_pre = if has_masked_prepass {
+		let pass_prepass_m = gpu_api.Gpu.begin_render(
+			move enc_pre_raw,
+			gpu_api.RenderPassDesc {
+				color: ao_raw_target,
+				depth: .Some(gpu_api.DepthAttachment { target: depth_target, load: .Load, store: .Store, clear: 1.0f32 }),
+				load: .Clear,
+				store: .Discard,
+				clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				depth_only: false,
+			},
+		)
+		pbr_masked_shadow_pass(mut pass_prepass_m, cache, batches, cache.u_prepass_buf, true, mut masked_shadow_bgs)
+		gpu_api.Gpu.end_render(move pass_prepass_m)
+	} else {
+		move enc_pre_raw
+	}
 
 	let enc_ao = if use_ao {
 		let pass_ao = gpu_api.Gpu.begin_render(
