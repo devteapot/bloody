@@ -297,6 +297,103 @@ class TestSpriteSdkHelpers(unittest.TestCase):
         with self.assertRaises(TypeError):
             bs.shade(1, 1, rim=1)  # type: ignore[call-arg]
 
+    def test_scalar_spring_sequence_dt_clamping_and_validation(self) -> None:
+        targets = [0.0, 10.0, 10.0, 10.0, 10.0]
+        dt_n_minus_1 = [0.05, 0.1, 0.15, 0.2]
+        dt_n = [0.05, 0.1, 0.15, 0.2, 0.2]
+        vals_short_dt = bs.scalar_spring(targets, dt=dt_n_minus_1, stiffness=30.0, damping=6.0, loop=False)
+        vals_full_dt = bs.scalar_spring(targets, dt=dt_n, stiffness=30.0, damping=6.0, loop=False)
+        self.assertEqual(len(vals_short_dt), len(targets))
+        self.assertEqual(vals_short_dt, vals_full_dt)
+
+        # Larger per-frame dt advances further on the first step
+        vals_fast_dt = bs.scalar_spring(targets, dt=[0.2, 0.2, 0.2, 0.2], stiffness=30.0, damping=6.0, loop=False)
+        self.assertGreater(vals_fast_dt[1], vals_short_dt[1])
+
+        # Looping spring accepts sequence dt of length n_frames
+        loop_dt_vals = bs.scalar_spring(
+            lambda p: math.sin(2.0 * math.pi * p),
+            n_frames=4,
+            dt=[0.06, 0.1, 0.08, 0.12],
+            stiffness=24.0,
+            damping=4.5,
+            loop=True,
+        )
+        self.assertEqual(len(loop_dt_vals), 4)
+
+        # min_value / max_value clamping on non-looping (including initial_value) and looping springs
+        clamped = bs.scalar_spring(
+            [0.0, 25.0, 25.0, -25.0, -25.0, -25.0],
+            dt=[0.12, 0.12, 0.12, 0.12, 0.12],
+            stiffness=40.0,
+            damping=2.0,
+            loop=False,
+            initial_value=-10.0,
+            min_value=-5.0,
+            max_value=5.0,
+        )
+        self.assertEqual(clamped[0], -5.0)
+        self.assertTrue(all(-5.0 <= v <= 5.0 for v in clamped))
+        self.assertEqual(max(clamped), 5.0)
+        self.assertEqual(min(clamped), -5.0)
+
+        clamped_loop = bs.scalar_spring(
+            lambda p: 10.0 * math.sin(2.0 * math.pi * p),
+            n_frames=8,
+            dt=[0.08] * 8,
+            stiffness=36.0,
+            damping=2.0,
+            loop=True,
+            min_value=-2.0,
+            max_value=2.0,
+        )
+        self.assertEqual(len(clamped_loop), 8)
+        self.assertTrue(all(-2.0 <= v <= 2.0 for v in clamped_loop))
+
+        # Mismatched dt sequence lengths and inverted bounds raise ValueError
+        with self.assertRaises(ValueError):
+            bs.scalar_spring(targets, dt=[0.1, 0.1], loop=False)
+        with self.assertRaises(ValueError):
+            bs.scalar_spring(targets, dt=[0.1] * 6, loop=False)
+        with self.assertRaises(ValueError):
+            bs.scalar_spring(lambda p: math.sin(2.0 * math.pi * p), n_frames=4, dt=[0.1, 0.1, 0.1], loop=True)
+        with self.assertRaises(ValueError):
+            bs.scalar_spring(lambda p: math.sin(2.0 * math.pi * p), n_frames=4, dt=[0.1] * 5, loop=True)
+        with self.assertRaises(ValueError):
+            bs.scalar_spring(targets, min_value=5.0, max_value=-5.0)
+
+    def test_clip_builder_readonly_properties(self) -> None:
+        s = bs.Sprite("clip_props", 32, 32, (16, 28))
+        clip = s.clip("run")
+        self.assertEqual(clip.name, "run")
+        self.assertEqual(clip.frame_count, 0)
+        clip.frame(80).frame(90)
+        self.assertEqual(clip.frame_count, 2)
+
+        with self.assertRaises(AttributeError):
+            clip.name = "walk"  # type: ignore[misc]
+        with self.assertRaises(AttributeError):
+            clip.frame_count = 5  # type: ignore[misc]
+
+    def test_sprite_save_compact_vs_default_indented(self) -> None:
+        s = bs.Sprite("compact_save", 32, 32, (16, 28), mode="pixel")
+        s.palette("c", "#AABBCC")
+        s.material("m", base="c")
+        s.poly("p", [(10, 10), (22, 10), (22, 24), (10, 24)], "m")
+        s.clip("idle").frame(100)
+
+        with tempfile.TemporaryDirectory(prefix="bloody_save_") as tmp:
+            default_path = s.save(Path(tmp) / "default.sprite.json")
+            compact_path = s.save(Path(tmp) / "compact.sprite.json", compact=True)
+            default_text = default_path.read_text(encoding="utf-8")
+            compact_text = compact_path.read_text(encoding="utf-8")
+
+            self.assertIn("\n", default_text)
+            self.assertNotIn("\n", compact_text)
+            self.assertLess(len(compact_text), len(default_text))
+            self.assertEqual(json.loads(compact_text), json.loads(default_text))
+            self.assertEqual(json.loads(compact_text), s.to_dict())
+
 
 class TestReferenceKnightsAndCli(unittest.TestCase):
     def _require_binary(self) -> Path:
@@ -496,6 +593,119 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr is not None:
                 proc.stderr.close()
+
+    def test_stamp_clip_to_and_outline_validate_and_build_cleanly(self) -> None:
+        binary = self._require_binary()
+        s = bs.Sprite("stamp_clip_outline", 32, 32, (16, 28), mode="pixel")
+        s.palette("body", "#446688")
+        s.palette("accent", "#DDCC55")
+        s.palette("ink", "#111111")
+        s.material("body_mat", base="body")
+        s.poly("body", [(6, 6), (20, 6), (20, 26), (6, 26)], "body_mat", order=0)
+        s.stamp(
+            "emblem",
+            at=(16, 12),
+            rows=["AAAAAA", "AAAAAA", "AAAAAA", "AAAAAA"],
+            legend={"A": "accent"},
+            order=1,
+            clip_to="body",
+            outline=bs.outline(1.0, "ink"),
+        )
+        s.clip("idle").frame(100)
+
+        parts_by_id = {p["id"]: p for p in s.to_dict()["parts"]}
+        self.assertEqual(parts_by_id["emblem"]["clip_to"], "body")
+        self.assertEqual(parts_by_id["emblem"]["outline"], {"width": 1.0, "color": "ink"})
+
+        vrep = s.validate(bin_path=binary)
+        self.assertTrue(vrep["ok"], f"validate failed: {vrep}")
+        self.assertEqual(vrep["errors"], [])
+        self.assertEqual(vrep["warnings"], [])
+
+        with tempfile.TemporaryDirectory(prefix="bloody_stamp_") as tmp:
+            brep = s.build(Path(tmp), audit=True, bin_path=binary)
+            self.assertTrue(brep["ok"], f"build failed: {brep}")
+            self.assertTrue(brep["audit_passed"])
+            self.assertEqual(brep["audit_errors"], 0)
+            self.assertEqual(brep["audit_warnings"], 0)
+            self.assertTrue(Path(brep["png"]).is_file())
+
+    def test_strict_audit_and_build_fail_on_warnings_and_preserve_existing_atlas(self) -> None:
+        binary = self._require_binary()
+
+        def _make_sprite(color_hex: str, boxes: list[dict[str, object]] | None = None) -> bs.Sprite:
+            sp = bs.Sprite("strict_atlas", 32, 32, (16, 28), mode="pixel")
+            sp.palette("c", color_hex)
+            sp.material("m", base="c")
+            sp.poly("p", [(10, 10), (22, 10), (22, 24), (10, 24)], "m")
+            sp.clip("idle").frame(100, boxes=boxes)
+            return sp
+
+        clean = _make_sprite("#336699")
+        # Non-overlapping hit box produces a boxes warning with 0 audit errors.
+        warn_only = _make_sprite("#DD4422", boxes=[bs.box("hit", 2, 2, 4, 4)])
+        # Zero-area hit box produces a hard audit error.
+        hard_err = _make_sprite("#22DD44", boxes=[bs.box("hit", 12, 12, 0, 0)])
+
+        # Normal audit passes with warnings; CLI audit --strict exits 1 while audit without --strict exits 0.
+        normal_rep = warn_only.audit(strict=False, bin_path=binary)
+        self.assertTrue(normal_rep["passed"])
+        self.assertEqual(normal_rep["errors"], [])
+        self.assertTrue(any(w["check"] == "boxes" for w in normal_rep["warnings"]))
+
+        with tempfile.TemporaryDirectory(prefix="bloody_strict_") as tmp:
+            tmp_path = Path(tmp)
+            warn_doc = warn_only.save(tmp_path / "warn_only.sprite.json", compact=True)
+            cli_normal = subprocess.run(
+                [str(binary), "audit", str(warn_doc)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            cli_strict = subprocess.run(
+                [str(binary), "audit", str(warn_doc), "--strict"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli_normal.returncode, 0)
+            self.assertEqual(cli_strict.returncode, 1)
+
+            # Build a clean atlas first, then verify failing builds do not clobber the existing atlas PNG.
+            out = tmp_path / "out"
+            ok_rep = clean.build(out, audit=True, bin_path=binary)
+            atlas_path = Path(ok_rep["png"])
+            orig_atlas_bytes = atlas_path.read_bytes()
+
+            with self.assertRaises(bs.SpriteError) as ctx_strict:
+                warn_only.build(out, audit=True, strict=True, bin_path=binary)
+            self.assertEqual(ctx_strict.exception.stage, "audit")
+            self.assertTrue(ctx_strict.exception.report.get("strict_failed"))
+            self.assertGreaterEqual(ctx_strict.exception.report.get("audit_warnings", 0), 1)
+            self.assertEqual(atlas_path.read_bytes(), orig_atlas_bytes)
+
+            with self.assertRaises(bs.SpriteError) as ctx_err:
+                hard_err.build(out, audit=True, bin_path=binary)
+            self.assertEqual(ctx_err.exception.stage, "audit")
+            self.assertFalse(ctx_err.exception.report.get("audit_passed", True))
+            self.assertEqual(atlas_path.read_bytes(), orig_atlas_bytes)
+
+        # SDK audit(strict=True) must also report failure on warnings.
+        strict_rep = warn_only.audit(strict=True, bin_path=binary)
+        self.assertFalse(strict_rep["passed"])
+
+    def test_subcommand_help_exits_zero(self) -> None:
+        binary = self._require_binary()
+        for subcmd in ("validate", "render", "audit", "pack", "build", "serve"):
+            with self.subTest(subcommand=subcmd):
+                proc = subprocess.run(
+                    [str(binary), subcmd, "--help"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"{subcmd} --help failed: {proc.stderr}")
+                self.assertIn(f"usage: sprite_author_native {subcmd}", proc.stdout)
 
 
 if __name__ == "__main__":

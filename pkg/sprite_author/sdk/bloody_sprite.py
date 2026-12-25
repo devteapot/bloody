@@ -52,12 +52,24 @@ class SpriteError(RuntimeError):
                     else:
                         parts.append(str(item))
                 detail = "; ".join(parts)
+            elif isinstance(report.get("warnings"), list) and report["warnings"]:
+                parts = []
+                for item in report["warnings"]:
+                    if isinstance(item, dict):
+                        chk = item.get("check", "")
+                        msg = item.get("message") or item.get("detail") or json.dumps(item)
+                        parts.append(f"[{chk}] {msg}" if chk else str(msg))
+                    else:
+                        parts.append(str(item))
+                detail = "; ".join(parts)
             elif report.get("stderr"):
                 detail = str(report["stderr"])
             elif report.get("raw"):
                 detail = str(report["raw"])
             elif report.get("audit_passed") is False:
                 detail = "audit failed"
+            elif report.get("audit_warnings"):
+                detail = f"strict audit failed with {report['audit_warnings']} warning(s)"
             else:
                 detail = json.dumps(report)
             message = f"sprite_author {self.stage} failed: {detail}"
@@ -565,7 +577,7 @@ def damped_spring_chain(
 def scalar_spring(
     targets: Sequence[float] | Callable[[float], float],
     n_frames: int | None = None,
-    dt: float = 0.08,
+    dt: float | Sequence[float] = 0.08,
     stiffness: float = 24.0,
     damping: float = 4.5,
     loop: bool = False,
@@ -573,13 +585,25 @@ def scalar_spring(
     initial_vel: float = 0.0,
     warmup_cycles: int = 8,
     substeps: int = 6,
+    min_value: float | None = None,
+    max_value: float | None = None,
 ) -> list[float]:
     """Integrates a 1D damped spring following `targets` for secondary motion (bobs, squash lag).
 
     `targets` may be a sequence of per-frame target values or a callable `fn(phase)` taking
     normalized phase in `[0, 1)` (requiring `n_frames`). Set `loop=True` to warm up over
     `warmup_cycles` periods so frame `n_frames - 1` wraps smoothly back to frame `0`.
+
+    `dt` may be a positive float or a sequence of per-frame positive floats. When `dt` is a
+    sequence, its length must equal `n_frames` when `loop=True`, or equal `n_frames` or
+    `n_frames - 1` when `loop=False`. Optional `min_value` and `max_value` clamp each
+    integration step and the returned values.
     """
+    if min_value is not None and max_value is not None and float(min_value) > float(max_value):
+        raise ValueError(f"min_value ({min_value}) must be <= max_value ({max_value})")
+    if isinstance(dt, (str, bytes)):
+        raise TypeError("dt must be a float or a sequence of floats, not str or bytes")
+
     is_callable = callable(targets)
     if is_callable:
         if n_frames is None or n_frames <= 0:
@@ -595,7 +619,53 @@ def scalar_spring(
             raise ValueError("targets sequence must not be empty")
 
     substeps_i = max(1, int(substeps))
-    h = float(dt) / float(substeps_i)
+    dt_is_seq = isinstance(dt, Sequence)
+    dt_seq: list[float] = []
+    dt_scalar = 0.0
+    if dt_is_seq:
+        dt_seq = [float(d) for d in dt]
+        if loop:
+            if len(dt_seq) != count:
+                raise ValueError(
+                    f"dt sequence length must equal n_frames ({count}) when loop=True, got {len(dt_seq)}"
+                )
+        else:
+            valid_lens = (1,) if count == 1 else (count - 1, count)
+            if len(dt_seq) not in valid_lens:
+                expected = "1" if count == 1 else f"{count - 1} or {count}"
+                raise ValueError(
+                    f"dt sequence length must be {expected} when loop=False, got {len(dt_seq)}"
+                )
+        if any(d <= 0.0 for d in dt_seq):
+            raise ValueError("dt sequence values must be > 0")
+    else:
+        dt_scalar = float(dt)
+        if dt_scalar <= 0.0:
+            raise ValueError("dt must be > 0")
+
+    min_v = float(min_value) if min_value is not None else None
+    max_v = float(max_value) if max_value is not None else None
+
+    def _clamp(val: float) -> float:
+        if min_v is not None and val < min_v:
+            return min_v
+        if max_v is not None and val > max_v:
+            return max_v
+        return val
+
+    def _step(x: float, v: float, tgt: float, h: float) -> tuple[float, float]:
+        a = stiffness * (tgt - x) - damping * v
+        v += a * h
+        x += v * h
+        if min_v is not None and x < min_v:
+            x = min_v
+            if v < 0.0:
+                v = 0.0
+        if max_v is not None and x > max_v:
+            x = max_v
+            if v > 0.0:
+                v = 0.0
+        return x, v
 
     def _target_periodic(frame_pos: float) -> float:
         if is_callable:
@@ -608,44 +678,42 @@ def scalar_spring(
         return seq[i0] * (1.0 - frac) + seq[i1] * frac
 
     if loop:
-        x = float(initial_value) if initial_value is not None else _target_periodic(0.0)
+        x = _clamp(float(initial_value) if initial_value is not None else _target_periodic(0.0))
         v = float(initial_vel)
         total_steps = (warmup_cycles + 1) * count * substeps_i
         record_start = warmup_cycles * count * substeps_i
         recorded: list[float] = []
         for step in range(total_steps):
+            frame_idx = (step // substeps_i) % count
+            h = (dt_seq[frame_idx] if dt_is_seq else dt_scalar) / float(substeps_i)
             tgt = _target_periodic(step / float(substeps_i))
-            a = stiffness * (tgt - x) - damping * v
-            v += a * h
-            x += v * h
+            x, v = _step(x, v, tgt, h)
             if step >= record_start and (step - record_start) % substeps_i == 0:
-                recorded.append(x)
+                recorded.append(_clamp(x))
         return recorded[:count]
 
     t0 = float(targets(0.0)) if is_callable else seq[0]
-    x = float(initial_value) if initial_value is not None else t0
+    x = _clamp(float(initial_value) if initial_value is not None else t0)
     v = float(initial_vel)
     recorded = [x]
     for fi in range(1, count):
+        frame_dt = dt_seq[fi - 1] if dt_is_seq else dt_scalar
+        h = frame_dt / float(substeps_i)
         if is_callable:
             p_prev = (fi - 1) / float(count)
             p_next = fi / float(count)
             for sub in range(1, substeps_i + 1):
                 frac = sub / float(substeps_i)
                 tgt = float(targets(p_prev + (p_next - p_prev) * frac))
-                a = stiffness * (tgt - x) - damping * v
-                v += a * h
-                x += v * h
+                x, v = _step(x, v, tgt, h)
         else:
             prev_t = seq[min(fi - 1, len(seq) - 1)]
             next_t = seq[min(fi, len(seq) - 1)]
             for sub in range(1, substeps_i + 1):
                 frac = sub / float(substeps_i)
                 tgt = prev_t + (next_t - prev_t) * frac
-                a = stiffness * (tgt - x) - damping * v
-                v += a * h
-                x += v * h
-        recorded.append(x)
+                x, v = _step(x, v, tgt, h)
+        recorded.append(_clamp(x))
     return recorded
 
 
@@ -921,7 +989,11 @@ def part_override(
 
 
 def box(tag: str, x: float, y: float, w: float, h: float) -> dict[str, Any]:
-    """Constructs a per-frame tagged box (hurtbox, hitbox, pushbox)."""
+    """Constructs a per-frame tagged box.
+
+    `"hit"` and `"hurt"` are the standard box tags. Custom tags such as `"push"` or
+    `"grab"` are accepted by the runtime and emit a validation warning.
+    """
     return {
         "tag": str(tag),
         "x": round(float(x), 3),
@@ -954,6 +1026,16 @@ def socket_override(
 class ClipBuilder:
     def __init__(self, data: dict[str, Any]) -> None:
         self._data = data
+
+    @property
+    def name(self) -> str:
+        """Returns the clip name."""
+        return str(self._data["name"])
+
+    @property
+    def frame_count(self) -> int:
+        """Returns the number of frames appended to this clip."""
+        return len(self._data["frames"])
 
     def frame(
         self,
@@ -1246,6 +1328,8 @@ class Sprite:
         legend: dict[str, str] | None = None,
         bone: str = "",
         order: int = 0,
+        clip_to: str = "",
+        outline: dict[str, Any] | None = None,
         visible: bool = True,
         upright: bool = False,
     ) -> str:
@@ -1255,6 +1339,8 @@ class Sprite:
             "",
             bone,
             order,
+            clip_to=clip_to,
+            outline=outline,
             visible=visible,
         )
 
@@ -1300,13 +1386,23 @@ class Sprite:
             doc["allow"] = list(self._allow)
         return doc
 
-    def to_json(self, indent: int | None = None) -> str:
+    def to_json(self, indent: int | None = None, compact: bool = False) -> str:
+        if compact:
+            return json.dumps(self.to_dict(), indent=None, separators=(",", ":"))
         return json.dumps(self.to_dict(), indent=indent)
 
-    def save(self, path: str | os.PathLike[str], indent: int | None = 2) -> Path:
+    def save(
+        self,
+        path: str | os.PathLike[str],
+        indent: int | None = 2,
+        compact: bool = False,
+    ) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(self.to_json(indent=indent), encoding="utf-8")
+        out.write_text(
+            self.to_json(indent=None if compact else indent, compact=compact),
+            encoding="utf-8",
+        )
         return out
 
     def _run_cli(
@@ -1319,7 +1415,7 @@ class Sprite:
         binary = resolve_binary(bin_path)
         with tempfile.TemporaryDirectory(prefix="bloody_sprite_") as tmp:
             doc_file = Path(tmp) / "_tmp_doc.sprite.json"
-            self.save(doc_file, indent=None)
+            self.save(doc_file, compact=True)
             cmd = [str(binary), subcmd, str(doc_file), *extra_args]
             proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
             data = _parse_cli_output(subcmd, proc)
@@ -1352,16 +1448,20 @@ class Sprite:
     def audit(
         self,
         out_path: str | os.PathLike[str] | None = None,
+        strict: bool = False,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         """Runs the sprite audit suite and returns the structured `AuditReport` dict.
 
+        Pass `strict=True` to forward `--strict` to the CLI so warnings also fail the audit.
         Raises `SpriteError` if execution failed before auditing started (such as usage,
         I/O, parse, or validation errors).
         """
         args: list[str] = []
         if out_path is not None:
             args.extend(["--out", str(out_path)])
+        if strict:
+            args.append("--strict")
         _, data = self._run_cli("audit", args, bin_path=bin_path, allow_fail=True)
         stage = str(data.get("stage", ""))
         if stage in _PRE_AUDIT_STAGES or "passed" not in data:
@@ -1386,20 +1486,39 @@ class Sprite:
         out_dir: str | os.PathLike[str],
         sheet_layout: str = "dual",
         audit: bool = True,
+        strict: bool = False,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         """Builds atlas PNG, manifest, APNG, contact sheet, and runs audit by default.
 
         Raises `SpriteError` carrying the structured report if validation, build, or audit
         fails (including when `audit=True` and `audit_passed` is `False`). Pass `audit=False`
-        to skip auditing.
+        to skip auditing. Pass `strict=True` to forward `--strict` to the CLI and raise
+        `SpriteError` if the CLI exits non-zero or reports warnings or errors.
         """
         args = ["--out-dir", str(out_dir), "--sheet-layout", str(sheet_layout)]
         if not audit:
             args.append("--no-audit")
+        if strict:
+            args.append("--strict")
         rc, data = self._run_cli("build", args, bin_path=bin_path, allow_fail=True)
-        if rc != 0 or data.get("ok") is False or (audit and data.get("audit_passed") is False):
-            stage = str(data.get("stage") or ("audit" if data.get("audit_passed") is False else "build"))
+        has_warnings = bool(data.get("audit_warnings")) or bool(data.get("warnings"))
+        has_errors = bool(data.get("audit_errors")) or bool(data.get("errors"))
+        strict_failed = strict and (has_warnings or has_errors)
+        if (
+            rc != 0
+            or data.get("ok") is False
+            or (audit and data.get("audit_passed") is False)
+            or strict_failed
+        ):
+            stage = str(
+                data.get("stage")
+                or (
+                    "audit"
+                    if (data.get("audit_passed") is False or (audit and strict_failed))
+                    else "build"
+                )
+            )
             raise SpriteError(data, stage=stage)
         return data
 
