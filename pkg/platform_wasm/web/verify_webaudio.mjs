@@ -310,7 +310,7 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.ok(Math.abs(audio.masterGain.gain.value - 0.35) < 1e-5, "S8-81: SET_MASTER while muted must apply on unmute");
 }
 
-// S8-82: tab hidden while muted then shown then unmuted must resume suspended context
+// S8-82 & R2-S8-19: tab hidden while muted then shown resumes context while staying silent
 {
   const prevDoc = globalThis.document;
   const listeners = new Map();
@@ -326,10 +326,16 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
     assert.equal(audio.ctx.state, "suspended");
     globalThis.document.hidden = false;
     listeners.get("visibilitychange")();
-    assert.equal(audio.ctx.state, "suspended", "stays suspended while still muted");
+    await Promise.resolve();
+    assert.equal(audio.ctx.state, "running", "R2-S8-19: showing tab while muted must resume context");
+    assert.equal(audio.masterGain.gain.value, 0, "R2-S8-19: output stays silent while muted");
+    send(audio, playTone(50));
+    audio.ctx.oscillators.at(-1).onended();
+    assert.deepEqual(audio.drainEndedVoices(), [50], "R2-S8-19: tones played while muted must end normally");
     audio.setMuted(false);
     await Promise.resolve();
-    assert.equal(audio.ctx.state, "running", "S8-82: setMuted(false) must resume suspended AudioContext");
+    assert.equal(audio.ctx.state, "running");
+    assert.equal(audio.masterGain.gain.value, 1);
   } finally {
     globalThis.document = prevDoc;
   }
@@ -344,7 +350,9 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   send(audio, voiceOp(AUDIO_OP.PAUSE_VOICE, 30));
   assert.equal(osc1.stopped, true, "S8-83: pause must stop tone oscillator");
   assert.equal(osc1.onended, null, "S8-83: paused tone must not fire ended while paused");
-  const gainNode = audio.voices.get(30).gainNode;
+  const voice = audio.voices.get(30);
+  const gainNode = voice.gainNode;
+  const envNode = voice.envNode;
   const rampCountBeforeFade = gainNode.gain.ramps.length;
   send(audio, [AUDIO_OP.FADE_VOICE, u(30), f(1.0), u(20)]);
   assert.equal(gainNode.gain.ramps.length, rampCountBeforeFade, "S8-83: fade while paused must not ramp live gain");
@@ -357,10 +365,60 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.notEqual(osc2, osc1, "S8-83: resume must create a new oscillator");
   // Remaining duration is 0.3 - 0.05 = 0.25s, so stop is scheduled at 0.6 + 0.25 + 0.05 = 0.90s
   assert.ok(Math.abs(osc2.stops[0][0] - 0.9) < 1e-4, `S8-83: expected stop at 0.90, got ${osc2.stops[0][0]}`);
-  const lastRamp = gainNode.gain.ramps.at(-1);
-  assert.equal(lastRamp[0], "linear");
-  assert.equal(lastRamp[1], 0);
-  assert.ok(Math.abs(lastRamp[2] - 0.85) < 1e-4, `S8-83: release ramp must end at 0.85, got ${lastRamp[2]}`);
+  const lastEnvRamp = envNode.gain.ramps.at(-1);
+  assert.equal(lastEnvRamp[0], "linear");
+  assert.equal(lastEnvRamp[1], 0);
+  assert.ok(Math.abs(lastEnvRamp[2] - 0.85) < 1e-4, `S8-83: release ramp must end at 0.85, got ${lastEnvRamp[2]}`);
+  assert.ok(Math.abs(gainNode.gain.value - audio._normGain(1.0)) < 1e-4, "R2-S8-18: resumed tone must apply queued fade gain");
+}
+
+// R2-S8-17: changing a tone's params or fading keeps its ADSR sustain and release envelope intact
+{
+  const audio = await newAudio();
+  send(audio,
+    [AUDIO_OP.PLAY_TONE, u(0), f(440), f(0.5), f(0), f(0.6), u(0), u(60), u(0)],
+    [AUDIO_OP.PLAY_TONE, u(0), f(330), f(0.5), f(0), f(0), u(1), u(61), u(0)],
+  );
+  const oneshot = audio.voices.get(60);
+  const looping = audio.voices.get(61);
+  assert.notEqual(oneshot.envNode, oneshot.gainNode, "R2-S8-17: envelope and voice gain must use separate nodes");
+  const envRampsBefore = [...oneshot.envNode.gain.ramps];
+  const loopEnvRampsBefore = [...looping.envNode.gain.ramps];
+
+  audio.ctx.currentTime = 0.2;
+  send(audio,
+    [AUDIO_OP.SET_VOICE_PARAMS, u(60), f(0.5), f(0), f(1.2)],
+    [AUDIO_OP.FADE_VOICE, u(60), f(0.25), u(100)],
+    [AUDIO_OP.SET_VOICE_PARAMS, u(61), f(0.5), f(0), f(1)],
+  );
+  assert.deepEqual(oneshot.envNode.gain.ramps, envRampsBefore, "R2-S8-17: param/fade must not cancel tone release envelope");
+  assert.deepEqual(looping.envNode.gain.ramps, loopEnvRampsBefore, "R2-S8-17: param change must keep 0.65 sustain on envNode");
+  assert.ok(Math.abs(looping.envNode.gain.value - 0.65) < 1e-5, "R2-S8-17: looping tone sustain must remain 0.65");
+  const relRamp = oneshot.envNode.gain.ramps.at(-1);
+  assert.equal(relRamp[0], "linear");
+  assert.equal(relRamp[1], 0);
+  assert.ok(Math.abs(relRamp[2] - 0.6) < 1e-5, `R2-S8-17: release ramp to 0 at 0.6s must remain intact, got ${relRamp[2]}`);
+}
+
+// R2-S8-18: gain changes and fades while a clip is paused apply on resume
+{
+  const audio = await newAudio();
+  send(audio, playClip(70, 1));
+  const v1 = audio.voices.get(70);
+  send(audio,
+    voiceOp(AUDIO_OP.PAUSE_VOICE, 70),
+    [AUDIO_OP.SET_VOICE_PARAMS, u(70), f(0.1), f(0), f(1)],
+    voiceOp(AUDIO_OP.RESUME_VOICE, 70),
+  );
+  assert.ok(Math.abs(v1.gainNode.gain.value - audio._normGain(0.1)) < 1e-4,
+    `R2-S8-18: resumed clip must use gain 0.1, got ${v1.gainNode.gain.value}`);
+
+  send(audio,
+    voiceOp(AUDIO_OP.PAUSE_VOICE, 70),
+    [AUDIO_OP.FADE_VOICE, u(70), f(0.0), u(50)],
+    voiceOp(AUDIO_OP.RESUME_VOICE, 70),
+  );
+  assert.equal(v1.gainNode.gain.value, 0, "R2-S8-18: paused clip faded to 0 must resume at gain 0");
 }
 
 // S8-84: streams pushed while suspended do not accumulate AudioBufferSourceNodes

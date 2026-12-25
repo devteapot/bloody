@@ -103,6 +103,18 @@ function eventInside(e, selector) {
   return isInside(inner, selector) || isInside(e.target, selector);
 }
 
+function keyInside(e, selector) {
+  return eventInside(e, selector)
+    || (typeof document !== "undefined" && isInside(document.activeElement, selector));
+}
+
+export function isDomKeyEvent(e, overlaySelector = "") {
+  const keyOwnerSelector = overlaySelector ? `${TEXT_ENTRY_SELECTOR}, ${overlaySelector}` : TEXT_ENTRY_SELECTOR;
+  if (keyInside(e, keyOwnerSelector)) return true;
+  const activates = e.code === "Space" || e.code === "Enter" || e.code === "NumpadEnter";
+  return activates && keyInside(e, BUTTON_SELECTOR);
+}
+
 /**
  * Attach keyboard (with 256-bit USB HID state and blur release), pointer + pointer-lock,
  * and gamepad + rumble input to a canvas.
@@ -229,8 +241,8 @@ export function attachWebInput(canvas, handlers = {}) {
     }
     hidU32.fill(0);
     hidPressedLatch.fill(0);
-    pointerButtons = 0;
     pointerPressedLatch = 0;
+    updatePointerButtons(pointerX, pointerY, 0);
     mouseDx = 0;
     mouseDy = 0;
     for (const t of activeTouches.values()) {
@@ -253,15 +265,8 @@ export function attachWebInput(canvas, handlers = {}) {
     };
   }
 
-  function keyInside(e, selector) {
-    return eventInside(e, selector)
-      || (typeof document !== "undefined" && isInside(document.activeElement, selector));
-  }
-
   function isDomKey(e) {
-    if (keyInside(e, keyOwnerSelector)) return true;
-    const activates = e.code === "Space" || e.code === "Enter" || e.code === "NumpadEnter";
-    return activates && keyInside(e, BUTTON_SELECTOR);
+    return isDomKeyEvent(e, overlaySelector);
   }
 
   // Pointer guards look only at the event target. Focus moves off a DOM control after pointerdown,

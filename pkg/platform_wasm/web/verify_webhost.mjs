@@ -48,7 +48,7 @@ let nextTimerId = 1;
 
 const body = new FakeElement("body");
 const win = Object.assign(new FakeTarget(), { devicePixelRatio: 2 });
-const doc = Object.assign(new FakeTarget(), { hidden: false, activeElement: body, pointerLockElement: null });
+const doc = Object.assign(new FakeTarget(), { hidden: false, activeElement: body, body, pointerLockElement: null });
 Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
 Object.defineProperty(globalThis, "performance", { value: { now: () => clock }, configurable: true });
 Object.assign(globalThis, {
@@ -85,6 +85,9 @@ const { attachWebInput, clampFrameDt, createIndexedDbStorage, createStorageDrive
 const { BloodyWebHost, createBloodyWebHost } = await import("./bloody_webhost.js");
 const { AUDIO_OP, BloodyWebAudio, CLIP_READINESS } = await import("./bloody_webaudio.js");
 const { BloodyWebAssets } = await import("./bloody_webassets.js");
+const { attachBloodyInput } = await import("./bloody_web3d.js");
+const { buildWebFontAtlas } = await import("./bloody_webfont.js");
+const { mountBloodyWebGpu } = await import("./bloody_webgpu.js");
 
 function fakeWasm({ maxBytes = 1 << 20, ...extra } = {}) {
   const memory = new WebAssembly.Memory({ initial: 4 });
@@ -835,6 +838,161 @@ check("S8-93, S8-94, S8-95: BloodyWebAssets isolates cache copies, keys by resol
     assert.deepEqual([...res], [7, 8], "S8-95: loadBytes must resolve even when IDB put aborts");
   } finally {
     globalThis.indexedDB = prevIdb;
+  }
+});
+
+check("R2-S8-16: buildWebFontAtlas exports zero bearing for left-overhanging glyphs", () => {
+  const prevCreate = doc.createElement;
+  doc.createElement = () => ({
+    width: 0,
+    height: 0,
+    getContext: () => ({
+      font: "",
+      textAlign: "",
+      textBaseline: "",
+      lineJoin: "",
+      miterLimit: 0,
+      strokeStyle: "",
+      fillStyle: "",
+      lineWidth: 0,
+      clearRect() {},
+      strokeText() {},
+      fillText() {},
+      measureText: (ch) => ({
+        width: 28,
+        actualBoundingBoxLeft: ch === "f" || ch === "j" ? 9 : 1,
+        actualBoundingBoxRight: 34,
+        actualBoundingBoxAscent: 48,
+        actualBoundingBoxDescent: 14,
+      }),
+    }),
+  });
+  try {
+    const atlas = buildWebFontAtlas({ style: "italic", pixelSize: 64 });
+    const dv = new DataView(atlas.desc.buffer, atlas.desc.byteOffset, atlas.desc.byteLength);
+    for (let slot = 0; slot < 96; slot++) {
+      assert.equal(atlas.bearings[slot], 0, `slot ${slot} bearing must be 0`);
+      assert.equal(dv.getFloat32(416 + slot * 4, true), 0, `desc bearing for slot ${slot} must be 0`);
+    }
+  } finally {
+    doc.createElement = prevCreate;
+  }
+});
+
+check("R2-S8-37: attachBloodyInput ignores keys typed into page text fields", () => {
+  const before = win.listenerCount + doc.listenerCount;
+  const canvas = new FakeElement("canvas");
+  const input = attachBloodyInput(canvas);
+  const fields = [
+    new FakeElement("input"),
+    new FakeElement("textarea"),
+    new FakeElement("select"),
+    new FakeElement("div", { contenteditable: "true" }),
+  ];
+  for (const field of fields) {
+    assert.equal(win.fire("keydown", { code: "KeyW", target: field }).defaultPrevented, false);
+    assert.equal(win.fire("keydown", { code: "Space", target: field }).defaultPrevented, false);
+    doc.activeElement = field;
+    assert.equal(win.fire("keydown", { code: "KeyW", target: body }).defaultPrevented, false);
+    doc.activeElement = body;
+  }
+  assert.equal(input.keys.size, 0, "keys typed in text fields must not enter input.keys");
+  assert.equal(win.fire("keydown", { code: "KeyW", target: body }).defaultPrevented, false);
+  assert.equal(win.fire("keydown", { code: "Space", target: body }).defaultPrevented, true);
+  assert.deepEqual([...input.keys], ["KeyW", "Space"]);
+  setHidden(true);
+  assert.equal(input.keys.size, 0, "hiding page clears held keys");
+  setHidden(false);
+  input.destroy();
+  assert.equal(win.listenerCount + doc.listenerCount, before);
+  assert.equal(canvas.listenerCount, 0);
+});
+
+check("R2-S8-38: attachWebInput blur with held pointer button invokes onPointerUp once", () => {
+  const canvas = new FakeElement("canvas");
+  const events = [];
+  const input = attachWebInput(canvas, {
+    onPointerDown: (_x, _y, b) => events.push(`down${b}`),
+    onPointerUp: (_x, _y, b) => events.push(`up${b}`),
+  });
+  canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 12, clientY: 14 });
+  win.fire("blur");
+  canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 1, clientX: 12, clientY: 14 });
+  assert.deepEqual(events, ["down1", "up1"]);
+  assert.equal(input.getPointer().buttons, 0);
+  input.detach();
+});
+
+check("R2-S8-39: mountBloodyWebGpu clears held keys on blur and visibility hide", async () => {
+  const before = win.listenerCount + doc.listenerCount;
+  const prevNav = globalThis.navigator;
+  const prevFetch = globalThis.fetch;
+  const prevInst = WebAssembly.instantiate;
+  const steps = [];
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      gpu: {
+        requestAdapter: async () => ({
+          features: new Set(),
+          requestDevice: async () => ({
+            queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
+            createBuffer: () => ({ destroy() {} }),
+            createTexture: () => ({ createView: () => ({}), destroy() {} }),
+            createSampler: () => ({}),
+            createShaderModule: () => ({}),
+            createBindGroupLayout: () => ({}),
+            createPipelineLayout: () => ({}),
+            createRenderPipeline: () => ({}),
+            createBindGroup: () => ({}),
+            createCommandEncoder: () => ({
+              beginRenderPass: () => ({ end() {} }),
+              finish: () => ({}),
+            }),
+          }),
+        }),
+        getPreferredCanvasFormat: () => "bgra8unorm",
+      },
+    },
+    configurable: true,
+  });
+  globalThis.fetch = async () => new Response(EMPTY_WASM);
+  WebAssembly.instantiate = async () => ({
+    instance: {
+      exports: {
+        memory: new WebAssembly.Memory({ initial: 1 }),
+        init() {},
+        step_frame(ax, ay, btns) { steps.push([ax, ay, btns]); },
+        cmd_ptr: () => 0,
+        cmd_len: () => 0,
+      },
+    },
+  });
+  try {
+    const canvas = Object.assign(new FakeElement("canvas"), {
+      getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
+    });
+    const mounted = await mountBloodyWebGpu(canvas, "game.wasm");
+    win.fire("keydown", { code: "KeyD", target: body });
+    tick();
+    assert.deepEqual(steps.at(-1), [1, 0, 0]);
+    win.fire("blur");
+    tick();
+    assert.deepEqual(steps.at(-1), [0, 0, 0], "blur must clear held keys");
+
+    win.fire("keydown", { code: "KeyW", target: body });
+    tick();
+    assert.deepEqual(steps.at(-1), [0, 1, 0]);
+    setHidden(true);
+    tick();
+    assert.deepEqual(steps.at(-1), [0, 0, 0], "page hide must clear held keys");
+    setHidden(false);
+
+    mounted.destroy();
+    assert.equal(win.listenerCount + doc.listenerCount, before);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+    globalThis.fetch = prevFetch;
+    WebAssembly.instantiate = prevInst;
   }
 });
 

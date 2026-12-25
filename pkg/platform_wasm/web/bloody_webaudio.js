@@ -129,8 +129,8 @@ export class BloodyWebAudio {
         if (!this.ctx) return;
         if (document.hidden) {
           if (this.ctx.state === "running") this.ctx.suspend();
-        } else if (this.unlocked && !this.muted && this.ctx.state === "suspended") {
-          this.ctx.resume();
+        } else if (this.unlocked && this.ctx.state === "suspended") {
+          Promise.resolve(this.ctx.resume()).catch(() => {});
         }
       });
     }
@@ -373,43 +373,42 @@ export class BloodyWebAudio {
     const maxFreq = Math.max(20, (ctx.sampleRate || 48000) * 0.49);
     osc.frequency.setValueAtTime(clampFinite(rec.baseFreq * rec.pitch, 20, maxFreq, 440), now);
 
-    const normGain = this._normGain(rec.gain);
     const attack = rec.looping ? 0.005 : Math.min(0.005, rec.durationSec * 0.25);
     const decay = Math.min(0.06, rec.durationSec * 0.25);
     const sustain = 0.65;
     const release = Math.min(0.08, rec.durationSec * 0.35);
     const relStart = rec.looping ? Infinity : Math.max(attack + decay, rec.durationSec - release);
 
-    const g = rec.gainNode.gain;
+    const g = rec.envNode.gain;
     g.cancelScheduledValues(now);
     if (fromElapsedSec <= 0) {
       g.setValueAtTime(0, now);
-      g.linearRampToValueAtTime(normGain, now + attack);
-      g.linearRampToValueAtTime(normGain * sustain, now + attack + decay);
+      g.linearRampToValueAtTime(1, now + attack);
+      g.linearRampToValueAtTime(sustain, now + attack + decay);
     } else if (fromElapsedSec < attack && attack > 0) {
-      g.setValueAtTime(normGain * (fromElapsedSec / attack), now);
-      g.linearRampToValueAtTime(normGain, now + (attack - fromElapsedSec));
-      g.linearRampToValueAtTime(normGain * sustain, now + (attack + decay - fromElapsedSec));
+      g.setValueAtTime(fromElapsedSec / attack, now);
+      g.linearRampToValueAtTime(1, now + (attack - fromElapsedSec));
+      g.linearRampToValueAtTime(sustain, now + (attack + decay - fromElapsedSec));
     } else if (fromElapsedSec < attack + decay && decay > 0) {
       const frac = (fromElapsedSec - attack) / decay;
-      g.setValueAtTime(normGain * (1 - frac * (1 - sustain)), now);
-      g.linearRampToValueAtTime(normGain * sustain, now + (attack + decay - fromElapsedSec));
+      g.setValueAtTime(1 - frac * (1 - sustain), now);
+      g.linearRampToValueAtTime(sustain, now + (attack + decay - fromElapsedSec));
     } else if (!rec.looping && fromElapsedSec > relStart) {
       const relDur = Math.max(0.0001, rec.durationSec - relStart);
       const frac = Math.min(1, (fromElapsedSec - relStart) / relDur);
-      g.setValueAtTime(normGain * sustain * (1 - frac), now);
+      g.setValueAtTime(sustain * (1 - frac), now);
     } else {
-      g.setValueAtTime(normGain * sustain, now);
+      g.setValueAtTime(sustain, now);
     }
 
     if (!rec.looping) {
       if (fromElapsedSec < relStart) {
-        g.setValueAtTime(normGain * sustain, now + (relStart - fromElapsedSec));
+        g.setValueAtTime(sustain, now + (relStart - fromElapsedSec));
       }
       g.linearRampToValueAtTime(0, now + remaining);
     }
 
-    osc.connect(rec.gainNode);
+    osc.connect(rec.envNode);
     rec.osc = osc;
     rec.startTime = now;
     rec.elapsedSec = fromElapsedSec;
@@ -444,11 +443,14 @@ export class BloodyWebAudio {
     this._stealOldestVoiceIfFull();
 
     const ctx = this.ctx;
+    const envNode = ctx.createGain();
     const gainNode = ctx.createGain();
+    gainNode.gain.value = this._normGain(gain);
     const panner = ctx.createStereoPanner();
     panner.pan.value = clampedPan;
 
     const busIdx = bus < BUS_COUNT ? bus : BUS_SFX;
+    envNode.connect(gainNode);
     gainNode.connect(panner);
     panner.connect(this.busInputs[busIdx]);
 
@@ -460,6 +462,7 @@ export class BloodyWebAudio {
       baseFreq,
       pitch: 1,
       durationSec,
+      envNode,
       gainNode,
       panner,
       panner3d: null,
@@ -629,9 +632,9 @@ export class BloodyWebAudio {
         try { o.stop(); } catch (e) {}
         try { o.disconnect(); } catch (e) {}
       }
-      if (v.gainNode) {
-        v.gainNode.gain.cancelScheduledValues(now);
-        v.gainNode.gain.setValueAtTime(0, now);
+      if (v.envNode) {
+        v.envNode.gain.cancelScheduledValues(now);
+        v.envNode.gain.setValueAtTime(0, now);
       }
     }
   }
@@ -641,6 +644,11 @@ export class BloodyWebAudio {
     const v = this.voices.get(voiceId);
     if (!v || !v.paused) return;
     v.paused = false;
+    const now = this.ctx.currentTime;
+    if (v.gainNode) {
+      v.gainNode.gain.cancelScheduledValues(now);
+      v.gainNode.gain.setValueAtTime(this._normGain(v.gain), now);
+    }
     if (v.kind === "clip") {
       this._startClipSource(v, v.pausedOffset);
     } else if (v.kind === "tone") {

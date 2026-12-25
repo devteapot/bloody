@@ -38,7 +38,9 @@ export function buildWebFontAtlas({
     const desc = m.actualBoundingBoxDescent || pixelSize * 0.22;
 
     advances[slot] = adv / pixelSize;
-    bearings[slot] = left / pixelSize;
+    // Canvas2D draws each glyph at its natural pen origin (originX), so left overhang is already
+    // baked into the cell relative to originX and the renderer must not apply an extra bearing shift.
+    bearings[slot] = 0;
 
     if (left > maxLeft) maxLeft = left;
     if (right > maxRight) maxRight = right;

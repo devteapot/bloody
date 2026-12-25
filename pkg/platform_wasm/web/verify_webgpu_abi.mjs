@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { createBloodyWebGpuExecutor, requestBloodyWebGpuDevice, WASM_OP } from "./bloody_webgpu.js";
+import { createBloodyWeb3DRenderer } from "./bloody_web3d.js";
 import {
   BLEND_ADDITIVE,
   BLEND_ALPHA,
@@ -18,6 +19,35 @@ import {
   premultipliedOutputBlendState,
   quadFragmentEntry,
 } from "./bloody_web2d.js";
+
+function extractWgslUsedBindings(code) {
+  const stripped = code.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
+  const declRe = /@(?:group\(\s*(\d+)\s*\)\s*@binding\(\s*(\d+)\s*\)|binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\))\s*var(?:<[^>]*>)?\s+([A-Za-z_]\w*)\b/g;
+  const decls = [];
+  let m;
+  while ((m = declRe.exec(stripped)) !== null) {
+    decls.push({
+      group: Number(m[1] ?? m[4]),
+      binding: Number(m[2] ?? m[3]),
+      name: m[5],
+      start: m.index,
+      end: m.index + m[0].length,
+    });
+  }
+  if (decls.length === 0) return null;
+  let withoutDecls = stripped;
+  for (let i = decls.length - 1; i >= 0; i--) {
+    withoutDecls = withoutDecls.slice(0, decls[i].start) + " " + withoutDecls.slice(decls[i].end);
+  }
+  const byGroup = new Map();
+  for (const d of decls) {
+    if (new RegExp(`\\b${d.name}\\b`).test(withoutDecls)) {
+      if (!byGroup.has(d.group)) byGroup.set(d.group, new Set());
+      byGroup.get(d.group).add(d.binding);
+    }
+  }
+  return byGroup;
+}
 
 function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWidth = 0, swapchainHeight = 0 } = {}) {
   let nextHandle = 1;
@@ -70,12 +100,18 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
       assert.equal(byteLength % 4, 0, `writeBuffer byteLength must be 4-byte aligned, got ${byteLength}`);
       assert.ok(bufferOffset >= 0 && bufferOffset + byteLength <= buffer.size,
         `writeBuffer out of bounds: off=${bufferOffset} len=${byteLength} size=${buffer.size}`);
+      const src = data instanceof ArrayBuffer
+        ? new Uint8Array(data, dataOffset || 0, byteLength)
+        : new Uint8Array(data.buffer, data.byteOffset + (dataOffset || 0), byteLength);
+      buffer.bytes.set(src, bufferOffset);
       log.writeBuffers.push({ id: buffer.id, offset: bufferOffset, byteLength });
     },
     writeTexture(dest, data, layout, size) {
       assert.equal(dest?.texture?.__kind, "texture", "writeTexture requires valid GPUTexture");
       assert.ok(!dest.texture.destroyed, "writeTexture called on destroyed texture");
-      assert.ok(layout.bytesPerRow > 0 && layout.rowsPerImage > 0, "writeTexture requires valid layout");
+      assert.ok((dest.texture.usage & 0x0002) !== 0, "writeTexture target lacks COPY_DST usage");
+      assert.ok(layout.bytesPerRow > 0 && (layout.rowsPerImage === undefined || layout.rowsPerImage > 0),
+        "writeTexture requires valid layout");
       assert.ok(Array.isArray(size) && size.length >= 2, "writeTexture requires size");
       log.writeTextures.push({
         id: dest.texture.id,
@@ -108,6 +144,7 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
         id: nextHandle++,
         size: desc.size,
         usage: desc.usage,
+        bytes: new Uint8Array(desc.size),
         destroyed: false,
         destroy() {
           assert.ok(!this.destroyed, "double destroy on GPUBuffer");
@@ -186,14 +223,30 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
         assert.ok(desc.fragment.entryPoint.length > 0, "fragment entryPoint must be non-empty");
         assert.ok(Array.isArray(desc.fragment.targets) && desc.fragment.targets.length > 0);
       }
+      let autoLayouts = null;
+      if (desc.layout === "auto") {
+        autoLayouts = extractWgslUsedBindings(desc.vertex.module.code);
+        if (!isDepthOnly && desc.fragment.module !== desc.vertex.module) {
+          const fragLayouts = extractWgslUsedBindings(desc.fragment.module.code);
+          if (fragLayouts) {
+            if (!autoLayouts) autoLayouts = new Map();
+            for (const [g, set] of fragLayouts) {
+              if (!autoLayouts.has(g)) autoLayouts.set(g, new Set());
+              for (const b of set) autoLayouts.get(g).add(b);
+            }
+          }
+        }
+      }
       const pipe = {
         __kind: "renderPipeline",
         id: nextHandle++,
         desc,
         isDepthOnly,
+        autoLayouts,
         getBindGroupLayout(index) {
           assert.ok(Number.isInteger(index) && index >= 0);
-          return { __kind: "bindGroupLayout", ownerKind: "render", ownerId: pipe.id, index };
+          const bindings = autoLayouts ? (autoLayouts.get(index) || new Set()) : null;
+          return { __kind: "bindGroupLayout", ownerKind: "render", ownerId: pipe.id, index, bindings };
         },
       };
       log.renderPipelines.push(pipe);
@@ -202,13 +255,16 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
     createComputePipeline(desc) {
       assert.equal(desc?.compute?.module?.__kind, "shaderModule", "computePipeline compute.module must be GPUShaderModule");
       assert.ok(typeof desc.compute.entryPoint === "string" && desc.compute.entryPoint.length > 0);
+      const autoLayouts = desc.layout === "auto" ? extractWgslUsedBindings(desc.compute.module.code) : null;
       const pipe = {
         __kind: "computePipeline",
         id: nextHandle++,
         desc,
+        autoLayouts,
         getBindGroupLayout(index) {
           assert.ok(Number.isInteger(index) && index >= 0);
-          return { __kind: "bindGroupLayout", ownerKind: "compute", ownerId: pipe.id, index };
+          const bindings = autoLayouts ? (autoLayouts.get(index) || new Set()) : null;
+          return { __kind: "bindGroupLayout", ownerKind: "compute", ownerId: pipe.id, index, bindings };
         },
       };
       log.computePipelines.push(pipe);
@@ -217,8 +273,19 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
     createBindGroup(desc) {
       assert.equal(desc?.layout?.__kind, "bindGroupLayout", "createBindGroup requires GPUBindGroupLayout");
       assert.ok(Array.isArray(desc.entries), "createBindGroup requires entries array");
+      const allowedBindings = desc.layout.bindings instanceof Set
+        ? desc.layout.bindings
+        : Array.isArray(desc.layout.entries)
+          ? new Set(desc.layout.entries.map((e) => e.binding))
+          : null;
+      const seenBindings = new Set();
       for (const e of desc.entries) {
         assert.ok(Number.isInteger(e.binding) && e.binding >= 0);
+        if (allowedBindings) {
+          assert.ok(allowedBindings.has(e.binding),
+            `binding index ${e.binding} not present in the bind group layout`);
+        }
+        seenBindings.add(e.binding);
         if (e.resource?.buffer) {
           assert.equal(e.resource.buffer.__kind, "buffer");
           assert.ok(!e.resource.buffer.destroyed, "bindGroup references destroyed buffer");
@@ -227,6 +294,11 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             e.resource?.__kind === "textureView" || e.resource?.__kind === "sampler",
             `invalid bindGroup resource: ${JSON.stringify(e.resource)}`,
           );
+        }
+      }
+      if (allowedBindings) {
+        for (const req of allowedBindings) {
+          assert.ok(seenBindings.has(req), `bind group missing required layout binding ${req}`);
         }
       }
       const bg = { __kind: "bindGroup", id: nextHandle++, layout: desc.layout, entries: desc.entries };
@@ -250,7 +322,10 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
           let passH = 0;
           for (const ca of desc.colorAttachments) {
             assert.equal(ca.view?.__kind, "textureView", "colorAttachment.view must be GPUTextureView");
-            if (ca.view.texture) usedResources.add(ca.view.texture);
+            if (ca.view.texture) {
+              assert.ok((ca.view.texture.usage & 0x0010) !== 0, "color attachment lacks RENDER_ATTACHMENT usage");
+              usedResources.add(ca.view.texture);
+            }
             if (passW === 0 && ca.view.width > 0) {
               passW = ca.view.width;
               passH = ca.view.height;
@@ -259,7 +334,10 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
           if (desc.depthStencilAttachment) {
             const dsa = desc.depthStencilAttachment;
             assert.equal(dsa.view?.__kind, "textureView");
-            if (dsa.view.texture) usedResources.add(dsa.view.texture);
+            if (dsa.view.texture) {
+              assert.ok((dsa.view.texture.usage & 0x0010) !== 0, "depth attachment lacks RENDER_ATTACHMENT usage");
+              usedResources.add(dsa.view.texture);
+            }
             if (passW === 0 && dsa.view.width > 0) {
               passW = dsa.view.width;
               passH = dsa.view.height;
@@ -292,6 +370,18 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             setPipeline(pipe) {
               assert.ok(!rec.ended, "setPipeline after pass.end()");
               assert.equal(pipe?.__kind, "renderPipeline");
+              if (!pipe.isDepthOnly && desc.colorAttachments.length > 0) {
+                assert.equal(pipe.desc.fragment.targets.length, desc.colorAttachments.length,
+                  "pipeline target count must match render pass colorAttachments");
+                for (let i = 0; i < desc.colorAttachments.length; i++) {
+                  const attFmt = desc.colorAttachments[i].view.format;
+                  const targetFmt = pipe.desc.fragment.targets[i].format;
+                  if (attFmt) {
+                    assert.equal(targetFmt, attFmt,
+                      `pipeline target format ${targetFmt} does not match color attachment format ${attFmt}`);
+                  }
+                }
+              }
               rec.pipelines.push(pipe);
             },
             setBindGroup(index, bg) {
@@ -624,7 +714,7 @@ class CmdBuilder {
   const b = new CmdBuilder()
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s("vs/fs"))
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(9).q(20).q(0x108))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(0).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
     .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.DRAW_INDIRECT, (p) => p.u(9).q(0))
@@ -643,7 +733,7 @@ class CmdBuilder {
   const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
   const b = new CmdBuilder()
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s("wgsl"))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(0).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(6).u(4).u(4).u(6).u(2).u(0).q(6).u(1).u(1)) // cube
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(7).u(4).u(4).u(1).u(1).u(0).q(6).u(1).u(1)) // 1-layer 2d-array
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(2).u(0).u(2).u(6).q(0).q(0).u(1).u(2).u(7).q(0).q(0))
@@ -708,7 +798,7 @@ class CmdBuilder {
   const b = new CmdBuilder()
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s("wgsl"))
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(9).q(64).q(0x28))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(0).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
     .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.SET_VERTEX_BUFFER, (p) => p.u(0).u(9).q(0).q(0))
@@ -879,9 +969,15 @@ class CmdBuilder {
     assert.equal(mock2d.log.renderPasses[3].desc.colorAttachments[0].loadOp, "load",
       "S8-77 Web2D: second submit must use load");
 
-    // Web2D WebGL2 backend: S8-75 endRenderTarget must restore canvas viewport
+    // Web2D WebGL2 backend: S8-75 endRenderTarget must restore canvas viewport, R2-S8-9 LoadOp.Load, R2-S8-10 vertex offset, R2-S8-12 texture/RT reuse
     Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
     const viewports = [];
+    const glClears = [];
+    const glBufferDatas = [];
+    const glBufferSubDatas = [];
+    let glTexSeq = 1;
+    const glTexUploads = [];
+    const glFboAttachments = [];
     const glMock = new Proxy({
       getExtension: () => null,
       createShader: () => ({}),
@@ -896,6 +992,334 @@ class CmdBuilder {
       createBuffer: () => ({}),
       bindVertexArray() {},
       bindBuffer() {},
+      bufferData(_t, size) { glBufferDatas.push(size); },
+      bufferSubData(_t, offset, data) { glBufferSubDatas.push({ offset, byteLength: data.byteLength }); },
+      enableVertexAttribArray() {},
+      vertexAttribPointer() {},
+      getUniformLocation: () => ({}),
+      useProgram() {},
+      uniform1i() {},
+      uniform1f() {},
+      createTexture: () => ({ id: glTexSeq++ }),
+      deleteTexture() {},
+      deleteFramebuffer() {},
+      bindTexture(_t, tex) { glMock._boundTex = tex; },
+      texImage2D(_t, _l, _if, w, h, _b, _f, _ty, data) { glTexUploads.push({ tex: glMock._boundTex, w, h, hasData: data !== null }); },
+      texParameteri() {},
+      pixelStorei() {},
+      createFramebuffer: () => ({}),
+      bindFramebuffer() {},
+      framebufferTexture2D(_t, _a, _tt, tex) { glFboAttachments.push(tex); },
+      activeTexture() {},
+      enable() {},
+      disable() {},
+      blendFuncSeparate() {},
+      clearColor() {},
+      clear(mask) { glClears.push(mask); },
+      drawArrays() {},
+      scissor() {},
+      viewport(x, y, w, h) { viewports.push([x, y, w, h]); },
+    }, { get: (t, k) => (k in t ? t[k] : k) });
+    const glCanvas = { width: 64, height: 64, getContext: (kind) => (kind === "webgl2" ? glMock : null) };
+    const wgl = await createBloodyWeb2D(glCanvas);
+    assert.equal(wgl.backend, "WebGL2");
+    glBufferDatas.length = 0;
+    glBufferSubDatas.length = 0;
+    glClears.length = 0;
+    glFboAttachments.length = 0;
+    const rgba2x2 = new Uint8Array(16).fill(200);
+    const glBytes = new CmdBuilder()
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(q.byteLength).u(q.byteLength).raw(q))
+      .op(WASM_OP.DRAW, (p) => p.u(12).u(1).u(0).u(0))
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(55).u(2).u(2).raw(rgba2x2))
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(55).u(2).u(2).f(0).f(1).f(0).f(1).u(1)) // LoadOp.Load on uploaded tex
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(77).u(8).u(8).f(0).f(1).f(0).f(1).u(0)) // LoadOp.Clear
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(77).u(8).u(8).f(0).f(0).f(1).f(1).u(1)) // LoadOp.Load
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.SUBMIT)
+      .bytes();
+    wgl.executeFrame({ buffer: glBytes.buffer }, glBytes.byteOffset, glBytes.byteLength);
+    assert.deepEqual(viewports, [[0, 0, 64, 64], [0, 0, 2, 2], [0, 0, 64, 64], [0, 0, 8, 8], [0, 0, 64, 64], [0, 0, 8, 8], [0, 0, 64, 64]],
+      "S8-75 WebGL2: endRenderTarget must restore full canvas viewport");
+    assert.equal(glClears.length, 2, "R2-S8-9 WebGL2: LoadOp.Load RT passes must not call gl.clear");
+    assert.equal(glBufferDatas.length, 1, "R2-S8-10 WebGL2: non-zero offset WRITE_BUF must not orphan VBO");
+    assert.deepEqual(glBufferSubDatas, [
+      { offset: 0, byteLength: q.byteLength },
+      { offset: q.byteLength, byteLength: q.byteLength },
+    ], "R2-S8-10 WebGL2: vertex writes must land at their given byte offsets");
+    assert.equal(glFboAttachments[0], glTexUploads.at(-2).tex,
+      "R2-S8-12 WebGL2: BEGIN_RT on uploaded texture id must attach existing texture without wiping it");
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+    globalThis.GPUShaderStage = prevStage;
+    globalThis.GPUTextureUsage = prevTexUsage;
+    globalThis.GPUBufferUsage = prevBufUsage;
+  }
+}
+
+// 9. Round 2 regressions: R2-S8-1, R2-S8-7, R2-S8-8, R2-S8-9..13
+// R2-S8-7: strict mock rejects bind group entries omitted from auto layout (unused shader bindings)
+{
+  const m = createStrictMockGpuDevice("bgra8unorm");
+  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
+  const unusedBindingWgsl = `
+@group(0) @binding(0) var<uniform> u_used: vec4<f32>;
+@group(0) @binding(1) var unused_tex: texture_2d<f32>;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return u_used; }
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
+`;
+  const bad = new CmdBuilder()
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(unusedBindingWgsl))
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(2).q(16).q(0x48))
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(3).u(2).u(2).u(0).q(0x06).u(1).u(1))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(2).u(0).u(1).u(2).q(0).q(16).u(1).u(2).u(3).q(0).q(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
+    .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.SUBMIT);
+  assert.throws(() => ex.executeBytes(bad.bytes()), /binding index 1 not present in the bind group layout/,
+    "R2-S8-7: strict mock must reject bind group entries dropped by layout:'auto'");
+  ex.destroy();
+}
+
+// R2-S8-9, R2-S8-11, R2-S8-12, R2-S8-13 on bloody_webgpu.js legacy 2D executor
+{
+  const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
+  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
+
+  // R2-S8-13: WRITE_TEX as very first command before CLEAR_PASS/DRAW must bind that texture (not white fallback)
+  const red2x2 = new Uint8Array([255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]);
+  // R2-S8-11: split vertex upload across 64 KiB (40 KiB + 32 KiB)
+  const chunkA = new Uint8Array(40 * 1024);
+  chunkA[0] = 0xA1;
+  chunkA[chunkA.length - 1] = 0xA2;
+  const chunkB = new Uint8Array(32 * 1024);
+  chunkB[0] = 0xB1;
+  chunkB[chunkB.length - 1] = 0xB2;
+
+  const b = new CmdBuilder()
+    .op(WASM_OP.WRITE_TEX, (p) => p.u(42).u(2).u(2).raw(red2x2))
+    .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(chunkA.byteLength).raw(chunkA))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(chunkA.byteLength).u(chunkB.byteLength).raw(chunkB))
+    .op(WASM_OP.SET_TEX, (p) => p.u(42))
+    .op(WASM_OP.DRAW, (p) => p.u(12).u(1).u(0).u(0))
+    // R2-S8-12 + R2-S8-9: BEGIN_RT with Load on uploaded tex 42, then BEGIN_RT on 43 followed by WRITE_TEX on 43
+    .op(WASM_OP.BEGIN_RT, (p) => p.u(42).u(2).u(2).f(0).f(0).f(0).f(1).u(1))
+    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+    .op(WASM_OP.END_RT)
+    .op(WASM_OP.BEGIN_RT, (p) => p.u(43).u(2).u(2).f(0).f(1).f(0).f(1).u(0))
+    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+    .op(WASM_OP.END_RT)
+    .op(WASM_OP.WRITE_TEX, (p) => p.u(43).u(2).u(2).raw(red2x2))
+    .op(WASM_OP.SUBMIT);
+
+  ex.executeBytes(b.bytes());
+  const tex42 = ex.resources.textures.get(42).texture;
+  const mainBg = m.log.renderPasses[0].bindGroups[0].bg;
+  assert.equal(mainBg.entries[0].resource.textureId, tex42.id,
+    "R2-S8-13: texture uploaded before first 2D draw must bind its own texture, not white fallback");
+  const drawnVbId = m.log.renderPasses[0].vertexBuffers[0].bufId;
+  const drawnVb = m.log.buffers.find((buf) => buf.id === drawnVbId);
+  assert.equal(drawnVb.bytes[0], 0xA1, "R2-S8-11: grown vertex buffer must preserve first chunk start");
+  assert.equal(drawnVb.bytes[chunkA.length - 1], 0xA2, "R2-S8-11: grown vertex buffer must preserve first chunk end");
+  assert.equal(drawnVb.bytes[chunkA.length], 0xB1, "R2-S8-11: grown vertex buffer must contain second chunk start");
+  assert.equal(drawnVb.bytes[chunkA.length + chunkB.length - 1], 0xB2,
+    "R2-S8-11: grown vertex buffer must contain second chunk end");
+  assert.equal(m.log.renderPasses[1].desc.colorAttachments[0].loadOp, "load",
+    "R2-S8-9: BEGIN_RT loadOp=1 must pass loadOp='load'");
+  assert.equal(m.log.renderPasses[2].desc.colorAttachments[0].loadOp, "clear",
+    "R2-S8-9: BEGIN_RT loadOp=0 must pass loadOp='clear'");
+  ex.destroy();
+}
+
+// R2-S8-9, R2-S8-10, R2-S8-12 on bloody_web2d.js WebGPU backend
+{
+  const prevNav = globalThis.navigator;
+  const prevStage = globalThis.GPUShaderStage;
+  const prevTexUsage = globalThis.GPUTextureUsage;
+  const prevBufUsage = globalThis.GPUBufferUsage;
+  try {
+    globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
+    globalThis.GPUTextureUsage = { COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
+    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
+    const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ requestDevice: async () => m.device }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const fakeCanvas = {
+      width: 64,
+      height: 64,
+      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m.ctx.getCurrentTexture() } : null),
+    };
+    const w2d = await createBloodyWeb2D(fakeCanvas);
+    const q1 = new Uint8Array(VERT_STRIDE * 6).fill(0x11);
+    const q2 = new Uint8Array(VERT_STRIDE * 6).fill(0x22);
+    const rgba2x2 = new Uint8Array(16).fill(255);
+    const frameBytes = new CmdBuilder()
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q1.byteLength).raw(q1))
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(q1.byteLength).u(q2.byteLength).raw(q2))
+      .op(WASM_OP.DRAW, (p) => p.u(12).u(1).u(0).u(0))
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(80).u(2).u(2).raw(rgba2x2))
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(80).u(2).u(2).f(0).f(0).f(0).f(1).u(1))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(81).u(2).u(2).f(0).f(0).f(0).f(1).u(0))
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(81).u(2).u(2).raw(rgba2x2))
+      .op(WASM_OP.SUBMIT)
+      .bytes();
+    w2d.executeFrame({ buffer: frameBytes.buffer }, frameBytes.byteOffset, frameBytes.byteLength);
+    const vb = m.log.buffers.find((buf) => buf.id === m.log.renderPasses[0].vertexBuffers[0].bufId);
+    assert.equal(vb.bytes[0], 0x11, "R2-S8-10 Web2D WebGPU: first quad at offset 0 must be preserved");
+    assert.equal(vb.bytes[q1.byteLength], 0x22, "R2-S8-10 Web2D WebGPU: second quad must append at offset");
+    assert.equal(m.log.renderPasses[1].desc.colorAttachments[0].loadOp, "load",
+      "R2-S8-9 Web2D WebGPU: BEGIN_RT loadOp=1 must pass load");
+    assert.equal(m.log.renderPasses[2].desc.colorAttachments[0].loadOp, "clear",
+      "R2-S8-9 Web2D WebGPU: BEGIN_RT loadOp=0 must pass clear");
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+    globalThis.GPUShaderStage = prevStage;
+    globalThis.GPUTextureUsage = prevTexUsage;
+    globalThis.GPUBufferUsage = prevBufUsage;
+  }
+}
+
+// R2-S8-1 & R2-S8-8: bloody_web3d.js uniform fwidth, error-scope fallback, and SKY3 HUD scissors (WebGPU + WebGL2)
+{
+  const prevNav = globalThis.navigator;
+  const prevStage = globalThis.GPUShaderStage;
+  const prevTexUsage = globalThis.GPUTextureUsage;
+  const prevBufUsage = globalThis.GPUBufferUsage;
+  try {
+    globalThis.GPUShaderStage = { VERTEX: 0x0001, FRAGMENT: 0x0002 };
+    globalThis.GPUTextureUsage = { COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
+    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020, UNIFORM: 0x0040 };
+
+    function makeSky3FrameWithScissors(w, h) {
+      const hudVCount = 12;
+      const hudRunCount = 2;
+      const total = 48 + 192 + 176 + hudVCount * VERT_STRIDE + hudRunCount * 16 + hudRunCount * 16;
+      const buf = new ArrayBuffer(total);
+      const dv = new DataView(buf);
+      dv.setUint32(0, 0x33594B53, true); // SKY3
+      dv.setUint32(4, 2, true);          // version 2
+      dv.setUint32(8, w, true);
+      dv.setUint32(12, h, true);
+      dv.setUint32(28, hudVCount, true);
+      dv.setUint32(32, hudRunCount, true);
+      dv.setUint32(36, 4, true);         // SKY3_FLAG_HUD_SCISSOR
+      const runsOff = 48 + 192 + 176 + hudVCount * VERT_STRIDE;
+      // Run 0: verts 0..6, tex 0, blend alpha
+      dv.setUint32(runsOff + 0, 0, true);
+      dv.setUint32(runsOff + 4, 6, true);
+      dv.setUint32(runsOff + 8, 0, true);
+      dv.setUint32(runsOff + 12, BLEND_ALPHA, true);
+      // Run 1: verts 6..12, tex 0, blend alpha
+      dv.setUint32(runsOff + 16, 6, true);
+      dv.setUint32(runsOff + 20, 6, true);
+      dv.setUint32(runsOff + 24, 0, true);
+      dv.setUint32(runsOff + 28, BLEND_ALPHA, true);
+      const scOff = runsOff + hudRunCount * 16;
+      // Scissor 0: (0, 0, 16, 16)
+      dv.setUint32(scOff + 0, 0, true);
+      dv.setUint32(scOff + 4, 0, true);
+      dv.setUint32(scOff + 8, 16, true);
+      dv.setUint32(scOff + 12, 16, true);
+      // Scissor 1: none (0, 0, 0, 0)
+      return buf;
+    }
+
+    // WebGPU path: verify uniform fwidth + error scope + SKY3 HUD scissors
+    const m3d = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
+    let errorScopePushed = 0;
+    let errorScopePopped = 0;
+    m3d.device.pushErrorScope = () => { errorScopePushed++; };
+    m3d.device.popErrorScope = async () => { errorScopePopped++; return null; };
+    m3d.device.destroy = () => {};
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ requestDevice: async () => m3d.device }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const gpuCanvas = {
+      width: 64,
+      height: 64,
+      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m3d.ctx.getCurrentTexture() } : null),
+    };
+    const rGpu = await createBloodyWeb3DRenderer(gpuCanvas, { webgpu: true });
+    assert.equal(rGpu.backend, "webgpu");
+    assert.equal(errorScopePushed, 1, "R2-S8-1: WebGPU backend must validate pipelines in an error scope");
+    assert.equal(errorScopePopped, 1);
+    const color3dShader = m3d.log.shaders.find((s) => s.code.includes("fs_color3d"));
+    assert.ok(color3dShader, "expected fs_color3d WGSL shader");
+    const matBranchIdx = color3dShader.code.indexOf("if (in.mat.y > 0.5)");
+    const fwidthIdx = color3dShader.code.indexOf("fwidth(");
+    assert.ok(fwidthIdx > 0 && fwidthIdx < matBranchIdx,
+      "R2-S8-1: fwidth must be evaluated before the non-uniform in.mat.y branch");
+
+    const frame = makeSky3FrameWithScissors(64, 64);
+    rGpu.renderFrame(frame, 0, frame.byteLength);
+    assert.equal(m3d.log.renderPasses.length, 2, "SKY3 frame with HUD must emit 3D pass + HUD pass");
+    assert.deepEqual(m3d.log.renderPasses[1].scissors, [
+      { x: 0, y: 0, w: 16, h: 16 },
+      { x: 0, y: 0, w: 64, h: 64 },
+    ], "R2-S8-8 WebGPU: SKY3 HUD runs must apply and reset scissor rects");
+    rGpu.destroy();
+
+    // Error scope validation failure must trigger fallback to WebGL2
+    const badDevice = {
+      ...m3d.device,
+      pushErrorScope() {},
+      popErrorScope: async () => ({ message: "simulated WGSL validation error" }),
+      destroy() {},
+    };
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ requestDevice: async () => badDevice }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const glOps = [];
+    const gl3dMock = new Proxy({
+      getExtension: () => null,
+      createShader: () => ({}),
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter: () => true,
+      createProgram: () => ({}),
+      attachShader() {},
+      linkProgram() {},
+      deleteShader() {},
+      deleteProgram() {},
+      getProgramParameter: () => true,
+      createVertexArray: () => ({}),
+      deleteVertexArray() {},
+      createBuffer: () => ({}),
+      deleteBuffer() {},
+      bindVertexArray() {},
+      bindBuffer() {},
       bufferData() {},
       bufferSubData() {},
       enableVertexAttribArray() {},
@@ -904,36 +1328,44 @@ class CmdBuilder {
       useProgram() {},
       uniform1i() {},
       uniform1f() {},
+      uniform4fv() {},
+      uniformMatrix4fv() {},
       createTexture: () => ({}),
+      deleteTexture() {},
       bindTexture() {},
       texImage2D() {},
       texParameteri() {},
-      pixelStorei() {},
-      createFramebuffer: () => ({}),
-      bindFramebuffer() {},
-      framebufferTexture2D() {},
       activeTexture() {},
-      enable() {},
-      disable() {},
+      enable(cap) { if (cap === "SCISSOR_TEST") glOps.push(["enable", cap]); },
+      disable(cap) { if (cap === "SCISSOR_TEST") glOps.push(["disable", cap]); },
+      depthFunc() {},
+      depthMask() {},
       blendFuncSeparate() {},
       clearColor() {},
       clear() {},
-      drawArrays() {},
-      scissor() {},
-      viewport(x, y, w, h) { viewports.push([x, y, w, h]); },
+      drawArrays(_m, first, count) { glOps.push(["draw", first, count]); },
+      scissor(x, y, w, h) { glOps.push(["scissor", x, y, w, h]); },
+      viewport() {},
     }, { get: (t, k) => (k in t ? t[k] : k) });
-    const glCanvas = { width: 64, height: 64, getContext: (kind) => (kind === "webgl2" ? glMock : null) };
-    const wgl = await createBloodyWeb2D(glCanvas);
-    assert.equal(wgl.backend, "WebGL2");
-    const glBytes = new CmdBuilder()
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(77).u(8).u(8).f(0).f(1).f(0).f(1))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.SUBMIT)
-      .bytes();
-    wgl.executeFrame({ buffer: glBytes.buffer }, glBytes.byteOffset, glBytes.byteLength);
-    assert.deepEqual(viewports, [[0, 0, 64, 64], [0, 0, 8, 8], [0, 0, 64, 64]],
-      "S8-75 WebGL2: endRenderTarget must restore full canvas viewport");
+    const fallbackCanvas = {
+      width: 64,
+      height: 64,
+      getContext: (kind) => (kind === "webgpu"
+        ? { configure() {}, getCurrentTexture: () => m3d.ctx.getCurrentTexture() }
+        : kind === "webgl2" ? gl3dMock : null),
+    };
+    const rFallback = await createBloodyWeb3DRenderer(fallbackCanvas);
+    assert.equal(rFallback.backend, "webgl2", "R2-S8-1: WebGPU pipeline error must fall back to WebGL2");
+    rFallback.renderFrame(frame, 0, frame.byteLength);
+    assert.deepEqual(glOps, [
+      ["draw", 0, 3], // sky
+      ["enable", "SCISSOR_TEST"],
+      ["scissor", 0, 48, 16, 16],
+      ["draw", 0, 6],
+      ["disable", "SCISSOR_TEST"],
+      ["draw", 6, 6],
+    ], "R2-S8-8 WebGL2: SKY3 HUD runs must enable, set, and disable scissor test");
+    rFallback.destroy();
   } finally {
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
     globalThis.GPUShaderStage = prevStage;

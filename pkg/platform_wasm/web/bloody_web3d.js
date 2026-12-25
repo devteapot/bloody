@@ -15,17 +15,20 @@ import {
   blendStateFromCode,
   quadFragmentEntry,
 } from "./bloody_web2d.js";
+import { isDomKeyEvent } from "./bloody_webinput.js";
 
 const SKY3_MAGIC = 0x33594B53;
 const SKY3_VERSION = 2;
 const SKY3_FLAG_UPLOAD_STATIC = 1;
 const SKY3_FLAG_DRAW_STATIC = 2;
+const SKY3_FLAG_HUD_SCISSOR = 4;
 const SKY3_HEADER_BYTES = 48;
 const SKY3_SKY_UNIFORM_BYTES = 192;
 const SKY3_SCENE_UNIFORM_BYTES = 176;
 const SKY3_VERT3D_BYTES = 48;
 const SKY3_VERTHUD_BYTES = VERT_STRIDE;
 const SKY3_RUN_BYTES = 16;
+const SKY3_SCISSOR_BYTES = 16;
 
 const TEX_WHITE = 0;
 const TEX_FONT = 6;
@@ -241,20 +244,16 @@ fn fs_color3d(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec
 	let em_t = clamp(emissive, 0.0, 1.0);
 	rgb = mix(rgb, in.color.rgb * (1.0 + max(emissive - 0.8, 0.0) * 0.35), em_t);
 
+	let an = abs(n);
+	let grid_uv = select(select(in.world_pos.xy, in.world_pos.zy, an.x > an.z), in.world_pos.xz, an.y > 0.6);
+	let grid_freq = max(in.mat.y, 0.0);
+	let grid_fw = max(fwidth(grid_uv * grid_freq), vec2<f32>(0.008));
+
 	var alpha = in.color.a;
 	if (in.mat.y > 0.5) {
-		let freq = in.mat.y;
-		let an = abs(n);
-		var uv = in.world_pos.xy;
-		if (an.y > 0.6) {
-			uv = in.world_pos.xz;
-		} else if (an.x > an.z) {
-			uv = in.world_pos.zy;
-		}
-		let g = abs(fract(uv * freq + 0.5) - 0.5);
-		let fw = max(fwidth(uv * freq), vec2<f32>(0.008));
-		let line_x = 1.0 - smoothstep(fw.x * 0.6, fw.x * 1.9, g.x);
-		let line_y = 1.0 - smoothstep(fw.y * 0.6, fw.y * 1.9, g.y);
+		let g = abs(fract(grid_uv * grid_freq + 0.5) - 0.5);
+		let line_x = 1.0 - smoothstep(grid_fw.x * 0.6, grid_fw.x * 1.9, g.x);
+		let line_y = 1.0 - smoothstep(grid_fw.y * 0.6, grid_fw.y * 1.9, g.y);
 		let grid = max(line_x, line_y);
 		let scan = 1.0 - smoothstep(0.0, 0.12, abs(fract(in.world_pos.y * 0.35 - scene.horizon_clock.w * 0.35) - 0.5));
 		alpha = clamp(alpha + grid * 0.42 + scan * 0.14, 0.0, 0.96);
@@ -637,6 +636,10 @@ function parseSky3Frame(dv, len) {
   if ((f.flags & SKY3_FLAG_UPLOAD_STATIC) !== 0) {
     off += f.staticOpaqueVCount * SKY3_VERT3D_BYTES;
   }
+  f.hudScissorsOff = (f.flags & SKY3_FLAG_HUD_SCISSOR) !== 0 ? off : -1;
+  if (f.hudScissorsOff >= 0) {
+    off += f.hudRunCount * SKY3_SCISSOR_BYTES;
+  }
   if (off > len) {
     throw new Error("SKY3 frame truncated: need " + off + " bytes, have " + len);
   }
@@ -689,6 +692,9 @@ async function createWebGpuBackend(canvas, options) {
   if (!ctx) throw new Error("canvas.getContext('webgpu') returned null");
   const format = navigator.gpu.getPreferredCanvasFormat();
   ctx.configure({ device, format, alphaMode: "opaque" });
+
+  const hasErrorScope = typeof device.pushErrorScope === "function" && typeof device.popErrorScope === "function";
+  if (hasErrorScope) device.pushErrorScope("validation");
 
   const skyModule = device.createShaderModule({ code: SHADER_SKY_DOME_WGSL });
   const colorModule = device.createShaderModule({ code: SHADER_COLOR_3D_WGSL });
@@ -764,6 +770,14 @@ async function createWebGpuBackend(canvas, options) {
     fragment: { module: hudModule, entryPoint: quadFragmentEntry(code), targets: [{ format, blend: blendStateFromCode(code) }] },
     primitive: { topology: "triangle-list" },
   }));
+
+  if (hasErrorScope) {
+    const validationErr = await device.popErrorScope();
+    if (validationErr) {
+      if (typeof device.destroy === "function") device.destroy();
+      throw new Error(`WebGPU pipeline validation failed: ${validationErr.message || validationErr}`);
+    }
+  }
 
   const skyUniformBuf = device.createBuffer({
     size: SKY3_SKY_UNIFORM_BYTES,
@@ -941,6 +955,7 @@ async function createWebGpuBackend(canvas, options) {
       });
       passHud.setVertexBuffer(0, vbufHud);
       const white = textures.get(TEX_WHITE);
+      let scissorApplied = false;
       for (let i = 0; i < f.hudRunCount; i++) {
         const ro = f.hudRunsOff + i * SKY3_RUN_BYTES;
         const firstVert = dv.getUint32(ro, true);
@@ -948,6 +963,24 @@ async function createWebGpuBackend(canvas, options) {
         const texId = dv.getUint32(ro + 8, true);
         const blendCode = dv.getUint32(ro + 12, true);
         if (vertCount === 0) continue;
+        if (f.hudScissorsOff >= 0) {
+          const so = f.hudScissorsOff + i * SKY3_SCISSOR_BYTES;
+          const sx = dv.getUint32(so, true);
+          const sy = dv.getUint32(so + 4, true);
+          const sw = dv.getUint32(so + 8, true);
+          const sh = dv.getUint32(so + 12, true);
+          if (sw > 0 && sh > 0) {
+            const cx = Math.min(Math.max(0, sx), f.width);
+            const cy = Math.min(Math.max(0, sy), f.height);
+            const cw = Math.min(Math.max(0, sw), f.width - cx);
+            const ch = Math.min(Math.max(0, sh), f.height - cy);
+            passHud.setScissorRect(cx, cy, cw, ch);
+            scissorApplied = true;
+          } else if (scissorApplied) {
+            passHud.setScissorRect(0, 0, f.width, f.height);
+            scissorApplied = false;
+          }
+        }
         const tex = textures.get(texId) || white;
         passHud.setPipeline(hudPipelines[blendCode]);
         passHud.setBindGroup(0, tex.bindGroup);
@@ -1190,6 +1223,7 @@ function createWebGl2Backend(canvas, options) {
       gl.activeTexture(gl.TEXTURE0);
       gl.bindVertexArray(vaoHud);
       const white = textures.get(TEX_WHITE);
+      let scissorEnabled = false;
       for (let i = 0; i < f.hudRunCount; i++) {
         const ro = f.hudRunsOff + i * SKY3_RUN_BYTES;
         const firstVert = dv.getUint32(ro, true);
@@ -1197,11 +1231,35 @@ function createWebGl2Backend(canvas, options) {
         const texId = dv.getUint32(ro + 8, true);
         const blendCode = dv.getUint32(ro + 12, true);
         if (vertCount === 0) continue;
+        if (f.hudScissorsOff >= 0) {
+          const so = f.hudScissorsOff + i * SKY3_SCISSOR_BYTES;
+          const sx = dv.getUint32(so, true);
+          const sy = dv.getUint32(so + 4, true);
+          const sw = dv.getUint32(so + 8, true);
+          const sh = dv.getUint32(so + 12, true);
+          if (sw > 0 && sh > 0) {
+            const cx = Math.min(Math.max(0, sx), f.width);
+            const cy = Math.min(Math.max(0, sy), f.height);
+            const cw = Math.min(Math.max(0, sw), f.width - cx);
+            const ch = Math.min(Math.max(0, sh), f.height - cy);
+            if (!scissorEnabled) {
+              gl.enable(gl.SCISSOR_TEST);
+              scissorEnabled = true;
+            }
+            gl.scissor(cx, f.height - cy - ch, cw, ch);
+          } else if (scissorEnabled) {
+            gl.disable(gl.SCISSOR_TEST);
+            scissorEnabled = false;
+          }
+        }
         const tex = textures.get(texId) || white;
         gl.bindTexture(gl.TEXTURE_2D, tex.tex);
         gl.uniform1i(uBlend, blendCode);
         applyGlBlendState(gl, blendStateFromCode(blendCode));
         gl.drawArrays(gl.TRIANGLES, firstVert, vertCount);
+      }
+      if (scissorEnabled) {
+        gl.disable(gl.SCISSOR_TEST);
       }
     }
 
@@ -1263,6 +1321,7 @@ export async function createBloodyWeb3DRenderer(canvas, options = {}) {
 export function attachBloodyInput(canvas, options = {}) {
   const exports = options.exports || null;
   const pointerLock = options.pointerLock !== false;
+  const overlaySelector = options.overlaySelector || "";
   const keys = new Set();
   const mouseButtons = new Set();
   let mouseDX = 0;
@@ -1275,17 +1334,27 @@ export function attachBloodyInput(canvas, options = {}) {
   ]);
 
   function onKeyDown(e) {
+    if (isDomKeyEvent(e, overlaySelector)) return;
     keys.add(e.code);
     if (options.captureKeys !== false && GAME_KEYS.has(e.code)) {
-      if (locked || e.target === canvas || e.target === document.body) e.preventDefault();
+      if (locked || e.target === canvas || (typeof document !== "undefined" && e.target === document.body)) {
+        e.preventDefault();
+      }
     }
   }
   function onKeyUp(e) {
+    if (!keys.has(e.code) && isDomKeyEvent(e, overlaySelector)) return;
     keys.delete(e.code);
   }
   function onBlur() {
     keys.clear();
     mouseButtons.clear();
+  }
+  function onVisibilityChange() {
+    if (typeof document !== "undefined" && document.hidden) {
+      keys.clear();
+      mouseButtons.clear();
+    }
   }
   function requestLock() {
     if (!pointerLock || locked) return;
@@ -1326,6 +1395,7 @@ export function attachBloodyInput(canvas, options = {}) {
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("keyup", onKeyUp);
   window.addEventListener("blur", onBlur);
+  document.addEventListener("visibilitychange", onVisibilityChange);
   document.addEventListener("mousedown", onMouseDown);
   document.addEventListener("mouseup", onMouseUp);
   document.addEventListener("mousemove", onMouseMove);
@@ -1364,6 +1434,7 @@ export function attachBloodyInput(canvas, options = {}) {
     window.removeEventListener("keydown", onKeyDown);
     window.removeEventListener("keyup", onKeyUp);
     window.removeEventListener("blur", onBlur);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     document.removeEventListener("mousedown", onMouseDown);
     document.removeEventListener("mouseup", onMouseUp);
     document.removeEventListener("mousemove", onMouseMove);
