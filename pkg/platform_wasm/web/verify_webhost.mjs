@@ -88,6 +88,7 @@ function setHidden(hidden) {
 
 const { attachWebInput, clampFrameDt, createIndexedDbStorage, createStorageDriver } = await import("./bloody_webinput.js");
 const { BloodyWebHost, createBloodyWebHost } = await import("./bloody_webhost.js");
+const { AUDIO_OP, BloodyWebAudio, CLIP_READINESS } = await import("./bloody_webaudio.js");
 
 // ---- Fake Wasm module and storage backends ----
 
@@ -422,7 +423,7 @@ check("the host runs load, init, ended voices, step, audio events, and flush in 
   const audio = {
     async unlock() { log.push("unlock"); if (unlockFailures-- > 0) throw new Error("not allowed"); },
     drainEndedVoices() { const out = ended; ended = []; return out; },
-    processEvents(memory, ptr, len) { assert.equal(memory, wasm.memory); log.push(["events", ptr, len]); },
+    drainEvents(memory, ptr, len) { assert.equal(memory, wasm.memory); log.push(["events", ptr, len]); },
   };
   const assets = {
     async preloadManifest(paths) { return new Map(paths.map((p) => [p, pattern(3)])); },
@@ -584,6 +585,59 @@ check("streaming falls back to buffered instantiation, and a failed start leaves
   }
   assert.equal(win.listenerCount + doc.listenerCount + canvas.listenerCount, 0);
   assert.equal(frames.size, 0);
+});
+
+check("the host integrates end-to-end with BloodyWebAudio drainEvents, ended voices, and readiness", async () => {
+  const endedIds = [];
+  const readinessEvents = [];
+  let eventLen = 44; // 8-byte header + 36-byte PLAY_CLIP payload
+  const wasm = hostWasm([], {
+    audio_mark_voice_ended(id) { endedIds.push(id); },
+    audio_set_clip_readiness(clipId, status) { readinessEvents.push([clipId, status]); },
+    audio_event_ptr() { return 64; },
+    audio_event_len() { const n = eventLen; eventLen = 0; return n; },
+  });
+  // Write one PLAY_CLIP event (op=AUDIO_OP.PLAY_CLIP, plen=36) for missing clip 9, voice 77.
+  const dv = new DataView(wasm.memory.buffer, 64, 44);
+  dv.setUint32(0, AUDIO_OP.PLAY_CLIP, true);
+  dv.setUint32(4, 36, true);
+  dv.setUint32(8, 9, true); // clip_id
+  dv.setFloat32(12, 1.0, true); // gain
+  dv.setFloat32(16, 0.0, true); // pan
+  dv.setFloat32(20, 1.0, true); // pitch
+  dv.setUint32(24, 0, true); // bus
+  dv.setUint32(28, 0, true); // looping
+  dv.setUint32(32, 77, true); // voice_id (off + 24)
+  dv.setFloat32(36, 0.0, true); // start_sec
+  dv.setFloat32(40, 0.0, true); // duration_sec
+
+  const param = () => ({ value: 0, setValueAtTime() {}, setTargetAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} });
+  const node = (extra) => ({ connect() {}, disconnect() {}, gain: param(), ...extra });
+  const prevAC = win.AudioContext;
+  win.AudioContext = class {
+    constructor() { this.state = "suspended"; this.currentTime = 0; this.destination = {}; }
+    async resume() { this.state = "running"; }
+    createGain() { return node(); }
+    createDynamicsCompressor() { return node({ threshold: param(), knee: param(), ratio: param(), attack: param(), release: param() }); }
+    createBiquadFilter() { return node({ type: "allpass", frequency: param() }); }
+    createDelay() { return node({ delayTime: param() }); }
+    async decodeAudioData() { return { sampleRate: 48000, numberOfChannels: 1, duration: 0.5, length: 24000 }; }
+  };
+  try {
+    const audio = new BloodyWebAudio();
+    const host = await startHost(wasm, { audio });
+    await audio.decodeClipFromBytes(42, new ArrayBuffer(8));
+    assert.deepEqual(readinessEvents, [[42, CLIP_READINESS.LOADING], [42, CLIP_READINESS.READY]]);
+    // Frame 1 drains PLAY_CLIP (before unlock, or missing clip) -> queues voice 77 as ended.
+    tick();
+    // Frame 2 forwards voice 77 to audio_mark_voice_ended before step_frame.
+    tick();
+    assert.deepEqual(endedIds, [77]);
+    host.destroy();
+    assert.equal(audio.onClipReadiness, null);
+  } finally {
+    win.AudioContext = prevAC;
+  }
 });
 
 for (const [name, fn] of checks) {

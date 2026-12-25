@@ -52,8 +52,9 @@ export async function instantiateWasm(source, imports = {}) {
  *   Defaults to `console.error`. A "frame" error pauses the loop with the reason "error".
  *
  * Wasm exports the host uses when present: `init`, `step_frame`, `bloody_wasm_canvas_set`, the
- * `bloody_wasm_*` input setters, `audio_mark_voice_ended(voice_id)`, `audio_event_ptr`, and
- * `audio_event_len`. `storage` requires the exports listed for `createStorageDriver`.
+ * `bloody_wasm_*` input setters, `audio_mark_voice_ended(voice_id)`,
+ * `audio_set_clip_readiness(clip_id, status)`, `audio_event_ptr`, and `audio_event_len`.
+ * `storage` requires the exports listed for `createStorageDriver`.
  */
 export class BloodyWebHost {
   constructor(options) {
@@ -104,6 +105,12 @@ export class BloodyWebHost {
       this.exports = instance.exports;
       this.preloaded = preloaded;
       if (typeof this.exports.__wasm_call_ctors === "function") this.exports.__wasm_call_ctors();
+      if (this.audio && typeof this.audio.setClipReadinessCallback === "function" && typeof this.exports.audio_set_clip_readiness === "function") {
+        this.audio.setClipReadinessCallback((clipId, status) => {
+          if (!this.destroyed) this.exports.audio_set_clip_readiness(clipId, status);
+        });
+        this._cleanups.push(() => this.audio.setClipReadinessCallback(null));
+      }
 
       this._cleanups.push(autoFitCanvas(this.canvas, options.maxDpr, (dpr, width, height) => {
         this.dpr = dpr;
@@ -231,7 +238,7 @@ export class BloodyWebHost {
       else exports.step_frame(dtSec);
       if (this.destroyed) return;
       if (audio && typeof exports.audio_event_ptr === "function") {
-        audio.processEvents(exports.memory, exports.audio_event_ptr() >>> 0, exports.audio_event_len() >>> 0);
+        audio.drainEvents(exports.memory, exports.audio_event_ptr() >>> 0, exports.audio_event_len() >>> 0);
       }
       if (options.onFrame) options.onFrame(this, dtSec, nowMs);
     } catch (err) {
