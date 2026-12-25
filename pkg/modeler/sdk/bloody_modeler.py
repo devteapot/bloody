@@ -534,14 +534,14 @@ def _lighting_flags(
     flags: list[str] = []
     if backdrop_color is not None:
         if isinstance(backdrop_color, str):
-            flags.extend(["--backdrop-color", backdrop_color])
+            flags.extend(["--backdrop", backdrop_color])
         else:
             v = _vec3(backdrop_color, "backdrop_color")
             r, g, b = v["x"], v["y"], v["z"]
             if not (0.0 <= r <= 1.0 and 0.0 <= g <= 1.0 and 0.0 <= b <= 1.0):
                 raise ValueError("backdrop_color RGB components must be in [0, 1]")
             hx = f"#{int(round(r * 255)):02X}{int(round(g * 255)):02X}{int(round(b * 255)):02X}"
-            flags.extend(["--backdrop-color", hx])
+            flags.extend(["--backdrop", hx])
     if exposure is not None:
         ev = _finite_float(exposure, "exposure")
         if ev <= 0.0:
@@ -3365,8 +3365,10 @@ class Model(_BuilderMixin):
         et = _vec3(end_tangent, f"hose {id!r}.end_tangent")
         st_arr = np.array([st["x"], st["y"], st["z"]], dtype=np.float64)
         et_arr = np.array([et["x"], et["y"], et["z"]], dtype=np.float64)
-        if np.linalg.norm(st_arr) <= 1e-8 or np.linalg.norm(et_arr) <= 1e-8:
-            raise ValueError(f"Hose {id!r} start_tangent and end_tangent must be non-zero")
+        if np.linalg.norm(st_arr) <= 1e-8:
+            raise ValueError(f"Hose {id!r} has a degenerate start_tangent at fitting {start!r}")
+        if np.linalg.norm(et_arr) <= 1e-8:
+            raise ValueError(f"Hose {id!r} has a degenerate end_tangent at fitting {end!r}")
         bow_arr = None
         if bow is not None:
             bv = _vec3(bow, f"hose {id!r}.bow")
@@ -3382,14 +3384,16 @@ class Model(_BuilderMixin):
         delta = B - A
         gap = float(np.linalg.norm(delta))
         if not np.isfinite(gap) or gap <= 1e-8:
-            raise ValueError(f"Hose {id!r} start and end fittings coincide (zero distance)")
+            raise ValueError(f"Hose {id!r} fittings {start!r} and {end!r} coincide (zero distance)")
         C = delta / gap
 
         t0_raw = a[:3, :3] @ st_arr
         t1_raw = b[:3, :3] @ et_arr
         t0_len, t1_len = float(np.linalg.norm(t0_raw)), float(np.linalg.norm(t1_raw))
-        if not np.all(np.isfinite(t0_raw)) or not np.all(np.isfinite(t1_raw)) or t0_len <= 1e-8 or t1_len <= 1e-8:
-            raise ValueError(f"Hose {id!r} transformed tangents must be non-zero")
+        if not np.all(np.isfinite(t0_raw)) or t0_len <= 1e-8:
+            raise ValueError(f"Hose {id!r} has a degenerate transformed start_tangent at fitting {start!r}")
+        if not np.all(np.isfinite(t1_raw)) or t1_len <= 1e-8:
+            raise ValueError(f"Hose {id!r} has a degenerate transformed end_tangent at fitting {end!r}")
         T0 = t0_raw / t0_len
         T1 = t1_raw / t1_len
 

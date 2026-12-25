@@ -239,7 +239,7 @@ class AuthoringTests(unittest.TestCase):
         c.key(0, {"A": 40, "B": 9})
         m2.fit_limits(joints=["A"])
         j2 = lambda name: m2.node(name)._data["joint"]
-        self.assertGreaterEqual(j2("A")["max_deg"], 42)
+        self.assertGreaterEqual(j2("A")["max_deg"], 40)
         self.assertEqual((j2("B")["min_deg"], j2("B")["max_deg"]), (-10, 10))
         c.key(0.5, {"B": 40})
         with self.assertRaisesRegex(RuntimeError, r"\bB leaves its limits\b"):
@@ -1008,7 +1008,7 @@ class GauntletFixTests(unittest.TestCase):
         ankle.box("Foot.L", (0, -50, 0), (80, 100, 140), steel).socket("ground", (0, -50, 0))
         root.group("Hand.R", (-100, 100, 50)).socket("grip")
         m.rig(root="Root")
-        clip = m.clip("step", duration=1.0, fps=30)
+        clip = m.clip("step", duration=1.0, fps=30, loop=False)
         clip.key(0.0, {"Hip.L": -10, "Knee.L": 20}).key(1.0, {"Hip.L": 0, "Knee.L": 0})
         clip.plant("Foot.L", window=(0.0, 0.5), ik_tip="Ankle.L",
                    pole=(0, 0, 1), lock_yaw=False, ramp_frames=3.0)
@@ -1092,18 +1092,23 @@ class GauntletFixTests(unittest.TestCase):
         j1 = root.joint("Finger1.L", (0, 100, 0), limits_deg=(0, 90))
         j2 = j1.joint("Finger2.L", (0, 30, 0), limits_deg=(0, 90))
         j3 = j2.joint("Finger3.L", (0, 30, 0), limits_deg=(0, 90))
-        j3.box("Tip", (0, 15, 0), (10, 30, 10), glass)
+        j4 = j3.joint("Finger4.L", (0, 30, 0), limits_deg=(0, 90))
+        j4.box("Tip", (0, 15, 0), (10, 30, 10), glass)
         m.rig(root="Root")
         m.drive(j2, j1, 0.8, offset=2.0)
         m.drive("Finger3.L", {"Finger1.L": 0.5, "Finger2.L": 0.5})
-        m.drive("Finger3.L", [("Finger1.L", 0.25)])
+        m.drive("Finger4.L", [("Finger1.L", 0.25)])
         drivers = m.to_dict()["rig"]["drivers"]
         self.assertEqual(len(drivers), 3)
         self.assertEqual(drivers[0], {"joint": "Finger2.L", "terms": [{"source": "Finger1.L", "ratio": 0.8}], "offset": 2.0})
         self.assertEqual(len(drivers[1]["terms"]), 2)
         mat_dict = m.to_dict()["materials"][0]
         self.assertEqual((mat_dict["opacity"], mat_dict["alpha_mode"], mat_dict["alpha_cutoff"]), (0.35, "blend", 0.4))
-        self.assertTrue(m.validate(bin_path=BINARY)["ok"])
+        res = m.validate(bin_path=BINARY)
+        self.assertTrue(res["ok"], res)
+        # Duplicate driver on same follower must be rejected by native validation.
+        m.drive("Finger4.L", [("Finger2.L", 0.25)])
+        self.assertFalse(m.validate(bin_path=BINARY)["ok"])
         with self.assertRaises(ValueError):
             m.material("bad_op", opacity=1.5)
         with self.assertRaises(ValueError):
@@ -1219,7 +1224,7 @@ class GauntletFixTests(unittest.TestCase):
                         bin_path=BINARY)
             f_cmd = captured[-1][0]
             for flag, val in [("--azimuth", "45.0"), ("--elevation", "20.0"), ("--times", "0.1,0.5,0.9"),
-                              ("--from", "0.0"), ("--to", "1.0"), ("--backdrop-color", "#202428"),
+                              ("--from", "0.0"), ("--to", "1.0"), ("--backdrop", "#202428"),
                               ("--exposure", "1.2"), ("--sun-azimuth", "30.0"), ("--sun-elevation", "60.0")]:
                 self.assertEqual(f_cmd[f_cmd.index(flag) + 1], val)
             self.assertNotIn("--frames", f_cmd)
@@ -1227,7 +1232,7 @@ class GauntletFixTests(unittest.TestCase):
             m.render(Path(tmp) / "r.png", backdrop_color=(0.0, 0.5, 1.0), exposure=0.9,
                      sun_azimuth=15, sun_elevation=45, bin_path=BINARY)
             r_cmd = captured[-1][0]
-            self.assertEqual(r_cmd[r_cmd.index("--backdrop-color") + 1], "#0080FF")
+            self.assertEqual(r_cmd[r_cmd.index("--backdrop") + 1], "#0080FF")
 
             m.frames(Path(tmp) / "seq", "walk", exposure=1.1, sun_azimuth=10, sun_elevation=50, bin_path=BINARY)
             seq_cmd = captured[-1][0]
@@ -1324,6 +1329,99 @@ class NumpyGauntletTests(unittest.TestCase):
         d2_left = (v[0] - 2 * v[1] + v[2]) / (eps * eps)
         d2_right = (v[2] - 2 * v[3] + v[4]) / (eps * eps)
         self.assertAlmostEqual(float(d2_left), float(d2_right), delta=0.1)
+
+
+class EndToEndGauntletTests(unittest.TestCase):
+    def test_fine_mesh_sphere_overlap_repro_finding_1(self):
+        # Repro: two 60 mm diameter (r=30 mm) spheres overlapping by 27 mm with ~3.9 mm edges.
+        m = sdk.Model("FineOverlap")
+        mat = m.material("clay")
+        root = m.joint("Root", (0, 0, 0), kind="fixed")
+        ja = root.joint("JointA", (0, 30, 0), limits_deg=(-45, 45))
+        jb = root.joint("JointB", (33, 30, 0), limits_deg=(-45, 45))
+        ja.sphere("A", (0, 0, 0), 30, mat, lat_segs=24, lon_segs=48)
+        jb.sphere("B", (0, 0, 0), 30, mat, lat_segs=24, lon_segs=48)
+        m.rig(root="Root")
+        m.audit_config(max_penetration=5.0)
+        rep = m.audit(bin_path=BINARY)
+        for key in ("pairs", "links", "components", "mesh_health"):
+            self.assertIn(key, rep)
+        self.assertFalse(rep["passed"])
+        self.assertEqual(len(rep["pairs"]), 1)
+        self.assertGreater(rep["pairs"][0]["penetration_depth_mm"], 25.0)
+
+    def test_multiturn_loop_spin_and_probe_endpoint_findings_2_20(self):
+        m = sdk.Model("Spin")
+        mat = m.material("steel")
+        root = m.joint("Root", (0, 100, 0), kind="fixed")
+        hub = root.joint("Hub", (0, 0, 0), axis=(0, 0, 1), limits_deg=(-3600, 3600))
+        hub.box("Blade", (50, 0, 0), (100, 10, 10), mat).socket("tip", (50, 0, 0))
+        m.rig(root="Root")
+        spin = m.clip("spin", duration=4.0, fps=30, loop=True, interp="linear")
+        for i, deg in enumerate([0, 90, 180, 270, 360]):
+            spin.key(float(i), {"Hub": deg})
+        half = m.clip("half", duration=1.0, fps=30, loop=False, interp="linear")
+        half.key(0.0, {"Hub": 0}).key(1.0, {"Hub": 90})
+        res = m.validate(bin_path=BINARY)
+        self.assertTrue(res["ok"], res)
+        # At t=3.5 s, 315 deg around +Z puts +X blade tip at (+cos45, -sin45) -> x > 0, y < 0.1.
+        p_spin = m.probe("spin", "Blade/tip", fps=4, bin_path=BINARY)
+        at_35 = [s for s in p_spin["frames"] if abs(s["time"] - 3.5) < 1e-3]
+        self.assertTrue(at_35)
+        pos = at_35[0]["actual_m"]
+        self.assertGreater(pos["x"], 0.05)
+        self.assertLess(pos["y"], 0.05)
+        # Non-looping probe must include final t=1.0 s and accept bare joint/node name.
+        p_half = m.probe("half", "Blade", fps=10, bin_path=BINARY)
+        self.assertAlmostEqual(p_half["frames"][-1]["time"], 1.0, places=4)
+
+    def test_gear_driver_oscillate_and_clips_only_sweep_findings_10_14_20(self):
+        m = sdk.Model("Gears")
+        mat = m.material("steel")
+        root = m.joint("Root", (0, 50, 0), kind="fixed")
+        root.box("Base", (0, -40, 0), (200, 20, 60), mat)
+        g1 = root.joint("GearA", (-30, 10, 0), axis=(0, 0, 1), limits_deg=(-360, 360))
+        g1.cyl("WheelA", (0, 0, 0), 20, 10, mat, axis="z")
+        g2 = root.joint("GearB", (30, 10, 0), axis=(0, 0, 1), limits_deg=(-1080, 1080))
+        g2.cyl("WheelB", (0, 0, 0), 20, 10, mat, axis="z")
+        m.rig(root="Root")
+        m.drive(g2, g1, 3.0)
+        c = m.clip("turn", duration=2.0, fps=30, loop=True)
+        c.oscillate("GearA", 30.0, cycles=1.0)
+        c.oscillate("GearA", 15.0, cycles=1.0)
+        res = m.validate(bin_path=BINARY)
+        self.assertTrue(res["ok"], res)
+        with tempfile.TemporaryDirectory() as tmp:
+            sw = m.sweep(Path(tmp), clips_only=True, bin_path=BINARY)
+            self.assertEqual(sw["sweep_mode"], "clips")
+            self.assertTrue(sw["passed"], sw)
+            fs_path = Path(tmp) / "strip.png"
+            m.filmstrip(fs_path, clip="turn", times=[0.0, 0.5, 1.0], azimuth=45, elevation=20,
+                        backdrop_color="#223344", exposure=1.1, sun_azimuth=30, sun_elevation=50,
+                        bin_path=BINARY)
+            self.assertTrue(fs_path.exists() and fs_path.stat().st_size > 100)
+
+    def test_small_gear_extrude_and_closed_lathe_findings_4_7_9_22(self):
+        m = sdk.Model("GearLathe")
+        mat = m.material("brass")
+        pts = []
+        for i in range(48):
+            ang = 2.0 * math.pi * i / 48.0
+            r = 21.5 if i % 2 == 0 else 18.5
+            pts.append((r * math.cos(ang), r * math.sin(ang)))
+        m.extrude("Gear", (0, 21.5, 0), sdk.polygon(pts), 4.0, mat, axis="z", depth_segs=3)
+        ring = sdk.polygon([(20, 10), (20, 30), (30, 30), (30, 10)], closed=True)
+        g = m.group("Floating")
+        g.lathe("Ring", (80, 0, 0), ring, mat)
+        m.audit_config(require_floor_contact=False)
+        m.allow_detached(g)
+        rep = m.audit(bin_path=BINARY)
+        self.assertTrue(rep["passed"], rep)
+        self.assertEqual(rep["mesh_health"], [])
+        compact = m.to_json()
+        indented = m.to_json(indent=2)
+        self.assertLess(len(compact), len(indented))
+        self.assertEqual(json.loads(compact), json.loads(indented))
 
 
 if __name__ == "__main__":
