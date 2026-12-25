@@ -117,6 +117,9 @@ pub struct world_stream.WorldPartition {
 	pub cell_entities: Map<world_stream.CellCoord, Vec<ecs.Entity>>
 	pub cell_guids: Map<world_stream.CellCoord, Vec<str>>
 	pub guid_to_entity: Map<str, ecs.Entity>
+	pub guid_entities: Map<str, Vec<ecs.Entity>>
+	pub dirty_cells: Set<world_stream.CellCoord>
+	pub cell_record_cursors: Map<world_stream.CellCoord, u64>
 	pub records: Map<world_stream.CellCoord, Vec<world_stream.EntityRecord>>
 }
 
@@ -146,6 +149,9 @@ pub fn world_stream.WorldPartition.new(
 		cell_entities: Map.new<world_stream.CellCoord, Vec<ecs.Entity>>(),
 		cell_guids: Map.new<world_stream.CellCoord, Vec<str>>(),
 		guid_to_entity: Map.new<str, ecs.Entity>(),
+		guid_entities: Map.new<str, Vec<ecs.Entity>>(),
+		dirty_cells: Set.new<world_stream.CellCoord>(),
+		cell_record_cursors: Map.new<world_stream.CellCoord, u64>(),
 		records: Map.new<world_stream.CellCoord, Vec<world_stream.EntityRecord>>(),
 	}
 }
@@ -300,6 +306,12 @@ pub fn world_stream.WorldPartition.register_record(
 	let list = part.records.lookup(key) ?? Vec.new<world_stream.EntityRecord>()
 	list.push(move rec)
 	part.records.insert(key, move list)
+	let base = world_stream.base_cell(key)
+	let state = part.cell_state(base)
+	if (state == world_stream.CellState.Loaded && key.hlod_level == 0u8)
+		|| (state == world_stream.CellState.Hlod && key.hlod_level == part.cell_hlod_level_of(base)) {
+		let _ = part.dirty_cells.insert(base)
+	}
 }
 
 pub fn world_stream.WorldPartition.cell_state(
@@ -451,15 +463,17 @@ priv fn desired_cell_target(
 	}
 }
 
-priv fn spawn_records_indexed<W: ecs.Reflect>(
+priv fn spawn_records_range<W: ecs.Reflect>(
 	mut part: world_stream.WorldPartition,
 	mut w: W,
 	recs: Vec<world_stream.EntityRecord>,
+	start: u64,
 	tick: u64,
 ) -> (Vec<ecs.Entity>, Vec<str>) {
-	let spawned: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(recs.len())
-	let guids: Vec<str> = Vec.with_capacity<str>(recs.len())
-	for i in 0..recs.len() {
+	let count = if start < recs.len() { recs.len() - start } else { 0u64 }
+	let spawned: Vec<ecs.Entity> = Vec.with_capacity<ecs.Entity>(count)
+	let guids: Vec<str> = Vec.with_capacity<str>(count)
+	for i in start..recs.len() {
 		let e = ecs.Reflect.spawn_entity(mut w)
 		let rows = recs[i].rows
 		for r in 0..rows.len() {
@@ -469,8 +483,12 @@ priv fn spawn_records_indexed<W: ecs.Reflect>(
 			}
 		}
 		if !recs[i].guid.is_empty() {
-			part.guid_to_entity.insert(recs[i].guid.clone(), e)
-			guids.push(recs[i].guid.clone())
+			let g = recs[i].guid.clone()
+			let owners = part.guid_entities.lookup(g.clone()) ?? Vec.new<ecs.Entity>()
+			owners.push(e)
+			part.guid_entities.insert(g.clone(), move owners)
+			part.guid_to_entity.insert(g.clone(), e)
+			guids.push(g)
 		}
 		spawned.push(e)
 	}
@@ -511,9 +529,25 @@ pub fn world_stream.transition_cell_level<W: ecs.Reflect>(
 	}
 	if part.cell_guids.remove(base) is .Some(old_guids) {
 		for i in 0..old_guids.len() {
-			if part.guid_to_entity.lookup(old_guids[i]) is .Some(mapped_ent) {
+			let g = old_guids[i]
+			if part.guid_entities.lookup(g) is .Some(owners) {
+				let kept: Vec<ecs.Entity> = []
+				for oi in 0..owners.len() {
+					if !despawned_set.contains(owners[oi]) {
+						kept.push(owners[oi])
+					}
+				}
+				if kept.is_empty() {
+					let _ = part.guid_entities.remove(g)
+					let _ = part.guid_to_entity.remove(g)
+				} else {
+					let survivor = kept[kept.len() - 1u64]
+					part.guid_entities.insert(g.clone(), move kept)
+					part.guid_to_entity.insert(g.clone(), survivor)
+				}
+			} else if part.guid_to_entity.lookup(g) is .Some(mapped_ent) {
 				if despawned_set.contains(mapped_ent) {
-					let _ = part.guid_to_entity.remove(old_guids[i])
+					let _ = part.guid_to_entity.remove(g)
 				}
 			}
 		}
@@ -521,12 +555,15 @@ pub fn world_stream.transition_cell_level<W: ecs.Reflect>(
 	let _ = part.loaded_cells.remove(base)
 	let _ = part.hlod_cells.remove(base)
 	let _ = part.cell_hlod_level.remove(base)
+	let _ = part.dirty_cells.remove(base)
+	let _ = part.cell_record_cursors.remove(base)
 
 	let spawned_count: u64 = 0u64
 	match want {
 		world_stream.CellState.Loaded => {
 			let recs = part.records.lookup(base) ?? Vec.new<world_stream.EntityRecord>()
-			let (ents, guids) = spawn_records_indexed(mut part, mut w, recs, tick)
+			let recs_len = recs.len()
+			let (ents, guids) = spawn_records_range(mut part, mut w, recs, 0u64, tick)
 			spawned_count = ents.len()
 			if !ents.is_empty() {
 				part.cell_entities.insert(base, move ents)
@@ -534,12 +571,14 @@ pub fn world_stream.transition_cell_level<W: ecs.Reflect>(
 			if !guids.is_empty() {
 				part.cell_guids.insert(base, move guids)
 			}
+			part.cell_record_cursors.insert(base, recs_len)
 			let _ = part.loaded_cells.insert(base)
 		}
 		world_stream.CellState.Hlod => {
 			let hk = world_stream.hlod_cell_level(base, eff_lvl)
 			let recs = part.records.lookup(hk) ?? Vec.new<world_stream.EntityRecord>()
-			let (ents, guids) = spawn_records_indexed(mut part, mut w, recs, tick)
+			let recs_len = recs.len()
+			let (ents, guids) = spawn_records_range(mut part, mut w, recs, 0u64, tick)
 			spawned_count = ents.len()
 			if !ents.is_empty() {
 				part.cell_entities.insert(base, move ents)
@@ -547,6 +586,7 @@ pub fn world_stream.transition_cell_level<W: ecs.Reflect>(
 			if !guids.is_empty() {
 				part.cell_guids.insert(base, move guids)
 			}
+			part.cell_record_cursors.insert(base, recs_len)
 			let _ = part.hlod_cells.insert(base)
 			part.cell_hlod_level.insert(base, eff_lvl)
 		}
@@ -620,6 +660,50 @@ pub fn world_stream.sync_cells<W: ecs.Reflect>(
 		let cur = part.cell_state(base)
 		let cur_lvl = part.cell_hlod_level_of(base)
 		if cur == want && cur_lvl == want_lvl {
+			if !part.dirty_cells.contains(base) {
+				continue
+			}
+			let active_key = match cur {
+				world_stream.CellState.Loaded => base,
+				world_stream.CellState.Hlod => world_stream.hlod_cell_level(base, cur_lvl),
+				world_stream.CellState.Unloaded => {
+					let _ = part.dirty_cells.remove(base)
+					continue
+				}
+			}
+			let start = part.cell_record_cursors.lookup(base) ?? 0u64
+			let recs = part.records.lookup(active_key) ?? Vec.new<world_stream.EntityRecord>()
+			let recs_len = recs.len()
+			if start >= recs_len {
+				let _ = part.dirty_cells.remove(base)
+				continue
+			}
+			let will_spawn = recs_len - start
+			if part.max_spawns_per_tick > 0u64 && will_spawn > 0u64 {
+				if total_spawned >= part.max_spawns_per_tick
+					|| (total_spawned > 0u64 && total_spawned + will_spawn > part.max_spawns_per_tick) {
+					part.pending_spawns.push(base)
+					continue
+				}
+			}
+			let (new_ents, new_guids) = spawn_records_range(mut part, mut w, recs, start, tick)
+			total_spawned += new_ents.len()
+			if !new_ents.is_empty() {
+				let ents = part.cell_entities.lookup(base) ?? Vec.new<ecs.Entity>()
+				for ei in 0..new_ents.len() {
+					ents.push(new_ents[ei])
+				}
+				part.cell_entities.insert(base, move ents)
+			}
+			if !new_guids.is_empty() {
+				let guids = part.cell_guids.lookup(base) ?? Vec.new<str>()
+				for gi in 0..new_guids.len() {
+					guids.push(new_guids[gi].clone())
+				}
+				part.cell_guids.insert(base, move guids)
+			}
+			part.cell_record_cursors.insert(base, recs_len)
+			let _ = part.dirty_cells.remove(base)
 			continue
 		}
 
