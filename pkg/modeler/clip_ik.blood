@@ -17,6 +17,7 @@ priv fn probe_pos(probe: Probe, world: [spatial.Mat4]) -> spatial.Vec3 {
 priv struct IkChain {
 	pub end: Probe
 	pub bones: Vec<u32> = []
+	pub target_fittings: Vec<Option<modeler.Fitting>> = []
 }
 
 priv fn chain_for(rig: modeler.EvaluatedRig, end: Probe, count: u32, aim: bool) -> IkChain {
@@ -29,6 +30,20 @@ priv fn chain_for(rig: modeler.EvaluatedRig, end: Probe, count: u32, aim: bool) 
 	let n = chain.bones.len()
 	for i in 0..(n / 2u64) { chain.bones.swap(i, n - 1u64 - i) }
 	chain
+}
+
+priv fn bone_in_chain(bones: [u32], b: u64) -> bool {
+	for x in bones { if x.to_u64() == b { return true } }
+	false
+}
+
+priv fn is_bone_ancestor(rig: modeler.EvaluatedRig, ancestor: u64, descendant: u64) -> bool {
+	let cur = descendant.to_i32()
+	while cur >= 0i32 {
+		if cur.to_u64() == ancestor { return true }
+		cur = rig.skeleton.parents[cur.to_u64()]
+	}
+	false
 }
 
 priv fn resolve_chains(sc: modeler.EvaluatedScene, meta: modeler.EvaluatedClipMeta, duration: f32, mut rig: modeler.EvaluatedRig) -> Vec<IkChain> {
@@ -49,18 +64,62 @@ priv fn resolve_chains(sc: modeler.EvaluatedScene, meta: modeler.EvaluatedClipMe
 		let end = probe_at(rig, b.to_u64(), origin(rig.rest_world[i].mul(f.local)))
 		let chain = chain_for(rig, end, count, task.kind == "aim")
 		if chain.bones.len() != count.to_u64() { rig.issues.push(modeler.rig_error("ik_chain", "Too few joints above ${task.tip}")) }
-		if task.targets[0].rot_deg.is_some() && (task.kind == "aim" || end.point.len_sq() > 0.0000000001f32) {
-			rig.issues.push(modeler.rig_error("ik_turn", "Only a joint can hold a target rotation. ${task.tip} is a socket or aims at its target."))
+		for bone_u32 in chain.bones {
+			let bi = bone_u32.to_u64()
+			if rig.driven_bones.contains(bi) {
+				rig.issues.push(modeler.rig_error("driver_conflict", "IK chain for ${task.tip} cannot drive follower joint ${rig.skeleton.names[bi]}"))
+			}
+		}
+		if task.targets[0].rot_deg.is_some() {
+			if task.kind == "aim" || end.point.len_sq() > 0.0000000001f32 {
+				rig.issues.push(modeler.rig_error("ik_turn", "Only a joint can hold a target rotation. ${task.tip} is a socket or aims at its target."))
+			}
+			if rig.driven_bones.contains(chain.end.bone) {
+				rig.issues.push(modeler.rig_error("driver_conflict", "IK target rotation on ${task.tip} cannot drive follower joint ${rig.skeleton.names[chain.end.bone]}"))
+			}
+		}
+		if !std.f32.is_finite(task.ramp_s) || task.ramp_s < 0.0f32 {
+			rig.issues.push(modeler.rig_error("ik_window", "Invalid IK ramp_s ${task.ramp_s} on ${task.tip}"))
+		}
+		for w in task.windows {
+			if !std.f32.is_finite(w.from) || !std.f32.is_finite(w.to) || w.from < 0.0f32 || w.from > duration ||
+				w.to < 0.0f32 || w.to > duration || w.from > w.to {
+				rig.issues.push(modeler.rig_error("ik_window", "Invalid IK window [${w.from}, ${w.to}] on ${task.tip}"))
+			}
 		}
 		let previous = -1.0f32
+		let turn_mismatch = false
 		for target in task.targets {
 			if !std.f32.is_finite(target.t) || target.t <= previous || target.t < 0.0f32 || target.t > duration {
 				rig.issues.push(modeler.rig_error("ik_time", "Invalid IK time ${target.t} on ${task.tip}"))
 			}
 			previous = target.t
-			if target.rot_deg.is_some() != task.targets[0].rot_deg.is_some() {
+			if !turn_mismatch && target.rot_deg.is_some() != task.targets[0].rot_deg.is_some() {
 				rig.issues.push(modeler.rig_error("ik_turn", "Give every target of ${task.tip} a rotation, or none"))
-				break
+				turn_mismatch = true
+			}
+			if target.target_node.is_empty() {
+				chain.target_fittings.push(.None)
+			} else {
+				match modeler.resolve_fitting(sc, target.target_node) {
+					.Some(tf) => {
+						let tb = rig.node_to_bone[tf.node_idx.to_u64()]
+						let cur = tb
+						while cur >= 0i32 {
+							let cu = cur.to_u64()
+							if bone_in_chain(chain.bones.view_of(), cu) || (target.rot_deg.is_some() && cu == chain.end.bone) {
+								rig.issues.push(modeler.rig_error("ik_target_cycle", "IK target_node ${target.target_node} depends on driven joint ${rig.skeleton.names[cu]} in ${task.tip}"))
+								break
+							}
+							cur = rig.skeleton.parents[cu]
+						}
+						chain.target_fittings.push(.Some(tf))
+					}
+					.None => {
+						rig.issues.push(modeler.rig_error("ik_target_node", "Missing IK target_node ${target.target_node} on ${task.tip}"))
+						chain.target_fittings.push(.None)
+					}
+				}
 			}
 		}
 		chains.push(move chain)
@@ -78,6 +137,20 @@ pub fn modeler.ik_target(targets: [modeler.TargetKeySpec], t: f32) -> spatial.Ve
 	targets[targets.len()-1u64].pos
 }
 
+priv fn target_world_pos(
+	sc: modeler.EvaluatedScene,
+	rig: modeler.EvaluatedRig,
+	world: [spatial.Mat4],
+	key: modeler.TargetKeySpec,
+) -> spatial.Vec3 {
+	if !key.target_node.is_empty() {
+		if modeler.resolve_fitting(sc, key.target_node) is .Some(f) {
+			return origin(fitting_world(rig, world, f))
+		}
+	}
+	key.pos
+}
+
 /// Resolves an IK target position at `t`, evaluating `target_node` against posed world matrices when set.
 pub fn modeler.ik_target_world(
 	sc: modeler.EvaluatedScene,
@@ -86,25 +159,127 @@ pub fn modeler.ik_target_world(
 	targets: [modeler.TargetKeySpec],
 	t: f32,
 ) -> spatial.Vec3 {
-	let pos_of = |key: modeler.TargetKeySpec| -> spatial.Vec3 {
-		if !key.target_node.is_empty() {
-			if modeler.resolve_fitting(sc, key.target_node) is .Some(f) {
-				return origin(fitting_world(rig, world, f))
-			}
-		}
-		key.pos
-	}
-	if t <= targets[0].t { return pos_of(targets[0]) }
+	if t <= targets[0].t { return target_world_pos(sc, rig, world, targets[0]) }
 	for i in 1..targets.len() {
 		let a = targets[i-1u64]
 		let b = targets[i]
 		if t <= b.t {
-			let pa = pos_of(a)
-			let pb = pos_of(b)
+			let pa = target_world_pos(sc, rig, world, a)
+			let pb = target_world_pos(sc, rig, world, b)
 			return pa.add(pb.sub(pa).scale((t - a.t) / (b.t - a.t)))
 		}
 	}
-	pos_of(targets[targets.len()-1u64])
+	target_world_pos(sc, rig, world, targets[targets.len()-1u64])
+}
+
+priv fn resolve_key_target(
+	rig: modeler.EvaluatedRig,
+	world: [spatial.Mat4],
+	key: modeler.TargetKeySpec,
+	fit: Option<modeler.Fitting>,
+	apply_travel: bool,
+	travel_mat: spatial.Mat4,
+) -> spatial.Vec3 {
+	if fit is .Some(f) {
+		let p = origin(fitting_world(rig, world, f))
+		if apply_travel && rig.node_to_bone[f.node_idx.to_u64()] < 0i32 {
+			return modeler.xform_point(travel_mat, p)
+		}
+		return p
+	}
+	if apply_travel { modeler.xform_point(travel_mat, key.pos) } else { key.pos }
+}
+
+priv fn fitting_at(fittings: [Option<modeler.Fitting>], idx: u64) -> Option<modeler.Fitting> {
+	if idx < fittings.len() { fittings[idx] } else { .None }
+}
+
+priv fn chain_target_at(
+	rig: modeler.EvaluatedRig,
+	world: [spatial.Mat4],
+	targets: [modeler.TargetKeySpec],
+	fittings: [Option<modeler.Fitting>],
+	t: f32,
+	apply_travel: bool,
+	travel_mat: spatial.Mat4,
+) -> spatial.Vec3 {
+	if t <= targets[0].t {
+		return resolve_key_target(rig, world, targets[0], fitting_at(fittings, 0u64), apply_travel, travel_mat)
+	}
+	for i in 1..targets.len() {
+		let a = targets[i - 1u64]
+		let b = targets[i]
+		if t <= b.t {
+			let pa = resolve_key_target(rig, world, a, fitting_at(fittings, i - 1u64), apply_travel, travel_mat)
+			let pb = resolve_key_target(rig, world, b, fitting_at(fittings, i), apply_travel, travel_mat)
+			return pa.add(pb.sub(pa).scale((t - a.t) / (b.t - a.t)))
+		}
+	}
+	let last = targets.len() - 1u64
+	resolve_key_target(rig, world, targets[last], fitting_at(fittings, last), apply_travel, travel_mat)
+}
+
+priv fn ik_window_weight(windows: [modeler.TimeWindow], ramp_s: f32, t: f32) -> f32 {
+	if windows.is_empty() { return 1.0f32 }
+	let best = 0.0f32
+	for w in windows {
+		let outside = std.f32.max(w.from - t, t - w.to)
+		let weight = if outside <= 0.0000001f32 {
+			1.0f32
+		} else if ramp_s <= 0.0f32 || outside >= ramp_s {
+			0.0f32
+		} else {
+			1.0f32 - outside / ramp_s
+		}
+		best = std.f32.max(best, weight)
+	}
+	best
+}
+
+priv fn ik_effective_weight(task: modeler.IkSpec, t: f32) -> f32 {
+	std.f32.clamp(task.weight * ik_window_weight(task.windows.view_of(), task.ramp_s, t), 0.0f32, 1.0f32)
+}
+
+priv fn key_pole_or(key: modeler.TargetKeySpec, fallback: Option<spatial.Vec3>) -> Option<spatial.Vec3> {
+	match key.pole {
+		.Some(p) => .Some(p),
+		.None => fallback,
+	}
+}
+
+priv fn ik_pole(task: modeler.IkSpec, t: f32) -> Option<spatial.Vec3> {
+	if task.targets.is_empty() { return task.pole }
+	if t <= task.targets[0].t { return key_pole_or(task.targets[0], task.pole) }
+	for i in 1..task.targets.len() {
+		let a = task.targets[i - 1u64]
+		let b = task.targets[i]
+		if t <= b.t {
+			let pa = key_pole_or(a, task.pole)
+			let pb = key_pole_or(b, task.pole)
+			let u = (t - a.t) / (b.t - a.t)
+			return match (pa, pb) {
+				(.Some(va), .Some(vb)) => {
+					let ua = va.unit()
+					let ub = vb.unit()
+					let dot = std.f32.clamp(ua.dot(ub), -1.0f32, 1.0f32)
+					let dir = if dot > 0.9999f32 {
+						ua
+					} else if dot < -0.9999f32 {
+						spatial.Quat.identity().slerp(spatial.Quat.from_rotation_arc(ua, ub), u).rotate_vec3(ua)
+					} else {
+						let theta = std.f32.acos(dot)
+						let s = std.f32.sin(theta)
+						ua.scale(std.f32.sin((1.0f32 - u) * theta) / s).add(ub.scale(std.f32.sin(u * theta) / s))
+					}
+					.Some(dir.unit())
+				}
+				(.Some(va), .None) => .Some(va),
+				(.None, .Some(vb)) => .Some(vb),
+				(.None, .None) => .None,
+			}
+		}
+	}
+	key_pole_or(task.targets[task.targets.len() - 1u64], task.pole)
 }
 
 priv fn ik_turn(rig: modeler.EvaluatedRig, chain: IkChain, targets: [modeler.TargetKeySpec], t: f32) -> Option<spatial.Quat> {
@@ -119,7 +294,91 @@ priv fn ik_turn(rig: modeler.EvaluatedRig, chain: IkChain, targets: [modeler.Tar
 	.Some(turn.mul(spatial.Quat.from_mat4(rig.rest_world[rig.bone_to_node[chain.end.bone].to_u64()])))
 }
 
-priv fn solve_hinged(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.Mat4], target: spatial.Vec3, pole: Option<spatial.Vec3>, mut local: Vec<anim.BoneTransform>) -> bool {
+priv fn wrap_near(q: f32, target: f32) -> f32 {
+	q + std.f32.round((target - q) / std.f32.TAU) * std.f32.TAU
+}
+
+priv fn wrap_for_limit(q: f32, pref: f32, lo: f32, hi: f32) -> f32 {
+	let qp = wrap_near(q, pref)
+	if qp >= lo && qp <= hi { return qp }
+	wrap_near(q, (lo + hi) * 0.5f32)
+}
+
+priv fn limit_excess(q: f32, lo: f32, hi: f32) -> f32 {
+	std.f32.max(std.f32.max(lo - q, q - hi), 0.0f32)
+}
+
+priv fn choose_hinged_branch(
+	rig: modeler.EvaluatedRig,
+	chain: IkChain,
+	world: [spatial.Mat4],
+	local: [anim.BoneTransform],
+	target: spatial.Vec3,
+	pole: Option<spatial.Vec3>,
+) -> f32 {
+	let a = chain.bones[0].to_u64()
+	let b = chain.bones[1].to_u64()
+	let limit = rig.limits[b]
+	let axis = modeler.xform_dir(world[b], limit.axis).unit()
+	let root = origin(world[a])
+	let upper = root.sub(origin(world[b]))
+	let lower = probe_pos(chain.end, world).sub(origin(world[b]))
+	let before = lower.sub(upper).unit()
+	let shift = lower.dot(axis) - upper.dot(axis)
+	upper = upper.sub(axis.scale(upper.dot(axis)))
+	lower = lower.sub(axis.scale(lower.dot(axis)))
+	let size = 2.0f32 * upper.len() * lower.len()
+	let span = target.sub(root)
+	if size < 0.0000000001f32 || span.len_sq() < 0.0000000001f32 { return 1.0f32 }
+	let ratio = (upper.len_sq() + lower.len_sq() + shift * shift - span.len_sq()) / size
+	let open = std.f32.acos(std.f32.max(-1.0f32, std.f32.min(ratio, 1.0f32)))
+	let rest = rig.skeleton.rest_poses[b].rot
+	let now_angle = anim.hinge_angle(rest.inverse().mul(local[b].rot), limit.axis)
+	let center = (limit.min + limit.max) * 0.5f32
+	let now_u = wrap_near(now_angle, center)
+	let zero_open = now_u - std.f32.atan2(upper.cross(lower).dot(axis), upper.dot(lower))
+
+	let q_pos = wrap_for_limit(zero_open + open, now_u, limit.min, limit.max)
+	let q_neg = wrap_for_limit(zero_open - open, now_u, limit.min, limit.max)
+	let ex_pos = limit_excess(q_pos, limit.min, limit.max)
+	let ex_neg = limit_excess(q_neg, limit.min, limit.max)
+	if std.f32.abs(ex_pos - ex_neg) > 0.001f32 {
+		return if ex_pos < ex_neg { 1.0f32 } else { -1.0f32 }
+	}
+	let line = span.unit()
+	if pole is .Some(p) {
+		let hint = p.sub(line.scale(p.dot(line)))
+		let t0 = spatial.Quat.from_rotation_arc(before, line)
+		let knee_pos = t0.rotate_vec3(axis).cross(line)
+		if hint.len_sq() > 0.000001f32 && knee_pos.len_sq() > 0.000001f32 {
+			let align = knee_pos.unit().dot(hint.unit())
+			if std.f32.abs(align) > 0.01f32 {
+				return if align > 0.0f32 { 1.0f32 } else { -1.0f32 }
+			}
+		}
+	}
+	let diff_pos = std.f32.abs(q_pos - now_u)
+	let diff_neg = std.f32.abs(q_neg - now_u)
+	if std.f32.abs(diff_pos - diff_neg) > 0.001f32 {
+		return if diff_pos < diff_neg { 1.0f32 } else { -1.0f32 }
+	}
+	let room_pos = std.f32.min(q_pos - limit.min, limit.max - q_pos)
+	let room_neg = std.f32.min(q_neg - limit.min, limit.max - q_neg)
+	if std.f32.abs(room_pos - room_neg) > 0.001f32 {
+		return if room_pos > room_neg { 1.0f32 } else { -1.0f32 }
+	}
+	if std.f32.abs(q_pos - center) <= std.f32.abs(q_neg - center) { 1.0f32 } else { -1.0f32 }
+}
+
+priv fn solve_hinged(
+	rig: modeler.EvaluatedRig,
+	chain: IkChain,
+	world: [spatial.Mat4],
+	target: spatial.Vec3,
+	pole: Option<spatial.Vec3>,
+	locked_sign: f32,
+	mut local: Vec<anim.BoneTransform>,
+) -> bool {
 	let a = chain.bones[0].to_u64()
 	let b = chain.bones[1].to_u64()
 	let limit = rig.limits[b]
@@ -138,18 +397,17 @@ priv fn solve_hinged(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.
 	let ratio = (upper.len_sq() + lower.len_sq() + shift * shift - span.len_sq()) / size
 	let open = std.f32.acos(std.f32.max(-1.0f32, std.f32.min(ratio, 1.0f32)))
 	let rest = rig.skeleton.rest_poses[b].rot
-	let now = anim.hinge_angle(rest.inverse().mul(local[b].rot), limit.axis) - std.f32.atan2(upper.cross(lower).dot(axis), upper.dot(lower))
+	let now_angle = anim.hinge_angle(rest.inverse().mul(local[b].rot), limit.axis)
 	let center = (limit.min + limit.max) * 0.5f32
-	let side = 1.0f32
-	let angle = 0.0f32
-	let best = 1.0e9f32
-	for s in [1.0f32, -1.0f32] {
-		let q = now + s * open
-		q += std.f32.round((center - q) / std.f32.TAU) * std.f32.TAU
-		let cost = std.f32.max(std.f32.max(limit.min - q, q - limit.max), 0.0f32) * 1000.0f32 + std.f32.abs(q - center)
-		if cost < best { best = cost; side = s; angle = q }
+	let now_u = wrap_near(now_angle, center)
+	let zero_open = now_u - std.f32.atan2(upper.cross(lower).dot(axis), upper.dot(lower))
+	let side = if locked_sign != 0.0f32 {
+		locked_sign
+	} else {
+		choose_hinged_branch(rig, chain, world, local.view_of(), target, pole)
 	}
-	local[b].rot = rest.mul(spatial.Quat.from_axis_angle(limit.axis, std.f32.max(limit.min, std.f32.min(angle, limit.max))))
+	let angle = wrap_for_limit(zero_open + side * open, now_u, limit.min, limit.max)
+	local[b].rot = rest.mul(spatial.Quat.from_axis_angle(limit.axis, std.f32.max(limit.min, std.f32.min(angle, limit.max)))).normalize()
 	let bent = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
 	let line = span.unit()
 	let turn = spatial.Quat.from_rotation_arc(probe_pos(chain.end, bent.view_of()).sub(root).unit(), line)
@@ -163,27 +421,176 @@ priv fn solve_hinged(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.
 	true
 }
 
-priv fn solve_pair(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.Mat4], target: spatial.Vec3, pole: Option<spatial.Vec3>, mut local: Vec<anim.BoneTransform>) {
-	if solve_hinged(rig, chain, world, target, pole, mut local) { return () }
+priv fn is_parallel_two_hinge(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.Mat4]) -> bool {
+	let a = chain.bones[0].to_u64()
+	let b = chain.bones[1].to_u64()
+	if rig.limits[a].kind != 1u32 || rig.limits[b].kind != 1u32 { return false }
+	let axis_a = modeler.xform_dir(world[a], rig.limits[a].axis).unit()
+	let axis_b = modeler.xform_dir(world[b], rig.limits[b].axis).unit()
+	std.f32.abs(axis_a.dot(axis_b)) > 0.99999f32
+}
+
+priv fn choose_parallel_hinge_branch(
+	rig: modeler.EvaluatedRig,
+	chain: IkChain,
+	world: [spatial.Mat4],
+	local: [anim.BoneTransform],
+	target: spatial.Vec3,
+	pole: Option<spatial.Vec3>,
+) -> f32 {
+	let a = chain.bones[0].to_u64()
+	let b = chain.bones[1].to_u64()
+	let limit_a = rig.limits[a]
+	let limit_b = rig.limits[b]
+	let axis_a = modeler.xform_dir(world[a], limit_a.axis).unit()
+	let axis = modeler.xform_dir(world[b], limit_b.axis).unit()
+	let dot_ab = if axis_a.dot(axis) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+	let tip = probe_pos(chain.end, world)
+	let root_p = origin(world[a]).add(axis.scale(tip.sub(origin(world[a])).dot(axis)))
+	let mid_p = origin(world[b]).add(axis.scale(tip.sub(origin(world[b])).dot(axis)))
+	let goal_p = target.add(axis.scale(tip.sub(target).dot(axis)))
+	let u0 = mid_p.sub(root_p)
+	let v0 = tip.sub(mid_p)
+	let g = goal_p.sub(root_p)
+	let l1 = u0.len()
+	let l2 = v0.len()
+	if l1 < 0.000001f32 || l2 < 0.000001f32 { return 1.0f32 }
+	let min_r = std.f32.abs(l1 - l2) + 0.00001f32
+	let max_r = l1 + l2 - 0.00001f32
+	let d = if min_r <= max_r { std.f32.clamp(g.len(), min_r, max_r) } else { max_r }
+	let cos_ext = std.f32.clamp((d * d - l1 * l1 - l2 * l2) / (2.0f32 * l1 * l2), -1.0f32, 1.0f32)
+	let mag = std.f32.acos(cos_ext)
+	let alpha = std.f32.atan2(l2 * std.f32.sin(mag), l1 + l2 * cos_ext)
+	let cur_ext = std.f32.atan2(u0.cross(v0).dot(axis), u0.dot(v0))
+	let cur_u_to_g = if g.len_sq() > 0.0000000001f32 { std.f32.atan2(u0.cross(g).dot(axis), u0.dot(g)) } else { 0.0f32 }
+	let now_a = wrap_near(anim.hinge_angle(rig.skeleton.rest_poses[a].rot.inverse().mul(local[a].rot), limit_a.axis), (limit_a.min + limit_a.max) * 0.5f32)
+	let now_b = wrap_near(anim.hinge_angle(rig.skeleton.rest_poses[b].rot.inverse().mul(local[b].rot), limit_b.axis), (limit_b.min + limit_b.max) * 0.5f32)
+
+	let qb_pos = wrap_for_limit(now_b + (mag - cur_ext), now_b, limit_b.min, limit_b.max)
+	let qb_neg = wrap_for_limit(now_b + (-mag - cur_ext), now_b, limit_b.min, limit_b.max)
+	let qa_pos = wrap_for_limit(now_a + dot_ab * (cur_u_to_g - alpha), now_a, limit_a.min, limit_a.max)
+	let qa_neg = wrap_for_limit(now_a + dot_ab * (cur_u_to_g + alpha), now_a, limit_a.min, limit_a.max)
+
+	// (1) Joint limits excess
+	let ex_pos = limit_excess(qb_pos, limit_b.min, limit_b.max) + limit_excess(qa_pos, limit_a.min, limit_a.max)
+	let ex_neg = limit_excess(qb_neg, limit_b.min, limit_b.max) + limit_excess(qa_neg, limit_a.min, limit_a.max)
+	if std.f32.abs(ex_pos - ex_neg) > 0.001f32 {
+		return if ex_pos < ex_neg { 1.0f32 } else { -1.0f32 }
+	}
+	// (2) Pole if given
+	if pole is .Some(p) {
+		let p_proj = p.sub(axis.scale(p.dot(axis)))
+		let g_dir = if g.len_sq() > 0.0000000001f32 { g.unit() } else { u0.unit() }
+		let bend_pos = g_dir.cross(axis)
+		if p_proj.len_sq() > 0.000001f32 && bend_pos.len_sq() > 0.000001f32 {
+			let align = bend_pos.unit().dot(p_proj.unit())
+			if std.f32.abs(align) > 0.01f32 {
+				return if align > 0.0f32 { 1.0f32 } else { -1.0f32 }
+			}
+		}
+	}
+	// (3) Authored bend direction
+	if std.f32.abs(cur_ext) > 0.005f32 {
+		return if cur_ext > 0.0f32 { 1.0f32 } else { -1.0f32 }
+	}
+	// (4) Side with more remaining range in [limit.min, limit.max]
+	let room_pos = limit_b.max - qb_pos
+	let room_neg = qb_neg - limit_b.min
+	if std.f32.abs(room_pos - room_neg) > 0.001f32 {
+		return if room_pos > room_neg { 1.0f32 } else { -1.0f32 }
+	}
+	let room_a_pos = std.f32.min(qa_pos - limit_a.min, limit_a.max - qa_pos)
+	let room_a_neg = std.f32.min(qa_neg - limit_a.min, limit_a.max - qa_neg)
+	if room_a_pos >= room_a_neg { 1.0f32 } else { -1.0f32 }
+}
+
+priv fn solve_parallel_hinged(
+	rig: modeler.EvaluatedRig,
+	chain: IkChain,
+	world: [spatial.Mat4],
+	target: spatial.Vec3,
+	pole: Option<spatial.Vec3>,
+	locked_sign: f32,
+	mut local: Vec<anim.BoneTransform>,
+) -> bool {
+	if !is_parallel_two_hinge(rig, chain, world) { return false }
+	let a = chain.bones[0].to_u64()
+	let b = chain.bones[1].to_u64()
+	let limit_a = rig.limits[a]
+	let limit_b = rig.limits[b]
+	let axis_a = modeler.xform_dir(world[a], limit_a.axis).unit()
+	let axis = modeler.xform_dir(world[b], limit_b.axis).unit()
+	let dot_ab = if axis_a.dot(axis) >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+	let tip = probe_pos(chain.end, world)
+	let root_p = origin(world[a]).add(axis.scale(tip.sub(origin(world[a])).dot(axis)))
+	let mid_p = origin(world[b]).add(axis.scale(tip.sub(origin(world[b])).dot(axis)))
+	let goal_p = target.add(axis.scale(tip.sub(target).dot(axis)))
+	let u0 = mid_p.sub(root_p)
+	let v0 = tip.sub(mid_p)
+	let g = goal_p.sub(root_p)
+	let l1 = u0.len()
+	let l2 = v0.len()
+	if l1 < 0.000001f32 || l2 < 0.000001f32 || g.len_sq() < 0.0000000001f32 { return false }
+	let min_r = std.f32.abs(l1 - l2) + 0.00001f32
+	let max_r = l1 + l2 - 0.00001f32
+	let d = if min_r <= max_r { std.f32.clamp(g.len(), min_r, max_r) } else { max_r }
+	let cos_ext = std.f32.clamp((d * d - l1 * l1 - l2 * l2) / (2.0f32 * l1 * l2), -1.0f32, 1.0f32)
+	let mag = std.f32.acos(cos_ext)
+	let cur_ext = std.f32.atan2(u0.cross(v0).dot(axis), u0.dot(v0))
+	let side = if locked_sign != 0.0f32 {
+		locked_sign
+	} else {
+		choose_parallel_hinge_branch(rig, chain, world, local.view_of(), target, pole)
+	}
+	let rest_b = rig.skeleton.rest_poses[b].rot
+	let now_b = wrap_near(anim.hinge_angle(rest_b.inverse().mul(local[b].rot), limit_b.axis), (limit_b.min + limit_b.max) * 0.5f32)
+	let qb = wrap_for_limit(now_b + (side * mag - cur_ext), now_b, limit_b.min, limit_b.max)
+	let clamped_qb = std.f32.clamp(qb, limit_b.min, limit_b.max)
+	local[b].rot = rest_b.mul(spatial.Quat.from_axis_angle(limit_b.axis, clamped_qb)).normalize()
+
+	let bent = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+	let bent_tip = probe_pos(chain.end, bent.view_of())
+	let bent_root = origin(bent[a]).add(axis.scale(bent_tip.sub(origin(bent[a])).dot(axis)))
+	let chord = bent_tip.sub(bent_root)
+	if chord.len_sq() > 0.0000000001f32 {
+		let delta_a = std.f32.atan2(chord.cross(g).dot(axis), chord.dot(g))
+		let rest_a = rig.skeleton.rest_poses[a].rot
+		let now_a = wrap_near(anim.hinge_angle(rest_a.inverse().mul(local[a].rot), limit_a.axis), (limit_a.min + limit_a.max) * 0.5f32)
+		let qa = wrap_for_limit(now_a + dot_ab * delta_a, now_a, limit_a.min, limit_a.max)
+		let clamped_qa = std.f32.clamp(qa, limit_a.min, limit_a.max)
+		local[a].rot = rest_a.mul(spatial.Quat.from_axis_angle(limit_a.axis, clamped_qa)).normalize()
+	}
+	true
+}
+
+priv fn solve_pair(
+	rig: modeler.EvaluatedRig,
+	chain: IkChain,
+	world: [spatial.Mat4],
+	target: spatial.Vec3,
+	pole: Option<spatial.Vec3>,
+	locked_sign: f32,
+	mut local: Vec<anim.BoneTransform>,
+) {
+	if solve_hinged(rig, chain, world, target, pole, locked_sign, mut local) { return () }
+	if solve_parallel_hinged(rig, chain, world, target, pole, locked_sign, mut local) { return () }
 	let a = chain.bones[0].to_u64()
 	let b = chain.bones[1].to_u64()
 	let root = origin(world[a])
 	let mid = origin(world[b])
 	let tip = probe_pos(chain.end, world)
-	let goal = target
-	let hint = pole ?? spatial.Vec3 { z: 1.0f32 }
-	if rig.limits[a].kind == 1u32 && rig.limits[b].kind == 1u32 {
-		let axis = modeler.xform_dir(world[a], rig.limits[a].axis).unit()
-		let knee = modeler.xform_dir(world[b], rig.limits[b].axis).unit()
-		if std.f32.abs(axis.dot(knee)) > 0.99999f32 {
-			root = root.add(axis.scale(tip.sub(root).dot(axis)))
-			mid = mid.add(axis.scale(tip.sub(mid).dot(axis)))
-			goal = goal.add(axis.scale(tip.sub(goal).dot(axis)))
-			hint = hint.sub(axis.scale(hint.dot(axis)))
+	let span = target.sub(root)
+	let hint = match pole {
+		.Some(p) => p,
+		.None => {
+			let upper = mid.sub(root)
+			let dir = if span.len_sq() > 0.000001f32 { span.unit() } else { upper.unit() }
+			let authored = upper.sub(dir.scale(upper.dot(dir)))
+			if authored.len_sq() > 0.000001f32 { authored } else { spatial.Vec3 { z: 1.0f32 } }
 		}
 	}
 	let length = mid.sub(root).len() + tip.sub(mid).len()
-	let solve = anim.solve_two_bone_ik(root, mid, tip, goal, mid.add(hint.unit().scale(length)))
+	let solve = anim.solve_two_bone_ik(root, mid, tip, target, root.add(hint.unit().scale(length)))
 	let deltas: Vec<spatial.Quat> = [solve.root_delta_rot, solve.mid_delta_rot]
 	anim.apply_ik_to_pose(rig.skeleton, mut local, chain.bones.view_of(), deltas.view_of(), 1.0f32)
 }
@@ -196,43 +603,146 @@ priv fn aim_axis(chain: IkChain, world: [spatial.Mat4]) -> spatial.Vec3 {
 priv fn ik_error(chain: IkChain, world: [spatial.Mat4], target: spatial.Vec3, aim: bool) -> f32 {
 	if aim {
 		let delta = target.sub(origin(world[chain.end.bone]))
-		return delta.sub(aim_axis(chain, world).scale(delta.len())).len()
+		if delta.len_sq() < 0.0000000001f32 { return 0.0f32 }
+		let dot = std.f32.clamp(aim_axis(chain, world).dot(delta.unit()), -1.0f32, 1.0f32)
+		return std.f32.acos(dot)
 	}
 	target.sub(probe_pos(chain.end, world)).len()
+}
+
+priv fn solve_aim_hinge(
+	rig: modeler.EvaluatedRig,
+	chain: IkChain,
+	world: [spatial.Mat4],
+	b: u64,
+	target: spatial.Vec3,
+	mut local: Vec<anim.BoneTransform>,
+) {
+	let limit = rig.limits[b]
+	let rest = rig.skeleton.rest_poses[b].rot
+	let cur_aim = aim_axis(chain, world)
+	let to_target = target.sub(origin(world[chain.end.bone]))
+	if to_target.len_sq() < 0.0000000001f32 { return () }
+	let want = to_target.unit()
+	let u = modeler.xform_dir(world[b], limit.axis).unit()
+	let a_perp = cur_aim.sub(u.scale(cur_aim.dot(u)))
+	let w_perp = want.sub(u.scale(want.dot(u)))
+	if a_perp.len_sq() < 1.0e-10f32 || w_perp.len_sq() < 1.0e-10f32 { return () }
+	let delta = std.f32.atan2(a_perp.cross(w_perp).dot(u), a_perp.dot(w_perp))
+	let cur_angle = anim.hinge_angle(rest.inverse().mul(local[b].rot), limit.axis)
+	let center = (limit.min + limit.max) * 0.5f32
+	let cur_u = wrap_near(cur_angle, center)
+	let opt = cur_u + delta
+	let opt_wrap = wrap_near(opt, center)
+	let best_angle = if opt_wrap >= limit.min && opt_wrap <= limit.max {
+		opt_wrap
+	} else if std.f32.cos(limit.min - opt) >= std.f32.cos(limit.max - opt) {
+		limit.min
+	} else {
+		limit.max
+	}
+	local[b].rot = rest.mul(spatial.Quat.from_axis_angle(limit.axis, best_angle)).normalize()
+}
+
+priv fn solve_aim_chain(rig: modeler.EvaluatedRig, chain: IkChain, target: spatial.Vec3, mut local: Vec<anim.BoneTransform>) {
+	let n = chain.bones.len()
+	if n == 0u64 { return () }
+	let up = spatial.Vec3 { y: 1.0f32 }
+	if n == 1u64 {
+		let b = chain.bones[0].to_u64()
+		let limit = rig.limits[b]
+		let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+		if ik_error(chain, world.view_of(), target, true) < 0.0001f32 { return () }
+		if limit.kind == 1u32 {
+			solve_aim_hinge(rig, chain, world.view_of(), b, target, mut local)
+		} else if limit.kind == 2u32 || limit.kind == 4u32 {
+			let m = world[chain.end.bone]
+			let delta = anim.solve_aim_ik(origin(m), aim_axis(chain, world.view_of()), modeler.xform_dir(m, up), target, up, std.f32.PI)
+			let deltas: Vec<spatial.Quat> = [delta]
+			anim.apply_ik_to_pose(rig.skeleton, mut local, chain.bones.view_of(), deltas.view_of(), 1.0f32)
+			local[b] = anim.clamp_bone_to_limit(rig.skeleton.rest_poses[b], limit, local[b])
+		}
+		return ()
+	}
+	for iter in 0..24u64 {
+		let world_start = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+		let err_start = ik_error(chain, world_start.view_of(), target, true)
+		if err_start < 0.0001f32 { break }
+		let forward = (iter % 2u64) == 0u64
+		for step in 0..n {
+			let k = if forward { step } else { n - 1u64 - step }
+			let b = chain.bones[k].to_u64()
+			let limit = rig.limits[b]
+			if limit.kind == 0u32 || limit.kind == 3u32 { continue }
+			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+			let err_before = ik_error(chain, world.view_of(), target, true)
+			if err_before < 0.0001f32 { return () }
+			if limit.kind == 1u32 {
+				solve_aim_hinge(rig, chain, world.view_of(), b, target, mut local)
+			} else if limit.kind == 2u32 || limit.kind == 4u32 {
+				let cur_aim = aim_axis(chain, world.view_of())
+				let to_target = target.sub(origin(world[chain.end.bone]))
+				if to_target.len_sq() < 0.0000000001f32 { continue }
+				let delta_world = spatial.Quat.from_rotation_arc(cur_aim, to_target.unit())
+				let cur_wrot = spatial.Quat.from_mat4(world[b])
+				let p_wrot = spatial.Quat.from_mat4(parent_mat(rig, world.view_of(), b))
+				let cand_rot = p_wrot.inverse().mul(delta_world.mul(cur_wrot)).normalize()
+				if limit.kind == 4u32 {
+					local[b].rot = cand_rot
+				} else {
+					let old_pose = local[b]
+					let accepted = false
+					for frac in [1.0f32, 0.5f32, 0.25f32] {
+						let trial = old_pose
+						trial.rot = old_pose.rot.slerp(cand_rot, frac)
+						local[b] = anim.clamp_bone_to_limit(rig.skeleton.rest_poses[b], limit, trial)
+						let check_w = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+						if ik_error(chain, check_w.view_of(), target, true) <= err_before + 0.00001f32 {
+							accepted = true
+							break
+						}
+					}
+					if !accepted { local[b] = old_pose }
+				}
+			}
+		}
+		let world_end = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+		let err_end = ik_error(chain, world_end.view_of(), target, true)
+		if err_end < 0.0001f32 || (iter > 1u64 && err_start - err_end < 0.000001f32) { break }
+	}
 }
 
 priv fn solve_tasks(rig: modeler.EvaluatedRig, tasks: [modeler.IkSpec], chains: [IkChain], t: f32, mut local: Vec<anim.BoneTransform>) {
 	for i in 0..chains.len() {
 		let task = tasks[i]
 		let chain = chains[i]
-		let target = modeler.ik_target(task.targets.view_of(), t)
+		let eff_weight = ik_effective_weight(task, t)
+		if eff_weight <= 0.0f32 { continue }
 		let start = local.clone()
-		for _ in 0..8u64 {
-			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
-			if ik_error(chain, world.view_of(), target, task.kind == "aim") < 0.00002f32 { break }
-			if task.kind == "two_bone" {
-				solve_pair(rig, chain, world.view_of(), target, task.pole, mut local)
-			} else if task.kind == "fabrik" {
-				let positions: Vec<spatial.Vec3> = []
-				for b in chain.bones { positions.push(origin(world[b.to_u64()])) }
-				positions.push(probe_pos(chain.end, world.view_of()))
-				let solve = anim.solve_fabrik_ik(positions.view_of(), target, 32u32, 0.00002f32)
-				anim.apply_ik_to_pose(rig.skeleton, mut local, chain.bones.view_of(), solve.delta_rotations.view_of(), 1.0f32)
-			} else {
-				let m = world[chain.end.bone]
-				let up = spatial.Vec3 { y: 1.0f32 }
-				let delta = anim.solve_aim_ik(origin(m), aim_axis(chain, world.view_of()), modeler.xform_dir(m, up), target, up, std.f32.PI)
-				let deltas: Vec<spatial.Quat> = [delta]
-				anim.apply_ik_to_pose(rig.skeleton, mut local, chain.bones.view_of(), deltas.view_of(), 1.0f32)
+		let init_world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+		let target = chain_target_at(rig, init_world.view_of(), task.targets.view_of(), chain.target_fittings.view_of(), t, false, spatial.Mat4.identity())
+		let pole = ik_pole(task, t)
+		if task.kind == "two_bone" {
+			for _ in 0..8u64 {
+				let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
+				if ik_error(chain, world.view_of(), target, false) < 0.00002f32 { break }
+				solve_pair(rig, chain, world.view_of(), target, pole, 0.0f32, mut local)
+				anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
 			}
-			anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
+		} else if task.kind == "fabrik" {
+			let _ = anim.solve_ccd_ik(
+				rig.skeleton, rig.limits.view_of(), chain.bones.view_of(),
+				chain.end.bone.to_u32(), chain.end.point, target, 32u32, 0.00002f32, mut local,
+			)
+		} else {
+			solve_aim_chain(rig, chain, target, mut local)
 		}
 		if ik_turn(rig, chain, task.targets.view_of(), t) is .Some(turn) {
 			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
-			local[chain.end.bone].rot = spatial.Quat.from_mat4(parent_mat(rig, world.view_of(), chain.end.bone)).inverse().mul(turn)
+			local[chain.end.bone].rot = spatial.Quat.from_mat4(parent_mat(rig, world.view_of(), chain.end.bone)).inverse().mul(turn).normalize()
 			anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
 		}
-		if task.weight < 1.0f32 { local = anim.blend_poses(start.view_of(), local.view_of(), task.weight) }
+		if eff_weight < 1.0f32 { local = anim.blend_poses(start.view_of(), local.view_of(), eff_weight) }
 	}
 }
 
@@ -241,15 +751,20 @@ priv struct Plant {
 	pub socket: Probe
 	pub tip_to_socket: spatial.Vec3
 	pub tip_to_foot: spatial.Mat4
+	pub foot_to_sole_rot: spatial.Quat
+	pub rest_sole_up: spatial.Vec3
 	pub independent: bool
 	pub start: f32
 	pub end: f32
 	pub anchor: spatial.Vec3
 	pub orientation: spatial.Quat
+	pub sole_orientation: spatial.Quat
 	pub flat: bool
 	pub lock_yaw: bool = true
 	pub pole: Option<spatial.Vec3> = .None
+	pub bend_sign: f32 = 0.0f32
 	pub ramp_frames: Option<f32> = .None
+	pub ramp_s: Option<f32> = .None
 }
 
 priv fn window_time(plant: Plant, motion: anim.AnimClip, t: f32) -> f32 {
@@ -268,28 +783,82 @@ priv fn parent_mat(rig: modeler.EvaluatedRig, world: [spatial.Mat4], b: u64) -> 
 	if p < 0i32 { spatial.Mat4.identity() } else { world[p.to_u64()] }
 }
 
+priv fn plant_tip_to_socket(plant: Plant, world: [spatial.Mat4]) -> spatial.Vec3 {
+	let tip = plant.chain.end.bone
+	if !plant.independent && plant.socket.bone != tip {
+		let q_tip = spatial.Quat.from_mat4(world[tip])
+		return q_tip.inverse().rotate_vec3(probe_pos(plant.socket, world).sub(origin(world[tip])))
+	}
+	plant.tip_to_socket
+}
+
+priv fn plant_sole_rot(plant: Plant, world: [spatial.Mat4]) -> spatial.Quat {
+	spatial.Quat.from_mat4(world[plant.socket.bone]).mul(plant.foot_to_sole_rot).normalize()
+}
+
+priv fn plant_sole_up(plant: Plant, world: [spatial.Mat4]) -> spatial.Vec3 {
+	let up = spatial.Vec3 { y: 1.0f32 }
+	if plant.independent {
+		return spatial.Quat.from_mat4(world[plant.chain.end.bone]).rotate_vec3(plant.rest_sole_up)
+	}
+	plant_sole_rot(plant, world).rotate_vec3(up)
+}
+
+priv fn plant_effective_ramp(plant: Plant, default_ramp: f32) -> f32 {
+	match plant.ramp_s {
+		.Some(r) => r,
+		.None => default_ramp,
+	}
+}
+
 priv fn solve_plant(rig: modeler.EvaluatedRig, plant: Plant, motion: anim.AnimClip, t: f32, ramp: f32, mut local: Vec<anim.BoneTransform>) {
 	let time = window_time(plant, motion, t)
 	let outside = std.f32.max(plant.start - time, time - plant.end)
-	if ramp <= 0.0f32 {
-		if outside > 0.0f32 { return () }
-	} else if outside >= ramp {
+	let eff_ramp = plant_effective_ramp(plant, ramp)
+	if eff_ramp <= 0.0f32 {
+		if outside > 0.0000001f32 { return () }
+	} else if outside >= eff_ramp {
 		return ()
 	}
-	let blend = if ramp <= 0.0f32 { 1.0f32 } else { 1.0f32 - std.f32.max(outside, 0.0f32) / ramp }
+	let blend = if eff_ramp <= 0.0f32 { 1.0f32 } else { 1.0f32 - std.f32.max(outside, 0.0f32) / eff_ramp }
 	let start = local.clone()
 	let tip = plant.chain.end.bone
 	let socket = lock_target(plant, motion, time)
-	let q = travel(motion, time).rot.inverse().mul(plant.orientation)
+	let up = spatial.Vec3 { y: 1.0f32 }
+	let travel_inv = travel(motion, time).rot.inverse()
+	let target_tip_q = travel_inv.mul(plant.orientation).normalize()
+	let target_sole_q = travel_inv.mul(plant.sole_orientation).normalize()
 	for _ in 0..8u64 {
 		let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
-		if !plant.flat { q = spatial.Quat.from_mat4(world[tip]) }
-		let ankle = socket.sub(q.rotate_vec3(plant.tip_to_socket))
-		solve_pair(rig, plant.chain, world.view_of(), ankle, plant.pole, mut local)
+		let q_tip = spatial.Quat.from_mat4(world[tip])
+		let tip_to_socket = plant_tip_to_socket(plant, world.view_of())
+		let q = if !plant.flat {
+			q_tip
+		} else if plant.lock_yaw {
+			if !plant.independent && plant.socket.bone != tip {
+				let q_tip_to_sole = q_tip.inverse().mul(plant_sole_rot(plant, world.view_of())).normalize()
+				target_sole_q.mul(q_tip_to_sole.inverse()).normalize()
+			} else {
+				target_tip_q
+			}
+		} else {
+			let cur_up = plant_sole_up(plant, world.view_of())
+			spatial.Quat.from_rotation_arc(cur_up, up).mul(q_tip).normalize()
+		}
+		let ankle = socket.sub(q.rotate_vec3(tip_to_socket))
+		solve_pair(rig, plant.chain, world.view_of(), ankle, plant.pole, plant.bend_sign, mut local)
 		anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
 		let solved = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
 		if plant.flat {
-			local[tip].rot = spatial.Quat.from_mat4(parent_mat(rig, solved.view_of(), tip)).inverse().mul(q)
+			let apply_q = if plant.lock_yaw {
+				q
+			} else {
+				let sq_tip = spatial.Quat.from_mat4(solved[tip])
+				let sq_up = plant_sole_up(plant, solved.view_of())
+				spatial.Quat.from_rotation_arc(sq_up, up).mul(sq_tip).normalize()
+			}
+			q = apply_q
+			local[tip].rot = spatial.Quat.from_mat4(parent_mat(rig, solved.view_of(), tip)).inverse().mul(apply_q).normalize()
 		}
 		if plant.independent {
 			let foot = plant.socket.bone
@@ -301,17 +870,28 @@ priv fn solve_plant(rig: modeler.EvaluatedRig, plant: Plant, motion: anim.AnimCl
 		}
 		anim.clamp_to_limits(rig.skeleton, rig.limits.view_of(), mut local)
 		let check = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
-		if origin(check[tip]).sub(ankle).len() < 0.00002f32 && probe_pos(plant.socket, check.view_of()).sub(socket).len() < 0.00002f32 { break }
+		let flat_ok = !plant.flat || plant_sole_up(plant, check.view_of()).sub(up).len() < 0.0002f32
+		if flat_ok && origin(check[tip]).sub(ankle).len() < 0.00002f32 && probe_pos(plant.socket, check.view_of()).sub(socket).len() < 0.00002f32 { break }
 	}
 	if blend < 1.0f32 { local = anim.blend_poses(start.view_of(), local.view_of(), blend) }
 }
 
 priv fn detect_windows(rig: modeler.EvaluatedRig, bake: Bake, socket: Probe, floor: f32) -> Vec<modeler.TimeWindow> {
+	let raw_times: Vec<f32> = []
+	for i in 0..(bake.frames + 1u64) {
+		raw_times.push(bake.motion.duration * i.to_f32() / bake.frames.to_f32())
+	}
+	for key in bake.keys { raw_times.push(key.t) }
+	for task in bake.meta.ik { for target in task.targets { raw_times.push(target.t) } }
+	raw_times.sort()
+	let times: Vec<f32> = []
+	for t in raw_times {
+		if times.is_empty() || t > times[times.len() - 1u64] + 0.0000001f32 { times.push(t) }
+	}
 	let windows: Vec<modeler.TimeWindow> = []
 	let start = -1.0f32
 	let previous = 0.0f32
-	for i in 0..(bake.frames + 1u64) {
-		let t = bake.motion.duration * i.to_f32() / bake.frames.to_f32()
+	for t in times {
 		let local = authored_pose(rig, bake, t)
 		let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
 		let height = probe_pos(socket, world.view_of()).y + travel(bake.motion, t).pos.y
@@ -331,7 +911,99 @@ priv fn detect_windows(rig: modeler.EvaluatedRig, bake: Bake, socket: Probe, flo
 	windows
 }
 
+priv fn chains_overlap_bones(a: IkChain, b: IkChain, extra_a: u64) -> bool {
+	if a.end.bone == b.end.bone || extra_a == b.end.bone { return true }
+	for x in a.bones {
+		let xu = x.to_u64()
+		if xu == b.end.bone || bone_in_chain(b.bones.view_of(), xu) { return true }
+	}
+	if bone_in_chain(b.bones.view_of(), a.end.bone) || bone_in_chain(b.bones.view_of(), extra_a) { return true }
+	false
+}
+
+priv fn plants_share_chain(a: Plant, b: Plant) -> bool {
+	if a.chain.end.bone == b.chain.end.bone || a.socket.bone == b.socket.bone { return true }
+	for x in a.chain.bones {
+		if bone_in_chain(b.chain.bones.view_of(), x.to_u64()) { return true }
+	}
+	false
+}
+
+priv fn intervals_overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> bool {
+	let lo = std.f32.max(a0, b0)
+	let hi = std.f32.min(a1, b1)
+	if lo < hi - 0.000001f32 { return true }
+	std.f32.abs(a0 - a1) < 0.000001f32 && std.f32.abs(b0 - b1) < 0.000001f32 && std.f32.abs(a0 - b0) < 0.000001f32
+}
+
+priv fn plant_windows_overlap(a: Plant, b: Plant, duration: f32, looping: bool) -> bool {
+	if intervals_overlap(a.start, a.end, b.start, b.end) { return true }
+	if looping && duration > 0.0f32 {
+		if intervals_overlap(a.start, a.end, b.start + duration, b.end + duration) { return true }
+		if intervals_overlap(a.start + duration, a.end + duration, b.start, b.end) { return true }
+	}
+	false
+}
+
+priv fn ik_active_near_plant(task: modeler.IkSpec, start: f32, end: f32, ramp: f32, duration: f32, looping: bool) -> bool {
+	if task.weight <= 0.0f32 { return false }
+	if task.windows.is_empty() { return true }
+	let lo = start - ramp
+	let hi = end + ramp
+	for w in task.windows {
+		let w0 = w.from - task.ramp_s
+		let w1 = w.to + task.ramp_s
+		if intervals_overlap(lo, hi, w0, w1) { return true }
+		if looping && duration > 0.0f32 {
+			if intervals_overlap(lo, hi, w0 + duration, w1 + duration) { return true }
+			if intervals_overlap(lo + duration, hi + duration, w0, w1) { return true }
+		}
+	}
+	false
+}
+
+priv fn choose_plant_bend_sign(
+	rig: modeler.EvaluatedRig,
+	bake: Bake,
+	chain: IkChain,
+	world0: [spatial.Mat4],
+	local0: [anim.BoneTransform],
+	ankle0: spatial.Vec3,
+	pole: Option<spatial.Vec3>,
+	mid_t: f32,
+) -> f32 {
+	let a = chain.bones[0].to_u64()
+	let b = chain.bones[1].to_u64()
+	let limit_b = rig.limits[b]
+	if limit_b.kind == 1u32 && (rig.limits[a].kind == 2u32 || rig.limits[a].kind == 4u32) {
+		return choose_hinged_branch(rig, chain, world0, local0, ankle0, pole)
+	}
+	if is_parallel_two_hinge(rig, chain, world0) {
+		let axis = modeler.xform_dir(world0[b], limit_b.axis).unit()
+		let tip = probe_pos(chain.end, world0)
+		let root_p = origin(world0[a]).add(axis.scale(tip.sub(origin(world0[a])).dot(axis)))
+		let mid_p = origin(world0[b]).add(axis.scale(tip.sub(origin(world0[b])).dot(axis)))
+		let u0 = mid_p.sub(root_p)
+		let v0 = tip.sub(mid_p)
+		let cur_ext = std.f32.atan2(u0.cross(v0).dot(axis), u0.dot(v0))
+		if std.f32.abs(cur_ext) <= 0.005f32 && pole.is_none() {
+			let local_mid = authored_pose(rig, bake, mid_t)
+			let world_mid = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local_mid.view_of())
+			let tip_m = probe_pos(chain.end, world_mid.view_of())
+			let axis_m = modeler.xform_dir(world_mid[b], limit_b.axis).unit()
+			let um = origin(world_mid[b]).add(axis_m.scale(tip_m.sub(origin(world_mid[b])).dot(axis_m))).sub(origin(world_mid[a]).add(axis_m.scale(tip_m.sub(origin(world_mid[a])).dot(axis_m))))
+			let vm = tip_m.sub(origin(world_mid[b]).add(axis_m.scale(tip_m.sub(origin(world_mid[b])).dot(axis_m))))
+			if std.f32.abs(std.f32.atan2(um.cross(vm).dot(axis_m), um.dot(vm))) > 0.005f32 {
+				return choose_parallel_hinge_branch(rig, chain, world_mid.view_of(), local_mid.view_of(), ankle0, pole)
+			}
+		}
+		return choose_parallel_hinge_branch(rig, chain, world0, local0, ankle0, pole)
+	}
+	0.0f32
+}
+
 priv fn prepare_plants(sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig, mut bake: Bake) {
+	let default_ramp = 2.0f32 / bake.meta.source_fps.to_f32()
 	for index in 0..bake.meta.contacts.len() {
 		let c = bake.meta.contacts[index].clone()
 		if !c.lock { continue }
@@ -345,6 +1017,24 @@ priv fn prepare_plants(sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig
 		}
 		let foot = owner.to_u64()
 		let tip = if c.ik_tip_bone < 0i32 { foot } else { c.ik_tip_bone.to_u64() }
+		// If contact has no explicit ik_tip, check for overlapping clip.ik with mismatched tips.
+		if c.ik_tip_bone < 0i32 {
+			let default_chain = chain_for(rig, Probe { bone: tip, point: spatial.Vec3 {} }, 2u32, false)
+			for k in 0..bake.chains.len() {
+				let ik_chain = bake.chains[k]
+				if ik_chain.end.bone == tip { continue }
+				if !chains_overlap_bones(default_chain, ik_chain, foot) { continue }
+				if is_bone_ancestor(rig, ik_chain.end.bone, foot) {
+					let aligned = chain_for(rig, Probe { bone: ik_chain.end.bone, point: spatial.Vec3 {} }, 2u32, false)
+					if aligned.bones.len() == 2u64 {
+						tip = ik_chain.end.bone
+						break
+					}
+				}
+				rig.issues.push(modeler.rig_error("contact_tip", "Plant on ${id} has no ik_tip and overlaps IK task ${bake.meta.ik[k].tip} with mismatched tips. Set ik_tip to match."))
+				break
+			}
+		}
 		let rest_socket = rig.rest_world[i].mul(f.local)
 		let socket = probe_at(rig, foot, origin(rest_socket))
 		let windows = if c.windows.is_empty() { detect_windows(rig, bake, socket, c.floor_y_m) } else { c.windows.clone() }
@@ -355,6 +1045,10 @@ priv fn prepare_plants(sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig
 		let offset = origin(relative).scale(anim.matrix_trs(rest_tip).scale.x)
 		let ancestor = owner
 		while ancestor >= 0i32 && ancestor != tip.to_i32() { ancestor = rig.skeleton.parents[ancestor.to_u64()] }
+		let foot_to_sole_rot = spatial.Quat.from_mat4(rig.skeleton.inv_bind[foot].mul(rig.rest_world[i]))
+		let rest_tip_to_sole = spatial.Quat.from_mat4(rig.skeleton.inv_bind[tip].mul(rig.rest_world[i]))
+		let up = spatial.Vec3 { y: 1.0f32 }
+		let rest_sole_up = rest_tip_to_sole.rotate_vec3(up)
 		for w in windows {
 			let d = bake.motion.duration
 			let chain = chain_for(rig, Probe { bone: tip, point: spatial.Vec3 {} }, 2u32, false)
@@ -362,23 +1056,92 @@ priv fn prepare_plants(sc: modeler.EvaluatedScene, mut rig: modeler.EvaluatedRig
 				rig.issues.push(modeler.rig_error("contact_tip", "Plant on ${id} requires two joints above ${rig.skeleton.names[tip]}"))
 				continue
 			}
+			let end_t = if w.from > w.to { w.to + d } else { w.to }
+			// Inherit pole from matching clip.ik task when contact pole is unset.
+			let eff_pole = c.pole
+			if eff_pole.is_none() {
+				for k in 0..bake.chains.len() {
+					let ik_chain = bake.chains[k]
+					if ik_chain.end.bone == tip || ik_chain.end.bone == foot || chains_overlap_bones(chain, ik_chain, foot) {
+						if ik_pole(bake.meta.ik[k], w.from) is .Some(p) {
+							eff_pole = .Some(p)
+							break
+						}
+					}
+				}
+			}
+			// Determine effective ramp duration: explicit ramp_frames overrides; otherwise disable ramp if overlapping active clip.ik.
+			let ramp_s: Option<f32> = match c.ramp_frames {
+				.Some(rf) => .Some(std.f32.max(0.0f32, rf) / bake.meta.source_fps.to_f32()),
+				.None => {
+					let has_ik_overlap = false
+					for k in 0..bake.chains.len() {
+						if chains_overlap_bones(chain, bake.chains[k], foot) &&
+							ik_active_near_plant(bake.meta.ik[k], w.from, end_t, default_ramp, d, bake.motion.looping) {
+							has_ik_overlap = true
+							break
+						}
+					}
+					if has_ik_overlap { .Some(0.0f32) } else { .None }
+				}
+			}
 			let local = authored_pose(rig, bake, w.from)
 			let world = anim.compute_world_matrices(rig.skeleton.parents.view_of(), local.view_of())
 			let m = travel(bake.motion, w.from)
 			let anchor = m.pos.add(m.rot.rotate_vec3(probe_pos(socket, world.view_of())))
 			anchor.y = c.floor_y_m
 			bake.meta.contacts[index].anchors.push(anchor)
-			let up = spatial.Vec3 { y: 1.0f32 }
-			let q = m.rot.mul(spatial.Quat.from_mat4(world[tip]))
-			let sole = q.mul(spatial.Quat.from_mat4(rig.skeleton.inv_bind[tip].mul(rig.rest_world[i])))
-			let flat = spatial.Quat.from_rotation_arc(sole.rotate_vec3(up), up).mul(q).normalize()
+			let q_tip_w = m.rot.mul(spatial.Quat.from_mat4(world[tip])).normalize()
+			let q_sole_w = if ancestor < 0i32 {
+				q_tip_w.mul(rest_tip_to_sole).normalize()
+			} else {
+				m.rot.mul(spatial.Quat.from_mat4(world[foot]).mul(foot_to_sole_rot)).normalize()
+			}
+			let flat_arc = spatial.Quat.from_rotation_arc(q_sole_w.rotate_vec3(up), up)
+			let flat_tip = flat_arc.mul(q_tip_w).normalize()
+			let flat_sole = flat_arc.mul(q_sole_w).normalize()
+
+			let socket_clip = m.rot.inverse().rotate_vec3(anchor.sub(m.pos))
+			let q_tip0 = spatial.Quat.from_mat4(world[tip])
+			let t2s0 = if ancestor >= 0i32 && foot != tip {
+				q_tip0.inverse().rotate_vec3(probe_pos(socket, world.view_of()).sub(origin(world[tip])))
+			} else {
+				offset
+			}
+			let q_use0 = if !c.flat_foot {
+				q_tip0
+			} else if c.lock_yaw {
+				m.rot.inverse().mul(flat_tip).normalize()
+			} else {
+				let cur_up0 = if ancestor < 0i32 { q_tip0.rotate_vec3(rest_sole_up) } else { spatial.Quat.from_mat4(world[foot]).mul(foot_to_sole_rot).rotate_vec3(up) }
+				spatial.Quat.from_rotation_arc(cur_up0, up).mul(q_tip0).normalize()
+			}
+			let ankle0 = socket_clip.sub(q_use0.rotate_vec3(t2s0))
+			let mid_t = if bake.motion.looping { std.f32.rem_euclid((w.from + end_t) * 0.5f32, d) } else { (w.from + end_t) * 0.5f32 }
+			let bend_sign = choose_plant_bend_sign(rig, bake, chain, world.view_of(), local.view_of(), ankle0, eff_pole, mid_t)
+
 			bake.plants.push(Plant {
-				chain: move chain, socket: socket, tip_to_socket: offset, independent: ancestor < 0i32,
+				chain: move chain, socket: socket, tip_to_socket: offset,
 				tip_to_foot: rig.skeleton.inv_bind[tip].mul(rig.rest_world[rig.bone_to_node[foot].to_u64()]),
-				start: w.from, end: if w.from > w.to { w.to + d } else { w.to },
-				anchor: anchor, orientation: flat, flat: c.flat_foot, lock_yaw: c.lock_yaw,
-				pole: c.pole, ramp_frames: c.ramp_frames,
+				foot_to_sole_rot: foot_to_sole_rot, rest_sole_up: rest_sole_up,
+				independent: ancestor < 0i32,
+				start: w.from, end: end_t,
+				anchor: anchor, orientation: flat_tip, sole_orientation: flat_sole,
+				flat: c.flat_foot, lock_yaw: c.lock_yaw,
+				pole: eff_pole, bend_sign: bend_sign, ramp_frames: c.ramp_frames, ramp_s: ramp_s,
 			})
+		}
+	}
+	for i in 0..bake.plants.len() {
+		for j in (i + 1u64)..bake.plants.len() {
+			if plants_share_chain(bake.plants[i], bake.plants[j]) &&
+				plant_windows_overlap(bake.plants[i], bake.plants[j], bake.motion.duration, bake.motion.looping) {
+				let id = rig.skeleton.names[bake.plants[i].chain.end.bone]
+				rig.issues.push(modeler.rig_error(
+					"contact_window_overlap",
+					"Overlapping plant windows on ${id} ([${bake.plants[i].start}, ${bake.plants[i].end}] and [${bake.plants[j].start}, ${bake.plants[j].end}])",
+				))
+			}
 		}
 	}
 }
@@ -387,22 +1150,68 @@ priv fn plant_error(plant: Plant, bake: Bake, world: [spatial.Mat4], t: f32) -> 
 	let time = window_time(plant, bake.motion, t)
 	if time < plant.start - 0.0000001f32 || time > plant.end + 0.0000001f32 { return 0.0f32 }
 	let target = lock_target(plant, bake.motion, time)
-	let q = travel(bake.motion, time).rot.inverse().mul(plant.orientation)
+	let travel_inv = travel(bake.motion, time).rot.inverse()
+	let q_tip_target = travel_inv.mul(plant.orientation).normalize()
+	let q_sole_target = travel_inv.mul(plant.sole_orientation).normalize()
 	if bake.bake_root {
 		let m = travel(bake.motion, t)
 		target = m.pos.add(m.rot.rotate_vec3(target))
-		q = m.rot.mul(q)
+		q_tip_target = m.rot.mul(q_tip_target).normalize()
+		q_sole_target = m.rot.mul(q_sole_target).normalize()
 	}
-	let tip = world[plant.chain.end.bone]
+	let tip_idx = plant.chain.end.bone
+	let tip = world[tip_idx]
+	let q_tip = spatial.Quat.from_mat4(tip)
 	let error = probe_pos(plant.socket, world).sub(target).len()
 	if plant.flat || plant.independent {
-		if !plant.flat { q = spatial.Quat.from_mat4(tip) }
-		let ankle = target.sub(q.rotate_vec3(plant.tip_to_socket))
-		error = std.f32.max(error, origin(tip).sub(ankle).len())
 		let up = spatial.Vec3 { y: 1.0f32 }
-		error = std.f32.max(error, spatial.Quat.from_mat4(tip).rotate_vec3(up).sub(q.rotate_vec3(up)).len() * 0.1f32)
+		let tip_to_socket = plant_tip_to_socket(plant, world)
+		let cur_sole_up = plant_sole_up(plant, world)
+		let q = if !plant.flat {
+			q_tip
+		} else if plant.lock_yaw {
+			if !plant.independent && plant.socket.bone != tip_idx {
+				let q_tip_to_sole = q_tip.inverse().mul(plant_sole_rot(plant, world)).normalize()
+				q_sole_target.mul(q_tip_to_sole.inverse()).normalize()
+			} else {
+				q_tip_target
+			}
+		} else {
+			spatial.Quat.from_rotation_arc(cur_sole_up, up).mul(q_tip).normalize()
+		}
+		let ankle = target.sub(q.rotate_vec3(tip_to_socket))
+		error = std.f32.max(error, origin(tip).sub(ankle).len())
+		if plant.flat {
+			error = std.f32.max(error, cur_sole_up.sub(up).len() * 0.1f32)
+		}
 	}
 	error
+}
+
+priv fn plant_overrides_chain(plant: Plant, bake: Bake, chain: IkChain, t: f32) -> bool {
+	if !chains_overlap_bones(plant.chain, chain, plant.socket.bone) { return false }
+	let time = window_time(plant, bake.motion, t)
+	let outside = std.f32.max(plant.start - time, time - plant.end)
+	let eff_ramp = plant_effective_ramp(plant, 2.0f32 / bake.meta.source_fps.to_f32())
+	if eff_ramp <= 0.0f32 { outside <= 0.0000001f32 } else { outside < eff_ramp }
+}
+
+/// Checks whether all movable joints in `chain` are 1-DOF hinges with parallel world axes,
+/// returning that shared world axis if so.
+priv fn chain_planar_hinge_axis(rig: modeler.EvaluatedRig, chain: IkChain, world: [spatial.Mat4]) -> Option<spatial.Vec3> {
+	let shared: Option<spatial.Vec3> = .None
+	for bu in chain.bones {
+		let b = bu.to_u64()
+		let limit = rig.limits[b]
+		if limit.kind == 0u32 { continue }
+		if limit.kind != 1u32 { return .None }
+		let axis = modeler.xform_dir(world[b], limit.axis).unit()
+		match shared {
+			.None => { shared = .Some(axis) }
+			.Some(prev) => { if std.f32.abs(prev.dot(axis)) < 0.999f32 { return .None } }
+		}
+	}
+	shared
 }
 
 priv fn validate_sample(mut rig: modeler.EvaluatedRig, bake: Bake, sample: Sample, mut warned: Vec<bool>) -> bool {
@@ -416,26 +1225,81 @@ priv fn validate_sample(mut rig: modeler.EvaluatedRig, bake: Bake, sample: Sampl
 			return false
 		}
 	}
+	let travel_mat = if bake.bake_root { travel(bake.motion, sample.t).to_mat4() } else { spatial.Mat4.identity() }
 	for i in 0..bake.chains.len() {
 		if warned[i] { continue }
 		let task = bake.meta.ik[i]
-		let target = modeler.ik_target(task.targets.view_of(), sample.t)
-		if bake.bake_root { target = modeler.xform_point(travel(bake.motion, sample.t).to_mat4(), target) }
-		let error = ik_error(bake.chains[i], world.view_of(), target, task.kind == "aim")
-		if error > 0.002f32 {
+		let chain = bake.chains[i]
+		let eff_weight = ik_effective_weight(task, sample.t)
+		if eff_weight < 0.999f32 { continue }
+		let overridden = false
+		for plant in bake.plants {
+			if plant_overrides_chain(plant, bake, chain, sample.t) {
+				overridden = true
+				break
+			}
+		}
+		if overridden { continue }
+		let target = chain_target_at(rig, world.view_of(), task.targets.view_of(), chain.target_fittings.view_of(), sample.t, bake.bake_root, travel_mat)
+		let is_aim = task.kind == "aim"
+		let error = ik_error(chain, world.view_of(), target, is_aim)
+		if is_aim {
+			if error > modeler.deg_to_rad(1.0f32) {
+				warned[i] = true
+				let deg = error * (180.0f32 / std.f32.PI)
+				let to_target = target.sub(origin(world[chain.end.bone])).unit()
+				let cur_aim = aim_axis(chain, world.view_of())
+				let detail = if chain_planar_hinge_axis(rig, chain, world.view_of()) is .Some(u) {
+					if std.f32.abs(cur_aim.dot(u) - to_target.dot(u)) > 0.017f32 {
+						"${task.tip} misses its aim target by ${deg} degrees at ${sample.t} s on ${bake.motion.name}. Its 1-DOF hinge axis lacks the required rotation DOF to aim off-axis."
+					} else {
+						"${task.tip} misses its aim target by ${deg} degrees at ${sample.t} s on ${bake.motion.name}. A joint limit stops it."
+					}
+				} else {
+					"${task.tip} misses its aim target by ${deg} degrees at ${sample.t} s on ${bake.motion.name}. A joint limit stops it."
+				}
+				rig.issues.push(modeler.AuditCheck { name: "ik_residual", severity: "warning", passed: false, detail: detail })
+				continue
+			}
+		} else if error > 0.002f32 {
 			warned[i] = true
-			rig.issues.push(modeler.AuditCheck { name: "ik_residual", severity: "warning", passed: false,
-				detail: "${task.tip} misses by ${error * 1000.0f32} mm at ${sample.t} s on ${bake.motion.name}. It is out of reach or a joint limit stops it." })
+			let detail = if chain_planar_hinge_axis(rig, chain, world.view_of()) is .Some(u) {
+				let off_plane = std.f32.abs(target.sub(probe_pos(chain.end, world.view_of())).dot(u))
+				if off_plane > 0.002f32 {
+					"${task.tip} misses by ${error * 1000.0f32} mm at ${sample.t} s on ${bake.motion.name}. Its 1-DOF hinge chain lacks the DOF to reach ${off_plane * 1000.0f32} mm off its rotation plane."
+				} else {
+					"${task.tip} misses by ${error * 1000.0f32} mm at ${sample.t} s on ${bake.motion.name}. It is out of reach or a joint limit stops it."
+				}
+			} else {
+				"${task.tip} misses by ${error * 1000.0f32} mm at ${sample.t} s on ${bake.motion.name}. It is out of reach or a joint limit stops it."
+			}
+			rig.issues.push(modeler.AuditCheck { name: "ik_residual", severity: "warning", passed: false, detail: detail })
 			continue
 		}
-		let .Some(turn) = ik_turn(rig, bake.chains[i], task.targets.view_of(), sample.t) else { continue }
+		let .Some(turn) = ik_turn(rig, chain, task.targets.view_of(), sample.t) else { continue }
 		if bake.bake_root { turn = travel(bake.motion, sample.t).rot.mul(turn) }
-		let off = spatial.Quat.from_mat4(world[bake.chains[i].end.bone]).inverse().mul(turn)
+		let eb = chain.end.bone
+		let off = spatial.Quat.from_mat4(world[eb]).inverse().mul(turn)
 		let angle = 2.0f32 * std.f32.acos(std.f32.min(std.f32.abs(off.w), 1.0f32)) * 180.0f32 / std.f32.PI
-		if angle > 1.0f32 && task.weight >= 1.0f32 {
+		if angle > 1.0f32 {
 			warned[i] = true
-			rig.issues.push(modeler.AuditCheck { name: "ik_turn", severity: "warning", passed: false,
-				detail: "The limits of ${task.tip} stop it ${angle} degrees short of its target rotation at ${sample.t} s on ${bake.motion.name}" })
+			let limit = rig.limits[eb]
+			let detail = if limit.kind == 1u32 {
+				let req_local = spatial.Quat.from_mat4(parent_mat(rig, world.view_of(), eb)).inverse().mul(turn).normalize()
+				let req_dof = rig.skeleton.rest_poses[eb].rot.inverse().mul(req_local).normalize()
+				let (swing, _) = anim.swing_twist(req_dof, limit.axis)
+				let swing_deg = 2.0f32 * std.f32.acos(std.f32.min(std.f32.abs(swing.w), 1.0f32)) * 180.0f32 / std.f32.PI
+				if swing_deg > 1.0f32 {
+					"${task.tip} is a 1-DOF hinge and lacks the rotation DOF (off-axis by ${swing_deg} degrees) to match its target rotation (${angle} degrees off) at ${sample.t} s on ${bake.motion.name}."
+				} else {
+					"The limits of ${task.tip} stop it ${angle} degrees short of its target rotation at ${sample.t} s on ${bake.motion.name}."
+				}
+			} else if limit.kind == 0u32 {
+				"${task.tip} is a fixed joint (0 DOF) and cannot match its target rotation (${angle} degrees off) at ${sample.t} s on ${bake.motion.name}."
+			} else {
+				"The limits of ${task.tip} stop it ${angle} degrees short of its target rotation at ${sample.t} s on ${bake.motion.name}."
+			}
+			rig.issues.push(modeler.AuditCheck { name: "ik_turn", severity: "warning", passed: false, detail: detail })
 		}
 	}
 	true

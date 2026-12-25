@@ -1001,3 +1001,337 @@ pub fn anim.apply_ik_to_pose(
 		}
 	}
 }
+
+priv fn mat_origin(m: spatial.Mat4) -> spatial.Vec3 {
+	spatial.Vec3.new(m.m[12], m.m[13], m.m[14])
+}
+
+priv fn mat_xform_point(m: spatial.Mat4, p: spatial.Vec3) -> spatial.Vec3 {
+	let v = m.mul_vec4(spatial.Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0f32 })
+	spatial.Vec3.new(v.x, v.y, v.z)
+}
+
+priv fn mat_xform_dir(m: spatial.Mat4, d: spatial.Vec3) -> spatial.Vec3 {
+	let v = m.mul_vec4(spatial.Vec4 { x: d.x, y: d.y, z: d.z, w: 0.0f32 })
+	spatial.Vec3.new(v.x, v.y, v.z)
+}
+
+priv fn solve_sym3(a00: f32, a01: f32, a02: f32, a11: f32, a12: f32, a22: f32, b: spatial.Vec3) -> Option<spatial.Vec3> {
+	let c00 = a11 * a22 - a12 * a12
+	let c01 = a02 * a12 - a01 * a22
+	let c02 = a01 * a12 - a02 * a11
+	let det = a00 * c00 + a01 * c01 + a02 * c02
+	if std.f32.abs(det) < 1.0e-12f32 { return .None }
+	let c11 = a00 * a22 - a02 * a02
+	let c12 = a01 * a02 - a00 * a12
+	let c22 = a00 * a11 - a01 * a01
+	let inv = 1.0f32 / det
+	.Some(spatial.Vec3.new(
+		(c00 * b.x + c01 * b.y + c02 * b.z) * inv,
+		(c01 * b.x + c11 * b.y + c12 * b.z) * inv,
+		(c02 * b.x + c12 * b.y + c22 * b.z) * inv,
+	))
+}
+
+priv fn dls_step(
+	skel: anim.SkeletonAsset,
+	limits: [anim.JointLimit],
+	chain_bones: [u32],
+	eb: u64,
+	end_local_point: spatial.Vec3,
+	target: spatial.Vec3,
+	world: [spatial.Mat4],
+	lambda: f32,
+	base: [anim.BoneTransform],
+) -> Vec<anim.BoneTransform> {
+	let tip = mat_xform_point(world[eb], end_local_point)
+	let err = target.sub(tip)
+	let a00 = lambda
+	let a01 = 0.0f32
+	let a02 = 0.0f32
+	let a11 = lambda
+	let a12 = 0.0f32
+	let a22 = lambda
+	for bi in chain_bones {
+		let b = bi.to_u64()
+		if b >= base.len() || b >= skel.rest_poses.len() { continue }
+		let limit = if b < limits.len() { limits[b] } else { anim.JointLimit { kind: 4u32 } }
+		if limit.kind == 0u32 { continue }
+		let r = tip.sub(mat_origin(world[b]))
+		if limit.kind == 1u32 {
+			let u = mat_xform_dir(world[b], limit.axis).unit()
+			let col = u.cross(r)
+			a00 += col.x * col.x; a01 += col.x * col.y; a02 += col.x * col.z
+			a11 += col.y * col.y; a12 += col.y * col.z; a22 += col.z * col.z
+		} else if limit.kind == 3u32 {
+			let p = skel.parents[b]
+			let p_mat = if p < 0i32 { spatial.Mat4.identity() } else { world[p.to_u64()] }
+			let col = mat_xform_dir(p_mat, skel.rest_poses[b].rot.rotate_vec3(limit.axis.normalize()))
+			a00 += col.x * col.x; a01 += col.x * col.y; a02 += col.x * col.z
+			a11 += col.y * col.y; a12 += col.y * col.z; a22 += col.z * col.z
+		} else if limit.kind == 2u32 || limit.kind == 4u32 {
+			let r2 = r.len_sq()
+			a00 += r2 - r.x * r.x; a01 -= r.x * r.y; a02 -= r.x * r.z
+			a11 += r2 - r.y * r.y; a12 -= r.y * r.z; a22 += r2 - r.z * r.z
+		}
+	}
+	let trial = base.to_vec()
+	let .Some(y) = solve_sym3(a00, a01, a02, a11, a12, a22, err) else { return trial }
+	for bi in chain_bones {
+		let b = bi.to_u64()
+		if b >= trial.len() || b >= skel.rest_poses.len() { continue }
+		let limit = if b < limits.len() { limits[b] } else { anim.JointLimit { kind: 4u32 } }
+		if limit.kind == 0u32 { continue }
+		let rest = skel.rest_poses[b]
+		let r = tip.sub(mat_origin(world[b]))
+		if limit.kind == 1u32 {
+			let u = mat_xform_dir(world[b], limit.axis).unit()
+			let dq = std.f32.clamp(u.cross(r).dot(y), -0.5f32, 0.5f32)
+			let cur_angle = anim.hinge_angle(rest.rot.inverse().mul(trial[b].rot), limit.axis)
+			let center = (limit.min + limit.max) * 0.5f32
+			let cur_u = cur_angle + std.f32.round((center - cur_angle) / std.f32.TAU) * std.f32.TAU
+			let next_a = std.f32.clamp(cur_u + dq, limit.min, limit.max)
+			trial[b].rot = rest.rot.mul(spatial.Quat.from_axis_angle(limit.axis, next_a)).normalize()
+		} else if limit.kind == 3u32 {
+			let p = skel.parents[b]
+			let p_mat = if p < 0i32 { spatial.Mat4.identity() } else { world[p.to_u64()] }
+			let local_dir = rest.rot.rotate_vec3(limit.axis.normalize())
+			let world_dir = mat_xform_dir(p_mat, local_dir)
+			let ds = world_dir.dot(y)
+			let cur_slide = trial[b].pos.sub(rest.pos).dot(local_dir)
+			trial[b].pos = rest.pos.add(local_dir.scale(std.f32.clamp(cur_slide + ds, limit.min, limit.max)))
+		} else if limit.kind == 2u32 || limit.kind == 4u32 {
+			let omega = r.cross(y)
+			let ang = omega.len()
+			if ang > 1.0e-7f32 {
+				let clamped_ang = std.f32.min(ang, 0.5f32)
+				let dq = spatial.Quat.from_axis_angle(omega.scale(1.0f32 / ang), clamped_ang)
+				let cur_wrot = spatial.Quat.from_mat4(world[b])
+				let p = skel.parents[b]
+				let parent_wrot = if p < 0i32 { spatial.Quat.identity() } else { spatial.Quat.from_mat4(world[p.to_u64()]) }
+				trial[b].rot = parent_wrot.inverse().mul(dq.mul(cur_wrot)).normalize()
+				trial[b] = anim.clamp_bone_to_limit(rest, limit, trial[b])
+			}
+		}
+	}
+	trial
+}
+
+/// Solves a multi-joint chain toward `target` using FABRIK seeding when unconstrained
+/// and limit-clamped cyclic coordinate descent (CCD) with damped-least-squares polish
+/// and collinearity kick recovery.
+pub fn anim.solve_ccd_ik(
+	skel: anim.SkeletonAsset,
+	limits: [anim.JointLimit],
+	chain_bones: [u32],
+	end_bone: u32,
+	end_local_point: spatial.Vec3,
+	target: spatial.Vec3,
+	max_iters: u32,
+	tolerance: f32,
+	mut local: Vec<anim.BoneTransform>,
+) -> bool {
+	let n_chain = chain_bones.len()
+	let eb = end_bone.to_u64()
+	if n_chain == 0u64 || eb >= local.len() { return false }
+	let tol = if tolerance > 0.0f32 { tolerance } else { 0.00002f32 }
+	let iters = if max_iters == 0u32 { 32u32 } else { max_iters }
+
+	let unconstrained = true
+	for bi in chain_bones {
+		let b = bi.to_u64()
+		if b < limits.len() && limits[b].kind != 4u32 {
+			unconstrained = false
+			break
+		}
+	}
+
+	let world = anim.compute_world_matrices(skel.parents.view_of(), local.view_of())
+	let total_len = 0.0f32
+	for i in 0..n_chain {
+		let p0 = mat_origin(world[chain_bones[i].to_u64()])
+		let p1 = if i + 1u64 < n_chain {
+			mat_origin(world[chain_bones[i + 1u64].to_u64()])
+		} else {
+			mat_xform_point(world[eb], end_local_point)
+		}
+		total_len += p1.sub(p0).len()
+	}
+
+	if unconstrained {
+		let positions: Vec<spatial.Vec3> = []
+		for bi in chain_bones { positions.push(mat_origin(world[bi.to_u64()])) }
+		positions.push(mat_xform_point(world[eb], end_local_point))
+		let seed = anim.solve_fabrik_ik(positions.view_of(), target, iters, tol)
+		anim.apply_ik_to_pose(skel, mut local, chain_bones, seed.delta_rotations.view_of(), 1.0f32)
+		world = anim.compute_world_matrices(skel.parents.view_of(), local.view_of())
+		if mat_xform_point(world[eb], end_local_point).sub(target).len() <= tol { return true }
+	}
+
+	let best_err = mat_xform_point(world[eb], end_local_point).sub(target).len()
+	if best_err <= tol { return true }
+	let best_local = local.clone()
+	let cur_err = best_err
+	let kicked = false
+
+	for _ in 0u32..iters {
+		let prev_err = cur_err
+		let k = n_chain
+		while k > 0u64 {
+			k -= 1u64
+			let b = chain_bones[k].to_u64()
+			if b >= local.len() || b >= skel.rest_poses.len() { continue }
+			let limit = if b < limits.len() { limits[b] } else { anim.JointLimit { kind: 4u32 } }
+			if limit.kind == 0u32 { continue }
+			let rest = skel.rest_poses[b]
+			world = anim.compute_world_matrices(skel.parents.view_of(), local.view_of())
+			let tip = mat_xform_point(world[eb], end_local_point)
+			let err_before = tip.sub(target).len()
+			if err_before <= tol {
+				if err_before < best_err { best_err = err_before; best_local = local.clone() }
+				return true
+			}
+			let jpos = mat_origin(world[b])
+			let r = tip.sub(jpos)
+			let d = target.sub(jpos)
+			if limit.kind == 1u32 {
+				if r.len_sq() < 1.0e-12f32 || d.len_sq() < 1.0e-12f32 { continue }
+				let u = mat_xform_dir(world[b], limit.axis).unit()
+				let r_perp = r.sub(u.scale(r.dot(u)))
+				let d_perp = d.sub(u.scale(d.dot(u)))
+				if r_perp.len_sq() < 1.0e-12f32 || d_perp.len_sq() < 1.0e-12f32 { continue }
+				let delta = std.f32.atan2(r_perp.cross(d_perp).dot(u), r_perp.dot(d_perp))
+				let cur_angle = anim.hinge_angle(rest.rot.inverse().mul(local[b].rot), limit.axis)
+				let center = (limit.min + limit.max) * 0.5f32
+				let cur_unwrapped = cur_angle + std.f32.round((center - cur_angle) / std.f32.TAU) * std.f32.TAU
+				let opt = cur_unwrapped + delta
+				let opt_wrap = opt + std.f32.round((center - opt) / std.f32.TAU) * std.f32.TAU
+				let best_angle = if opt_wrap >= limit.min && opt_wrap <= limit.max {
+					opt_wrap
+				} else if std.f32.cos(limit.min - opt) >= std.f32.cos(limit.max - opt) {
+					limit.min
+				} else {
+					limit.max
+				}
+				local[b].rot = rest.rot.mul(spatial.Quat.from_axis_angle(limit.axis, best_angle)).normalize()
+			} else if limit.kind == 3u32 {
+				let p = skel.parents[b]
+				let p_mat = if p < 0i32 { spatial.Mat4.identity() } else { world[p.to_u64()] }
+				let local_dir = rest.rot.rotate_vec3(limit.axis.normalize())
+				let world_dir = mat_xform_dir(p_mat, local_dir)
+				let dir_len_sq = world_dir.len_sq()
+				if dir_len_sq > 1.0e-12f32 {
+					let shift = target.sub(tip).dot(world_dir) / dir_len_sq
+					let cur_slide = local[b].pos.sub(rest.pos).dot(local_dir)
+					let new_slide = std.f32.clamp(cur_slide + shift, limit.min, limit.max)
+					local[b].pos = rest.pos.add(local_dir.scale(new_slide))
+				}
+			} else if limit.kind == 2u32 || limit.kind == 4u32 {
+				if r.len_sq() < 1.0e-12f32 || d.len_sq() < 1.0e-12f32 { continue }
+				let delta_world = spatial.Quat.from_rotation_arc(r, d)
+				let cur_wrot = spatial.Quat.from_mat4(world[b])
+				let p = skel.parents[b]
+				let parent_wrot = if p < 0i32 { spatial.Quat.identity() } else { spatial.Quat.from_mat4(world[p.to_u64()]) }
+				let cand_rot = parent_wrot.inverse().mul(delta_world.mul(cur_wrot)).normalize()
+				if limit.kind == 4u32 {
+					local[b].rot = cand_rot
+				} else {
+					let old_pose = local[b]
+					let accepted = false
+					for frac in [1.0f32, 0.5f32, 0.25f32] {
+						let trial = old_pose
+						trial.rot = old_pose.rot.slerp(cand_rot, frac)
+						local[b] = anim.clamp_bone_to_limit(rest, limit, trial)
+						let check_w = anim.compute_world_matrices(skel.parents.view_of(), local.view_of())
+						let check_err = mat_xform_point(check_w[eb], end_local_point).sub(target).len()
+						if check_err <= err_before + 0.0000001f32 {
+							accepted = true
+							break
+						}
+					}
+					if !accepted { local[b] = old_pose }
+				}
+			}
+		}
+		world = anim.compute_world_matrices(skel.parents.view_of(), local.view_of())
+		let tip_now = mat_xform_point(world[eb], end_local_point)
+		cur_err = tip_now.sub(target).len()
+		// Coupled 3x3 damped-least-squares polish step (strictly monotonic acceptance).
+		if cur_err > tol {
+			for lam in [0.0005f32, 0.02f32] {
+				let trial = dls_step(skel, limits, chain_bones, eb, end_local_point, target, world.view_of(), lam, local.view_of())
+				let tw = anim.compute_world_matrices(skel.parents.view_of(), trial.view_of())
+				let te = mat_xform_point(tw[eb], end_local_point).sub(target).len()
+				if te < cur_err {
+					local = move trial
+					world = move tw
+					tip_now = mat_xform_point(world[eb], end_local_point)
+					cur_err = te
+					break
+				}
+			}
+		}
+		if cur_err < best_err {
+			best_err = cur_err
+			best_local = local.clone()
+		}
+		if cur_err <= tol { break }
+		if prev_err - cur_err < 0.000001f32 {
+			if !kicked {
+				let root_pos = mat_origin(world[chain_bones[0].to_u64()])
+				let to_tip = tip_now.sub(root_pos)
+				let to_tgt = target.sub(root_pos)
+				if to_tgt.len() < total_len + 0.001f32 {
+					kicked = true
+					let last_hinge_step = 0.0f32
+					let idx = n_chain
+					while idx > 0u64 {
+						idx -= 1u64
+						let b = chain_bones[idx].to_u64()
+						if b >= local.len() || b >= skel.rest_poses.len() { continue }
+						let limit = if b < limits.len() { limits[b] } else { anim.JointLimit { kind: 4u32 } }
+						let rest = skel.rest_poses[b]
+						if limit.kind == 1u32 {
+							let cur_angle = anim.hinge_angle(rest.rot.inverse().mul(local[b].rot), limit.axis)
+							let center = (limit.min + limit.max) * 0.5f32
+							let cur_u = cur_angle + std.f32.round((center - cur_angle) / std.f32.TAU) * std.f32.TAU
+							let step = if std.f32.abs(last_hinge_step) > 0.05f32 {
+								-0.5f32 * last_hinge_step
+							} else {
+								let to_center = center - cur_u
+								if std.f32.abs(to_center) > 0.1f32 {
+									to_center * 0.8f32
+								} else {
+									let room_hi = limit.max - cur_u
+									let room_lo = cur_u - limit.min
+									if room_hi >= room_lo { std.f32.min(0.4f32, room_hi) } else { -std.f32.min(0.4f32, room_lo) }
+								}
+							}
+							let next_a = std.f32.clamp(cur_u + step, limit.min, limit.max)
+							last_hinge_step = next_a - cur_u
+							local[b].rot = rest.rot.mul(spatial.Quat.from_axis_angle(limit.axis, next_a)).normalize()
+						} else if limit.kind == 2u32 {
+							let step = if limit.swing_max.x >= -limit.swing_min.x { 0.3f32 } else { -0.3f32 }
+							let trial = local[b]
+							trial.rot = local[b].rot.mul(spatial.Quat.from_axis_angle(limit.axis, step)).normalize()
+							local[b] = anim.clamp_bone_to_limit(rest, limit, trial)
+							last_hinge_step = 0.0f32
+						} else if limit.kind == 4u32 {
+							let kick_axis = if std.f32.abs(to_tip.unit().x) < 0.9f32 { spatial.Vec3 { x: 1.0f32 } } else { spatial.Vec3 { z: 1.0f32 } }
+							local[b].rot = local[b].rot.mul(spatial.Quat.from_axis_angle(kick_axis, 0.3f32)).normalize()
+							last_hinge_step = 0.0f32
+						}
+					}
+					cur_err = 1.0e9f32
+					continue
+				}
+			}
+			break
+		}
+	}
+
+	if cur_err > best_err {
+		for i in 0..local.len() { local[i] = best_local[i] }
+	}
+	best_err <= tol
+}
