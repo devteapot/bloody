@@ -60,7 +60,7 @@ Runtime 2D skeletal rendering, normal-map and palette-LUT slots, and hit-flash s
 
 - **Python SDK (`pkg/sprite_author/sdk/bloody_sprite.py`):** builds `bloody.sprite/1` JSON documents and provides plain-Python helpers for 2-bone 2D IK, heel/toe foot roll, periodic damped spring chains (capes, plumes, hair), parametric vertex warps, and Catmull-Rom spline flattening.
 - **Blood core (`pkg/sprite_author`, `caps: []`):** strict schema validation (rejecting unknown fields and bad references), dual CPU rasterizer feeding one 1-bit sample-mask compositor, multi-core frame baking over `std.tasks.PoolTasks`, trimmed atlas packing, APNG and contact-sheet filmstrip encoding (reusing `render.zlib_compress_deflate` and `render.png_crc32`), and the six-check audit suite.
-- **Native CLI and Studio host (`pkg/sprite_author_native`):** zero `gpu_native` dependency, zero FFI, and zero edits to `pkg/studio`. Provides `validate`, `render`, `audit`, `pack`, `build`, and `serve` subcommands plus `SpriteAuthorPlugin: plugin.Plugin`.
+- **Native CLI and Studio host (`pkg/sprite_author_native`):** zero `gpu_native` dependency and zero FFI. Provides `validate`, `render`, `audit`, `pack`, `build`, and `serve` subcommands plus `SpriteAuthorPlugin: plugin.Plugin`.
 
 ### `bloody.sprite/1` document IR
 
@@ -94,4 +94,5 @@ Runtime 2D skeletal rendering, normal-map and palette-LUT slots, and hit-flash s
 
 - `pack` accepts either a `bloody.sprite/1` document or a folder of transparent PNG frames plus a timing JSON file, bridging `modeler_native frames` outputs into `bloody.spritesheet/1` with zero dependency between `pkg/modeler` and `pkg/sprite_author`.
 - `build` emits `<name>.png` (trimmed atlas), `<name>.spritesheet.json` (`bloody.spritesheet/1`), `<name>.apng` (lossless APNG with exact millisecond frame delays), and `<name>_sheet.png` (labeled contact-sheet filmstrip with optional overlays).
-- `SpriteAuthorPlugin` drives Bloody Studio's existing `PreviewImage` widget, drawing bone, pivot, socket, and box overlays into the RGBA preview buffer with integer zoom, background toggle, flip-X, single-frame step, timeline scrubbing, frame number in the caption, and default `0.25x` playback to stay inside Studio's 250 ms polling cadence.
+- `SpriteAuthorPlugin` draws bone, pivot, socket, and box overlays into an RGBA buffer and shows it in Bloody Studio's `PreviewImage` widget. Studio refreshes the active workspace's preview every 50 ms and draws the image at its native size, so integer zoom stays crisp. The controls are a clip `TreeList` that selects by clip name, playback speed (default `1.0x`), integer zoom, background, flip-X, single-frame step, and a frame slider. The caption shows the frame number.
+- `serve <doc.json>` checks the document file every 250 ms and reloads it when its modification time, length, or inode changes. A reload keeps the zoom and the selected clip. If the new file is invalid, the preview keeps the last valid document and shows the error.

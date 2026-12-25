@@ -453,6 +453,41 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 	if audit_passed { 0u8 } else { 1u8 }
 }
 
+/// Reloads one `bloody.sprite/1` file when its `(modified, len, inode)` signature changes.
+pub struct sprite_author_native.DocFileWatch {
+	pub path: str
+	pub loaded_sig: Option<(std.time.Timestamp, u64, u64)>
+}
+
+pub fn sprite_author_native.DocFileWatch.new(path: str) -> sprite_author_native.DocFileWatch {
+	sprite_author_native.DocFileWatch { path: path.clone(), loaded_sig: .None }
+}
+
+/// Passes the file's text to `author.load_json` if the file changed since the last read. Returns
+/// `true` when a read succeeded, even if the document was invalid, so an unchanged bad file is
+/// parsed once. A failed `stat` or read keeps the old signature, and the next poll retries.
+pub fn sprite_author_native.DocFileWatch.poll(
+	mut w: sprite_author_native.DocFileWatch,
+	mut author: sprite_author.SpriteAuthorPlugin,
+) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+	let st = try { std.sys.Fs.stat(w.path)? } catch { std.sys.IoError { .. } => return false }
+	let sig = (st.modified, st.len, st.inode)
+	if w.loaded_sig is .Some(prev) {
+		if prev == sig { return false }
+	}
+	let text = try {
+		std.sys.Fs.read_text(w.path)?
+	} catch {
+		std.sys.IoError { .. } => return false,
+		std.Malformed { .. } => return false,
+	}
+	w.loaded_sig = .Some(sig)
+	let _ = author.load_json(text)
+	true
+}
+
+priv const DOC_POLL_NS: u64 = 250000000u64
+
 priv fn publish_preview(
 	mut app: sprite_author_native.SpriteAuthorApp,
 	mut srv: agent_native.RpcServer,
@@ -491,9 +526,16 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	}
 	defer lp.shutdown(mut app)
 
+	let doc_watch = sprite_author_native.DocFileWatch.new(doc_path)
 	if !doc_path.is_empty() {
-		let .Some(doc) = load_doc(doc_path)? else { return 1u8 }
-		app.author.load_document(move doc)
+		if !doc_watch.poll(mut app.author) {
+			std.sys.Stdio.eprintln("error: cannot read '${doc_path}' as UTF-8 text")
+			return 1u8
+		}
+		if app.author.doc is .None {
+			std.sys.Stdio.eprintln("error: ${app.author.last_error}")
+			return 1u8
+		}
 	}
 
 	let srv = agent_native.RpcServer.bind_loopback(port, "Bloody Sprite Author")?
@@ -507,8 +549,16 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 
 	let clock = std.time.Timer.start()
 	let previous = clock.elapsed_ns()
+	let last_doc_poll = previous
 	while !app.author.quit_requested {
 		let (handled, pending_out) = srv.poll_with_app(mut lp, mut app, last_frame_us)
+		let reloaded = app.author.drain_pending_reload()
+		if !doc_path.is_empty() && clock.elapsed_ns() - last_doc_poll >= DOC_POLL_NS {
+			if doc_watch.poll(mut app.author) { reloaded = true }
+			last_doc_poll = clock.elapsed_ns()
+		}
+		// Restart the frame clock so bake time does not advance the animation.
+		if reloaded { previous = clock.elapsed_ns() }
 		let now = clock.elapsed_ns()
 		if app.author.playing && now - previous >= 16666666u64 {
 			lp.ctx.dt = (now - previous).to_f32() * 1e-9f32

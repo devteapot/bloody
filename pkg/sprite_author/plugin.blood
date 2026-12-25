@@ -21,6 +21,14 @@ priv fn parse_u64_val(s: str) -> Option<u64> {
 	}
 }
 
+priv fn parse_str_val(s: str) -> Option<str> {
+	try {
+		.Some(std.json.decode<str>(s)?)
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
 priv fn parse_f32_val(s: str) -> Option<f32> {
 	try {
 		.Some(std.json.decode<f32>(s)?)
@@ -30,8 +38,9 @@ priv fn parse_f32_val(s: str) -> Option<f32> {
 }
 
 /// CPU-only Studio plugin for interactive 2D sprite authoring preview (`caps: []`).
-/// Uses the existing `PreviewImage` widget with default `0.25x` playback matching Studio's
-/// 250 ms polling ceiling, integer zoom, background switcher, flip-X, step, scrub, and overlays.
+/// Uses the `PreviewImage` widget with default `1.0x` playback, a clip `TreeList`, integer zoom,
+/// background switcher, flip-X, step, scrub, and overlays. The host calls `drain_pending_reload`
+/// to apply a queued `reload_json` command.
 pub struct sprite_author.SpriteAuthorPlugin {
 	pub doc: Option<sprite_author.SpriteDocument>
 	pub baked: Option<sprite_author.BakedSpriteSet>
@@ -47,6 +56,7 @@ pub struct sprite_author.SpriteAuthorPlugin {
 	pub dirty: bool
 	pub quit_requested: bool
 	pub last_error: str
+	pub pending_json: Option<str>
 }
 
 pub fn sprite_author.SpriteAuthorPlugin.new() -> sprite_author.SpriteAuthorPlugin {
@@ -56,7 +66,7 @@ pub fn sprite_author.SpriteAuthorPlugin.new() -> sprite_author.SpriteAuthorPlugi
 		clip_idx: 0u64,
 		frame_idx: 0u64,
 		playing: true,
-		speed_idx: 0u64, // 0 => 0.25x default
+		speed_idx: 2u64, // 0=>0.25x, 1=>0.5x, 2=>1.0x
 		accum_ms: 0.0f32,
 		flip_x: false,
 		zoom_idx: 2u64, // 0=>1x, 1=>2x, 2=>3x, 3=>4x, 4=>6x
@@ -65,6 +75,7 @@ pub fn sprite_author.SpriteAuthorPlugin.new() -> sprite_author.SpriteAuthorPlugi
 		dirty: true,
 		quit_requested: false,
 		last_error: "",
+		pending_json: .None,
 	}
 }
 
@@ -100,11 +111,20 @@ pub fn sprite_author.SpriteAuthorPlugin.load_document(
 	move doc: sprite_author.SpriteDocument,
 ) needs { std.tasks.Tasks } {
 	let baked = sprite_author.bake_document(doc)
-	if doc.width > 160u32 && p.zoom_idx > 1u64 {
+	let kept_clip: Option<u64> = .None
+	if p.doc is .Some(prev) {
+		if p.clip_idx < prev.clips.len() {
+			kept_clip = find_clip(doc, prev.clips[p.clip_idx].name)
+		}
+	} else if doc.width > 160u32 && p.zoom_idx > 1u64 {
 		p.zoom_idx = 1u64
 	}
-	if p.clip_idx >= doc.clips.len() { p.clip_idx = 0u64 }
-	if !doc.clips.is_empty() && p.frame_idx >= doc.clips[p.clip_idx].frames.len() {
+	if kept_clip is .Some(ci) {
+		let n = doc.clips[ci].frames.len()
+		p.clip_idx = ci
+		p.frame_idx = if n > 0u64 { std.num.min(p.frame_idx, n - 1u64) } else { 0u64 }
+	} else {
+		p.clip_idx = 0u64
 		p.frame_idx = 0u64
 	}
 	p.doc = .Some(move doc)
@@ -137,6 +157,35 @@ pub fn sprite_author.SpriteAuthorPlugin.load_json(
 	}
 	p.load_document(move doc)
 	true
+}
+
+/// Loads the document queued by the `reload_json` command, if any. Returns `true` when a queued
+/// document was processed. An invalid document keeps the old one and sets `last_error`.
+pub fn sprite_author.SpriteAuthorPlugin.drain_pending_reload(
+	mut p: sprite_author.SpriteAuthorPlugin,
+) -> bool needs { std.tasks.Tasks } {
+	let .Some(json) = std.mem.take(mut p.pending_json) else { return false }
+	let _ = p.load_json(json)
+	true
+}
+
+priv fn find_clip(doc: sprite_author.SpriteDocument, name: str) -> Option<u64> {
+	for ci in 0..doc.clips.len() {
+		if doc.clips[ci].name == name { return .Some(ci) }
+	}
+	.None
+}
+
+priv fn current_clip_frame_count(p: sprite_author.SpriteAuthorPlugin) -> u64 {
+	let .Some(doc) = p.doc else { return 0u64 }
+	if p.clip_idx < doc.clips.len() { doc.clips[p.clip_idx].frames.len() } else { 0u64 }
+}
+
+priv fn at_non_looping_end(p: sprite_author.SpriteAuthorPlugin) -> bool {
+	let .Some(doc) = p.doc else { return false }
+	if p.clip_idx >= doc.clips.len() { return false }
+	let clip = doc.clips[p.clip_idx]
+	!clip.looping && p.frame_idx + 1u64 >= clip.frames.len()
 }
 
 priv fn flat_frame_index(doc: sprite_author.SpriteDocument, clip_idx: u64, frame_idx: u64) -> Option<u64> {
@@ -224,6 +273,12 @@ impl plugin.Plugin for sprite_author.SpriteAuthorPlugin {
 
 	fn update(mut p: sprite_author.SpriteAuthorPlugin, mut ctx: plugin.PluginCtx) {
 		if !p.playing { return () }
+		if at_non_looping_end(p) {
+			p.playing = false
+			p.accum_ms = 0.0f32
+			p.dirty = true
+			return ()
+		}
 		let .Some(doc) = p.doc else { return () }
 		if p.clip_idx >= doc.clips.len() { return () }
 		let clip = doc.clips[p.clip_idx]
@@ -234,12 +289,7 @@ impl plugin.Plugin for sprite_author.SpriteAuthorPlugin {
 		p.accum_ms += ctx.dt * 1000.0f32 * p.speed_factor()
 		if p.accum_ms >= dur_f {
 			p.accum_ms -= dur_f
-			let next = cur_f + 1u64
-			if next >= clip.frames.len() {
-				p.frame_idx = if clip.looping { 0u64 } else { clip.frames.len() - 1u64 }
-			} else {
-				p.frame_idx = next
-			}
+			p.frame_idx = (cur_f + 1u64) % clip.frames.len()
 			p.dirty = true
 		}
 	}
@@ -248,7 +298,7 @@ impl plugin.Plugin for sprite_author.SpriteAuthorPlugin {
 	fn extract(_p: sprite_author.SpriteAuthorPlugin, mut _rw: render.RenderWorld) {}
 
 	fn studio_view(p: sprite_author.SpriteAuthorPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
-		let clip_opts: Vec<str> = []
+		let clip_items: Vec<agent.TreeItem> = []
 		let frame_count: u64 = 1u64
 		let dur_ms: u32 = 100u32
 		let clip_name = "none"
@@ -261,7 +311,14 @@ impl plugin.Plugin for sprite_author.SpriteAuthorPlugin {
 			h = doc.height * z
 			title_meta = "${doc.name} (${doc.width}x${doc.height} ${doc.mode})"
 			for ci in 0..doc.clips.len() {
-				clip_opts.push(doc.clips[ci].name.clone())
+				let cl = doc.clips[ci]
+				clip_items.push(agent.TreeItem {
+					id: cl.name.clone(),
+					label: cl.name.clone(),
+					depth: 0u32,
+					badge: "${cl.frames.len()}f",
+					selected: ci == p.clip_idx,
+				})
 			}
 			if p.clip_idx < doc.clips.len() {
 				let cl = doc.clips[p.clip_idx]
@@ -272,7 +329,6 @@ impl plugin.Plugin for sprite_author.SpriteAuthorPlugin {
 				}
 			}
 		}
-		if clip_opts.is_empty() { clip_opts.push("none") }
 		let max_frame_f = if frame_count > 1u64 { (frame_count - 1u64).to_f32() } else { 1.0f32 }
 		let caption = "${clip_name} | Frame ${p.frame_idx + 1u64}/${frame_count} (${dur_ms} ms)"
 
@@ -284,12 +340,7 @@ impl plugin.Plugin for sprite_author.SpriteAuthorPlugin {
 				height: h,
 				caption: caption,
 			},
-			agent.StudioWidget.Select {
-				id: "clip",
-				label: "Clip",
-				options: clip_opts,
-				selected_idx: p.clip_idx,
-			},
+			agent.StudioWidget.TreeList { id: "clip", items: clip_items },
 			agent.StudioWidget.Toggle { id: "playing", label: "Play", value: p.playing },
 			agent.StudioWidget.Select {
 				id: "speed",
@@ -342,24 +393,40 @@ impl plugin.Plugin for sprite_author.SpriteAuthorPlugin {
 		match ev {
 			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
 				if widget_id == "clip" {
-					if parse_u64_val(value_json) is .Some(ci) {
-						p.clip_idx = ci
-						p.frame_idx = 0u64
-						p.accum_ms = 0.0f32
+					let .Some(name) = parse_str_val(value_json) else { return false }
+					let .Some(doc) = p.doc else { return false }
+					let .Some(found_idx) = find_clip(doc, name) else { return false }
+					p.clip_idx = found_idx
+					p.frame_idx = 0u64
+					p.accum_ms = 0.0f32
+					p.dirty = true
+					true
+				} else if widget_id == "playing" {
+					if parse_bool_val(value_json) is .Some(v) {
+						if v && at_non_looping_end(p) {
+							p.frame_idx = 0u64
+							p.accum_ms = 0.0f32
+						}
+						p.playing = v
 						p.dirty = true
 						return true
 					}
 					false
-				} else if widget_id == "playing" {
-					if parse_bool_val(value_json) is .Some(v) { p.playing = v; p.dirty = true; return true }
-					false
 				} else if widget_id == "speed" {
-					if parse_u64_val(value_json) is .Some(si) { p.speed_idx = si; p.dirty = true; return true }
+					if parse_u64_val(value_json) is .Some(si) {
+						if si >= 3u64 { return false }
+						p.speed_idx = si
+						p.dirty = true
+						return true
+					}
 					false
 				} else if widget_id == "frame" {
 					if parse_f32_val(value_json) is .Some(fv) {
+						let n = current_clip_frame_count(p)
+						let max_frame_f = if n > 0u64 { (n - 1u64).to_f32() } else { 0.0f32 }
+						let frame_f = if std.f32.is_nan(fv) { 0.0f32 } else { std.f32.clamp(std.f32.round(fv), 0.0f32, max_frame_f) }
 						p.playing = false
-						p.frame_idx = std.f32.max(0.0f32, std.f32.round(fv)).to_u64()
+						p.frame_idx = frame_f.to_u64()
 						p.accum_ms = 0.0f32
 						p.dirty = true
 						return true
@@ -369,10 +436,20 @@ impl plugin.Plugin for sprite_author.SpriteAuthorPlugin {
 					if parse_bool_val(value_json) is .Some(v) { p.flip_x = v; p.dirty = true; return true }
 					false
 				} else if widget_id == "zoom" {
-					if parse_u64_val(value_json) is .Some(zi) { p.zoom_idx = zi; p.dirty = true; return true }
+					if parse_u64_val(value_json) is .Some(zi) {
+						if zi >= 5u64 { return false }
+						p.zoom_idx = zi
+						p.dirty = true
+						return true
+					}
 					false
 				} else if widget_id == "bg" {
-					if parse_u64_val(value_json) is .Some(bi) { p.bg_idx = bi; p.dirty = true; return true }
+					if parse_u64_val(value_json) is .Some(bi) {
+						if bi >= 4u64 { return false }
+						p.bg_idx = bi
+						p.dirty = true
+						return true
+					}
 					false
 				} else if widget_id == "overlays" {
 					if parse_bool_val(value_json) is .Some(v) { p.show_overlays = v; p.dirty = true; return true }
@@ -384,60 +461,18 @@ impl plugin.Plugin for sprite_author.SpriteAuthorPlugin {
 			agent.StudioEvent.Command { command_id, params_json } => {
 				if command_id == "step_prev" || command_id == "step_next" {
 					p.playing = false
-					if p.doc is .Some(doc) {
-						if p.clip_idx < doc.clips.len() {
-							let n = doc.clips[p.clip_idx].frames.len()
-							if n > 0u64 {
-								if command_id == "step_next" {
-									p.frame_idx = (p.frame_idx + 1u64) % n
-								} else {
-									p.frame_idx = (p.frame_idx + n - 1u64) % n
-								}
-								p.dirty = true
-							}
-						}
+					p.accum_ms = 0.0f32
+					p.dirty = true
+					let n = current_clip_frame_count(p)
+					if n > 0u64 {
+						p.frame_idx = if command_id == "step_next" { (p.frame_idx + 1u64) % n } else { (p.frame_idx + n - 1u64) % n }
 					}
 					true
 				} else if command_id == "quit" {
 					p.quit_requested = true
 					true
 				} else if command_id == "reload_json" {
-					let parsed: Option<sprite_author.SpriteDocument> = try {
-						Option.Some(sprite_author.decode_document_json(params_json)?)
-					} catch {
-						sprite_author.DocError.Parse(msg) => { p.last_error = msg; Option.None }
-						sprite_author.DocError.UnknownField(msg) => { p.last_error = "unknown field: ${msg}"; Option.None }
-						sprite_author.DocError.InvalidValue(msg) => { p.last_error = msg; Option.None }
-					}
-					if parsed is .Some(doc) {
-						let rep = sprite_author.validate_document(doc)
-						if rep.ok {
-							let baked_frames: Vec<sprite_author.BakedFrame> = []
-							for ci in 0..doc.clips.len() {
-								for fi in 0..doc.clips[ci].frames.len() {
-									baked_frames.push(sprite_author.render_frame(doc, ci, fi))
-								}
-							}
-							let baked = sprite_author.BakedSpriteSet {
-								name: doc.name.clone(),
-								mode: doc.mode.clone(),
-								width: doc.width,
-								height: doc.height,
-								pivot: doc.pivot,
-								frames: baked_frames,
-							}
-							if p.clip_idx >= doc.clips.len() { p.clip_idx = 0u64 }
-							if !doc.clips.is_empty() && p.frame_idx >= doc.clips[p.clip_idx].frames.len() {
-								p.frame_idx = 0u64
-							}
-							p.doc = .Some(move doc)
-							p.baked = .Some(move baked)
-							p.last_error = ""
-						} else {
-							p.last_error = if !rep.errors.is_empty() { rep.errors[0].clone() } else { "validation failed" }
-						}
-					}
-					p.dirty = true
+					p.pending_json = .Some(params_json.clone())
 					true
 				} else {
 					false
