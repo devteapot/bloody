@@ -472,6 +472,55 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
     `R3-S8-11: delay above 5000ms must clamp to 5.0s, got ${audio.busDelays[0].delayTime.value}`);
 }
 
+// R5-S8-4: SET_VOICE_PARAMS during a fade holds the current gain before starting setTargetAtTime
+{
+  const audio = await newAudio();
+  send(audio,
+    [AUDIO_OP.PLAY_TONE, u(1), f(440), f(1.0), f(0), f(2.0), u(0), u(80), u(0)],
+    [AUDIO_OP.FADE_VOICE, u(80), f(0.0), u(1000)],
+  );
+  const v = audio.voices.get(80);
+  // Simulate mid-fade AudioParam value (0.20 at t=0.8s)
+  v.gainNode.gain.value = 0.2;
+  audio.ctx.currentTime = 0.8;
+  v.gainNode.gain.ramps.length = 0;
+  send(audio, [AUDIO_OP.SET_VOICE_PARAMS, u(80), f(0.0), f(0), f(1)]);
+  assert.deepEqual(
+    v.gainNode.gain.ramps,
+    [["cancel", 0.8], ["set", 0.2, 0.8], ["target", 0, 0.8, 0.01]],
+    "R5-S8-4: SET_VOICE_PARAMS must hold current gain before setTargetAtTime",
+  );
+}
+
+// R5-S8-5: SEEK_VOICE seeks playing and paused tones, and ends tones sought past duration
+{
+  const audio = await newAudio();
+  send(audio, [AUDIO_OP.PLAY_TONE, u(1), f(440), f(0.5), f(0), f(2.0), u(0), u(90), u(0)]);
+  const v = audio.voices.get(90);
+  const firstOsc = v.osc;
+  // Seek to 1.9 s (91200 frames at 48 kHz)
+  send(audio, [AUDIO_OP.SEEK_VOICE, u(90), u(91200), u(0)]);
+  assert.equal(firstOsc.stopped, true, "R5-S8-5: seeking a tone must stop the previous oscillator");
+  assert.ok(v.osc && v.osc !== firstOsc, "R5-S8-5: seeking within duration must start a new oscillator");
+  assert.ok(Math.abs(v.elapsedSec - 1.9) < 1e-5);
+  assert.ok(Math.abs(v.osc.stops[0][0] - (audio.ctx.currentTime + 0.1 + 0.05)) < 1e-5,
+    "R5-S8-5: sought tone must stop after remaining duration");
+  // Seek past duration ends the voice immediately
+  send(audio, [AUDIO_OP.SEEK_VOICE, u(90), u(96000), u(0)]);
+  assert.equal(audio.voices.has(90), false, "R5-S8-5: seeking a tone past duration must end it");
+  assert.ok(audio.drainEndedVoices().includes(90));
+
+  // Seeking a paused tone updates elapsedSec for resume
+  send(audio,
+    [AUDIO_OP.PLAY_TONE, u(1), f(440), f(0.5), f(0), f(2.0), u(0), u(91), u(0)],
+    voiceOp(AUDIO_OP.PAUSE_VOICE, 91),
+    [AUDIO_OP.SEEK_VOICE, u(91), u(91200), u(0)],
+    voiceOp(AUDIO_OP.RESUME_VOICE, 91),
+  );
+  const v2 = audio.voices.get(91);
+  assert.ok(Math.abs(v2.elapsedSec - 1.9) < 1e-5, "R5-S8-5: paused tone seek must apply on resume");
+}
+
 {
   globalThis.window = {};
   const audio = new BloodyWebAudio();
@@ -480,4 +529,4 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   await audio.unlock();
 }
 
-console.log("ok: bloody_webaudio.js sub-regions, ended voices, clip readiness, S8-79..S8-86, and R3-S8-11 regressions");
+console.log("ok: bloody_webaudio.js sub-regions, ended voices, clip readiness, S8-79..S8-86, R3-S8-11, and R5-S8-4..5 regressions");

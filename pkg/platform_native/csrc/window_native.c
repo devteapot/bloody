@@ -151,6 +151,44 @@ static int bpn_buf_append_latin1_as_utf8(uint8_t **buf, uint32_t *len, uint32_t 
     return 1;
 }
 
+static uint8_t *bpn_utf8_to_latin1(const uint8_t *src, size_t src_len, size_t *out_len) {
+    if (!out_len) return NULL;
+    *out_len = 0u;
+    size_t alloc_len = src_len > 0u ? src_len : 1u;
+    uint8_t *dst = (uint8_t *)malloc(alloc_len);
+    if (!dst) return NULL;
+    size_t i = 0u;
+    size_t n = 0u;
+    while (i < src_len) {
+        uint8_t b0 = src[i];
+        if (b0 < 0x80u) {
+            dst[n++] = b0;
+            i += 1u;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < src_len &&
+                   (src[i + 1u] & 0xC0u) == 0x80u) {
+            uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(src[i + 1u] & 0x3Fu);
+            dst[n++] = (cp >= 0x80u && cp <= 0xFFu) ? (uint8_t)cp : (uint8_t)'?';
+            i += 2u;
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < src_len &&
+                   (src[i + 1u] & 0xC0u) == 0x80u &&
+                   (src[i + 2u] & 0xC0u) == 0x80u) {
+            dst[n++] = (uint8_t)'?';
+            i += 3u;
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < src_len &&
+                   (src[i + 1u] & 0xC0u) == 0x80u &&
+                   (src[i + 2u] & 0xC0u) == 0x80u &&
+                   (src[i + 3u] & 0xC0u) == 0x80u) {
+            dst[n++] = (uint8_t)'?';
+            i += 4u;
+        } else {
+            dst[n++] = (uint8_t)'?';
+            i += 1u;
+        }
+    }
+    *out_len = n;
+    return dst;
+}
+
 static long bpn_elapsed_ms(struct timespec start_ts, struct timespec now_ts) {
     return (now_ts.tv_sec - start_ts.tv_sec) * 1000l +
            (now_ts.tv_nsec - start_ts.tv_nsec) / 1000000l;
@@ -763,6 +801,16 @@ static void bpn_linux_set_active_if_registered(BpnWindow *w) {
             return;
         }
     }
+}
+
+static int bpn_x11_is_own_window(Window owner) {
+    if (owner == None) return 0;
+    for (BpnWindow *cur = g_linux_windows; cur; cur = cur->linux_next) {
+        if (cur->backend_kind == BPN_BACKEND_X11 && cur->dpy && cur->win == owner) {
+            return 1;
+        }
+    }
+    return 0;
 }
 #endif
 
@@ -2462,8 +2510,16 @@ static void bpn_x11_handle_selection_request(BpnWindow *w, const XSelectionReque
             return;
         }
         if (req->target == w->atom_utf8 || req->target == XA_STRING) {
+            uint8_t *converted = NULL;
             size_t total_len = (size_t)g_clip_owned_len;
             const unsigned char *data = g_clip_owned_buf ? (const unsigned char *)g_clip_owned_buf : (const unsigned char *)"";
+            if (req->target == XA_STRING) {
+                converted = bpn_utf8_to_latin1(g_clip_owned_buf, (size_t)g_clip_owned_len, &total_len);
+                if (!converted) {
+                    goto send_reject;
+                }
+                data = converted;
+            }
             size_t chunk_limit = bpn_x11_max_prop_bytes(w->dpy);
 
             if (total_len > chunk_limit) {
@@ -2485,9 +2541,10 @@ static void bpn_x11_handle_selection_request(BpnWindow *w, const XSelectionReque
                     slot = 0;
                     bpn_x11_free_incr_send(w, &w->x11_incr_sends[0], 1);
                 }
-                uint8_t *copy = (uint8_t *)malloc(total_len);
+                uint8_t *copy = converted ? converted : (uint8_t *)malloc(total_len);
                 if (copy) {
-                    memcpy(copy, data, total_len);
+                    if (!converted) memcpy(copy, data, total_len);
+                    converted = NULL;
                     unsigned long lower_bound = (unsigned long)total_len;
                     g_x11_last_error = 0;
                     XErrorHandler prev = XSetErrorHandler(bpn_x11_nonfatal_error_handler);
@@ -2531,11 +2588,14 @@ static void bpn_x11_handle_selection_request(BpnWindow *w, const XSelectionReque
                     XSync(w->dpy, False);
                 }
                 (void)XSetErrorHandler(prev);
+                free(converted);
                 return;
             }
+            free(converted);
         }
     }
 
+send_reject:
     g_x11_last_error = 0;
     XErrorHandler prev = XSetErrorHandler(bpn_x11_nonfatal_error_handler);
     XSendEvent(w->dpy, req->requestor, False, 0, &resp);
@@ -4457,7 +4517,7 @@ static void bpn_clipboard_refresh_read_buf(void) {
     BpnWindow *w = g_active_linux_win;
     if (w && w->backend_kind == BPN_BACKEND_X11 && w->dpy && w->win) {
         Window owner = XGetSelectionOwner(w->dpy, w->atom_clipboard);
-        if (owner == w->win) {
+        if (bpn_x11_is_own_window(owner)) {
             (void)bpn_buf_set(&g_clip_read_buf, &g_clip_read_len, &g_clip_read_cap,
                               g_clip_owned_buf, (size_t)g_clip_owned_len, BPN_MAX_CLIPBOARD_BYTES);
             return;

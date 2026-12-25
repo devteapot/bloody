@@ -1547,11 +1547,93 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     .op(WASM_OP.END_RENDER_PASS)
     .op(WASM_OP.SUBMIT);
   ex.executeBytes(b.bytes());
-  assert.equal(m.log.renderPasses.length, 3, "R4-S8-2: MSAA and MRT passes to rgba8unorm canvas must all validate");
-  assert.equal(m.log.renderPasses[0].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
+  assert.equal(m.log.renderPasses.length, 4, "R4-S8-2/R5-S8-3: MSAA (plus canvas blit) and MRT passes to rgba8unorm canvas must all validate");
+  // Pass 0 renders into tex 10 (bgra8unorm) with pipeline 1 (bgra8unorm) and resolves to internal bgra8unorm target,
+  // followed by Pass 1 blitting to the rgba8unorm canvas so tex 10 remains the single MSAA backing texture.
+  assert.equal(m.log.renderPasses[0].pipelines[0].desc.fragment.targets[0].format, "bgra8unorm");
+  assert.equal(m.log.renderPasses[1].desc.colorAttachments[0].view.isSwapchain, true);
   assert.equal(m.log.renderPasses[1].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
-  assert.equal(m.log.renderPasses[2].pipelines[0].desc.fragment.targets[0].format, "rgba16float");
-  assert.equal(m.log.renderPasses[2].pipelines[0].desc.fragment.targets[1].format, "rgba8unorm");
+  assert.equal(m.log.renderPasses[2].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
+  assert.equal(m.log.renderPasses[3].pipelines[0].desc.fragment.targets[0].format, "rgba16float");
+  assert.equal(m.log.renderPasses[3].pipelines[0].desc.fragment.targets[1].format, "rgba8unorm");
+
+  // R5-S8-3: offscreen MSAA resolve and canvas MSAA resolve share the same MSAA backing texture in both orders
+  const bMsaaShare = new CmdBuilder()
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(15).u(64).u(64).u(1).q(0x10).u(1).u(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(15).u(0).u(0).f(1).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(0).u(1).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(0).u(0).u(0).f(0).f(1).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(15).u(1).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.SUBMIT);
+  const beforeMsaa = m.log.renderPasses.length;
+  ex.executeBytes(bMsaaShare.bytes());
+  const msaaTexId = ex.resources.textures.get(10).texture.id;
+  // Pass indices: +0 (offscreen), +1 (canvas MSAA), +2 (canvas blit), +3 (canvas MSAA), +4 (canvas blit), +5 (offscreen)
+  assert.equal(m.log.renderPasses[beforeMsaa + 0].desc.colorAttachments[0].view.textureId, msaaTexId);
+  assert.equal(m.log.renderPasses[beforeMsaa + 1].desc.colorAttachments[0].view.textureId, msaaTexId);
+  assert.equal(m.log.renderPasses[beforeMsaa + 2].desc.colorAttachments[0].view.isSwapchain, true);
+  assert.equal(m.log.renderPasses[beforeMsaa + 3].desc.colorAttachments[0].view.textureId, msaaTexId);
+  assert.equal(m.log.renderPasses[beforeMsaa + 4].desc.colorAttachments[0].view.isSwapchain, true);
+  assert.equal(m.log.renderPasses[beforeMsaa + 5].desc.colorAttachments[0].view.textureId, msaaTexId);
+
+  // R5-S8-2: setting a bind group before switching pipelines in compute and render passes materializes against the new pipeline
+  const swWgslA = `
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@compute @workgroup_size(1) fn main() { out_buf[0] = 11u; }
+`;
+  const swWgslB = `
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@group(0) @binding(1) var<uniform> extra: vec4<u32>;
+@compute @workgroup_size(1) fn main() { out_buf[1] = extra.x; }
+`;
+  const swRenderA = `
+@group(0) @binding(0) var<uniform> u0: vec4<f32>;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return u0; }
+@fragment fn fs() -> @location(0) vec4<f32> { return u0; }
+`;
+  const swRenderB = `
+@group(0) @binding(0) var<uniform> u0: vec4<f32>;
+@group(0) @binding(1) var<uniform> u1: vec4<f32>;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return u0; }
+@fragment fn fs() -> @location(0) vec4<f32> { return u1; }
+`;
+  const bSw = new CmdBuilder()
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(50).q(16).q(0x8c))
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(51).q(16).q(0x48))
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(50).u(0).s(swWgslA))
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(51).u(0).s(swWgslB))
+    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(50).u(50).s("main"))
+    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(51).u(51).s("main"))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(50).u(1).u(0).u(1).u(50).q(0).q(16))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(51).u(2).u(0).u(1).u(50).q(0).q(16).u(1).u(1).u(51).q(0).q(16))
+    .op(WASM_OP.BEGIN_COMPUTE)
+    .op(WASM_OP.SET_COMPUTE_PIPELINE, (p) => p.u(50))
+    .op(WASM_OP.SET_COMPUTE_BIND_GROUP, (p) => p.u(0).u(50))
+    .op(WASM_OP.DISPATCH, (p) => p.u(1).u(1).u(1))
+    .op(WASM_OP.SET_COMPUTE_BIND_GROUP, (p) => p.u(0).u(51))
+    .op(WASM_OP.SET_COMPUTE_PIPELINE, (p) => p.u(51))
+    .op(WASM_OP.DISPATCH, (p) => p.u(1).u(1).u(1))
+    .op(WASM_OP.END_COMPUTE)
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(52).u(0).s(swRenderA))
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(53).u(0).s(swRenderB))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(52).u(52).u(0).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(53).u(53).u(0).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(52).u(1).u(0).u(1).u(51).q(0).q(16))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(53).u(2).u(0).u(1).u(51).q(0).q(16).u(1).u(1).u(51).q(0).q(16))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(52))
+    .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(52))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(53))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(53))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.SUBMIT);
+  ex.executeBytes(bSw.bytes());
 
   // R4-S8-7: small WRITE_TEX into an existing 8x8 texture updates in place without replacing it
   const bTex = new CmdBuilder()
@@ -1644,6 +1726,21 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     assert.equal(m1.log.externalImageCopies.length, 1, "R3-S8-15: HTMLImageElement must be uploaded via copyExternalImageToTexture");
     assert.equal(m1.log.externalImageCopies[0].source, img);
     assert.deepEqual(m1.log.externalImageCopies[0].size, [16, 12]);
+
+    // R5-S8-1: OP_WRITE_TEX with a smaller sub-rect updates the existing 8x8 texture in place without recreating it
+    const b2d = new CmdBuilder()
+      .op(WASM_OP.DEFINE_TEX, (p) => p.u(10).u(8).u(8))
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(8).u(8).raw(new Uint8Array(8 * 8 * 4).fill(255)))
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(4).u(4).raw(new Uint8Array(4 * 4 * 4).fill(128)));
+    const b2dBytes = b2d.bytes();
+    const destroysBefore = m1.log.destroyedTextures;
+    const writesBefore = m1.log.writeTextures.length;
+    w2d1.executeFrame({ buffer: b2dBytes.buffer }, b2dBytes.byteOffset, b2dBytes.byteLength);
+    assert.equal(m1.log.destroyedTextures, destroysBefore, "R5-S8-1: sub-rect OP_WRITE_TEX must not destroy existing texture");
+    const lastW = m1.log.writeTextures.at(-1);
+    const prevW = m1.log.writeTextures[writesBefore + 1];
+    assert.equal(lastW.id, prevW.id, "R5-S8-1: sub-rect OP_WRITE_TEX must write into the same texture");
+    assert.deepEqual(lastW.size, [4, 4]);
 
     // Fallback when a browser rejects HTMLImageElement in copyExternalImageToTexture
     const m2 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });

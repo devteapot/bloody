@@ -667,7 +667,13 @@ export class BloodyWebAudio {
     const now = this.ctx.currentTime;
     v.gain = gain;
     if (!v.paused && v.gainNode) {
-      v.gainNode.gain.cancelScheduledValues(now);
+      if (typeof v.gainNode.gain.cancelAndHoldAtTime === "function") {
+        v.gainNode.gain.cancelAndHoldAtTime(now);
+      } else {
+        const cur = finiteOr(v.gainNode.gain.value, 0);
+        v.gainNode.gain.cancelScheduledValues(now);
+        v.gainNode.gain.setValueAtTime(cur, now);
+      }
       v.gainNode.gain.setTargetAtTime(this._normGain(gain), now, 0.01);
     }
     if (v.panner && !v.panner3d) {
@@ -695,18 +701,35 @@ export class BloodyWebAudio {
     const hi = dv.getUint32(off + 8, true);
     const framePos = hi * 4294967296 + lo;
     const v = this.voices.get(voiceId);
-    if (!v || v.kind !== "clip" || !v.buffer) return;
-    const sec = framePos / (v.buffer.sampleRate || 48000);
-    if (v.paused) {
-      v.pausedOffset = sec;
-    } else {
-      if (v.src) {
-        const s = v.src;
-        v.src = null;
-        s.onended = null;
-        try { s.stop(); } catch (e) {}
+    if (!v) return;
+    if (v.kind === "clip") {
+      if (!v.buffer) return;
+      const sec = framePos / (v.buffer.sampleRate || 48000);
+      if (v.paused) {
+        v.pausedOffset = sec;
+      } else {
+        if (v.src) {
+          const s = v.src;
+          v.src = null;
+          s.onended = null;
+          try { s.stop(); } catch (e) {}
+        }
+        this._startClipSource(v, sec);
       }
-      this._startClipSource(v, sec);
+    } else if (v.kind === "tone") {
+      const sec = Math.max(0, finiteOr(framePos / (this.ctx.sampleRate || 48000), 0));
+      if (v.paused) {
+        v.elapsedSec = sec;
+      } else {
+        if (v.osc) {
+          const o = v.osc;
+          v.osc = null;
+          o.onended = null;
+          try { o.stop(); } catch (e) {}
+          try { o.disconnect(); } catch (e) {}
+        }
+        this._startToneOscillator(v, sec);
+      }
     }
   }
 
@@ -720,11 +743,17 @@ export class BloodyWebAudio {
     if (v.paused) return;
     const now = this.ctx.currentTime;
     const normTarget = this._normGain(targetGain);
-    v.gainNode.gain.cancelScheduledValues(now);
     if (durationMs === 0) {
+      v.gainNode.gain.cancelScheduledValues(now);
       v.gainNode.gain.setValueAtTime(normTarget, now);
     } else {
-      v.gainNode.gain.setValueAtTime(finiteOr(v.gainNode.gain.value, 0), now);
+      if (typeof v.gainNode.gain.cancelAndHoldAtTime === "function") {
+        v.gainNode.gain.cancelAndHoldAtTime(now);
+      } else {
+        const cur = finiteOr(v.gainNode.gain.value, 0);
+        v.gainNode.gain.cancelScheduledValues(now);
+        v.gainNode.gain.setValueAtTime(cur, now);
+      }
       v.gainNode.gain.linearRampToValueAtTime(normTarget, now + durationMs * 0.001);
     }
   }

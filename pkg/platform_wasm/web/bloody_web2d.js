@@ -514,6 +514,7 @@ function createWebGL2Backend(canvas, textureMap) {
 
     const isCanvasFont = typeof HTMLCanvasElement !== "undefined" && source instanceof HTMLCanvasElement;
     const useMips = opts.mipmaps !== undefined ? !!opts.mipmaps : (!isCanvasFont && w >= 256 && h >= 256);
+    glTexDims.set(id, { w, h, hasMips: useMips });
     if (useMips) {
       gl.generateMipmap(gl.TEXTURE_2D);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_NEAREST);
@@ -554,6 +555,24 @@ function createWebGL2Backend(canvas, textureMap) {
     uploadTexture(id, source) {
       uploadTexture(id, source);
       rtIds.delete(id);
+      curTex = -1;
+    },
+    writeTexture(id, w, h, data) {
+      const existingTex = glTextures.get(id);
+      const existingDim = glTexDims.get(id);
+      if (!existingTex || !existingDim || w > existingDim.w || h > existingDim.h) {
+        uploadTexture(id, { width: w, height: h, data });
+        rtIds.delete(id);
+        curTex = -1;
+        return;
+      }
+      gl.bindTexture(gl.TEXTURE_2D, existingTex);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      if (existingDim.hasMips) {
+        gl.generateMipmap(gl.TEXTURE_2D);
+      }
       curTex = -1;
     },
     beginRenderTarget(id, w, h, clearR, clearG, clearB, clearA, loadOp = 0) {
@@ -767,6 +786,18 @@ async function createWebGPUBackend(canvas, textureMap) {
   const bindGroups = new Map();
   const rtIds = new Set();
 
+  function premultiplyRgba(src) {
+    const premul = new Uint8Array(src.length);
+    for (let i = 0; i < src.length; i += 4) {
+      const a = src[i + 3] / 255;
+      premul[i] = Math.round(src[i] * a);
+      premul[i + 1] = Math.round(src[i + 1] * a);
+      premul[i + 2] = Math.round(src[i + 2] * a);
+      premul[i + 3] = src[i + 3];
+    }
+    return premul;
+  }
+
   function uploadTexture(id, source) {
     const width = source.naturalWidth || source.width || source.displayWidth || 2;
     const height = source.naturalHeight || source.height || source.displayHeight || 2;
@@ -788,18 +819,9 @@ async function createWebGPUBackend(canvas, textureMap) {
       }));
     }
     if (source.data) {
-      const src = source.data;
-      const premul = new Uint8Array(src.length);
-      for (let i = 0; i < src.length; i += 4) {
-        const a = src[i + 3] / 255;
-        premul[i] = Math.round(src[i] * a);
-        premul[i + 1] = Math.round(src[i + 1] * a);
-        premul[i + 2] = Math.round(src[i + 2] * a);
-        premul[i + 3] = src[i + 3];
-      }
       device.queue.writeTexture(
         { texture: tex },
-        premul,
+        premultiplyRgba(source.data),
         { bytesPerRow: width * 4, rowsPerImage: height },
         [width, height],
       );
@@ -958,6 +980,20 @@ async function createWebGPUBackend(canvas, textureMap) {
     uploadTexture(id, source) {
       uploadTexture(id, source);
       rtIds.delete(id);
+    },
+    writeTexture(id, w, h, data) {
+      const tex = gpuTextures.get(id);
+      if (!tex || w > tex.width || h > tex.height) {
+        uploadTexture(id, { width: w, height: h, data });
+        rtIds.delete(id);
+        return;
+      }
+      device.queue.writeTexture(
+        { texture: tex },
+        premultiplyRgba(data),
+        { bytesPerRow: w * 4, rowsPerImage: h },
+        [w, h],
+      );
     },
     beginExecuteFrame() {
       vbufCursor = 0;
@@ -1221,7 +1257,9 @@ export async function createBloodyWeb2D(canvas, textureMap) {
             const w = dv.getUint32(off + 4, true);
             const h = dv.getUint32(off + 8, true);
             const rgba = u8.subarray(off + 12, off + plen);
-            backend.uploadTexture(texId, { width: w, height: h, data: rgba });
+            if (w > 0 && h > 0 && rgba.byteLength >= w * h * 4) {
+              backend.writeTexture(texId, w, h, rgba.subarray(0, w * h * 4));
+            }
             break;
           }
           case OP_DRAW: {
