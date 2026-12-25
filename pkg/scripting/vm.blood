@@ -193,17 +193,22 @@ pub fn scripting.value_to_vec3(v: scripting.ScriptValue) -> Option<spatial.Vec3>
 pub const scripting.MAX_VALUE_DEPTH: u64 = 64u64
 pub const scripting.DEFAULT_MAX_MEMORY_BYTES: u64 = 1048576u64
 pub const scripting.MAX_PENDING_COMMANDS: u64 = 1024u64
+pub const scripting.MAX_LOG_ENTRIES: u64 = 1024u64
+pub const scripting.MAX_LOG_BYTES: u64 = 262144u64
 priv const MAX_EVAL_STACK_DEPTH: u64 = 256u64
 
 pub struct scripting.ScriptVm {
 	pub max_steps: u64 = 100000u64
 	pub max_depth: u64 = 64u64
 	pub max_memory_bytes: u64 = 1048576u64
+	pub max_log_entries: u64 = 1024u64
+	pub max_log_bytes: u64 = 262144u64
 	pub steps_used: u64 = 0u64
 	pub total_steps: u64 = 0u64
 	pub current_depth: u64 = 0u64
 	pub eval_depth: u64 = 0u64
 	pub memory_bytes_used: u64 = 0u64
+	pub log_bytes_used: u64 = 0u64
 	pub logs: Vec<str> = []
 	pub pending_commands: Vec<agent.PluginEventEnvelope> = []
 }
@@ -213,11 +218,14 @@ pub fn scripting.ScriptVm.new(max_steps: u64, max_depth: u64) -> scripting.Scrip
 		max_steps: max_steps,
 		max_depth: max_depth,
 		max_memory_bytes: scripting.DEFAULT_MAX_MEMORY_BYTES,
+		max_log_entries: scripting.MAX_LOG_ENTRIES,
+		max_log_bytes: scripting.MAX_LOG_BYTES,
 		steps_used: 0u64,
 		total_steps: 0u64,
 		current_depth: 0u64,
 		eval_depth: 0u64,
 		memory_bytes_used: 0u64,
+		log_bytes_used: 0u64,
 		logs: [],
 		pending_commands: [],
 	}
@@ -229,6 +237,88 @@ pub fn scripting.ScriptVm.default() -> scripting.ScriptVm {
 
 pub fn scripting.ScriptVm.clear_logs(mut vm: scripting.ScriptVm) {
 	vm.logs.clear()
+	vm.log_bytes_used = 0u64
+}
+
+priv fn truncate_log_msg(s: str, max_bytes: u64) -> Option<str> {
+	if s.len() <= max_bytes {
+		return .Some(s.clone())
+	}
+	let end = max_bytes
+	while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+		end -= 1u64
+	}
+	let buf = std.bytes.Bytes.with_capacity(end)
+	for i in 0u64..end {
+		buf.push_byte(s.byte(i))
+	}
+	try {
+		.Some(buf.to_str()?)
+	} catch {
+		std.Malformed { .. } => .None,
+	}
+}
+
+priv fn vm_trim_logs(mut vm: scripting.ScriptVm) {
+	let max_n = vm.max_log_entries
+	let max_b = vm.max_log_bytes
+	if max_n == 0u64 || max_b == 0u64 {
+		vm.logs.clear()
+		vm.log_bytes_used = 0u64
+		return ()
+	}
+	let n = vm.logs.len()
+	let start: u64 = if n > max_n { n - max_n } else { 0u64 }
+	let kept_bytes: u64 = 0u64
+	let keep_from = n
+	let i = n
+	while i > start {
+		i -= 1u64
+		let sz = vm.logs[i].len()
+		if sz > max_b - kept_bytes {
+			break
+		}
+		kept_bytes += sz
+		keep_from = i
+	}
+	if keep_from == 0u64 {
+		vm.log_bytes_used = kept_bytes
+		return ()
+	}
+	let old = std.mem.take(mut vm.logs)
+	let next = Vec.with_capacity<str>(n - keep_from)
+	let idx: u64 = 0u64
+	old.drain_with { move entry =>
+		if idx >= keep_from {
+			next.push(move entry)
+		}
+		idx += 1u64
+	}
+	vm.logs = move next
+	vm.log_bytes_used = kept_bytes
+}
+
+priv fn vm_push_log(mut vm: scripting.ScriptVm, move raw_msg: str) {
+	let max_n = vm.max_log_entries
+	let max_b = vm.max_log_bytes
+	if max_n == 0u64 || max_b == 0u64 {
+		return ()
+	}
+	let msg = if raw_msg.len() > max_b {
+		let .Some(trimmed) = truncate_log_msg(raw_msg, max_b) else {
+			return ()
+		}
+		trimmed
+	} else {
+		raw_msg
+	}
+	vm.log_bytes_used = saturating_add_u64(vm.log_bytes_used, msg.len())
+	vm.logs.push(move msg)
+	let compact_n = saturating_add_u64(max_n, max_n)
+	let compact_b = saturating_add_u64(max_b, max_b)
+	if vm.logs.len() >= compact_n || vm.log_bytes_used >= compact_b {
+		vm_trim_logs(mut vm)
+	}
 }
 
 pub fn scripting.ScriptVm.drain_commands(mut vm: scripting.ScriptVm) -> Vec<agent.PluginEventEnvelope> {
@@ -445,6 +535,7 @@ priv fn vm_exec_top_stmts(
 ) fails { scripting.ScriptError } {
 	let no_world = scripting.NoWorld {}
 	vm_reset_run_counters(mut vm)
+	defer { vm_trim_logs(mut vm) }
 	let locals: Vec<Map<str, scripting.ScriptValue>> = []
 	for i in 0..m.top_stmts.len() {
 		let sid = m.top_stmts[i]
@@ -486,12 +577,12 @@ pub fn scripting.ScriptRuntime.load_source(
 	errdefer { rt.error_count += 1u64 }
 	let m = scripting.parse_module(name, src)?
 	let gmap = Map.new<str, scripting.ScriptValue>()
-	let saved_logs_len = rt.vm.logs.len()
+	let saved_logs = rt.vm.logs.clone()
+	let saved_log_bytes = rt.vm.log_bytes_used
 	let saved_cmds_len = rt.vm.pending_commands.len()
 	errdefer {
-		while rt.vm.logs.len() > saved_logs_len {
-			let _ = rt.vm.logs.try_pop()
-		}
+		rt.vm.logs = saved_logs
+		rt.vm.log_bytes_used = saved_log_bytes
 		while rt.vm.pending_commands.len() > saved_cmds_len {
 			let _ = rt.vm.pending_commands.try_pop()
 		}
@@ -516,12 +607,12 @@ pub fn scripting.ScriptRuntime.reload_source(
 	}
 	let gmap = rt.globals.lookup(name) ?? Map.new<str, scripting.ScriptValue>()
 	let fresh_gmap = Map.new<str, scripting.ScriptValue>()
-	let saved_logs_len = rt.vm.logs.len()
+	let saved_logs = rt.vm.logs.clone()
+	let saved_log_bytes = rt.vm.log_bytes_used
 	let saved_cmds_len = rt.vm.pending_commands.len()
 	errdefer {
-		while rt.vm.logs.len() > saved_logs_len {
-			let _ = rt.vm.logs.try_pop()
-		}
+		rt.vm.logs = saved_logs
+		rt.vm.log_bytes_used = saved_log_bytes
 		while rt.vm.pending_commands.len() > saved_cmds_len {
 			let _ = rt.vm.pending_commands.try_pop()
 		}
@@ -617,6 +708,7 @@ pub fn scripting.eval_runtime_fn<W: ecs.Reflect>(
 	}
 	let gmap = rt.globals.lookup(module_name) ?? Map.new<str, scripting.ScriptValue>()
 	vm_reset_run_counters(mut rt.vm)
+	defer { vm_trim_logs(mut rt.vm) }
 	let res = vm_call_user_fn(mut rt.vm, m, mut gmap, fn_name, args, mut w, mode, tick)?
 	rt.globals.insert(module_name.clone(), move gmap)
 	res
@@ -1039,6 +1131,14 @@ priv fn commit_assign_value(
 		}
 	}
 	vm_check_value(mut vm, val, scripting.MAX_VALUE_DEPTH - steps.len(), line, col)?
+	let .Some(root_view) = env_lookup_view(globals, locals, root_name) else {
+		fail scripting.ScriptError.RuntimeError {
+			message: "undefined variable '${root_name}'",
+			line: line,
+			col: col,
+		}
+	}
+	vm_charge_copy_fuel(mut vm, root_view, 0u64)?
 	let .Some(root_val) = env_lookup(globals, locals, root_name) else {
 		fail scripting.ScriptError.RuntimeError {
 			message: "undefined variable '${root_name}'",
@@ -1082,6 +1182,14 @@ priv fn vm_exec_stmt<W: ecs.Reflect>(
 			let (root_name, steps) = resolve_assign_target(
 				mut vm, m, mut globals, mut locals, target, mut w, mode, tick, span.line, span.col,
 			)?
+			let .Some(root_view) = env_lookup_view(globals, locals, root_name) else {
+				fail scripting.ScriptError.RuntimeError {
+					message: "undefined variable '${root_name}'",
+					line: span.line,
+					col: span.col,
+				}
+			}
+			vm_charge_copy_fuel(mut vm, root_view, 0u64)?
 			let .Some(root_val) = env_lookup(globals, locals, root_name) else {
 				fail scripting.ScriptError.RuntimeError {
 					message: "undefined variable '${root_name}'",
@@ -1732,7 +1840,7 @@ priv fn eval_std_builtin(
 		expect_arity(name, args, 1u64, line, col)?
 		let msg = args[0].to_display_str()
 		vm_charge_alloc(mut vm, msg.len() + 24u64, line, col)?
-		vm.logs.push(msg)
+		vm_push_log(mut vm, move msg)
 		return .Some(scripting.ScriptValue.Null)
 	}
 	if name == "emit_command" {
@@ -2130,6 +2238,14 @@ priv fn vm_eval_expr<W: ecs.Reflect>(
 					}
 				}
 				vm_check_value(mut vm, elem_val, scripting.MAX_VALUE_DEPTH - steps.len() - 1u64, span.line, span.col)?
+				let .Some(root_view) = env_lookup_view(globals, locals, root_name) else {
+					fail scripting.ScriptError.RuntimeError {
+						message: "undefined variable '${root_name}'",
+						line: span.line,
+						col: span.col,
+					}
+				}
+				vm_charge_copy_fuel(mut vm, root_view, 0u64)?
 				let .Some(root_val) = env_lookup(globals, locals, root_name) else {
 					fail scripting.ScriptError.RuntimeError {
 						message: "undefined variable '${root_name}'",
@@ -2149,6 +2265,7 @@ priv fn vm_eval_expr<W: ecs.Reflect>(
 							col: span.col,
 						},
 					}
+					vm_charge_copy_fuel(mut vm, updated, 0u64)?
 					let _ = env_assign(mut globals, mut locals, root_name, updated.clone())
 					return updated
 				}
@@ -2164,6 +2281,7 @@ priv fn vm_eval_expr<W: ecs.Reflect>(
 						col: span.col,
 					},
 				}
+				vm_charge_copy_fuel(mut vm, updated, 0u64)?
 				let new_root = apply_nested_mutation(move root_val, steps, 0u64, updated.clone(), span.line, span.col)?
 				let _ = env_assign(mut globals, mut locals, root_name, move new_root)
 				return updated
