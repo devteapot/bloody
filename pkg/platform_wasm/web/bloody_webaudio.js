@@ -667,13 +667,9 @@ export class BloodyWebAudio {
     const now = this.ctx.currentTime;
     v.gain = gain;
     if (!v.paused && v.gainNode) {
-      if (typeof v.gainNode.gain.cancelAndHoldAtTime === "function") {
-        v.gainNode.gain.cancelAndHoldAtTime(now);
-      } else {
-        const cur = finiteOr(v.gainNode.gain.value, 0);
-        v.gainNode.gain.cancelScheduledValues(now);
-        v.gainNode.gain.setValueAtTime(cur, now);
-      }
+      const cur = finiteOr(v.gainNode.gain.value, 0);
+      v.gainNode.gain.cancelScheduledValues(now);
+      v.gainNode.gain.setValueAtTime(cur, now);
       v.gainNode.gain.setTargetAtTime(this._normGain(gain), now, 0.01);
     }
     if (v.panner && !v.panner3d) {
@@ -747,13 +743,9 @@ export class BloodyWebAudio {
       v.gainNode.gain.cancelScheduledValues(now);
       v.gainNode.gain.setValueAtTime(normTarget, now);
     } else {
-      if (typeof v.gainNode.gain.cancelAndHoldAtTime === "function") {
-        v.gainNode.gain.cancelAndHoldAtTime(now);
-      } else {
-        const cur = finiteOr(v.gainNode.gain.value, 0);
-        v.gainNode.gain.cancelScheduledValues(now);
-        v.gainNode.gain.setValueAtTime(cur, now);
-      }
+      const cur = finiteOr(v.gainNode.gain.value, 0);
+      v.gainNode.gain.cancelScheduledValues(now);
+      v.gainNode.gain.setValueAtTime(cur, now);
       v.gainNode.gain.linearRampToValueAtTime(normTarget, now + durationMs * 0.001);
     }
   }

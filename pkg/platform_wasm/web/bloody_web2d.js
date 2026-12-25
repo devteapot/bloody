@@ -463,8 +463,10 @@ function createWebGL2Backend(canvas, textureMap) {
   const glTextures = new Map();
   const glTexDims = new Map();
   const glFbos = new Map();
-  let activeRtTex = null;
+  let activeRtEntry = null;
   const rtIds = new Set();
+  let premulDstProg = null;
+  let premulDstVao = null;
   const whiteTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, whiteTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16).fill(255));
@@ -548,6 +550,52 @@ function createWebGL2Backend(canvas, textureMap) {
     gl.bindTexture(gl.TEXTURE_2D, glTextures.get(id) || whiteTex);
   }
 
+  function premultiplyRtInPlace(id, w, h) {
+    const fboEntry = glFbos.get(id);
+    if (!fboEntry) return;
+    if (!premulDstProg) {
+      const pvs = compileShader(gl.VERTEX_SHADER, `#version 300 es
+void main() {
+  vec2 p = vec2((gl_VertexID == 1) ? 3.0 : -1.0, (gl_VertexID == 2) ? 3.0 : -1.0);
+  gl_Position = vec4(p, 0.0, 1.0);
+}`);
+      const pfs = compileShader(gl.FRAGMENT_SHADER, `#version 300 es
+precision lowp float;
+out vec4 outColor;
+void main() { outColor = vec4(0.0); }`);
+      premulDstProg = gl.createProgram();
+      gl.attachShader(premulDstProg, pvs);
+      gl.attachShader(premulDstProg, pfs);
+      gl.linkProgram(premulDstProg);
+      if (!gl.getProgramParameter(premulDstProg, gl.LINK_STATUS)) {
+        throw new Error("Program link: " + gl.getProgramInfoLog(premulDstProg));
+      }
+      premulDstVao = gl.createVertexArray();
+    }
+    const prevBlend = curBlend;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fboEntry.fbo);
+    if (scissorEnabled) gl.disable(gl.SCISSOR_TEST);
+    gl.viewport(0, 0, w, h);
+    gl.useProgram(premulDstProg);
+    gl.bindVertexArray(premulDstVao);
+    gl.enable(gl.BLEND);
+    gl.blendFuncSeparate(gl.ZERO, gl.DST_ALPHA, gl.ZERO, gl.ONE);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    if (activeRtEntry) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, activeRtEntry.fbo);
+      gl.viewport(0, 0, activeRtEntry.w, activeRtEntry.h);
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+    }
+    if (scissorEnabled) gl.enable(gl.SCISSOR_TEST);
+    gl.useProgram(prog);
+    gl.uniform1f(uFlipYLoc, activeRtEntry ? -1.0 : 1.0);
+    gl.bindVertexArray(vao);
+    curBlend = -1;
+    if (prevBlend >= 0) applyBlend(prevBlend);
+  }
+
   return {
     kind: "WebGL2",
     isSoftware,
@@ -560,11 +608,19 @@ function createWebGL2Backend(canvas, textureMap) {
     writeTexture(id, w, h, data) {
       const existingTex = glTextures.get(id);
       const existingDim = glTexDims.get(id);
+      const prevTex = curTex;
       if (!existingTex || !existingDim || w > existingDim.w || h > existingDim.h) {
         uploadTexture(id, { width: w, height: h, data });
         rtIds.delete(id);
         curTex = -1;
+        if (prevTex >= 0) applyTexture(prevTex);
         return;
+      }
+      if (rtIds.has(id)) {
+        if (w < existingDim.w || h < existingDim.h) {
+          premultiplyRtInPlace(id, existingDim.w, existingDim.h);
+        }
+        rtIds.delete(id);
       }
       gl.bindTexture(gl.TEXTURE_2D, existingTex);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
@@ -574,6 +630,7 @@ function createWebGL2Backend(canvas, textureMap) {
         gl.generateMipmap(gl.TEXTURE_2D);
       }
       curTex = -1;
+      if (prevTex >= 0) applyTexture(prevTex);
     },
     beginRenderTarget(id, w, h, clearR, clearG, clearB, clearA, loadOp = 0) {
       let entry = glFbos.get(id);
@@ -614,7 +671,7 @@ function createWebGL2Backend(canvas, textureMap) {
       } else {
         gl.bindFramebuffer(gl.FRAMEBUFFER, entry.fbo);
       }
-      activeRtTex = entry.tex;
+      activeRtEntry = entry;
       rtIds.add(id);
       if (scissorEnabled) {
         gl.disable(gl.SCISSOR_TEST);
@@ -636,12 +693,12 @@ function createWebGL2Backend(canvas, textureMap) {
     },
     endRenderTarget() {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      if (activeRtTex) {
-        gl.bindTexture(gl.TEXTURE_2D, activeRtTex);
+      if (activeRtEntry && activeRtEntry.tex) {
+        gl.bindTexture(gl.TEXTURE_2D, activeRtEntry.tex);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       }
-      activeRtTex = null;
+      activeRtEntry = null;
       if (scissorEnabled) {
         gl.disable(gl.SCISSOR_TEST);
         scissorEnabled = false;
@@ -709,7 +766,7 @@ function createWebGL2Backend(canvas, textureMap) {
     setScissor(x, y, w, h) {
       gl.enable(gl.SCISSOR_TEST);
       scissorEnabled = true;
-      gl.scissor(x, activeRtTex ? y : canvas.height - y - h, w, h);
+      gl.scissor(x, activeRtEntry ? y : canvas.height - y - h, w, h);
     },
     draw(vertCount, firstVert) {
       const fill = curBlend !== BLEND_PREMULTIPLIED
@@ -974,6 +1031,58 @@ async function createWebGPUBackend(canvas, textureMap) {
     numDraws = 0;
   }
 
+  let premulDstMod = null;
+  const premulDstPipes = new Map();
+  function premultiplyRtInPlace(tex) {
+    const fmt = tex.format || "rgba8unorm";
+    let pipe = premulDstPipes.get(fmt);
+    if (!pipe) {
+      if (!premulDstMod) {
+        premulDstMod = device.createShaderModule({
+          code: `
+@vertex fn vs_full(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+  let x = select(-1.0, 3.0, idx == 1u);
+  let y = select(-1.0, 3.0, idx == 2u);
+  return vec4<f32>(x, y, 0.0, 1.0);
+}
+@fragment fn fs_zero() -> @location(0) vec4<f32> {
+  return vec4<f32>(0.0);
+}
+`,
+        });
+      }
+      pipe = device.createRenderPipeline({
+        layout: "auto",
+        vertex: { module: premulDstMod, entryPoint: "vs_full" },
+        fragment: {
+          module: premulDstMod,
+          entryPoint: "fs_zero",
+          targets: [{
+            format: fmt,
+            blend: {
+              color: { srcFactor: "zero", dstFactor: "dst-alpha", operation: "add" },
+              alpha: { srcFactor: "zero", dstFactor: "one", operation: "add" },
+            },
+          }],
+        },
+        primitive: { topology: "triangle-list" },
+      });
+      premulDstPipes.set(fmt, pipe);
+    }
+    const enc = device.createCommandEncoder();
+    const pass = enc.beginRenderPass({
+      colorAttachments: [{
+        view: tex.createView(),
+        loadOp: "load",
+        storeOp: "store",
+      }],
+    });
+    pass.setPipeline(pipe);
+    pass.draw(3, 1, 0, 0);
+    pass.end();
+    device.queue.submit([enc.finish()]);
+  }
+
   return {
     kind: "WebGPU",
     device,
@@ -987,6 +1096,12 @@ async function createWebGPUBackend(canvas, textureMap) {
         uploadTexture(id, { width: w, height: h, data });
         rtIds.delete(id);
         return;
+      }
+      if (rtIds.has(id)) {
+        if (w < tex.width || h < tex.height) {
+          premultiplyRtInPlace(tex);
+        }
+        rtIds.delete(id);
       }
       device.queue.writeTexture(
         { texture: tex },

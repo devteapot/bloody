@@ -15,6 +15,7 @@ const param = () => {
     setTargetAtTime(v, t, tc) { checkFinite(v, "value"); checkFinite(t, "time"); checkFinite(tc, "tc"); val = v; this.ramps.push(["target", v, t, tc]); },
     linearRampToValueAtTime(v, t) { checkFinite(v, "value"); checkFinite(t, "time"); val = v; this.ramps.push(["linear", v, t]); },
     cancelScheduledValues(t) { checkFinite(t, "time"); this.ramps.push(["cancel", t]); },
+    cancelAndHoldAtTime(t) { checkFinite(t, "time"); this.ramps.push(["cancelAndHold", t]); },
   };
 };
 
@@ -472,22 +473,44 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
     `R3-S8-11: delay above 5000ms must clamp to 5.0s, got ${audio.busDelays[0].delayTime.value}`);
 }
 
-// R5-S8-4: SET_VOICE_PARAMS during a fade holds the current gain before starting setTargetAtTime
+// R5-S8-4 & R6-S8-1: FADE_VOICE and SET_VOICE_PARAMS anchor the current gain via cancelScheduledValues + setValueAtTime
+// (never cancelAndHoldAtTime, which adds no anchor event on a steady gain and causes linearRampToValueAtTime to jump)
 {
   const audio = await newAudio();
-  send(audio,
-    [AUDIO_OP.PLAY_TONE, u(1), f(440), f(1.0), f(0), f(2.0), u(0), u(80), u(0)],
-    [AUDIO_OP.FADE_VOICE, u(80), f(0.0), u(1000)],
-  );
+  send(audio, [AUDIO_OP.PLAY_TONE, u(1), f(440), f(1.0), f(0), f(0), u(1), u(80), u(0)]);
   const v = audio.voices.get(80);
-  // Simulate mid-fade AudioParam value (0.20 at t=0.8s)
+  const initialGain = v.gainNode.gain.value;
+  const fullGain = audio._normGain(1.0);
+
+  // R6-S8-1: steady-gain fade after 2s must anchor current gain at t=2.0 before linearRamp to t=3.0
+  audio.ctx.currentTime = 2.0;
+  v.gainNode.gain.ramps.length = 0;
+  send(audio, [AUDIO_OP.FADE_VOICE, u(80), f(0.0), u(1000)]);
+  assert.deepEqual(
+    v.gainNode.gain.ramps,
+    [["cancel", 2.0], ["set", initialGain, 2.0], ["linear", 0, 3.0]],
+    "R6-S8-1: steady-gain FADE_VOICE must anchor current gain at now before linearRampToValueAtTime",
+  );
+
+  // R6-S8-1: mid-fade re-fade must anchor current faded gain at now
+  v.gainNode.gain.value = 0.194;
+  audio.ctx.currentTime = 2.8;
+  v.gainNode.gain.ramps.length = 0;
+  send(audio, [AUDIO_OP.FADE_VOICE, u(80), f(1.0), u(500)]);
+  assert.deepEqual(
+    v.gainNode.gain.ramps,
+    [["cancel", 2.8], ["set", 0.194, 2.8], ["linear", fullGain, 3.3]],
+    "R6-S8-1: mid-fade FADE_VOICE must anchor current gain at now",
+  );
+
+  // R5-S8-4: SET_VOICE_PARAMS during a fade holds the current gain before starting setTargetAtTime
   v.gainNode.gain.value = 0.2;
-  audio.ctx.currentTime = 0.8;
+  audio.ctx.currentTime = 3.0;
   v.gainNode.gain.ramps.length = 0;
   send(audio, [AUDIO_OP.SET_VOICE_PARAMS, u(80), f(0.0), f(0), f(1)]);
   assert.deepEqual(
     v.gainNode.gain.ramps,
-    [["cancel", 0.8], ["set", 0.2, 0.8], ["target", 0, 0.8, 0.01]],
+    [["cancel", 3.0], ["set", 0.2, 3.0], ["target", 0, 3.0, 0.01]],
     "R5-S8-4: SET_VOICE_PARAMS must hold current gain before setTargetAtTime",
   );
 }

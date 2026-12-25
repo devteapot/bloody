@@ -812,6 +812,44 @@ static int bpn_x11_is_own_window(Window owner) {
     }
     return 0;
 }
+
+static void bpn_wl_dispatch_nonblock(BpnWindow *w) {
+    if (!w || w->backend_kind != BPN_BACKEND_WAYLAND || !w->wl_display) return;
+    if (!w->wl.display_dispatch_pending || !w->wl.display_prepare_read ||
+        !w->wl.display_get_fd || !w->wl.display_read_events || !w->wl.display_cancel_read) {
+        return;
+    }
+    if (w->wl.display_dispatch_pending(w->wl_display) < 0) return;
+    if (w->wl.display_prepare_read(w->wl_display) == 0) {
+        struct pollfd pfd;
+        pfd.fd = w->wl.display_get_fd(w->wl_display);
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr = poll(&pfd, 1, 0);
+        if (pr > 0 && (pfd.revents & POLLIN) && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            (void)w->wl.display_read_events(w->wl_display);
+        } else {
+            w->wl.display_cancel_read(w->wl_display);
+        }
+    }
+    (void)w->wl.display_dispatch_pending(w->wl_display);
+}
+
+static int bpn_wl_has_own_data_source(void) {
+    BpnWindow *saved_active = g_active_linux_win;
+    int found = 0;
+    for (BpnWindow *cur = g_linux_windows; cur; cur = cur->linux_next) {
+        if (cur->backend_kind == BPN_BACKEND_WAYLAND && cur->wl_display && cur->wl_data_source != NULL) {
+            bpn_wl_dispatch_nonblock(cur);
+            if (cur->wl_data_source != NULL) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    g_active_linux_win = saved_active;
+    return found;
+}
 #endif
 
 #ifndef _WIN32
@@ -4530,7 +4568,7 @@ static void bpn_clipboard_refresh_read_buf(void) {
             return;
         }
     } else if (w && w->backend_kind == BPN_BACKEND_WAYLAND && w->wl_display) {
-        if (w->wl_data_source != NULL) {
+        if (bpn_wl_has_own_data_source()) {
             (void)bpn_buf_set(&g_clip_read_buf, &g_clip_read_len, &g_clip_read_cap,
                               g_clip_owned_buf, (size_t)g_clip_owned_len, BPN_MAX_CLIPBOARD_BYTES);
             return;

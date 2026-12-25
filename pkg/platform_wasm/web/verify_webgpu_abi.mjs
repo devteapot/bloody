@@ -1038,7 +1038,10 @@ class CmdBuilder {
     const glBufferSubDatas = [];
     let glTexSeq = 1;
     const glTexUploads = [];
+    const glTexSubUploads = [];
     const glFboAttachments = [];
+    const glUniforms = [];
+    const glBlendFuncs = [];
     const glMock = new Proxy({
       getExtension: () => null,
       createShader: () => ({}),
@@ -1057,15 +1060,16 @@ class CmdBuilder {
       bufferSubData(_t, offset, data) { glBufferSubDatas.push({ offset, byteLength: data.byteLength }); },
       enableVertexAttribArray() {},
       vertexAttribPointer() {},
-      getUniformLocation: () => ({}),
+      getUniformLocation: (_p, name) => ({ name }),
       useProgram() {},
-      uniform1i() {},
+      uniform1i(loc, val) { glUniforms.push({ name: loc?.name, val }); },
       uniform1f() {},
       createTexture: () => ({ id: glTexSeq++ }),
       deleteTexture() {},
       deleteFramebuffer() {},
       bindTexture(_t, tex) { glMock._boundTex = tex; },
       texImage2D(_t, _l, _if, w, h, _b, _f, _ty, data) { glTexUploads.push({ tex: glMock._boundTex, w, h, hasData: data !== null }); },
+      texSubImage2D(_t, _l, x, y, w, h) { glTexSubUploads.push({ tex: glMock._boundTex, x, y, w, h }); },
       texParameteri() {},
       pixelStorei() {},
       createFramebuffer: () => ({}),
@@ -1074,7 +1078,7 @@ class CmdBuilder {
       activeTexture() {},
       enable() {},
       disable() {},
-      blendFuncSeparate() {},
+      blendFuncSeparate(...args) { glBlendFuncs.push(args); },
       clearColor() {},
       clear(mask) { glClears.push(mask); },
       drawArrays() {},
@@ -1114,6 +1118,47 @@ class CmdBuilder {
     ], "R2-S8-10 WebGL2: vertex writes must land at their given byte offsets");
     assert.equal(glFboAttachments[0], glTexUploads.at(-2).tex,
       "R2-S8-12 WebGL2: BEGIN_RT on uploaded texture id must attach existing texture without wiping it");
+
+    // R6-S8-2 WebGL2: full-size and sub-rect OP_WRITE_TEX into a former RT clear rtIds and use FILL_PREMULTIPLIED_UPLOAD (2)
+    glUniforms.length = 0;
+    glTexSubUploads.length = 0;
+    glBlendFuncs.length = 0;
+    const rgba8x8 = new Uint8Array(8 * 8 * 4).fill(128);
+    const rgba4x4 = new Uint8Array(4 * 4 * 4).fill(128);
+    const glR6Bytes = new CmdBuilder()
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(78).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(78).u(8).u(8).raw(rgba8x8))
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+      .op(WASM_OP.SET_TEX, (p) => p.u(78))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(79).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(79).u(4).u(4).raw(rgba4x4))
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+      .op(WASM_OP.SET_TEX, (p) => p.u(79))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.SUBMIT)
+      .bytes();
+    wgl.executeFrame({ buffer: glR6Bytes.buffer }, glR6Bytes.byteOffset, glR6Bytes.byteLength);
+    assert.deepEqual(
+      glTexSubUploads.map((u) => [u.w, u.h]),
+      [[8, 8], [4, 4]],
+      "R6-S8-2 WebGL2: full-size and sub-rect writes into RTs must update in place via texSubImage2D",
+    );
+    assert.ok(
+      glBlendFuncs.some((b) => b[0] === "ZERO" && b[1] === "DST_ALPHA" && b[2] === "ZERO" && b[3] === "ONE"),
+      "R6-S8-2 WebGL2: sub-rect write into active RT must convert untouched RT texels via DST_ALPHA blend",
+    );
+    assert.deepEqual(
+      glUniforms.filter((u) => u.name === "u_fill").map((u) => u.val),
+      [2],
+      "R6-S8-2 WebGL2: both full-size and sub-rect former RT draws under BLEND_PREMULTIPLIED must use FILL_PREMULTIPLIED_UPLOAD (2)",
+    );
   } finally {
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
     globalThis.GPUShaderStage = prevStage;
@@ -1727,20 +1772,50 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     assert.equal(m1.log.externalImageCopies[0].source, img);
     assert.deepEqual(m1.log.externalImageCopies[0].size, [16, 12]);
 
-    // R5-S8-1: OP_WRITE_TEX with a smaller sub-rect updates the existing 8x8 texture in place without recreating it
+    // R5-S8-1 & R6-S8-2: sub-rect OP_WRITE_TEX updates in place, and full-size/sub-rect OP_WRITE_TEX into former RTs
+    // clear rtIds (converting untouched RT texels on sub-rect writes) so BLEND_PREMULTIPLIED uses fs_2d_premultiplied_upload
+    const qQuad = new Uint8Array(VERT_STRIDE * 6);
     const b2d = new CmdBuilder()
       .op(WASM_OP.DEFINE_TEX, (p) => p.u(10).u(8).u(8))
       .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(8).u(8).raw(new Uint8Array(8 * 8 * 4).fill(255)))
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(4).u(4).raw(new Uint8Array(4 * 4 * 4).fill(128)));
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(4).u(4).raw(new Uint8Array(4 * 4 * 4).fill(128)))
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(11).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(11).u(8).u(8).raw(new Uint8Array(8 * 8 * 4).fill(128)))
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(qQuad.byteLength).raw(qQuad))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+      .op(WASM_OP.SET_TEX, (p) => p.u(11))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.SUBMIT)
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(12).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
+      .op(WASM_OP.END_RT)
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(12).u(4).u(4).raw(new Uint8Array(4 * 4 * 4).fill(128)))
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(qQuad.byteLength).raw(qQuad))
+      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
+      .op(WASM_OP.SET_TEX, (p) => p.u(12))
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
+      .op(WASM_OP.SUBMIT);
     const b2dBytes = b2d.bytes();
     const destroysBefore = m1.log.destroyedTextures;
     const writesBefore = m1.log.writeTextures.length;
+    const passesBefore = m1.log.renderPasses.length;
     w2d1.executeFrame({ buffer: b2dBytes.buffer }, b2dBytes.byteOffset, b2dBytes.byteLength);
     assert.equal(m1.log.destroyedTextures, destroysBefore, "R5-S8-1: sub-rect OP_WRITE_TEX must not destroy existing texture");
-    const lastW = m1.log.writeTextures.at(-1);
-    const prevW = m1.log.writeTextures[writesBefore + 1];
-    assert.equal(lastW.id, prevW.id, "R5-S8-1: sub-rect OP_WRITE_TEX must write into the same texture");
-    assert.deepEqual(lastW.size, [4, 4]);
+    assert.equal(m1.log.writeTextures[writesBefore + 2].id, m1.log.writeTextures[writesBefore + 1].id,
+      "R5-S8-1: sub-rect OP_WRITE_TEX must write into the same texture");
+    assert.deepEqual(m1.log.writeTextures[writesBefore + 2].size, [4, 4]);
+    const r6Passes = m1.log.renderPasses.slice(passesBefore);
+    // Passes: 0=RT11 clear, 1=draw full-overwrite tex 11, 2=RT12 clear, 3=RT12 dst-alpha premul pass, 4=draw sub-rect tex 12
+    assert.equal(r6Passes.length, 5, "R6-S8-2 WebGPU: expected RT11, draw11, RT12, dst-alpha convert, draw12");
+    assert.equal(r6Passes[1].pipelines[0].desc.fragment.entryPoint, "fs_2d_premultiplied_upload",
+      "R6-S8-2 WebGPU: full-size write into RT must draw with fs_2d_premultiplied_upload");
+    assert.equal(r6Passes[3].desc.colorAttachments[0].loadOp, "load",
+      "R6-S8-2 WebGPU: sub-rect write into RT must load existing RT texels for dst-alpha conversion");
+    assert.equal(r6Passes[3].pipelines[0].desc.fragment.targets[0].blend.color.dstFactor, "dst-alpha");
+    assert.equal(r6Passes[4].pipelines[0].desc.fragment.entryPoint, "fs_2d_premultiplied_upload",
+      "R6-S8-2 WebGPU: sub-rect write into RT must draw with fs_2d_premultiplied_upload");
 
     // Fallback when a browser rejects HTMLImageElement in copyExternalImageToTexture
     const m2 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });

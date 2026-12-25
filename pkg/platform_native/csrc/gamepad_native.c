@@ -243,6 +243,10 @@ static void resync_evdev_slot(BpnPadSlot *s) {
         }
     }
 
+    uint8_t abs_bits[(ABS_MAX / 8) + 1];
+    memset(abs_bits, 0, sizeof(abs_bits));
+    int have_abs_bits = (ioctl(s->fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0);
+
     static const uint16_t a_codes[] = {
         ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY, ABS_RZ, ABS_HAT0X, ABS_HAT0Y
     };
@@ -253,7 +257,9 @@ static void resync_evdev_slot(BpnPadSlot *s) {
             (code == ABS_Z && !s->ax_lt.valid) ||
             (code == ABS_RX && !s->ax_rx.valid) ||
             (code == ABS_RY && !s->ax_ry.valid) ||
-            (code == ABS_RZ && !s->ax_rt.valid)) {
+            (code == ABS_RZ && !s->ax_rt.valid) ||
+            ((code == ABS_HAT0X || code == ABS_HAT0Y) &&
+             (!have_abs_bits || code > ABS_MAX || !test_bit_u8(abs_bits, code)))) {
             continue;
         }
         struct input_absinfo info;
