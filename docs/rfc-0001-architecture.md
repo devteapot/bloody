@@ -1,7 +1,7 @@
 # RFC 0001: Bloody engine architecture
 
 Status: draft, revision 4, consensus
-Target toolchain: Blood `v0.0.22`
+Target toolchain: Blood `v0.0.23`
 
 Bloody is a malleable, agent-first game engine written in Blood. You start with a lean core for a 2D Pong game and add modules up to an online 3D AAA world without rewriting the simulation model.
 

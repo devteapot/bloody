@@ -72,9 +72,9 @@ Seven game packages under `games/` exercise every engine layer without placing g
 
 ## Quick start
 
-Install [Blood](https://github.com/anomalyco/blood#get-started) on `PATH`. The workspace pins [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22). On Linux and macOS, Blood downloads the pinned version on first use. Your default compiler stays unchanged.
+Install [Blood](https://github.com/anomalyco/blood#get-started) on `PATH`. The workspace pins [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). On Linux and macOS, Blood downloads the pinned version on first use. Your default compiler stays unchanged.
 
-On Linux, install Clang 19 or newer, `ld.lld`, and a Vulkan driver. Install `wgpu-native` v29 under `/usr/local`. The native builds also need development headers for X11, Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig, libpng, and ALSA. Studio uses a [patch to the Linux UI header](https://github.com/devteapot/blood/commit/f19c0aaec904654adb33478e635fef96d256ce4f) for [Blood issue 229](https://github.com/anomalyco/blood/issues/229). The package lock includes the patch.
+On Linux, install Clang 19 or newer, `ld.lld`, and a Vulkan driver. Install `wgpu-native` v29 under `/usr/local`. The native builds also need development headers for X11, Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig, libpng, and ALSA. Studio uses a [patch to the Linux UI header](https://github.com/devteapot/blood/commit/19f1b7b312027fde56c895c2a9eaa86b3a06e65d) for [Blood issue 229](https://github.com/anomalyco/blood/issues/229). The package lock includes the patch.
 
 For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The WebAssembly checks need `wasm-ld` and Node.js.
 

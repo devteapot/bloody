@@ -1,7 +1,7 @@
 # RFC 0003: 2D sprite runtime and authoring pipeline
 
 Status: accepted
-Target toolchain: Blood `v0.0.22`
+Target toolchain: Blood `v0.0.23`
 
 This RFC specifies Bloody's 2D sprite runtime (`pkg/sprite`), CPU-only 2D sprite authoring core (`pkg/sprite_author`), native authoring CLI and Studio host (`pkg/sprite_author_native`), Python authoring SDK (`pkg/sprite_author/sdk/bloody_sprite.py`), and the minimal core 2D rendering changes required in `pkg/gpu_api`, `pkg/render`, `pkg/tilemap`, and `pkg/platform_wasm`.
 

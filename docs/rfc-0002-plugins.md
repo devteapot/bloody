@@ -1,7 +1,7 @@
 # RFC 0002: Bloody plugin architecture and Studio contribution protocol
 
 Status: accepted
-Target toolchain: Blood `v0.0.22`
+Target toolchain: Blood `v0.0.23`
 
 Bloody splits into a lean core (`pkg/ecs`, `pkg/spatial`, `pkg/input`, `pkg/assets`, `pkg/gpu_api`, `pkg/audio_api`, `pkg/render`, `pkg/agent`) and pluggable domain modules. Before this RFC, domain modules were standalone packages with no shared lifecycle, dependency declaration, scheduling contract, or rich Studio UI integration. This RFC defines a compile-time plugin contract (`pkg/plugin`), a declarative two-way Studio contribution and event protocol (`pkg/agent`), and an optional dynamic native C-ABI loader (`pkg/plugin_native`).
 
