@@ -594,3 +594,277 @@ fn nested_breaks() {
 		_ => assert(false),
 	}
 }
+
+// ---- Regression tests for S6-1 through S6-11 ----
+
+test "regression S6-1 checked integer arithmetic returns RuntimeError on overflow" {
+	let src = "
+fn add_ovf() { return 9223372036854775807 + 1 }
+fn sub_ovf() { return -9223372036854775807 - 2 }
+fn mul_ovf() { return 9223372036854775807 * 2 }
+fn div_ovf() { let m = -9223372036854775807 - 1; return m / -1 }
+fn mod_ovf() { let m = -9223372036854775807 - 1; return m % -1 }
+fn neg_ovf() { let m = -9223372036854775807 - 1; return -m }
+fn abs_ovf() { let m = -9223372036854775807 - 1; return abs(m) }
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("ovf", src)?
+	let fns: Vec<str> = ["add_ovf", "sub_ovf", "mul_ovf", "div_ovf", "mod_ovf", "neg_ovf", "abs_ovf"]
+	for i in 0u64..fns.len() {
+		let res = try rt.call_fn("ovf", fns[i], [])
+		match res {
+			.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+			_ => assert(false),
+		}
+	}
+}
+
+test "regression S6-2 clamp rejects inverted and NaN bounds with RuntimeError" {
+	let src = "
+fn bad_float() { return clamp(1.5, 10.0, 0.0) }
+fn bad_int() { return clamp(5, 10, 0) }
+fn bad_nan(lo) { return clamp(1.5, lo, 10.0) }
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("clamp_mod", src)?
+	match try rt.call_fn("clamp_mod", "bad_float", []) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		_ => assert(false),
+	}
+	match try rt.call_fn("clamp_mod", "bad_int", []) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		_ => assert(false),
+	}
+	match try rt.call_fn("clamp_mod", "bad_nan", [scripting.ScriptValue.Float(std.f64.NAN)]) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		_ => assert(false),
+	}
+}
+
+test "regression S6-3 long unary chains and else-if chains do not overflow parser stack" {
+	let unary_buf = std.bytes.Bytes.with_capacity(200020u64)
+	unary_buf.push_str("let x = ")
+	for _ in 0u64..200000u64 {
+		unary_buf.push_byte(45u8) // '-'
+	}
+	unary_buf.push_str("1")
+	let unary_src = unary_buf.to_str()?
+	match try scripting.parse_module("unary_deep", unary_src) {
+		.Err(scripting.ScriptError.ParseError { .. }) => (),
+		_ => assert(false),
+	}
+
+	let elif_buf = std.bytes.Bytes.with_capacity(120000u64)
+	elif_buf.push_str("fn f() { if 0 { return 1 }")
+	for _ in 0u64..5000u64 {
+		elif_buf.push_str(" else if 0 { return 2 }")
+	}
+	elif_buf.push_str(" else { return 42 } }")
+	let elif_src = elif_buf.to_str()?
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("elif_chain", elif_src)?
+	assert(rt.call_fn("elif_chain", "f", [])? == scripting.ScriptValue.Int(42i64))
+
+	// Exact 60,000 else-if parse stress check (S6-3 repro)
+	let elif60_buf = std.bytes.Bytes.with_capacity(960000u64)
+	elif60_buf.push_str("fn g() { if 0 {}")
+	for _ in 0u64..60000u64 {
+		elif60_buf.push_str(" else if 0 {}")
+	}
+	elif60_buf.push_str(" }")
+	let elif60_src = elif60_buf.to_str()?
+	let parsed60 = scripting.parse_module("elif60", elif60_src)?
+	assert(parsed60.funcs.len() == 1u64)
+}
+
+test "regression S6-4 break and continue outside loops are rejected without depth underflow" {
+	match try scripting.parse_module("b1", "fn f() { break }") {
+		.Err(scripting.ScriptError.ParseError { .. }) => (),
+		_ => assert(false),
+	}
+	match try scripting.parse_module("b2", "fn f() { if true { continue } }") {
+		.Err(scripting.ScriptError.ParseError { .. }) => (),
+		_ => assert(false),
+	}
+	// Also verify VM directly does not underflow current_depth if a synthetic module contains bare Break
+	let synth = scripting.ScriptModule {
+		name: "synth_break",
+		source: "",
+		generation: 1u32,
+		exprs: [],
+		expr_spans: [],
+		stmts: [scripting.ScriptStmt.Break],
+		stmt_spans: [scripting.Span { line: 1u32, col: 1u32 }],
+		top_stmts: [],
+		funcs: [scripting.ScriptFunc { name: "f", params: [], body: [0u32], line: 1u32, col: 1u32 }],
+	}
+	let rt = scripting.ScriptRuntime.default()
+	rt.modules.insert("synth_break", move synth)
+	match try rt.call_fn("synth_break", "f", []) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		_ => assert(false),
+	}
+	assert(rt.vm.current_depth == 0u64 && rt.vm.eval_depth == 0u64)
+}
+
+test "regression S6-5 deep expressions and bracketed recursive calls hit DepthExceeded cleanly" {
+	// Repro A: 40,000 chained `+ 1`
+	let add_buf = std.bytes.Bytes.with_capacity(170000u64)
+	add_buf.push_str("fn f() { return 1")
+	for _ in 0u64..40000u64 {
+		add_buf.push_str("+1")
+	}
+	add_buf.push_str(" }")
+	let add_src = add_buf.to_str()?
+	let rt_a = scripting.ScriptRuntime.default()
+	rt_a.load_source("deep_add", add_src)?
+	match try rt_a.call_fn("deep_add", "f", []) {
+		.Err(scripting.ScriptError.DepthExceeded { .. }) => (),
+		_ => assert(false),
+	}
+
+	// Repro B: g(63) inside 100 nested list brackets
+	let br_buf = std.bytes.Bytes.with_capacity(512u64)
+	br_buf.push_str("fn g(n) { if n <= 0 { return 0 }; return ")
+	for _ in 0u64..100u64 { br_buf.push_byte(91u8) }
+	br_buf.push_str("g(n - 1)")
+	for _ in 0u64..100u64 { br_buf.push_byte(93u8) }
+	br_buf.push_str(" } fn f() { return g(63) }")
+	let br_src = br_buf.to_str()?
+	let rt_b = scripting.ScriptRuntime.default()
+	rt_b.load_source("deep_br", br_src)?
+	match try rt_b.call_fn("deep_br", "f", []) {
+		.Err(scripting.ScriptError.DepthExceeded { .. }) => (),
+		_ => assert(false),
+	}
+}
+
+test "regression S6-6 deeply nested ScriptValue hits nesting depth cap cleanly" {
+	let src = "
+fn f() {
+	let l = []
+	for i in 0..20000 {
+		l = [l]
+	}
+	return l
+}
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("nest_val", src)?
+	match try rt.call_fn("nest_val", "f", []) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		_ => assert(false),
+	}
+}
+
+test "regression S6-7 fuel and memory cap halt string doubling and large string comparison bombs" {
+	let doubling = "
+fn f() {
+	let s = \"0123456789abcdef\"
+	for i in 0..25 {
+		s = s + s
+	}
+	return len(s)
+}
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("dbl", doubling)?
+	match try rt.call_fn("dbl", "f", []) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => (),
+		.Err(scripting.ScriptError.FuelExhausted { .. }) => (),
+		_ => assert(false),
+	}
+	assert(rt.vm.memory_bytes_used <= rt.vm.max_memory_bytes)
+
+	// Large string comparisons charge fuel proportional to string length
+	let cmp_src = "
+fn cmp_loop(a, b) {
+	let hits = 0
+	for i in 0..1500 {
+		if a == b {
+			hits += 1
+		}
+	}
+	return hits
+}
+"
+	let rt2 = scripting.ScriptRuntime.default()
+	rt2.load_source("cmp_mod", cmp_src)?
+	let big_buf = std.bytes.Bytes.with_capacity(262144u64)
+	for _ in 0u64..262144u64 { big_buf.push_byte(65u8) }
+	let big = big_buf.to_str()?
+	match try rt2.call_fn("cmp_mod", "cmp_loop", [scripting.ScriptValue.Str(big.clone()), scripting.ScriptValue.Str(big)]) {
+		.Err(scripting.ScriptError.FuelExhausted { .. }) => (),
+		_ => assert(false),
+	}
+}
+
+test "regression S6-8 compound assignment evaluates index target expression only once" {
+	let src = "
+let calls = 0
+
+fn idx() {
+	calls += 1
+	return 0
+}
+
+fn run() {
+	let a = [10, 20]
+	a[idx()] += 5
+	return [a[0], calls]
+}
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("compound", src)?
+	let out = rt.call_fn("compound", "run", [])?
+	assert(out == scripting.ScriptValue.List([scripting.ScriptValue.Int(15i64), scripting.ScriptValue.Int(1i64)]))
+}
+
+test "regression S6-9 json_decode rejects deep nesting instead of returning null" {
+	let buf = std.bytes.Bytes.with_capacity(150u64)
+	for _ in 0u64..70u64 { buf.push_byte(91u8) }
+	buf.push_str("7")
+	for _ in 0u64..70u64 { buf.push_byte(93u8) }
+	let deep_json = buf.to_str()?
+	let rejected = match try scripting.json_to_value(deep_json) {
+		.Err(scripting.ScriptError.RuntimeError { .. }) => true,
+		_ => false,
+	}
+	assert(rejected)
+}
+
+test "regression S6-10 reload_source initializes new globals via full top-level statements" {
+	let v1 = "
+let counter = 1
+fn bump() { counter += 1; return counter }
+"
+	let v2 = "
+let counter = 99
+let table = {}
+table.hp = 10
+fn get_hp() { return table.hp }
+fn get_counter() { return counter }
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("rel", v1)?
+	assert(rt.call_fn("rel", "bump", [])? == scripting.ScriptValue.Int(2i64))
+	rt.reload_source("rel", v2)?
+	assert(rt.call_fn("rel", "get_hp", [])? == scripting.ScriptValue.Int(10i64))
+	assert(rt.call_fn("rel", "get_counter", [])? == scripting.ScriptValue.Int(2i64))
+}
+
+test "regression S6-11 integer and float modulo agree and top-level return is rejected" {
+	let src = "
+fn mod_int() { return -7 % 3 }
+fn mod_float() { return -7.0 % 3.0 }
+"
+	let rt = scripting.ScriptRuntime.default()
+	rt.load_source("mods", src)?
+	assert(rt.call_fn("mods", "mod_int", [])? == scripting.ScriptValue.Int(-1i64))
+	assert(rt.call_fn("mods", "mod_float", [])? == scripting.ScriptValue.Float(-1.0))
+
+	match try scripting.parse_module("top_ret", "return 1\nlet x = 2") {
+		.Err(scripting.ScriptError.ParseError { .. }) => (),
+		_ => assert(false),
+	}
+}
