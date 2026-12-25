@@ -13,6 +13,7 @@ priv struct CompiledSdfPrim {
 	pub op: u32
 	pub blend: f32
 	pub pos: spatial.Vec3
+	pub rot: spatial.Quat
 	pub inv_rot: spatial.Quat
 	pub radii: spatial.Vec3
 	pub radius: f32
@@ -25,8 +26,17 @@ priv struct CompiledSdfPrim {
 	pub mat_slot: u32
 	pub raw_min: spatial.Vec3
 	pub raw_max: spatial.Vec3
-	pub world_min: spatial.Vec3
-	pub world_max: spatial.Vec3
+	pub lb_scale: f32
+	pub lb_eps: f32
+}
+
+@derive(Copy)
+priv struct PrimLevelBox {
+	pub has_mirror: bool
+	pub min0: spatial.Vec3
+	pub max0: spatial.Vec3
+	pub min1: spatial.Vec3
+	pub max1: spatial.Vec3
 }
 
 @derive(Copy)
@@ -46,10 +56,6 @@ priv fn sdf_deg_to_rad(deg: f32) -> f32 {
 
 priv fn sdf_quat_from_deg(rot_deg: spatial.Vec3) -> spatial.Quat {
 	spatial.Quat.from_euler(sdf_deg_to_rad(rot_deg.y), sdf_deg_to_rad(rot_deg.x), sdf_deg_to_rad(rot_deg.z))
-}
-
-priv fn sign_f32(x: f32) -> f32 {
-	if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 }
 }
 
 priv fn parse_sdf_shape(s: str) -> Option<u32> {
@@ -222,12 +228,13 @@ priv fn compile_sdf_prims(prims: Vec<modeler.SdfPrim>, unit_scale: f32) -> Vec<C
 		}
 
 		let (rmin, rmax) = xform_local_box(lmin, lmax, pos, rot)
-		let wmin = rmin
-		let wmax = rmax
-		if pr.mirror_x {
-			let mx = std.f32.max(std.f32.abs(rmin.x), std.f32.abs(rmax.x))
-			wmin.x = -mx
-			wmax.x = mx
+		let lb_scale = 1.0f32
+		let lb_eps = 0.0f32
+		if shape == 1u32 {
+			let rmin_axis = std.f32.min(radii.x, std.f32.min(radii.y, radii.z))
+			let rmax_axis = std.f32.max(radii.x, std.f32.max(radii.y, radii.z))
+			lb_scale = 0.999f32 * (rmin_axis / std.f32.max(rmax_axis, 0.0001f32))
+			lb_eps = 1.0e-5f32 * rmax_axis
 		}
 
 		out.push(CompiledSdfPrim {
@@ -235,6 +242,7 @@ priv fn compile_sdf_prims(prims: Vec<modeler.SdfPrim>, unit_scale: f32) -> Vec<C
 			op: op,
 			blend: blend,
 			pos: pos,
+			rot: rot,
 			inv_rot: inv_rot,
 			radii: radii,
 			radius: radius,
@@ -247,114 +255,176 @@ priv fn compile_sdf_prims(prims: Vec<modeler.SdfPrim>, unit_scale: f32) -> Vec<C
 			mat_slot: 0u32,
 			raw_min: rmin,
 			raw_max: rmax,
-			world_min: wmin,
-			world_max: wmax,
+			lb_scale: lb_scale,
+			lb_eps: lb_eps,
 		})
 	}
 	out
 }
 
+/// Exact analytical half-extents of `{ p : sd_ellipsoid(p, radii) <= level }` along local axes.
+priv fn ellipsoid_level_extents(radii: spatial.Vec3, level: f64) -> spatial.Vec3 {
+	if level <= 0.0 {
+		return radii
+	}
+	let rx = radii.x.to_f64()
+	let ry = radii.y.to_f64()
+	let rz = radii.z.to_f64()
+	let rmin = std.f64.min(rx, std.f64.min(ry, rz))
+	let c = level / rmin
+	let t_star = (2.0 * c) / (1.0 + std.f64.sqrt(1.0 + 8.0 * c * c))
+	let scale_num = (1.0 + c * t_star) * std.f64.sqrt(std.f64.max(1.0 - t_star * t_star, 0.0))
+	let ex = if t_star <= rmin / rx {
+		rx + level
+	} else {
+		let g = rmin / rx
+		rx * scale_num / std.f64.sqrt(1.0 - g * g)
+	}
+	let ey = if t_star <= rmin / ry {
+		ry + level
+	} else {
+		let g = rmin / ry
+		ry * scale_num / std.f64.sqrt(1.0 - g * g)
+	}
+	let ez = if t_star <= rmin / rz {
+		rz + level
+	} else {
+		let g = rmin / rz
+		rz * scale_num / std.f64.sqrt(1.0 - g * g)
+	}
+	spatial.Vec3.new(ex.to_f32(), ey.to_f32(), ez.to_f32())
+}
+
+priv fn prim_level_boxes(pr: CompiledSdfPrim, level: f64) -> PrimLevelBox {
+	let (rmin, rmax) = if pr.shape == 1u32 {
+		let ext = ellipsoid_level_extents(pr.radii, level)
+		xform_local_box(spatial.Vec3.new(-ext.x, -ext.y, -ext.z), ext, pr.pos, pr.rot)
+	} else {
+		let pad = std.f64.max(level, 0.0).to_f32()
+		(
+			spatial.Vec3.new(pr.raw_min.x - pad, pr.raw_min.y - pad, pr.raw_min.z - pad),
+			spatial.Vec3.new(pr.raw_max.x + pad, pr.raw_max.y + pad, pr.raw_max.z + pad),
+		)
+	}
+	if pr.mirror_x {
+		PrimLevelBox {
+			has_mirror: true,
+			min0: rmin,
+			max0: rmax,
+			min1: spatial.Vec3.new(-rmax.x, rmin.y, rmin.z),
+			max1: spatial.Vec3.new(-rmin.x, rmax.y, rmax.z),
+		}
+	} else {
+		PrimLevelBox { has_mirror: false, min0: rmin, max0: rmax, min1: rmin, max1: rmax }
+	}
+}
+
+priv fn expand_bounds_box(mut bmin: spatial.Vec3, mut bmax: spatial.Vec3, pmin: spatial.Vec3, pmax: spatial.Vec3) {
+	if pmin.x < bmin.x { bmin.x = pmin.x }
+	if pmin.y < bmin.y { bmin.y = pmin.y }
+	if pmin.z < bmin.z { bmin.z = pmin.z }
+	if pmax.x > bmax.x { bmax.x = pmax.x }
+	if pmax.y > bmax.y { bmax.y = pmax.y }
+	if pmax.z > bmax.z { bmax.z = pmax.z }
+}
+
+priv fn expand_bounds_level_box(mut bmin: spatial.Vec3, mut bmax: spatial.Vec3, lb: PrimLevelBox) {
+	expand_bounds_box(mut bmin, mut bmax, lb.min0, lb.max0)
+	if lb.has_mirror {
+		expand_bounds_box(mut bmin, mut bmax, lb.min1, lb.max1)
+	}
+}
+
+priv fn level_box_overlaps(lb: PrimLevelBox, x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> bool {
+	if x1 >= lb.min0.x && x0 <= lb.max0.x
+		&& y1 >= lb.min0.y && y0 <= lb.max0.y
+		&& z1 >= lb.min0.z && z0 <= lb.max0.z
+	{
+		return true
+	}
+	lb.has_mirror
+		&& x1 >= lb.min1.x && x0 <= lb.max1.x
+		&& y1 >= lb.min1.y && y0 <= lb.max1.y
+		&& z1 >= lb.min1.z && z0 <= lb.max1.z
+}
+
+priv fn safe_level_margin(level: f64) -> f64 {
+	if level > 0.0 { level * 1.0001 + 1.0e-5 } else { 0.0 }
+}
+
+/// Exact upper bound on how much a sequence of polynomial smooth unions can lower `min_t d_t`.
+priv fn compute_smooth_union_delta(compiled: Vec<CompiledSdfPrim>) -> f64 {
+	let seen_first = false
+	let delta = 0.0
+	for i in 0u64..compiled.len() {
+		let pr = compiled[i]
+		if pr.op != 0u32 {
+			continue
+		}
+		if !seen_first {
+			seen_first = true
+			continue
+		}
+		let k = pr.blend.to_f64()
+		if k > 0.000001 && delta < k {
+			let h = (k - delta) / k
+			delta = delta + h * h * k * 0.25
+		}
+	}
+	safe_level_margin(delta)
+}
+
 priv fn compute_sdf_grid(compiled: Vec<CompiledSdfPrim>, voxel_req_m: f32) -> SdfGridInfo {
 	let zero_v = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	let delta = compute_smooth_union_delta(compiled)
 	let has_union = false
-	let has_ellipsoid = false
-	let raw_min = zero_v
-	let raw_max = zero_v
+	let delta_min = zero_v
+	let delta_max = zero_v
 	let cap_min = zero_v
 	let cap_max = zero_v
-	let total_quarter_blend = 0.0f32
-	let max_union_blend = 0.0f32
 
 	for i in 0u64..compiled.len() {
 		let p = compiled[i]
-		if p.shape == 1u32 && p.op != 3u32 {
-			has_ellipsoid = true
-		}
 		if p.op != 0u32 {
 			continue
 		}
+		let dbox = prim_level_boxes(p, delta)
+		let cap_level = if !has_union || p.blend <= 0.000001f32 { 0.0 } else { safe_level_margin(p.blend.to_f64()) }
+		let cbox = prim_level_boxes(p, cap_level)
 		if !has_union {
-			raw_min = p.world_min
-			raw_max = p.world_max
-			cap_min = p.world_min
-			cap_max = p.world_max
+			delta_min = dbox.min0
+			delta_max = dbox.max0
+			if dbox.has_mirror {
+				expand_bounds_box(mut delta_min, mut delta_max, dbox.min1, dbox.max1)
+			}
+			cap_min = cbox.min0
+			cap_max = cbox.max0
+			if cbox.has_mirror {
+				expand_bounds_box(mut cap_min, mut cap_max, cbox.min1, cbox.max1)
+			}
 			has_union = true
 		} else {
-			if p.world_min.x < raw_min.x { raw_min.x = p.world_min.x }
-			if p.world_min.y < raw_min.y { raw_min.y = p.world_min.y }
-			if p.world_min.z < raw_min.z { raw_min.z = p.world_min.z }
-			if p.world_max.x > raw_max.x { raw_max.x = p.world_max.x }
-			if p.world_max.y > raw_max.y { raw_max.y = p.world_max.y }
-			if p.world_max.z > raw_max.z { raw_max.z = p.world_max.z }
-			total_quarter_blend = total_quarter_blend + p.blend * 0.25f32
-			if p.blend > max_union_blend { max_union_blend = p.blend }
-			let pad = p.blend
-			if p.world_min.x - pad < cap_min.x { cap_min.x = p.world_min.x - pad }
-			if p.world_min.y - pad < cap_min.y { cap_min.y = p.world_min.y - pad }
-			if p.world_min.z - pad < cap_min.z { cap_min.z = p.world_min.z - pad }
-			if p.world_max.x + pad > cap_max.x { cap_max.x = p.world_max.x + pad }
-			if p.world_max.y + pad > cap_max.y { cap_max.y = p.world_max.y + pad }
-			if p.world_max.z + pad > cap_max.z { cap_max.z = p.world_max.z + pad }
+			expand_bounds_level_box(mut delta_min, mut delta_max, dbox)
+			expand_bounds_level_box(mut cap_min, mut cap_max, cbox)
 		}
 	}
 	if !has_union {
 		return SdfGridInfo { origin: zero_v, voxel: 0.01f32, nx: 0u64, ny: 0u64, nz: 0u64, clamped: false, valid: false }
 	}
 	let gmin = spatial.Vec3.new(
-		std.f32.max(raw_min.x - total_quarter_blend, cap_min.x),
-		std.f32.max(raw_min.y - total_quarter_blend, cap_min.y),
-		std.f32.max(raw_min.z - total_quarter_blend, cap_min.z),
+		std.f32.max(delta_min.x, cap_min.x),
+		std.f32.max(delta_min.y, cap_min.y),
+		std.f32.max(delta_min.z, cap_min.z),
 	)
 	let gmax = spatial.Vec3.new(
-		std.f32.min(raw_max.x + total_quarter_blend, cap_max.x),
-		std.f32.min(raw_max.y + total_quarter_blend, cap_max.y),
-		std.f32.min(raw_max.z + total_quarter_blend, cap_max.z),
+		std.f32.min(delta_max.x, cap_max.x),
+		std.f32.min(delta_max.y, cap_max.y),
+		std.f32.min(delta_max.z, cap_max.z),
 	)
 	if !std.f32.is_finite(gmin.x) || !std.f32.is_finite(gmin.y) || !std.f32.is_finite(gmin.z)
 		|| !std.f32.is_finite(gmax.x) || !std.f32.is_finite(gmax.y) || !std.f32.is_finite(gmax.z)
 	{
 		return SdfGridInfo { origin: zero_v, voxel: 0.01f32, nx: 0u64, ny: 0u64, nz: 0u64, clamped: false, valid: false }
-	}
-	if has_ellipsoid && total_quarter_blend > 0.0f32
-		&& std.f32.abs(gmin.x) < 1.0e14f32 && std.f32.abs(gmax.x) < 1.0e14f32
-		&& std.f32.abs(gmin.y) < 1.0e14f32 && std.f32.abs(gmax.y) < 1.0e14f32
-		&& std.f32.abs(gmin.z) < 1.0e14f32 && std.f32.abs(gmax.z) < 1.0e14f32
-	{
-		let step = std.f32.max(max_union_blend * 0.25f32, 0.001f32)
-		for _ in 0u64..16u64 {
-			let sx = gmax.x - gmin.x
-			let sy = gmax.y - gmin.y
-			let sz = gmax.z - gmin.z
-			let grow_nx = false; let grow_px = false
-			let grow_ny = false; let grow_py = false
-			let grow_nz = false; let grow_pz = false
-			for iu in 0u64..9u64 {
-				let u = iu.to_f32() / 8.0f32
-				for iv in 0u64..9u64 {
-					let v = iv.to_f32() / 8.0f32
-					if !grow_nx && eval_sdf(compiled, spatial.Vec3.new(gmin.x, gmin.y + sy * u, gmin.z + sz * v)) <= 0.0f32 { grow_nx = true }
-					if !grow_px && eval_sdf(compiled, spatial.Vec3.new(gmax.x, gmin.y + sy * u, gmin.z + sz * v)) <= 0.0f32 { grow_px = true }
-					if !grow_ny && eval_sdf(compiled, spatial.Vec3.new(gmin.x + sx * u, gmin.y, gmin.z + sz * v)) <= 0.0f32 { grow_ny = true }
-					if !grow_py && eval_sdf(compiled, spatial.Vec3.new(gmin.x + sx * u, gmax.y, gmin.z + sz * v)) <= 0.0f32 { grow_py = true }
-					if !grow_nz && eval_sdf(compiled, spatial.Vec3.new(gmin.x + sx * u, gmin.y + sy * v, gmin.z)) <= 0.0f32 { grow_nz = true }
-					if !grow_pz && eval_sdf(compiled, spatial.Vec3.new(gmin.x + sx * u, gmin.y + sy * v, gmax.z)) <= 0.0f32 { grow_pz = true }
-				}
-			}
-			let grew = grow_nx || grow_px || grow_ny || grow_py || grow_nz || grow_pz
-			if !grew { break }
-			if grow_nx { gmin.x = gmin.x - step }
-			if grow_px { gmax.x = gmax.x + step }
-			if grow_ny { gmin.y = gmin.y - step }
-			if grow_py { gmax.y = gmax.y + step }
-			if grow_nz { gmin.z = gmin.z - step }
-			if grow_pz { gmax.z = gmax.z + step }
-			step = step * 1.5f32
-		}
-		if !std.f32.is_finite(gmin.x) || !std.f32.is_finite(gmin.y) || !std.f32.is_finite(gmin.z)
-			|| !std.f32.is_finite(gmax.x) || !std.f32.is_finite(gmax.y) || !std.f32.is_finite(gmax.z)
-		{
-			return SdfGridInfo { origin: zero_v, voxel: 0.01f32, nx: 0u64, ny: 0u64, nz: 0u64, clamped: false, valid: false }
-		}
 	}
 
 	let max_abs_coord = std.f64.max(
@@ -429,31 +499,28 @@ priv fn pt_to_box_dist(p: spatial.Vec3, bmin: spatial.Vec3, bmax: spatial.Vec3) 
 priv fn sd_round_cone(p: spatial.Vec3, a: spatial.Vec3, b: spatial.Vec3, r1: f32, r2: f32) -> f32 {
 	let ba = b.sub(a)
 	let l2 = ba.dot(ba)
-	if l2 <= 0.00000001f32 {
-		return p.sub(a).len() - std.f32.max(r1, r2)
-	}
 	let rr = r1 - r2
-	let a2 = l2 - rr * rr
-	if a2 <= 0.00000001f32 * l2 {
+	if l2 <= 1.0e-24f32 || rr * rr >= l2 * (1.0f32 - 1.0e-7f32) {
 		let d1 = p.sub(a).len() - r1
 		let d2 = p.sub(b).len() - r2
 		return std.f32.min(d1, d2)
 	}
-	let il2 = 1.0f32 / l2
+	let l = std.f32.sqrt(l2)
+	let inv_l = 1.0f32 / l
+	let u = ba.scale(inv_l)
+	let sin_t = rr * inv_l
+	let cos_t = std.f32.sqrt(std.f32.max(1.0f32 - sin_t * sin_t, 0.0f32))
 	let pa = p.sub(a)
-	let y = pa.dot(ba)
-	let z = y - l2
-	let x2 = pa.scale(l2).sub(ba.scale(y)).len_sq()
-	let y2 = y * y * l2
-	let z2 = z * z * l2
-	let k = sign_f32(rr) * rr * rr * x2
-	if sign_f32(z) * a2 * z2 > k {
-		return std.f32.sqrt(std.f32.max(x2 + z2, 0.0f32)) * il2 - r2
+	let y = pa.dot(u)
+	let z = y - l
+	let r = pa.sub(u.scale(y)).len()
+	if z * cos_t > r * sin_t {
+		return p.sub(b).len() - r2
 	}
-	if sign_f32(y) * a2 * y2 < k {
-		return std.f32.sqrt(std.f32.max(x2 + y2, 0.0f32)) * il2 - r1
+	if y * cos_t < r * sin_t {
+		return p.sub(a).len() - r1
 	}
-	(std.f32.sqrt(std.f32.max(x2 * a2 * il2, 0.0f32)) + y * rr) * il2 - r1
+	r * cos_t + y * sin_t - r1
 }
 
 priv fn eval_prim_local(pr: CompiledSdfPrim, p: spatial.Vec3) -> f32 {
@@ -474,7 +541,7 @@ priv fn eval_prim_local(pr: CompiledSdfPrim, p: spatial.Vec3) -> f32 {
 		let pa = p.sub(pr.a)
 		let ba = pr.b.sub(pr.a)
 		let denom = ba.dot(ba)
-		let h = if denom > 0.00000001f32 { std.f32.clamp(pa.dot(ba) / denom, 0.0f32, 1.0f32) } else { 0.0f32 }
+		let h = if denom > 1.0e-24f32 { std.f32.clamp(pa.dot(ba) / denom, 0.0f32, 1.0f32) } else { 0.0f32 }
 		pa.sub(ba.scale(h)).len() - pr.radius
 	} else if pr.shape == 3u32 {
 		sd_round_cone(p, pr.a, pr.b, pr.radius, pr.radius_b)
@@ -527,6 +594,17 @@ priv fn prim_box_dist(pr: CompiledSdfPrim, p: spatial.Vec3) -> f32 {
 	std.f32.min(b1, b2)
 }
 
+/// Conservative lower bound on `eval_prim_world(pr, p)` for positive distances.
+/// For ellipsoids, `sd_ellipsoid(p, r) >= (r_min / r_max) * dist(p, AABB)`.
+priv fn prim_lower_bound(pr: CompiledSdfPrim, p: spatial.Vec3) -> f32 {
+	let bdist = prim_box_dist(pr, p)
+	if pr.shape == 1u32 {
+		std.f32.max(bdist - pr.lb_eps, 0.0f32) * pr.lb_scale
+	} else {
+		bdist
+	}
+}
+
 priv fn eval_prim_world(pr: CompiledSdfPrim, p: spatial.Vec3) -> f32 {
 	let d1 = eval_prim_local(pr, pr.inv_rot.rotate_vec3(p.sub(pr.pos)))
 	if !pr.mirror_x {
@@ -568,7 +646,7 @@ priv fn eval_sdf(compiled: Vec<CompiledSdfPrim>, p: spatial.Vec3) -> f32 {
 			continue
 		}
 		if pr.op != 2u32 {
-			let bdist = prim_box_dist(pr, p)
+			let bdist = prim_lower_bound(pr, p)
 			if bdist > std.f32.abs(d) + pr.blend {
 				continue
 			}
@@ -603,7 +681,7 @@ priv fn label_sdf_vertex(compiled: Vec<CompiledSdfPrim>, p: spatial.Vec3, vox: f
 		if pr.op != 0u32 {
 			continue
 		}
-		let bdist = prim_box_dist(pr, p)
+		let bdist = prim_lower_bound(pr, p)
 		if bdist > std.f32.max(best_union_d, 0.0f32) {
 			continue
 		}
@@ -620,7 +698,7 @@ priv fn label_sdf_vertex(compiled: Vec<CompiledSdfPrim>, p: spatial.Vec3, vox: f
 		if pr.op != 1u32 || pr.mat_slot == 0u32 {
 			continue
 		}
-		if prim_box_dist(pr, p) > sub_band {
+		if prim_lower_bound(pr, p) > sub_band {
 			continue
 		}
 		let di = eval_prim_world(pr, p)
@@ -951,16 +1029,29 @@ pub fn modeler.gen_sdf(prims: Vec<modeler.SdfPrim>, voxel_req: f32, unit_scale: 
 	let inv_2h = 1.0f32 / (2.0f32 * grad_h)
 	let max_proj = 0.75f32 * vox
 
-	// Ellipsoid's approximate SDF is not 1-Lipschitz inside thin axes, so disable Lipschitz block skipping
-	// when any ellipsoid primitive is present and cull blocks only by conservative padded AABB overlap.
-	let has_ellipsoid = false
-	let max_union_blend = 0.0f32
-	for pi in 0u64..compiled.len() {
+	// Ellipsoid's approximate SDF is not 1-Lipschitz, so disable Lipschitz block skipping
+	// when any ellipsoid primitive is present and cull blocks using exact analytical level-set boxes.
+	let has_ellipsoid = for pi in 0u64..compiled.len() {
 		if compiled[pi].shape == 1u32 && compiled[pi].op != 3u32 {
-			has_ellipsoid = true
+			break true
 		}
-		if compiled[pi].op == 0u32 && compiled[pi].blend > max_union_blend {
-			max_union_blend = compiled[pi].blend
+	} else {
+		false
+	}
+	let delta_boxes: Vec<PrimLevelBox> = []
+	let cap_boxes: Vec<PrimLevelBox> = []
+	if has_ellipsoid {
+		let delta = compute_smooth_union_delta(compiled)
+		let first_union = true
+		for pi in 0u64..compiled.len() {
+			let pr = compiled[pi]
+			if pr.op != 0u32 {
+				continue
+			}
+			delta_boxes.push(prim_level_boxes(pr, delta))
+			let cap_level = if first_union || pr.blend <= 0.000001f32 { 0.0 } else { safe_level_margin(pr.blend.to_f64()) }
+			cap_boxes.push(prim_level_boxes(pr, cap_level))
+			first_union = false
 		}
 	}
 
@@ -992,28 +1083,25 @@ pub fn modeler.gen_sdf(prims: Vec<modeler.SdfPrim>, voxel_req: f32, unit_scale: 
 					let b_x1 = b_x0 + b_dx
 					let b_y1 = b_y0 + b_dy
 					let b_z1 = b_z0 + b_dz
-					let touches_any = for pi in 0u64..compiled.len() {
-						let pr = compiled[pi]
-						if pr.op != 0u32 {
-							continue
-						}
-						let pad = if pr.shape == 1u32 {
-							let rmin = std.f32.min(pr.radii.x, std.f32.min(pr.radii.y, pr.radii.z))
-							let rmax = std.f32.max(pr.radii.x, std.f32.max(pr.radii.y, pr.radii.z))
-							max_union_blend * (rmax / std.f32.max(rmin, 0.0001f32)) + 2.0f32 * vox
-						} else {
-							max_union_blend + 2.0f32 * vox
-						}
-						if b_x1 >= pr.world_min.x - pad && b_x0 <= pr.world_max.x + pad
-							&& b_y1 >= pr.world_min.y - pad && b_y0 <= pr.world_max.y + pad
-							&& b_z1 >= pr.world_min.z - pad && b_z0 <= pr.world_max.z + pad
-						{
+					let touches_delta = for bi in 0u64..delta_boxes.len() {
+						if level_box_overlaps(delta_boxes[bi], b_x0, b_y0, b_z0, b_x1, b_y1, b_z1) {
 							break true
 						}
 					} else {
 						false
 					}
-					!touches_any
+					let touches_cap = if touches_delta {
+						for bi in 0u64..cap_boxes.len() {
+							if level_box_overlaps(cap_boxes[bi], b_x0, b_y0, b_z0, b_x1, b_y1, b_z1) {
+								break true
+							}
+						} else {
+							false
+						}
+					} else {
+						false
+					}
+					!(touches_delta && touches_cap)
 				} else {
 					let half_diag = 0.5f32 * std.f32.sqrt(b_dx * b_dx + b_dy * b_dy + b_dz * b_dz)
 					let center = spatial.Vec3.new(b_x0 + b_dx * 0.5f32, b_y0 + b_dy * 0.5f32, b_z0 + b_dz * 0.5f32)
