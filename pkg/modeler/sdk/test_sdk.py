@@ -57,7 +57,7 @@ def kestrel():
         walk.plant(f"Boot.{side}", window=(start, start + 0.42), ik_tip=f"Ankle.{side}",
                    heel_socket="heel", toe_socket="toe")
     wave = m.clip("wave", duration=1.6, loop=False)
-    wave.key(0, pose="rest").key(0.6, {"Elbow.L": -40}, pose="raised").key(1.6, pose="rest", ease="ease")
+    wave.key(0, pose="rest").key(0.6, {"Elbow.L": -40}, pose="raised", ease="ease").key(1.6, pose="rest")
     m.clip("idle", duration=3).oscillate("Elbow.L", 5)
     m.allow_hidden("Shaft").sweep_config(pose_samples=8, slide_tol_mm=1.5)
     return m
@@ -196,11 +196,12 @@ class AuthoringTests(unittest.TestCase):
                     m._poses = []
                     m.pose("tilt", {"Hip": tuple(turn)})
                     with self.subTest(bone=bone, side=side, angle=angle):
+                        res = m.validate()
                         if allowed:
-                            self.assertTrue(m.validate()["ok"])
+                            self.assertTrue(res["ok"], res)
                         else:
-                            with self.assertRaisesRegex(RuntimeError, "pose_limits"):
-                                m.validate()
+                            self.assertFalse(res["ok"])
+                            self.assertTrue(any("pose_limits" in e for e in res["errors"]), res)
         for bad in ({"+x": 40, "-x": 5}, {"+x": 4, "-x": 4, "+y": 4, "-y": 4}, {"+x": 40, "-x": -5, "+z": 6, "-z": 3}):
             with self.assertRaises(ValueError):
                 m.joint("Bad", kind="ball", swing_deg=bad)
@@ -216,12 +217,14 @@ class AuthoringTests(unittest.TestCase):
         clip = m.clip("step", 1, fps=30)
         clip.key(0, {"Thigh": (-20, 0, 0), "Shin": 35, "Foot": -15})
         clip.key(0.5, {"Thigh": (15, 0, 0), "Shin": 20})
-        with self.assertRaisesRegex(RuntimeError, "Thigh leaves its limits in 2 keys"):
-            m.validate()
+        res = m.validate()
+        self.assertFalse(res["ok"])
+        self.assertTrue(any("Thigh leaves its limits in 2 keys" in e for e in res["errors"]), res)
         used = m.fit_limits(margin_deg=3)
         self.assertTrue(m.validate()["ok"])
         self.assertEqual(set(used), {"Thigh", "Shin", "Foot"})
         joint = lambda name: m.node(name)._data["joint"]
+        self.assertEqual(joint("Shin")["min_deg"], 0.0)
         self.assertGreaterEqual(joint("Shin")["max_deg"], 38)
         self.assertLess(joint("Shin")["max_deg"], 48)
         self.assertEqual((joint("Tail")["min_deg"], joint("Tail")["max_deg"]), (-7, 7))
@@ -365,21 +368,44 @@ class AuthoringTests(unittest.TestCase):
         m = sdk.Model()
         clip = m.clip("idle", duration=4)
         clip.oscillate("A", 10, phase=0.25, cycles=2, chain=["B", "C"], lag=0.5)
+        clip.oscillate("A", {"deg": 4, "offset": (0, 2, 0)}, cycles=1.5, bias=1.5, window=(0.5, 3.5))
         clip.ik("C/end", [(0.8, (1, 2, 3))], kind="fabrik", chain=3, weight=0.6)
         data = m.to_dict()["clips"][0]
-        self.assertEqual([key["t"] for key in data["keys"]], [i / 2 for i in range(9)])
-        for i in range(3):
-            self.assertEqual(data["keys"][i]["ease"], "spline")
-            self.assertAlmostEqual(data["keys"][i]["joints"][i]["deg"], 10)
-        self.assertEqual(data["keys"][0]["joints"], data["keys"][-1]["joints"])
+        self.assertEqual(data["keys"], [])
+        self.assertEqual(len(data["oscillations"]), 4)
+        self.assertEqual([o["joint"] for o in data["oscillations"][:3]], ["A", "B", "C"])
+        self.assertAlmostEqual(data["oscillations"][0]["phase"], 0.25)
+        self.assertAlmostEqual(data["oscillations"][1]["phase"], 0.0)
+        self.assertAlmostEqual(data["oscillations"][2]["phase"], -0.25)
+        self.assertEqual(data["oscillations"][3], {
+            "joint": "A", "cycles": 1.5, "phase": 0.0, "deg": 4.0,
+            "offset": {"x": 0.0, "y": 2.0, "z": 0.0}, "bias_deg": 1.5,
+            "window": {"from": 0.5, "to": 3.5},
+        })
         self.assertEqual(data["ik"][0], {
-            "kind": "fabrik", "chain": 3, "weight": 0.6, "tip": "C/end", "pole": {"x": 0, "y": 0, "z": 1},
-            "targets": [{"t": 0.8, "pos": {"x": 1, "y": 2, "z": 3}}]})
-        clip.ik("C", [(0, (1, 2, 3), (15, 0, 0))])
-        self.assertEqual(m.to_dict()["clips"][0]["ik"][1]["targets"], [
-            {"t": 0, "pos": {"x": 1, "y": 2, "z": 3}, "rot_deg": {"x": 15, "y": 0, "z": 0}}])
+            "kind": "fabrik", "chain": 3, "weight": 0.6, "tip": "C/end",
+            "targets": [{"t": 0.8, "pos": {"x": 1.0, "y": 2.0, "z": 3.0}}],
+        })
         with self.assertRaises(ValueError):
-            clip.baked_frame(0, {})
+            clip.ik("C/end", [(0, (1, 2, 3))], kind="fabrik")
+        clip.ik("C", [
+            (0, (1, 2, 3), (15, 0, 0), (0, 1, 0)),
+            (1, "Hand.R/grip"),
+        ], windows=[(0.0, 1.0)], ramp_s=0.1)
+        ik1 = m.to_dict()["clips"][0]["ik"][1]
+        self.assertEqual(ik1["chain"], 2)
+        self.assertNotIn("pole", ik1)
+        self.assertEqual(ik1["windows"], [{"from": 0.0, "to": 1.0}])
+        self.assertEqual(ik1["ramp_s"], 0.1)
+        self.assertEqual(ik1["targets"], [
+            {"t": 0.0, "pos": {"x": 1.0, "y": 2.0, "z": 3.0},
+             "rot_deg": {"x": 15.0, "y": 0.0, "z": 0.0}, "pole": {"x": 0.0, "y": 1.0, "z": 0.0}},
+            {"t": 1.0, "target_node": "Hand.R/grip"},
+        ])
+        clip.ik("Head", [(0, "LookTarget")], kind="aim")
+        self.assertEqual(m.to_dict()["clips"][0]["ik"][2]["chain"], 1)
+        clip.baked_frame(0, {}, pose="rest")
+        self.assertEqual(data["baked_frames"][0]["pose"], "rest")
 
     def test_free_joint_and_baked_frames(self):
         m = sdk.Model()
@@ -466,6 +492,14 @@ class FieldAndPaintTests(unittest.TestCase):
 
     def test_plate_follows_the_surface_on_every_side(self):
         surface = lambda p: np.linalg.norm(p, axis=1) - 60
+        expected_uv = {
+            "x": (2, -5.0, 1, 2.0),
+            "-x": (2, -5.0, 1, 2.0),
+            "y": (0, 5.0, 2, -2.0),
+            "-y": (0, 5.0, 2, -2.0),
+            "z": (0, 5.0, 1, 2.0),
+            "-z": (0, 5.0, 1, 2.0),
+        }
         for frame in (None, (3, 5)):
             for axis in ("x", "y", "z", "-x", "-y", "-z"):
                 with self.subTest(axis=axis, frame=frame):
@@ -476,6 +510,9 @@ class FieldAndPaintTests(unittest.TestCase):
                     points = np.array([[p[k] for k in "xyz"] for p in geometry["positions"]])
                     self.assertAlmostEqual(surface(points).max(), 3, places=3)
                     self.assertAlmostEqual(surface(points).min(), -4, places=3)
+                    u_idx, u_exp, v_idx, v_exp = expected_uv[axis]
+                    self.assertAlmostEqual(float(points[:, u_idx].min() + points[:, u_idx].max()) / 2.0, u_exp, places=1)
+                    self.assertAlmostEqual(float(points[:, v_idx].min() + points[:, v_idx].max()) / 2.0, v_exp, places=1)
                     k = "xyz".index(axis[-1])
                     self.assertGreater((points[:, k] * (-1 if axis[0] == "-" else 1)).min(), 40)
                     faces = [[f for f in geometry["faces"] if len(f) == n] for n in (4, 3)]
@@ -958,6 +995,335 @@ class CommandTests(unittest.TestCase):
             m.hose("H2", "Root/a", "Root/c", 4, "mat", start_tangent=(0, 0, 0), end_tangent=(0, 1, 0))
         with self.assertRaisesRegex(ValueError, "Root/c"):
             m.hose("H3", "Root/a", "Root/c", 4, "mat", start_tangent=(0, 1, 0), end_tangent=(0, 0, 0))
+
+
+class GauntletFixTests(unittest.TestCase):
+    def test_plant_and_ik_schema_options(self):
+        m = sdk.Model("PlantIk")
+        steel = m.material("steel")
+        root = m.joint("Root", (0, 500, 0), kind="free")
+        hip = root.joint("Hip.L", (80, 0, 0), limits_deg=(-90, 90))
+        knee = hip.joint("Knee.L", (0, -200, 0), limits_deg=(0, 120))
+        ankle = knee.joint("Ankle.L", (0, -200, 0), limits_deg=(-45, 45))
+        ankle.box("Foot.L", (0, -50, 0), (80, 100, 140), steel).socket("ground", (0, -50, 0))
+        root.group("Hand.R", (-100, 100, 50)).socket("grip")
+        m.rig(root="Root")
+        clip = m.clip("step", duration=1.0, fps=30)
+        clip.key(0.0, {"Hip.L": -10, "Knee.L": 20}).key(1.0, {"Hip.L": 0, "Knee.L": 0})
+        clip.plant("Foot.L", window=(0.0, 0.5), ik_tip="Ankle.L",
+                   pole=(0, 0, 1), lock_yaw=False, ramp_frames=3.0)
+        clip.ik("Ankle.L", [
+            {"t": 0.0, "target_node": "Hand.R/grip", "rot_deg": (0, 0, 0), "pole": (0, 0, 1)},
+            (0.5, (80, 100, 20), (0, 0, 0), (0, 0, 1)),
+        ], windows=[(0.0, 0.5)], ramp_s=0.05)
+        doc = json.loads(m.to_json())
+        contact = doc["clips"][0]["contacts"][0]
+        self.assertEqual(contact["pole"], {"x": 0.0, "y": 0.0, "z": 1.0})
+        self.assertIs(contact["lock_yaw"], False)
+        self.assertEqual(contact["ramp_frames"], 3.0)
+        ik_spec = doc["clips"][0]["ik"][0]
+        self.assertEqual(ik_spec["windows"], [{"from": 0.0, "to": 0.5}])
+        self.assertEqual(ik_spec["ramp_s"], 0.05)
+        self.assertEqual(ik_spec["targets"][0]["target_node"], "Hand.R/grip")
+        self.assertNotIn("pos", ik_spec["targets"][0])
+        self.assertEqual(ik_spec["targets"][0]["pole"], {"x": 0.0, "y": 0.0, "z": 1.0})
+        # Phase 0 document.blood accepts the full updated ContactSpec / IkSpec schema.
+        res = m.validate(bin_path=BINARY)
+        self.assertTrue(res["ok"], res)
+
+    def test_lathe_polygon_and_validation(self):
+        m = sdk.Model("Lathe")
+        mat = m.material("clay")
+        closed_poly = sdk.polygon([(10, 0), (20, 10), (15, 30)], closed=True)
+        n1 = m.lathe("VaseClosed", (0, 0, 0), closed_poly, mat)
+        g1 = n1._data["geometry"]
+        self.assertFalse(g1["cap_ends"])
+        self.assertEqual(g1["points"][0], g1["points"][-1])
+        self.assertEqual(len(g1["points"]), 4)
+
+        n2 = m.lathe("VaseCap", (50, 0, 0), closed_poly, mat, cap_ends=True)
+        self.assertTrue(n2._data["geometry"]["cap_ends"])
+
+        open_poly = sdk.polygon([(10, 0), (20, 10), (15, 30)], closed=False)
+        n3 = m.lathe("VaseOpen", (100, 0, 0), open_poly, mat)
+        self.assertTrue(n3._data["geometry"]["cap_ends"])
+        self.assertEqual(len(n3._data["geometry"]["points"]), 3)
+
+        self.assertTrue(m.validate(bin_path=BINARY)["ok"])
+        with self.assertRaises(ValueError):
+            m.lathe("BadProf", (0, 0, 0), sdk.circle(10), mat)
+        with self.assertRaises(ValueError):
+            m.lathe("NegR", (0, 0, 0), [(-5, 0), (10, 20)], mat)
+        with self.assertRaises(ValueError):
+            m.lathe("NegPoly", (0, 0, 0), sdk.polygon([(-1, 0), (10, 10), (5, 20)]), mat)
+
+    def test_audit_defaults_and_pair_expansion(self):
+        m = sdk.Model("Audit")
+        mat = m.material("steel")
+        a1 = m.box("Arm.L", (0, 50, 0), (20, 100, 20), mat)
+        a2 = m.box("Arm.R", (50, 50, 0), (20, 100, 20), mat)
+        t1 = m.box("Torso", (25, 50, 0), (30, 100, 30), mat)
+        self.assertIsNone(m.to_dict()["audit"]["max_penetration"])
+        m.audit_config(require_floor_contact=False, expected_components=3)
+        self.assertIs(m.to_dict()["audit"]["require_floor_contact"], False)
+        self.assertEqual(m.to_dict()["audit"]["expected_components"], 3)
+        m.allow_hidden(a1).allow_hidden("Arm.R")
+        self.assertEqual(m.to_dict()["audit"]["allow_hidden"], ["Arm.L", "Arm.R"])
+        m.allow_intersection([a1, a2], [t1, "Torso"], 2.5)
+        m.allow_intersection("Arm.*", "Torso*", 3.0)
+        m.expect_contact(a1, t1, 1.0, clip="walk", windows=[(0.0, 0.4)])
+        m.expect_clearance(a2, t1, 5.0, clip="walk", windows=[(0.5, 0.9)])
+        pairs = m.to_dict()["audit"]["pair_expectations"]
+        self.assertEqual(len(pairs), 7)
+        self.assertEqual((pairs[4]["a"], pairs[4]["b"]), ("Arm.*", "Torso*"))
+        self.assertEqual(pairs[5]["clip"], "walk")
+        self.assertEqual(pairs[5]["windows"], [{"from": 0.0, "to": 0.4}])
+        self.assertEqual(pairs[6]["kind"], "clearance")
+        m.sweep_config(mode="clips")
+        self.assertEqual(m.to_dict()["audit"]["sweep"]["mode"], "clips")
+        self.assertIsNone(m.to_dict()["audit"]["sweep"]["max_delta_penetration_mm"])
+        with self.assertRaises(ValueError):
+            m.sweep_config(mode="invalid")
+
+    def test_joint_drivers_and_material_opacity(self):
+        m = sdk.Model("Drive")
+        glass = m.material("glass", "#88CCFF", opacity=0.35, alpha_mode="blend", alpha_cutoff=0.4)
+        root = m.joint("Root", kind="fixed")
+        j1 = root.joint("Finger1.L", (0, 100, 0), limits_deg=(0, 90))
+        j2 = j1.joint("Finger2.L", (0, 30, 0), limits_deg=(0, 90))
+        j3 = j2.joint("Finger3.L", (0, 30, 0), limits_deg=(0, 90))
+        j3.box("Tip", (0, 15, 0), (10, 30, 10), glass)
+        m.rig(root="Root")
+        m.drive(j2, j1, 0.8, offset=2.0)
+        m.drive("Finger3.L", {"Finger1.L": 0.5, "Finger2.L": 0.5})
+        m.drive("Finger3.L", [("Finger1.L", 0.25)])
+        drivers = m.to_dict()["rig"]["drivers"]
+        self.assertEqual(len(drivers), 3)
+        self.assertEqual(drivers[0], {"joint": "Finger2.L", "terms": [{"source": "Finger1.L", "ratio": 0.8}], "offset": 2.0})
+        self.assertEqual(len(drivers[1]["terms"]), 2)
+        mat_dict = m.to_dict()["materials"][0]
+        self.assertEqual((mat_dict["opacity"], mat_dict["alpha_mode"], mat_dict["alpha_cutoff"]), (0.35, "blend", 0.4))
+        self.assertTrue(m.validate(bin_path=BINARY)["ok"])
+        with self.assertRaises(ValueError):
+            m.material("bad_op", opacity=1.5)
+        with self.assertRaises(ValueError):
+            m.material("bad_mode", alpha_mode="translucent")
+        with self.assertRaises(ValueError):
+            m.material("bad_cut", alpha_cutoff=-0.1)
+
+    def test_fit_limits_safety_and_lock_unused(self):
+        m = sdk.Model("FitSafety")
+        root = m.joint("Root", (0, 400, 0), kind="fixed")
+        knee = root.joint("Knee", (0, -100, 0), limits_deg=(0, 41))
+        ankle = knee.joint("Ankle", (0, -100, 0), limits_deg=(-30, 30))
+        idle_j = root.joint("Antenna", (0, 50, 0), limits_deg=(-25, 25))
+        m.rig(root="Root")
+        clip = m.clip("bend", duration=1.0, fps=30)
+        clip.key(0.0, {"Knee": 0, "Ankle": 0}).key(0.5, {"Knee": 40, "Ankle": -10}).key(1.0, {"Knee": 0, "Ankle": 0})
+        # Default margin_deg=0.0 tightens exactly to [0, 40] and [-10, 0]; Antenna stays [-25, 25].
+        m.fit_limits(bin_path=BINARY)
+        self.assertEqual((knee._data["joint"]["min_deg"], knee._data["joint"]["max_deg"]), (0.0, 40.0))
+        self.assertEqual((ankle._data["joint"]["min_deg"], ankle._data["joint"]["max_deg"]), (-10.0, 0.0))
+        self.assertEqual((idle_j._data["joint"]["min_deg"], idle_j._data["joint"]["max_deg"]), (-25.0, 25.0))
+        # Reset knee hard limit to (0, 41) and fit with margin_deg=5: must NOT widen past 41 or push 0 below 0!
+        knee._data["joint"]["min_deg"], knee._data["joint"]["max_deg"] = 0.0, 41.0
+        m.fit_limits(margin_deg=5.0, joints=["Knee"], bin_path=BINARY)
+        self.assertEqual((knee._data["joint"]["min_deg"], knee._data["joint"]["max_deg"]), (0.0, 41.0))
+        # lock_unused=True locks Antenna to (0, 0).
+        m.fit_limits(lock_unused=True, bin_path=BINARY)
+        self.assertEqual((idle_j._data["joint"]["min_deg"], idle_j._data["joint"]["max_deg"]), (0.0, 0.0))
+        # Respect joints filter even when widen=True (pose_limits violation on Knee must NOT mutate Ankle).
+        knee._data["joint"]["max_deg"] = 10.0
+        ankle._data["joint"]["min_deg"], ankle._data["joint"]["max_deg"] = -30.0, 30.0
+        m.fit_limits(margin_deg=2.0, joints=["Knee"], bin_path=BINARY)
+        self.assertGreaterEqual(knee._data["joint"]["max_deg"], 40.0)
+        self.assertEqual((ankle._data["joint"]["min_deg"], ankle._data["joint"]["max_deg"]), (-30.0, 30.0))
+
+    def test_fail_fast_validation_and_compact_json(self):
+        m = sdk.Model("Valid")
+        mat = m.material("steel")
+        with self.assertRaises(ValueError):
+            sdk._vec2((float("nan"), 0.0))
+        with self.assertRaises(ValueError):
+            sdk._vec3((0.0, float("inf"), 0.0))
+        with self.assertRaisesRegex(ValueError, r"BadMesh.*vertex 1"):
+            m.mesh("BadMesh", [(0, 0, 0), (1, float("nan"), 0), (0, 1, 0)], [[0, 1, 2]], mat)
+        with self.assertRaises(ValueError):
+            m.tube("T", [(0, 0, 0), (0, 10, 0)], 2, mat, cap="bevel")
+        with self.assertRaises(ValueError):
+            m.tube("T2", [(0, 0, 0), (0, 10, 0)], 2, mat, scales=[1.0])
+        with self.assertRaises(ValueError):
+            m.tube("T3", [(0, 0, 0), (0, 10, 0)], 2, mat, scales=[1.0, -0.5])
+        with self.assertRaises(ValueError):
+            m.cyl("C", (0, 0, 0), 5, 10, mat, axis="w")
+        with self.assertRaises(ValueError):
+            m.extrude("E", (0, 0, 0), sdk.circle(5), 10, mat, depth_segs=0)
+        n = m.box("B", (0, 0, 0), (10, 10, 10), mat)
+        with self.assertRaises(ValueError):
+            n.mirror(axis="q")
+        with self.assertRaises(ValueError):
+            n.bend(axis="y", bend_axis="y", angle_deg=30)
+        with self.assertRaises(ValueError):
+            m.box("UnknownMat", (0, 0, 0), (10, 10, 10), "missing_mat")
+        with self.assertRaises(ValueError):
+            m.prototype("BadProto", {"kind": "prism"})
+        with self.assertRaises(ValueError):
+            m.instance("BadInst", "no_such_proto")
+        m.prototype("GoodProto", {"kind": "box", "size": {"x": 10, "y": 10, "z": 10}}, material=mat)
+        m.instance("GoodInst", "GoodProto")
+        with self.assertRaises(ValueError):
+            m.pose("bad", {"J": {"scale": 2.0}})
+        with self.assertRaises(ValueError):
+            n.skin(["Root"], max_influences=0)
+        with self.assertRaises(ValueError):
+            n.skin(["Root"], max_influences=5)
+        n.skin_transfer(["B"], rigid=True)
+        self.assertTrue(n._data["skin"]["rigid"])
+        e = m.extrude("Ext", (0, 0, 0), sdk.circle(5), 10, mat, depth_segs=4)
+        self.assertEqual(e._data["geometry"]["depth_segs"], 4)
+        # Compact JSON by default on save() and to_json(), plus allow_nan=False.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = m.save(Path(tmp) / "compact.json")
+            raw = p.read_text(encoding="utf-8")
+            self.assertNotIn("\n", raw)
+            p2 = m.save(Path(tmp) / "pretty.json", indent=2)
+            self.assertIn("\n", p2.read_text(encoding="utf-8"))
+        m._nodes[0]["pos"]["x"] = float("nan")
+        with self.assertRaises(ValueError):
+            m.to_json()
+
+    def test_new_cli_flags_and_paint_sweep_colors(self):
+        m = sdk.Model("Flags")
+        mat = m.material("coat")
+        m.box("Box", (0, 50, 0), (100, 100, 100), mat)
+        m.box("Ignore", (0, 150, 0), (20, 20, 20), mat)
+        captured = []
+
+        def fake_cli(cmd, failed_ok=False):
+            captured.append((cmd, failed_ok))
+            if cmd[1] == "sweep":
+                out_dir = Path(cmd[cmd.index("--out-dir") + 1])
+                (out_dir / "sweep.json").write_text('{"passed":true}')
+            return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(sdk, "_run_cli_json", side_effect=fake_cli):
+            m.weights("Box", source_vertex=3, bin_path=BINARY)
+            self.assertIn("--source-vertex", captured[-1][0])
+            self.assertEqual(captured[-1][0][captured[-1][0].index("--source-vertex") + 1], "3")
+            with self.assertRaises(ValueError):
+                m.weights("Box", vertex=0, source_vertex=0, bin_path=BINARY)
+
+            m.filmstrip(Path(tmp) / "f.png", clip="walk", azimuth=45, elevation=20,
+                        times=[0.1, 0.5, 0.9], t_start=0.0, t_end=1.0,
+                        backdrop_color="#202428", exposure=1.2, sun_azimuth=30, sun_elevation=60,
+                        bin_path=BINARY)
+            f_cmd = captured[-1][0]
+            for flag, val in [("--azimuth", "45.0"), ("--elevation", "20.0"), ("--times", "0.1,0.5,0.9"),
+                              ("--from", "0.0"), ("--to", "1.0"), ("--backdrop-color", "#202428"),
+                              ("--exposure", "1.2"), ("--sun-azimuth", "30.0"), ("--sun-elevation", "60.0")]:
+                self.assertEqual(f_cmd[f_cmd.index(flag) + 1], val)
+            self.assertNotIn("--frames", f_cmd)
+
+            m.render(Path(tmp) / "r.png", backdrop_color=(0.0, 0.5, 1.0), exposure=0.9,
+                     sun_azimuth=15, sun_elevation=45, bin_path=BINARY)
+            r_cmd = captured[-1][0]
+            self.assertEqual(r_cmd[r_cmd.index("--backdrop-color") + 1], "#0080FF")
+
+            m.frames(Path(tmp) / "seq", "walk", exposure=1.1, sun_azimuth=10, sun_elevation=50, bin_path=BINARY)
+            seq_cmd = captured[-1][0]
+            self.assertEqual(seq_cmd[seq_cmd.index("--exposure") + 1], "1.1")
+
+            m.sweep(Path(tmp) / "sw", clips_only=True, bin_path=BINARY)
+            self.assertIn("--clips-only", captured[-1][0])
+
+            m.build(Path(tmp) / "b1", views=[], sheet=False, sweep="clips",
+                    backdrop_color="#112233", bin_path=BINARY)
+            self.assertIn("--sweep-clips", captured[-1][0])
+            self.assertNotIn("--sweep", captured[-1][0])
+            self.assertNotIn("\n", (Path(tmp) / "b1" / "model.json").read_text(encoding="utf-8"))
+
+            m.build(Path(tmp) / "b2", views=[], sheet=False, sweep="full", bin_path=BINARY)
+            self.assertIn("--sweep", captured[-1][0])
+            with self.assertRaises(ValueError):
+                m.build(Path(tmp) / "b3", sweep="bogus", bin_path=BINARY)
+
+            # Paint shadow_exclude / shadow_self_only + sweep passes colors=True when painters exist.
+            m.paint("coat", lambda s: [[1, 1, 1]], shadow_exclude=["Ignore"], shadow_self_only=True)
+            plain_paint = m._plain_dict()["materials"][0]["paint"]
+            self.assertEqual(plain_paint["shadow_exclude"], ["Ignore"])
+            self.assertIs(plain_paint["shadow_self_only"], True)
+            with patch.object(m, "_paint") as mock_paint:
+                m.sweep(Path(tmp) / "sw2", render_worst=False, bin_path=BINARY)
+                mock_paint.assert_called_once()
+
+
+@unittest.skipUnless(np, "run with: uv run --with numpy")
+class NumpyGauntletTests(unittest.TestCase):
+    def test_plate_discontinuity_perf_gaps_and_transform(self):
+        m = sdk.Model("Step")
+        mat = m.material("a")
+        step_fn = lambda p: p[:, 2] - np.where(p[:, 0] > 0.0, 15.0, 0.0)
+        t0 = time.perf_counter()
+        node = m.plate("Step", step_fn, sdk.rrect(100, 60, 10), -2, 3, mat,
+                       at=(10, 20, 30), rot_deg=(0, 15, 0), scale=(1, 1, 1))
+        dt = time.perf_counter() - t0
+        g = node._data["geometry"]
+        self.assertLess(len(g["positions"]), 1500)
+        self.assertLess(dt, 0.25)
+        self.assertEqual(node._data["pos"], {"x": 10.0, "y": 20.0, "z": 30.0})
+        self.assertEqual(node._data["rot_deg"], {"x": 0.0, "y": 15.0, "z": 0.0})
+
+        sphere = lambda p: np.linalg.norm(p, axis=1) - 30.0
+        gap_node = m.plate("Gap", sphere, sdk.rrect(80, 40, 8), -2, 2, mat, allow_gaps=True)
+        g_gap = gap_node._data["geometry"]
+        self.assertGreater(len(g_gap["faces"]), 0)
+        pts = np.array([[p[k] for k in "xyz"] for p in g_gap["positions"]])
+        self.assertTrue(np.all(np.isfinite(pts)))
+        self.assertTrue(m.validate(bin_path=BINARY)["ok"])
+
+    def test_hose_two_segment_bow_and_guards(self):
+        m = sdk.Model("Hose2")
+        mat = m.material("rubber")
+        root = m.joint("Root", kind="fixed")
+        top = root.joint("Top", (0, 200, 0), kind="fixed")
+        bot = root.joint("Bot", (0, 0, 0), kind="fixed")
+        hose = m.hose("Line", "Top", "Bot", 8.0, mat,
+                      start_tangent=(0, -1, 0), end_tangent=(0, -1, 0),
+                      slack=0.15, helpers=20, bow=(0, 0, -1))
+        skin = hose._data["skin"]
+        self.assertEqual(skin["hose_driver"]["bow"], {"x": 0.0, "y": 0.0, "z": -1.0})
+        # Midpoint should bow toward -Z (the requested bow direction).
+        path = np.array([[p[k] for k in "xyz"] for p in hose._data["geometry"]["path"]])
+        self.assertLess(path[len(path) // 2, 2], -10.0)
+        # Guard rigid_start_len / rigid_end_len when helpers=20 so first helper is not swallowed.
+        total_len = float(np.sum(np.linalg.norm(np.diff(path, axis=0), axis=1)))
+        self.assertLess(skin["rigid_start_len"], 8.0)
+        self.assertLess(skin["rigid_start_len"], 0.55 * total_len / 21.0)
+        self.assertEqual(skin["rigid_start_len"], skin["rigid_end_len"])
+        self.assertTrue(m.validate(bin_path=BINARY)["ok"])
+        # Guard gap == 0
+        dup = root.joint("Dup", (0, 200, 0), kind="fixed")
+        with self.assertRaisesRegex(ValueError, "coincide"):
+            m.hose("Zero", "Top", "Dup", 4.0, mat, start_tangent=(0, -1, 0), end_tangent=(0, -1, 0))
+
+    def test_perlin_value_noise_c2_and_range(self):
+        rng = np.random.default_rng(42)
+        pts = rng.uniform(-50, 50, size=(2000, 3))
+        vals = sdk.value_noise(pts, size=7.0, seed=5)
+        self.assertEqual(vals.shape, (2000,))
+        self.assertGreaterEqual(float(vals.min()), 0.0)
+        self.assertLessEqual(float(vals.max()), 1.0)
+        self.assertAlmostEqual(float(vals.mean()), 0.5, delta=0.05)
+        # Deterministic with same seed, distinct with different seed.
+        np.testing.assert_array_equal(vals, sdk.value_noise(pts, size=7.0, seed=5))
+        self.assertFalse(np.allclose(vals, sdk.value_noise(pts, size=7.0, seed=6)))
+        # C2 continuity across integer cell boundary x = 1.0.
+        eps = 1e-4
+        line = np.array([[1.0 + k * eps, 0.37, -0.61] for k in (-2, -1, 0, 1, 2)])
+        v = sdk.value_noise(line, size=1.0, seed=1)
+        d2_left = (v[0] - 2 * v[1] + v[2]) / (eps * eps)
+        d2_right = (v[2] - 2 * v[3] + v[4]) / (eps * eps)
+        self.assertAlmostEqual(float(d2_left), float(d2_right), delta=0.1)
 
 
 if __name__ == "__main__":

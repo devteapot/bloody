@@ -34,17 +34,29 @@ Choose the builder that matches the part.
 | Task | Builders and options |
 | --- | --- |
 | Make a solid | Use `box`, `sphere`, `cyl`, `cone`, `torus`, `slab`, or `rim`. Use `rod` for two endpoints. |
-| Shape a cross section | Pass `rrect`, `circle`, `ellipse`, `ngon`, `stadium`, or `polygon` to `extrude` or `loft`. A loft takes a list of `(offset, profile)` pairs. Use `lathe` to revolve a profile. |
+| Shape a cross section | Pass `rrect`, `circle`, `ellipse`, `ngon`, `stadium`, or `polygon` to `extrude` (with `depth_segs` for length subdivisions) or `loft`. A loft takes a list of `(offset, profile)` pairs. Use `lathe` with `(r, y)` points or `polygon(...)` to revolve a profile. |
 | Sweep a path | Call `tube` with a radius or a profile. Set `scales` per point. Use `bands=[(0.5, steel)]` to change material halfway along one closed mesh. |
 | Blend volumes | Pass a list of `sdf_sphere`, `sdf_ellipsoid`, `sdf_capsule`, `sdf_cone`, `sdf_box`, `sdf_torus`, or `sdf_chain` calls to `sdf`. Use `op="subtract"` to cut a hole or `sdf_paint(shape, material)` for a marking. |
 | Shape a formula | Call `field(id, fn, lo, hi, voxel, material)` with any numpy distance function. |
-| Cover a curved surface | Call `plate(id, fn, outline, bottom, top, material)` for a panel, badge or window that follows the surface of a formula. Pass `frame=(inner, outer)` for a bezel. |
+| Cover a curved surface | Call `plate(id, fn, outline, bottom, top, material)` for a panel, badge, or window that follows the surface of a formula. Pass `frame=(inner, outer)` for a bezel, `allow_gaps=True` to omit faces whose rays miss, and `at`, `rot_deg`, `scale` to place the resulting mesh. |
 | Place code in a part's coordinates | `m.world_matrix("Node")` or `m.world_matrix("Node/socket")` returns its 4x4 matrix at rest. |
-| Hang a hose | Call `m.hose(id, start, end, radius, material, ...)` between two fittings on joints. |
+| Hang a hose | Call `m.hose(id, start, end, radius, material, ...)` between two fittings on joints, with optional `bow` direction. |
 | Supply topology | Call `mesh(id, positions, faces, material)`. Face indices start at zero. Pass `face_materials=[...]` with one name per face to use several materials. |
-| Repeat parts | Define a `prototype` and place each `instance`. Use `between` for a group whose local Y axis follows two endpoints. |
+| Repeat parts | Define a `prototype(name, geometry, material=..., modifiers=...)` and place each `instance`. Use `between` for a group whose local Y axis follows two endpoints. |
 
-Chain modifiers in evaluation order. For example, use `polygon(points, closed=False)` for an open loft, then call `.solidify(3).bend(angle_deg=20)`. Other modifiers include `mirror`, `array_linear`, `array_radial`, `subdiv`, `taper`, `twist`, `weighted_normals`, and `reduce`.
+Material transparency uses `opacity` in `[0, 1]`, `alpha_mode` (`"opaque"`, `"mask"`, or `"blend"`), and `alpha_cutoff` in `[0, 1]` on `m.material(...)`.
+
+A `prototype` takes a `geometry` dict whose `"kind"` is one of `"box"`, `"sphere"`, `"ellipsoid"`, `"cylinder"`, `"torus"`, `"loft"`, `"slab"`, `"rim"`, `"lathe"`, `"tube"`, `"sweep"`, `"sdf"`, `"extrude"`, or `"mesh"`, with the matching geometry fields (for example `{"kind": "box", "size": {"x": 20, "y": 20, "z": 20}}`), plus optional `material`, `modifiers`, `smooth`, and `auto_smooth_deg`.
+
+Profile builders (`extrude`, `loft`, `slab`, `rim`, and `plate`) map 2D profile coordinates `(u, v)` to 3D axes using `axis_basis`.
+
+| Axis | `u` axis | `v` axis | `array_radial` offset axis |
+| --- | --- | --- | --- |
+| `"x"` | `-Z` | `+Y` | `-Z` |
+| `"y"` | `+X` | `-Z` | `+X` |
+| `"z"` | `+X` | `+Y` | `+X` |
+
+Chain modifiers in evaluation order. For example, use `polygon(points, closed=False)` for an open loft, then call `.solidify(3).bend(angle_deg=20)`. Other modifiers include `mirror`, `array_linear`, `array_radial`, `subdiv`, `taper`, `twist`, `weighted_normals`, and `reduce`. On `bend`, `bend_axis` must differ from `axis`.
 
 ### Shape a part with a formula
 
@@ -131,7 +143,7 @@ The function returns sRGB colours between 0 and 1 with shape `(len(s), 3)`. The 
 | `s.on("Head", "Ear.L")` | Mask of the points on those nodes. |
 | `s.interpolate("Tail", values)` | One value or row per vertex of the node, spread over its points. Use the vertex order of `m.node("Tail").vertices()`. |
 
-`shadow` darkens creases and contact areas by up to that share. It is computed for the picture, so large triangles do not smear it. `shadow_reach` sets the longest shadow distance in model units. Large pictures are painted in blocks on several threads. A function that measures all of its points, such as `s.pos[:, 1].max()`, still gets them in one call, which is slower. Use fixed numbers where you can. Each material can have its own `shadow_reach` at no extra cost. Painting runs when you save, render, export or push the model. It runs again only after a mesh changes. Material borders and part borders do not limit the picture, so several nodes can share one painted material. Metallic and roughness values still come from the material. Use another material for eyes, metal and other finishes.
+`shadow` darkens creases and contact areas by up to that share. It is computed for the picture, so large triangles do not smear it. `shadow_reach` sets the longest shadow distance in model units. Pass `shadow_exclude=[...]` to stop specific nodes from casting baked ambient-occlusion shadows onto this material, or set `shadow_self_only=True` so only meshes sharing this material cast shadows onto it. Large pictures are painted in blocks on several threads. A function that measures all of its points, such as `s.pos[:, 1].max()`, still gets them in one call, which is slower. Use fixed numbers where you can. Each material can have its own `shadow_reach` at no extra cost. Painting runs when you save, render, export, sweep, or push the model. It runs again only after a mesh changes. Material borders and part borders do not limit the picture, so several nodes can share one painted material. Metallic and roughness values still come from the material. Use another material for eyes, metal, and other finishes.
 
 Check `paint_info` for the picture scale. A line needs about three pixels to look clean, so raise `size` to 4096 for fine stitching on a large character. Nodes that share one prototype also share its paint.
 
@@ -178,13 +190,13 @@ for side, sign in [("L", 1), ("R", -1)]:
 
 The axes belong to the joint at rest. Pick the two that cross the bone, such as y and z for an arm that points along x. Between two sides the limit follows an ellipse. The sweep tests each side and names it, for example `Thigh.L@swing+z`.
 
-Start with rough limits. After the last clip, call `m.fit_limits()` to set each limit to the range that the poses and clips use, plus 2 degrees on every side. It covers splines, IK and foot plants between the keys, and it returns the range of each joint as text. Joints that nothing moves keep their limits. Pass `joints=["Thigh.L", "Thigh.R"]` to fit only those. If a key leaves the limits, `validate` names the joint, the first clip and time, and the limits it needs.
+Start with rough limits. After the last clip, call `m.fit_limits()` to tighten each moved joint's limits to the exact range used by poses and clips (`margin_deg=0.0` by default). Pass `margin_deg=2` to add margin only on sides that moved away from zero. Authored hard limits are never widened unless fixing a `pose_limits` violation, and an unused zero boundary is never pushed past zero. Unmoved joints keep their limits unless you pass `lock_unused=True`. Pass `joints=["Thigh.L", "Thigh.R"]` to restrict fitting to those joints even when widening a violation. It covers splines, IK, and foot plants between the keys, and returns the range of each fitted joint as text. If a key leaves the limits, `validate` returns `ok=False` and lists the joint, the first clip and time, and the limits it needs.
 
 Set `length` to override the distance to the first child joint. Set `deform=False` to exclude a joint from skin weights. Rigid children follow their parent. Call `part.bind("Knee.L")` to attach an existing part at its current world position. Set `consolidate_rigid=True` to merge rigid parts by material on export.
 
-### Drive a hose and a piston
+### Drive hoses, pistons, and coupled joints
 
-Give each end of a hose a socket on a part that moves with a joint. Both tangents point along the hose from start to end, in the coordinates of their fitting. `m.hose` adds the tube, its helper joints and the skin. The hose bows between the fittings and keeps its length in every pose. Set `slack` to the share by which the fittings move apart, so that the hose does not stretch.
+Give each end of a hose a socket on a part that moves with a joint. Both tangents point along the hose from start to end, in the coordinates of their fitting. `m.hose` adds the tube, its helper joints, and the skin using a two-segment cubic Hermite centerline that keeps its rest length in every pose. Set `slack` to the share by which the fittings move apart, so that the hose does not stretch. Pass `bow=(x, y, z)` to set an explicit world bow direction when tangents are collinear or planar.
 
 ```python
 arm = root.joint("Shoulder.L", (200, 200, 0))
@@ -202,6 +214,13 @@ m.piston("Sleeve", "Rod", "Kestrel", "Lift/end", axis=(0, 1, 0))
 
 The piston driver aims the sleeve and rod at opposite anchors. Both may be solid, because the sweep lets the rod slide inside the sleeve. It reports a pose that pulls the rod out of the sleeve, or that pushes either of them into another part. For a hose that you mesh yourself, pass `bm.hose_driver(...)` to `skin_path` and order the helper joints along the hose.
 
+Use `m.drive(joint, source_or_terms, ratio=1.0, *, offset=0.0)` to couple a hinge (degrees) or slide (document units) joint linearly to one or more source joints (`follower = offset + sum(ratio * source)`). Pass a single source joint with `ratio`, a `{source: ratio}` dict, or a list of `(source, ratio)` pairs.
+
+```python
+m.drive("Finger2.L", "Finger1.L", 0.8)
+m.drive("SpineMid", {"SpineLow": 0.5, "Chest": 0.5}, offset=2.0)
+```
+
 ### Pose and animate the robot
 
 Key times and contact windows use seconds. Use `base` to inherit a pose. Set `mirror=True` to fill the opposite side. The rig matches `.L` and `.R` by default. Change `mirror_suffix_l` and `mirror_suffix_r` or supply `mirror_pairs=[("LeftHip", "RightHip")]` for other names.
@@ -216,15 +235,15 @@ walk.plant("Boot.L", window=(0, 0.42), ik_tip="Ankle.L", sole_nodes=["Boot.L"])
 walk.plant("Boot.R", window=(0.5, 0.92), ik_tip="Ankle.R", sole_nodes=["Boot.R"])
 
 wave = m.clip("wave", duration=1.6, loop=False)
-wave.key(0, pose="rest").key(0.6, {"Elbow.L": -40, "Lift": 30})
-wave.key(1.6, pose="rest", ease="ease")
+wave.key(0, pose="rest").key(0.6, {"Elbow.L": -40, "Lift": 30}, ease="ease")
+wave.key(1.6, pose="rest")
 ```
 
-Omitted joints hold their last value. Use `pose="rest"` to reset all joints. Set `ease` to `spline`, `linear`, `ease`, or `step`. Keep each step channel separate from continuous interpolation.
+Omitted joints hold their last value in both `key()` and `baked_frame()`. Pass `pose="rest"` to reset all joints, or pass another named pose. Set `ease` to `spline`, `linear`, `ease`, or `step`. `ease` applies to the outgoing segment starting at that key and ending at the next key, so put it on `t = 0.6` rather than the final key of a non-looping clip. Keep each step channel separate from continuous interpolation.
 
-Use `mirror_cycle()` to shift mirrored keys by half a cycle. Call `plant` for each foot. Put its sockets on the foot joint. A socket on a skinned mesh does not bend with the mesh, so contacts and inverse kinematics reject it. Omit `window` to detect contact by height. When a stance runs over the end of a loop, pass a window that ends before it starts, such as `(0.9, 0.3)`. Set `heel_socket` and `toe_socket` to check the sole. Pass the IDs of the meshes that touch the floor in `sole_nodes`. For a two-piece sole, use `sole_nodes=["Heel.L", "Tread.L"]`.
+Use `mirror_cycle()` to shift mirrored keys by half a cycle. Call `plant` for each foot. Put its sockets on the foot joint. A socket on a skinned mesh does not bend with the mesh, so contacts and inverse kinematics reject it. Omit `window` to detect contact by height. When a stance runs over the end of a loop, pass a window that ends before it starts, such as `(0.9, 0.3)`. Set `heel_socket` and `toe_socket` to check the sole. Pass the IDs of the meshes that touch the floor in `sole_nodes`. For a two-piece sole, use `sole_nodes=["Heel.L", "Tread.L"]`. Optional `pole`, `lock_yaw=False`, and `ramp_frames` control the plant solver's bend plane, yaw locking, and stance blend length.
 
-Call `clip.ik` to move a hand or foot along your own path. Each target is `(time, position)` or `(time, position, rotation)` in world axes. The solver finds the angles of the two joints above the tip. The rotation turns the tip joint away from its rest pose, so `(0, 0, 0)` keeps a foot level however the hips turn. `pole` is the direction that the knee or elbow points in. Targets join in straight lines, so sample a curved path once per frame. On a clip with `root_motion`, write the path in place: a planted foot moves backward by the travel.
+Call `clip.ik` to move a hand or foot along a path. Each target is `(time, pos_or_node)`, `(time, pos_or_node, rotation)`, `(time, pos_or_node, rotation, pole)`, or a dict with `t` and `pos` or `target_node`. Pass a string such as `"Hand.R/grip"` as the position to track a moving node or socket after upstream forward kinematics. `chain` defaults to `2` for `"two_bone"` and `1` for `"aim"`, and must be passed explicitly for `"fabrik"`. Omit `pole` to let the solver choose the pole direction automatically, or set a clip-level `pole` or per-key `pole`. Pass `windows=[(from_s, to_s)]` and `ramp_s` to blend IK in and out over time. The rotation turns the tip joint away from its rest pose in world axes, so `(0, 0, 0)` keeps a foot level however the hips turn. Targets join in straight lines, so sample a curved path once per frame. On a clip with `root_motion`, write the path in place because a planted foot moves backward by the travel.
 
 ```python
 import math
@@ -269,7 +288,7 @@ j.box("Map case", (85, 170, 0), (15, 60, 45), cream).bind("Chest")
 
 Regions give one bone full weight inside a shape. Use world coordinates at rest. A box takes half extents. A capsule takes two endpoints and a radius. Set `falloff` to blend outside the shape. A group passes its skin to descendants until a child sets its own skin or rigid binding.
 
-Transfer interpolates weights on the closest eligible host triangle. Set `max_dist` to zero for unlimited distance. Set `normal_min_dot` to -1 to accept any normal.
+Transfer interpolates weights on the closest eligible host triangle. Set `max_dist` to zero for unlimited distance. Set `normal_min_dot` to -1 to accept any normal. Pass `rigid=True` to assign every vertex of the transferred part to the single dominant bone on its host.
 
 ### Keep tail bands together
 
@@ -311,7 +330,9 @@ The Gaussian helper projects vertices onto the path and normalizes the four clos
 
 ### Add follow-through or supply solved frames
 
-`oscillate` writes spline keys every quarter period. Give `phase` in turns and `lag` in seconds per child. For a solved clip, use `baked_frame` in increasing time order. Include zero and the exact duration. Solved frames bypass sparse interpolation and inverse kinematics.
+`oscillate` appends native sinusoidal layers (`OscillateSpec`) evaluated per sample in joint space, rather than injecting sparse keys. Pass a scalar for hinge `deg`, a 3-tuple for ball or free `rot_deg`, or a dict with `deg`, `rot_deg`, and `offset`. Set `cycles` as any positive float, `phase` in turns, `offset`, `bias`, `window=(start_s, end_s)`, and optional `chain` with `lag` in seconds per child. Multiple `oscillate` calls on the same joint add together.
+
+For a solved clip, use `baked_frame(t, joints=None, *, pose="")` in increasing time order. Include zero and the exact duration. Omitted joints hold their last value, and `pose="rest"` resets all joints. Baked frames bypass sparse interpolation and foot-plant locking. `ik` still solves on top of baked frames.
 
 ```python
 idle = j.clip("idle", duration=3)
@@ -323,43 +344,48 @@ for i in range(91):
 
 ## Inspect and export
 
-Use `validate` to check the document. Use `rig_info` to check joint order, parents, limits, the range that the clips use, skin modes, and clip count. Request a vertex to inspect its bone names and weights.
+Use `validate` to check the document. `validate` returns the report dict even on failure. Read its `ok` and `errors` fields. Use `rig_info` to check joint order, parents, limits, the range that the clips use, skin modes, and clip count. Request `vertex` (evaluated vertex index) or `source_vertex` (pre-split source vertex index) in `weights()` to inspect bone names and weights.
 
 ```python
 m.save("out/kestrel.json")
 print(m.validate(), m.rig_info())
-print(j.weights("Coat"), j.weights("Tuft", vertex=0))
+print(j.weights("Coat"), j.weights("Tuft", vertex=0), j.weights("Tuft", source_vertex=0))
 m.render("out/wave.png", clip="wave", time=0.6)
 m.export("out/kestrel.glb", verify=True)
 ```
 
-Use `m.audit_config` to change individual settings. Distances use document units. The audit measures `coplanar_min_area` in square millimeters. Set `contact_tolerance` before calling `expect_contact` to change its default gap.
+`m.save()` and `m.to_json()` emit compact JSON by default (`indent=None`). Pass `indent=2` when you want formatted output.
+
+Use `m.audit_config` to change individual settings, including `require_floor_contact` and `expected_components`. Distances use document units. `max_penetration` defaults to `None`, which uses `min(5 mm, 1% of model diagonal)`. The audit measures `coplanar_min_area` in square millimeters. Set `contact_tolerance` before calling `expect_contact` to change its default gap.
 
 ```python
 m.audit_config(floor_tol=0.5, max_penetration=1, contact_tolerance=0.25,
-               target_height=1000, height_tol=20, allow_coplanar=False, coplanar_min_area=4)
+               target_height=1000, height_tol=20, allow_coplanar=False,
+               coplanar_min_area=4, require_floor_contact=True, expected_components=1)
 ```
 
 Build parts into each other where they join, like a pin in a hinge or a neck in a collar. Parts on the same joint, or on joints next to each other, may overlap at rest by any depth and slide deeper in motion. You do not declare them. Two skins that share a joint count as parts on the same joint. `penetration_limit` counts these fits and names the deepest one.
 
-The audit fails when parts that sit further apart overlap at rest by more than `max_penetration`, such as a hand inside a thigh. The sweep fails when a pose pushes two parts more than 5 mm deeper into each other and they were not built into each other at rest. Move a part, reduce the motion, or approve the pair with `allow_intersection(a, b, max_depth)`, for example for a rubber seal that a joint squeezes. Approve a pair only after you have looked at it.
+The audit fails when parts that sit further apart overlap at rest by more than `max_penetration`, such as a hand inside a thigh. The sweep fails when a pose pushes two parts deeper into each other than `max_delta_penetration_mm` (default `None`, which uses `min(5 mm, 1% of model diagonal)`) and they were not built into each other at rest. Move a part, reduce the motion, or approve the pair with `allow_intersection(a, b, max_depth)`, for example for a rubber seal that a joint squeezes. Both `a` and `b` accept a node handle, a node ID, a glob pattern such as `"Arm.*"`, or a list of them. Approve a pair only after you have looked at it.
 
-Use `expect_contact(a, b, max_gap)` and `expect_clearance(a, b, min_gap)` for a fit that must hold. The audit checks them at rest and the sweep checks them in every pose.
+Use `expect_contact(a, b, max_gap, clip=..., windows=...)` and `expect_clearance(a, b, min_gap, clip=..., windows=...)` for a fit that must hold. Omit `clip` to check at rest and across every pose, or pass `clip` and optional `windows` to restrict the sweep check to specific clip intervals.
 
 The sweep also measures what players can see. It fails with `visible_overlap` when a clip pushes outside surface of one part into another, whether or not the pair is approved. It reports patches larger than one percent of the model's diagonal squared, about 200 square millimeters for a character of 1.2 m, that sink at least 5 mm. The file `closeups.png` next to `sweep.json` shows each one. Open it, then add clearance, share weights between the two parts, or reduce the motion. If a patch looks right, such as an elbow pressing into a cuff, accept its area with `m.allow_intersection("Sleeve", "Cuff", 12, visible_mm2=600)`.
 
-The `skin_stretch` and `skin_flip` warnings count surface that shows in the pose. Hidden folds do not count. `closeups.png` also shows the worst place of each part whose skin stretches or turns inside out in a clip, with the length ratio in the caption. Overlaps come first, then the worst skin. Look for smeared texture, pinched cloth and torn seams. A high ratio that looks clean needs no fix.
+The `skin_stretch` and `skin_flip` warnings count surface that shows in the pose. Hidden folds do not count. `closeups.png` also shows the worst place of each part whose skin stretches or turns inside out in a clip, with the length ratio in the caption. Overlaps come first, then the worst skin. Look for smeared texture, pinched cloth, and torn seams. A high ratio that looks clean needs no fix.
 
-Use `allow_detached` for separate parts and `allow_hidden` for enclosed parts. Run `m.audit("out/audit.json")` for a static report. `m.audit`, `m.sweep` and `m.build` return the report of a failed check, so read `passed`, or `audit_passed` and `sweep_passed` for a build. The commands `modeler_native audit`, `sweep` and `build` exit with code 1 when a check fails. A command first removes the file it is about to write. If it fails, the file is missing, so you cannot mistake an older result for a new one.
+Use `allow_detached` for separate parts and `allow_hidden` for enclosed parts. Both accept a `NodeHandle` or string. `allow_detached` also accepts a subtree parent ID or glob pattern. Run `m.audit("out/audit.json")` for a static report. `m.validate`, `m.audit`, `m.sweep`, and `m.build` return the report of a failed check, so read `ok` for validate, `passed` for audit or sweep, or `audit_passed` and `sweep_passed` for a build. The commands `modeler_native audit`, `sweep`, and `build` exit with code 1 when a check fails. A command first removes the file it is about to write. If it fails, the file is missing, so you cannot mistake an older result for a new one.
 
-The following calls require a native build with the animation inspection commands. Use `probe` to check a socket over time. A filmstrip shares one camera across all frames. Its cells are 512 pixels tall and take the shape of the subject. Set `size=384` for square cells, or `size="640x360"` for another shape. Set `travel=True` to view root motion. The sweep returns the contents of `sweep.json`. Read `colliding_pairs` first. It has one row per pair of parts with the number of poses, the clips and joints that cause it, and the deepest pose, while `collisions` has one row per pose. In `skin_summary`, `max_clip_stretch` and `clip_flip_count` cover the clips alone, while `max_stretch` also covers poses at the joint limits. Fix a high clip value first, because players see it. The sweep's distance settings ending in `_mm` always use millimeters.
+The following calls require a native build with the animation inspection commands. Use `probe` to check a socket over time. A filmstrip shares one camera across all frames. Its cells are 512 pixels tall and take the shape of the subject. Set `size=384` for square cells, or `size="640x360"` for another shape. Pass `azimuth`, `elevation`, `times=[...]`, `t_start`, or `t_end` to control camera angles and sample times. Set `travel=True` to view root motion. All render calls (`render`, `filmstrip`, `frames`, and `build`) accept `backdrop_color`, `exposure`, `sun_azimuth`, and `sun_elevation`.
+
+The sweep returns the contents of `sweep.json`. `free` joints have no angle or slide limits, so the sweep tests them only through named poses and clips. To skip random joint-limit sampling and test clips and feet only, set `m.sweep_config(mode="clips")`, pass `clips_only=True` to `m.sweep(...)`, or pass `sweep="clips"` to `m.build(...)`. Read `colliding_pairs` first. It has one row per pair of parts with the number of poses, the clips and joints that cause it, and the deepest pose, while `collisions` has one row per pose. In `skin_summary`, `max_clip_stretch` and `clip_flip_count` cover the clips alone, while `max_stretch` also covers poses at the joint limits. Fix a high clip value first, because players see it. The sweep's distance settings ending in `_mm` always use millimeters.
 
 ```python
 print(m.probe("walk", "Boot.L/ground"))
 m.filmstrip("out/walk.png", clip="walk", frames=8, cols=4, view="side", overlay="skeleton", header=True)
 m.filmstrip("out/poses.png", poses=["rest", "crouch"], cols=2)
 j.render("out/coat.png", clip="idle", mode="bone_weights", bone="Chest", focus="Coat")
-m.sweep_config(pose_samples=16, slide_tol_mm=2)
+m.sweep_config(mode="full", pose_samples=16, slide_tol_mm=2)
 report = m.sweep("out/sweep", clip="walk", render_worst=True)
 m.frames("out/frames", clip="walk", fps=30, cycles=2, travel=True, video="mp4")
 m.export("out/walk.glb", verify=True, probe_out="out/probe.json")
@@ -369,7 +395,7 @@ Each filmstrip cell has a caption below the image with the pose name or the fram
 
 Omit `video` for PNG files alone. The SDK keeps the PNG files and adds `animation.mp4` or `animation.webp` in the same directory. Read the path in the result's `video` field. Install ffmpeg on `PATH` or at `/opt/homebrew/bin/ffmpeg`. MP4 needs `libx264` with `yuv420p`. Animated WebP needs `libwebp_anim`. Check the installed encoders with `ffmpeg -encoders`.
 
-For a contact sheet and a static audit in one session, run `m.build("out/build", views=("front_3q", "side"), sheet=True, audit=True)`. The build uses orthographic projection by default. Set `ortho=False` for perspective.
+For a contact sheet, static audit, sweep, and verified GLB export in one session, run `m.build("out/build", views=("front_3q", "side"), sheet=True, audit=True, sweep="clips", export_glb="kestrel.glb")`. `export_glb` writes the GLB inside `out_dir`, or to an explicit path containing `/`, and verifies round-trip decoding when `verify=True`. The build uses orthographic projection by default. Set `ortho=False` for perspective.
 
 ## Update a model in Bloody Studio
 

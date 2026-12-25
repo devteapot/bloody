@@ -79,12 +79,43 @@ Vec2Like = Sequence[float]
 Vec3Like = Sequence[float]
 
 
-def _vec2(v: Vec2Like) -> dict[str, float]:
-    return {"x": float(v[0]), "y": float(v[1])}
+_VALID_AXES = {"x", "y", "z"}
+_VALID_TUBE_CAPS = {"flat", "round", "point"}
+_VALID_ALPHA_MODES = {"opaque", "mask", "blend"}
+_VALID_GEOMETRY_KINDS = {
+    "box", "sphere", "ellipsoid", "cylinder", "torus", "loft",
+    "slab", "rim", "lathe", "tube", "sweep", "sdf", "extrude", "mesh",
+}
+_JOINT_VALUE_KEYS = {"deg", "rot_deg", "offset"}
 
 
-def _vec3(v: Vec3Like) -> dict[str, float]:
-    return {"x": float(v[0]), "y": float(v[1]), "z": float(v[2])}
+def _finite_float(v: Any, label: str = "value") -> float:
+    f = float(v)
+    if not math.isfinite(f):
+        raise ValueError(f"{label} must be finite, got {v!r}")
+    return f
+
+
+def _check_axis(axis: str, context: str = "axis") -> str:
+    if not isinstance(axis, str) or axis.lower() not in _VALID_AXES:
+        raise ValueError(f"{context}: invalid axis {axis!r}, expected 'x', 'y', or 'z'")
+    return axis.lower()
+
+
+def _vec2(v: Vec2Like, label: str = "vec2") -> dict[str, float]:
+    if len(v) != 2:
+        raise ValueError(f"{label} must have 2 elements, got {len(v)}")
+    return {"x": _finite_float(v[0], f"{label}.x"), "y": _finite_float(v[1], f"{label}.y")}
+
+
+def _vec3(v: Vec3Like, label: str = "vec3") -> dict[str, float]:
+    if len(v) != 3:
+        raise ValueError(f"{label} must have 3 elements, got {len(v)}")
+    return {
+        "x": _finite_float(v[0], f"{label}.x"),
+        "y": _finite_float(v[1], f"{label}.y"),
+        "z": _finite_float(v[2], f"{label}.z"),
+    }
 
 
 def blender_to_bloody(x: float, y: float, z: float) -> tuple[float, float, float]:
@@ -169,9 +200,9 @@ def _between_transform(
 def rrect(w: float, h: float, r: float, segs: int = 10) -> dict[str, Any]:
     return {
         "kind": "rrect",
-        "w": float(w),
-        "h": float(h),
-        "radius": float(r),
+        "w": _finite_float(w, "rrect.w"),
+        "h": _finite_float(h, "rrect.h"),
+        "radius": _finite_float(r, "rrect.r"),
         "corner_segs": int(segs),
     }
 
@@ -182,7 +213,7 @@ rr = rrect
 def circle(r: float, segs: int = 32) -> dict[str, Any]:
     return {
         "kind": "circle",
-        "radius": float(r),
+        "radius": _finite_float(r, "circle.r"),
         "segs": int(segs),
     }
 
@@ -190,8 +221,8 @@ def circle(r: float, segs: int = 32) -> dict[str, Any]:
 def ellipse(rx: float, ry: float, segs: int = 32) -> dict[str, Any]:
     return {
         "kind": "ellipse",
-        "rx": float(rx),
-        "ry": float(ry),
+        "rx": _finite_float(rx, "ellipse.rx"),
+        "ry": _finite_float(ry, "ellipse.ry"),
         "segs": int(segs),
     }
 
@@ -199,7 +230,7 @@ def ellipse(rx: float, ry: float, segs: int = 32) -> dict[str, Any]:
 def ngon(r: float, sides: int) -> dict[str, Any]:
     return {
         "kind": "ngon",
-        "radius": float(r),
+        "radius": _finite_float(r, "ngon.r"),
         "sides": int(sides),
     }
 
@@ -207,8 +238,8 @@ def ngon(r: float, sides: int) -> dict[str, Any]:
 def stadium(w: float, h: float, segs: int = 16) -> dict[str, Any]:
     return {
         "kind": "stadium",
-        "w": float(w),
-        "h": float(h),
+        "w": _finite_float(w, "stadium.w"),
+        "h": _finite_float(h, "stadium.h"),
         "segs": int(segs),
     }
 
@@ -494,6 +525,35 @@ def _view_flags(view: str, mode: str, bone: str | None, focus: str | None, overl
     return flags
 
 
+def _lighting_flags(
+    backdrop_color: str | Vec3Like | None = None,
+    exposure: float | None = None,
+    sun_azimuth: float | None = None,
+    sun_elevation: float | None = None,
+) -> list[str]:
+    flags: list[str] = []
+    if backdrop_color is not None:
+        if isinstance(backdrop_color, str):
+            flags.extend(["--backdrop-color", backdrop_color])
+        else:
+            v = _vec3(backdrop_color, "backdrop_color")
+            r, g, b = v["x"], v["y"], v["z"]
+            if not (0.0 <= r <= 1.0 and 0.0 <= g <= 1.0 and 0.0 <= b <= 1.0):
+                raise ValueError("backdrop_color RGB components must be in [0, 1]")
+            hx = f"#{int(round(r * 255)):02X}{int(round(g * 255)):02X}{int(round(b * 255)):02X}"
+            flags.extend(["--backdrop-color", hx])
+    if exposure is not None:
+        ev = _finite_float(exposure, "exposure")
+        if ev <= 0.0:
+            raise ValueError("exposure must be positive")
+        flags.extend(["--exposure", str(ev)])
+    if sun_azimuth is not None:
+        flags.extend(["--sun-azimuth", str(_finite_float(sun_azimuth, "sun_azimuth"))])
+    if sun_elevation is not None:
+        flags.extend(["--sun-elevation", str(_finite_float(sun_elevation, "sun_elevation"))])
+    return flags
+
+
 def _encode_video(directory: pathlib.Path, frames: list[pathlib.Path], fps: int, video: str) -> str:
     ffmpeg = shutil.which("ffmpeg") or shutil.which("/opt/homebrew/bin/ffmpeg")
     if not ffmpeg:
@@ -537,10 +597,10 @@ def send_studio_command(
         "jsonrpc": "2.0",
         "id": 1,
         "method": "studio.plugin_event",
-        "params_json": json.dumps(envelope, separators=(",", ":")),
+        "params_json": json.dumps(envelope, separators=(",", ":"), allow_nan=False),
         "auth_token": "",
     }
-    payload = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+    payload = (json.dumps(req, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
     with socket.create_connection((host, int(port)), timeout=timeout) as sock:
         sock.sendall(payload)
         buf = bytearray()
@@ -606,6 +666,7 @@ def _joint_spec(
 def hose_driver(
     start_node: str, end_node: str, start_tangent: Vec3Like, end_tangent: Vec3Like,
     helpers: Sequence[str], helper_anchors: Sequence[float] | None = None, slack: float = 0.0,
+    bow: Vec3Like | None = None,
 ) -> dict[str, Any]:
     """Place helper joints at fractions of the posed hose length.
 
@@ -615,9 +676,20 @@ def hose_driver(
         helper_anchors = [(i + 1) / (len(helpers) + 1) for i in range(len(helpers))]
     if not helpers or len(helpers) != len(helper_anchors):
         raise ValueError("Supply at least one hose helper and one anchor per helper")
-    return {"start_node": start_node, "end_node": end_node, "start_tangent": _vec3(start_tangent),
-            "end_tangent": _vec3(end_tangent), "helpers": list(helpers), "helper_anchors": list(helper_anchors),
-            "slack": float(slack)}
+    spec: dict[str, Any] = {
+        "start_node": start_node, "end_node": end_node,
+        "start_tangent": _vec3(start_tangent, "start_tangent"),
+        "end_tangent": _vec3(end_tangent, "end_tangent"),
+        "helpers": list(helpers),
+        "helper_anchors": [_finite_float(a, "helper_anchor") for a in helper_anchors],
+        "slack": _finite_float(slack, "slack"),
+    }
+    if bow is not None:
+        b = _vec3(bow, "bow")
+        if b["x"] * b["x"] + b["y"] * b["y"] + b["z"] * b["z"] <= 1e-16:
+            raise ValueError("bow must be a non-zero vector")
+        spec["bow"] = b
+    return spec
 
 
 def skin_sphere(bone: str, pos: Vec3Like, radii: float | Vec3Like, falloff: float = 0) -> dict[str, Any]:
@@ -704,37 +776,121 @@ class ClipHandle:
         if self._data["baked_frames"]:
             raise ValueError("Cannot mix sparse keys and baked frames")
         self._data["keys"].append(
-            {"t": float(t), "joints": self._model._joint_values(joints or {}), "pose": pose, "ease": ease})
+            {"t": _finite_float(t, "t"), "joints": self._model._joint_values(joints or {}), "pose": pose, "ease": ease})
         return self
 
-    def baked_frame(self, t: float, joints: dict[str, Any]) -> "ClipHandle":
+    def baked_frame(
+        self,
+        t: float,
+        joints: dict[str, Any] | None = None,
+        *,
+        pose: str = "",
+    ) -> "ClipHandle":
         if self._data["keys"]:
             raise ValueError("Cannot mix sparse keys and baked frames")
+        tf = _finite_float(t, "t")
         frames = self._data["baked_frames"]
-        if (not frames and t != 0) or (frames and t <= frames[-1]["t"]) or t > self._data["duration"]:
+        if (not frames and tf != 0) or (frames and tf <= frames[-1]["t"]) or tf > self._data["duration"]:
             raise ValueError("Baked frames must start at zero and advance in time up to the clip duration")
-        frames.append({"t": float(t), "joints": self._model._joint_values(joints)})
+        frames.append({"t": tf, "joints": self._model._joint_values(joints or {}), "pose": str(pose)})
         return self
 
     def oscillate(
-        self, joint: str, amp: float | Vec3Like, phase: float = 0.0, cycles: int = 1,
-        chain: Sequence[str] | None = None, lag: float = 0.0,
+        self,
+        joint: str,
+        amp: float | Vec3Like | dict[str, Any] | None = None,
+        *,
+        cycles: float = 1.0,
+        phase: float = 0.0,
+        offset: float | Vec3Like | None = None,
+        bias: float | Vec3Like | dict[str, Any] | None = None,
+        window: tuple[float, float] | None = None,
+        chain: Sequence[str] | None = None,
+        lag: float = 0.0,
     ) -> "ClipHandle":
-        """Sample a sine every quarter period. Phase is in turns and lag is in seconds."""
-        if not isinstance(cycles, int) or cycles < 1:
-            raise ValueError("cycles must be a positive integer")
-        period = self._data["duration"] / cycles
-        names = [joint, *(chain or ())]
-        for quarter in range(4 * cycles + 1):
-            values = {}
-            for i, name in enumerate(names):
-                scale = math.sin(math.tau * ((quarter % 4) / 4 + phase - i * lag / period))
-                values[name] = amp * scale if isinstance(amp, (int, float)) else [v * scale for v in amp]
-            self.key(self._data["duration"] * quarter / (4 * cycles), values, ease="spline")
+        """Add native sinusoidal oscillation layer(s) evaluated per sample in joint space."""
+        cyc = _finite_float(cycles, "cycles")
+        if cyc <= 0.0:
+            raise ValueError("cycles must be positive")
+        ph = _finite_float(phase, "phase")
+        lag_s = _finite_float(lag, "lag")
+        win_spec: dict[str, float] | None = None
+        if window is not None:
+            if len(window) != 2:
+                raise ValueError("window must be a (from, to) pair")
+            win_spec = {
+                "from": _finite_float(window[0], "window[0]"),
+                "to": _finite_float(window[1], "window[1]"),
+            }
+        slides = {n["id"] for n in self._model._nodes if n.get("joint", {}).get("kind") == "slide"}
+        duration = float(self._data["duration"])
+        names = [str(getattr(joint, "id", joint)), *(str(getattr(c, "id", c)) for c in (chain or ()))]
+        osc_list = self._data.setdefault("oscillations", [])
+        for i, name in enumerate(names):
+            entry: dict[str, Any] = {
+                "joint": name,
+                "cycles": cyc,
+                "phase": ph - i * lag_s * cyc / duration,
+            }
+            is_slide = name in slides
+            if amp is not None:
+                if isinstance(amp, dict):
+                    unknown = set(amp) - _JOINT_VALUE_KEYS
+                    if unknown:
+                        raise ValueError(f"oscillate amp has unknown key(s) {sorted(unknown)}")
+                    if "deg" in amp:
+                        entry["deg"] = _finite_float(amp["deg"], "amp.deg")
+                    if "rot_deg" in amp:
+                        entry["rot_deg"] = _vec3(amp["rot_deg"], "amp.rot_deg")
+                    if "offset" in amp:
+                        entry["offset"] = _vec3(amp["offset"], "amp.offset")
+                elif isinstance(amp, (int, float)) and not isinstance(amp, bool):
+                    val = _finite_float(amp, "amp")
+                    if is_slide:
+                        entry["offset"] = _vec3((val, 0.0, 0.0), "amp")
+                    else:
+                        entry["deg"] = val
+                else:
+                    entry["rot_deg"] = _vec3(amp, "amp")
+            if offset is not None:
+                if isinstance(offset, (int, float)) and not isinstance(offset, bool):
+                    val = _finite_float(offset, "offset")
+                    if is_slide:
+                        entry["offset"] = _vec3((val, 0.0, 0.0), "offset")
+                    else:
+                        entry["bias_deg"] = val
+                else:
+                    entry["offset"] = _vec3(offset, "offset")
+            if bias is not None:
+                if isinstance(bias, dict):
+                    unknown = set(bias) - _JOINT_VALUE_KEYS
+                    if unknown:
+                        raise ValueError(f"oscillate bias has unknown key(s) {sorted(unknown)}")
+                    if "deg" in bias:
+                        entry["bias_deg"] = _finite_float(bias["deg"], "bias.deg")
+                    if "rot_deg" in bias:
+                        entry["bias_rot_deg"] = _vec3(bias["rot_deg"], "bias.rot_deg")
+                    if "offset" in bias:
+                        entry["bias_offset"] = _vec3(bias["offset"], "bias.offset")
+                elif isinstance(bias, (int, float)) and not isinstance(bias, bool):
+                    val = _finite_float(bias, "bias")
+                    if is_slide:
+                        entry["bias_offset"] = _vec3((val, 0.0, 0.0), "bias")
+                    else:
+                        entry["bias_deg"] = val
+                else:
+                    entry["bias_rot_deg"] = _vec3(bias, "bias")
+            if win_spec is not None:
+                entry["window"] = dict(win_spec)
+            osc_list.append(entry)
         return self
 
     def root_motion(self, delta: Vec3Like, yaw_deg: float = 0, bake: bool = False) -> "ClipHandle":
-        self._data.update(root_motion=_vec3(delta), root_yaw_deg=yaw_deg, bake_root_motion=bake)
+        self._data.update(
+            root_motion=_vec3(delta, "root_motion"),
+            root_yaw_deg=_finite_float(yaw_deg, "yaw_deg"),
+            bake_root_motion=bool(bake),
+        )
         return self
 
     def mirror_cycle(self) -> "ClipHandle":
@@ -745,24 +901,121 @@ class ClipHandle:
         self, node: str, socket: str = "ground", window: tuple[float, float] | None = None,
         ik_tip: str = "", heel_socket: str = "", toe_socket: str = "", floor_y: float = 0.0,
         flat_foot: bool = True, lock: bool = True, sole_nodes: list[str] | None = None,
+        pole: Vec3Like | None = None, lock_yaw: bool = True, ramp_frames: float | None = None,
     ) -> "ClipHandle":
-        self._data.setdefault("contacts", []).append({
+        spec: dict[str, Any] = {
             "node": node, "socket": socket, "ik_tip": ik_tip, "heel_socket": heel_socket,
-            "toe_socket": toe_socket, "floor_y": floor_y, "flat_foot": flat_foot, "lock": lock,
+            "toe_socket": toe_socket, "floor_y": _finite_float(floor_y, "floor_y"),
+            "flat_foot": bool(flat_foot), "lock": bool(lock), "lock_yaw": bool(lock_yaw),
             "sole_nodes": list(sole_nodes or []),
-            "windows": [] if window is None else [{"from": window[0], "to": window[1]}]})
+            "windows": [] if window is None else [
+                {"from": _finite_float(window[0], "window[0]"), "to": _finite_float(window[1], "window[1]")}
+            ],
+        }
+        if pole is not None:
+            spec["pole"] = _vec3(pole, "pole")
+        if ramp_frames is not None:
+            rf = _finite_float(ramp_frames, "ramp_frames")
+            if rf < 0.0:
+                raise ValueError("ramp_frames must not be negative")
+            spec["ramp_frames"] = rf
+        self._data.setdefault("contacts", []).append(spec)
         return self
 
     def ik(
-        self, tip: str, targets: Sequence[tuple[float, Vec3Like] | tuple[float, Vec3Like, Vec3Like]],
-        kind: str = "two_bone", chain: int = 2, pole: Vec3Like = (0, 0, 1), weight: float = 1.0,
+        self,
+        tip: str,
+        targets: Sequence[Any],
+        kind: str = "two_bone",
+        chain: int | None = None,
+        pole: Vec3Like | None = None,
+        weight: float = 1.0,
+        *,
+        windows: Sequence[tuple[float, float]] | None = None,
+        ramp_s: float = 0.0,
     ) -> "ClipHandle":
-        """Move joint or socket `tip` through world positions. Each target is `(time, position)` or
-        `(time, position, rot_deg)`. The rotation turns a tip joint away from its rest pose in world axes,
-        so `(0, 0, 0)` keeps a foot level. Targets join in straight lines."""
-        self._data.setdefault("ik", []).append({
-            "tip": tip, "kind": kind, "chain": chain, "weight": weight, "pole": _vec3(pole),
-            "targets": [{"t": t, "pos": _vec3(p), **({"rot_deg": _vec3(turn[0])} if turn else {})} for t, p, *turn in targets]})
+        """Move joint or socket `tip` through world positions or node/socket targets.
+
+        Each target is `(time, pos_or_node)`, `(time, pos_or_node, rot_deg)`,
+        `(time, pos_or_node, rot_deg, pole)`, or a dict with `t` and `pos`/`target_node`
+        plus optional `rot_deg` and `pole`.
+        """
+        if kind not in {"two_bone", "fabrik", "aim"}:
+            raise ValueError(f"Unknown IK kind {kind!r}: expected 'two_bone', 'fabrik', or 'aim'")
+        if chain is None:
+            if kind == "two_bone":
+                eff_chain = 2
+            elif kind == "aim":
+                eff_chain = 1
+            else:
+                raise ValueError("IK kind 'fabrik' requires an explicit `chain` length")
+        else:
+            eff_chain = int(chain)
+            if eff_chain < 1:
+                raise ValueError("IK `chain` must be at least 1")
+        w_val = _finite_float(weight, "weight")
+        ramp_val = _finite_float(ramp_s, "ramp_s")
+        if ramp_val < 0.0:
+            raise ValueError("ramp_s must not be negative")
+
+        norm_targets: list[dict[str, Any]] = []
+        allowed_target_keys = {"t", "pos", "target_node", "rot_deg", "pole"}
+        for item in targets:
+            if isinstance(item, dict):
+                unknown = set(item) - allowed_target_keys
+                if unknown:
+                    raise ValueError(f"IK target has unknown key(s) {sorted(unknown)}")
+                if "t" not in item:
+                    raise ValueError("IK target dict requires 't'")
+                tk: dict[str, Any] = {"t": _finite_float(item["t"], "target.t")}
+                if item.get("target_node"):
+                    tk["target_node"] = str(getattr(item["target_node"], "id", item["target_node"]))
+                elif "pos" in item:
+                    p = item["pos"]
+                    if isinstance(p, (str, NodeHandle)):
+                        tk["target_node"] = p.id if isinstance(p, NodeHandle) else p
+                    else:
+                        tk["pos"] = _vec3(p, "target.pos")
+                else:
+                    raise ValueError("IK target dict requires 'pos' or 'target_node'")
+                if item.get("rot_deg") is not None:
+                    tk["rot_deg"] = _vec3(item["rot_deg"], "target.rot_deg")
+                if item.get("pole") is not None:
+                    tk["pole"] = _vec3(item["pole"], "target.pole")
+                norm_targets.append(tk)
+            else:
+                if not isinstance(item, (tuple, list)) or not 2 <= len(item) <= 4:
+                    raise ValueError(f"Invalid IK target {item!r}: expected 2..4 tuple or dict")
+                t_val = _finite_float(item[0], "target.t")
+                p = item[1]
+                tk = {"t": t_val}
+                if isinstance(p, (str, NodeHandle)):
+                    tk["target_node"] = p.id if isinstance(p, NodeHandle) else p
+                else:
+                    tk["pos"] = _vec3(p, "target.pos")
+                if len(item) >= 3 and item[2] is not None:
+                    tk["rot_deg"] = _vec3(item[2], "target.rot_deg")
+                if len(item) == 4 and item[3] is not None:
+                    tk["pole"] = _vec3(item[3], "target.pole")
+                norm_targets.append(tk)
+
+        spec: dict[str, Any] = {
+            "tip": tip,
+            "kind": kind,
+            "chain": eff_chain,
+            "weight": w_val,
+            "targets": norm_targets,
+        }
+        if pole is not None:
+            spec["pole"] = _vec3(pole, "pole")
+        if windows is not None:
+            spec["windows"] = [
+                {"from": _finite_float(a, "window.from"), "to": _finite_float(b, "window.to")}
+                for a, b in windows
+            ]
+        if ramp_val != 0.0:
+            spec["ramp_s"] = ramp_val
+        self._data.setdefault("ik", []).append(spec)
         return self
 
 
@@ -859,16 +1112,20 @@ class _BuilderMixin:
         name: str | None = None,
         role: str = "",
     ) -> "NodeHandle":
+        proto_name = str(prototype)
+        if not any(p["id"] == proto_name for p in self._model._prototypes):
+            raise ValueError(f"instance {id!r}: unknown prototype {proto_name!r}")
+        mat_name = self._model._check_material(material, f"instance {id!r}")
         node: dict[str, Any] = {
             "id": str(id),
             "name": str(name if name is not None else id),
-            "pos": _vec3(at),
-            "rot_deg": _vec3(rot_deg),
-            "scale": _vec3(scale),
-            "prototype": str(prototype),
+            "pos": _vec3(at, f"instance {id!r}.at"),
+            "rot_deg": _vec3(rot_deg, f"instance {id!r}.rot_deg"),
+            "scale": _vec3(scale, f"instance {id!r}.scale"),
+            "prototype": proto_name,
         }
-        if material:
-            node["material"] = str(material)
+        if mat_name:
+            node["material"] = mat_name
         if role:
             node["role"] = str(role)
         return self._add_node(node, parent)
@@ -890,23 +1147,24 @@ class _BuilderMixin:
         auto_smooth_deg: float = 35.0,
         visible: bool = True,
     ) -> "NodeHandle":
+        mat_name = self._model._check_material(material, f"node {id!r}")
         node: dict[str, Any] = {
             "id": str(id),
             "name": str(name if name is not None else id),
-            "pos": _vec3(at),
-            "rot_deg": _vec3(rot_deg),
-            "scale": _vec3(scale),
-            "material": str(material),
+            "pos": _vec3(at, f"node {id!r}.at"),
+            "rot_deg": _vec3(rot_deg, f"node {id!r}.rot_deg"),
+            "scale": _vec3(scale, f"node {id!r}.scale"),
+            "material": mat_name,
             "geometry": geometry,
             "smooth": bool(smooth),
-            "auto_smooth_deg": float(auto_smooth_deg),
+            "auto_smooth_deg": _finite_float(auto_smooth_deg, "auto_smooth_deg"),
             "visible": bool(visible),
         }
         if role:
             node["role"] = str(role)
         if side:
             node["side"] = str(side)
-        self._model._check_small_emissive_warning(str(id), str(material), geometry, scale)
+        self._model._check_small_emissive_warning(str(id), mat_name, geometry, scale)
         return self._add_node(node, parent)
 
     def box(
@@ -927,8 +1185,8 @@ class _BuilderMixin:
     ) -> "NodeHandle":
         geom = {
             "kind": "box",
-            "size": _vec3(size),
-            "bevel": float(bevel),
+            "size": _vec3(size, f"box {id!r}.size"),
+            "bevel": _finite_float(bevel, f"box {id!r}.bevel"),
             "bevel_segs": int(bevel_segs),
         }
         return self._geom_node(
@@ -987,12 +1245,12 @@ class _BuilderMixin:
     ) -> "NodeHandle":
         geom = {
             "kind": "cylinder",
-            "radius": float(radius),
-            "radius_top": float(radius_top),
-            "length": float(length),
-            "axis": str(axis),
+            "radius": _finite_float(radius, f"cyl {id!r}.radius"),
+            "radius_top": _finite_float(radius_top, f"cyl {id!r}.radius_top"),
+            "length": _finite_float(length, f"cyl {id!r}.length"),
+            "axis": _check_axis(axis, f"cyl {id!r}"),
             "segs": int(segs),
-            "bevel": float(bevel),
+            "bevel": _finite_float(bevel, f"cyl {id!r}.bevel"),
             "bevel_segs": int(bevel_segs),
         }
         return self._geom_node(
@@ -1021,12 +1279,12 @@ class _BuilderMixin:
     ) -> "NodeHandle":
         geom = {
             "kind": "cylinder",
-            "radius": float(radius_bottom),
-            "radius_top": float(radius_top),
-            "length": float(length),
-            "axis": str(axis),
+            "radius": _finite_float(radius_bottom, f"cone {id!r}.radius_bottom"),
+            "radius_top": _finite_float(radius_top, f"cone {id!r}.radius_top"),
+            "length": _finite_float(length, f"cone {id!r}.length"),
+            "axis": _check_axis(axis, f"cone {id!r}"),
             "segs": int(segs),
-            "bevel": float(bevel),
+            "bevel": _finite_float(bevel, f"cone {id!r}.bevel"),
             "bevel_segs": int(bevel_segs),
         }
         return self._geom_node(
@@ -1050,21 +1308,22 @@ class _BuilderMixin:
         name: str | None = None,
         role: str = "",
     ) -> "NodeHandle":
+        mat_name = self._model._check_material(material, f"rod {id!r}")
         node: dict[str, Any] = {
             "id": str(id),
             "name": str(name if name is not None else id),
             "has_span": True,
-            "span_from": _vec3(p),
-            "span_to": _vec3(q),
-            "span_up": _vec3(up_hint),
-            "material": str(material),
+            "span_from": _vec3(p, f"rod {id!r}.p"),
+            "span_to": _vec3(q, f"rod {id!r}.q"),
+            "span_up": _vec3(up_hint, f"rod {id!r}.up_hint"),
+            "material": mat_name,
             "geometry": {
                 "kind": "cylinder",
-                "radius": float(radius),
+                "radius": _finite_float(radius, f"rod {id!r}.radius"),
                 "radius_top": -1.0,
                 "axis": "y",
                 "segs": int(segs),
-                "bevel": float(bevel),
+                "bevel": _finite_float(bevel, f"rod {id!r}.bevel"),
                 "bevel_segs": int(bevel_segs),
             },
         }
@@ -1091,9 +1350,9 @@ class _BuilderMixin:
     ) -> "NodeHandle":
         geom = {
             "kind": "torus",
-            "major_r": float(major_r),
-            "minor_r": float(minor_r),
-            "axis": str(axis),
+            "major_r": _finite_float(major_r, f"torus {id!r}.major_r"),
+            "minor_r": _finite_float(minor_r, f"torus {id!r}.minor_r"),
+            "axis": _check_axis(axis, f"torus {id!r}"),
             "major_segs": int(major_segs),
             "minor_segs": int(minor_segs),
         }
@@ -1124,12 +1383,12 @@ class _BuilderMixin:
     ) -> "NodeHandle":
         geom = {
             "kind": "slab",
-            "w": float(w),
-            "h": float(h),
-            "radius": float(r),
-            "depth": float(depth),
-            "axis": str(axis),
-            "bevel": float(bevel),
+            "w": _finite_float(w, f"slab {id!r}.w"),
+            "h": _finite_float(h, f"slab {id!r}.h"),
+            "radius": _finite_float(r, f"slab {id!r}.r"),
+            "depth": _finite_float(depth, f"slab {id!r}.depth"),
+            "axis": _check_axis(axis, f"slab {id!r}"),
+            "bevel": _finite_float(bevel, f"slab {id!r}.bevel"),
             "bevel_segs": int(bevel_segs),
             "corner_segs": int(corner_segs),
         }
@@ -1161,13 +1420,13 @@ class _BuilderMixin:
     ) -> "NodeHandle":
         geom = {
             "kind": "rim",
-            "w": float(w),
-            "h": float(h),
-            "radius": float(r),
-            "wall": float(wall),
-            "depth": float(depth),
-            "axis": str(axis),
-            "bevel": float(bevel),
+            "w": _finite_float(w, f"rim {id!r}.w"),
+            "h": _finite_float(h, f"rim {id!r}.h"),
+            "radius": _finite_float(r, f"rim {id!r}.r"),
+            "wall": _finite_float(wall, f"rim {id!r}.wall"),
+            "depth": _finite_float(depth, f"rim {id!r}.depth"),
+            "axis": _check_axis(axis, f"rim {id!r}"),
+            "bevel": _finite_float(bevel, f"rim {id!r}.bevel"),
             "bevel_segs": int(bevel_segs),
             "corner_segs": int(corner_segs),
         }
@@ -1195,10 +1454,10 @@ class _BuilderMixin:
     ) -> "NodeHandle":
         geom = {
             "kind": "loft",
-            "axis": str(axis),
+            "axis": _check_axis(axis, f"loft {id!r}"),
             "sections": [_normalize_loft_section(s) for s in sections],
             "closed_loop": bool(closed_loop),
-            "cap_bevel": float(cap_bevel),
+            "cap_bevel": _finite_float(cap_bevel, f"loft {id!r}.cap_bevel"),
             "cap_bevel_segs": int(cap_bevel_segs),
         }
         return self._geom_node(
@@ -1210,12 +1469,12 @@ class _BuilderMixin:
         self,
         id: str,
         at: Vec3Like,
-        points: Sequence[Vec2Like],
+        points: Sequence[Vec2Like] | dict[str, Any],
         material: str,
         axis: str = "y",
         segs: int = 32,
         angle_deg: float = 360.0,
-        cap_ends: bool = True,
+        cap_ends: bool | None = None,
         rot_deg: Vec3Like = (0.0, 0.0, 0.0),
         *,
         scale: Vec3Like = (1.0, 1.0, 1.0),
@@ -1223,13 +1482,39 @@ class _BuilderMixin:
         name: str | None = None,
         role: str = "",
     ) -> "NodeHandle":
+        if isinstance(points, dict):
+            kind = points.get("kind")
+            if kind != "polygon":
+                raise ValueError(
+                    f"lathe {id!r} only accepts a point sequence or polygon() profile, got {kind!r}"
+                )
+            raw_pts = points.get("points", [])
+            pts = [
+                _vec2((p["x"], p["y"]) if isinstance(p, dict) else p, f"lathe {id!r}.points[{i}]")
+                for i, p in enumerate(raw_pts)
+            ]
+            closed = bool(points.get("closed", True))
+            if closed:
+                if len(pts) >= 2 and (pts[0]["x"] != pts[-1]["x"] or pts[0]["y"] != pts[-1]["y"]):
+                    pts.append(dict(pts[0]))
+                eff_cap_ends = False if cap_ends is None else bool(cap_ends)
+            else:
+                eff_cap_ends = True if cap_ends is None else bool(cap_ends)
+        else:
+            pts = [_vec2(p, f"lathe {id!r}.points[{i}]") for i, p in enumerate(points)]
+            eff_cap_ends = True if cap_ends is None else bool(cap_ends)
+        if len(pts) < 2:
+            raise ValueError(f"lathe {id!r} requires at least 2 profile points")
+        for i, pt in enumerate(pts):
+            if pt["x"] < 0.0:
+                raise ValueError(f"lathe {id!r}: points[{i}] has negative radius r={pt['x']}")
         geom = {
             "kind": "lathe",
-            "axis": str(axis),
-            "points": [_vec2(p) for p in points],
+            "axis": _check_axis(axis, f"lathe {id!r}"),
+            "points": pts,
             "segs": int(segs),
-            "angle_deg": float(angle_deg),
-            "cap_ends": bool(cap_ends),
+            "angle_deg": _finite_float(angle_deg, f"lathe {id!r}.angle_deg"),
+            "cap_ends": eff_cap_ends,
         }
         return self._geom_node(
             id, at, geom, material,
@@ -1259,27 +1544,44 @@ class _BuilderMixin:
         name: str | None = None,
         role: str = "",
     ) -> "NodeHandle":
-        prof = dict(profile) if profile is not None else circle(radius, segs=segs)
+        if cap not in _VALID_TUBE_CAPS:
+            raise ValueError(f"tube {id!r}: invalid cap {cap!r}, expected 'flat', 'round', or 'point'")
+        path_pts = [_vec3(p, f"tube {id!r}.path[{i}]") for i, p in enumerate(path)]
+        scale_list: list[float] = []
+        if scales is not None:
+            scale_list = [_finite_float(s, f"tube {id!r}.scales[{i}]") for i, s in enumerate(scales)]
+            if len(scale_list) != len(path_pts):
+                raise ValueError(
+                    f"tube {id!r}: scales length ({len(scale_list)}) must match path length ({len(path_pts)})"
+                )
+            for i, s in enumerate(scale_list):
+                if s <= 0.0:
+                    raise ValueError(f"tube {id!r}: scales[{i}] must be positive, got {s!r}")
+        rad_val = _finite_float(radius, f"tube {id!r}.radius")
+        prof = dict(profile) if profile is not None else circle(rad_val, segs=segs)
         mat_bands: list[dict[str, Any]] = []
         if bands is not None:
-            for b in bands:
+            for i, b in enumerate(bands):
                 if isinstance(b, dict):
-                    mat_bands.append({"from_t": float(b["from_t"]), "material": str(b["material"])})
+                    ft = _finite_float(b["from_t"], f"tube {id!r}.bands[{i}].from_t")
+                    bm = self._model._check_material(str(b["material"]), f"tube {id!r}.bands[{i}]")
                 else:
-                    mat_bands.append({"from_t": float(b[0]), "material": str(b[1])})
+                    ft = _finite_float(b[0], f"tube {id!r}.bands[{i}].from_t")
+                    bm = self._model._check_material(str(b[1]), f"tube {id!r}.bands[{i}]")
+                mat_bands.append({"from_t": ft, "material": bm})
         geom = {
             "kind": "tube" if profile is None else "sweep",
-            "path": [_vec3(p) for p in path],
-            "path_scale": [float(s) for s in scales] if scales is not None else [],
+            "path": path_pts,
+            "path_scale": scale_list,
             "cap_style": str(cap),
             "material_bands": mat_bands,
-            "radius": float(radius),
+            "radius": rad_val,
             "segs": int(segs),
             "profile": prof,
             "path_segs_per_span": int(segs_per_span),
             "smooth_spline": bool(smooth_spline),
             "cap_ends": bool(cap_ends),
-            "up_hint": _vec3(up_hint if up_hint is not None else (0.0, 1.0, 0.0)),
+            "up_hint": _vec3(up_hint if up_hint is not None else (0.0, 1.0, 0.0), f"tube {id!r}.up_hint"),
         }
         return self._geom_node(
             id, at, geom, material,
@@ -1305,10 +1607,14 @@ class _BuilderMixin:
         Supports per-primitive `material=...` overrides and `sdf_paint(prim, material)`
         volumes inside a single closed node with crisp material seams.
         """
+        prim_list = [dict(p) for p in prims]
+        for i, p in enumerate(prim_list):
+            if p.get("material"):
+                self._model._check_material(p["material"], f"sdf {id!r}.prims[{i}]")
         geom = {
             "kind": "sdf",
-            "voxel": 0.0 if voxel is None else float(voxel),
-            "sdf": [dict(p) for p in prims],
+            "voxel": 0.0 if voxel is None else _finite_float(voxel, f"sdf {id!r}.voxel"),
+            "sdf": prim_list,
         }
         return self._geom_node(
             id, at, geom, material,
@@ -1328,17 +1634,21 @@ class _BuilderMixin:
         bevel_segs: int = 2,
         rot_deg: Vec3Like = (0.0, 0.0, 0.0),
         *,
+        depth_segs: int = 1,
         scale: Vec3Like = (1.0, 1.0, 1.0),
         parent: str | None = None,
         name: str | None = None,
         role: str = "",
     ) -> "NodeHandle":
+        if int(depth_segs) < 1:
+            raise ValueError(f"extrude {id!r}: depth_segs must be at least 1, got {depth_segs!r}")
         geom = {
             "kind": "extrude",
             "profile": dict(profile),
-            "depth": float(depth),
-            "axis": str(axis),
-            "bevel": float(bevel),
+            "depth": _finite_float(depth, f"extrude {id!r}.depth"),
+            "depth_segs": int(depth_segs),
+            "axis": _check_axis(axis, f"extrude {id!r}"),
+            "bevel": _finite_float(bevel, f"extrude {id!r}.bevel"),
             "bevel_segs": int(bevel_segs),
         }
         return self._geom_node(
@@ -1369,17 +1679,20 @@ class _BuilderMixin:
         Large faces have the most influence on the shading, which keeps panels flat next to small bevels.
         Set `angle_normals` for a mesh with uneven triangles, such as a scan, so that face size does not count.
         """
+        pos_list: list[dict[str, float]] = []
+        for vi, p in enumerate(positions):
+            pos_list.append(_vec3(p, f"mesh {id!r} vertex {vi}"))
         geom: dict[str, Any] = {
             "kind": "mesh",
-            "positions": [_vec3(p) for p in positions],
+            "positions": pos_list,
             "faces": [[int(idx) for idx in f] for f in faces],
             "smooth": bool(smooth),
-            "auto_smooth_deg": float(auto_smooth_deg),
+            "auto_smooth_deg": _finite_float(auto_smooth_deg, f"mesh {id!r}.auto_smooth_deg"),
         }
         if angle_normals:
             geom["angle_normals"] = True
         if face_materials is not None:
-            names = [str(n) for n in face_materials]
+            names = [self._model._check_material(str(n), f"mesh {id!r}.face_materials") for n in face_materials]
             if len(names) != len(geom["faces"]):
                 raise ValueError(f"Mesh {id!r} has {len(geom['faces'])} faces but {len(names)} face materials")
             slots = {str(material): 0}
@@ -1462,6 +1775,10 @@ class _BuilderMixin:
         bevel: float = 1.5,
         spacing: float | None = None,
         reach: float | None = None,
+        allow_gaps: bool = False,
+        at: Vec3Like = (0.0, 0.0, 0.0),
+        rot_deg: Vec3Like = (0.0, 0.0, 0.0),
+        scale: Vec3Like = (1.0, 1.0, 1.0),
         auto_smooth_deg: float = 38.0,
         parent: str | None = None,
         name: str | None = None,
@@ -1471,129 +1788,233 @@ class _BuilderMixin:
 
         `fn` is the distance function of the surface, as for `field`. `outline` is a profile such as
         `rrect(80, 40, 10)`. It is projected along `axis`, one of x, y, z, -x, -y and -z, which points away from
-        the surface toward the viewer. The profile spans x and y for z, z and y for x, and x and z for y.
-        `center` moves it in that plane. `bottom` and `top` are heights over the surface, and negative values lie
-        inside. The top follows the surface and has a rounded edge of width `bevel`.
+        the surface toward the viewer. The profile `(u, v)` axes match `axis_basis`: `(-Z, +Y)` for `x`,
+        `(+X, -Z)` for `y`, and `(+X, +Y)` for `z`. `center` moves it in that plane. `bottom` and `top` are
+        heights over the surface, and negative values lie inside. The top follows the surface and has a rounded
+        edge of width `bevel`.
 
         `frame=(inner, outer)` makes a ring that covers the outline from `inner` inside it to `outer` outside it.
         The points along the outline adapt to the curve of the surface. Set `spacing` for an even distance between
         them. The outermost surface along `axis` counts. Set `reach` to start the search closer to the node origin,
-        below a part that hides the surface.
+        below a part that hides the surface. Set `allow_gaps=True` to omit faces whose rays miss the surface.
         """
         np = _numpy()
-        side = -1.0 if axis.startswith("-") else 1.0
-        w = {"x": 0, "y": 1, "z": 2}.get(axis.lstrip("-"), -1)
-        if w < 0:
+        axis_norm = str(axis).lower() if isinstance(axis, str) else ""
+        side = -1.0 if axis_norm.startswith("-") else 1.0
+        base_axis = axis_norm[1:] if axis_norm.startswith("-") else axis_norm
+        basis_map = {
+            "x": (2, -1.0, 1, 1.0, 0),
+            "y": (0, 1.0, 2, -1.0, 1),
+            "z": (0, 1.0, 1, 1.0, 2),
+        }
+        if base_axis not in basis_map:
             raise ValueError(f"Plate {id!r} has axis {axis!r}. Use x, y, z, -x, -y or -z")
-        if not top > bottom:
+        top_f = _finite_float(top, f"plate {id!r}.top")
+        bottom_f = _finite_float(bottom, f"plate {id!r}.bottom")
+        if not top_f > bottom_f:
             raise ValueError(f"Plate {id!r} needs top above bottom")
-        across, along = (0 if w == 2 else 2 if w == 0 else 0), (2 if w == 1 else 1)
+        across, u_sign, along, v_sign, w = basis_map[base_axis]
         rough = _outline_points(outline, math.inf)
         size = float(np.abs(rough).max())
-        error = size / 300
-        middle = np.array([float(c) for c in _vec2(center).values()])
-        far = 4 * (size + float(np.abs(middle).max()))
+        error = size / 300.0
+        c2 = _vec2(center, f"plate {id!r}.center")
+        middle = np.array([c2["x"], c2["y"]], dtype=np.float64)
+        far = 4.0 * (size + float(np.abs(middle).max()))
         if reach is None:
-            probe = np.zeros((len(rough), 3))
-            probe[:, across], probe[:, along] = (rough + middle).T
+            probe = np.zeros((len(rough), 3), dtype=np.float64)
+            uv_probe = rough + middle
+            probe[:, across] = u_sign * uv_probe[:, 0]
+            probe[:, along] = v_sign * uv_probe[:, 1]
             for _ in range(8):
                 probe[:, w] = side * far
-                if np.all(np.asarray(fn(probe.copy())) > max(top, 0)):
+                if np.all(np.asarray(fn(probe.copy()), dtype=np.float64) > max(top_f, 0.0)):
                     break
-                far *= 2
+                far *= 2.0
         else:
-            far = float(reach)
+            far = _finite_float(reach, f"plate {id!r}.reach")
 
-        def lift(points: Any, height: float) -> Any:
+        steps = np.linspace(far, -far, 241)
+
+        def lift(points: Any, height: float) -> tuple[Any, Any]:
             n = len(points)
-            place = np.zeros((n, 3))
-            place[:, across], place[:, along] = (points + middle).T
+            if n == 0:
+                return np.zeros((0, 3), dtype=np.float64), np.zeros(0, dtype=bool)
+            uv = points + middle
+            base_xy = np.zeros((n, 3), dtype=np.float64)
+            base_xy[:, across] = u_sign * uv[:, 0]
+            base_xy[:, along] = v_sign * uv[:, 1]
 
-            def at(depth: Any) -> Any:
-                place[:, w] = side * depth
-                return np.asarray(fn(place.copy()), dtype=np.float64) - height
+            chunk_steps = max(1, min(len(steps), 65536 // max(n, 1)))
+            values = np.empty((len(steps), n), dtype=np.float64)
+            for s0 in range(0, len(steps), chunk_steps):
+                sl = steps[s0:s0 + chunk_steps]
+                k = len(sl)
+                batch = np.broadcast_to(base_xy[None, :, :], (k, n, 3)).copy()
+                batch[:, :, w] = (side * sl)[:, None]
+                values[s0:s0 + k] = np.asarray(fn(batch.reshape(k * n, 3)), dtype=np.float64).reshape(k, n) - height
 
-            steps = np.linspace(far, -far, 241)
-            row = np.arange(n)
-            values = np.stack([at(d) for d in steps])
-            hit = np.argmax(values < 0, axis=0)
-            if np.any(hit == 0):
-                u, v = (points + middle)[np.flatnonzero(hit == 0)[0]]
-                raise ValueError(f"Plate {id!r} leaves the surface at {float(u):.1f}, {float(v):.1f} seen along {axis}. "
-                                 "Shrink or move the outline.")
-            out, into = steps[hit - 1], steps[hit]
-            for _ in range(40):
-                half = (out + into) / 2
-                deep = at(half) < 0
-                out, into = np.where(deep, out, half), np.where(deep, half, into)
-            place[:, w] = side * into
-            return place[row]
+            hit = np.argmax(values < 0.0, axis=0)
+            valid = hit > 0
+            if not np.all(valid) and not allow_gaps:
+                u, v = uv[np.flatnonzero(~valid)[0]]
+                raise ValueError(
+                    f"Plate {id!r} leaves the surface at {float(u):.1f}, {float(v):.1f} seen along {axis}. "
+                    "Shrink or move the outline."
+                )
+            place = base_xy.copy()
+            idx_valid = np.flatnonzero(valid)
+            if len(idx_valid) > 0:
+                sub = base_xy[idx_valid].copy()
+                out = steps[hit[idx_valid] - 1].copy()
+                into = steps[hit[idx_valid]].copy()
+                for _ in range(28):
+                    half = 0.5 * (out + into)
+                    sub[:, w] = side * half
+                    deep = np.asarray(fn(sub), dtype=np.float64) < height
+                    out = np.where(deep, out, half)
+                    into = np.where(deep, half, into)
+                place[idx_valid, w] = side * into
+            return place, valid
 
-        def stray(a: Any, b: Any) -> float:
-            on_a, on_b = lift(a, top), lift(b, top)
-            return max(float(np.linalg.norm(lift(a + (b - a) * k, top) - on_a - (on_b - on_a) * k, axis=1).max())
-                       for k in (0.25, 0.5, 0.75))
+        def edge_deviation(a: Any, b: Any, on_a: Any, val_a: Any, on_b: Any, val_b: Any) -> tuple[Any, Any]:
+            duv = np.linalg.norm(b - a, axis=1)
+            err = np.zeros(len(a), dtype=np.float64)
+            dw = np.abs(on_b[:, w] - on_a[:, w])
+            both = val_a & val_b
+            if np.any(both):
+                idx = np.flatnonzero(both)
+                a_v, b_v = a[idx], b[idx]
+                oa_v, ob_v = on_a[idx], on_b[idx]
+                mids = np.concatenate([a_v + (b_v - a_v) * k for k in (0.25, 0.5, 0.75)], axis=0)
+                lifted, v_mid = lift(mids, top_f)
+                m_cnt = len(idx)
+                max_e = np.zeros(m_cnt, dtype=np.float64)
+                for ci, k in enumerate((0.25, 0.5, 0.75)):
+                    seg_l = lifted[ci * m_cnt:(ci + 1) * m_cnt]
+                    seg_v = v_mid[ci * m_cnt:(ci + 1) * m_cnt]
+                    interp = oa_v + (ob_v - oa_v) * k
+                    d = np.linalg.norm(seg_l - interp, axis=1)
+                    max_e = np.where(seg_v, np.maximum(max_e, d), max_e)
+                err[idx] = max_e
+            steep = (dw > 2.0 * np.maximum(duv, 1e-12)) | (err > 1.5 * np.maximum(duv, 1e-12))
+            return err, steep
 
-        step = float(spacing) if spacing else size
-        while not spacing and step > size / 48:
-            base = _outline_points(outline, step, error / 4)
-            if stray(base, np.roll(base, -1, axis=0)) <= error:
-                break
-            step /= 2
-        base = _outline_points(outline, step, 0.0 if spacing else error / 4)
-        positions, loops, count = [], [], 0
+        if spacing is not None:
+            base = _outline_points(outline, _finite_float(spacing, f"plate {id!r}.spacing"), 0.0)
+        else:
+            base = _outline_points(outline, size, error / 4.0)
+            min_edge = size / 48.0
+            disc_edge = size / 10.0
+            for _ in range(6):
+                on_b, val_b = lift(base, top_f)
+                nxt = np.roll(base, -1, axis=0)
+                on_n, val_n = np.roll(on_b, -1, axis=0), np.roll(val_b, -1)
+                duv = np.linalg.norm(nxt - base, axis=1)
+                err, steep = edge_deviation(base, nxt, on_b, val_b, on_n, val_n)
+                need = (err > error) & (duv > min_edge) & (~(steep & (duv <= disc_edge)))
+                if not np.any(need) or len(base) >= 192:
+                    break
+                new_pts = []
+                for i in range(len(base)):
+                    new_pts.append(base[i])
+                    if need[i]:
+                        new_pts.append(0.5 * (base[i] + nxt[i]))
+                base = np.asarray(new_pts, dtype=np.float64)
+
+        positions_list, valid_list, loops, count = [], [], [], 0
 
         def add(points: Any, owner: Any, height: float) -> None:
             nonlocal count
-            positions.append(lift(points, height))
+            pts3, val = lift(points, height)
+            positions_list.append(pts3)
+            valid_list.append(val)
             loops.append(owner + count)
             count += len(points)
 
         def ring(grow: float, height: float) -> None:
             add(*_offset_outline(base, grow), height)
 
-        bevel = min(float(bevel), (top - bottom) * 0.8)
+        bevel_f = min(_finite_float(bevel, f"plate {id!r}.bevel"), (top_f - bottom_f) * 0.8)
         turn = np.radians([0, 30, 60, 90])
         if frame is not None:
-            inner, outer = (float(f) for f in frame)
-            bevel = min(bevel, (inner + outer) * 0.45)
-            ring(-inner, bottom)
-            ring(outer, bottom)
+            inner, outer = (_finite_float(f, f"plate {id!r}.frame") for f in frame)
+            bevel_f = min(bevel_f, (inner + outer) * 0.45)
+            ring(-inner, bottom_f)
+            ring(outer, bottom_f)
             for q in turn:
-                ring(outer - bevel + bevel * math.cos(q), top - bevel + bevel * math.sin(q))
+                ring(outer - bevel_f + bevel_f * math.cos(q), top_f - bevel_f + bevel_f * math.sin(q))
             for q in turn[::-1]:
-                ring(-inner + bevel - bevel * math.cos(q), top - bevel + bevel * math.sin(q))
+                ring(-inner + bevel_f - bevel_f * math.cos(q), top_f - bevel_f + bevel_f * math.sin(q))
             loops.append(loops[0])
         else:
-            last, owner = _offset_outline(base, -bevel)
+            last, owner = _offset_outline(base, -bevel_f)
             heart = _outline_heart(last, id)
-            ring(0, bottom)
+            ring(0.0, bottom_f)
             for q in turn:
-                ring(bevel * (math.cos(q) - 1), top - bevel + bevel * math.sin(q))
+                ring(bevel_f * (math.cos(q) - 1.0), top_f - bevel_f + bevel_f * math.sin(q))
             copies = 1
-            while copies < 16:
-                spokes = [heart + (last - heart) * k for k in np.linspace(1, 0, copies + 1)]
-                if stray(np.concatenate(spokes[:-1]), np.concatenate(spokes[1:])) <= error:
+            disc_spoke = size / 8.0
+            min_spoke = size / 48.0
+            while copies < 16 and len(base) * (copies + 7) < 1350:
+                spokes = [heart + (last - heart) * k for k in np.linspace(1.0, 0.0, copies + 1)]
+                stacked = np.concatenate(spokes, axis=0)
+                lifted_all, valid_all = lift(stacked, top_f)
+                m_ring = len(last)
+                a_pts, b_pts = stacked[:-m_ring], stacked[m_ring:]
+                on_a, val_a = lifted_all[:-m_ring], valid_all[:-m_ring]
+                on_b, val_b = lifted_all[m_ring:], valid_all[m_ring:]
+                duv = np.linalg.norm(b_pts - a_pts, axis=1)
+                err, steep = edge_deviation(a_pts, b_pts, on_a, val_a, on_b, val_b)
+                need = (err > error) & (duv > min_spoke) & (~(steep & (duv <= disc_spoke)))
+                if not np.any(need):
                     break
                 copies *= 2
             for k in range(1, copies):
-                add(heart + (last - heart) * (1 - k / copies), owner, top)
-            for height in (bottom, top):
+                add(heart + (last - heart) * (1.0 - k / copies), owner, top_f)
+            for height in (bottom_f, top_f):
                 add(heart[None], np.zeros(len(base), dtype=int), height)
             loops.insert(0, loops.pop(-2))
-        positions = np.concatenate(positions)
+
+        positions = np.concatenate(positions_list)
+        valid_verts = np.concatenate(valid_list)
+        all_valid = bool(np.all(valid_verts))
         faces = []
         for low, high in zip(loops, loops[1:]):
             for quad in zip(low, np.roll(low, -1), np.roll(high, -1), high):
                 face = [int(v) for k, v in enumerate(quad) if v != quad[k - 1]]
-                if len(set(face)) > 2:
+                if len(set(face)) > 2 and (all_valid or all(valid_verts[v] for v in face)):
                     faces.append(face)
-        shifted = positions - positions.mean(axis=0)
-        volume = sum(np.dot(shifted[f[0]], np.cross(shifted[f[k]], shifted[f[k + 1]])) for f in faces for k in range(1, len(f) - 1))
-        if volume < 0:
-            faces = [f[::-1] for f in faces]
-        return self.mesh(id, positions.tolist(), faces, material, auto_smooth_deg=auto_smooth_deg,
-                         parent=parent, name=name, role=role)
+        if not faces:
+            raise ValueError(f"Plate {id!r} missed the surface completely along {axis}")
+        if not all_valid:
+            used = np.unique([v for f in faces for v in f])
+            remap = np.full(len(positions), -1, dtype=int)
+            remap[used] = np.arange(len(used))
+            positions = positions[used]
+            faces = [[int(remap[v]) for v in f] for f in faces]
+            axis_vec = np.zeros(3, dtype=np.float64)
+            axis_vec[w] = side
+            # Flip if the majority of outward-facing top faces point opposite the projection axis.
+            normal_sum = 0.0
+            for f in faces:
+                nrm = np.cross(positions[f[1]] - positions[f[0]], positions[f[2]] - positions[f[0]])
+                normal_sum += float(np.dot(nrm, axis_vec))
+            if normal_sum < 0.0:
+                faces = [f[::-1] for f in faces]
+        else:
+            shifted = positions - positions.mean(axis=0)
+            volume = sum(
+                np.dot(shifted[f[0]], np.cross(shifted[f[k]], shifted[f[k + 1]]))
+                for f in faces for k in range(1, len(f) - 1)
+            )
+            if volume < 0:
+                faces = [f[::-1] for f in faces]
+        return self.mesh(
+            id, positions.tolist(), faces, material,
+            at=at, rot_deg=rot_deg, scale=scale,
+            auto_smooth_deg=auto_smooth_deg,
+            parent=parent, name=name, role=role,
+        )
 
 
 class NodeHandle(_BuilderMixin):
@@ -1615,16 +2036,16 @@ class NodeHandle(_BuilderMixin):
         eps = weld_eps if weld_eps is not None else (0.5 if self._model.units == "mm" else 0.0005)
         return self._push_mod({
             "kind": "mirror",
-            "axis": str(axis),
+            "axis": _check_axis(axis, f"mirror on {self.id!r}"),
             "weld": bool(weld),
-            "weld_eps": float(eps),
+            "weld_eps": _finite_float(eps, "weld_eps"),
         })
 
     def array_linear(self, count: int, offset: Vec3Like) -> "NodeHandle":
         return self._push_mod({
             "kind": "array_linear",
             "count": int(count),
-            "offset": _vec3(offset),
+            "offset": _vec3(offset, f"array_linear on {self.id!r}.offset"),
         })
 
     def array_radial(
@@ -1638,10 +2059,10 @@ class NodeHandle(_BuilderMixin):
         return self._push_mod({
             "kind": "array_radial",
             "count": int(count),
-            "axis": str(axis),
-            "radius": float(radius),
-            "angle_deg": float(angle_deg),
-            "start_deg": float(start_deg),
+            "axis": _check_axis(axis, f"array_radial on {self.id!r}"),
+            "radius": _finite_float(radius, "radius"),
+            "angle_deg": _finite_float(angle_deg, "angle_deg"),
+            "start_deg": _finite_float(start_deg, "start_deg"),
         })
 
     def subdiv(self, levels: int = 1) -> "NodeHandle":
@@ -1653,29 +2074,33 @@ class NodeHandle(_BuilderMixin):
     def solidify(self, thickness: float) -> "NodeHandle":
         return self._push_mod({
             "kind": "solidify",
-            "thickness": float(thickness),
+            "thickness": _finite_float(thickness, "thickness"),
         })
 
     def taper(self, axis: str = "y", factor: float = 0.5) -> "NodeHandle":
         return self._push_mod({
             "kind": "taper",
-            "axis": str(axis),
-            "factor": float(factor),
+            "axis": _check_axis(axis, f"taper on {self.id!r}"),
+            "factor": _finite_float(factor, "factor"),
         })
 
     def bend(self, axis: str = "y", bend_axis: str = "x", angle_deg: float = 45.0) -> "NodeHandle":
+        ax = _check_axis(axis, f"bend on {self.id!r}.axis")
+        bax = _check_axis(bend_axis, f"bend on {self.id!r}.bend_axis")
+        if bax == ax:
+            raise ValueError(f"bend on {self.id!r}: bend_axis {bend_axis!r} must differ from axis {axis!r}")
         return self._push_mod({
             "kind": "bend",
-            "axis": str(axis),
-            "bend_axis": str(bend_axis),
-            "angle_deg": float(angle_deg),
+            "axis": ax,
+            "bend_axis": bax,
+            "angle_deg": _finite_float(angle_deg, "angle_deg"),
         })
 
     def twist(self, axis: str = "y", angle_deg: float = 45.0) -> "NodeHandle":
         return self._push_mod({
             "kind": "twist",
-            "axis": str(axis),
-            "angle_deg": float(angle_deg),
+            "axis": _check_axis(axis, f"twist on {self.id!r}"),
+            "angle_deg": _finite_float(angle_deg, "angle_deg"),
         })
 
     def weighted_normals(self, auto_smooth_deg: float = 30.0) -> "NodeHandle":
@@ -1754,7 +2179,9 @@ class NodeHandle(_BuilderMixin):
     ) -> "NodeHandle":
         if mode not in {"auto", "nearest"}:
             raise ValueError("Use auto or nearest here, or call skin_path, skin_transfer or skin_explicit")
-        return self._set_skin(mode, bones, blend=blend, smooth_iters=smooth_iters,
+        if not isinstance(max_influences, int) or isinstance(max_influences, bool) or not 1 <= max_influences <= 4:
+            raise ValueError(f"max_influences must be an integer between 1 and 4, got {max_influences!r}")
+        return self._set_skin(mode, bones, blend=_finite_float(blend, "blend"), smooth_iters=int(smooth_iters),
                               regions=list(regions), max_influences=max_influences)
 
     def skin_nearest(self, bones: Sequence[str] = (), **options: Any) -> "NodeHandle":
@@ -1767,7 +2194,7 @@ class NodeHandle(_BuilderMixin):
         if len(joints) != len(weights) or any(len(j) != 4 or len(w) != 4 for j, w in zip(joints, weights)):
             raise ValueError("Supply four joint indices and four weights per vertex")
         return self._set_skin("explicit", bones, explicit_joints=[list(row) for row in joints],
-                              explicit_weights=[dict(zip("xyzw", map(float, row))) for row in weights])
+                              explicit_weights=[dict(zip("xyzw", (_finite_float(v, "weight") for v in row))) for row in weights])
 
     def skin_path(
         self, bones: Sequence[str], *, blend: float = 0.25, path_points: Sequence[Vec3Like] = (),
@@ -1776,16 +2203,21 @@ class NodeHandle(_BuilderMixin):
     ) -> "NodeHandle":
         if anchors and len(anchors) != len(bones):
             raise ValueError("Supply one anchor per path bone")
-        return self._set_skin("path", bones, blend=blend, path_points=[_vec3(p) for p in path_points],
-                              anchors=list(anchors), rigid_start_len=rigid_start_len,
-                              rigid_end_len=rigid_end_len, hose_driver=hose_driver)
+        return self._set_skin("path", bones, blend=_finite_float(blend, "blend"),
+                              path_points=[_vec3(p, "path_points") for p in path_points],
+                              anchors=[_finite_float(a, "anchor") for a in anchors],
+                              rigid_start_len=_finite_float(rigid_start_len, "rigid_start_len"),
+                              rigid_end_len=_finite_float(rigid_end_len, "rigid_end_len"),
+                              hose_driver=hose_driver)
 
     def skin_transfer(
         self, hosts: Sequence[str], *, max_dist: float = 0, normal_min_dot: float = -1,
-        regions: Sequence[dict[str, Any]] = (),
+        rigid: bool = False, regions: Sequence[dict[str, Any]] = (),
     ) -> "NodeHandle":
-        return self._set_skin("transfer", **{"from": list(hosts)}, max_transfer_dist=max_dist,
-                              transfer_normal_min_dot=normal_min_dot, regions=list(regions))
+        return self._set_skin("transfer", **{"from": list(hosts)},
+                              max_transfer_dist=_finite_float(max_dist, "max_dist"),
+                              transfer_normal_min_dot=_finite_float(normal_min_dot, "normal_min_dot"),
+                              rigid=bool(rigid), regions=list(regions))
 
     def bind(self, bone_id: str) -> "NodeHandle":
         self._data.pop("skin", None)
@@ -1814,23 +2246,37 @@ def smoothstep(low: Any, high: Any, x: Any) -> Any:
     return t * t * (3 - 2 * t)
 
 
-def value_noise(points: Any, size: float, seed: int = 0) -> Any:
-    """Return smooth noise between 0 and 1. `size` is the width of one noise cell in model units."""
+def value_noise(points: Any, size: float = 1.0, seed: int = 0) -> Any:
+    """Return C2 Perlin gradient noise in [0, 1]. `size` is the width of one noise cell in model units."""
     np = _numpy()
-    q = np.asarray(points, dtype=np.float64) / size
+    cell_size = _finite_float(size, "size")
+    if cell_size <= 0.0:
+        raise ValueError("size must be positive")
+    q = np.asarray(points, dtype=np.float64) / cell_size
     cell = np.floor(q).astype(np.int64)
     f = q - cell
-    f = f * f * (3 - 2 * f)
-    out = np.zeros(len(q))
+    u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+    grads = np.array([
+        (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0), (1.0, -1.0, 0.0), (-1.0, -1.0, 0.0),
+        (1.0, 0.0, 1.0), (-1.0, 0.0, 1.0), (1.0, 0.0, -1.0), (-1.0, 0.0, -1.0),
+        (0.0, 1.0, 1.0), (0.0, -1.0, 1.0), (0.0, 1.0, -1.0), (0.0, -1.0, -1.0),
+    ], dtype=np.float64)
+    seed_u = np.uint64((int(seed) & 0xFFFFFFFF) * 7919 + 1)
+    out = np.zeros(len(q), dtype=np.float64)
     for corner in range(8):
-        d = np.array([corner & 1, corner >> 1 & 1, corner >> 2 & 1])
+        d = np.array([corner & 1, (corner >> 1) & 1, (corner >> 2) & 1], dtype=np.int64)
         c = (cell + d).astype(np.uint64)
         h = (c[:, 0] * np.uint64(0x9E3779B97F4A7C15)) ^ (c[:, 1] * np.uint64(0xC2B2AE3D27D4EB4F))
-        h = (h ^ (c[:, 2] * np.uint64(0x165667B19E3779F9)) ^ np.uint64(seed * 7919 + 1)) * np.uint64(0xD6E8FEB86659FD93)
+        h = (h ^ (c[:, 2] * np.uint64(0x165667B19E3779F9)) ^ seed_u) * np.uint64(0xD6E8FEB86659FD93)
         h ^= h >> np.uint64(32)
-        weight = np.prod(np.where(d == 1, f, 1 - f), axis=1)
-        out += weight * ((h & np.uint64(0xFFFFFF)).astype(np.float64) / 0xFFFFFF)
-    return out
+        h *= np.uint64(0x94D049BB133111EB)
+        h ^= h >> np.uint64(31)
+        g = grads[(h % np.uint64(12)).astype(np.intp)]
+        rel = f - d.astype(np.float64)
+        dot = g[:, 0] * rel[:, 0] + g[:, 1] * rel[:, 1] + g[:, 2] * rel[:, 2]
+        weight = np.prod(np.where(d == 1, u, 1.0 - u), axis=1)
+        out += weight * dot
+    return np.clip(0.5 + 0.5 * out, 0.0, 1.0)
 
 
 def smooth_max(a: Any, b: Any, k: float) -> Any:
@@ -2476,7 +2922,7 @@ class Model(_BuilderMixin):
             "expected_components": 1,
             "require_floor_contact": True,
             "floor_tol": 0.005 * unit_mult,
-            "max_penetration": 0.005 * unit_mult,
+            "max_penetration": None,
             "allow_coplanar": False,
             "coplanar_min_area": 4.0,
             "target_height": float(target_height_m) * unit_mult if target_height_m > 0.0 else 0.0,
@@ -2486,6 +2932,12 @@ class Model(_BuilderMixin):
             "floating_allowed": [],
             "allow_hidden": [],
         }
+
+    def _check_material(self, material: str, context: str) -> str:
+        name = str(material)
+        if name and not any(m["name"] == name for m in self._materials):
+            raise ValueError(f"{context}: unknown material {name!r}")
+        return name
 
     def _estimate_geom_max_extent_m(self, geom: dict[str, Any], scale: Vec3Like) -> float:
         unit_scale = 0.001 if self.units == "mm" else 1.0
@@ -2551,16 +3003,33 @@ class Model(_BuilderMixin):
         emissive: str = "#000000",
         emissive_strength: float = 0.0,
         double_sided: bool = False,
+        opacity: float = 1.0,
+        alpha_mode: str = "opaque",
+        alpha_cutoff: float = 0.5,
     ) -> str:
+        op = _finite_float(opacity, f"material {name!r}.opacity")
+        if not 0.0 <= op <= 1.0:
+            raise ValueError(f"material {name!r}: opacity must be in [0, 1], got {op}")
+        am = str(alpha_mode)
+        if am not in _VALID_ALPHA_MODES:
+            raise ValueError(
+                f"material {name!r}: invalid alpha_mode {alpha_mode!r}, expected 'opaque', 'mask', or 'blend'"
+            )
+        ac = _finite_float(alpha_cutoff, f"material {name!r}.alpha_cutoff")
+        if not 0.0 <= ac <= 1.0:
+            raise ValueError(f"material {name!r}: alpha_cutoff must be in [0, 1], got {ac}")
         self._materials.append({
             "name": str(name),
             "base_hex": str(color),
-            "metallic": float(metallic),
-            "roughness": float(roughness),
-            "clearcoat": float(clearcoat),
-            "clearcoat_roughness": float(clearcoat_roughness),
+            "metallic": _finite_float(metallic, f"material {name!r}.metallic"),
+            "roughness": _finite_float(roughness, f"material {name!r}.roughness"),
+            "clearcoat": _finite_float(clearcoat, f"material {name!r}.clearcoat"),
+            "clearcoat_roughness": _finite_float(clearcoat_roughness, f"material {name!r}.clearcoat_roughness"),
             "emissive_hex": str(emissive),
-            "emissive_strength": float(emissive_strength),
+            "emissive_strength": _finite_float(emissive_strength, f"material {name!r}.emissive_strength"),
+            "opacity": op,
+            "alpha_mode": am,
+            "alpha_cutoff": ac,
             "double_sided": bool(double_sided),
         })
         return str(name)
@@ -2568,6 +3037,7 @@ class Model(_BuilderMixin):
     def paint(
         self, material: str, fn: Callable[[PaintPoints], Any], *, size: int = 2048,
         shadow: float = 0.5, shadow_reach: float | None = None, rays: int = 64,
+        shadow_exclude: Sequence[Any] | None = None, shadow_self_only: bool = False,
     ) -> "Model":
         """Colour every mesh that uses `material` with a numpy function of position.
 
@@ -2581,8 +3051,21 @@ class Model(_BuilderMixin):
         entry = next((m for m in self._materials if m["name"] == material), None)
         if entry is None:
             raise KeyError(material)
-        entry["paint"] = {"size": int(size)}
-        self._painters[material] = {"fn": fn, "shadow": float(shadow), "reach": shadow_reach, "rays": int(rays)}
+        exclude = [str(getattr(n, "id", n)) for n in (shadow_exclude or ())]
+        paint_spec: dict[str, Any] = {"size": int(size)}
+        if exclude:
+            paint_spec["shadow_exclude"] = exclude
+        if shadow_self_only:
+            paint_spec["shadow_self_only"] = True
+        entry["paint"] = paint_spec
+        self._painters[material] = {
+            "fn": fn,
+            "shadow": _finite_float(shadow, "shadow"),
+            "reach": None if shadow_reach is None else _finite_float(shadow_reach, "shadow_reach"),
+            "rays": int(rays),
+            "shadow_exclude": exclude,
+            "shadow_self_only": bool(shadow_self_only),
+        }
         self._painted_key = ""
         return self
 
@@ -2595,13 +3078,17 @@ class Model(_BuilderMixin):
         smooth: bool = True,
         auto_smooth_deg: float = 35.0,
     ) -> str:
+        if not isinstance(geometry, dict) or geometry.get("kind") not in _VALID_GEOMETRY_KINDS:
+            kind = geometry.get("kind") if isinstance(geometry, dict) else type(geometry).__name__
+            raise ValueError(f"prototype {name!r}: invalid geometry kind {kind!r}")
+        mat_name = self._check_material(material or "", f"prototype {name!r}")
         spec: dict[str, Any] = {
             "id": str(name),
             "geometry": dict(geometry),
             "modifiers": [dict(m) for m in (modifiers or [])],
-            "material": str(material or ""),
+            "material": mat_name,
             "smooth": bool(smooth),
-            "auto_smooth_deg": float(auto_smooth_deg),
+            "auto_smooth_deg": _finite_float(auto_smooth_deg, f"prototype {name!r}.auto_smooth_deg"),
         }
         self._prototypes.append(spec)
         return str(name)
@@ -2611,6 +3098,8 @@ class Model(_BuilderMixin):
         contact_tolerance: float | None = None, target_height: float | None = None,
         height_tol: float | None = None, allow_coplanar: bool | None = None,
         coplanar_min_area: float | None = None,
+        require_floor_contact: bool | None = None,
+        expected_components: int | None = None,
     ) -> "Model":
         """Set audit distances in model units and coplanar area in square millimeters."""
         for key, value in {
@@ -2619,61 +3108,116 @@ class Model(_BuilderMixin):
             "height_tol": height_tol, "coplanar_min_area": coplanar_min_area,
         }.items():
             if value is not None:
-                self._audit[key] = float(value)
+                self._audit[key] = _finite_float(value, key)
         if allow_coplanar is not None:
-            self._audit["allow_coplanar"] = allow_coplanar
+            self._audit["allow_coplanar"] = bool(allow_coplanar)
+        if require_floor_contact is not None:
+            self._audit["require_floor_contact"] = bool(require_floor_contact)
+        if expected_components is not None:
+            ec = int(expected_components)
+            if ec < 0:
+                raise ValueError("expected_components must not be negative")
+            self._audit["expected_components"] = ec
         return self
 
-    def _pair(self, a: Any, b: Any, kind: str, distance: float) -> "Model":
-        self._audit["pair_expectations"].append({
+    def _pair(
+        self, a: Any, b: Any, kind: str, distance: float, *,
+        clip: str = "", windows: Sequence[tuple[float, float]] | None = None,
+    ) -> "Model":
+        entry: dict[str, Any] = {
             "a": str(getattr(a, "id", a)),
             "b": str(getattr(b, "id", b)),
             "kind": kind,
-            "distance": float(distance),
-        })
+            "distance": _finite_float(distance, "distance"),
+        }
+        if clip:
+            entry["clip"] = str(clip)
+        if windows is not None:
+            entry["windows"] = [
+                {"from": _finite_float(w[0], "window.from"), "to": _finite_float(w[1], "window.to")}
+                for w in windows
+            ]
+        self._audit["pair_expectations"].append(entry)
         return self
 
-    def expect_contact(self, a: Any, b: Any, max_gap: float | None = None) -> "Model":
-        gap = self._audit["contact_tolerance"] if max_gap is None else float(max_gap)
-        return self._pair(a, b, "contact", gap)
+    def expect_contact(
+        self, a: Any, b: Any, max_gap: float | None = None, *,
+        clip: str = "", windows: Sequence[tuple[float, float]] | None = None,
+    ) -> "Model":
+        gap = self._audit["contact_tolerance"] if max_gap is None else _finite_float(max_gap, "max_gap")
+        return self._pair(a, b, "contact", gap, clip=clip, windows=windows)
 
-    def expect_clearance(self, a: Any, b: Any, min_gap: float) -> "Model":
-        return self._pair(a, b, "clearance", float(min_gap))
+    def expect_clearance(
+        self, a: Any, b: Any, min_gap: float, *,
+        clip: str = "", windows: Sequence[tuple[float, float]] | None = None,
+    ) -> "Model":
+        return self._pair(a, b, "clearance", _finite_float(min_gap, "min_gap"), clip=clip, windows=windows)
 
-    def allow_intersection(self, a: Any, b: Any, max_depth: float, visible_mm2: float = 0.0) -> "Model":
+    def allow_intersection(
+        self, a: Any, b: Any, max_depth: float, visible_mm2: float = 0.0, *,
+        clip: str = "", windows: Sequence[tuple[float, float]] | None = None,
+    ) -> "Model":
         """Approve an overlap of up to `max_depth` at rest, in model units.
 
+        `a` and `b` may each be a node handle, node ID, glob pattern, or a sequence of them.
         Parts on the same joint or on neighbouring joints need no approval for an overlap at rest. Use this for
         parts further apart, or for parts that only meet in motion. The two parts may also slide deeper into
         each other in motion, as long as it stays out of sight. The sweep fails when a clip pushes a visible
         patch of one part into the other. Fix that first. Pass `visible_mm2` only for a patch you have looked
         at and want, such as an elbow pressing into a cuff.
         """
-        if max_depth <= 0 or visible_mm2 < 0:
+        depth = _finite_float(max_depth, "max_depth")
+        vis = _finite_float(visible_mm2, "visible_mm2")
+        if depth <= 0.0 or vis < 0.0:
             raise ValueError("max_depth must be above zero and visible_mm2 must not be negative")
-        self._pair(a, b, "seated", float(max_depth))
-        if visible_mm2:
-            self._audit["pair_expectations"][-1]["visible_mm2"] = float(visible_mm2)
+
+        def expand(item: Any) -> list[str]:
+            if isinstance(item, (str, bytes)) or isinstance(item, NodeHandle):
+                return [str(getattr(item, "id", item))]
+            if isinstance(item, Iterable):
+                out = [str(getattr(x, "id", x)) for x in item]
+                if not out:
+                    raise ValueError("allow_intersection requires at least one node ID or pattern")
+                return out
+            return [str(getattr(item, "id", item))]
+
+        for na in expand(a):
+            for nb in expand(b):
+                self._pair(na, nb, "seated", depth, clip=clip, windows=windows)
+                if vis:
+                    self._audit["pair_expectations"][-1]["visible_mm2"] = vis
         return self
 
     def allow_detached(self, a: Any) -> "Model":
         self._audit["floating_allowed"].append(str(getattr(a, "id", a)))
         return self
 
-    def allow_hidden(self, node_id: str) -> "Model":
-        self._audit["allow_hidden"].append(node_id)
+    def allow_hidden(self, node_id: Any) -> "Model":
+        self._audit["allow_hidden"].append(str(getattr(node_id, "id", node_id)))
         return self
 
     def sweep_config(
-        self, *, enabled: bool = True, pose_samples: int = 16, seed: int = 1,
-        combined_scale: float = 0.7, max_delta_penetration_mm: float = 5, proxy_tris: int = 20000,
+        self, *, enabled: bool = True, mode: str = "full", pose_samples: int = 16, seed: int = 1,
+        combined_scale: float = 0.7, max_delta_penetration_mm: float | None = None, proxy_tris: int = 20000,
         clip_fps_divisor: int = 2, slide_tol_mm: float = 2, stretch_max: float = 1.6, stretch_min: float = 0.6,
     ) -> "Model":
+        if mode not in ("full", "clips"):
+            raise ValueError(f"sweep_config: mode must be 'full' or 'clips', got {mode!r}")
+        max_dp = None if max_delta_penetration_mm is None else _finite_float(
+            max_delta_penetration_mm, "max_delta_penetration_mm"
+        )
         self._audit["sweep"] = {
-            "enabled": enabled, "pose_samples": pose_samples, "seed": seed, "combined_scale": combined_scale,
-            "max_delta_penetration_mm": max_delta_penetration_mm, "proxy_tris": proxy_tris,
-            "clip_fps_divisor": clip_fps_divisor, "slide_tol_mm": slide_tol_mm,
-            "stretch_max": stretch_max, "stretch_min": stretch_min,
+            "enabled": bool(enabled),
+            "mode": str(mode),
+            "pose_samples": int(pose_samples),
+            "seed": int(seed),
+            "combined_scale": _finite_float(combined_scale, "combined_scale"),
+            "max_delta_penetration_mm": max_dp,
+            "proxy_tris": int(proxy_tris),
+            "clip_fps_divisor": int(clip_fps_divisor),
+            "slide_tol_mm": _finite_float(slide_tol_mm, "slide_tol_mm"),
+            "stretch_max": _finite_float(stretch_max, "stretch_max"),
+            "stretch_min": _finite_float(stretch_min, "stretch_min"),
         }
         return self
 
@@ -2702,7 +3246,58 @@ class Model(_BuilderMixin):
                axis: Vec3Like = (0, 1, 0)) -> "Model":
         self._rig.setdefault("pistons", []).append({
             "sleeve_bone": sleeve_bone, "rod_bone": rod_bone, "sleeve_anchor": sleeve_anchor,
-            "rod_anchor": rod_anchor, "axis": _vec3(axis)})
+            "rod_anchor": rod_anchor, "axis": _vec3(axis, "piston.axis")})
+        return self
+
+    def drive(
+        self,
+        joint: Any,
+        source_or_terms: Any,
+        ratio: float = 1.0,
+        *,
+        offset: float = 0.0,
+    ) -> "Model":
+        """Couple a hinge or slide joint linearly to one or more source joints.
+
+        `source_or_terms` may be a single joint ID/handle (weighted by `ratio`), a dict
+        `{source: ratio}`, or a sequence of `(source, ratio)` tuples or `{"source", "ratio"}` dicts.
+        Evaluated as `follower = offset + sum(term.ratio * source_value)`.
+        """
+        joint_id = str(getattr(joint, "id", joint))
+        if not joint_id:
+            raise ValueError("drive requires a non-empty joint ID")
+        terms: list[dict[str, Any]] = []
+        if isinstance(source_or_terms, (str, NodeHandle)):
+            src = str(getattr(source_or_terms, "id", source_or_terms))
+            if not src:
+                raise ValueError("drive requires a non-empty source joint ID")
+            terms.append({"source": src, "ratio": _finite_float(ratio, "drive.ratio")})
+        elif isinstance(source_or_terms, dict):
+            for k, v in source_or_terms.items():
+                src = str(getattr(k, "id", k))
+                if not src:
+                    raise ValueError("drive requires non-empty source joint IDs")
+                terms.append({"source": src, "ratio": _finite_float(v, f"drive.{src}.ratio")})
+        elif isinstance(source_or_terms, Iterable):
+            for item in source_or_terms:
+                if isinstance(item, dict):
+                    src = str(getattr(item["source"], "id", item["source"]))
+                    r = _finite_float(item.get("ratio", 1.0), f"drive.{src}.ratio")
+                else:
+                    src = str(getattr(item[0], "id", item[0]))
+                    r = _finite_float(item[1], f"drive.{src}.ratio")
+                if not src:
+                    raise ValueError("drive requires non-empty source joint IDs")
+                terms.append({"source": src, "ratio": r})
+        else:
+            raise ValueError(f"Invalid drive terms {source_or_terms!r}")
+        if not terms:
+            raise ValueError("drive requires at least one source term")
+        self._rig.setdefault("drivers", []).append({
+            "joint": joint_id,
+            "terms": terms,
+            "offset": _finite_float(offset, "drive.offset"),
+        })
         return self
 
     def _fitting(self, name: str) -> tuple[NodeHandle, NodeHandle]:
@@ -2741,52 +3336,160 @@ class Model(_BuilderMixin):
             data = self.node(data["parent"])._data if data.get("parent") else None
         return world
 
-    def hose(self, id: str, start: str, end: str, radius: float, material: str, *, start_tangent: Vec3Like,
-             end_tangent: Vec3Like, slack: float = 0.0, helpers: int = 4, segs: int = 18,
-             fittings: str | None = None) -> NodeHandle:
+    def hose(
+        self, id: str, start: str, end: str, radius: float, material: str, *,
+        start_tangent: Vec3Like, end_tangent: Vec3Like, slack: float = 0.0,
+        helpers: int = 4, segs: int = 18, fittings: str | None = None,
+        bow: Vec3Like | None = None,
+    ) -> NodeHandle:
         """Hang a flexible hose between two fittings on joints, and drive it in every pose.
 
         `start` and `end` name a node or a socket, such as `"Chest/feed"`. Both tangents point along the hose from
-        start to end, in the coordinates of their fitting. The hose bows between them and keeps its length when the
-        fittings move. `slack` makes it longer than the default bow by that share, so that it does not stretch when
-        the fittings part. `fittings` names a material for a collar at each end. The method adds `helpers` joints.
+        start to end, in the coordinates of their fitting. The hose bows between them using a two-segment cubic
+        Hermite centerline and keeps its length when the fittings move. `slack` makes it longer than the default
+        curve by that share, so that it does not stretch when the fittings part. `bow` optionally sets the world
+        transverse bow direction. `fittings` names a material for a collar at each end. The method adds `helpers`
+        joints.
         """
         np = _numpy()
         if helpers < 1:
             raise ValueError(f"Hose {id!r} needs at least one helper joint")
+        rad_f = _finite_float(radius, f"hose {id!r}.radius")
+        if rad_f <= 0.0:
+            raise ValueError(f"Hose {id!r} radius must be positive")
+        slack_f = _finite_float(slack, f"hose {id!r}.slack")
+        self._check_material(material, f"hose {id!r}")
+        if fittings is not None:
+            self._check_material(fittings, f"hose {id!r}.fittings")
+        st = _vec3(start_tangent, f"hose {id!r}.start_tangent")
+        et = _vec3(end_tangent, f"hose {id!r}.end_tangent")
+        st_arr = np.array([st["x"], st["y"], st["z"]], dtype=np.float64)
+        et_arr = np.array([et["x"], et["y"], et["z"]], dtype=np.float64)
+        if np.linalg.norm(st_arr) <= 1e-8 or np.linalg.norm(et_arr) <= 1e-8:
+            raise ValueError(f"Hose {id!r} start_tangent and end_tangent must be non-zero")
+        bow_arr = None
+        if bow is not None:
+            bv = _vec3(bow, f"hose {id!r}.bow")
+            bow_arr = np.array([bv["x"], bv["y"], bv["z"]], dtype=np.float64)
+            if np.linalg.norm(bow_arr) <= 1e-8:
+                raise ValueError(f"Hose {id!r} bow must be non-zero")
+
         first, first_joint = self._fitting(start)
         last, last_joint = self._fitting(end)
         joint_world, a, b = (self.world_matrix(name) for name in (first_joint.id, start, end))
-        directions = []
-        for fit_name, mat, tangent, label in (
-            (start, a, start_tangent, "start_tangent"),
-            (end, b, end_tangent, "end_tangent"),
-        ):
-            raw = np.asarray(tangent, dtype=np.float64)
-            if raw.shape != (3,) or not np.all(np.isfinite(raw)) or float(np.linalg.norm(raw)) <= 1e-12:
-                raise ValueError(f"Hose {id!r} has a degenerate {label} at fitting {fit_name!r}")
-            world_dir = mat[:3, :3] @ raw
-            norm = float(np.linalg.norm(world_dir))
-            if not np.all(np.isfinite(world_dir)) or norm <= 1e-12:
-                raise ValueError(f"Hose {id!r} has a degenerate {label} at fitting {fit_name!r}")
-            directions.append(world_dir / norm)
-        delta = b[:3, 3] - a[:3, 3]
+        A = a[:3, 3].astype(np.float64)
+        B = b[:3, 3].astype(np.float64)
+        delta = B - A
         gap = float(np.linalg.norm(delta))
-        if not np.isfinite(gap) or gap <= 1e-9:
-            raise ValueError(f"Hose {id!r} fittings {start!r} and {end!r} are coincident")
-        t = np.linspace(0, 1, 65)[:, None]
+        if not np.isfinite(gap) or gap <= 1e-8:
+            raise ValueError(f"Hose {id!r} start and end fittings coincide (zero distance)")
+        C = delta / gap
 
-        def curve(pull: float) -> tuple[Any, Any]:
-            points = (a[:3, 3] + delta * (t * t * (3 - 2 * t)) + directions[0] * gap * pull * t * (1 - t) ** 2
-                      - directions[1] * gap * pull * t * t * (1 - t))
-            return points, np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1))])
+        t0_raw = a[:3, :3] @ st_arr
+        t1_raw = b[:3, :3] @ et_arr
+        t0_len, t1_len = float(np.linalg.norm(t0_raw)), float(np.linalg.norm(t1_raw))
+        if not np.all(np.isfinite(t0_raw)) or not np.all(np.isfinite(t1_raw)) or t0_len <= 1e-8 or t1_len <= 1e-8:
+            raise ValueError(f"Hose {id!r} transformed tangents must be non-zero")
+        T0 = t0_raw / t0_len
+        T1 = t1_raw / t1_len
 
-        low, high = 1.0, 2.5 / max(0.4, *(float(d @ delta) / gap for d in directions))
-        length = curve(1.0)[1][-1] * (1 + max(slack, 0))
-        for _ in range(24 if slack > 0 else 0):
-            middle = (low + high) / 2
-            low, high = (middle, high) if curve(middle)[1][-1] < length else (low, middle)
-        points, along = curve(low)
+        def perp(v: Any, axis_v: Any) -> Any:
+            return v - float(np.dot(v, axis_v)) * axis_v
+
+        N = None
+        if bow_arr is not None:
+            p = perp(bow_arr, C)
+            ln = float(np.linalg.norm(p))
+            N = p / ln if ln > 1e-6 else bow_arr / float(np.linalg.norm(bow_arr))
+        if N is None:
+            for cand in (
+                perp(T0 - T1, C),
+                np.cross(C, T0 + T1),
+                perp(np.array([0.0, -1.0, 0.0]), C),
+                perp(np.array([1.0, 0.0, 0.0]), C),
+                perp(np.array([0.0, 0.0, 1.0]), C),
+            ):
+                ln = float(np.linalg.norm(cand))
+                if ln > 1e-5:
+                    N = cand / ln
+                    break
+
+        tm_raw = C - 0.25 * (T0 + T1)
+        tm_len = float(np.linalg.norm(tm_raw))
+        Tm = tm_raw / tm_len if tm_len > 1e-6 else C
+
+        u = np.linspace(0.0, 1.0, 33)[:, None]
+        h01 = u * u * (3.0 - 2.0 * u)
+        h10 = u * (1.0 - u) ** 2
+        h11 = -u * u * (1.0 - u)
+        mid_ab = 0.5 * (A + B)
+
+        def sample_curve(h_val: float, m_val: float) -> tuple[Any, Any]:
+            M = mid_ab + h_val * N
+            seg1 = A + (M - A) * h01 + (m_val * T0) * h10 + (m_val * Tm) * h11
+            seg2 = M + (B - M) * h01 + (m_val * Tm) * h10 + (m_val * T1) * h11
+            pts = np.concatenate([seg1, seg2[1:]], axis=0)
+            arc = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(pts, axis=0), axis=1))])
+            return pts, arc
+
+        def arc_len(h_val: float, m_val: float) -> float:
+            return float(sample_curve(h_val, m_val)[1][-1])
+
+        base_len = arc_len(0.0, 0.5 * gap)
+        L = base_len * (1.0 + max(slack_f, 0.0))
+        m_val = 0.5 * L
+
+        phi = 0.5 * (math.sqrt(5.0) - 1.0)
+        ga, gb = -0.5 * L, 0.5 * L
+        gc = gb - phi * (gb - ga)
+        gd = ga + phi * (gb - ga)
+        fc, fd = arc_len(gc, m_val), arc_len(gd, m_val)
+        for _ in range(20):
+            if fc < fd:
+                gb, gd, fd = gd, gc, fc
+                gc = gb - phi * (gb - ga)
+                fc = arc_len(gc, m_val)
+            else:
+                ga, gc, fc = gc, gd, fd
+                gd = ga + phi * (gb - ga)
+                fd = arc_len(gd, m_val)
+        h_min = 0.5 * (ga + gb)
+        min_len = arc_len(h_min, m_val)
+
+        if min_len > L:
+            if arc_len(h_min, 0.0) > L:
+                h_min = 0.0
+            m_lo, m_hi = 0.0, m_val
+            for _ in range(20):
+                m_mid = 0.5 * (m_lo + m_hi)
+                if arc_len(h_min, m_mid) <= L:
+                    m_lo = m_mid
+                else:
+                    m_hi = m_mid
+            m_val = m_lo
+            min_len = arc_len(h_min, m_val)
+
+        if min_len >= L:
+            h_sol = h_min
+        else:
+            lo = h_min
+            step = max(0.25 * L, 1e-4)
+            hi = lo + step
+            for _ in range(16):
+                if arc_len(hi, m_val) >= L:
+                    break
+                lo = hi
+                step *= 2.0
+                hi = lo + step
+            for _ in range(24):
+                mid = 0.5 * (lo + hi)
+                if arc_len(mid, m_val) < L:
+                    lo = mid
+                else:
+                    hi = mid
+            h_sol = 0.5 * (lo + hi)
+
+        points, along = sample_curve(h_sol, m_val)
 
         def at(share: float) -> Any:
             return np.array([np.interp(share * along[-1], along, points[:, k]) for k in range(3)])
@@ -2800,20 +3503,21 @@ class Model(_BuilderMixin):
             place = to_joint @ np.append(at(share), 1)
             first_joint.joint(names[-1], tuple(place[:3].tolist()), kind="fixed")
         path = [tuple(at(k / (4 * (helpers + 1))).tolist()) for k in range(4 * (helpers + 1) + 1)]
-        tube = self.tube(id, path, radius, material, segs=segs, segs_per_span=2)
+        tube = self.tube(id, path, rad_f, material, segs=segs, segs_per_span=2)
+        rigid_len = min(rad_f, 0.5 * float(along[-1]) / (helpers + 1))
         tube.skin_path([first_joint.id, *names, last_joint.id], anchors=[0, *anchors, 1], blend=1.0,
-                       rigid_start_len=radius, rigid_end_len=radius,
-                       hose_driver=hose_driver(start, end, start_tangent, end_tangent, names, anchors, slack))
+                       rigid_start_len=rigid_len, rigid_end_len=rigid_len,
+                       hose_driver=hose_driver(start, end, start_tangent, end_tangent, names, anchors, slack_f, bow=bow))
         if fittings is not None:
-            for node, name, tangent, label in ((first, start, start_tangent, "Start"), (last, end, end_tangent, "End")):
+            for node, name, tangent, label in ((first, start, st_arr, "Start"), (last, end, et_arr, "End")):
                 socket_name = name.partition("/")[2]
                 sockets = [k for k in node._data.get("sockets", []) if k["name"] == socket_name]
                 holder = node.group(f"{stem}{label}{suffix}")
                 if sockets:
                     holder._data.update({k: sockets[0][k] for k in ("pos", "rot_deg", "scale")})
-                ray = np.asarray(tangent, dtype=np.float64) / np.linalg.norm(tangent) * radius * 1.3
-                holder.rod(f"{stem}{label}Collar{suffix}", tuple((-ray).tolist()), tuple(ray.tolist()), radius * 1.4, fittings,
-                           bevel=radius * 0.2)
+                ray = tangent / np.linalg.norm(tangent) * rad_f * 1.3
+                holder.rod(f"{stem}{label}Collar{suffix}", tuple((-ray).tolist()), tuple(ray.tolist()), rad_f * 1.4, fittings,
+                           bevel=rad_f * 0.2)
         return tube
 
     def _joint_values(self, values: dict[str, Any]) -> list[dict[str, Any]]:
@@ -2821,14 +3525,27 @@ class Model(_BuilderMixin):
         result = []
         for name, value in values.items():
             if isinstance(value, dict):
+                unknown = set(value) - _JOINT_VALUE_KEYS
+                if unknown:
+                    raise ValueError(
+                        f"Joint {name!r} has unknown field(s) {sorted(unknown)}; "
+                        f"expected keys in {sorted(_JOINT_VALUE_KEYS)}"
+                    )
                 fields = dict(value)
-            elif isinstance(value, (int, float)):
-                fields = {"offset": (value, 0, 0)} if name in slides else {"deg": value}
+                if "deg" in fields:
+                    fields["deg"] = _finite_float(fields["deg"], f"joint {name!r}.deg")
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                val = _finite_float(value, f"joint {name!r}")
+                fields = {"offset": (val, 0.0, 0.0)} if name in slides else {"deg": val}
             else:
                 fields = {"rot_deg": value}
             for key in ("rot_deg", "offset"):
-                if key in fields and not isinstance(fields[key], dict):
-                    fields[key] = _vec3(fields[key])
+                if key in fields:
+                    raw = fields[key]
+                    if isinstance(raw, dict):
+                        fields[key] = _vec3((raw["x"], raw["y"], raw["z"]), f"joint {name!r}.{key}")
+                    else:
+                        fields[key] = _vec3(raw, f"joint {name!r}.{key}")
             result.append({"joint": name, **fields})
         return result
 
@@ -2850,7 +3567,7 @@ class Model(_BuilderMixin):
             return
         shapes = {**self._plain_dict(), "poses": [], "clips": [], "rig": {}, "audit": {},
                   "nodes": [{k: v for k, v in n.items() if k != "skin"} for n in self._nodes]}
-        text = json.dumps(shapes, separators=(",", ":"))
+        text = json.dumps(shapes, separators=(",", ":"), allow_nan=False)
         key = hashlib.sha256(text.encode()).hexdigest()
         if key == self._painted_key:
             return
@@ -2892,8 +3609,17 @@ class Model(_BuilderMixin):
                     "pixels_per_unit": round(entry["texels_per_m"] * unit, 3), "nodes": entry["nodes"]}
             for entry, png in encoding:
                 target = next(m for m in self._materials if m["name"] == entry["material"])
-                target["paint"] = {"size": entry["size"], "layout": entry["layout"],
-                                   "png": base64.b64encode(png.result()).decode()}
+                painter_cfg = self._painters[entry["material"]]
+                paint_spec: dict[str, Any] = {
+                    "size": entry["size"],
+                    "layout": entry["layout"],
+                    "png": base64.b64encode(png.result()).decode(),
+                }
+                if painter_cfg["shadow_exclude"]:
+                    paint_spec["shadow_exclude"] = list(painter_cfg["shadow_exclude"])
+                if painter_cfg["shadow_self_only"]:
+                    paint_spec["shadow_self_only"] = True
+                target["paint"] = paint_spec
         self._painted_key = key
 
     def _vertices(self, ids: Sequence[str], bin_path: str | os.PathLike[str] | None = None) -> dict[str, dict[str, Any]]:
@@ -2908,13 +3634,25 @@ class Model(_BuilderMixin):
         binary = _resolve_bin(bin_path)
         with tempfile.TemporaryDirectory(prefix="bloody_modeler_") as tmp:
             path = pathlib.Path(tmp) / "model.json"
-            path.write_text(json.dumps(doc, separators=(",", ":")), encoding="utf-8")
+            path.write_text(json.dumps(doc, separators=(",", ":"), allow_nan=False), encoding="utf-8")
             result = _run_cli_json([binary, "vertices", str(path), *(a for i in ids for a in ("--node", i))])
         return {entry["node"]: entry for entry in result["nodes"]}
 
     def _plain_dict(self) -> dict[str, Any]:
         doc = self.to_dict()
-        doc["materials"] = [{**m, "paint": {"size": m["paint"]["size"]}} if "paint" in m else m for m in self._materials]
+
+        def plain_paint(p: dict[str, Any]) -> dict[str, Any]:
+            out: dict[str, Any] = {"size": p["size"]}
+            if p.get("shadow_exclude"):
+                out["shadow_exclude"] = list(p["shadow_exclude"])
+            if p.get("shadow_self_only"):
+                out["shadow_self_only"] = True
+            return out
+
+        doc["materials"] = [
+            {**m, "paint": plain_paint(m["paint"])} if "paint" in m else m
+            for m in self._materials
+        ]
         return doc
 
     def to_dict(self) -> dict[str, Any]:
@@ -2933,10 +3671,10 @@ class Model(_BuilderMixin):
 
     def to_json(self, indent: int | None = None) -> str:
         if indent is None:
-            return json.dumps(self.to_dict(), separators=(",", ":"))
-        return json.dumps(self.to_dict(), indent=indent)
+            return json.dumps(self.to_dict(), separators=(",", ":"), allow_nan=False)
+        return json.dumps(self.to_dict(), indent=indent, allow_nan=False)
 
-    def save(self, path: str | os.PathLike[str], indent: int | None = 2, *,
+    def save(self, path: str | os.PathLike[str], indent: int | None = None, *,
              bin_path: str | os.PathLike[str] | None = None) -> pathlib.Path:
         out = pathlib.Path(path)
         out.unlink(missing_ok=True)
@@ -2955,75 +3693,147 @@ class Model(_BuilderMixin):
             if colors:
                 self.save(doc, indent=None, bin_path=bin_path)
             else:
-                doc.write_text(json.dumps(self._plain_dict(), separators=(",", ":")), encoding="utf-8")
+                doc.write_text(json.dumps(self._plain_dict(), separators=(",", ":"), allow_nan=False), encoding="utf-8")
             return _run_cli_json([binary, command, str(doc), *args], failed_ok)
 
     def validate(self, bin_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
-        return self._cli("validate", bin_path=bin_path)
+        return self._cli("validate", bin_path=bin_path, failed_ok=True)
 
     def rig_info(self, bin_path: str | os.PathLike[str] | None = None) -> dict[str, Any]:
         return self._cli("rig-info", bin_path=bin_path)
 
     def fit_limits(
-        self, margin_deg: float = 2, joints: Sequence[str] | None = None, *,
+        self, margin_deg: float = 0.0, joints: Sequence[str] | None = None, *,
+        lock_unused: bool = False,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, str]:
-        """Set each joint's limits to the range that the poses and clips use, plus a margin on every side.
+        """Set each joint's limits to the range that the poses and clips use, plus `margin_deg` on moved sides.
 
         Call it after the last clip. It covers splines, IK and foot plants between the keys. Joints that no
-        pose or clip moves keep their limits, and so do joints left out of `joints`. Slides get no margin.
-        Returns the range each joint uses, before the margin, as `joint()` arguments.
+        pose or clip moves keep their limits unless `lock_unused=True`, and joints left out of `joints` are
+        never modified. Authored hard limits are never widened unless fixing a `pose_limits` violation, and an
+        unused `0` boundary is never pushed past `0`. Slides get no margin.
         """
+        margin = _finite_float(margin_deg, "margin_deg")
+        if margin < 0.0:
+            raise ValueError("margin_deg must not be negative")
         specs = {n["id"]: n["joint"] for n in self._nodes if n.get("joint")}
         allowed = None if joints is None else set(joints)
         unknown = (allowed or set()) - set(specs)
         if unknown:
             raise ValueError(f"Unknown joints {sorted(unknown)}")
+        selected = set(specs) if joints is None else set(joints)
+        authored = {
+            jid: {
+                **spec,
+                "swing_min_deg": dict(spec["swing_min_deg"]),
+                "swing_max_deg": dict(spec["swing_max_deg"]),
+            }
+            for jid, spec in specs.items()
+        }
+        used: list[dict[str, Any]] = []
+        info: dict[str, Any] = {}
         for last in (False, False, True):
             info = self._cli("rig-info", bin_path=bin_path, failed_ok=True)
             errors = [i for i in info["issues"] if i["severity"] == "error" and not i["passed"]]
             unfixable = [
                 i for i in errors
                 if i["name"] != "pose_limits"
-                or (allowed is not None and i["detail"].partition(" leaves its limits ")[0] not in allowed)
+                or i["detail"].partition(" leaves its limits ")[0] not in selected
             ]
             widen = bool(errors) and not unfixable
             if unfixable or (errors and last):
                 raise RuntimeError("Fix these before fitting limits: " + " ".join(i["detail"] for i in (unfixable or errors)))
-            used = [fit for fit in info["used"] if allowed is None or fit["joint"] in allowed]
+            used = [fit for fit in info["used"] if fit["joint"] in selected]
             for fit in used:
-                self._fit_joint(specs[fit["joint"]], fit, margin_deg, widen)
+                jid = fit["joint"]
+                self._fit_joint(specs[jid], authored[jid], fit, margin, widen)
             if not widen:
                 break
+        if lock_unused:
+            moved = {fit["joint"] for fit in info.get("used", [])}
+            for jid in selected - moved:
+                spec = specs[jid]
+                kind = spec.get("kind")
+                if kind == "hinge":
+                    spec["min_deg"] = 0.0
+                    spec["max_deg"] = 0.0
+                elif kind == "slide":
+                    spec["min"] = 0.0
+                    spec["max"] = 0.0
+                elif kind == "ball":
+                    spec["swing_min_deg"] = {"x": 0.0, "y": 0.0}
+                    spec["swing_max_deg"] = {"x": 0.0, "y": 0.0}
+                    spec["twist_min_deg"] = 0.0
+                    spec["twist_max_deg"] = 0.0
         return {fit["joint"]: fit["arguments"] for fit in used}
 
     @staticmethod
-    def _fit_joint(spec: dict[str, Any], fit: dict[str, Any], margin: float, widen: bool) -> None:
-        def put(key: str, value: float, low: bool, cap: float) -> None:
-            value = max(value, -cap) if low else min(value, cap)
-            spec[key] = float((min if low else max)(value, spec[key]) if widen else value)
+    def _fit_joint(
+        spec: dict[str, Any], authored: dict[str, Any], fit: dict[str, Any], margin: float, widen: bool,
+    ) -> None:
+        def fit_low(raw: float, authored_low: float, cur_low: float, cap: float, use_margin: bool) -> float:
+            target = (raw - margin) if (use_margin and raw < 0.0) else raw
+            target = max(target, -cap)
+            if widen:
+                return float(min(target, cur_low)) if raw < authored_low else float(cur_low)
+            hard = min(authored_low, cur_low)
+            return float(max(target, hard))
+
+        def fit_high(raw: float, authored_high: float, cur_high: float, cap: float, use_margin: bool) -> float:
+            target = (raw + margin) if (use_margin and raw > 0.0) else raw
+            target = min(target, cap)
+            if widen:
+                return float(max(target, cur_high)) if raw > authored_high else float(cur_high)
+            hard = max(authored_high, cur_high)
+            return float(min(target, hard))
 
         if fit["kind"] == "slide":
-            put("min", fit["min"], True, math.inf)
-            put("max", fit["max"], False, math.inf)
+            spec["min"] = fit_low(float(fit["min"]), float(authored["min"]), float(spec["min"]), math.inf, False)
+            spec["max"] = fit_high(float(fit["max"]), float(authored["max"]), float(spec["max"]), math.inf, False)
         elif fit["kind"] == "hinge":
-            put("min_deg", fit["min"] - margin, True, math.inf)
-            put("max_deg", fit["max"] + margin, False, math.inf)
+            spec["min_deg"] = fit_low(float(fit["min"]), float(authored["min_deg"]), float(spec["min_deg"]), math.inf, True)
+            spec["max_deg"] = fit_high(float(fit["max"]), float(authored["max_deg"]), float(spec["max_deg"]), math.inf, True)
         else:
-            put("twist_min_deg", fit["twist_min_deg"] - margin, True, 180)
-            put("twist_max_deg", fit["twist_max_deg"] + margin, False, 180)
-            for name, sign in (("swing_min_deg", -1), ("swing_max_deg", 1)):
-                old = spec[name]
-                new = {k: sign * min(abs(fit[name][k]) + margin, 179) for k in "xy"}
-                spec[name] = {k: (min if sign < 0 else max)(new[k], old[k]) if widen else new[k] for k in "xy"}
+            spec["twist_min_deg"] = fit_low(
+                float(fit["twist_min_deg"]), float(authored["twist_min_deg"]), float(spec["twist_min_deg"]), 180.0, True
+            )
+            spec["twist_max_deg"] = fit_high(
+                float(fit["twist_max_deg"]), float(authored["twist_max_deg"]), float(spec["twist_max_deg"]), 180.0, True
+            )
+            spec["swing_min_deg"] = {
+                k: fit_low(
+                    -abs(float(fit["swing_min_deg"][k])),
+                    float(authored["swing_min_deg"][k]),
+                    float(spec["swing_min_deg"][k]),
+                    179.0,
+                    True,
+                )
+                for k in "xy"
+            }
+            spec["swing_max_deg"] = {
+                k: fit_high(
+                    abs(float(fit["swing_max_deg"][k])),
+                    float(authored["swing_max_deg"][k]),
+                    float(spec["swing_max_deg"][k]),
+                    179.0,
+                    True,
+                )
+                for k in "xy"
+            }
 
     def weights(
         self, node: str, summary: bool = True, vertex: int | None = None, *,
+        source_vertex: int | None = None,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
+        if vertex is not None and source_vertex is not None:
+            raise ValueError("Specify either vertex or source_vertex, not both")
         args = ["--node", node]
         if vertex is not None:
-            args.extend(["--vertex", str(vertex)])
+            args.extend(["--vertex", str(int(vertex))])
+        elif source_vertex is not None:
+            args.extend(["--source-vertex", str(int(source_vertex))])
         elif summary:
             args.append("--summary")
         return self._cli("weights", args, bin_path)
@@ -3049,7 +3859,8 @@ class Model(_BuilderMixin):
 
     def sweep(
         self, out_dir: str | os.PathLike[str], clip: str | None = None, joint: str | None = None,
-        render_worst: bool = False, *, bin_path: str | os.PathLike[str] | None = None,
+        render_worst: bool = False, *, clips_only: bool = False,
+        bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         directory = pathlib.Path(out_dir)
         directory.mkdir(parents=True, exist_ok=True)
@@ -3060,7 +3871,9 @@ class Model(_BuilderMixin):
             args.extend(["--joint", joint])
         if render_worst:
             args.append("--render-worst")
-        self._cli("sweep", args, bin_path, colors=render_worst, failed_ok=True)
+        if clips_only:
+            args.append("--clips-only")
+        self._cli("sweep", args, bin_path, colors=bool(self._painters), failed_ok=True)
         return json.loads((directory / "sweep.json").read_text(encoding="utf-8"))
 
     def export(
@@ -3081,7 +3894,10 @@ class Model(_BuilderMixin):
         elevation: float | None = None, focus: str | None = None, others: str = "show",
         mode: str = "pbr", bone: str | None = None, overlay: str | None = None,
         ortho: bool = False, width: int = 800, height: int = 600, size: int | str | None = None,
-        ssaa: int = 1, cyclorama: bool = True, bin_path: str | os.PathLike[str] | None = None,
+        ssaa: int = 1, cyclorama: bool = True,
+        backdrop_color: str | Vec3Like | None = None, exposure: float | None = None,
+        sun_azimuth: float | None = None, sun_elevation: float | None = None,
+        bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         if pose and clip:
             raise ValueError("Choose either a pose or a clip")
@@ -3094,13 +3910,14 @@ class Model(_BuilderMixin):
         if pose:
             args.extend(["--pose", pose])
         if clip:
-            args.extend(["--clip", clip, "--time", str(time)])
+            args.extend(["--clip", clip, "--time", str(_finite_float(time, "time"))])
         if azimuth is not None:
-            args.extend(["--azimuth", str(azimuth)])
+            args.extend(["--azimuth", str(_finite_float(azimuth, "azimuth"))])
         if elevation is not None:
-            args.extend(["--elevation", str(elevation)])
+            args.extend(["--elevation", str(_finite_float(elevation, "elevation"))])
         if not cyclorama:
             args.append("--no-cyclorama")
+        args.extend(_lighting_flags(backdrop_color, exposure, sun_azimuth, sun_elevation))
         return self._cli("render", args, bin_path, colors=mode == "pbr")
 
     def filmstrip(
@@ -3108,6 +3925,11 @@ class Model(_BuilderMixin):
         frames: int = 8, cols: int = 4, view: str = "side", mode: str = "pbr", bone: str | None = None,
         focus: str | None = None, travel: bool = False, overlay: str | None = None,
         size: int | str | None = None, ssaa: int = 2, *, cycles: int = 1, header: bool = False,
+        azimuth: float | None = None, elevation: float | None = None,
+        times: Sequence[float] | str | None = None,
+        t_start: float | None = None, t_end: float | None = None,
+        backdrop_color: str | Vec3Like | None = None, exposure: float | None = None,
+        sun_azimuth: float | None = None, sun_elevation: float | None = None,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         if bool(clip) == bool(poses):
@@ -3117,15 +3939,31 @@ class Model(_BuilderMixin):
         if size is not None:
             args.extend(["--size", str(size)])
         if clip:
-            args.extend(["--clip", clip, "--frames", str(frames)])
+            args.extend(["--clip", clip])
+            if times is not None:
+                if isinstance(times, str):
+                    args.extend(["--times", times])
+                else:
+                    args.extend(["--times", ",".join(str(_finite_float(t, "times")) for t in times)])
+            else:
+                args.extend(["--frames", str(frames)])
             if cycles != 1:
                 args.extend(["--cycles", str(cycles)])
+            if t_start is not None:
+                args.extend(["--from", str(_finite_float(t_start, "t_start"))])
+            if t_end is not None:
+                args.extend(["--to", str(_finite_float(t_end, "t_end"))])
         elif poses:
             args.extend(["--poses", ",".join(poses)])
+        if azimuth is not None:
+            args.extend(["--azimuth", str(_finite_float(azimuth, "azimuth"))])
+        if elevation is not None:
+            args.extend(["--elevation", str(_finite_float(elevation, "elevation"))])
         if travel:
             args.append("--travel")
         if header:
             args.append("--header")
+        args.extend(_lighting_flags(backdrop_color, exposure, sun_azimuth, sun_elevation))
         return self._cli("filmstrip", args, bin_path, colors=mode == "pbr")
 
     def frames(
@@ -3133,6 +3971,8 @@ class Model(_BuilderMixin):
         focus: str | None = None, travel: bool = False, cycles: int = 1, video: str | None = None, *,
         mode: str | None = None, bone: str | None = None, overlay: str | None = None,
         width: int | None = None, height: int | None = None, ssaa: int | None = None,
+        backdrop_color: str | Vec3Like | None = None, exposure: float | None = None,
+        sun_azimuth: float | None = None, sun_elevation: float | None = None,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         if video not in (None, "mp4", "webp"):
@@ -3149,6 +3989,7 @@ class Model(_BuilderMixin):
                             ("--width", width), ("--height", height), ("--ssaa", ssaa)):
             if value is not None:
                 args.extend([flag, str(value)])
+        args.extend(_lighting_flags(backdrop_color, exposure, sun_azimuth, sun_elevation))
         if video:
             previous = {p: p.stat().st_mtime_ns for p in directory.glob("*.png")}
         result = self._cli("frames", args, bin_path, colors=mode in (None, "pbr"))
@@ -3166,7 +4007,7 @@ class Model(_BuilderMixin):
         export_glb: str | None = None,
         verify: bool = True,
         audit: bool = True,
-        sweep: bool = False,
+        sweep: bool | str = False,
         width: int = 960,
         height: int = 1200,
         ssaa: int = 2,
@@ -3175,17 +4016,29 @@ class Model(_BuilderMixin):
         focus: str | None = None,
         others: str = "show",
         cyclorama: bool = True,
+        backdrop_color: str | Vec3Like | None = None,
+        exposure: float | None = None,
+        sun_azimuth: float | None = None,
+        sun_elevation: float | None = None,
         bin_path: str | os.PathLike[str] | None = None,
     ) -> dict[str, Any]:
         """Save `model.json` into `out_dir`, then render, audit and export it in one run.
 
+        Set `sweep=True` or `sweep="full"` for a full sweep, or `sweep="clips"` for clips and feet only.
         A failed audit or sweep does not raise. Read `audit_passed` and `sweep_passed`.
         """
+        if isinstance(sweep, bool):
+            sweep_flag = "--sweep" if sweep else ""
+        elif isinstance(sweep, str) and sweep in ("full", "clips"):
+            sweep_flag = "--sweep" if sweep == "full" else "--sweep-clips"
+        else:
+            raise ValueError(f"build: sweep must be bool, 'full', or 'clips', got {sweep!r}")
+
         binary = _resolve_bin(bin_path)
         out_path = pathlib.Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
         doc_path = out_path / "model.json"
-        self.save(doc_path, indent=2, bin_path=bin_path)
+        self.save(doc_path, indent=None, bin_path=bin_path)
 
         view_str = ",".join(str(v) for v in views) if views else "none"
         cmd = [
@@ -3216,15 +4069,16 @@ class Model(_BuilderMixin):
             cmd.append("--verify")
         if audit:
             cmd.append("--audit")
-        if sweep:
-            cmd.append("--sweep")
+        if sweep_flag:
+            cmd.append(sweep_flag)
         if focus:
             cmd.extend(["--focus", str(focus)])
         if not cyclorama:
             cmd.append("--no-cyclorama")
-        result = _run_cli_json(cmd, failed_ok=audit or sweep)
+        cmd.extend(_lighting_flags(backdrop_color, exposure, sun_azimuth, sun_elevation))
+        result = _run_cli_json(cmd, failed_ok=audit or bool(sweep_flag))
         if not result["ok"]:
-            raise RuntimeError(f"The build failed: {json.dumps(result)}")
+            raise RuntimeError(f"The build failed: {json.dumps(result, allow_nan=False)}")
         return result
 
     def push_live(
