@@ -15,11 +15,13 @@ import math
 from pathlib import Path
 import sys
 
-SDK_DIR = Path(__file__).resolve().parents[1]
-if str(SDK_DIR) not in sys.path:
-    sys.path.insert(0, str(SDK_DIR))
-
-import bloody_sprite as bs
+if __package__:
+    from .. import bloody_sprite as bs
+else:
+    SDK_DIR = Path(__file__).resolve().parents[1]
+    if str(SDK_DIR) not in sys.path:
+        sys.path.insert(0, str(SDK_DIR))
+    import bloody_sprite as bs
 
 
 def build_vector_knight() -> bs.Sprite:

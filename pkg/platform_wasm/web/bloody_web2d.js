@@ -4,7 +4,6 @@ const OP_DRAW = 3;
 const OP_DRAW_INDEXED = 4;
 const OP_SUBMIT = 5;
 const OP_SET_BLEND = 6;
-const OP_SET_TEX = 7;
 const OP_SET_SCISSOR = 8;
 const OP_DEFINE_TEX = 9;
 const OP_WRITE_TEX = 10;
@@ -471,7 +470,7 @@ function createWebGL2Backend(canvas, textureMap) {
   const glTextures = new Map();
   const glRawTextures = new Map();
   const glTexDims = new Map();
-  const glTexSamplers = new Map();
+  const glTexSamplers = new WeakMap();
   const glFbos = new Map();
   let activeRtEntry = null;
   let copyReadFbo = null;
@@ -483,7 +482,7 @@ function createWebGL2Backend(canvas, textureMap) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   glTextures.set(0, whiteTex);
-  glTexDims.set(0, { w: 2, h: 2, hasMips: false });
+  glTexDims.set(0, { w: 2, h: 2 });
   glTexSamplers.set(whiteTex, SAMPLER_LINEAR_CLAMP);
 
   function applyGlSamplerParams(mode) {
@@ -521,6 +520,7 @@ function createWebGL2Backend(canvas, textureMap) {
     const rawTex = glRawTextures.get(id);
     if (rawTex) {
       if (curBoundTex === rawTex) curBoundTex = null;
+      glTexSamplers.delete(rawTex);
       gl.deleteTexture(rawTex);
       glRawTextures.delete(id);
     }
@@ -532,7 +532,7 @@ function createWebGL2Backend(canvas, textureMap) {
     }
   }
 
-  function createRawTexFromCopy(id, srcTex, w, h, useMips) {
+  function createRawTexFromCopy(id, srcTex, w, h) {
     const rawTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, rawTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
@@ -597,7 +597,7 @@ function createWebGL2Backend(canvas, textureMap) {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
 
     const mode = opts.samplerMode !== undefined ? opts.samplerMode : (glTexSamplers.get(tex) ?? SAMPLER_LINEAR_CLAMP);
-    glTexDims.set(id, { w, h, hasMips: false });
+    glTexDims.set(id, { w, h });
     configureGlTexParams(tex, mode);
 
     if ((source.data && hasDiffFromPremul(source.data)) || isExternal) {
@@ -641,11 +641,6 @@ function createWebGL2Backend(canvas, textureMap) {
     curSampler = mode;
   }
 
-  function applyTexture(id) {
-    curTex = id;
-    curSampler = SAMPLER_LINEAR_CLAMP;
-  }
-
   return {
     kind: "WebGL2",
     isSoftware,
@@ -665,7 +660,7 @@ function createWebGL2Backend(canvas, textureMap) {
       const diff = hasDiffFromPremul(data);
       if (!rawTex && diff) {
         if (isSubRect) {
-          rawTex = createRawTexFromCopy(id, existingTex, existingDim.w, existingDim.h, existingDim.hasMips);
+          rawTex = createRawTexFromCopy(id, existingTex, existingDim.w, existingDim.h);
         } else {
           rawTex = gl.createTexture();
           gl.bindTexture(gl.TEXTURE_2D, rawTex);
@@ -685,16 +680,10 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data);
       gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-      if (existingDim.hasMips) {
-        gl.generateMipmap(gl.TEXTURE_2D);
-      }
       if (rawTex) {
         gl.bindTexture(gl.TEXTURE_2D, rawTex);
         gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
         gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, data);
-        if (existingDim.hasMips) {
-          gl.generateMipmap(gl.TEXTURE_2D);
-        }
       }
       curBoundTex = null;
     },
@@ -729,23 +718,26 @@ function createWebGL2Backend(canvas, textureMap) {
           deleteRawTexture(id);
           if (entry) {
             gl.deleteFramebuffer(entry.fbo);
-            if (entry.tex !== existingTex) gl.deleteTexture(entry.tex);
+            if (entry.tex !== existingTex) {
+              glTexSamplers.delete(entry.tex);
+              gl.deleteTexture(entry.tex);
+            }
           }
-          if (existingTex) gl.deleteTexture(existingTex);
+          if (existingTex) {
+            glTexSamplers.delete(existingTex);
+            gl.deleteTexture(existingTex);
+          }
           const tex = gl.createTexture();
           gl.bindTexture(gl.TEXTURE_2D, tex);
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-          gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+          configureGlTexParams(tex, SAMPLER_LINEAR_CLAMP);
           const fbo = gl.createFramebuffer();
           gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
           gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
           entry = { id, fbo, tex, rawFbo: null, rawTex: null, w, h };
           glFbos.set(id, entry);
           glTextures.set(id, tex);
-          glTexDims.set(id, { w, h, hasMips: false });
+          glTexDims.set(id, { w, h });
         }
       } else {
         gl.bindFramebuffer(gl.FRAMEBUFFER, entry.fbo);
@@ -848,7 +840,6 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.bufferSubData(gl.ARRAY_BUFFER, bufOffset, src);
     },
     setBlend(mode) { applyBlend(mode); },
-    bindTexture(id) { applyTexture(id); },
     bindTextureSampler(id, mode) { applyTextureSampler(id, mode); },
     setScissor(x, y, w, h) {
       gl.enable(gl.SCISSOR_TEST);
@@ -1418,7 +1409,6 @@ async function createWebGPUBackend(canvas, textureMap) {
       }
     },
     setBlend(mode) { curBlend = mode; },
-    bindTexture(id) { curTex = id; curSampler = SAMPLER_LINEAR_CLAMP; },
     bindTextureSampler(id, mode) { curTex = id; curSampler = mode; },
     setScissor(x, y, w, h) {
       hasScissor = true;
@@ -1549,10 +1539,6 @@ export async function createBloodyWeb2D(canvas, textureMap) {
           }
           case OP_SET_BLEND: {
             backend.setBlend(dv.getUint32(off, true));
-            break;
-          }
-          case OP_SET_TEX: {
-            backend.bindTexture(dv.getUint32(off, true));
             break;
           }
           case OP_SET_TEX_SAMPLER: {

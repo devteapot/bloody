@@ -90,6 +90,172 @@ priv fn emit_error(stage: str, msg: str) -> u8 needs { std.sys.Stdio } fails { s
 	emit_errors(stage, errs)?
 }
 
+priv const MAX_ATLAS_PIXELS: u64 = 67108864u64
+
+priv fn normalize_lexical_path(raw: str) -> str {
+	if raw.is_empty() { return "" }
+	let abs = raw.starts_with("/")
+	let parts = raw.split("/")
+	let stack: Vec<str> = []
+	for part in parts {
+		if part.is_empty() || part == "." { continue }
+		if part == ".." {
+			if !stack.is_empty() && stack[stack.len() - 1u64] != ".." {
+				stack.truncate(stack.len() - 1u64)
+			} else if !abs {
+				stack.push("..")
+			}
+		} else {
+			stack.push(part.clone())
+		}
+	}
+	let out = std.bytes.Bytes.new()
+	if abs { out.push_str("/") }
+	for i in 0u64..stack.len() {
+		if i > 0u64 { out.push_str("/") }
+		out.push_str(stack[i])
+	}
+	let s = out.to_str() catch { std.Malformed { .. } => raw.clone() }
+	if s.is_empty() { if abs { "/" } else { "." } } else { s }
+}
+
+priv fn file_id_of(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+	try {
+		std.sys.Fs.stat(path)?.file_id()
+	} catch {
+		std.sys.IoError { .. } => .None,
+	}
+}
+
+priv fn anchored_path(path: str) -> (Option<std.sys.FileId>, str) needs { std.sys.Fs } {
+	let norm = normalize_lexical_path(path)
+	if norm.is_empty() { return (.None, "") }
+	if file_id_of(norm) is .Some(fid) {
+		return (.Some(fid), "")
+	}
+	let cur = norm.clone()
+	let tail: Vec<str> = []
+	while true {
+		let name_opt: Option<str> = try { .Some(std.path.file_name(cur)?) } catch { std.NotFound => .None }
+		let .Some(fname) = name_opt else { break }
+		if fname == "." || fname == ".." { break }
+		tail.push(fname)
+		let parent_opt: Option<str> = try { .Some(std.path.parent(cur)?) } catch { std.NotFound => .None }
+		let parent = match parent_opt {
+			.Some(p) => if p.is_empty() { "." } else { p },
+			.None => ".",
+		}
+		if parent == cur { break }
+		cur = parent
+		if file_id_of(cur) is .Some(fid) {
+			let suffix = std.bytes.Bytes.new()
+			let idx = tail.len()
+			while idx > 0u64 {
+				idx -= 1u64
+				if suffix.len() > 0u64 { suffix.push_str("/") }
+				suffix.push_str(tail[idx])
+			}
+			let s = suffix.to_str() catch { std.Malformed { .. } => norm.clone() }
+			return (.Some(fid), s)
+		}
+		if cur == "." || cur == "/" { break }
+	}
+	(.None, norm)
+}
+
+pub fn sprite_author_native.paths_same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+	if a.is_empty() || b.is_empty() { return false }
+	if file_id_of(a) is .Some(ia) {
+		if file_id_of(b) is .Some(ib) {
+			return ia == ib
+		}
+	}
+	let na = normalize_lexical_path(a)
+	let nb = normalize_lexical_path(b)
+	if na == nb { return true }
+	let (fa, ta) = anchored_path(na)
+	let (fb, tb) = anchored_path(nb)
+	match (fa, fb) {
+		(.Some(ia), .Some(ib)) => ia == ib && ta == tb,
+		_ => false,
+	}
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+	(b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+pub fn sprite_author_native.is_safe_relative_atlas_path(path: str) -> bool {
+	let raw = std.bytes.of_str(path)
+	if raw.is_empty() { return false }
+	let first = raw[0u64]
+	if first == 47u8 || first == 92u8 { return false }
+	let last = raw[raw.len() - 1u64]
+	if last == 47u8 || last == 92u8 { return false }
+	if raw.len() >= 2u64 && is_ascii_alpha(first) && raw[1u64] == 58u8 {
+		return false
+	}
+	let slash_parts = path.split("/")
+	for si in 0..slash_parts.len() {
+		let bparts = slash_parts[si].split("\\")
+		for bi in 0..bparts.len() {
+			if bparts[bi] == ".." {
+				return false
+			}
+		}
+	}
+	true
+}
+
+priv enum OptValue {
+	Ok(str)
+	Err(str)
+}
+
+priv fn parse_required_opt(args: Vec<str>, idx: u64, flag: str) -> OptValue {
+	if idx + 1u64 >= args.len() {
+		return OptValue.Err("missing value for ${flag}")
+	}
+	let v = args[idx + 1u64]
+	if v.is_empty() {
+		return OptValue.Err("${flag} value must not be empty")
+	}
+	if v.starts_with("-") {
+		return OptValue.Err("missing value for ${flag} (got flag '${v}'; pass './${v}' for a path starting with '-')")
+	}
+	OptValue.Ok(v.clone())
+}
+
+priv enum ValidatedManifest {
+	Ok(str)
+	Err(str)
+}
+
+priv fn validate_packed_atlas(atlas: sprite_author.PackedAtlas) -> ValidatedManifest {
+	let pixels = atlas.width.to_u64() * atlas.height.to_u64()
+	if pixels == 0u64 {
+		return ValidatedManifest.Err("packed atlas dimensions ${atlas.width}x${atlas.height} must be > 0")
+	}
+	if pixels > MAX_ATLAS_PIXELS {
+		return ValidatedManifest.Err("packed atlas size ${atlas.width}x${atlas.height} (${pixels} pixels) exceeds maximum of ${MAX_ATLAS_PIXELS} pixels")
+	}
+	let manifest_json = sprite.encode_sheet_json(atlas.sheet)
+	let _ = try {
+		sprite.decode_sheet_json(manifest_json)?
+	} catch {
+		sprite.ManifestError.Parse(msg) => {
+			return ValidatedManifest.Err("packed manifest failed round-trip validation: ${msg}")
+		}
+		sprite.ManifestError.UnknownField(field) => {
+			return ValidatedManifest.Err("packed manifest failed round-trip validation: unknown field '${field}'")
+		}
+		sprite.ManifestError.InvalidValue(msg) => {
+			return ValidatedManifest.Err("packed manifest failed round-trip validation: ${msg}")
+		}
+	}
+	ValidatedManifest.Ok(manifest_json)
+}
+
 priv fn format_io_error(op: str, target_path: str, kind: std.sys.IoKind, err_path: str) -> str {
 	let p = if !err_path.is_empty() { err_path } else { target_path }
 	let msg = std.sys.IoKind.message(kind)
@@ -203,17 +369,24 @@ priv fn cleanup_removed_clip_apngs(
 	out_dir: str,
 	doc: sprite_author.SpriteDocument,
 	prev_clips: Vec<str>,
+	active_outputs: Set<str>,
 ) -> Option<str> needs { std.sys.Fs } {
 	for i in 0..prev_clips.len() {
 		let old_clip = prev_clips[i]
 		if doc_has_clip(doc, old_clip) {
 			continue
 		}
-		if remove_if_exists(std.path.join(out_dir, "${doc.name}_${old_clip}.apng"), "stale clip APNG") is .Some(err_msg) {
-			return Option.Some(err_msg)
+		let old_clip_path = std.path.join(out_dir, "${doc.name}_${old_clip}.apng")
+		if !active_outputs.contains(normalize_lexical_path(old_clip_path)) {
+			if remove_if_exists(old_clip_path, "stale clip APNG") is .Some(err_msg) {
+				return Option.Some(err_msg)
+			}
 		}
-		if remove_if_exists(std.path.join(out_dir, "${doc.name}_${old_clip}_treadmill.apng"), "stale treadmill APNG") is .Some(err_msg) {
-			return Option.Some(err_msg)
+		let old_tm_path = std.path.join(out_dir, "${doc.name}_${old_clip}_treadmill.apng")
+		if !active_outputs.contains(normalize_lexical_path(old_tm_path)) {
+			if remove_if_exists(old_tm_path, "stale treadmill APNG") is .Some(err_msg) {
+				return Option.Some(err_msg)
+			}
 		}
 	}
 	Option.None
@@ -386,22 +559,33 @@ priv fn format_strict_warning_error(val_warnings: u64, audit_warnings: u64) -> s
 	}
 }
 
-priv fn encode_build_audit_errors(
+priv fn format_audit_finding(f: sprite_author.AuditFinding) -> str {
+	let loc = if !f.clip.is_empty() && f.frame >= 0i32 {
+		"${f.clip}#${f.frame}: "
+	} else if !f.clip.is_empty() {
+		"${f.clip}: "
+	} else {
+		""
+	}
+	if !f.check.is_empty() {
+		"[${f.check}] ${loc}${f.message}"
+	} else {
+		"${loc}${f.message}"
+	}
+}
+
+priv fn build_audit_error_strings(
 	audit_errors: Vec<sprite_author.AuditFinding>,
 	strict_msg: Option<str>,
-) -> str {
-	let out = "["
-	let first = true
+) -> Vec<str> {
+	let out: Vec<str> = Vec.with_capacity<str>(audit_errors.len() + 1u64)
 	for i in 0..audit_errors.len() {
-		if !first { out = "${out}," }
-		out = "${out}${std.json.encode(audit_errors[i])}"
-		first = false
+		out.push(format_audit_finding(audit_errors[i]))
 	}
 	if strict_msg is .Some(msg) {
-		if !first { out = "${out}," }
-		out = "${out}${std.json.encode(msg)}"
+		out.push(msg.clone())
 	}
-	"${out}]"
+	out
 }
 
 priv fn encode_cli_error(stage: str, msg: str) -> str {
@@ -439,7 +623,7 @@ pub fn sprite_author_native.validate_file_json(file_path: str, strict: bool) -> 
 					return (1u8, encode_cli_error("validate", "invalid value in '${file_path}': ${msg}"))
 				}
 			}
-			if sheet.image.is_empty() || sheet.image.contains("..") || sheet.image.starts_with("/") {
+			if !sprite_author_native.is_safe_relative_atlas_path(sheet.image) {
 				return (1u8, encode_cli_error("validate", "invalid referenced atlas image path '${sheet.image}' in '${file_path}'"))
 			}
 			let parent_dir = try {
@@ -551,31 +735,25 @@ priv fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
 			print_render_usage()?
 			return 0u8
 		} else if a == "--out" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --out")?
+			let v = match parse_required_opt(args, i, "--out") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			let v = args[i + 1u64]
-			if v.is_empty() {
-				return emit_error("usage", "--out path must not be empty")?
-			}
-			out_path = v.clone()
+			out_path = v
 			i += 2u64
 		} else if a == "--clip" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --clip")?
+			let v = match parse_required_opt(args, i, "--clip") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			let v = args[i + 1u64]
-			if v.is_empty() {
-				return emit_error("usage", "--clip name must not be empty")?
-			}
-			clip_name = v.clone()
+			clip_name = v
 			has_clip = true
 			i += 2u64
 		} else if a == "--frame" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --frame")?
+			let raw_f = match parse_required_opt(args, i, "--frame") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			let raw_f = args[i + 1u64]
 			let .Some(n) = parse_u32_opt(raw_f) else {
 				return emit_error("usage", "invalid --frame '${raw_f}': expected non-negative integer")?
 			}
@@ -598,6 +776,9 @@ priv fn cmd_render(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fai
 	}
 	if out_path.is_empty() {
 		return emit_error("usage", "--out is required for render")?
+	}
+	if sprite_author_native.paths_same_file(doc_path, out_path) {
+		return emit_error("usage", "output path '${out_path}' must not overwrite input document '${doc_path}'")?
 	}
 	let doc = match load_doc(doc_path) {
 		LoadDocOutcome.Ok(d) => d,
@@ -662,14 +843,11 @@ priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 			print_audit_usage()?
 			return 0u8
 		} else if a == "--out" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --out")?
+			let v = match parse_required_opt(args, i, "--out") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			let v = args[i + 1u64]
-			if v.is_empty() {
-				return emit_error("usage", "--out path must not be empty")?
-			}
-			out_path = v.clone()
+			out_path = v
 			i += 2u64
 		} else if a == "--strict" {
 			strict = true
@@ -685,6 +863,9 @@ priv fn cmd_audit(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 	}
 	if doc_path.is_empty() {
 		return emit_error("usage", "usage: sprite_author_native audit <doc.json> [--out <report.json>] [--strict]")?
+	}
+	if !out_path.is_empty() && sprite_author_native.paths_same_file(doc_path, out_path) {
+		return emit_error("usage", "output path '${out_path}' must not overwrite input document '${doc_path}'")?
 	}
 	let doc = match load_doc(doc_path) {
 		LoadDocOutcome.Ok(d) => d,
@@ -775,6 +956,12 @@ pub fn sprite_author_native.pack_folder(
 		fail sprite_author_native.PackFolderError {
 			stage: "usage",
 			message: "invalid --filter '${filter_override}': expected 'nearest' or 'linear'",
+		}
+	}
+	if sprite_author_native.paths_same_file(dir_path, out_dir) {
+		fail sprite_author_native.PackFolderError {
+			stage: "usage",
+			message: "--out-dir '${out_dir}' must not be the same directory as source frames directory '${dir_path}'",
 		}
 	}
 
@@ -891,12 +1078,25 @@ pub fn sprite_author_native.pack_folder(
 	let clips: Vec<sprite.SpriteClip> = []
 	if !meta.clips.is_empty() {
 		let total_frames = raw_frames.len()
+		let seen_clips = Set.new<str>()
 		for ci in 0..meta.clips.len() {
 			let mc = meta.clips[ci]
 			if !sprite_author.is_valid_asset_name(mc.name) {
 				fail sprite_author_native.PackFolderError {
 					stage: "validate",
 					message: "invalid clip name '${mc.name}' in '${timing_path}'",
+				}
+			}
+			if !seen_clips.insert(mc.name.clone()) {
+				fail sprite_author_native.PackFolderError {
+					stage: "validate",
+					message: "duplicate clip name '${mc.name}' in '${timing_path}'",
+				}
+			}
+			if mc.facing != "right" && mc.facing != "left" {
+				fail sprite_author_native.PackFolderError {
+					stage: "validate",
+					message: "invalid facing '${mc.facing}' for clip '${mc.name}' in '${timing_path}': expected 'right' or 'left'",
 				}
 			}
 			let start_u64 = mc.start.to_u64()
@@ -944,12 +1144,19 @@ pub fn sprite_author_native.pack_folder(
 
 	let img_name = "${sheet_name}.png"
 	let atlas = sprite_author.pack_rgba_frames(sheet_name, img_name, filter, raw_frames, clips)
+	let manifest_json = match validate_packed_atlas(atlas) {
+		ValidatedManifest.Ok(s) => s,
+		ValidatedManifest.Err(msg) => fail sprite_author_native.PackFolderError {
+			stage: "validate",
+			message: msg,
+		},
+	}
 	std.sys.Fs.make_dir_all(out_dir)?
 	let png_path = std.path.join(out_dir, img_name)
 	let json_path = std.path.join(out_dir, "${sheet_name}.spritesheet.json")
 	let png_bytes = render.encode_png_rgba8(atlas.width, atlas.height, atlas.rgba.view_of())
 	std.sys.Fs.write_atomic(png_path, png_bytes.view_of())?
-	std.sys.Fs.write_atomic(json_path, std.bytes.of_str(sprite.encode_sheet_json(atlas.sheet)))?
+	std.sys.Fs.write_atomic(json_path, std.bytes.of_str(manifest_json))?
 	(png_path, json_path)
 }
 
@@ -967,27 +1174,26 @@ priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.ta
 			print_pack_usage()?
 			return 0u8
 		} else if a == "--out-dir" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --out-dir")?
+			let v = match parse_required_opt(args, i, "--out-dir") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			let v = args[i + 1u64]
-			if v.is_empty() {
-				return emit_error("usage", "--out-dir must not be empty")?
-			}
-			out_dir = v.clone()
+			out_dir = v
 			i += 2u64
 		} else if a == "--name" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --name")?
+			let v = match parse_required_opt(args, i, "--name") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			name_override = args[i + 1u64].clone()
+			name_override = v
 			has_name = true
 			i += 2u64
 		} else if a == "--filter" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --filter")?
+			let v = match parse_required_opt(args, i, "--filter") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			filter_override = args[i + 1u64].clone()
+			filter_override = v
 			has_filter = true
 			i += 2u64
 		} else if a.starts_with("-") {
@@ -1045,10 +1251,21 @@ priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.ta
 	if !vrep.ok {
 		return emit_errors("validate", vrep.errors)?
 	}
-	let baked = sprite_author.bake_document(doc)
 	let sheet_name = if has_name { name_override } else { doc.name.clone() }
+	let png_path = std.path.join(out_dir, "${sheet_name}.png")
+	let json_path = std.path.join(out_dir, "${sheet_name}.spritesheet.json")
+	if sprite_author_native.paths_same_file(input, out_dir)
+		|| sprite_author_native.paths_same_file(input, png_path)
+		|| sprite_author_native.paths_same_file(input, json_path) {
+		return emit_error("usage", "pack output in '${out_dir}' must not overwrite input document '${input}'")?
+	}
+	let baked = sprite_author.bake_document(doc)
 	let atlas = sprite_author.pack_baked_set(doc, baked, "${sheet_name}.png")
 	atlas.sheet.name = sheet_name.clone()
+	let manifest_json = match validate_packed_atlas(atlas) {
+		ValidatedManifest.Ok(s) => s,
+		ValidatedManifest.Err(msg) => return emit_error("validate", msg)?,
+	}
 	try {
 		std.sys.Fs.make_dir_all(out_dir)?
 	} catch {
@@ -1056,13 +1273,11 @@ priv fn cmd_pack(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.ta
 			return emit_error("io", format_io_error("create directory", out_dir, kind, path))?
 		}
 	}
-	let png_path = std.path.join(out_dir, "${sheet_name}.png")
-	let json_path = std.path.join(out_dir, "${sheet_name}.spritesheet.json")
 	let png_bytes = sprite_author.encode_atlas_png(atlas, doc)
 	if write_atomic_checked(png_path, png_bytes.view_of()) is .Some(err_msg) {
 		return emit_error("io", err_msg)?
 	}
-	if write_atomic_checked(json_path, std.bytes.of_str(sprite.encode_sheet_json(atlas.sheet))) is .Some(err_msg) {
+	if write_atomic_checked(json_path, std.bytes.of_str(manifest_json)) is .Some(err_msg) {
 		return emit_error("io", err_msg)?
 	}
 	std.sys.Stdio.write_out("{\"ok\":true,\"png\":${std.json.encode(png_path)},\"manifest\":${std.json.encode(json_path)},\"width\":${atlas.width},\"height\":${atlas.height}}\n")?
@@ -1103,20 +1318,18 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 			print_build_usage()?
 			return 0u8
 		} else if a == "--out-dir" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --out-dir")?
+			let v = match parse_required_opt(args, i, "--out-dir") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			let v = args[i + 1u64]
-			if v.is_empty() {
-				return emit_error("usage", "--out-dir must not be empty")?
-			}
-			out_dir = v.clone()
+			out_dir = v
 			i += 2u64
 		} else if a == "--name" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --name")?
+			let v = match parse_required_opt(args, i, "--name") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			name_override = args[i + 1u64].clone()
+			name_override = v
 			has_name = true
 			i += 2u64
 		} else if a == "--no-audit" {
@@ -1135,10 +1348,10 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 			socket_labels = true
 			i += 1u64
 		} else if a == "--max-cols" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --max-cols")?
+			let raw_cols = match parse_required_opt(args, i, "--max-cols") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			let raw_cols = args[i + 1u64]
 			let .Some(n) = parse_u32_opt(raw_cols) else {
 				return emit_error("usage", "invalid --max-cols '${raw_cols}': expected positive integer")?
 			}
@@ -1148,10 +1361,10 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 			max_cols = n
 			i += 2u64
 		} else if a == "--sheet-layout" {
-			if i + 1u64 >= args.len() {
-				return emit_error("usage", "missing value for --sheet-layout")?
+			let raw_layout = match parse_required_opt(args, i, "--sheet-layout") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			let raw_layout = args[i + 1u64]
 			let .Some(parsed) = parse_sheet_layout(raw_layout) else {
 				return emit_error("usage", "invalid --sheet-layout '${raw_layout}': expected 'dual', 'overlay', or 'clean'")?
 			}
@@ -1185,7 +1398,59 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 	}
 	let val_warn_count = vrep.warnings.len()
 	let val_warnings_json = std.json.encode(vrep.warnings)
+
+	let png_path = std.path.join(out_dir, "${doc.name}.png")
+	let manifest_path = std.path.join(out_dir, "${doc.name}.spritesheet.json")
+	let apng_path = std.path.join(out_dir, "${doc.name}.apng")
+	let planned_sheet_path = std.path.join(out_dir, "${doc.name}_sheet.png")
 	let target_audit_path = std.path.join(out_dir, "${doc.name}.audit.json")
+
+	// Plan all output paths upfront before touching disk to reject collisions and input overwrites.
+	let planned_outputs: Vec<str> = [
+		png_path.clone(),
+		manifest_path.clone(),
+		apng_path.clone(),
+		planned_sheet_path.clone(),
+	]
+	if run_audit {
+		planned_outputs.push(target_audit_path.clone())
+	}
+	for ci in 0..doc.clips.len() {
+		let cl = doc.clips[ci]
+		planned_outputs.push(std.path.join(out_dir, "${doc.name}_${cl.name}.apng"))
+	}
+	for ci in 0..doc.clips.len() {
+		let cl = doc.clips[ci]
+		if treadmill && std.f32.abs(cl.travel_px) > 0.001f32 {
+			planned_outputs.push(std.path.join(out_dir, "${doc.name}_${cl.name}_treadmill.apng"))
+		}
+	}
+	let planned_set = Set.new<str>()
+	for pi in 0..planned_outputs.len() {
+		let p = planned_outputs[pi]
+		let norm = normalize_lexical_path(p)
+		if !planned_set.insert(norm) {
+			return emit_error("validate", "output path collision: '${p}' is targeted by multiple build outputs")?
+		}
+	}
+	if sprite_author_native.paths_same_file(doc_path, out_dir) {
+		return emit_error("usage", "--out-dir '${out_dir}' must not overwrite input document '${doc_path}'")?
+	}
+	for pi in 0..planned_outputs.len() {
+		let p = planned_outputs[pi]
+		if sprite_author_native.paths_same_file(doc_path, p) {
+			return emit_error("usage", "output path '${p}' must not overwrite input document '${doc_path}'")?
+		}
+	}
+	if sprite_author_native.paths_same_file(doc_path, target_audit_path) {
+		return emit_error("usage", "output path '${target_audit_path}' must not overwrite input document '${doc_path}'")?
+	}
+	for ci in 0..doc.clips.len() {
+		let tm_cand = std.path.join(out_dir, "${doc.name}_${doc.clips[ci].name}_treadmill.apng")
+		if sprite_author_native.paths_same_file(doc_path, tm_cand) {
+			return emit_error("usage", "output path '${tm_cand}' must not overwrite input document '${doc_path}'")?
+		}
+	}
 
 	if !run_audit && strict && val_warn_count > 0u64 {
 		if sprite_author_native.cleanup_stale_build_outputs(out_dir, doc) is .Some(err_msg) {
@@ -1212,7 +1477,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 			""
 		}
 		let strict_errs: Vec<str> = [format_strict_warning_error(val_warn_count, 0u64)]
-		std.sys.Stdio.write_out("{\"ok\":false,\"stage\":\"audit\",\"audit_path\":\"\",\"audit_passed\":null,\"strict_failed\":true,\"audit_errors\":null,\"audit_warnings\":null,\"validation_warnings\":${val_warn_count}${sheet_field},\"warnings\":${val_warnings_json},\"errors\":${std.json.encode(strict_errs)}}\n")?
+		std.sys.Stdio.write_out("{\"ok\":false,\"stage\":\"validate\",\"audit_path\":\"\",\"audit_passed\":null,\"strict_failed\":true,\"audit_errors\":null,\"audit_warnings\":null,\"validation_warnings\":${val_warn_count}${sheet_field},\"warnings\":${val_warnings_json},\"errors\":${std.json.encode(strict_errs)}}\n")?
 		return 1u8
 	}
 
@@ -1222,6 +1487,10 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 		total_pinholes_filled += baked.frames[bi].pinholes_filled
 	}
 	let atlas = sprite_author.pack_baked_set(doc, baked, "${doc.name}.png")
+	let manifest_json = match validate_packed_atlas(atlas) {
+		ValidatedManifest.Ok(s) => s,
+		ValidatedManifest.Err(msg) => return emit_error("validate", msg)?,
+	}
 	let png_bytes = sprite_author.encode_atlas_png(atlas, doc)
 
 	let audit_opt: Option<sprite_author.AuditReport> = if run_audit {
@@ -1229,6 +1498,7 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 		audit.strict = strict
 		let audit_warn_count = audit.warnings.len()
 		let audit_warn_json = std.json.encode(audit.warnings)
+		let audit_err_json = std.json.encode(audit.errors)
 		let strict_failed = strict && (val_warn_count > 0u64 || audit_warn_count > 0u64)
 		for wi in 0..vrep.warnings.len() {
 			audit.warnings.push(sprite_author.AuditFinding {
@@ -1271,9 +1541,9 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 			} else {
 				.None
 			}
-			let errs_json = encode_build_audit_errors(audit.errors, strict_msg)
+			let err_strings = build_audit_error_strings(audit.errors, strict_msg)
 			let strict_str = if strict_failed { "true" } else { "false" }
-			std.sys.Stdio.write_out("{\"ok\":false,\"stage\":\"audit\",\"audit_path\":${std.json.encode(target_audit_path)},\"audit_passed\":false,\"strict_failed\":${strict_str},\"audit_errors\":${audit.errors.len()},\"audit_warnings\":${audit_warn_count},\"validation_warnings\":${val_warn_count},\"pinholes_filled\":${total_pinholes_filled}${sheet_field},\"warnings\":${val_warnings_json},\"audit_warning_findings\":${audit_warn_json},\"errors\":${errs_json}}\n")?
+			std.sys.Stdio.write_out("{\"ok\":false,\"stage\":\"audit\",\"audit_path\":${std.json.encode(target_audit_path)},\"audit_passed\":false,\"strict_failed\":${strict_str},\"audit_errors\":${audit.errors.len()},\"audit_warnings\":${audit_warn_count},\"validation_warnings\":${val_warn_count},\"pinholes_filled\":${total_pinholes_filled}${sheet_field},\"warnings\":${val_warnings_json},\"audit_error_findings\":${audit_err_json},\"audit_warning_findings\":${audit_warn_json},\"errors\":${std.json.encode(err_strings)}}\n")?
 			return 1u8
 		}
 		.Some(audit)
@@ -1289,14 +1559,11 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 		}
 	}
 	let prev_clips = read_previous_clip_names(out_dir, doc.name)
-	let png_path = std.path.join(out_dir, "${doc.name}.png")
-	let manifest_path = std.path.join(out_dir, "${doc.name}.spritesheet.json")
-	let apng_path = std.path.join(out_dir, "${doc.name}.apng")
 
 	if write_atomic_checked(png_path, png_bytes.view_of()) is .Some(err_msg) {
 		return emit_error("io", err_msg)?
 	}
-	if write_atomic_checked(manifest_path, std.bytes.of_str(sprite.encode_sheet_json(atlas.sheet))) is .Some(err_msg) {
+	if write_atomic_checked(manifest_path, std.bytes.of_str(manifest_json)) is .Some(err_msg) {
 		return emit_error("io", err_msg)?
 	}
 
@@ -1329,13 +1596,13 @@ priv fn cmd_build(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.t
 				return emit_error("io", err_msg)?
 			}
 			treadmill_apngs.push(tm_path)
-		} else {
+		} else if !planned_set.contains(normalize_lexical_path(tm_path)) {
 			if remove_if_exists(tm_path, "stale treadmill APNG") is .Some(err_msg) {
 				return emit_error("io", err_msg)?
 			}
 		}
 	}
-	if cleanup_removed_clip_apngs(out_dir, doc, prev_clips) is .Some(err_msg) {
+	if cleanup_removed_clip_apngs(out_dir, doc, prev_clips, planned_set) is .Some(err_msg) {
 		return emit_error("io", err_msg)?
 	}
 
@@ -1422,26 +1689,22 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 			print_serve_usage()?
 			return 0u8
 		} else if a == "--port" {
-			if i + 1u64 >= args.len() {
-				std.sys.Stdio.eprintln("error: missing value for --port")
-				return 1u8
+			let raw_port = match parse_required_opt(args, i, "--port") {
+				OptValue.Ok(s) => s,
+				OptValue.Err(msg) => return emit_error("usage", msg)?,
 			}
-			let raw_port = args[i + 1u64]
 			let .Some(p) = parse_u16_opt(raw_port) else {
-				std.sys.Stdio.eprintln("error: invalid --port '${raw_port}': expected integer in 0..65535")
-				return 1u8
+				return emit_error("usage", "invalid --port '${raw_port}': expected integer in 0..65535")?
 			}
 			port = p
 			i += 2u64
 		} else if a.starts_with("-") {
-			std.sys.Stdio.eprintln("error: unknown flag '${a}' for serve")
-			return 1u8
+			return emit_error("usage", "unknown flag '${a}' for serve")?
 		} else if doc_path.is_empty() {
 			doc_path = a.clone()
 			i += 1u64
 		} else {
-			std.sys.Stdio.eprintln("error: unexpected argument '${a}' for serve")
-			return 1u8
+			return emit_error("usage", "unexpected argument '${a}' for serve")?
 		}
 	}
 
@@ -1449,20 +1712,17 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	let lp = plugin.AppLoop.new(60u32)
 	let start_rep = lp.startup(mut app)
 	if !start_rep.ok {
-		std.sys.Stdio.eprintln("error: SpriteAuthorApp startup failed")
-		return 1u8
+		return emit_error("cli", "SpriteAuthorApp startup failed")?
 	}
 	defer lp.shutdown(mut app)
 
 	let doc_watch = sprite_author_native.DocFileWatch.new(doc_path)
 	if !doc_path.is_empty() {
 		if !doc_watch.poll(mut app.author) {
-			std.sys.Stdio.eprintln("error: cannot read '${doc_path}' as UTF-8 text")
-			return 1u8
+			return emit_error("io", "cannot read '${doc_path}' as UTF-8 text")?
 		}
 		if app.author.doc is .None {
-			std.sys.Stdio.eprintln("error: ${app.author.last_error}")
-			return 1u8
+			return emit_error("parse", app.author.last_error)?
 		}
 	}
 
@@ -1470,8 +1730,7 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 		agent_native.RpcServer.bind_loopback(port, "Bloody Sprite Author")?
 	} catch {
 		std.sys.IoError { kind, path } => {
-			std.sys.Stdio.eprintln("error: ${format_io_error("bind loopback port ${port}", "", kind, path)}")
-			return 1u8
+			return emit_error("io", format_io_error("bind loopback port ${port}", "", kind, path))?
 		}
 	}
 	defer agent_native.RpcServer.close(move srv)
@@ -1485,8 +1744,11 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 	let clock = std.time.Timer.start()
 	let previous = clock.elapsed_ns()
 	let last_doc_poll = previous
+	let prev_pending_out: u64 = 0u64
 	while !app.author.quit_requested {
 		let (handled, pending_out) = srv.poll_with_app(mut lp, mut app, last_frame_us)
+		let drained = pending_out < prev_pending_out
+		prev_pending_out = pending_out
 		let reloaded = app.author.drain_pending_reload()
 		if !doc_path.is_empty() && clock.elapsed_ns() - last_doc_poll >= DOC_POLL_NS {
 			if doc_watch.poll(mut app.author) { reloaded = true }
@@ -1495,20 +1757,32 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.s
 		// Restart the frame clock so bake time does not advance the animation.
 		if reloaded { previous = clock.elapsed_ns() }
 		let now = clock.elapsed_ns()
+		let stepped = false
 		if app.author.playing && now - previous >= 16666666u64 {
 			lp.ctx.dt = (now - previous).to_f32() * 1e-9f32
 			previous = now
 			plugin.AppRunner.step_update_all(mut app, mut lp.ctx)
+			stepped = true
 		} else if !app.author.playing {
 			previous = now
 		}
+		let published = false
 		if app.author.dirty {
 			last_frame_us = publish_preview(mut app, mut srv)
 			let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
 			plugin.AppRunner.sync_studio_all(app, post_q, mut srv.extensions, mut srv.media_catalog)
+			published = true
 		}
-		if handled == 0u64 && pending_out == 0u64 && !app.author.quit_requested {
-			std.time.sleep(std.time.millis(if app.author.playing { 5i64 } else { 10i64 }))
+		let made_progress = handled > 0u64 || drained || reloaded || stepped || published
+		if !made_progress && !app.author.quit_requested {
+			let sleep_ms = if pending_out > 0u64 {
+				1i64
+			} else if app.author.playing {
+				5i64
+			} else {
+				10i64
+			}
+			std.time.sleep(std.time.millis(sleep_ms))
 		}
 	}
 	0u8
@@ -1521,12 +1795,11 @@ priv fn print_usage() needs { std.sys.Stdio } fails { std.sys.IoError } {
 pub fn sprite_author_native.main() -> u8 {
 	provide { std.sys.Host } {
 		let args = std.os.args()
-		if args.is_empty() {
-			let printed = try { print_usage()?; true } catch { std.sys.IoError { .. } => false }
-			return if printed { 2u8 } else { 1u8 }
-		}
-		let cmd = args[0u64]
 		try {
+			if args.is_empty() {
+				return emit_error("usage", "missing subcommand; run 'sprite_author_native --help' for usage")?
+			}
+			let cmd = args[0u64]
 			if cmd == "validate" {
 				cmd_validate(args)?
 			} else if cmd == "render" {
@@ -1547,7 +1820,8 @@ pub fn sprite_author_native.main() -> u8 {
 			}
 		} catch {
 			std.sys.IoError { kind, path } => {
-				std.sys.Stdio.eprintln("error: ${format_io_error("perform I/O", "", kind, path)}")
+				let msg = format_io_error("perform I/O", "", kind, path)
+				let _ = try { emit_error("io", msg)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: ${msg}"); 1u8 } }
 				1u8
 			}
 		}

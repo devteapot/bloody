@@ -16,7 +16,7 @@ if (typeof exp.__wasm_call_ctors === "function") exp.__wasm_call_ctors();
 assert.equal(exp.init() >>> 0, 1, "init() must return 1");
 
 const OP_CLEAR = 1, OP_WRITE_BUF = 2, OP_DRAW = 3, OP_DRAW_INDEXED = 4, OP_SUBMIT = 5;
-const OP_SET_BLEND = 6, OP_SET_TEX = 7, OP_SET_SCISSOR = 8, OP_DEFINE_TEX = 9, OP_WRITE_TEX = 10, OP_BEGIN_RT = 11, OP_END_RT = 12;
+const OP_SET_BLEND = 6, OP_SET_SCISSOR = 8, OP_DEFINE_TEX = 9, OP_WRITE_TEX = 10, OP_BEGIN_RT = 11, OP_END_RT = 12, OP_SET_TEX_SAMPLER = 50;
 
 function decodeFrameCommands() {
   const ptr = exp.cmd_ptr() >>> 0;
@@ -41,8 +41,9 @@ function decodeFrameCommands() {
       ops.push({ op: "SUBMIT" });
     } else if (op === OP_SET_BLEND) {
       ops.push({ op: "SET_BLEND", mode: dv.getUint32(off, true) });
-    } else if (op === OP_SET_TEX) {
-      ops.push({ op: "SET_TEX", tex: dv.getUint32(off, true) });
+    } else if (op === OP_SET_TEX_SAMPLER) {
+      assert.equal(plen, 8, `SET_TEX_SAMPLER payload must be 8 bytes, got ${plen}`);
+      ops.push({ op: "SET_TEX_SAMPLER", tex: dv.getUint32(off, true), sampler: dv.getUint32(off + 4, true) });
     } else if (op === OP_SET_SCISSOR) {
       ops.push({ op: "SET_SCISSOR" });
     } else if (op === OP_DEFINE_TEX) {

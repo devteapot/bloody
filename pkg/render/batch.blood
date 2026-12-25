@@ -345,6 +345,7 @@ priv fn batch_cache_drop_slot(
 /// Uploads an RGBA8 texture to the GPU under `slot_id` with an explicit `gpu_api.SamplerMode`.
 /// Destroys any previous bind group and owned texture for `slot_id` before creating the
 /// replacement so unified Wasm hosts never destroy the newly created slot.
+/// Rejects `gpu_api.SamplerMode.ComparisonLessEqual`, which is invalid for 2D color sampling.
 pub fn render.Batch2DCache.register_texture_with_sampler(
 	mut cache: render.Batch2DCache,
 	slot_id: u32,
@@ -353,6 +354,9 @@ pub fn render.Batch2DCache.register_texture_with_sampler(
 	rgba: [u8],
 	sampler: gpu_api.SamplerMode,
 ) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if sampler == .ComparisonLessEqual {
+		fail gpu_api.Error.BadState
+	}
 	batch_cache_drop_slot(mut cache, slot_id)
 	let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 		width: width,
@@ -383,8 +387,7 @@ pub fn render.Batch2DCache.register_texture(
 	cache.register_texture_with_sampler(slot_id, width, height, rgba, .LinearClamp)?
 }
 
-/// Borrows an externally owned `gpu_api.Texture` under `slot_id` with an explicit `SamplerMode`.
-pub fn render.Batch2DCache.bind_texture_slot_with_sampler(
+priv fn batch_cache_bind_texture_slot_impl(
 	mut cache: render.Batch2DCache,
 	slot_id: u32,
 	tex: gpu_api.Texture,
@@ -398,13 +401,27 @@ pub fn render.Batch2DCache.bind_texture_slot_with_sampler(
 	batch_cache_drop_owned_texture(mut cache, slot_id)
 }
 
+/// Borrows an externally owned `gpu_api.Texture` under `slot_id` with an explicit `SamplerMode`.
+/// Rejects `gpu_api.SamplerMode.ComparisonLessEqual`, which is invalid for 2D color sampling.
+pub fn render.Batch2DCache.bind_texture_slot_with_sampler(
+	mut cache: render.Batch2DCache,
+	slot_id: u32,
+	tex: gpu_api.Texture,
+	sampler: gpu_api.SamplerMode,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if sampler == .ComparisonLessEqual {
+		fail gpu_api.Error.BadState
+	}
+	batch_cache_bind_texture_slot_impl(mut cache, slot_id, tex, sampler)
+}
+
 /// Borrows an externally owned `gpu_api.Texture` under `slot_id` using `SamplerMode.LinearClamp`.
 pub fn render.Batch2DCache.bind_texture_slot(
 	mut cache: render.Batch2DCache,
 	slot_id: u32,
 	tex: gpu_api.Texture,
 ) -> () needs { gpu_api.Gpu } {
-	cache.bind_texture_slot_with_sampler(slot_id, tex, .LinearClamp)
+	batch_cache_bind_texture_slot_impl(mut cache, slot_id, tex, .LinearClamp)
 }
 
 priv fn batch_cache_ensure_texture(
@@ -412,8 +429,7 @@ priv fn batch_cache_ensure_texture(
 	rw: render.RenderWorld,
 	tid: u32,
 ) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	if tid >= 100u32 {
-		let cidx = (tid - 100u32).to_u64()
+	if render.custom_texture_index_from_id(tid) is .Some(cidx) {
 		if cidx < rw.custom_textures.len() {
 			let td = rw.custom_textures[cidx]
 			let sampler = render.resolve_texture_sampler(rw, tid)
@@ -835,7 +851,7 @@ test "render batch: persistent Batch2DCache and offscreen RT under Gpu.Sim and G
 	assert(gpu_api.wasm_state_cmd_len(wasm_box) > 0u32)
 }
 
-test "render batch: unified WASM slot re-upload keeps texture live and per-texture SamplerMode works" {
+test "render batch: unified WASM slot re-upload order, SamplerMode rejection, SET_TEX_SAMPLER, and pixel-snap bounds" {
 	let rgba_2x2: Vec<u8> = [
 		255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8,
 		0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
@@ -849,41 +865,64 @@ test "render batch: unified WASM slot re-upload keeps texture live and per-textu
 	provide { gpu_api.Gpu.Wasm(wasm_box) } {
 		let cache = render.Batch2DCache.init()?
 		defer render.Batch2DCache.destroy(move cache)
-		cache.register_texture_with_sampler(512u32, 2u32, 2u32, rgba_2x2.view_of(), .NearestClamp)?
-		cache.register_texture_with_sampler(512u32, 2u32, 2u32, rgba_2x2.view_of(), .NearestClamp)?
-		cache.register_texture_with_sampler(512u32, 4u32, 4u32, rgba_4x4.view_of(), .LinearClamp)?
-	}
+		cache.register_texture_with_sampler(render.RESERVED_SLOT_MIN, 2u32, 2u32, rgba_2x2.view_of(), .NearestClamp)?
+		cache.register_texture_with_sampler(render.RESERVED_SLOT_MIN, 2u32, 2u32, rgba_2x2.view_of(), .NearestClamp)?
+		cache.register_texture_with_sampler(render.RESERVED_SLOT_MIN, 4u32, 4u32, rgba_4x4.view_of(), .LinearClamp)?
 
-	let ops_for_512: Vec<u32> = []
-	std.hot.with_box<gpu_api.WasmGpuState, u64>(wasm_box) { st =>
-		let bytes = st.cmd_buf.view_of()
-		let off: u64 = 0u64
-		while off + 8u64 <= bytes.len() {
-			let op = std.bytes.load_u32_le(bytes, off)
-			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
-			if (op == gpu_api.WASM_OP_CREATE_TEXTURE_FULL || op == gpu_api.WASM_OP_DESTROY_TEXTURE || op == gpu_api.WASM_OP_WRITE_TEX)
-				&& plen >= 4u64
-			{
-				let tid = std.bytes.load_u32_le(bytes, off + 8u64)
-				if tid == 512u32 {
-					ops_for_512.push(op)
-				}
-			}
-			off += 8u64 + plen
+		// Reject ComparisonLessEqual on 2D registration and borrowed texture slot binding without corrupting slot 512.
+		let rejected_reg = try {
+			cache.register_texture_with_sampler(render.RESERVED_SLOT_MIN, 2u32, 2u32, rgba_2x2.view_of(), .ComparisonLessEqual)?
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			_ => ?,
 		}
-		0u64
+		assert(rejected_reg)
+		let ext_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 2u32, height: 2u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move ext_tex)
+		let rejected_bind = try {
+			cache.bind_texture_slot_with_sampler(513u32, ext_tex, .ComparisonLessEqual)?
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			_ => ?,
+		}
+		assert(rejected_bind)
+
+		// Inspect command stream BEFORE defer destroys the cache: old texture 512 must be destroyed
+		// before each replacement CREATE_TEXTURE_FULL(512), and live after the final write.
+		let live_ops_for_512 = std.hot.with_box<gpu_api.WasmGpuState, Vec<u32>>(wasm_box) { st =>
+			let bytes = st.cmd_buf.view_of()
+			let out: Vec<u32> = []
+			let off: u64 = 0u64
+			while off + 8u64 <= bytes.len() {
+				let op = std.bytes.load_u32_le(bytes, off)
+				let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+				if (op == gpu_api.WASM_OP_CREATE_TEXTURE_FULL || op == gpu_api.WASM_OP_DESTROY_TEXTURE || op == gpu_api.WASM_OP_WRITE_TEX)
+					&& plen >= 4u64
+				{
+					let tid = std.bytes.load_u32_le(bytes, off + 8u64)
+					if tid == render.RESERVED_SLOT_MIN {
+						out.push(op)
+					}
+				}
+				off += 8u64 + plen
+			}
+			out
+		}
+		assert(live_ops_for_512 == [
+			gpu_api.WASM_OP_CREATE_TEXTURE_FULL,
+			gpu_api.WASM_OP_WRITE_TEX,
+			gpu_api.WASM_OP_DESTROY_TEXTURE,
+			gpu_api.WASM_OP_CREATE_TEXTURE_FULL,
+			gpu_api.WASM_OP_WRITE_TEX,
+			gpu_api.WASM_OP_DESTROY_TEXTURE,
+			gpu_api.WASM_OP_CREATE_TEXTURE_FULL,
+			gpu_api.WASM_OP_WRITE_TEX,
+		])
 	}
-	assert(ops_for_512 == [
-		gpu_api.WASM_OP_CREATE_TEXTURE_FULL,
-		gpu_api.WASM_OP_WRITE_TEX,
-		gpu_api.WASM_OP_DESTROY_TEXTURE,
-		gpu_api.WASM_OP_CREATE_TEXTURE_FULL,
-		gpu_api.WASM_OP_WRITE_TEX,
-		gpu_api.WASM_OP_DESTROY_TEXTURE,
-		gpu_api.WASM_OP_CREATE_TEXTURE_FULL,
-		gpu_api.WASM_OP_WRITE_TEX,
-		gpu_api.WASM_OP_DESTROY_TEXTURE,
-	])
 
 	let legacy_box = gpu_api.wasm_state_new()
 	defer gpu_api.wasm_state_drop(legacy_box)
@@ -923,4 +962,45 @@ test "render batch: unified WASM slot re-upload keeps texture live and per-textu
 	assert(sx == std.f32.round(sx) && sy == std.f32.round(sy))
 	let (sx2, sy2) = odd_cam.world_to_screen_px(10.0f32, -5.0f32)
 	assert(sx2 == sx + 20.0f32 && sy2 == sy + 10.0f32)
+	let snap_bounds = odd_cam.visible_bounds()
+	let (bl_x, bl_y) = odd_cam.world_to_screen_px(snap_bounds.min_x, snap_bounds.min_y)
+	let (tr_x, tr_y) = odd_cam.world_to_screen_px(snap_bounds.max_x, snap_bounds.max_y)
+	assert(std.f32.abs(bl_x) < 0.001f32 && std.f32.abs(bl_y - 241.0f32) < 0.001f32)
+	assert(std.f32.abs(tr_x - 321.0f32) < 0.001f32 && std.f32.abs(tr_y) < 0.001f32)
+}
+
+test "render batch: RenderWorld custom texture IDs skip reserved slots 512..=999 without colliding" {
+	let rw = render.RenderWorld.new()
+	let ids: Vec<u32> = []
+	for i in 0u32..413u32 {
+		let v = (i & 255u32).to_u8()
+		let td = assets.TextureData { width: 1u32, height: 1u32, rgba: [v, 10u8, 20u8, 255u8] }
+		let mode = if i == 412u32 { gpu_api.SamplerMode.NearestClamp } else { gpu_api.SamplerMode.LinearClamp }
+		ids.push(rw.register_texture_with_sampler(move td, mode))
+	}
+	assert(ids[0] == 100u32)
+	assert(ids[411] == 511u32)
+	assert(ids[412] == 1000u32)
+	assert(render.custom_texture_index_from_id(render.RESERVED_SLOT_MIN).is_none())
+	assert(render.custom_texture_index_from_id(render.RESERVED_SLOT_MAX).is_none())
+	assert(render.resolve_texture_data(rw, 1000u32).rgba[0] == (412u32 & 255u32).to_u8())
+	assert(render.resolve_texture_sampler(rw, 1000u32) == .NearestClamp)
+
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let persistent_rgba: Vec<u8> = [77u8, 88u8, 99u8, 255u8]
+		cache.register_texture_with_sampler(render.RESERVED_SLOT_MIN, 1u32, 1u32, persistent_rgba.view_of(), .NearestRepeat)?
+		rw.push_sprite_2d(0.0f32, 0.0f32, 0.2f32, 0.2f32, render.RESERVED_SLOT_MIN, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		rw.push_sprite_2d(0.4f32, 0.0f32, 0.2f32, 0.2f32, 1000u32, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+		let scratch = render.FrameScratch2D.new()
+		assert(render.render_2d_swapchain_cached(mut cache, rw, mut scratch)? == 2u32)
+		let .Some(slot512) = find_u32_slot(cache.tex_ids, render.RESERVED_SLOT_MIN) else { assert(false); return () }
+		let .Some(slot1000) = find_u32_slot(cache.tex_ids, 1000u32) else { assert(false); return () }
+		assert(slot512 != slot1000)
+		assert(cache.tex_samplers[slot512] == .NearestRepeat)
+		assert(cache.tex_samplers[slot1000] == .NearestClamp)
+	}
 }

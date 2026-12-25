@@ -11,6 +11,7 @@ import {
   BLEND_OPAQUE,
   BLEND_PREMULTIPLIED,
   QUAD2D_WGSL,
+  SAMPLER_LINEAR_CLAMP,
   VERT_ATTRIBUTES,
   VERT_STRIDE,
   applyGlBlendState,
@@ -1174,13 +1175,13 @@ class CmdBuilder {
       .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
       .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.SET_TEX, (p) => p.u(78))
+      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(78).u(SAMPLER_LINEAR_CLAMP))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
       .op(WASM_OP.BEGIN_RT, (p) => p.u(78).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
       .op(WASM_OP.END_RT)
       .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.SET_TEX, (p) => p.u(78))
+      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(78).u(SAMPLER_LINEAR_CLAMP))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
       // A6-PL-2 & A6-PL-9: select BLEND_OPAQUE, sub-rect write into former RT 79 -> copyTexSubImage2D, no DST_ALPHA blend mutation
       .op(WASM_OP.BEGIN_RT, (p) => p.u(79).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
@@ -1188,7 +1189,7 @@ class CmdBuilder {
       .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_OPAQUE))
       .op(WASM_OP.WRITE_TEX, (p) => p.u(79).u(4).u(4).raw(rgba4x4))
-      .op(WASM_OP.SET_TEX, (p) => p.u(79))
+      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(79).u(SAMPLER_LINEAR_CLAMP))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
@@ -1266,7 +1267,7 @@ class CmdBuilder {
           const drawPair = new CmdBuilder()
             .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
             .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
-            .op(WASM_OP.SET_TEX, (p) => p.u(texId))
+            .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(texId).u(SAMPLER_LINEAR_CLAMP))
             .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
             .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
             .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
@@ -1289,7 +1290,7 @@ class CmdBuilder {
         const drawRedef = new CmdBuilder()
           .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
           .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
-          .op(WASM_OP.SET_TEX, (p) => p.u(93))
+          .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(93).u(SAMPLER_LINEAR_CLAMP))
           .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
           .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
           .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
@@ -1362,7 +1363,7 @@ class CmdBuilder {
     .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
     .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(chunkA.byteLength).raw(chunkA))
     .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(chunkA.byteLength).u(chunkB.byteLength).raw(chunkB))
-    .op(WASM_OP.SET_TEX, (p) => p.u(42))
+    .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(42).u(SAMPLER_LINEAR_CLAMP))
     .op(WASM_OP.DRAW, (p) => p.u(12).u(1).u(0).u(0))
     // R2-S8-12 + R2-S8-9: BEGIN_RT with Load on uploaded tex 42, then BEGIN_RT on 43 followed by WRITE_TEX on 43
     .op(WASM_OP.BEGIN_RT, (p) => p.u(42).u(2).u(2).f(0).f(0).f(0).f(1).u(1))
@@ -1945,7 +1946,7 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
       const drawExt = new CmdBuilder()
         .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
         .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(extQuad.byteLength).raw(extQuad))
-        .op(WASM_OP.SET_TEX, (p) => p.u(texId))
+        .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(texId).u(SAMPLER_LINEAR_CLAMP))
         .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
         .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
         .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
@@ -1973,7 +1974,7 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     const drawOpaqueRedef = new CmdBuilder()
       .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
       .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(extQuad.byteLength).raw(extQuad))
-      .op(WASM_OP.SET_TEX, (p) => p.u(21))
+      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(21).u(SAMPLER_LINEAR_CLAMP))
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
@@ -2011,14 +2012,14 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
       .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
       .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(qQuad.byteLength).raw(qQuad))
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.SET_TEX, (p) => p.u(11))
+      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(11).u(SAMPLER_LINEAR_CLAMP))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
       .op(WASM_OP.SUBMIT)
       .op(WASM_OP.BEGIN_RT, (p) => p.u(11).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
       .op(WASM_OP.END_RT)
       .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
       .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.SET_TEX, (p) => p.u(11))
+      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(11).u(SAMPLER_LINEAR_CLAMP))
       .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
       .op(WASM_OP.SUBMIT)
       // A6-PL-2 & A6-PL-3 case 2: clear RT 12, partial write 4x4, then LoadOp.Load + draw into RT 12
@@ -2152,10 +2153,16 @@ const samplerLegacyExec = createBloodyWebGpuExecutor(samplerLegacyMock.device, s
   cmd(WASM_OP.SUBMIT, []);
   samplerLegacyExec.executeBytes(new Uint8Array(new Uint32Array(words).buffer));
 }
+const samplerBgs = samplerLegacyMock.log.renderPasses[0].bindGroups;
 assert.equal(samplerLegacyMock.log.renderPasses[0].draws.length, 2, "SET_TEX_SAMPLER must record both draws");
-assert.ok(
-  samplerLegacyMock.log.samplers.some((s) => s.desc.magFilter === "nearest" && s.desc.addressModeU === "clamp-to-edge"),
-  "SET_TEX_SAMPLER(3) must create a nearest clamp-to-edge sampler",
+assert.equal(samplerBgs.length, 2, "SET_TEX_SAMPLER must bind both sampler bind groups in order");
+assert.deepEqual(
+  samplerBgs.map((b) => b.bg.entries[1].resource.desc),
+  [
+    { magFilter: "nearest", minFilter: "nearest", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
+    { magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
+  ],
+  "SET_TEX_SAMPLER must bind nearest clamp-to-edge first and then linear clamp-to-edge",
 );
 samplerLegacyExec.destroy();
 

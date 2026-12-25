@@ -27,6 +27,7 @@ pub linear struct render_sky.SkyGpuCache {
 	pub vbuf_2d_cap: u64
 	pub hud_tex_ids: Vec<u32>
 	pub hud_tex_hashes: Vec<u64>
+	pub hud_tex_samplers: Vec<gpu_api.SamplerMode>
 	pub hud_textures: Vec<gpu_api.Texture>
 	pub hud_bgs: Vec<gpu_api.BindGroup>
 	pub surf_fmt: gpu_api.TextureFormat
@@ -174,6 +175,7 @@ pub fn render_sky.SkyGpuCache.init() -> render_sky.SkyGpuCache needs { gpu_api.G
 		vbuf_2d_cap: 0u64,
 		hud_tex_ids: [],
 		hud_tex_hashes: [],
+		hud_tex_samplers: [],
 		hud_textures: Vec.new_linear<gpu_api.Texture>(),
 		hud_bgs: Vec.new_linear<gpu_api.BindGroup>(),
 		surf_fmt: sc_fmt,
@@ -278,9 +280,10 @@ priv fn sky_cache_ensure_vbuf_2d(mut cache: render_sky.SkyGpuCache, needed: u64)
 priv fn sky_cache_hud_slot(mut cache: render_sky.SkyGpuCache, rw: render.RenderWorld, tid: u32) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let td = render.resolve_texture_data(rw, tid)
 	let thash = render.hash_texture_data(td)
+	let sampler = render.resolve_texture_sampler(rw, tid)
 	for i in 0..cache.hud_tex_ids.len() {
 		if cache.hud_tex_ids[i] == tid {
-			if cache.hud_tex_hashes[i] == thash {
+			if cache.hud_tex_hashes[i] == thash && cache.hud_tex_samplers[i] == sampler {
 				return i
 			}
 			let gtex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
@@ -290,7 +293,7 @@ priv fn sky_cache_hud_slot(mut cache: render_sky.SkyGpuCache, rw: render.RenderW
 			gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
 			let bgb = gpu_api.Gpu.begin_bind_group()
 			gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
-			gpu_api.Gpu.bind_sampler(mut bgb, 1u32, tid != render.TEX_FONT)
+			gpu_api.Gpu.bind_sampler_mode(mut bgb, 1u32, sampler)
 			let bg = gpu_api.Gpu.build_bind_group(move bgb)
 
 			cache.hud_textures.push_linear(move gtex)
@@ -306,6 +309,7 @@ priv fn sky_cache_hud_slot(mut cache: render_sky.SkyGpuCache, rw: render.RenderW
 				gpu_api.Gpu.destroy_bind_group(move old_bg)
 			}
 			cache.hud_tex_hashes[i] = thash
+			cache.hud_tex_samplers[i] = sampler
 			return i
 		}
 	}
@@ -316,11 +320,12 @@ priv fn sky_cache_hud_slot(mut cache: render_sky.SkyGpuCache, rw: render.RenderW
 	gpu_api.Gpu.write_texture_rgba8(mut gtex, td.width, td.height, td.rgba.view_of())
 	let bgb = gpu_api.Gpu.begin_bind_group()
 	gpu_api.Gpu.bind_texture(mut bgb, 0u32, gtex)
-	gpu_api.Gpu.bind_sampler_mode(mut bgb, 1u32, render.resolve_texture_sampler(rw, tid))
+	gpu_api.Gpu.bind_sampler_mode(mut bgb, 1u32, sampler)
 	let bg = gpu_api.Gpu.build_bind_group(move bgb)
 	let slot = cache.hud_tex_ids.len()
 	cache.hud_tex_ids.push(tid)
 	cache.hud_tex_hashes.push(thash)
+	cache.hud_tex_samplers.push(sampler)
 	cache.hud_textures.push_linear(move gtex)
 	cache.hud_bgs.push_linear(move bg)
 	slot
@@ -613,4 +618,47 @@ pub fn render_sky.render_sky_grid_offscreen_cached(
 		}
 	}
 	out
+}
+
+test "SkyGpuCache HUD cache invalidates and rebinds SamplerMode when filter changes on same texture id" {
+	let wasm_box = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wasm_box)
+	gpu_api.wasm_state_begin_frame(wasm_box)
+	provide { gpu_api.Gpu.Wasm(wasm_box) } {
+		let cache = render_sky.SkyGpuCache.init()?
+		defer render_sky.SkyGpuCache.destroy(move cache)
+
+		let rw = render.RenderWorld.new()
+		let td1 = assets.TextureData { width: 1u32, height: 1u32, rgba: [255u8, 0u8, 0u8, 255u8] }
+		let tid = rw.register_texture_with_sampler(move td1, .NearestClamp)
+		let slot1 = render_sky.sky_cache_hud_slot(mut cache, rw, tid)?
+		assert(slot1 == 0u64 && cache.hud_tex_samplers[0] == .NearestClamp)
+		let bg_id_1 = gpu_api.bind_group_parts(cache.hud_bgs[0]).raw
+
+		// Same pixels and same sampler hits cache without rebuilding bind group.
+		let slot2 = render_sky.sky_cache_hud_slot(mut cache, rw, tid)?
+		assert(slot2 == 0u64 && gpu_api.bind_group_parts(cache.hud_bgs[0]).raw == bg_id_1)
+
+		// Changing only SamplerMode invalidates cache and binds the new mode.
+		rw.custom_texture_samplers[0] = .LinearRepeat
+		let slot3 = render_sky.sky_cache_hud_slot(mut cache, rw, tid)?
+		assert(slot3 == 0u64 && cache.hud_tex_samplers[0] == .LinearRepeat)
+		let bg_id_3 = gpu_api.bind_group_parts(cache.hud_bgs[0]).raw
+		assert(bg_id_3 != bg_id_1)
+		let bound_mode = std.hot.with_box<gpu_api.WasmGpuState, Option<u32>>(wasm_box) { st =>
+			st.bg_samplers.lookup(bg_id_3)
+		}
+		assert(bound_mode == .Some(1u32))
+
+		// Changing pixels while keeping NearestClamp preserves NearestClamp on replacement.
+		rw.custom_textures[0] = assets.TextureData { width: 1u32, height: 1u32, rgba: [0u8, 255u8, 0u8, 255u8] }
+		rw.custom_texture_samplers[0] = .NearestClamp
+		let _ = render_sky.sky_cache_hud_slot(mut cache, rw, tid)?
+		let bg_id_4 = gpu_api.bind_group_parts(cache.hud_bgs[0]).raw
+		assert(bg_id_4 != bg_id_3 && cache.hud_tex_samplers[0] == .NearestClamp)
+		let bound_mode_4 = std.hot.with_box<gpu_api.WasmGpuState, Option<u32>>(wasm_box) { st =>
+			st.bg_samplers.lookup(bg_id_4)
+		}
+		assert(bound_mode_4 == .Some(3u32))
+	}
 }

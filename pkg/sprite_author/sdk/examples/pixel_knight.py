@@ -1,7 +1,7 @@
 """Reference 128x96 indexed-palette pixel-art knight built with `bloody_sprite`.
 
 Demonstrates:
-  - 128x96 pixel mode with strict 14-color indexed palette
+  - 128x96 pixel mode with strict 15-color indexed palette
   - Idle (with eye blink `stamp` override), walk (`travel_px=32`, grounded foot contacts),
     and attack (rotated outlined broadsword, crescent slash arc, moving hurtbox, active hitboxes)
   - Periodic damped spring cape and helmet plume
@@ -13,11 +13,13 @@ import math
 from pathlib import Path
 import sys
 
-SDK_DIR = Path(__file__).resolve().parents[1]
-if str(SDK_DIR) not in sys.path:
-    sys.path.insert(0, str(SDK_DIR))
-
-import bloody_sprite as bs
+if __package__:
+    from .. import bloody_sprite as bs
+else:
+    SDK_DIR = Path(__file__).resolve().parents[1]
+    if str(SDK_DIR) not in sys.path:
+        sys.path.insert(0, str(SDK_DIR))
+    import bloody_sprite as bs
 
 
 def build_pixel_knight() -> bs.Sprite:
@@ -29,6 +31,7 @@ def build_pixel_knight() -> bs.Sprite:
         mode="pixel",
         supersample=1,
         light_dir=(-0.6, -0.8),
+        max_colors=15,
     )
 
     s.palette_dict(

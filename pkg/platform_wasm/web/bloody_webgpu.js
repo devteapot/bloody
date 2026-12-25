@@ -16,7 +16,6 @@ export const WASM_OP = Object.freeze({
   DRAW_INDEXED: 4,
   SUBMIT: 5,
   SET_BLEND: 6,
-  SET_TEX: 7,
   SET_SCISSOR: 8,
   DEFINE_TEX: 9,
   WRITE_TEX: 10,
@@ -298,10 +297,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     return s;
   }
 
-  function getSampler(linear) {
-    return getSamplerByMode(linear ? 2 : 3);
-  }
-
   let legacy2d = null;
   function ensureLegacy2D() {
     if (legacy2d) return legacy2d;
@@ -382,7 +377,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
 
   function getLegacyTexBindGroup(l2d, texId, samplerMode) {
     const targetId = textures.has(texId) ? texId : 0;
-    const mode = samplerMode !== undefined ? samplerMode : 2;
+    const mode = samplerMode !== undefined && samplerMode >= 0 && samplerMode <= 3 ? samplerMode : 2;
     const key = `${targetId}:${mode}`;
     let bg = l2d.texBindGroups.get(key);
     if (bg) return bg;
@@ -1033,11 +1028,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         }
         case WASM_OP.SET_BLEND: {
           legacyBlend = dv.getUint32(off, true);
-          break;
-        }
-        case WASM_OP.SET_TEX: {
-          legacyTex = dv.getUint32(off, true);
-          legacySampler = 2;
           break;
         }
         case WASM_OP.SET_TEX_SAMPLER: {

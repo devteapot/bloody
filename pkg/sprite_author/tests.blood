@@ -21,7 +21,47 @@ test "sprite_author strictly validates bloody.sprite/1 and rejects unknown field
 	assert(rejected)
 }
 
-test "sprite_author pixel mode bake, pack, APNG, filmstrip, and 6-check audit pass" {
+priv fn read_u16_be(buf: [u8], off: u64) -> u16 {
+	((buf[off].to_u16() << 8u16) | buf[off + 1u64].to_u16())
+}
+
+priv fn assert_png_roundtrips_rgba(png: [u8], w: u32, h: u32, expected_rgba: [u8]) {
+	let decoded = assets.decode_png_rgba8(png).get() ?? assets.TextureData { width: 0u32, height: 0u32, rgba: [] }
+	assert(decoded.width == w && decoded.height == h && decoded.rgba.len() == expected_rgba.len())
+	let n_px = w.to_u64() * h.to_u64()
+	for p in 0..n_px {
+		let off = p * 4u64
+		let aa = expected_rgba[off + 3u64]
+		assert(decoded.rgba[off + 3u64] == aa)
+		if aa > 0u8 {
+			assert(decoded.rgba[off] == expected_rgba[off])
+			assert(decoded.rgba[off + 1u64] == expected_rgba[off + 1u64])
+			assert(decoded.rgba[off + 2u64] == expected_rgba[off + 2u64])
+		}
+	}
+}
+
+priv fn push_test_png_chunk(mut out: std.bytes.Bytes, tag: str, payload: [u8]) {
+	out.push_u32_be(payload.len().to_u32())
+	let crc_buf = std.bytes.Bytes.with_capacity(4u64 + payload.len())
+	crc_buf.push_bytes(std.bytes.of_str(tag))
+	crc_buf.push_bytes(payload)
+	out.push_bytes(crc_buf.view_of())
+	out.push_u32_be(render.png_crc32(crc_buf.view_of()))
+}
+
+priv fn build_standalone_png_from_chunk(ihdr_payload: [u8], idat_payload: [u8]) -> Vec<u8> {
+	let out = std.bytes.Bytes.with_capacity(64u64 + idat_payload.len())
+	let sig: [u8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+	out.push_bytes(sig)
+	push_test_png_chunk(mut out, "IHDR", ihdr_payload)
+	push_test_png_chunk(mut out, "IDAT", idat_payload)
+	let empty: [u8] = []
+	push_test_png_chunk(mut out, "IEND", empty)
+	std.bytes.Bytes.into_vec(move out)
+}
+
+test "sprite_author pixel mode bake, pack, APNG chunks/delays/frames, filmstrip, and 6-check audit pass" {
 	let doc = sprite_author.decode_document_json(minimal_pixel_doc_json())?
 	let baked = provide { std.tasks.PoolTasks } {
 		sprite_author.bake_document(doc)
@@ -31,15 +71,75 @@ test "sprite_author pixel mode bake, pack, APNG, filmstrip, and 6-check audit pa
 
 	let atlas = sprite_author.pack_baked_set(doc, baked, "tiny_hero.png")
 	let atlas_png = sprite_author.encode_atlas_png(atlas, doc)
-	assert(atlas_png.len() > 64u64)
+	assert(atlas_png.len() > 64u64 && atlas_png[25u64] == 3u8)
 
-	// APNG contains acTL, fcTL, IDAT, fdAT chunks
+	// Encode 2-frame RGBA APNG with distinct delays and verify exact chunk order, CRCs, fcTL fields, and decoded pixels for both frames.
 	let apng_in: Vec<(Vec<u8>, u32)> = [
-		(baked.frames[0].rgba.clone(), baked.frames[0].duration_ms),
-		(baked.frames[1].rgba.clone(), baked.frames[1].duration_ms),
+		(baked.frames[0].rgba.clone(), 80u32),
+		(baked.frames[1].rgba.clone(), 140u32),
 	]
 	let apng = sprite_author.encode_apng(doc.width, doc.height, apng_in)
-	assert(apng.len() > 100u64)
+	let png_sig: [u8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+	assert(apng.len() > 64u64)
+	for si in 0..8u64 { assert(apng[si] == png_sig[si]) }
+
+	let tags: Vec<str> = []
+	let fctl_seqs: Vec<u32> = []
+	let fctl_delays: Vec<u16> = []
+	let fdat_seqs: Vec<u32> = []
+	let ihdr_bytes: Vec<u8> = []
+	let fdat1_zlib: Vec<u8> = []
+	let actl_frames: u32 = 0u32
+	let actl_plays: u32 = 99u32
+	let pos: u64 = 8u64
+	while pos + 12u64 <= apng.len() {
+		let clen = read_u32_be(apng.view_of(), pos).to_u64()
+		assert(pos + 12u64 + clen <= apng.len())
+		let crc_got = read_u32_be(apng.view_of(), pos + 8u64 + clen)
+		let crc_exp = render.png_crc32(apng.items.slice(pos + 4u64, pos + 8u64 + clen))
+		assert(crc_got == crc_exp)
+		let tag_b = std.bytes.Bytes.with_capacity(4u64)
+		for ti in 0..4u64 { tag_b.push_byte(apng[pos + 4u64 + ti]) }
+		let tag = tag_b.to_str()?
+		tags.push(tag.clone())
+		let pay_off = pos + 8u64
+		if tag == "IHDR" {
+			for bi in 0..clen { ihdr_bytes.push(apng[pay_off + bi]) }
+		} else if tag == "acTL" {
+			assert(clen == 8u64)
+			actl_frames = read_u32_be(apng.view_of(), pay_off)
+			actl_plays = read_u32_be(apng.view_of(), pay_off + 4u64)
+		} else if tag == "fcTL" {
+			assert(clen == 26u64)
+			fctl_seqs.push(read_u32_be(apng.view_of(), pay_off))
+			assert(read_u32_be(apng.view_of(), pay_off + 4u64) == doc.width)
+			assert(read_u32_be(apng.view_of(), pay_off + 8u64) == doc.height)
+			fctl_delays.push(read_u16_be(apng.view_of(), pay_off + 20u64))
+			assert(read_u16_be(apng.view_of(), pay_off + 22u64) == 1000u16)
+			assert(apng[pay_off + 24u64] == 1u8 && apng[pay_off + 25u64] == 0u8)
+		} else if tag == "fdAT" {
+			assert(clen > 4u64)
+			fdat_seqs.push(read_u32_be(apng.view_of(), pay_off))
+			for bi in 4u64..clen { fdat1_zlib.push(apng[pay_off + bi]) }
+		}
+		pos += 12u64 + clen
+	}
+	assert(pos == apng.len())
+	let expected_tags: Vec<str> = ["IHDR", "acTL", "fcTL", "IDAT", "fcTL", "fdAT", "IEND"]
+	assert(tags == expected_tags)
+	assert(actl_frames == 2u32 && actl_plays == 0u32)
+	assert(fctl_seqs == [0u32, 1u32] && fdat_seqs == [2u32])
+	assert(fctl_delays == [80u16, 140u16])
+	// Decode frame 0 directly and frame 1 via reconstructed standalone PNG from fdAT payload.
+	assert_png_roundtrips_rgba(apng.view_of(), doc.width, doc.height, baked.frames[0].rgba.view_of())
+	let frame1_png = build_standalone_png_from_chunk(ihdr_bytes.view_of(), fdat1_zlib.view_of())
+	assert_png_roundtrips_rgba(frame1_png.view_of(), doc.width, doc.height, baked.frames[1].rgba.view_of())
+
+	// Short APNG frame buffers and overflow PNG dimensions are rejected upfront without empty payloads.
+	let short_buf: Vec<u8> = [1u8, 2u8, 3u8, 4u8]
+	assert(sprite_author.encode_apng(doc.width, doc.height, [(baked.frames[0].rgba.clone(), 80u32), (short_buf.clone(), 80u32)]).is_empty())
+	assert(sprite_author.encode_png_rgba8_adaptive(0xFFFF_FFFFu32, 2u32, short_buf.view_of()).is_empty())
+	assert(sprite_author.encode_png_indexed(0xFFFF_FFFFu32, 2u32, short_buf.view_of(), []).is_empty())
 
 	// Contact sheet filmstrip
 	let (cw, ch, cbuf) = sprite_author.render_contact_sheet(doc, baked, sprite_author.SheetLayout.Dual, 0u32, false)
@@ -637,23 +737,11 @@ test "sprite_author audit catches loop seam rotation/pixel jumps, translucent hu
 		let (_, _, audit_pj) = bake_and_audit(px_jump_json)?
 		assert(has_finding(audit_pj.warnings, "loop_seam", "", "pixel diff"))
 
-		// 3) hurt box over a 1% alpha fill is flagged as under 50% opaque.
+		// 3) hurt box over a 1% alpha fill is flagged as under 50% opaque (without false always-empty warning).
 		let faint_hurt_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"faint_hurt\",\"width\":32,\"height\":32,\"pivot\":[16,16],\"mode\":\"vector\",\"supersample\":4,\"palette\":{\"faint\":\"#FFFFFF03\"},\"materials\":[{\"name\":\"m\",\"base\":\"faint\"}],\"bones\":[{\"id\":\"root\",\"x\":16,\"y\":16,\"rot_deg\":0}],\"parts\":[{\"id\":\"ghost\",\"order\":1,\"bone\":\"root\",\"material\":\"m\",\"shape\":{\"kind\":\"poly\",\"points\":[[-8,-8],[8,-8],[8,8],[-8,8]]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100,\"boxes\":[{\"tag\":\"hurt\",\"x\":10,\"y\":10,\"w\":12,\"h\":12}]}]}]}"
 		let (_, _, audit_fh) = bake_and_audit(faint_hurt_json)?
 		assert(has_finding(audit_fh.warnings, "boxes", "", "under 50% opaque"))
-
-		// 4) specks reports both isolated 1-px pixels and 1-px transparent pinholes in a single summary finding per frame.
-		let speck_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"specks_doc\",\"width\":32,\"height\":32,\"pivot\":[16,16],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"x\":\"#D0D8E0\"},\"bones\":[{\"id\":\"root\",\"x\":12,\"y\":10,\"rot_deg\":0}],\"parts\":[{\"id\":\"grid\",\"order\":1,\"bone\":\"root\",\"shape\":{\"kind\":\"stamp\",\"x\":0,\"y\":0,\"rows\":[\"XXXXX\",\"XXXXX\",\"XX.XX\",\"XXXXX\",\"XXXXX\",\".....\",\"X...X\"],\"legend\":{\"X\":\"x\"}}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}]}]}"
-		let (_, _, audit_sp) = bake_and_audit(speck_json)?
-		let speck_count: u32 = 0u32
-		for i in 0..audit_sp.warnings.len() {
-			if audit_sp.warnings[i].check == "specks" {
-				speck_count += 1u32
-				assert(audit_sp.warnings[i].message.contains("2 isolated"))
-				assert(audit_sp.warnings[i].message.contains("1 pinhole"))
-			}
-		}
-		assert(speck_count == 1u32)
+		assert(!has_finding(audit_fh.warnings, "canvas", "ghost", "zero visible pixels"))
 	}
 }
 
@@ -665,22 +753,9 @@ test "sprite_author encodes indexed PNG for pixel docs, deduplicates identical f
 	}
 	let atlas = sprite_author.pack_baked_set(doc, baked, "tiny_hero.png")
 	let png = sprite_author.encode_atlas_png(atlas, doc)
-	assert(png.len() > 32u64)
-	assert(png[25u64] == 3u8)
+	assert(png.len() > 32u64 && png[25u64] == 3u8)
+	assert_png_roundtrips_rgba(png.view_of(), atlas.width, atlas.height, atlas.rgba.view_of())
 	let decoded = assets.decode_png_rgba8(png.view_of()).get()?
-	assert(decoded.width == atlas.width && decoded.height == atlas.height)
-	assert(decoded.rgba.len() == atlas.rgba.len())
-	let n_px = atlas.width.to_u64() * atlas.height.to_u64()
-	for p in 0..n_px {
-		let off = p * 4u64
-		let aa = atlas.rgba[off + 3u64]
-		assert(decoded.rgba[off + 3u64] == aa)
-		if aa > 0u8 {
-			assert(decoded.rgba[off] == atlas.rgba[off])
-			assert(decoded.rgba[off + 1u64] == atlas.rgba[off + 1u64])
-			assert(decoded.rgba[off + 2u64] == atlas.rgba[off + 2u64])
-		}
-	}
 	// Every pixel inside every packed frame rect matches the baked frame RGBA exactly.
 	for fi in 0..baked.frames.len() {
 		let bf = baked.frames[fi]
@@ -780,9 +855,9 @@ test "sprite_author validation warns on undeclared socket override, jagged stamp
 	assert(has_str_containing(rep_bs.errors, "... and 3 more unknown stamp characters in part 'bad_stamp'"))
 }
 
-test "sprite_author audit flags below-ground swing frames and 2-px diagonal islands and pinholes" {
+test "sprite_author audit flags below-ground swing frames" {
 	provide { std.tasks.PoolTasks } {
-		// 1) Non-contact swing frame dipping below clip ground_y emits a contacts warning.
+		// Non-contact swing frame dipping below clip ground_y emits a contacts warning.
 		let swing_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"swing_ground\",\"width\":32,\"height\":32,\"pivot\":[16,26],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"a\":\"#8090A0\"},\"materials\":[{\"name\":\"ma\",\"base\":\"a\"}],\"bones\":[{\"id\":\"root\",\"x\":16,\"y\":22,\"rot_deg\":0}],\"sockets\":[{\"name\":\"foot\",\"bone\":\"root\",\"x\":0,\"y\":4,\"rot_deg\":0}],\"parts\":[{\"id\":\"body\",\"order\":1,\"bone\":\"root\",\"material\":\"ma\",\"shape\":{\"kind\":\"poly\",\"points\":[[-4,-8],[4,-8],[4,4],[-4,4]]}}],\"clips\":[{\"name\":\"walk\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100,\"bones\":[{\"bone\":\"root\",\"x\":16,\"y\":22,\"rot_deg\":0}]},{\"duration_ms\":100,\"bones\":[{\"bone\":\"root\",\"x\":16,\"y\":26,\"rot_deg\":0}]}],\"contacts\":[{\"socket\":\"foot\",\"start_frame\":0,\"end_frame\":0,\"ground_y\":26}]}]}"
 		let (_, _, audit_sw) = bake_and_audit(swing_json)?
 		assert(audit_sw.passed && audit_sw.errors.is_empty())
@@ -798,25 +873,6 @@ test "sprite_author audit flags below-ground swing frames and 2-px diagonal isla
 			}
 		}
 		assert(saw_f1_below && !saw_f0_contacts)
-
-		// 2) specks catches 2-px detached diagonal islands AND 2-px enclosed transparent pinholes and lists multiple coordinates.
-		let speck2_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"specks_2px\",\"width\":32,\"height\":32,\"pivot\":[16,16],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"x\":\"#D0D8E0\"},\"bones\":[{\"id\":\"root\",\"x\":10,\"y\":10,\"rot_deg\":0}],\"parts\":[{\"id\":\"grid\",\"order\":1,\"bone\":\"root\",\"shape\":{\"kind\":\"stamp\",\"x\":0,\"y\":0,\"rows\":[\"XXXXXX\",\"XXXXXX\",\"XX..XX\",\"XXXXXX\",\"XXXXXX\",\"......\",\"X.....\",\".X..X.\",\".....X\"],\"legend\":{\"X\":\"x\"}}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}]}]}"
-		let (_, _, audit_sp2) = bake_and_audit(speck2_json)?
-		assert(audit_sp2.passed && audit_sp2.errors.is_empty())
-		let speck_count: u32 = 0u32
-		for i in 0..audit_sp2.warnings.len() {
-			let f = audit_sp2.warnings[i]
-			if f.check == "specks" {
-				speck_count += 1u32
-				assert(f.message.contains("3 pixel specks"))
-				assert(f.message.contains("2 isolated"))
-				assert(f.message.contains("1 pinhole"))
-				assert(f.message.contains("(12,12)"))
-				assert(f.message.contains("(10,16)"))
-				assert(f.message.contains("(14,17)"))
-			}
-		}
-		assert(speck_count == 1u32)
 	}
 }
 
@@ -882,19 +938,7 @@ test "sprite_author filtered indexed PNG round-trips losslessly and balanced con
 	}
 	let png = sprite_author.encode_png_indexed(w, h, rgba.view_of(), pal)
 	assert(png.len() > 32u64 && png[25u64] == 3u8)
-	let decoded = assets.decode_png_rgba8(png.view_of()).get()?
-	assert(decoded.width == w && decoded.height == h && decoded.rgba.len() == rgba.len())
-	let n_px = w.to_u64() * h.to_u64()
-	for p in 0..n_px {
-		let off = p * 4u64
-		let a = rgba[off + 3u64]
-		assert(decoded.rgba[off + 3u64] == a)
-		if a > 0u8 {
-			assert(decoded.rgba[off] == rgba[off])
-			assert(decoded.rgba[off + 1u64] == rgba[off + 1u64])
-			assert(decoded.rgba[off + 2u64] == rgba[off + 2u64])
-		}
-	}
+	assert_png_roundtrips_rgba(png.view_of(), w, h, rgba.view_of())
 
 	// 2) Contact sheet fits 6 and 8 frames on one row by default (<= 2160 px), wraps balanced rows when max_cols=5, and draws socket ticks.
 	provide { std.tasks.PoolTasks } {
@@ -1188,9 +1232,9 @@ test "sprite_author fill_pinholes fills 1-2px enclosed pinholes in pixel mode, p
 	}
 }
 
-test "sprite_author audit populates structured finding.specks with exact coordinates and caps at 64" {
+test "sprite_author audit populates structured finding.specks for 1-2px islands, diagonal pairs, and pinholes and caps at 64" {
 	provide { std.tasks.PoolTasks } {
-		let speck_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"speck_coords\",\"width\":32,\"height\":32,\"pivot\":[16,28],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"X\":\"#D0D8E0\"},\"bones\":[{\"id\":\"root\",\"x\":10,\"y\":10,\"rot_deg\":0}],\"parts\":[{\"id\":\"grid\",\"order\":1,\"bone\":\"root\",\"shape\":{\"kind\":\"stamp\",\"x\":0,\"y\":0,\"rows\":[\"XXXXXX\",\"XX.XXX\",\"XXXXXX\",\"XX..XX\",\"XXXXXX\",\"......\",\"X..XX.\"]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}]}]}"
+		let speck_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"speck_coords\",\"width\":32,\"height\":32,\"pivot\":[16,28],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"X\":\"#D0D8E0\"},\"bones\":[{\"id\":\"root\",\"x\":10,\"y\":10,\"rot_deg\":0}],\"parts\":[{\"id\":\"grid\",\"order\":1,\"bone\":\"root\",\"shape\":{\"kind\":\"stamp\",\"x\":0,\"y\":0,\"rows\":[\"XXXXXX\",\"XX.XXX\",\"XXXXXX\",\"XX..XX\",\"XXXXXX\",\"......\",\"X..X..\",\"....X.\"]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}]}]}"
 		let (_, _, audit) = bake_and_audit(speck_json)?
 		assert(audit.passed && audit.errors.is_empty())
 
@@ -1201,6 +1245,7 @@ test "sprite_author audit populates structured finding.specks with exact coordin
 			let f = decoded.warnings[i]
 			if f.check == "specks" {
 				found = true
+				assert(f.message.contains("4 pixel specks (2 isolated, 2 pinholes)"))
 				assert(f.specks.len() == 4u64)
 				assert(f.specks[0] == sprite_author.SpeckCoord { x: 12i32, y: 11i32, kind: "pinhole", size: 1u32 })
 				assert(f.specks[1] == sprite_author.SpeckCoord { x: 12i32, y: 13i32, kind: "pinhole", size: 2u32 })
@@ -1595,4 +1640,490 @@ test "sprite_author pixel-mode thin polygon tip rescue connects tips without blo
 			}
 		}
 	}
+}
+
+
+priv fn find_placed_label(
+	labels: Vec<sprite_author.PlacedSocketLabel>,
+	socket_idx: u64,
+) -> sprite_author.PlacedSocketLabel {
+	for i in 0..labels.len() {
+		if labels[i].socket_idx == socket_idx {
+			return labels[i]
+		}
+	}
+	assert(false)
+	labels[0u64]
+}
+
+priv fn seg_orient(ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> i64 {
+	(bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+}
+
+priv fn seg_on_box(ax: i64, ay: i64, bx: i64, by: i64, px: i64, py: i64) -> bool {
+	let min_x = if ax < bx { ax } else { bx }
+	let max_x = if ax > bx { ax } else { bx }
+	let min_y = if ay < by { ay } else { by }
+	let max_y = if ay > by { ay } else { by }
+	px >= min_x && px <= max_x && py >= min_y && py <= max_y
+}
+
+priv fn segments_intersect(
+	ax: i32,
+	ay: i32,
+	bx: i32,
+	by: i32,
+	cx: i32,
+	cy: i32,
+	dx: i32,
+	dy: i32,
+) -> bool {
+	let ax64 = ax.to_i64()
+	let ay64 = ay.to_i64()
+	let bx64 = bx.to_i64()
+	let by64 = by.to_i64()
+	let cx64 = cx.to_i64()
+	let cy64 = cy.to_i64()
+	let dx64 = dx.to_i64()
+	let dy64 = dy.to_i64()
+	let o1 = seg_orient(ax64, ay64, bx64, by64, cx64, cy64)
+	let o2 = seg_orient(ax64, ay64, bx64, by64, dx64, dy64)
+	let o3 = seg_orient(cx64, cy64, dx64, dy64, ax64, ay64)
+	let o4 = seg_orient(cx64, cy64, dx64, dy64, bx64, by64)
+	let cross_ab = (o1 > 0i64 && o2 < 0i64) || (o1 < 0i64 && o2 > 0i64)
+	let cross_cd = (o3 > 0i64 && o4 < 0i64) || (o3 < 0i64 && o4 > 0i64)
+	if cross_ab && cross_cd { return true }
+	if o1 == 0i64 && seg_on_box(ax64, ay64, bx64, by64, cx64, cy64) { return true }
+	if o2 == 0i64 && seg_on_box(ax64, ay64, bx64, by64, dx64, dy64) { return true }
+	if o3 == 0i64 && seg_on_box(cx64, cy64, dx64, dy64, ax64, ay64) { return true }
+	if o4 == 0i64 && seg_on_box(cx64, cy64, dx64, dy64, bx64, by64) { return true }
+	false
+}
+
+priv fn assert_pills_disjoint(labels: Vec<sprite_author.PlacedSocketLabel>) {
+	for i in 0..labels.len() {
+		let a = labels[i]
+		for j in (i + 1u64)..labels.len() {
+			let b = labels[j]
+			let overlaps = a.lx0 < b.lx0 + b.pill_w
+				&& a.lx0 + a.pill_w > b.lx0
+				&& a.ly0 < b.ly0 + b.pill_h
+				&& a.ly0 + a.pill_h > b.ly0
+			assert(!overlaps)
+		}
+	}
+}
+
+priv fn assert_pills_disjoint_and_leaders_non_crossing(labels: Vec<sprite_author.PlacedSocketLabel>) {
+	assert_pills_disjoint(labels)
+	for i in 0..labels.len() {
+		let a = labels[i]
+		let (aex, aey) = sprite_author.socket_label_leader_endpoint(a)
+		for j in (i + 1u64)..labels.len() {
+			let b = labels[j]
+			let (bex, bey) = sprite_author.socket_label_leader_endpoint(b)
+			assert(!segments_intersect(a.sx, a.sy, aex, aey, b.sx, b.sy, bex, bey))
+		}
+	}
+}
+
+test "sprite_author plan_socket_labels handles ground side-locking, bidirectional nudging, edge outward, i64 coords, and overflow omission" {
+	let pivot = sprite.Pivot2D { x: 64.0f32, y: 104.0f32 }
+	let flags = sprite_author.OverlayFlags {
+		draw_bones: false,
+		draw_ground: true,
+		ground_y: 104.0f32,
+		draw_socket_labels: true,
+	}
+	let px: i32 = 128i32
+	let inner_x0: i32 = 1i32
+	let inner_x1: i32 = 255i32
+
+	// 1. 4-foot ground side-locking in left-to-right order + centered pivot + outward edge labels.
+	let sockets: Vec<sprite.Socket2D> = [
+		sprite.Socket2D { name: "FL", x: 68.0f32, y: 104.0f32, rot_deg: 0.0f32 },
+		sprite.Socket2D { name: "RR", x: 54.0f32, y: 104.0f32, rot_deg: 0.0f32 },
+		sprite.Socket2D { name: "FR", x: 74.0f32, y: 104.0f32, rot_deg: 0.0f32 },
+		sprite.Socket2D { name: "RL", x: 60.0f32, y: 104.0f32, rot_deg: 0.0f32 },
+		sprite.Socket2D { name: "BASE_CENTER", x: 64.0f32, y: 104.0f32, rot_deg: 0.0f32 },
+		sprite.Socket2D { name: "MUZZLE", x: 120.0f32, y: 48.0f32, rot_deg: 0.0f32 },
+		sprite.Socket2D { name: "CAPE_TIP", x: 6.0f32, y: 72.0f32, rot_deg: 180.0f32 },
+	]
+	let labels = sprite_author.plan_socket_labels(0i32, 0i32, 128u32, 128u32, 2i32, false, pivot, sockets, flags)
+	assert(labels.len() == 7u64)
+	let fl = find_placed_label(labels, 0u64)
+	let rr = find_placed_label(labels, 1u64)
+	let fr = find_placed_label(labels, 2u64)
+	let rl = find_placed_label(labels, 3u64)
+	let center = find_placed_label(labels, 4u64)
+	let muzzle = find_placed_label(labels, 5u64)
+	let cape = find_placed_label(labels, 6u64)
+	assert(rr.lx0 >= inner_x0 && rr.lx0 + rr.pill_w <= px - 6i32 && rl.lx0 + rl.pill_w <= px - 6i32 && rr.lx0 <= rl.lx0)
+	assert(fl.lx0 >= px + 6i32 && fr.lx0 + fr.pill_w <= inner_x1 && fl.lx0 <= fr.lx0)
+	assert(center.lx0 == px - center.pill_w / 2i32 && center.ly0 >= 214i32)
+	assert(muzzle.lx0 == inner_x1 - muzzle.pill_w && muzzle.ly0 + muzzle.pill_h <= muzzle.sy - 5i32)
+	assert(cape.lx0 == inner_x0 && cape.ly0 >= cape.sy + 6i32)
+	assert_pills_disjoint_and_leaders_non_crossing(labels)
+
+	// 2. Top-right corner clips above_y and falls back to below_y flush against the right edge.
+	let top_corner = sprite_author.plan_socket_labels(
+		0i32, 0i32, 128u32, 128u32, 2i32, false, pivot,
+		[sprite.Socket2D { name: "TIP", x: 122.0f32, y: 4.0f32, rot_deg: 0.0f32 }],
+		flags,
+	)
+	assert(top_corner.len() == 1u64)
+	assert(top_corner[0u64].lx0 == inner_x1 - top_corner[0u64].pill_w && top_corner[0u64].ly0 == top_corner[0u64].sy + 6i32)
+
+	// 3. Three right-side ground sockets with 2 rows below ground nudge bidirectionally on right side.
+	let crowded_pivot = sprite.Pivot2D { x: 128.0f32, y: 224.0f32 }
+	let crowded_flags = sprite_author.OverlayFlags {
+		draw_bones: false,
+		draw_ground: true,
+		ground_y: 224.0f32,
+		draw_socket_labels: true,
+	}
+	let crowded = sprite_author.plan_socket_labels(
+		0i32, 0i32, 256u32, 256u32, 1i32, false, crowded_pivot,
+		[
+			sprite.Socket2D { name: "TOE_L", x: 134.0f32, y: 224.0f32, rot_deg: 0.0f32 },
+			sprite.Socket2D { name: "HEEL_R", x: 140.0f32, y: 224.0f32, rot_deg: 0.0f32 },
+			sprite.Socket2D { name: "TOE_R", x: 152.0f32, y: 224.0f32, rot_deg: 0.0f32 },
+		],
+		crowded_flags,
+	)
+	assert(crowded.len() == 3u64)
+	for i in 0..crowded.len() {
+		assert(crowded[i].ly0 >= 227i32 && crowded[i].ly0 + crowded[i].pill_h <= 255i32)
+		assert(crowded[i].lx0 >= 134i32 && crowded[i].lx0 + crowded[i].pill_w <= 255i32)
+	}
+	assert_pills_disjoint(crowded)
+
+	// 4. Extreme-coordinate sockets exercise i64 distance math in leader endpoint & overlay drawing without i32 overflow.
+	let far_sockets: Vec<sprite.Socket2D> = [
+		sprite.Socket2D { name: "FAR", x: -16384.0f32, y: -16384.0f32, rot_deg: 45.0f32 },
+		sprite.Socket2D { name: "FAR2", x: 16384.0f32, y: 16384.0f32, rot_deg: 225.0f32 },
+	]
+	let far_labels = sprite_author.plan_socket_labels(0i32, 0i32, 64u32, 64u32, 4i32, false, pivot, far_sockets, flags)
+	assert(far_labels.len() == 2u64)
+	let (fx0, fy0) = sprite_author.socket_label_leader_endpoint(far_labels[0u64])
+	let (fx1, fy1) = sprite_author.socket_label_leader_endpoint(far_labels[1u64])
+	assert(fx0 >= 0i32 && fy0 >= 0i32 && fx1 >= 0i32 && fy1 >= 0i32)
+	assert_pills_disjoint(far_labels)
+
+	// 5. Impossible-fit cell explicitly omits unplaceable labels instead of emitting overlapping fallbacks.
+	let packed_sockets: Vec<sprite.Socket2D> = []
+	for i in 0..12i32 {
+		packed_sockets.push(sprite.Socket2D { name: "SOCK_${i}", x: 10.0f32 + i.to_f32(), y: 10.0f32, rot_deg: 0.0f32 })
+	}
+	let tight_flags = sprite_author.OverlayFlags {
+		draw_bones: false,
+		draw_ground: false,
+		ground_y: 20.0f32,
+		draw_socket_labels: true,
+	}
+	let tight = sprite_author.plan_socket_labels(0i32, 0i32, 64u32, 22u32, 1i32, false, sprite.Pivot2D { x: 32.0f32, y: 20.0f32 }, packed_sockets, tight_flags)
+	assert(tight.len() < packed_sockets.len())
+	assert_pills_disjoint(tight)
+}
+
+test "sprite_author differential determinism across direct render_frame, Tasks.Deterministic, and PoolTasks" {
+	let multi_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"det_hero\",\"width\":40,\"height\":40,\"pivot\":[20,34],\"mode\":\"pixel\",\"supersample\":1,\"light_dir\":[-0.6,-0.8],\"palette\":{\"ink\":\"#14141C\",\"steel\":\"#9BA6B8\",\"lit\":\"#DCE4F0\",\"dark\":\"#545E70\",\"gem\":\"#E04030\"},\"materials\":[{\"name\":\"armor\",\"base\":\"steel\",\"lit\":\"lit\",\"shade\":\"dark\",\"outline\":\"ink\"}],\"bones\":[{\"id\":\"root\",\"x\":20,\"y\":26,\"rot_deg\":0},{\"id\":\"arm\",\"parent\":\"root\",\"x\":24,\"y\":22,\"rot_deg\":0}],\"sockets\":[{\"name\":\"foot\",\"bone\":\"root\",\"x\":0,\"y\":8,\"rot_deg\":0}],\"parts\":[{\"id\":\"body\",\"order\":1,\"bone\":\"root\",\"material\":\"armor\",\"outline\":{\"width\":1,\"color\":\"ink\",\"group\":\"hero\"},\"shade\":{\"lit_depth\":1,\"shade_depth\":1},\"shape\":{\"kind\":\"poly\",\"points\":[[-5,-8],[5,-8],[6,8],[-6,8]]}},{\"id\":\"arm_p\",\"order\":2,\"bone\":\"arm\",\"material\":\"armor\",\"outline\":{\"width\":1,\"color\":\"ink\",\"group\":\"hero\"},\"shape\":{\"kind\":\"stroke\",\"stroke_points\":[[0,0,2],[6,2,1]]}},{\"id\":\"crest\",\"order\":3,\"bone\":\"root\",\"shape\":{\"kind\":\"stamp\",\"x\":-1,\"y\":-4,\"rows\":[\"GG\",\"GG\"],\"legend\":{\"G\":\"gem\"}}}],\"clips\":[{\"name\":\"idle\",\"loop\":true,\"facing\":\"right\",\"travel_px\":0,\"frames\":[{\"duration_ms\":120,\"bones\":[{\"bone\":\"root\",\"x\":20,\"y\":26,\"rot_deg\":0},{\"bone\":\"arm\",\"x\":24,\"y\":22,\"rot_deg\":-10}],\"events\":[\"a\"]},{\"duration_ms\":120,\"bones\":[{\"bone\":\"root\",\"x\":20,\"y\":25,\"rot_deg\":0},{\"bone\":\"arm\",\"x\":24,\"y\":21,\"rot_deg\":10}]}]},{\"name\":\"walk\",\"loop\":true,\"facing\":\"right\",\"travel_px\":16,\"frames\":[{\"duration_ms\":90,\"bones\":[{\"bone\":\"root\",\"x\":20,\"y\":26,\"rot_deg\":0},{\"bone\":\"arm\",\"x\":24,\"y\":22,\"rot_deg\":20}]},{\"duration_ms\":90,\"bones\":[{\"bone\":\"root\",\"x\":18,\"y\":26,\"rot_deg\":0},{\"bone\":\"arm\",\"x\":22,\"y\":22,\"rot_deg\":-20}]},{\"duration_ms\":90,\"bones\":[{\"bone\":\"root\",\"x\":16,\"y\":26,\"rot_deg\":0},{\"bone\":\"arm\",\"x\":20,\"y\":22,\"rot_deg\":15}]},{\"duration_ms\":90,\"bones\":[{\"bone\":\"root\",\"x\":18,\"y\":26,\"rot_deg\":0},{\"bone\":\"arm\",\"x\":22,\"y\":22,\"rot_deg\":-15}],\"overrides\":[{\"part\":\"crest\",\"visible\":false}]}]}]}"
+	let doc = sprite_author.decode_document_json(multi_json)?
+	assert(sprite_author.validate_document(doc).ok)
+
+	let direct_frames: Vec<sprite_author.BakedFrame> = []
+	for ci in 0..doc.clips.len() {
+		for fi in 0..doc.clips[ci].frames.len() {
+			direct_frames.push(sprite_author.render_frame(doc, ci, fi))
+		}
+	}
+	let baked_direct = sprite_author.BakedSpriteSet {
+		name: doc.name.clone(),
+		mode: doc.mode.clone(),
+		width: doc.width,
+		height: doc.height,
+		pivot: doc.pivot,
+		frames: direct_frames,
+	}
+	let baked_det = provide { std.tasks.Tasks.Deterministic } {
+		sprite_author.bake_document(doc)
+	}
+	let baked_pool = provide { std.tasks.PoolTasks } {
+		sprite_author.bake_document(doc)
+	}
+
+	assert(baked_direct.frames.len() == 6u64)
+	assert(baked_direct.frames == baked_det.frames)
+	assert(baked_det.frames == baked_pool.frames)
+
+	let atlas_direct = sprite_author.pack_baked_set(doc, baked_direct, "det_hero.png")
+	let atlas_det = sprite_author.pack_baked_set(doc, baked_det, "det_hero.png")
+	let atlas_pool = sprite_author.pack_baked_set(doc, baked_pool, "det_hero.png")
+	let png_direct = sprite_author.encode_atlas_png(atlas_direct, doc)
+	let png_det = sprite_author.encode_atlas_png(atlas_det, doc)
+	let png_pool = sprite_author.encode_atlas_png(atlas_pool, doc)
+	assert(png_direct == png_det && png_det == png_pool)
+
+	let man_direct = sprite.encode_sheet_json(atlas_direct.sheet)
+	let man_det = sprite.encode_sheet_json(atlas_det.sheet)
+	let man_pool = sprite.encode_sheet_json(atlas_pool.sheet)
+	assert(man_direct == man_det && man_det == man_pool)
+}
+
+test "sprite_author rejects trailing JSON garbage, enforces per-frame contact socket parity, and fixes max_colors" {
+	// 1) Trailing garbage and concatenated JSON documents are rejected; trailing whitespace passes.
+	let base_json = minimal_pixel_doc_json()
+	let ws_doc = sprite_author.decode_document_json("${base_json}  \n\t ")?
+	assert(ws_doc.name == "tiny_hero")
+
+	let garbage_rejected = try {
+		let _ = sprite_author.decode_document_json("${base_json} trailing")?
+		false
+	} catch {
+		sprite_author.DocError.Parse(_) => true,
+		sprite_author.DocError.UnknownField(_) => false,
+		sprite_author.DocError.InvalidValue(_) => false,
+	}
+	assert(garbage_rejected)
+
+	let concat_rejected = try {
+		let _ = sprite_author.decode_document_json("${base_json}{}")?
+		false
+	} catch {
+		sprite_author.DocError.Parse(_) => true,
+		sprite_author.DocError.UnknownField(_) => false,
+		sprite_author.DocError.InvalidValue(_) => false,
+	}
+	assert(concat_rejected)
+
+	// 2) Per-frame contact socket parity: unless declared in doc.sockets, every frame in [start_frame..end_frame]
+	//    (including looping wrap-around) must define the socket.
+	let partial_ct_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"ct_par\",\"width\":32,\"height\":32,\"pivot\":[16,28],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"a\":\"#14141C\"},\"materials\":[{\"name\":\"m\",\"base\":\"a\"}],\"parts\":[{\"id\":\"b\",\"order\":1,\"material\":\"m\",\"shape\":{\"kind\":\"poly\",\"points\":[[12,20],[20,20],[20,28],[12,28]]}}],\"clips\":[{\"name\":\"walk\",\"loop\":true,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100,\"sockets\":[{\"name\":\"foot\",\"x\":16,\"y\":28,\"rot_deg\":0}]},{\"duration_ms\":100},{\"duration_ms\":100,\"sockets\":[{\"name\":\"foot\",\"x\":16,\"y\":28,\"rot_deg\":0}]}],\"contacts\":[{\"socket\":\"foot\",\"start_frame\":0,\"end_frame\":1,\"ground_y\":28}]}]}"
+	let rep_pct = sprite_author.validate_document(sprite_author.decode_document_json(partial_ct_json)?)
+	assert(!rep_pct.ok && has_str_containing(rep_pct.errors, "contact socket 'foot' missing on frame 1"))
+
+	let wrap_missing_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"ct_wrap\",\"width\":32,\"height\":32,\"pivot\":[16,28],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"a\":\"#14141C\"},\"materials\":[{\"name\":\"m\",\"base\":\"a\"}],\"parts\":[{\"id\":\"b\",\"order\":1,\"material\":\"m\",\"shape\":{\"kind\":\"poly\",\"points\":[[12,20],[20,20],[20,28],[12,28]]}}],\"clips\":[{\"name\":\"walk\",\"loop\":true,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100},{\"duration_ms\":100,\"sockets\":[{\"name\":\"foot\",\"x\":16,\"y\":28,\"rot_deg\":0}]},{\"duration_ms\":100,\"sockets\":[{\"name\":\"foot\",\"x\":16,\"y\":28,\"rot_deg\":0}]}],\"contacts\":[{\"socket\":\"foot\",\"start_frame\":2,\"end_frame\":0,\"ground_y\":28}]}]}"
+	let rep_wmiss = sprite_author.validate_document(sprite_author.decode_document_json(wrap_missing_json)?)
+	assert(!rep_wmiss.ok && has_str_containing(rep_wmiss.errors, "contact socket 'foot' missing on frame 0"))
+
+	let wrap_ok_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"ct_wrap_ok\",\"width\":32,\"height\":32,\"pivot\":[16,28],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"a\":\"#14141C\"},\"materials\":[{\"name\":\"m\",\"base\":\"a\"}],\"parts\":[{\"id\":\"b\",\"order\":1,\"material\":\"m\",\"shape\":{\"kind\":\"poly\",\"points\":[[12,20],[20,20],[20,28],[12,28]]}}],\"clips\":[{\"name\":\"walk\",\"loop\":true,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100,\"sockets\":[{\"name\":\"foot\",\"x\":16,\"y\":28,\"rot_deg\":0}]},{\"duration_ms\":100},{\"duration_ms\":100,\"sockets\":[{\"name\":\"foot\",\"x\":16,\"y\":28,\"rot_deg\":0}]}],\"contacts\":[{\"socket\":\"foot\",\"start_frame\":2,\"end_frame\":0,\"ground_y\":28}]}]}"
+	let rep_wok = sprite_author.validate_document(sprite_author.decode_document_json(wrap_ok_json)?)
+	assert(rep_wok.ok && rep_wok.errors.is_empty())
+
+	// 3) max_colors: 0 rejected during decode; max_colors budget enforced only in pixel mode (ignored in vector mode).
+	let mc0_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"mc0\",\"width\":16,\"height\":16,\"pivot\":[8,8],\"mode\":\"pixel\",\"supersample\":1,\"max_colors\":0,\"palette\":{\"a\":\"#112233\"},\"materials\":[{\"name\":\"m\",\"base\":\"a\"}],\"parts\":[{\"id\":\"p\",\"order\":1,\"material\":\"m\",\"shape\":{\"kind\":\"poly\",\"points\":[[4,4],[12,4],[12,12],[4,12]]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}]}]}"
+	let mc0_rejected = try {
+		let _ = sprite_author.decode_document_json(mc0_json)?
+		false
+	} catch {
+		sprite_author.DocError.InvalidValue(msg) => msg.contains("max_colors"),
+		sprite_author.DocError.Parse(_) => false,
+		sprite_author.DocError.UnknownField(_) => false,
+	}
+	assert(mc0_rejected)
+
+	let mc_vec_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"mc_vec\",\"width\":16,\"height\":16,\"pivot\":[8,8],\"mode\":\"vector\",\"supersample\":4,\"max_colors\":2,\"palette\":{\"a\":\"#112233\",\"b\":\"#445566\",\"c\":\"#778899\",\"d\":\"#AABBCC\"},\"materials\":[{\"name\":\"m\",\"base\":\"a\",\"lit\":\"b\",\"shade\":\"c\",\"outline\":\"d\"}],\"parts\":[{\"id\":\"p\",\"order\":1,\"material\":\"m\",\"shape\":{\"kind\":\"poly\",\"points\":[[4,4],[12,4],[12,12],[4,12]]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}]}]}"
+	let rep_mc_vec = sprite_author.validate_document(sprite_author.decode_document_json(mc_vec_json)?)
+	assert(rep_mc_vec.ok && rep_mc_vec.errors.is_empty())
+}
+
+test "sprite_author bounds ragged stamps and huge stroke radii, catches out-of-window stamps, fractional group outlines, and transparent contacts" {
+	// 1) Ragged stamp exceeding 4_194_304 rectangular cells fails validation and stays sparse/safe in render_frame.
+	let long_row_b = std.bytes.Bytes.with_capacity(4096u64)
+	long_row_b.push_byte(88u8) // 'X'
+	for _ in 1..4096u64 { long_row_b.push_byte(46u8) }
+	let long_row = long_row_b.to_str()?
+	let ragged_rows: Vec<str> = [long_row]
+	for _ in 0..1025u64 { ragged_rows.push(".") }
+	let ragged_doc = sprite_author.SpriteDocument {
+		name: "ragged",
+		width: 16u32,
+		height: 16u32,
+		pivot: sprite.Pivot2D { x: 8.0f32, y: 8.0f32 },
+		mode: "pixel",
+		supersample: 1u32,
+		palette: [sprite_author.PaletteEntry { key: "X", color: "#E04030" }],
+		parts: [sprite_author.PartDef {
+			id: "rag",
+			order: 1i32,
+			shape: sprite_author.ShapeDef { kind: "stamp", stamp_x: 4.0f32, stamp_y: 4.0f32, rows: ragged_rows },
+		}],
+		clips: [sprite_author.ClipDef {
+			name: "idle",
+			looping: false,
+			facing: "right",
+			frames: [sprite_author.FrameDef { duration_ms: 100u32 }],
+		}],
+	}
+	let rep_rag = sprite_author.validate_document(ragged_doc)
+	assert(!rep_rag.ok && has_str_containing(rep_rag.errors, "exceed maximum 4194304 cells"))
+	let f_rag = sprite_author.render_frame(ragged_doc, 0u64, 0u64)
+	assert(f_rag.opaque_pixels == 1u32)
+
+	// 2) Huge pixel stroke radius (16384) completes immediately and fills the canvas cleanly.
+	let huge_stroke_json = single_shape_pixel_doc("{\"kind\":\"stroke\",\"stroke_points\":[[0,0,16384],[16,0,16384]]}")
+	let huge_doc = sprite_author.decode_document_json(huge_stroke_json)?
+	assert(sprite_author.validate_document(huge_doc).ok)
+	let f_huge = sprite_author.render_frame(huge_doc, 0u64, 0u64)
+	assert(f_huge.opaque_pixels == 32u32 * 32u32)
+
+	// 3) Disconnected stamp cell outside the padded sample window reports canvas clipping unless clip_to clips it in-canvas.
+	let wide_b = std.bytes.Bytes.with_capacity(80u64)
+	wide_b.push_byte(88u8)
+	for _ in 1..79u64 { wide_b.push_byte(46u8) }
+	wide_b.push_byte(88u8)
+	let wide_row = wide_b.to_str()?
+	let oow_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"oow_stamp\",\"width\":32,\"height\":32,\"pivot\":[16,16],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"X\":\"#E04030\",\"P\":\"#3060C0\"},\"materials\":[{\"name\":\"m\",\"base\":\"P\"}],\"parts\":[{\"id\":\"st\",\"order\":1,\"shape\":{\"kind\":\"stamp\",\"x\":8,\"y\":8,\"rows\":[\"${wide_row}\"]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}]}]}"
+	let (_, baked_oow, audit_oow) = provide { std.tasks.PoolTasks } { bake_and_audit(oow_json)? }
+	assert(baked_oow.frames[0].clipped_parts == ["st"])
+	assert(!audit_oow.passed && has_finding(audit_oow.errors, "canvas", "st", "clipped"))
+
+	let oow_clipped_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"oow_clip\",\"width\":32,\"height\":32,\"pivot\":[16,16],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"X\":\"#E04030\",\"P\":\"#3060C0\"},\"materials\":[{\"name\":\"m\",\"base\":\"P\"}],\"parts\":[{\"id\":\"box\",\"order\":1,\"material\":\"m\",\"shape\":{\"kind\":\"poly\",\"points\":[[6,6],[14,6],[14,14],[6,14]]}},{\"id\":\"st\",\"order\":2,\"clip_to\":\"box\",\"shape\":{\"kind\":\"stamp\",\"x\":8,\"y\":8,\"rows\":[\"${wide_row}\"]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}]}]}"
+	let (_, baked_oowc, audit_oowc) = provide { std.tasks.PoolTasks } { bake_and_audit(oow_clipped_json)? }
+	assert(baked_oowc.frames[0].clipped_parts.is_empty())
+	assert(audit_oowc.passed && audit_oowc.errors.is_empty())
+
+	// 4) Fractional grouped outline width (1.25 px at ss=4 -> radius 5 samples, not ceil*4 = 8):
+	//    part 'edge_a' at x=0.5 clips its 1.25px outline past x=0, while group sibling 'safe_b' at x=1.5
+	//    (6 samples from x=0) is NOT falsely blamed in clipped_parts.
+	let frac_grp_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"frac_grp\",\"width\":32,\"height\":32,\"pivot\":[16,16],\"mode\":\"vector\",\"supersample\":4,\"palette\":{\"ink\":\"#101018FF\",\"a\":\"#3060C0FF\",\"b\":\"#30C060FF\"},\"materials\":[{\"name\":\"ma\",\"base\":\"a\"},{\"name\":\"mb\",\"base\":\"b\"}],\"parts\":[{\"id\":\"edge_a\",\"order\":1,\"material\":\"ma\",\"outline\":{\"width\":1.25,\"color\":\"ink\",\"group\":\"g\"},\"shape\":{\"kind\":\"poly\",\"points\":[[0.5,8],[6,8],[6,24],[0.5,24]]}},{\"id\":\"safe_b\",\"order\":2,\"material\":\"mb\",\"outline\":{\"width\":1.25,\"color\":\"ink\",\"group\":\"g\"},\"shape\":{\"kind\":\"poly\",\"points\":[[1.5,10],[10,10],[10,22],[1.5,22]]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}]}]}"
+	let frac_doc = sprite_author.decode_document_json(frac_grp_json)?
+	assert(sprite_author.validate_document(frac_doc).ok)
+	let f_frac = sprite_author.render_frame(frac_doc, 0u64, 0u64)
+	assert(f_frac.clipped_parts == ["edge_a"])
+
+	// 5) Transparent (alpha == 0) vector part does not populate part_masks or satisfy contacts,
+	//    while visible translucent (alpha == 64) and thin sub-50% coverage parts do not trigger false always-empty warnings.
+	let trans_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"trans_ct\",\"width\":32,\"height\":32,\"pivot\":[16,28],\"mode\":\"vector\",\"supersample\":4,\"palette\":{\"zero\":\"#FFFFFF00\",\"vis\":\"#4080FF40\",\"solid\":\"#C0D0E0FF\"},\"materials\":[{\"name\":\"mz\",\"base\":\"zero\"},{\"name\":\"mv\",\"base\":\"vis\"},{\"name\":\"ms\",\"base\":\"solid\"}],\"bones\":[{\"id\":\"root\",\"x\":16,\"y\":24,\"rot_deg\":0}],\"sockets\":[{\"name\":\"foot\",\"bone\":\"root\",\"x\":0,\"y\":4,\"rot_deg\":0}],\"parts\":[{\"id\":\"invis_boot\",\"order\":1,\"bone\":\"root\",\"material\":\"mz\",\"shape\":{\"kind\":\"poly\",\"points\":[[-4,-4],[4,-4],[4,4],[-4,4]]}},{\"id\":\"glow\",\"order\":2,\"bone\":\"root\",\"material\":\"mv\",\"shape\":{\"kind\":\"poly\",\"points\":[[-4,-12],[4,-12],[4,-4],[-4,-4]]}},{\"id\":\"thin_hair\",\"order\":3,\"bone\":\"root\",\"material\":\"ms\",\"shape\":{\"kind\":\"poly\",\"points\":[[6,-12],[6.25,-12],[6.25,-4],[6,-4]]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}],\"contacts\":[{\"socket\":\"foot\",\"part\":\"invis_boot\",\"start_frame\":0,\"end_frame\":0,\"ground_y\":28}]}]}"
+	let (_, baked_tr, audit_tr) = provide { std.tasks.PoolTasks } { bake_and_audit(trans_json)? }
+	assert(find_part_mask(baked_tr.frames[0].part_masks, "invis_boot").is_none())
+	assert(!audit_tr.passed && has_finding(audit_tr.errors, "contacts", "invis_boot", "has no rendered pixels"))
+	assert(has_finding(audit_tr.warnings, "canvas", "invis_boot", "renders zero visible pixels"))
+	assert(!has_finding(audit_tr.warnings, "canvas", "glow", "renders zero visible pixels"))
+	assert(!has_finding(audit_tr.warnings, "canvas", "thin_hair", "renders zero visible pixels"))
+}
+
+priv fn make_dark_rgba_buf(w: i32, h: i32) -> Vec<u8> {
+	let b = Vec.with_capacity<u8>((w * h * 4i32).to_u64())
+	for _ in 0..(w * h) { b.push(24u8); b.push(28u8); b.push(36u8); b.push(255u8) }
+	b
+}
+
+test "sprite_author Studio multi-frame timing, seamless treadmill ticks, overlay clipping/alpha, audit grounding/roundtrip, and atlas cap" {
+	// 1) Studio playback advances across multiple frame durations per update, reduces looping periods,
+	//    and stops one-shot clips only after the final frame's full duration expires.
+	let timing_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"timing\",\"width\":16,\"height\":16,\"pivot\":[8,14],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"a\":\"#14141C\"},\"materials\":[{\"name\":\"m\",\"base\":\"a\"}],\"parts\":[{\"id\":\"b\",\"order\":1,\"material\":\"m\",\"shape\":{\"kind\":\"poly\",\"points\":[[4,4],[12,4],[12,12],[4,12]]}}],\"clips\":[{\"name\":\"loop_c\",\"loop\":true,\"facing\":\"right\",\"frames\":[{\"duration_ms\":50},{\"duration_ms\":100},{\"duration_ms\":150}]},{\"name\":\"once_c\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":50},{\"duration_ms\":100},{\"duration_ms\":150}]}]}"
+	let plug = sprite_author.SpriteAuthorPlugin.new()
+	provide { std.tasks.PoolTasks } { assert(plug.load_json(timing_json)) }
+	let ctx_loop = plugin.PluginCtx.new(0.675f32) // 675ms = 2 * 300ms + 75ms -> frame 1 with 25ms left
+	plugin.Plugin.update(mut plug, mut ctx_loop)
+	assert(plug.playing && plug.frame_idx == 1u64 && std.f32.abs(plug.accum_ms - 25.0f32) < 0.1f32)
+
+	let ctx_sw = plugin.PluginCtx.new(0.016f32)
+	assert(change(mut plug, mut ctx_sw, "clip", "\"once_c\""))
+	let ctx_160 = plugin.PluginCtx.new(0.16f32) // 50 + 100 + 10ms into final 150ms frame
+	plugin.Plugin.update(mut plug, mut ctx_160)
+	assert(plug.playing && plug.frame_idx == 2u64 && std.f32.abs(plug.accum_ms - 10.0f32) < 0.1f32)
+	let ctx_100 = plugin.PluginCtx.new(0.1f32) // 110ms < 150ms -> still playing final frame
+	plugin.Plugin.update(mut plug, mut ctx_100)
+	assert(plug.playing && plug.frame_idx == 2u64)
+	let ctx_50 = plugin.PluginCtx.new(0.05f32) // 160ms >= 150ms -> now stops
+	plugin.Plugin.update(mut plug, mut ctx_50)
+	assert(!plug.playing && plug.frame_idx == 2u64 && plug.accum_ms == 0.0f32)
+
+	// 2) Seamless treadmill ticks wrap identically across travel_px = 16 and travel_px = 24.
+	let tm_w = 64i32
+	let tm_h = 32i32
+	let b16_0 = make_dark_rgba_buf(tm_w, tm_h)
+	let b16_mid = make_dark_rgba_buf(tm_w, tm_h)
+	let b16_end = make_dark_rgba_buf(tm_w, tm_h)
+	sprite_author.draw_treadmill_ground(mut b16_0, tm_w, tm_h, 0i32, 0i32, tm_w, tm_h, 2i32, 10.0f32, 0.0f32, 16.0f32, false)
+	sprite_author.draw_treadmill_ground(mut b16_mid, tm_w, tm_h, 0i32, 0i32, tm_w, tm_h, 2i32, 10.0f32, 4.0f32, 16.0f32, false)
+	sprite_author.draw_treadmill_ground(mut b16_end, tm_w, tm_h, 0i32, 0i32, tm_w, tm_h, 2i32, 10.0f32, 16.0f32, 16.0f32, false)
+	assert(b16_0 == b16_end && b16_0 != b16_mid)
+
+	let b24_0 = make_dark_rgba_buf(tm_w, tm_h)
+	let b24_end = make_dark_rgba_buf(tm_w, tm_h)
+	sprite_author.draw_treadmill_ground(mut b24_0, tm_w, tm_h, 0i32, 0i32, tm_w, tm_h, 2i32, 10.0f32, 0.0f32, 24.0f32, false)
+	sprite_author.draw_treadmill_ground(mut b24_end, tm_w, tm_h, 0i32, 0i32, tm_w, tm_h, 2i32, 10.0f32, 24.0f32, 24.0f32, false)
+	assert(b24_0 == b24_end)
+
+	// 3) draw_frame_overlays clips strictly to cell rect and blends semi-transparent lines with source-over alpha.
+	let ov_doc = sprite_author.decode_document_json(minimal_pixel_doc_json())?
+	let ov_bf = sprite_author.render_frame(ov_doc, 0u64, 0u64)
+	ov_bf.boxes.push(sprite.TaggedBox { tag: "hit", x: -10.0f32, y: -10.0f32, w: 60.0f32, h: 60.0f32 })
+	ov_bf.sockets.push(sprite.Socket2D { name: "oob", x: -4.0f32, y: 16.0f32, rot_deg: 0.0f32 })
+	let bw = 64i32
+	let bh = 64i32
+	let ov_buf = Vec.with_capacity<u8>((bw * bh * 4i32).to_u64())
+	for _ in 0..(bw * bh * 4i32) { ov_buf.push(0u8) }
+	sprite_author.draw_frame_overlays(
+		mut ov_buf, bw, bh, 16i32, 16i32, 1i32, false, ov_doc, 0u64, 0u64, ov_bf,
+		sprite_author.OverlayFlags { draw_bones: true, draw_ground: true, ground_y: 28.0f32, draw_socket_labels: false },
+	)
+	for y in 0..bh {
+		for x in 0..bw {
+			let inside = x >= 16i32 && x < 48i32 && y >= 16i32 && y < 48i32
+			if !inside {
+				let off = (y.to_u64() * bw.to_u64() + x.to_u64()) * 4u64
+				assert(ov_buf[off] == 0u8 && ov_buf[off + 1u64] == 0u8 && ov_buf[off + 2u64] == 0u8 && ov_buf[off + 3u64] == 0u8)
+			}
+		}
+	}
+	// Ground line at y = 16 + 28 = 44 over transparent pixels preserves source alpha (200), not 255.
+	let gl_off = (44u64 * bw.to_u64() + 18u64) * 4u64
+	assert(ov_buf[gl_off + 3u64] == 200u8)
+
+	// 4) Socket-strip grounding sinking past ground_tol emits an error (matching named-part sinking).
+	let strip_sink_json = "{\"schema\":\"bloody.sprite/1\",\"name\":\"strip_sink\",\"width\":32,\"height\":32,\"pivot\":[16,24],\"mode\":\"pixel\",\"supersample\":1,\"palette\":{\"a\":\"#8090A0\"},\"materials\":[{\"name\":\"m\",\"base\":\"a\"}],\"bones\":[{\"id\":\"root\",\"x\":16,\"y\":20,\"rot_deg\":0}],\"sockets\":[{\"name\":\"foot\",\"bone\":\"root\",\"x\":0,\"y\":4,\"rot_deg\":0}],\"parts\":[{\"id\":\"boot\",\"order\":1,\"bone\":\"root\",\"material\":\"m\",\"shape\":{\"kind\":\"poly\",\"points\":[[-4,-4],[4,-4],[4,8],[-4,8]]}}],\"clips\":[{\"name\":\"idle\",\"loop\":false,\"facing\":\"right\",\"frames\":[{\"duration_ms\":100}],\"contacts\":[{\"socket\":\"foot\",\"start_frame\":0,\"end_frame\":0,\"ground_y\":24}]}]}"
+	let (_, _, audit_ss) = provide { std.tasks.PoolTasks } { bake_and_audit(strip_sink_json)? }
+	assert(!audit_ss.passed && has_finding(audit_ss.errors, "contacts", "", "sink below ground_y=24"))
+
+	// 5) sheet_roundtrip rejects out-of-bounds rects and baked opaque pixels outside spriteSourceSize.
+	let rt_doc = sprite_author.decode_document_json(minimal_pixel_doc_json())?
+	let rt_baked = provide { std.tasks.PoolTasks } { sprite_author.bake_document(rt_doc) }
+	let rt_atlas = sprite_author.pack_baked_set(rt_doc, rt_baked, "tiny_hero.png")
+	let rt_png = sprite_author.encode_atlas_png(rt_atlas, rt_doc)
+	let bad_sheet_oob = rt_atlas.sheet.clone()
+	bad_sheet_oob.frames[0].frame.x = 9999i32
+	let audit_oob = sprite_author.audit_document(rt_doc, rt_baked, rt_png.view_of(), bad_sheet_oob)
+	assert(!audit_oob.passed && has_finding(audit_oob.errors, "sheet_roundtrip", "", "exceeds"))
+
+	let bad_sheet_trim = rt_atlas.sheet.clone()
+	bad_sheet_trim.frames[0].frame.w = 1i32
+	bad_sheet_trim.frames[0].frame.h = 1i32
+	bad_sheet_trim.frames[0].sprite_source_size.w = 1i32
+	bad_sheet_trim.frames[0].sprite_source_size.h = 1i32
+	let audit_trim = sprite_author.audit_document(rt_doc, rt_baked, rt_png.view_of(), bad_sheet_trim)
+	assert(!audit_trim.passed && has_finding(audit_trim.errors, "sheet_roundtrip", "", "outside manifest spriteSourceSize"))
+
+	// 6) try_pack_rgba_frames rejects atlases exceeding MAX_ATLAS_PIXELS without allocating
+	//    (65536x1 + 1x2048 = 264 KB input, but shelf-packs to 65540x2056 > 67_108_864 px).
+	assert(sprite_author.MAX_ATLAS_PIXELS == 67108864u64)
+	let wide_px = Vec.with_capacity<u8>(65536u64 * 4u64)
+	for x in 0..65536u64 {
+		let a: u8 = if x == 0u64 || x == 65535u64 { 255u8 } else { 0u8 }
+		wide_px.push(255u8); wide_px.push(0u8); wide_px.push(0u8); wide_px.push(a)
+	}
+	let tall_px = Vec.with_capacity<u8>(2048u64 * 4u64)
+	for y in 0..2048u64 {
+		let a: u8 = if y == 0u64 || y == 2047u64 { 255u8 } else { 0u8 }
+		tall_px.push(0u8); tall_px.push(255u8); tall_px.push(0u8); tall_px.push(a)
+	}
+	let over_frames: Vec<sprite_author.RawFrameInput> = [
+		sprite_author.RawFrameInput { name: "wide", width: 65536u32, height: 1u32, rgba: wide_px, pivot: sprite.Pivot2D {}, duration_ms: 100u32 },
+		sprite_author.RawFrameInput { name: "tall", width: 1u32, height: 2048u32, rgba: tall_px, pivot: sprite.Pivot2D {}, duration_ms: 100u32 },
+	]
+	let over_clips: Vec<sprite.SpriteClip> = [
+		sprite.SpriteClip { name: "idle", frames: [0u32, 1u32], looping: false, facing: "right", travel_px: 0.0f32 },
+	]
+	let too_large = try {
+		let _ = sprite_author.try_pack_rgba_frames("over", "over.png", sprite.SpriteFilter.Nearest, over_frames, over_clips)?
+		false
+	} catch {
+		sprite_author.PackError.AtlasTooLarge(msg) => msg.contains("67108864"),
+	}
+	assert(too_large)
+	let fallback_empty = sprite_author.pack_rgba_frames("over", "over.png", sprite.SpriteFilter.Nearest, over_frames, over_clips)
+	assert(fallback_empty.width == 0u32 && fallback_empty.height == 0u32 && fallback_empty.rgba.is_empty())
 }

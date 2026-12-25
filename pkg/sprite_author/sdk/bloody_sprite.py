@@ -12,6 +12,7 @@ Runs purely on the Python 3 standard library.
 
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 import json
 import math
@@ -230,7 +231,7 @@ def solve_fk(
     """Computes world-space `(x, y, rot_deg)` poses for every bone in a skeleton hierarchy.
 
     Each bone definition carries its rest world pose (`x`, `y`, `rot_deg`), optional `parent`,
-    and identifier (`id` or `name`). The rest local offset and rest local rotation of each
+    and identifier (`id`). The rest local offset and rest local rotation of each
     child are derived from its parent's rest world pose.
 
     `local_poses[bone_name] = (dx, dy, drot_deg)` adds a local translation and rotation delta
@@ -245,9 +246,9 @@ def solve_fk(
     by_name: dict[str, tuple[str, float, float, float]] = {}
     order: list[str] = []
     for raw in bone_list:
-        bname = str(raw.get("id") or raw.get("name") or "")
+        bname = str(raw.get("id") or "")
         if not bname:
-            raise ValueError("bone definition missing 'id' or 'name'")
+            raise ValueError("bone definition missing 'id'")
         if bname in by_name:
             raise ValueError(f"duplicate bone '{bname}'")
         parent = str(raw.get("parent") or "")
@@ -435,11 +436,17 @@ def foot_roll_pose(
     else:
         u = (p - stance_end) / max(1.0 - stance_end, 1e-6)
         s = 0.5 - 0.5 * math.cos(math.pi * u)
-        ankle_toe_off = ankle_from_contact((end_x + toe_offset, ground_y), toe_off_f, toe_offset, ankle_height)
-        ankle_heel_strike = ankle_from_contact((start_x - heel_offset, ground_y), heel_strike_f, -heel_offset, ankle_height)
+        stance_start_pitch = heel_strike_f if (stance_end > 0.0 and heel_frac_f > 0.0) else 0.0
+        stance_end_pitch = toe_off_f if (stance_end > 0.0 and toe_frac_f < 1.0) else 0.0
+        ankle_toe_off = ankle_from_contact(
+            (end_x + toe_offset, ground_y), stance_end_pitch, toe_offset, ankle_height
+        )
+        ankle_heel_strike = ankle_from_contact(
+            (start_x - heel_offset, ground_y), stance_start_pitch, -heel_offset, ankle_height
+        )
         ax = ankle_toe_off[0] + (ankle_heel_strike[0] - ankle_toe_off[0]) * s
         ay = ankle_toe_off[1] + (ankle_heel_strike[1] - ankle_toe_off[1]) * s - lift_px * math.sin(math.pi * u)
-        pitch_deg = toe_off_f * (1.0 - s) + heel_strike_f * s
+        pitch_deg = stance_end_pitch * (1.0 - s) + stance_start_pitch * s
         ankle = (ax, ay)
         heel = foot_local_to_world(ankle, pitch_deg, -heel_offset, ankle_height)
         toe = foot_local_to_world(ankle, pitch_deg, toe_offset, ankle_height)
@@ -498,17 +505,14 @@ def _clamp_chain_segment(
         dir_x = dx0
         dir_y = dy0
 
+    ref_x, ref_y = dx0, dy0
     if max_bend_rad is not None:
-        if i == 1:
-            ref_x, ref_y = dx0, dy0
-        else:
+        if i > 1:
             sx = px - pos[i - 2][0]
             sy = py - pos[i - 2][1]
             slen = math.hypot(sx, sy)
             if slen > 1e-12:
                 ref_x, ref_y = sx / slen, sy / slen
-            else:
-                ref_x, ref_y = dx0, dy0
         delta = math.atan2(ref_x * dir_y - ref_y * dir_x, ref_x * dir_x + ref_y * dir_y)
         if abs(delta) > max_bend_rad:
             clamped = math.copysign(max_bend_rad, delta)
@@ -520,27 +524,40 @@ def _clamp_chain_segment(
     ny = py + dir_y * length
 
     if floor_y is not None and ny > floor_y:
-        if py <= floor_y:
+        if length <= 1e-12:
+            return (px, py)
+        s_max = (floor_y - py) / length
+        pref_sign = 1.0 if (dir_x > 1e-9 or (abs(dir_x) <= 1e-9 and dx0 > 1e-9)) else -1.0
+
+        # When both bend and floor constraints are active, pick the closest boundary
+        # angle on sin(theta) == s_max that remains inside the bend cone.
+        if max_bend_rad is not None and s_max >= -1.0:
+            ref_angle = math.atan2(ref_y, ref_x)
+            des_angle = math.atan2(dir_y, dir_x)
+            alpha = math.asin(max(-1.0, min(1.0, s_max)))
+            best_theta: float | None = None
+            best_key: tuple[float, int] | None = None
+            for cand_theta in (alpha, math.pi - alpha):
+                d_ref = math.atan2(math.sin(cand_theta - ref_angle), math.cos(cand_theta - ref_angle))
+                if abs(d_ref) <= max_bend_rad + 1e-9:
+                    d_des = abs(math.atan2(math.sin(cand_theta - des_angle), math.cos(cand_theta - des_angle)))
+                    tie = 0 if math.cos(cand_theta) * pref_sign >= 0.0 else 1
+                    key = (round(d_des, 12), tie)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_theta = cand_theta
+            if best_theta is not None:
+                dy_clamped = floor_y - py
+                dx_mag = math.sqrt(max(0.0, length * length - dy_clamped * dy_clamped))
+                cos_t = math.cos(best_theta)
+                sign = pref_sign if abs(cos_t) <= 1e-12 else (1.0 if cos_t > 0.0 else -1.0)
+                return (px + sign * dx_mag, floor_y)
+
+        # Fallback when max_bend_rad is unset or no angle in the bend cone can stay above floor_y.
+        if abs(floor_y - py) <= length:
             dy_clamped = floor_y - py
             dx_mag = math.sqrt(max(0.0, length * length - dy_clamped * dy_clamped))
-            if nx - px > 1e-9:
-                sign = 1.0
-            elif nx - px < -1e-9:
-                sign = -1.0
-            else:
-                sign = 1.0 if dx0 > 1e-9 else -1.0
-            nx = px + sign * dx_mag
-            ny = floor_y
-        elif py - floor_y <= length:
-            dy_up = py - floor_y
-            dx_mag = math.sqrt(max(0.0, length * length - dy_up * dy_up))
-            if nx - px > 1e-9:
-                sign = 1.0
-            elif nx - px < -1e-9:
-                sign = -1.0
-            else:
-                sign = 1.0 if dx0 > 1e-9 else -1.0
-            nx = px + sign * dx_mag
+            nx = px + pref_sign * dx_mag
             ny = floor_y
         else:
             nx = px
@@ -1082,20 +1099,20 @@ def scalar_spring(
                     f"dt sequence length must equal n_frames ({count}) when loop=True, got {len(dt_seq)}"
                 )
         else:
-            valid_lens = (1,) if count == 1 else (count - 1, count)
-            if len(dt_seq) not in valid_lens:
-                expected = "1" if count == 1 else f"{count - 1} or {count}"
+            if len(dt_seq) not in (count - 1, count):
                 raise ValueError(
-                    f"dt sequence length must be {expected} when loop=False, got {len(dt_seq)}"
+                    f"dt sequence length must be {count - 1} or {count} when loop=False, got {len(dt_seq)}"
                 )
         if any(not math.isfinite(d) or d <= 0.0 for d in dt_seq):
             raise ValueError("dt sequence values must be finite and > 0")
+        if not loop:
+            dt_seq = dt_seq[: count - 1]
     else:
         dt_scalar = float(dt)
         if not math.isfinite(dt_scalar) or dt_scalar <= 0.0:
             raise ValueError("dt must be finite and > 0")
 
-    max_dt = max(dt_seq) if dt_is_seq else dt_scalar
+    max_dt = max(dt_seq, default=0.0) if dt_is_seq else dt_scalar
     omega = math.sqrt(stiffness_f)
     auto_substeps = int(math.ceil(max_dt * max(omega * 4.0, damping_f * 2.0)))
     substeps_i = min(256, max(base_substeps, auto_substeps))
@@ -1200,7 +1217,14 @@ def scalar_spring(
             return recorded, recorded_vel
         return recorded
 
-    t0 = float(targets(0.0)) if is_callable else seq[0]
+    def _target_non_periodic(frame_idx: int, frac: float) -> float:
+        if is_callable:
+            return float(targets((frame_idx + frac) / float(count)))
+        prev_t = seq[min(frame_idx, len(seq) - 1)]
+        next_t = seq[min(frame_idx + 1, len(seq) - 1)]
+        return prev_t + (next_t - prev_t) * frac
+
+    t0 = _target_non_periodic(0, 0.0)
     x = _clamp(
         float(initial_value) if initial_value is not None else t0,
         _bound_at(min_seq, min_scalar, min_is_seq, 0, 0.0),
@@ -1212,28 +1236,14 @@ def scalar_spring(
     for fi in range(1, count):
         frame_dt = dt_seq[fi - 1] if dt_is_seq else dt_scalar
         h = frame_dt / float(substeps_i)
-        if is_callable:
-            p_prev = (fi - 1) / float(count)
-            p_next = fi / float(count)
-            tgt_prev = float(targets(p_prev))
-            for sub in range(1, substeps_i + 1):
-                frac_next = sub / float(substeps_i)
-                tgt_next = float(targets(p_prev + (p_next - p_prev) * frac_next))
-                lo = _bound_at(min_seq, min_scalar, min_is_seq, fi - 1, frac_next)
-                hi = _bound_at(max_seq, max_scalar, max_is_seq, fi - 1, frac_next)
-                x, v = _step(x, v, tgt_prev, tgt_next, h, lo, hi)
-                tgt_prev = tgt_next
-        else:
-            prev_t = seq[min(fi - 1, len(seq) - 1)]
-            next_t = seq[min(fi, len(seq) - 1)]
-            tgt_prev = prev_t
-            for sub in range(1, substeps_i + 1):
-                frac_next = sub / float(substeps_i)
-                tgt_next = prev_t + (next_t - prev_t) * frac_next
-                lo = _bound_at(min_seq, min_scalar, min_is_seq, fi - 1, frac_next)
-                hi = _bound_at(max_seq, max_scalar, max_is_seq, fi - 1, frac_next)
-                x, v = _step(x, v, tgt_prev, tgt_next, h, lo, hi)
-                tgt_prev = tgt_next
+        tgt_prev = _target_non_periodic(fi - 1, 0.0)
+        for sub in range(1, substeps_i + 1):
+            frac_next = sub / float(substeps_i)
+            tgt_next = _target_non_periodic(fi - 1, frac_next)
+            lo = _bound_at(min_seq, min_scalar, min_is_seq, fi - 1, frac_next)
+            hi = _bound_at(max_seq, max_scalar, max_is_seq, fi - 1, frac_next)
+            x, v = _step(x, v, tgt_prev, tgt_next, h, lo, hi)
+            tgt_prev = tgt_next
         recorded.append(
             _clamp(
                 x,
@@ -1284,76 +1294,43 @@ def catmull_rom_flatten(
         if len(p) != dim:
             raise ValueError(f"inconsistent point tuple length at index {idx}: expected {dim}, got {len(p)}")
 
-    if dim == 2:
-        pts2 = [(float(p[0]), float(p[1])) for p in points]
-        if n < 3:
-            return pts2
-        out2: list[tuple[float, float]] = []
-        segs = n if closed else n - 1
-        count = max(1, int(samples_per_seg))
-        for i in range(segs):
-            p0 = pts2[(i - 1) % n] if closed else pts2[max(0, i - 1)]
-            p1 = pts2[i % n]
-            p2 = pts2[(i + 1) % n]
-            p3 = pts2[(i + 2) % n] if closed else pts2[min(n - 1, i + 2)]
-            for s in range(count):
-                t = s / float(count)
-                t2 = t * t
-                t3 = t2 * t
-                x = 0.5 * (
-                    (2.0 * p1[0])
-                    + (-p0[0] + p2[0]) * t
-                    + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
-                    + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
-                )
-                y = 0.5 * (
-                    (2.0 * p1[1])
-                    + (-p0[1] + p2[1]) * t
-                    + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
-                    + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
-                )
-                out2.append((x, y))
-        if not closed:
-            out2.append(pts2[-1])
-        return out2
-
-    pts3 = [(float(p[0]), float(p[1]), max(0.0, float(p[2]))) for p in points]
+    pts: list[tuple[float, ...]] = [
+        (float(p[0]), float(p[1])) if dim == 2 else (float(p[0]), float(p[1]), max(0.0, float(p[2])))
+        for p in points
+    ]
     if n < 3:
-        return pts3
-    out3: list[tuple[float, float, float]] = []
+        return pts
+
+    def _eval_axis(a0: float, a1: float, a2: float, a3: float, t: float, t2: float, t3: float) -> float:
+        return 0.5 * (
+            (2.0 * a1)
+            + (-a0 + a2) * t
+            + (2.0 * a0 - 5.0 * a1 + 4.0 * a2 - a3) * t2
+            + (-a0 + 3.0 * a1 - 3.0 * a2 + a3) * t3
+        )
+
+    out: list[tuple[float, ...]] = []
     segs = n if closed else n - 1
     count = max(1, int(samples_per_seg))
     for i in range(segs):
-        p0 = pts3[(i - 1) % n] if closed else pts3[max(0, i - 1)]
-        p1 = pts3[i % n]
-        p2 = pts3[(i + 1) % n]
-        p3 = pts3[(i + 2) % n] if closed else pts3[min(n - 1, i + 2)]
+        p0 = pts[(i - 1) % n] if closed else pts[max(0, i - 1)]
+        p1 = pts[i % n]
+        p2 = pts[(i + 1) % n]
+        p3 = pts[(i + 2) % n] if closed else pts[min(n - 1, i + 2)]
         for s in range(count):
             t = s / float(count)
             t2 = t * t
             t3 = t2 * t
-            x = 0.5 * (
-                (2.0 * p1[0])
-                + (-p0[0] + p2[0]) * t
-                + (2.0 * p0[0] - 5.0 * p1[0] + 4.0 * p2[0] - p3[0]) * t2
-                + (-p0[0] + 3.0 * p1[0] - 3.0 * p2[0] + p3[0]) * t3
-            )
-            y = 0.5 * (
-                (2.0 * p1[1])
-                + (-p0[1] + p2[1]) * t
-                + (2.0 * p0[1] - 5.0 * p1[1] + 4.0 * p2[1] - p3[1]) * t2
-                + (-p0[1] + 3.0 * p1[1] - 3.0 * p2[1] + p3[1]) * t3
-            )
-            r = 0.5 * (
-                (2.0 * p1[2])
-                + (-p0[2] + p2[2]) * t
-                + (2.0 * p0[2] - 5.0 * p1[2] + 4.0 * p2[2] - p3[2]) * t2
-                + (-p0[2] + 3.0 * p1[2] - 3.0 * p2[2] + p3[2]) * t3
-            )
-            out3.append((x, y, max(0.0, r)))
+            x = _eval_axis(p0[0], p1[0], p2[0], p3[0], t, t2, t3)
+            y = _eval_axis(p0[1], p1[1], p2[1], p3[1], t, t2, t3)
+            if dim == 2:
+                out.append((x, y))
+            else:
+                r = _eval_axis(p0[2], p1[2], p2[2], p3[2], t, t2, t3)
+                out.append((x, y, max(0.0, r)))
     if not closed:
-        out3.append(pts3[-1])
-    return out3
+        out.append(pts[-1])
+    return out
 
 
 def bezier_flatten(
@@ -1643,6 +1620,8 @@ def outline(
     """Constructs a part outline spec matching `OutlineSpec`."""
     w = _finite(width, "outline width")
     ml = _finite(miter_limit, "outline miter_limit")
+    if ml < 0.0:
+        raise ValueError(f"outline miter_limit must be >= 0, got {miter_limit}")
     d: dict[str, Any] = {"width": round(w, 3)}
     if color:
         d["color"] = str(color)
@@ -1677,7 +1656,7 @@ def part_override(
     if material:
         d["material"] = str(material)
     if shape is not None:
-        d["shape"] = dict(shape)
+        d["shape"] = copy.deepcopy(shape)
     return d
 
 
@@ -1754,7 +1733,7 @@ class ClipBuilder:
             else:
                 fr["bones"] = [
                     {
-                        **b,
+                        **copy.deepcopy(b),
                         "x": round(_finite(b["x"], f"bone '{b.get('bone', '')}' x"), 3),
                         "y": round(_finite(b["y"], f"bone '{b.get('bone', '')}' y"), 3),
                         "rot_deg": round(_finite(b.get("rot_deg", 0.0), f"bone '{b.get('bone', '')}' rot_deg"), 3),
@@ -1762,7 +1741,7 @@ class ClipBuilder:
                     for b in bones
                 ]
         if overrides:
-            fr["overrides"] = list(overrides)
+            fr["overrides"] = copy.deepcopy(list(overrides))
         if boxes:
             fr["boxes"] = [
                 {
@@ -1936,7 +1915,7 @@ class Sprite:
             "id": id,
             "order": int(order),
             "visible": bool(visible),
-            "shape": dict(shape),
+            "shape": copy.deepcopy(shape),
         }
         if bone:
             p["bone"] = bone
@@ -1945,9 +1924,9 @@ class Sprite:
         if material:
             p["material"] = material
         if outline:
-            p["outline"] = dict(outline)
+            p["outline"] = copy.deepcopy(outline)
         if shade:
-            p["shade"] = dict(shade)
+            p["shade"] = copy.deepcopy(shade)
         if trim_orphans:
             p["trim_orphans"] = True
         self._parts.append(p)
@@ -2090,18 +2069,18 @@ class Sprite:
             "supersample": self.supersample,
             "light_dir": [round(self.light_dir[0], 4), round(self.light_dir[1], 4)],
             "palette": dict(self._palette),
-            "materials": list(self._materials),
-            "bones": list(self._bones),
-            "sockets": list(self._sockets),
-            "parts": list(self._parts),
-            "clips": list(self._clips),
+            "materials": copy.deepcopy(self._materials),
+            "bones": copy.deepcopy(self._bones),
+            "sockets": copy.deepcopy(self._sockets),
+            "parts": copy.deepcopy(self._parts),
+            "clips": copy.deepcopy(self._clips),
         }
         if self.fill_pinholes:
             doc["fill_pinholes"] = True
         if self.max_colors is not None:
             doc["max_colors"] = self.max_colors
         if self._allow:
-            doc["allow"] = list(self._allow)
+            doc["allow"] = copy.deepcopy(self._allow)
         return doc
 
     def to_json(self, indent: int | None = None, compact: bool = False) -> str:
@@ -2289,10 +2268,12 @@ class Sprite:
         report = self.validate(bin_path=bin_path)
         if not report.get("ok"):
             raise SpriteError(report, stage=str(report.get("stage") or "validate"))
+        req_id = 1
+        max_response_bytes = 1024 * 1024
         payload = json.dumps(
             {
                 "jsonrpc": "2.0",
-                "id": 1,
+                "id": req_id,
                 "method": "studio.plugin_event",
                 "params_json": json.dumps(
                     {
@@ -2307,18 +2288,71 @@ class Sprite:
                 ),
             }
         ) + "\n"
+        buf = bytearray()
         with socket.create_connection((host, port), timeout=timeout) as sock:
             sock.sendall(payload.encode("utf-8"))
-            chunks: list[bytes] = []
             while True:
                 b = sock.recv(4096)
                 if not b:
                     break
-                chunks.append(b)
+                buf.extend(b)
                 if b"\n" in b:
                     break
-        line = b"".join(chunks).decode("utf-8").splitlines()[0]
-        return json.loads(line)
+                if len(buf) > max_response_bytes:
+                    raise SpriteError(
+                        {
+                            "ok": False,
+                            "stage": "rpc",
+                            "errors": [f"RPC response exceeded {max_response_bytes} bytes"],
+                        },
+                        stage="rpc",
+                    )
+        nl_idx = buf.find(b"\n")
+        if nl_idx < 0:
+            reason = "empty RPC response (EOF)" if not buf else "unterminated RPC response (missing newline)"
+            raise SpriteError({"ok": False, "stage": "rpc", "errors": [reason]}, stage="rpc")
+        if nl_idx > max_response_bytes:
+            raise SpriteError(
+                {
+                    "ok": False,
+                    "stage": "rpc",
+                    "errors": [f"RPC response exceeded {max_response_bytes} bytes"],
+                },
+                stage="rpc",
+            )
+        raw_line = bytes(buf[:nl_idx]).decode("utf-8", errors="replace").strip()
+        if not raw_line:
+            raise SpriteError({"ok": False, "stage": "rpc", "errors": ["empty RPC response line"]}, stage="rpc")
+        try:
+            resp = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise SpriteError(
+                {"ok": False, "stage": "rpc", "errors": [f"invalid JSON in RPC response: {exc}"]},
+                stage="rpc",
+            ) from exc
+        if not isinstance(resp, dict):
+            raise SpriteError(
+                {"ok": False, "stage": "rpc", "errors": ["RPC response must be a JSON object"]},
+                stage="rpc",
+            )
+        resp_id = resp.get("id")
+        if isinstance(resp_id, bool) or resp_id != req_id:
+            raise SpriteError(
+                {
+                    "ok": False,
+                    "stage": "rpc",
+                    "errors": [f"RPC response id mismatch: expected {req_id}, got {resp_id!r}"],
+                },
+                stage="rpc",
+            )
+        rpc_err = resp.get("error")
+        if rpc_err not in (None, "") or resp.get("ok") is False:
+            err_detail = rpc_err if rpc_err not in (None, "") else "RPC returned ok=false"
+            raise SpriteError(
+                {"ok": False, "stage": "rpc", "errors": [str(err_detail)], "response": resp},
+                stage="rpc",
+            )
+        return resp
 
 
 def pack_folder(

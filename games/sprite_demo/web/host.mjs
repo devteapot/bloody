@@ -36,6 +36,7 @@ assert.equal(exp.load_vector_png() >>> 0, 1, "load_vector_png must succeed");
 let nextId = 1;
 const samplers = [];
 const textures = [];
+const pipelines = [];
 const draws = [];
 const mockDevice = {
   queue: {
@@ -59,7 +60,11 @@ const mockDevice = {
   createShaderModule(desc) { return { __kind: "shader", id: nextId++, code: desc.code }; },
   createBindGroupLayout() { return { __kind: "bgl", id: nextId++ }; },
   createPipelineLayout() { return { __kind: "pl", id: nextId++ }; },
-  createRenderPipeline() { return { __kind: "pipe", id: nextId++, getBindGroupLayout: () => ({ __kind: "bgl" }) }; },
+  createRenderPipeline() {
+    const p = { __kind: "pipe", id: nextId++, getBindGroupLayout: () => ({ __kind: "bgl" }) };
+    pipelines.push(p);
+    return p;
+  },
   createBindGroup(desc) { return { __kind: "bg", id: nextId++, desc }; },
   createCommandEncoder() {
     return {
@@ -105,6 +110,8 @@ assert.ok(finalVec < walkedRightVec, `vector knight should walk left after flip-
 assert.ok(hitFrames >= 2, `both knights should trigger active attack hit frames, got ${hitFrames}`);
 assert.ok(samplers.some((s) => s.desc.magFilter === "nearest" && s.desc.addressModeU === "clamp-to-edge"), "must use NearestClamp for pixel_knight");
 assert.ok(samplers.some((s) => s.desc.magFilter === "linear" && s.desc.addressModeU === "clamp-to-edge"), "must use LinearClamp for vector_knight");
+assert.ok(textures.length <= 4, `textures must persist across frames, got ${textures.length} uploads`);
+assert.ok(pipelines.length <= 16, `pipelines must persist across frames, got ${pipelines.length} creations`);
 
 exec.destroy();
 
@@ -119,6 +126,7 @@ console.log(JSON.stringify({
   finalVec,
   activeHitFrames: hitFrames,
   texturesUploaded: textures.length,
+  pipelinesCreated: pipelines.length,
   samplersCreated: samplers.map((s) => `${s.desc.magFilter}/${s.desc.addressModeU}`),
   totalDraws: draws.length,
 }, null, 2));
