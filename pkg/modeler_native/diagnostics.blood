@@ -27,54 +27,144 @@ priv struct CloseUp {
 	pub normal: spatial.Vec3
 }
 
-priv fn socket_probe(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, name: str, socket: str, fps: Option<u32>) -> Option<SocketProbe> {
-	if !socket.contains("/") { return .None }
-	let fitting = modeler.resolve_fitting(sc,socket)?
-	let n = fitting.node_idx.to_u64()
-	for i in 0..rig.clips.len() {
-		let clip = rig.clips[i]
-		if clip.name != name { continue }
-		let meta = rig.clip_meta[i]
-		let rate = fps ?? meta.source_fps
-		let count = frame_count_for_duration(clip.duration, 1u32, rate)?
-		let probe = SocketProbe { clip: name.clone(), socket: socket.clone(), fps: rate }
-		for k in 0..count {
-			let t = k.to_f32()/rate.to_f32()
-			let frame = modeler.clip_frame(sc,rig,name,t)
-			let m = frame.node_world[n].mul(fitting.local)
-			let travel = modeler.travel_transform(clip,t)
-			let actual = anim.matrix_trs(m)
-			let compensated = modeler.xform_point(travel,actual.pos)
-			let target: Option<spatial.Vec3> = .None
-			let floor = 0.0f32
-			for c in meta.contacts {
-				if c.node_idx != fitting.node_idx { continue }
-				floor = c.floor_y_m
-				if "${sc.nodes[n].id}/${c.socket_name}" != socket { continue }
-				for j in 0..c.anchors.len() {
-					let w = c.windows[j]
-					let wrap = w.from > w.to && t <= w.to
-					if !wrap && (t < w.from || (w.from <= w.to && t > w.to)) { continue }
-					let anchor = c.anchors[j]
-					if wrap {
-						let inv = modeler.travel_transform(clip,clip.duration).inverse() ?? spatial.Mat4.identity()
-						anchor = modeler.xform_point(inv,anchor)
-					}
-					target = .Some(modeler.xform_point(travel.inverse() ?? spatial.Mat4.identity(),anchor))
-				}
-			}
-			for task in meta.ik {
-				if task.tip == socket && !task.targets.is_empty() { target = .Some(modeler.ik_target(task.targets.view_of(),t)) }
-			}
-			probe.frames.push(SocketSample {
-				time: t, target_m: target, actual_m: actual.pos, orientation: actual.rot, compensated_m: compensated,
-				floor_distance_mm: (compensated.y-floor)*1000.0f32,
-				ik_residual_mm: match target { .Some(p) => .Some(p.sub(actual.pos).len()*1000.0f32), .None => .None },
-			})
+priv enum ProbeResult {
+	Ok { probe: SocketProbe },
+	Err { message: str },
+}
+
+priv fn ik_target_key_world(sc: modeler.EvaluatedScene, node_world: [spatial.Mat4], key: modeler.TargetKeySpec) -> spatial.Vec3 {
+	if !key.target_node.is_empty() {
+		if modeler.resolve_fitting(sc, key.target_node) is .Some(f) {
+			let m = node_world[f.node_idx.to_u64()].mul(f.local)
+			return spatial.Vec3.new(m.m[12], m.m[13], m.m[14])
 		}
-		return .Some(move probe)
 	}
-	.None
+	key.pos
+}
+
+priv fn resolve_ik_target_world(
+	sc: modeler.EvaluatedScene,
+	node_world: [spatial.Mat4],
+	targets: [modeler.TargetKeySpec],
+	t: f32,
+) -> spatial.Vec3 {
+	if t <= targets[0].t { return ik_target_key_world(sc, node_world, targets[0]) }
+	for i in 1..targets.len() {
+		let a = targets[i-1u64]
+		let b = targets[i]
+		if t <= b.t {
+			let pa = ik_target_key_world(sc, node_world, a)
+			let pb = ik_target_key_world(sc, node_world, b)
+			let span = b.t - a.t
+			if span <= 0.0f32 { return pb }
+			return pa.add(pb.sub(pa).scale((t - a.t) / span))
+		}
+	}
+	ik_target_key_world(sc, node_world, targets[targets.len()-1u64])
+}
+
+priv fn socket_probe(sc: modeler.EvaluatedScene, rig: modeler.EvaluatedRig, name: str, socket: str, fps: Option<u32>) -> ProbeResult {
+	if name.is_empty() { return ProbeResult.Err { message: "Missing --clip NAME" } }
+	if socket.is_empty() { return ProbeResult.Err { message: "Missing --socket NODE or NODE/SOCK" } }
+	let clip_idx: Option<u64> = .None
+	for i in 0..rig.clips.len() {
+		if rig.clips[i].name == name { clip_idx = .Some(i); break }
+	}
+	let .Some(i) = clip_idx else { return ProbeResult.Err { message: "Unknown clip '${name}'" } }
+	let .Some(fitting) = modeler.resolve_fitting(sc,socket) else {
+		return ProbeResult.Err { message: "Unknown node or socket '${socket}'" }
+	}
+	let n = fitting.node_idx.to_u64()
+	let clip = rig.clips[i]
+	let meta = rig.clip_meta[i]
+	let rate = fps ?? meta.source_fps
+	if rate == 0u32 { return ProbeResult.Err { message: "Frame rate must be positive" } }
+	let .Some(base_count) = frame_count_for_duration(clip.duration, 1u32, rate) else {
+		return ProbeResult.Err { message: "Sample count exceeds 1000000 frames or duration is invalid" }
+	}
+	let count = if !clip.looping { base_count + 1u64 } else { base_count }
+	if count > 1000000u64 { return ProbeResult.Err { message: "Sample count (${count}) exceeds 1000000 frames" } }
+	let probe = SocketProbe { clip: name.clone(), socket: socket.clone(), fps: rate }
+	for k in 0..count {
+		let raw_t = k.to_f32()/rate.to_f32()
+		let t = if !clip.looping { std.f32.min(raw_t, clip.duration) } else { raw_t }
+		let frame = modeler.clip_frame(sc,rig,name,t)
+		let m = frame.node_world[n].mul(fitting.local)
+		let travel = modeler.travel_transform(clip,t)
+		let actual = anim.matrix_trs(m)
+		let compensated = modeler.xform_point(travel,actual.pos)
+		let target: Option<spatial.Vec3> = .None
+		let floor = 0.0f32
+		for c in meta.contacts {
+			if c.node_idx != fitting.node_idx { continue }
+			floor = c.floor_y_m
+			if "${sc.nodes[n].id}/${c.socket_name}" != socket { continue }
+			for j in 0..c.anchors.len() {
+				let w = c.windows[j]
+				let wrap = w.from > w.to && t <= w.to
+				if !wrap && (t < w.from || (w.from <= w.to && t > w.to)) { continue }
+				let anchor = c.anchors[j]
+				if wrap {
+					let inv = modeler.travel_transform(clip,clip.duration).inverse() ?? spatial.Mat4.identity()
+					anchor = modeler.xform_point(inv,anchor)
+				}
+				target = .Some(modeler.xform_point(travel.inverse() ?? spatial.Mat4.identity(),anchor))
+			}
+		}
+		for task in meta.ik {
+			if task.tip == socket && !task.targets.is_empty() {
+				target = .Some(resolve_ik_target_world(sc,frame.node_world.view_of(),task.targets.view_of(),t))
+			}
+		}
+		probe.frames.push(SocketSample {
+			time: t, target_m: target, actual_m: actual.pos, orientation: actual.rot, compensated_m: compensated,
+			floor_distance_mm: (compensated.y-floor)*1000.0f32,
+			ik_residual_mm: match target { .Some(p) => .Some(p.sub(actual.pos).len()*1000.0f32), .None => .None },
+		})
+	}
+	ProbeResult.Ok { probe: move probe }
+}
+
+priv fn collect_sweep_closeups(report: modeler.SweepReport) -> Vec<CloseUp> {
+	let shown: Vec<CloseUp> = []
+	for row in report.visible_overlaps {
+		if row.failed { shown.push(CloseUp { label: "${row.node} in ${row.inside}", clip: row.clip.clone(), time: row.time, at: row.at, normal: row.normal }) }
+	}
+	for row in report.skin {
+		if row.clip.is_empty() || row.kind == "skin_influence_leak" { continue }
+		let what = if row.kind == "skin_flip" { "flipped" } else { "stretch ${std.f32.round(row.worst_value*100.0f32)/100.0f32}" }
+		shown.push(CloseUp { label: "${row.node} ${what}", clip: row.clip.clone(), time: row.time, at: row.at, normal: row.normal })
+	}
+	if shown.len() > 16u64 { shown.truncate(16u64) }
+	shown
+}
+
+priv fn render_sweep_closeups(
+	mut cache: render.GpuCache,
+	sc: modeler.EvaluatedScene,
+	rig: modeler.EvaluatedRig,
+	shown: [CloseUp],
+	out_dir: str,
+) -> str needs { std.sys.Fs, gpu_api.Gpu } fails { std.sys.IoError, gpu_api.Error } {
+	if shown.is_empty() { return "" }
+	let tiles: Vec<Vec<u8>> = []
+	let labels = modeler_native.GridLabels {}
+	let b = sc.scene_bounds
+	let r = 0.08*std.f64.sqrt((b.max_x-b.min_x)*(b.max_x-b.min_x)+(b.max_y-b.min_y)*(b.max_y-b.min_y)+(b.max_z-b.min_z)*(b.max_z-b.min_z))
+	for row in shown {
+		let deg = 180.0f32/std.f32.PI
+		let v = modeler.ViewConfig { clip: row.clip.clone(), time: row.time, preset: "", aspect: 1.0f32, ortho: true,
+			azimuth_deg: std.f32.atan2(row.normal.x,row.normal.z)*deg, elevation_deg: std.f32.asin(std.f32.clamp(row.normal.y,-1.0f32,1.0f32))*deg }
+		let c = row.at
+		let near = spatial.Aabb3D { min_x: c.x.to_f64()-r, min_y: c.y.to_f64()-r, min_z: c.z.to_f64()-r, max_x: c.x.to_f64()+r, max_y: c.y.to_f64()+r, max_z: c.z.to_f64()+r }
+		tiles.push(render_frame(mut cache,sc,rig,modeler.view_frame(sc,rig,v),v,.Some(modeler.box_bounds(v,near)),400u32,400u32,1u32)?)
+		let ticks = std.f32.round(row.time*100.0f32).to_u64()
+		labels.captions.push("${row.label} ${row.clip} ${ticks/100u64}.${ticks/10u64%10u64}${ticks%10u64}s")
+	}
+	let (rgba,w,h) = modeler_native.composite_grid(tiles,if shown.len() < 4u64 { shown.len().to_u32() } else { 4u32 },400u32,400u32,4u32,labels)
+	let out_path = std.path.join(out_dir,"closeups.png")
+	std.sys.Fs.write(out_path,render.encode_png_rgba8(w,h,rgba.view_of()))?
+	out_path
 }
 
 priv fn cmd_diagnostics(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, gpu_native.NativeShim } fails { std.sys.IoError, gpu_api.Error } {
@@ -86,11 +176,13 @@ priv fn cmd_diagnostics(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
 	let out = ""
 	let fps: Option<u32> = .None
 	let worst = false
+	let clips_only = false
 	let i = 2u64
 	while i < args.len() {
 		let a = args[i]
 		i += 1u64
 		if sweep && a == "--render-worst" { worst = true; continue }
+		if sweep && a == "--clips-only" { clips_only = true; continue }
 		if i >= args.len() { print_usage()?; return 2u8 }
 		let v = args[i]
 		i += 1u64
@@ -98,7 +190,10 @@ priv fn cmd_diagnostics(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
 		else if !sweep && a == "--socket" { socket = v.clone() }
 		else if !sweep && a == "--fps" {
 			fps = modeler_native.parse_u32_checked(v)
-			if fps.is_none() { return 2u8 }
+			if fps.is_none() {
+				std.sys.Stdio.eprintln("error: invalid --fps '${v}': frame rate must be a positive integer")
+				return 2u8
+			}
 		} else if sweep && a == "--joint" { joint = v.clone() }
 		else if (sweep && a == "--out-dir") || (!sweep && a == "--out") { out = v.clone() }
 		else { print_usage()?; return 2u8 }
@@ -124,33 +219,29 @@ priv fn cmd_diagnostics(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
 	}
 	let .Some(doc) = load_document_file(args[1]) else { return 1u8 }
 	if !validate_doc_or_report(doc) { return 1u8 }
+	if sweep && clips_only { doc.audit.sweep.mode = "clips" }
 	let sc = modeler.evaluate_document(doc)
 	let rig = modeler.evaluate_rig(doc,sc)
 	if rig_failed(rig) { return 1u8 }
 	if !sweep {
-		let .Some(probe) = socket_probe(sc,rig,clip,socket,fps) else {
-			std.sys.Stdio.eprintln("Supply an existing --clip and --socket NODE/SOCK with a positive frame rate")
-			return 2u8
+		match socket_probe(sc,rig,clip,socket,fps) {
+			.Ok { probe } => {
+				let json = std.json.encode(probe)
+				if !out.is_empty() { ensure_parent_dir(out)?; std.sys.Fs.write(out,std.bytes.of_str(json))? }
+				std.sys.Stdio.write_out("${json}\n")?
+				return 0u8
+			}
+			.Err { message } => {
+				std.sys.Stdio.eprintln("error: ${message}")
+				return 2u8
+			}
 		}
-		let json = std.json.encode(probe)
-		if !out.is_empty() { ensure_parent_dir(out)?; std.sys.Fs.write(out,std.bytes.of_str(json))? }
-		std.sys.Stdio.write_out("${json}\n")?
-		return 0u8
 	}
 	std.sys.Fs.make_dir_all(out)?
 	let (report,samples) = modeler.sweep_samples(sc,rig,clip,joint)
 	let path = std.path.join(out,"sweep.json")
 	std.sys.Fs.write(path,std.bytes.of_str(report.to_json()))?
-	let shown: Vec<CloseUp> = []
-	for row in report.visible_overlaps {
-		if row.failed { shown.push(CloseUp { label: "${row.node} in ${row.inside}", clip: row.clip.clone(), time: row.time, at: row.at, normal: row.normal }) }
-	}
-	for row in report.skin {
-		if row.clip.is_empty() || row.kind == "skin_influence_leak" { continue }
-		let what = if row.kind == "skin_flip" { "flipped" } else { "stretch ${std.f32.round(row.worst_value*100.0f32)/100.0f32}" }
-		shown.push(CloseUp { label: "${row.node} ${what}", clip: row.clip.clone(), time: row.time, at: row.at, normal: row.normal })
-	}
-	if shown.len() > 16u64 { shown.truncate(16u64) }
+	let shown = collect_sweep_closeups(report)
 	if (worst && !samples.is_empty()) || !shown.is_empty() {
 		let dev = gpu_native.device_init(false)?
 		defer gpu_native.device_shutdown(dev)
@@ -158,22 +249,7 @@ priv fn cmd_diagnostics(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
 			let cache = render.GpuCache.init()?
 			defer render.GpuCache.destroy(move cache)
 			if !shown.is_empty() {
-				let tiles: Vec<Vec<u8>> = []
-				let labels = modeler_native.GridLabels {}
-				let b = sc.scene_bounds
-				let r = 0.08*std.f64.sqrt((b.max_x-b.min_x)*(b.max_x-b.min_x)+(b.max_y-b.min_y)*(b.max_y-b.min_y)+(b.max_z-b.min_z)*(b.max_z-b.min_z))
-				for row in shown {
-					let deg = 180.0f32/std.f32.PI
-					let v = modeler.ViewConfig { clip: row.clip.clone(), time: row.time, preset: "", aspect: 1.0f32, ortho: true,
-						azimuth_deg: std.f32.atan2(row.normal.x,row.normal.z)*deg, elevation_deg: std.f32.asin(std.f32.clamp(row.normal.y,-1.0f32,1.0f32))*deg }
-					let c = row.at
-					let near = spatial.Aabb3D { min_x: c.x.to_f64()-r, min_y: c.y.to_f64()-r, min_z: c.z.to_f64()-r, max_x: c.x.to_f64()+r, max_y: c.y.to_f64()+r, max_z: c.z.to_f64()+r }
-					tiles.push(render_frame(mut cache,sc,rig,modeler.view_frame(sc,rig,v),v,.Some(modeler.box_bounds(v,near)),400u32,400u32,1u32)?)
-					let ticks = std.f32.round(row.time*100.0f32).to_u64()
-					labels.captions.push("${row.label} ${row.clip} ${ticks/100u64}.${ticks/10u64%10u64}${ticks%10u64}s")
-				}
-				let (rgba,w,h) = modeler_native.composite_grid(tiles,if shown.len() < 4u64 { shown.len().to_u32() } else { 4u32 },400u32,400u32,4u32,labels)
-				std.sys.Fs.write(std.path.join(out,"closeups.png"),render.encode_png_rgba8(w,h,rgba.view_of()))?
+				let _ = render_sweep_closeups(mut cache,sc,rig,shown.view_of(),out)?
 			}
 			let count = if worst { samples.len() } else { 0u64 }
 			for k in 0..count {
