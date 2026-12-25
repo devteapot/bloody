@@ -343,36 +343,58 @@ float bloody_wasm_gesture_rotate(void) {
     return v;
 }
 
-#define BLOODY_WASM_IME_CAP 256u
+#define BLOODY_WASM_IME_PREEDIT_CAP 4096u
+#define BLOODY_WASM_IME_COMMIT_CAP 16384u
 
-static uint8_t g_ime_preedit[BLOODY_WASM_IME_CAP];
+static uint8_t g_ime_preedit[BLOODY_WASM_IME_PREEDIT_CAP];
 static uint32_t g_ime_preedit_len = 0u;
 static uint32_t g_ime_cursor_start = 0u;
 static uint32_t g_ime_cursor_end = 0u;
 static uint32_t g_ime_active = 0u;
 
-static uint8_t g_ime_commit_ring[BLOODY_WASM_IME_CAP];
+static uint8_t g_ime_commit_ring[BLOODY_WASM_IME_COMMIT_CAP];
 static uint32_t g_ime_commit_head = 0u;
 static uint32_t g_ime_commit_count = 0u;
+
+static uint32_t utf8_floor_boundary(const uint8_t *buf, uint32_t len) {
+    if (len == 0u) return 0u;
+    uint32_t i = len;
+    while (i > 0u && (buf[i - 1u] & 0xC0u) == 0x80u) {
+        i--;
+    }
+    if (i == 0u) return 0u;
+    uint32_t lead_idx = i - 1u;
+    uint8_t lead = buf[lead_idx];
+    uint32_t expected = 1u;
+    if ((lead & 0x80u) == 0x00u) expected = 1u;
+    else if ((lead & 0xE0u) == 0xC0u) expected = 2u;
+    else if ((lead & 0xF0u) == 0xE0u) expected = 3u;
+    else if ((lead & 0xF8u) == 0xF0u) expected = 4u;
+    else return lead_idx;
+    if (len - lead_idx < expected) return lead_idx;
+    if (len - lead_idx > expected) return lead_idx + expected;
+    return len;
+}
 
 uint32_t bloody_wasm_ime_preedit_ptr(void) {
     return (uint32_t)(uintptr_t)g_ime_preedit;
 }
 
 uint32_t bloody_wasm_ime_preedit_cap(void) {
-    return BLOODY_WASM_IME_CAP;
+    return BLOODY_WASM_IME_PREEDIT_CAP;
 }
 
 void bloody_wasm_ime_set_preedit_len(uint32_t len, uint32_t cursor_start, uint32_t cursor_end) {
-    if (len > BLOODY_WASM_IME_CAP) len = BLOODY_WASM_IME_CAP;
+    if (len > BLOODY_WASM_IME_PREEDIT_CAP) len = BLOODY_WASM_IME_PREEDIT_CAP;
+    len = utf8_floor_boundary(g_ime_preedit, len);
     g_ime_preedit_len = len;
-    g_ime_cursor_start = cursor_start <= len ? cursor_start : len;
-    g_ime_cursor_end = cursor_end <= len ? cursor_end : len;
+    g_ime_cursor_start = cursor_start <= len ? utf8_floor_boundary(g_ime_preedit, cursor_start) : len;
+    g_ime_cursor_end = cursor_end <= len ? utf8_floor_boundary(g_ime_preedit, cursor_end) : len;
     if (len > 0u) g_ime_active = 1u;
 }
 
 void bloody_wasm_ime_preedit_write_byte(uint32_t idx, uint32_t byte_val) {
-    if (idx < BLOODY_WASM_IME_CAP) {
+    if (idx < BLOODY_WASM_IME_PREEDIT_CAP) {
         g_ime_preedit[idx] = (uint8_t)(byte_val & 0xFFu);
     }
 }
@@ -407,10 +429,15 @@ void bloody_wasm_ime_set_active(uint32_t active) {
 }
 
 void bloody_wasm_ime_commit_push_byte(uint32_t byte_val) {
-    uint32_t tail = (g_ime_commit_head + g_ime_commit_count) % BLOODY_WASM_IME_CAP;
-    if (g_ime_commit_count == BLOODY_WASM_IME_CAP) {
+    uint32_t tail = (g_ime_commit_head + g_ime_commit_count) % BLOODY_WASM_IME_COMMIT_CAP;
+    if (g_ime_commit_count == BLOODY_WASM_IME_COMMIT_CAP) {
         g_ime_commit_ring[tail] = (uint8_t)(byte_val & 0xFFu);
-        g_ime_commit_head = (g_ime_commit_head + 1u) % BLOODY_WASM_IME_CAP;
+        g_ime_commit_head = (g_ime_commit_head + 1u) % BLOODY_WASM_IME_COMMIT_CAP;
+        /* Never leave orphaned UTF-8 continuation bytes at the ring head. */
+        while (g_ime_commit_count > 1u && (g_ime_commit_ring[g_ime_commit_head] & 0xC0u) == 0x80u) {
+            g_ime_commit_head = (g_ime_commit_head + 1u) % BLOODY_WASM_IME_COMMIT_CAP;
+            g_ime_commit_count--;
+        }
     } else {
         g_ime_commit_ring[tail] = (uint8_t)(byte_val & 0xFFu);
         g_ime_commit_count++;
@@ -424,7 +451,7 @@ uint32_t bloody_wasm_ime_commit_len(void) {
 uint32_t bloody_wasm_ime_commit_pop_byte(void) {
     if (g_ime_commit_count == 0u) return 0u;
     uint32_t v = (uint32_t)g_ime_commit_ring[g_ime_commit_head];
-    g_ime_commit_head = (g_ime_commit_head + 1u) % BLOODY_WASM_IME_CAP;
+    g_ime_commit_head = (g_ime_commit_head + 1u) % BLOODY_WASM_IME_COMMIT_CAP;
     g_ime_commit_count--;
     return v;
 }

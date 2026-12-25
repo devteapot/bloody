@@ -84,6 +84,7 @@ function setHidden(hidden) {
 const { attachWebInput, clampFrameDt, createIndexedDbStorage, createStorageDriver } = await import("./bloody_webinput.js");
 const { BloodyWebHost, createBloodyWebHost } = await import("./bloody_webhost.js");
 const { AUDIO_OP, BloodyWebAudio, CLIP_READINESS } = await import("./bloody_webaudio.js");
+const { BloodyWebAssets } = await import("./bloody_webassets.js");
 
 function fakeWasm({ maxBytes = 1 << 20, ...extra } = {}) {
   const memory = new WebAssembly.Memory({ initial: 4 });
@@ -611,6 +612,229 @@ check("the host integrates end-to-end with BloodyWebAudio drainEvents, ended voi
     assert.equal(audio.onClipReadiness, null);
   } finally {
     win.AudioContext = prevAC;
+  }
+});
+
+// ---- Regressions for S8-79 (host audio isolation), S8-87..S8-95 ----
+
+check("S8-79: host reports audio drain errors without stopping the frame loop", async () => {
+  const errors = [];
+  let steps = 0;
+  const wasm = hostWasm([], {
+    step_frame() { steps++; },
+    audio_event_ptr: () => 64,
+    audio_event_len: () => 8,
+  });
+  const audio = {
+    async unlock() {},
+    drainEndedVoices: () => [],
+    drainEvents() { throw new TypeError("simulated audio failure"); },
+  };
+  const host = await startHost(wasm, { audio, onError: (e, phase) => errors.push(phase) });
+  tick();
+  tick();
+  assert.equal(steps, 2, "frame loop must keep running after audio drain error");
+  assert.equal(host.running, true);
+  assert.deepEqual(errors, ["audio", "audio"]);
+  host.destroy();
+});
+
+check("S8-87 & S8-88: chorded mouse buttons via pointermove and pointercancel release", () => {
+  const beforeListeners = win.listenerCount + doc.listenerCount;
+  const canvas = new FakeElement("canvas");
+  const events = [];
+  const input = attachWebInput(canvas, {
+    onPointerDown: (_x, _y, b) => events.push(`down${b}`),
+    onPointerUp: (_x, _y, b) => events.push(`up${b}`),
+  });
+  // LMB down -> chorded RMB down (pointermove buttons=3) -> LMB up (pointermove buttons=2) -> RMB up (pointerup buttons=0)
+  canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 10, clientY: 10 });
+  canvas.fire("pointermove", { button: 2, buttons: 3, pointerId: 1, clientX: 10, clientY: 10 });
+  assert.equal(input.getPointer().buttons, 3);
+  canvas.fire("pointermove", { button: 0, buttons: 2, pointerId: 1, clientX: 10, clientY: 10 });
+  assert.equal(input.getPointer().buttons, 2);
+  canvas.fire("pointerup", { button: 2, buttons: 0, pointerId: 1, clientX: 10, clientY: 10 });
+  assert.equal(input.getPointer().buttons, 0);
+  assert.deepEqual(events, ["down1", "down2", "up1", "up2"]);
+
+  // S8-88: pointercancel releases held buttons
+  canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 2, clientX: 5, clientY: 5 });
+  assert.equal(input.getPointer().buttons, 1);
+  canvas.fire("pointercancel", { pointerId: 2, clientX: 5, clientY: 5 });
+  assert.equal(input.getPointer().buttons, 0);
+  input.detach();
+  assert.equal(win.listenerCount + doc.listenerCount, beforeListeners);
+  assert.equal(canvas.listenerCount, 0);
+});
+
+check("S8-89: touch phases queue within a frame and emit Moved while stationary", () => {
+  const canvas = new FakeElement("canvas");
+  const input = attachWebInput(canvas);
+  const tl = [];
+  const exp = { bloody_wasm_touch_set: (id, x, y, phase) => tl.push([id, phase]) };
+  const sync = () => { tl.length = 0; input.syncToWasm(exp); return [...tl]; };
+
+  // Stationary finger: Started once, then Moved on subsequent frames
+  canvas.fire("touchstart", { changedTouches: [{ identifier: 0, clientX: 20, clientY: 20 }] });
+  assert.deepEqual(sync(), [[1, 0]]);
+  assert.deepEqual(sync(), [[1, 1]]);
+  assert.deepEqual(sync(), [[1, 1]]);
+  canvas.fire("touchend", { changedTouches: [{ identifier: 0, clientX: 20, clientY: 20 }] });
+  assert.deepEqual(sync(), [[1, 2]]);
+  assert.deepEqual(sync(), []);
+
+  // Fast tap within one frame: frame 1 Started, frame 2 Ended, frame 3 gone
+  canvas.fire("touchstart", { changedTouches: [{ identifier: 0, clientX: 30, clientY: 30 }] });
+  canvas.fire("touchend", { changedTouches: [{ identifier: 0, clientX: 30, clientY: 30 }] });
+  assert.deepEqual(sync(), [[1, 0]]);
+  assert.deepEqual(sync(), [[1, 2]]);
+  assert.deepEqual(sync(), []);
+
+  // touchstart + touchmove in one frame: Started then Moved
+  canvas.fire("touchstart", { changedTouches: [{ identifier: 0, clientX: 10, clientY: 10 }] });
+  canvas.fire("touchmove", { changedTouches: [{ identifier: 0, clientX: 40, clientY: 40 }] });
+  assert.deepEqual(sync(), [[1, 0]]);
+  assert.deepEqual(sync(), [[1, 1]]);
+  input.detach();
+});
+
+check("S8-90: click and key press between two frames reach syncToWasm", () => {
+  const canvas = new FakeElement("canvas");
+  const input = attachWebInput(canvas);
+  const sent = { buttons: 0, hid: [] };
+  const exp = {
+    bloody_wasm_pointer_set: (_x, _y, b) => { sent.buttons = b; },
+    bloody_wasm_hid_set_u32: (i, v) => { sent.hid[i] = v; },
+  };
+  canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 10, clientY: 10 });
+  canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 1, clientX: 10, clientY: 10 });
+  win.fire("keydown", { code: "KeyE", target: body });
+  win.fire("keyup", { code: "KeyE", target: body });
+
+  input.syncToWasm(exp);
+  assert.equal(sent.buttons, 1, "between-frame click must reach Wasm on frame 1");
+  assert.equal(sent.hid[0], 1 << 8, "between-frame KeyE press must reach Wasm on frame 1");
+  input.syncToWasm(exp);
+  assert.equal(sent.buttons, 0, "latched click must clear on frame 2");
+  assert.equal(sent.hid[0], 0, "latched key press must clear on frame 2");
+  input.detach();
+});
+
+check("S8-91: SecurityError from navigator.getGamepads does not stop input or host", async () => {
+  const prevNav = globalThis.navigator;
+  Object.defineProperty(globalThis, "navigator", {
+    value: { getGamepads() { throw new DOMException("Gamepad API disabled by Permissions-Policy", "SecurityError"); } },
+    configurable: true,
+  });
+  try {
+    const canvas = new FakeElement("canvas");
+    const input = attachWebInput(canvas);
+    assert.equal(input.pollGamepads(), null);
+    input.syncToWasm({});
+    input.detach();
+
+    let steps = 0;
+    const host = await startHost(hostWasm([], { step_frame() { steps++; } }), {});
+    tick();
+    tick();
+    assert.equal(steps, 2);
+    assert.equal(host.running, true);
+    host.destroy();
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+  }
+});
+
+check("S8-92: IME preedit truncates on UTF-8 character boundary in syncToWasm", () => {
+  const canvas = new FakeElement("canvas");
+  const input = attachWebInput(canvas);
+  const cap = 10;
+  const buf = new Uint8Array(cap);
+  let setLen = 0;
+  const exp = {
+    bloody_wasm_ime_set_active() {},
+    bloody_wasm_ime_preedit_cap: () => cap,
+    bloody_wasm_ime_preedit_write_byte: (i, b) => { buf[i] = b; },
+    bloody_wasm_ime_set_preedit_len: (n) => { setLen = n; },
+  };
+  // 4 CJK chars = 12 bytes; cap=10 would split the 4th char unless floored to 9 bytes.
+  win.fire("compositionstart", { data: "漢字仮名" });
+  input.syncToWasm(exp);
+  assert.equal(setLen, 9, "must floor 10-byte cap to 9 bytes (3 CJK chars)");
+  assert.equal(new TextDecoder("utf-8", { fatal: true }).decode(buf.subarray(0, setLen)), "漢字仮");
+  input.detach();
+});
+
+check("S8-93, S8-94, S8-95: BloodyWebAssets isolates cache copies, keys by resolved URL, and resolves on IDB abort", async () => {
+  const prevIdb = globalThis.indexedDB;
+  try {
+    // Fake IndexedDB shared by dbName, with optional transaction abort on put.
+    const dbs = new Map();
+    let abortPut = false;
+    globalThis.indexedDB = {
+      open(name) {
+        const req = {};
+        if (!dbs.has(name)) dbs.set(name, new Map());
+        const store = dbs.get(name);
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: { contains: () => true },
+            createObjectStore() {},
+            close() {},
+            transaction() {
+              const tx = {};
+              const shouldAbort = abortPut;
+              tx.objectStore = () => ({
+                get(k) {
+                  const r = {};
+                  queueMicrotask(() => { r.result = store.get(k); r.onsuccess?.(); });
+                  return r;
+                },
+                put(v, k) {
+                  queueMicrotask(() => {
+                    if (shouldAbort) { tx.onabort?.(); } else { store.set(k, v); tx.oncomplete?.(); }
+                  });
+                  return {};
+                },
+                clear() {
+                  queueMicrotask(() => { store.clear(); tx.oncomplete?.(); });
+                  return {};
+                },
+              });
+              return tx;
+            },
+          };
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+
+    // S8-93: mutating or detaching returned bytes does not corrupt cache
+    const as1 = new BloodyWebAssets({ dbName: "s93", fetchImpl: async () => new Response(new Uint8Array([1, 2, 3, 4])) });
+    const a = await as1.loadBytes("a.bin");
+    a[0] = 99;
+    const b = await as1.loadBytes("a.bin");
+    assert.deepEqual([...b], [1, 2, 3, 4], "S8-93: caller mutation must not affect cached bytes");
+    // Detach b.buffer via structuredClone transfer
+    structuredClone(b.buffer, { transfer: [b.buffer] });
+    assert.equal(b.byteLength, 0);
+    const c = await as1.loadBytes("a.bin");
+    assert.deepEqual([...c], [1, 2, 3, 4], "S8-93: detaching caller buffer must not detach cached bytes");
+
+    // S8-94: cache key includes baseUrl
+    const v1 = new BloodyWebAssets({ baseUrl: "/v1", dbName: "s94", fetchImpl: async () => new Response(new Uint8Array([1])) });
+    const v2 = new BloodyWebAssets({ baseUrl: "/v2", dbName: "s94", fetchImpl: async () => new Response(new Uint8Array([2])) });
+    assert.deepEqual([...(await v1.loadBytes("level.bin"))], [1]);
+    assert.deepEqual([...(await v2.loadBytes("level.bin"))], [2], "S8-94: /v2 must not return /v1 cached bytes");
+
+    // S8-95: aborted IndexedDB transaction during putCached still resolves loadBytes
+    abortPut = true;
+    const asAbort = new BloodyWebAssets({ dbName: "s95", fetchImpl: async () => new Response(new Uint8Array([7, 8])) });
+    const res = await asAbort.loadBytes("x.bin");
+    assert.deepEqual([...res], [7, 8], "S8-95: loadBytes must resolve even when IDB put aborts");
+  } finally {
+    globalThis.indexedDB = prevIdb;
   }
 });
 

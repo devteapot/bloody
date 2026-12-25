@@ -3,6 +3,36 @@ const BTN_RMB = 2;
 const BTN_MMB = 4;
 const BTN_X1 = 8;
 const BTN_X2 = 16;
+const ALL_MOUSE_BUTTONS = BTN_LMB | BTN_RMB | BTN_MMB | BTN_X1 | BTN_X2;
+const MOUSE_BUTTON_BITS = Object.freeze([BTN_LMB, BTN_RMB, BTN_MMB, BTN_X1, BTN_X2]);
+
+function utf8FloorBoundary(bytes, maxLen) {
+  let n = Math.min(bytes.length, maxLen);
+  if (n <= 0) return 0;
+  let i = n;
+  while (i > 0 && (bytes[i - 1] & 0xC0) === 0x80) i--;
+  if (i === 0) return 0;
+  const leadIdx = i - 1;
+  const lead = bytes[leadIdx];
+  let expected;
+  if ((lead & 0x80) === 0x00) expected = 1;
+  else if ((lead & 0xE0) === 0xC0) expected = 2;
+  else if ((lead & 0xF0) === 0xE0) expected = 3;
+  else if ((lead & 0xF8) === 0xF0) expected = 4;
+  else return leadIdx;
+  if (n - leadIdx < expected) return leadIdx;
+  if (n - leadIdx > expected) return leadIdx + expected;
+  return n;
+}
+
+function safeGetGamepads() {
+  if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return null;
+  try {
+    return navigator.getGamepads() || [];
+  } catch (_) {
+    return null;
+  }
+}
 
 const PAD_SOUTH = 1 << 0;
 const PAD_EAST = 1 << 1;
@@ -88,11 +118,13 @@ export function attachWebInput(canvas, handlers = {}) {
   const controlSelector = `${keyOwnerSelector}, ${BUTTON_SELECTOR}`;
   const keysDown = new Set();
   const hidU32 = new Uint32Array(8);
+  const hidPressedLatch = new Uint32Array(8);
   let pointerX = 0;
   let pointerY = 0;
   let mouseDx = 0;
   let mouseDy = 0;
   let pointerButtons = 0;
+  let pointerPressedLatch = 0;
   let wheelDelta = 0;
   let wheelXDelta = 0;
   let gamepadsSeen = false;
@@ -119,7 +151,7 @@ export function attachWebInput(canvas, handlers = {}) {
   function updateTwoFingerGestures() {
     const live = [];
     for (const t of activeTouches.values()) {
-      if (t.phase === 0 || t.phase === 1) live.push(t);
+      if (t.alive) live.push(t);
     }
     if (live.length >= 2) {
       const dx = live[1].x - live[0].x;
@@ -158,8 +190,34 @@ export function attachWebInput(canvas, handlers = {}) {
     if (hid <= 0 || hid >= 256) return;
     const idx = hid >>> 5;
     const bit = 1 << (hid & 31);
-    if (down) hidU32[idx] = (hidU32[idx] | bit) >>> 0;
-    else hidU32[idx] = (hidU32[idx] & ~bit) >>> 0;
+    if (down) {
+      hidU32[idx] = (hidU32[idx] | bit) >>> 0;
+      hidPressedLatch[idx] = (hidPressedLatch[idx] | bit) >>> 0;
+    } else {
+      hidU32[idx] = (hidU32[idx] & ~bit) >>> 0;
+    }
+  }
+
+  function updatePointerButtons(x, y, nextButtons) {
+    const next = nextButtons & ALL_MOUSE_BUTTONS;
+    const pressed = next & ~pointerButtons;
+    const released = pointerButtons & ~next;
+    pointerButtons = next;
+    if (pressed) {
+      pointerPressedLatch |= pressed;
+      if (handlers.onPointerDown) {
+        for (let i = 0; i < MOUSE_BUTTON_BITS.length; i++) {
+          const bit = MOUSE_BUTTON_BITS[i];
+          if (pressed & bit) handlers.onPointerDown(x, y, bit);
+        }
+      }
+    }
+    if (released && handlers.onPointerUp) {
+      for (let i = 0; i < MOUSE_BUTTON_BITS.length; i++) {
+        const bit = MOUSE_BUTTON_BITS[i];
+        if (released & bit) handlers.onPointerUp(x, y, bit);
+      }
+    }
   }
 
   function releaseAllInputs() {
@@ -170,11 +228,17 @@ export function attachWebInput(canvas, handlers = {}) {
       }
     }
     hidU32.fill(0);
+    hidPressedLatch.fill(0);
     pointerButtons = 0;
+    pointerPressedLatch = 0;
     mouseDx = 0;
     mouseDy = 0;
     for (const t of activeTouches.values()) {
-      t.phase = 3;
+      if (t.alive) {
+        t.alive = false;
+        t.phase = 3;
+        t.queue.push({ x: t.x, y: t.y, phase: 3 });
+      }
     }
     hadTwoFingers = false;
     imeActive = false;
@@ -239,7 +303,8 @@ export function attachWebInput(canvas, handlers = {}) {
   }
 
   function onPointerMove(e) {
-    if (!pointerLocked && pointerButtons === 0 && isDomPointer(e)) return;
+    const dom = isDomPointer(e);
+    if (!pointerLocked && pointerButtons === 0 && dom) return;
     if (pointerLocked) {
       mouseDx += e.movementX || 0;
       mouseDy += e.movementY || 0;
@@ -255,6 +320,10 @@ export function attachWebInput(canvas, handlers = {}) {
       pointerX = x;
       pointerY = y;
     }
+    // Chorded mouse buttons arrive as pointermove with updated e.buttons.
+    if (typeof e.buttons === "number") {
+      updatePointerButtons(pointerX, pointerY, e.buttons);
+    }
     if (handlers.onPointerMove) handlers.onPointerMove(pointerX, pointerY, mouseDx, mouseDy);
   }
 
@@ -264,8 +333,8 @@ export function attachWebInput(canvas, handlers = {}) {
     pointerX = x;
     pointerY = y;
     const bit = mouseButtonBit(e.button);
-    pointerButtons |= bit;
-    if (handlers.onPointerDown) handlers.onPointerDown(x, y, bit);
+    const next = typeof e.buttons === "number" ? (e.buttons | bit) : (pointerButtons | bit);
+    updatePointerButtons(x, y, next);
     if (!pointerLocked && typeof canvas.setPointerCapture === "function") {
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
     }
@@ -273,12 +342,24 @@ export function attachWebInput(canvas, handlers = {}) {
 
   function onPointerUp(e) {
     const bit = mouseButtonBit(e.button);
-    if ((pointerButtons & bit) === 0 && isDomPointer(e)) return;
+    const hasButtons = typeof e.buttons === "number";
+    const next = hasButtons ? (e.buttons & ~bit) : (pointerButtons & ~bit);
+    if ((pointerButtons & bit) === 0 && (!hasButtons || (pointerButtons & ALL_MOUSE_BUTTONS) === (next & ALL_MOUSE_BUTTONS)) && isDomPointer(e)) {
+      return;
+    }
     const { x, y } = toCanvasCoords(e);
     pointerX = x;
     pointerY = y;
-    pointerButtons &= ~bit;
-    if (handlers.onPointerUp) handlers.onPointerUp(x, y, bit);
+    updatePointerButtons(x, y, next);
+  }
+
+  function onPointerCancel(e) {
+    if (pointerButtons === 0 && isDomPointer(e)) return;
+    const { x, y } = toCanvasCoords(e);
+    pointerX = x;
+    pointerY = y;
+    pointerPressedLatch = 0;
+    updatePointerButtons(x, y, 0);
   }
 
   function onWheel(e) {
@@ -302,13 +383,35 @@ export function attachWebInput(canvas, handlers = {}) {
     for (let i = 0; i < list.length; i++) {
       const t = list[i];
       const id = (t.identifier >>> 0) + 1;
-      if (!activeTouches.has(id) && activeTouches.size >= 10) continue;
+      let rec = activeTouches.get(id);
+      if (!rec && activeTouches.size >= 10) continue;
       const x = t.clientX - rect.left;
       const y = t.clientY - rect.top;
-      activeTouches.set(id, { id, x, y, phase });
+      if (!rec) {
+        rec = { id, x, y, phase, alive: phase < 2, queue: [] };
+        activeTouches.set(id, rec);
+      } else {
+        rec.x = x;
+        rec.y = y;
+        rec.phase = phase;
+        rec.alive = phase < 2;
+      }
+      const q = rec.queue;
+      if (phase === 1 && q.length > 0 && q[q.length - 1].phase === 1) {
+        q[q.length - 1].x = x;
+        q[q.length - 1].y = y;
+      } else {
+        q.push({ x, y, phase });
+      }
     }
     updateTwoFingerGestures();
-    if (handlers.onTouch) handlers.onTouch(Array.from(activeTouches.values()), phase, e);
+    if (handlers.onTouch) {
+      handlers.onTouch(
+        Array.from(activeTouches.values(), (t) => ({ id: t.id, x: t.x, y: t.y, phase: t.phase })),
+        phase,
+        e,
+      );
+    }
   }
 
   function onTouchStart(e) { ingestTouchEvent(e, 0); }
@@ -360,6 +463,7 @@ export function attachWebInput(canvas, handlers = {}) {
   canvas.addEventListener("pointermove", onPointerMove);
   canvas.addEventListener("pointerdown", onPointerDown);
   canvas.addEventListener("pointerup", onPointerUp);
+  canvas.addEventListener("pointercancel", onPointerCancel);
   canvas.addEventListener("wheel", onWheel, { passive: false });
   canvas.addEventListener("contextmenu", onContextMenu);
   canvas.addEventListener("touchstart", onTouchStart, { passive: false });
@@ -416,9 +520,19 @@ export function attachWebInput(canvas, handlers = {}) {
       return { x: pointerX, y: pointerY, dx, dy, buttons: pointerButtons, wheel, wheelX };
     },
     getTouches() {
-      const list = Array.from(activeTouches.values()).map((t) => ({ ...t }));
-      for (const [id, t] of activeTouches.entries()) {
-        if (t.phase >= 2) activeTouches.delete(id);
+      const list = [];
+      for (const [id, rec] of activeTouches.entries()) {
+        if (rec.queue.length > 0) {
+          const ev = rec.queue.shift();
+          list.push({ id, x: ev.x, y: ev.y, phase: ev.phase });
+          if (rec.queue.length === 0 && !rec.alive) {
+            activeTouches.delete(id);
+          }
+        } else if (rec.alive) {
+          list.push({ id, x: rec.x, y: rec.y, phase: 1 });
+        } else {
+          activeTouches.delete(id);
+        }
       }
       return list;
     },
@@ -450,8 +564,8 @@ export function attachWebInput(canvas, handlers = {}) {
      * Poll gamepads. Returns null when no gamepads have ever been seen (zero cost).
      */
     pollGamepads() {
-      if (typeof navigator === "undefined" || typeof navigator.getGamepads !== "function") return null;
-      const pads = navigator.getGamepads();
+      const pads = safeGetGamepads();
+      if (!pads) return null;
       if (!gamepadsSeen) {
         let any = false;
         for (let i = 0; i < pads.length; i++) {
@@ -473,11 +587,16 @@ export function attachWebInput(canvas, handlers = {}) {
     syncToWasm(exp) {
       if (!exp) return;
       if (typeof exp.bloody_wasm_hid_set_u32 === "function") {
-        for (let i = 0; i < 8; i++) exp.bloody_wasm_hid_set_u32(i, hidU32[i]);
+        for (let i = 0; i < 8; i++) {
+          exp.bloody_wasm_hid_set_u32(i, (hidU32[i] | hidPressedLatch[i]) >>> 0);
+        }
       }
+      hidPressedLatch.fill(0);
       const ptr = this.getPointer();
+      const buttonsForFrame = (ptr.buttons | pointerPressedLatch) >>> 0;
+      pointerPressedLatch = 0;
       if (typeof exp.bloody_wasm_pointer_set === "function") {
-        exp.bloody_wasm_pointer_set(ptr.x, ptr.y, ptr.buttons, ptr.wheel);
+        exp.bloody_wasm_pointer_set(ptr.x, ptr.y, buttonsForFrame, ptr.wheel);
       }
       if (typeof exp.bloody_wasm_pointer_add_delta === "function" && (ptr.dx !== 0 || ptr.dy !== 0)) {
         exp.bloody_wasm_pointer_add_delta(ptr.dx, ptr.dy);
@@ -502,8 +621,8 @@ export function attachWebInput(canvas, handlers = {}) {
       }
       if (ime.active && typeof exp.bloody_wasm_ime_set_preedit_len === "function") {
         const bytes = encodeUtf8(ime.preedit);
-        const cap = typeof exp.bloody_wasm_ime_preedit_cap === "function" ? (exp.bloody_wasm_ime_preedit_cap() >>> 0) : 256;
-        const n = Math.min(bytes.length, cap);
+        const cap = typeof exp.bloody_wasm_ime_preedit_cap === "function" ? (exp.bloody_wasm_ime_preedit_cap() >>> 0) : 4096;
+        const n = utf8FloorBoundary(bytes, cap);
         if (exp.memory && typeof exp.bloody_wasm_ime_preedit_ptr === "function") {
           const prePtr = exp.bloody_wasm_ime_preedit_ptr() >>> 0;
           new Uint8Array(exp.memory.buffer, prePtr, n).set(bytes.subarray(0, n));
@@ -520,8 +639,8 @@ export function attachWebInput(canvas, handlers = {}) {
           }
         }
       }
-      if (typeof navigator !== "undefined" && typeof navigator.getGamepads === "function") {
-        const pads = navigator.getGamepads();
+      const pads = safeGetGamepads();
+      if (pads) {
         const setPad = exp.set_gamepad || exp.bloody_wasm_pad_set;
         const popMs = exp.pop_rumble_ms || exp.bloody_wasm_rumble_pop_ms;
         const getLow = exp.rumble_low || exp.bloody_wasm_rumble_low;
@@ -563,6 +682,7 @@ export function attachWebInput(canvas, handlers = {}) {
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerdown", onPointerDown);
       canvas.removeEventListener("pointerup", onPointerUp);
+      canvas.removeEventListener("pointercancel", onPointerCancel);
       canvas.removeEventListener("wheel", onWheel);
       canvas.removeEventListener("contextmenu", onContextMenu);
       canvas.removeEventListener("touchstart", onTouchStart);

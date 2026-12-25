@@ -22,7 +22,7 @@ export class BloodyWebAssets {
       this._dbPromise = Promise.resolve(null);
       return this._dbPromise;
     }
-    this._dbPromise = new Promise((resolve) => {
+    const opening = new Promise((resolve) => {
       try {
         const req = indexedDB.open(this.dbName, 1);
         req.onupgradeneeded = () => {
@@ -31,38 +31,55 @@ export class BloodyWebAssets {
             db.createObjectStore(STORE_NAME);
           }
         };
-        req.onsuccess = () => resolve(req.result);
+        req.onsuccess = () => {
+          const db = req.result;
+          const forget = () => { if (this._dbPromise === opening) this._dbPromise = null; };
+          db.onclose = forget;
+          db.onversionchange = () => { forget(); db.close(); };
+          resolve(db);
+        };
         req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
       } catch (_) {
         resolve(null);
       }
     });
-    return this._dbPromise;
+    this._dbPromise = opening;
+    return opening;
   }
 
   async getCached(key) {
     const mem = this._memCache.get(key);
-    if (mem) return mem;
+    if (mem) return mem.slice();
     const db = await this._openDb();
     if (!db) return null;
     return new Promise((resolve) => {
       try {
         const tx = db.transaction(STORE_NAME, "readonly");
         const req = tx.objectStore(STORE_NAME).get(key);
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          resolve(val);
+        };
         req.onsuccess = () => {
           const val = req.result;
           if (val instanceof Uint8Array) {
-            this._memCache.set(key, val);
-            resolve(val);
+            const stored = val.slice();
+            this._memCache.set(key, stored);
+            finish(stored.slice());
           } else if (val instanceof ArrayBuffer) {
-            const u8 = new Uint8Array(val);
-            this._memCache.set(key, u8);
-            resolve(u8);
+            const stored = new Uint8Array(val).slice();
+            this._memCache.set(key, stored);
+            finish(stored.slice());
           } else {
-            resolve(null);
+            finish(null);
           }
         };
-        req.onerror = () => resolve(null);
+        req.onerror = () => finish(null);
+        tx.onerror = () => finish(null);
+        tx.onabort = () => finish(null);
       } catch (_) {
         resolve(null);
       }
@@ -70,7 +87,7 @@ export class BloodyWebAssets {
   }
 
   async putCached(key, bytes) {
-    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const u8 = (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)).slice();
     this._memCache.set(key, u8);
     const db = await this._openDb();
     if (!db) return;
@@ -78,8 +95,15 @@ export class BloodyWebAssets {
       try {
         const tx = db.transaction(STORE_NAME, "readwrite");
         tx.objectStore(STORE_NAME).put(u8, key);
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
       } catch (_) {
         resolve();
       }
@@ -94,8 +118,15 @@ export class BloodyWebAssets {
       try {
         const tx = db.transaction(STORE_NAME, "readwrite");
         tx.objectStore(STORE_NAME).clear();
-        tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        tx.oncomplete = finish;
+        tx.onerror = finish;
+        tx.onabort = finish;
       } catch (_) {
         resolve();
       }
@@ -103,21 +134,21 @@ export class BloodyWebAssets {
   }
 
   async loadBytes(assetPath, { useCache = true } = {}) {
+    const url = this._resolveUrl(assetPath);
     if (useCache) {
-      const cached = await this.getCached(assetPath);
+      const cached = await this.getCached(url);
       if (cached) return cached;
     }
     if (!this._fetch) {
       throw new Error(`BloodyWebAssets: fetch is unavailable for "${assetPath}"`);
     }
-    const url = this._resolveUrl(assetPath);
     const resp = await this._fetch(url);
     if (!resp.ok) {
       throw new Error(`BloodyWebAssets: HTTP ${resp.status} fetching "${url}"`);
     }
     const u8 = new Uint8Array(await resp.arrayBuffer());
     if (useCache) {
-      await this.putCached(assetPath, u8);
+      await this.putCached(url, u8);
     }
     return u8;
   }

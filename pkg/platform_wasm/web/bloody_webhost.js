@@ -226,15 +226,23 @@ export class BloodyWebHost {
     try {
       this.input.syncToWasm(exports);
       if (audio) {
-        for (const voiceId of audio.drainEndedVoices()) {
-          if (typeof exports.audio_mark_voice_ended === "function") exports.audio_mark_voice_ended(voiceId);
+        try {
+          for (const voiceId of audio.drainEndedVoices()) {
+            if (typeof exports.audio_mark_voice_ended === "function") exports.audio_mark_voice_ended(voiceId);
+          }
+        } catch (err) {
+          this._report(err, "audio");
         }
       }
       if (options.step) options.step(dtSec, this);
       else exports.step_frame(dtSec);
       if (this.destroyed) return;
       if (audio && typeof exports.audio_event_ptr === "function") {
-        audio.drainEvents(exports.memory, exports.audio_event_ptr() >>> 0, exports.audio_event_len() >>> 0);
+        try {
+          audio.drainEvents(exports.memory, exports.audio_event_ptr() >>> 0, exports.audio_event_len() >>> 0);
+        } catch (err) {
+          this._report(err, "audio");
+        }
       }
       if (options.onFrame) options.onFrame(this, dtSec, nowMs);
     } catch (err) {

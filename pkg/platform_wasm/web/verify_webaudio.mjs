@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
 import { AUDIO_OP, BloodyWebAudio, CLIP_READINESS, MAX_POLYPHONY } from "./bloody_webaudio.js";
 
-const param = () => ({
-  value: 0,
-  setValueAtTime(v) { this.value = v; },
-  setTargetAtTime(v) { this.value = v; },
-  linearRampToValueAtTime() {},
-  cancelScheduledValues() {},
-});
+const checkFinite = (v, name) => {
+  if (!Number.isFinite(v)) throw new TypeError(`non-finite ${name}: ${v}`);
+};
+
+const param = () => {
+  let val = 0;
+  return {
+    get value() { return val; },
+    set value(v) { checkFinite(v, "AudioParam.value"); val = v; },
+    ramps: [],
+    setValueAtTime(v, t) { checkFinite(v, "value"); checkFinite(t, "time"); val = v; this.ramps.push(["set", v, t]); },
+    setTargetAtTime(v, t, tc) { checkFinite(v, "value"); checkFinite(t, "time"); checkFinite(tc, "tc"); val = v; this.ramps.push(["target", v, t, tc]); },
+    linearRampToValueAtTime(v, t) { checkFinite(v, "value"); checkFinite(t, "time"); val = v; this.ramps.push(["linear", v, t]); },
+    cancelScheduledValues(t) { checkFinite(t, "time"); this.ramps.push(["cancel", t]); },
+  };
+};
 
 class MockAudioContext {
   constructor() {
@@ -24,16 +33,39 @@ class MockAudioContext {
   _source(extra) {
     return this._node({
       starts: [],
+      stops: [],
       stopped: false,
       onended: null,
-      start(...args) { this.starts.push(args); },
-      stop() { this.stopped = true; },
+      start(...args) {
+        for (const a of args) checkFinite(a, "start arg");
+        this.starts.push(args);
+      },
+      stop(...args) {
+        for (const a of args) checkFinite(a, "stop arg");
+        this.stops.push(args);
+        this.stopped = true;
+      },
       ...extra,
     });
   }
   async resume() { this.state = "running"; }
+  async suspend() { this.state = "suspended"; }
   createGain() { return this._node(); }
   createStereoPanner() { return this._node(); }
+  createBiquadFilter() { return this._node({ type: "lowpass", frequency: param() }); }
+  createDelay(maxDelay = 1.0) {
+    const delayTime = param();
+    const origSet = Object.getOwnPropertyDescriptor(delayTime, "value").set;
+    Object.defineProperty(delayTime, "value", {
+      get: Object.getOwnPropertyDescriptor(delayTime, "value").get,
+      set(v) {
+        checkFinite(v, "delayTime");
+        if (v < 0 || v > maxDelay) throw new RangeError(`delayTime ${v} out of range`);
+        origSet.call(this, v);
+      },
+    });
+    return this._node({ delayTime });
+  }
   createDynamicsCompressor() {
     return this._node({ threshold: param(), knee: param(), ratio: param(), attack: param(), release: param() });
   }
@@ -43,11 +75,14 @@ class MockAudioContext {
     return s;
   }
   createOscillator() {
-    const o = this._source({ frequency: param() });
+    const o = this._source({ frequency: param(), type: "sine" });
     this.oscillators.push(o);
     return o;
   }
   createBuffer(channels, length, sampleRate) {
+    if (channels < 1 || channels > 32) throw new Error("NotSupportedError: invalid channels");
+    if (length <= 0) throw new Error("NotSupportedError: invalid length");
+    if (sampleRate < 3000 || sampleRate > 768000) throw new Error("NotSupportedError: invalid sampleRate");
     const data = Array.from({ length: channels }, () => new Float32Array(length));
     return { duration: length / sampleRate, sampleRate, getChannelData: (c) => data[c] };
   }
@@ -219,6 +254,152 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.deepEqual(own, [[8, LOADING], [8, LOADING], [8, READY]]);
 }
 
+// Regression tests for S8-79..S8-86
+// S8-79: non-finite values in tones, clips, master, bus gain, and bus FX never throw or drop subsequent events
+{
+  const audio = await newAudio();
+  send(audio,
+    [AUDIO_OP.PLAY_TONE, u(0), f(NaN), f(NaN), f(NaN), f(NaN), u(0), u(10), u(0)],
+    [AUDIO_OP.PLAY_TONE, u(0), f(Infinity), f(Infinity), f(0), f(-1), u(0), u(11), u(0)],
+    playClip(12, 1, { pitch: NaN }),
+    [AUDIO_OP.SET_MASTER, f(NaN)],
+    [AUDIO_OP.SET_BUS_GAIN, u(0), f(NaN)],
+    [AUDIO_OP.SET_BUS_FX, u(0), u(1), f(NaN), f(NaN), f(NaN)],
+    [AUDIO_OP.SET_BUS_FX, u(0), u(2), f(1e9), f(NaN), f(Infinity)],
+    playTone(13),
+  );
+  assert.equal(audio.voices.has(13), true, "S8-79: valid event after NaN/Inf events must execute");
+}
+
+// S8-80: invalid DEFINE_CLIP marks clip FAILED and continues; invalid PUSH_STREAM_PCM continues
+{
+  const audio = await newAudio();
+  const reports = [];
+  audio.setClipReadinessCallback((id, st) => reports.push([id, st]));
+  send(audio,
+    [AUDIO_OP.DEFINE_CLIP, u(10), u(48000), u(1)], // 0 samples
+    [AUDIO_OP.DEFINE_CLIP, u(11), u(0), u(1), f(0.5)], // rate 0
+    [AUDIO_OP.DEFINE_CLIP, u(12), u(1000), u(1), f(0.5)], // rate 1000
+    [AUDIO_OP.DEFINE_CLIP, u(13), u(48000), u(33), ...Array.from({ length: 33 }, () => f(0.5))], // 33 channels
+    [AUDIO_OP.PUSH_STREAM_PCM, u(1), u(1000), u(1), f(0.1), f(0.2)], // invalid stream rate
+    playTone(20),
+  );
+  assert.deepEqual(reports, [
+    [10, CLIP_READINESS.FAILED],
+    [11, CLIP_READINESS.FAILED],
+    [12, CLIP_READINESS.FAILED],
+    [13, CLIP_READINESS.FAILED],
+  ], "S8-80: invalid clips must report FAILED");
+  assert.equal(audio.voices.has(20), true, "S8-80: event ring must continue after invalid clip/stream");
+}
+
+// S8-81: mute/unmute preserves requested master gain (both before and during mute)
+{
+  const audio = await newAudio();
+  send(audio, [AUDIO_OP.SET_MASTER, f(0.2)]);
+  assert.ok(Math.abs(audio.masterGain.gain.value - 0.2) < 1e-5);
+  audio.setMuted(true);
+  assert.equal(audio.masterGain.gain.value, 0);
+  audio.setMuted(false);
+  assert.ok(Math.abs(audio.masterGain.gain.value - 0.2) < 1e-5, "S8-81: unmute must restore master gain");
+
+  audio.setMuted(true);
+  send(audio, [AUDIO_OP.SET_MASTER, f(0.35)]);
+  assert.equal(audio.masterGain.gain.value, 0);
+  audio.setMuted(false);
+  assert.ok(Math.abs(audio.masterGain.gain.value - 0.35) < 1e-5, "S8-81: SET_MASTER while muted must apply on unmute");
+}
+
+// S8-82: tab hidden while muted then shown then unmuted must resume suspended context
+{
+  const prevDoc = globalThis.document;
+  const listeners = new Map();
+  globalThis.document = {
+    hidden: false,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+  };
+  try {
+    const audio = await newAudio();
+    audio.setMuted(true);
+    globalThis.document.hidden = true;
+    listeners.get("visibilitychange")();
+    assert.equal(audio.ctx.state, "suspended");
+    globalThis.document.hidden = false;
+    listeners.get("visibilitychange")();
+    assert.equal(audio.ctx.state, "suspended", "stays suspended while still muted");
+    audio.setMuted(false);
+    await Promise.resolve();
+    assert.equal(audio.ctx.state, "running", "S8-82: setMuted(false) must resume suspended AudioContext");
+  } finally {
+    globalThis.document = prevDoc;
+  }
+}
+
+// S8-83: tone pause stops oscillator, blocks fade while paused, and reschedules remaining duration + release ramp on resume
+{
+  const audio = await newAudio();
+  send(audio, [AUDIO_OP.PLAY_TONE, u(0), f(440), f(0.5), f(0), f(0.3), u(0), u(30), u(0)]);
+  const osc1 = audio.ctx.oscillators.at(-1);
+  audio.ctx.currentTime = 0.05;
+  send(audio, voiceOp(AUDIO_OP.PAUSE_VOICE, 30));
+  assert.equal(osc1.stopped, true, "S8-83: pause must stop tone oscillator");
+  assert.equal(osc1.onended, null, "S8-83: paused tone must not fire ended while paused");
+  const gainNode = audio.voices.get(30).gainNode;
+  const rampCountBeforeFade = gainNode.gain.ramps.length;
+  send(audio, [AUDIO_OP.FADE_VOICE, u(30), f(1.0), u(20)]);
+  assert.equal(gainNode.gain.ramps.length, rampCountBeforeFade, "S8-83: fade while paused must not ramp live gain");
+  assert.deepEqual(audio.drainEndedVoices(), []);
+  assert.equal(audio.voices.has(30), true);
+
+  audio.ctx.currentTime = 0.6;
+  send(audio, voiceOp(AUDIO_OP.RESUME_VOICE, 30));
+  const osc2 = audio.ctx.oscillators.at(-1);
+  assert.notEqual(osc2, osc1, "S8-83: resume must create a new oscillator");
+  // Remaining duration is 0.3 - 0.05 = 0.25s, so stop is scheduled at 0.6 + 0.25 + 0.05 = 0.90s
+  assert.ok(Math.abs(osc2.stops[0][0] - 0.9) < 1e-4, `S8-83: expected stop at 0.90, got ${osc2.stops[0][0]}`);
+  const lastRamp = gainNode.gain.ramps.at(-1);
+  assert.equal(lastRamp[0], "linear");
+  assert.equal(lastRamp[1], 0);
+  assert.ok(Math.abs(lastRamp[2] - 0.85) < 1e-4, `S8-83: release ramp must end at 0.85, got ${lastRamp[2]}`);
+}
+
+// S8-84: streams pushed while suspended do not accumulate AudioBufferSourceNodes
+{
+  const audio = await newAudio();
+  await audio.ctx.suspend();
+  for (let k = 0; k < 50; k++) {
+    send(audio, [AUDIO_OP.PUSH_STREAM_PCM, u(1), u(48000), u(1), f(0.1), f(0.2), f(0.3), f(0.4)]);
+  }
+  assert.equal(audio.streams.get(1).sources.size, 0, "S8-84: suspended context must not accumulate stream sources");
+}
+
+// S8-85: waveform table order matches native ban_osc (triangle, sine, sawtooth, square)
+{
+  const audio = await newAudio();
+  for (let i = 0; i < 4; i++) {
+    send(audio, [AUDIO_OP.PLAY_TONE, u(i), f(440), f(0.5), f(0), f(0.5), u(0), u(40 + i), u(0)]);
+  }
+  assert.deepEqual(
+    [0, 1, 2, 3].map((i) => audio.voices.get(40 + i).osc.type),
+    ["triangle", "sine", "sawtooth", "square"],
+    "S8-85: tone waveform order must match native",
+  );
+}
+
+// S8-86: UNLOAD_CLIP stops any bus track backed by that clip
+{
+  const audio = await newAudio();
+  send(audio,
+    [AUDIO_OP.DEFINE_CLIP, u(7), u(48000), u(1), f(0.5), f(0.5)],
+    [AUDIO_OP.SET_TRACK, u(0), u(7), f(1.0)],
+  );
+  assert.equal(audio.busTracks.has(0), true);
+  const trackSrc = audio.ctx.sources.at(-1);
+  send(audio, [AUDIO_OP.UNLOAD_CLIP, u(7)]);
+  assert.equal(audio.busTracks.has(0), false, "S8-86: UNLOAD_CLIP must clear bus track using unloaded clip");
+  assert.equal(trackSrc.stopped, true, "S8-86: UNLOAD_CLIP must stop bus track source");
+}
+
 {
   globalThis.window = {};
   const audio = new BloodyWebAudio();
@@ -227,4 +408,4 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   await audio.unlock();
 }
 
-console.log("ok: bloody_webaudio.js sub-regions, ended voices, and clip readiness");
+console.log("ok: bloody_webaudio.js sub-regions, ended voices, clip readiness, and S8-79..S8-86 regressions");

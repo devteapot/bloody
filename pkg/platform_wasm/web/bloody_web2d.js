@@ -591,9 +591,17 @@ function createWebGL2Backend(canvas, textureMap) {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       }
       activeRtTex = null;
+      if (scissorEnabled) {
+        gl.disable(gl.SCISSOR_TEST);
+        scissorEnabled = false;
+      }
+      gl.viewport(0, 0, canvas.width, canvas.height);
       gl.useProgram(prog);
       gl.uniform1f(uFlipYLoc, 1.0);
+      curBlend = -1;
       curTex = -1;
+      applyBlend(BLEND_ALPHA);
+      applyTexture(0);
     },
     beginFrame(clearR, clearG, clearB, clearA) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -736,8 +744,15 @@ async function createWebGPUBackend(canvas, textureMap) {
 
   let vbufCapacity = 512 * 1024;
   let vbuf = device.createBuffer({ size: vbufCapacity, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  let vbufCursor = 0;
+  let curVbuf = vbuf;
+  let curVbOffset = 0;
+  const retiredVbufs = [];
 
-  const clearValue = { r: 0, g: 0, b: 0, a: 1 };
+  const mainClearValue = { r: 0, g: 0, b: 0, a: 1 };
+  const rtClearValue = { r: 0, g: 0, b: 0, a: 1 };
+  let mainLoadOp = "clear";
+  let mainDirty = false;
   let drawCap = 256;
   let drawBlend = new Uint8Array(drawCap);
   let drawTex = new Uint32Array(drawCap);
@@ -745,6 +760,8 @@ async function createWebGPUBackend(canvas, textureMap) {
   let drawCount = new Uint32Array(drawCap);
   let drawHasScissor = new Uint8Array(drawCap);
   let drawScissor = new Uint32Array(drawCap * 4);
+  let drawVbuf = new Array(drawCap);
+  let drawVbOffset = new Uint32Array(drawCap);
   let numDraws = 0;
 
   let curBlend = BLEND_ALPHA;
@@ -760,27 +777,49 @@ async function createWebGPUBackend(canvas, textureMap) {
     drawFirst = grow(drawFirst, Uint32Array);
     drawCount = grow(drawCount, Uint32Array);
     drawHasScissor = grow(drawHasScissor, Uint8Array);
+    drawVbOffset = grow(drawVbOffset, Uint32Array);
+    const nv = new Array(next);
+    for (let i = 0; i < drawCap; i++) nv[i] = drawVbuf[i];
+    drawVbuf = nv;
     const ns = new Uint32Array(next * 4);
     ns.set(drawScissor);
     drawScissor = ns;
     drawCap = next;
   }
 
+  function flushRetiredVbufs() {
+    while (retiredVbufs.length > 0) {
+      retiredVbufs.shift().destroy();
+    }
+  }
+
   let activeRtView = null;
-  function flushPass(targetView) {
+  let activeRtW = 0;
+  let activeRtH = 0;
+  function flushPass(targetView, loadOp, clearValue, targetW, targetH) {
     const enc = device.createCommandEncoder();
     const pass = enc.beginRenderPass({
       colorAttachments: [{
         view: targetView,
-        loadOp: "clear",
+        loadOp,
         storeOp: "store",
         clearValue,
       }],
     });
-    pass.setVertexBuffer(0, vbuf);
     let lastPipe = null;
     let lastTex = -1;
+    let lastVbuf = null;
+    let lastVbOff = -1;
+    let scissorApplied = false;
     for (let i = 0; i < numDraws; i++) {
+      const vb = drawVbuf[i] || vbuf;
+      const vbOff = drawVbOffset[i];
+      if (vb !== lastVbuf || vbOff !== lastVbOff) {
+        if (vbOff > 0) pass.setVertexBuffer(0, vb, vbOff);
+        else pass.setVertexBuffer(0, vb);
+        lastVbuf = vb;
+        lastVbOff = vbOff;
+      }
       const t = drawTex[i];
       const b = drawBlend[i];
       const pipe = b === BLEND_PREMULTIPLIED && rtIds.has(t) ? pipePremultipliedRt : pipelines[b];
@@ -794,7 +833,21 @@ async function createWebGPUBackend(canvas, textureMap) {
       }
       if (drawHasScissor[i]) {
         const so = i * 4;
-        pass.setScissorRect(drawScissor[so], drawScissor[so + 1], drawScissor[so + 2], drawScissor[so + 3]);
+        let sx = drawScissor[so];
+        let sy = drawScissor[so + 1];
+        let sw = drawScissor[so + 2];
+        let sh = drawScissor[so + 3];
+        if (targetW > 0 && targetH > 0) {
+          sx = Math.min(Math.max(0, sx), targetW);
+          sy = Math.min(Math.max(0, sy), targetH);
+          sw = Math.min(Math.max(0, sw), targetW - sx);
+          sh = Math.min(Math.max(0, sh), targetH - sy);
+        }
+        pass.setScissorRect(sx, sy, sw, sh);
+        scissorApplied = true;
+      } else if (scissorApplied && targetW > 0 && targetH > 0) {
+        pass.setScissorRect(0, 0, targetW, targetH);
+        scissorApplied = false;
       }
       pass.draw(drawCount[i], 1, drawFirst[i], 0);
     }
@@ -810,7 +863,19 @@ async function createWebGPUBackend(canvas, textureMap) {
       uploadTexture(id, source);
       rtIds.delete(id);
     },
+    beginExecuteFrame() {
+      vbufCursor = 0;
+    },
+    endExecuteFrame() {
+      flushRetiredVbufs();
+    },
     beginRenderTarget(id, w, h, r, g, b, a) {
+      if (mainDirty) {
+        const scTex = ctx.getCurrentTexture();
+        flushPass(scTex.createView(), mainLoadOp, mainClearValue, scTex.width || canvas.width, scTex.height || canvas.height);
+        mainLoadOp = "load";
+        mainDirty = false;
+      }
       rtIds.add(id);
       let tex = gpuTextures.get(id);
       if (!tex || tex.width !== w || tex.height !== h) {
@@ -830,7 +895,9 @@ async function createWebGPUBackend(canvas, textureMap) {
         }));
       }
       activeRtView = tex.createView();
-      clearValue.r = r; clearValue.g = g; clearValue.b = b; clearValue.a = a;
+      activeRtW = w;
+      activeRtH = h;
+      rtClearValue.r = r * a; rtClearValue.g = g * a; rtClearValue.b = b * a; rtClearValue.a = a;
       numDraws = 0;
       curBlend = BLEND_ALPHA;
       curTex = 0;
@@ -838,25 +905,46 @@ async function createWebGPUBackend(canvas, textureMap) {
     },
     endRenderTarget() {
       if (activeRtView) {
-        flushPass(activeRtView);
+        flushPass(activeRtView, "clear", rtClearValue, activeRtW, activeRtH);
         activeRtView = null;
+        activeRtW = 0;
+        activeRtH = 0;
+        curBlend = BLEND_ALPHA;
+        curTex = 0;
+        hasScissor = false;
       }
     },
     beginFrame(r, g, b, a) {
       activeRtView = null;
-      clearValue.r = r; clearValue.g = g; clearValue.b = b; clearValue.a = a;
+      activeRtW = 0;
+      activeRtH = 0;
+      mainClearValue.r = r; mainClearValue.g = g; mainClearValue.b = b; mainClearValue.a = a;
+      mainLoadOp = "clear";
+      mainDirty = true;
       numDraws = 0;
       curBlend = BLEND_ALPHA;
       curTex = 0;
       hasScissor = false;
     },
     writeVertices(bytes, byteLen) {
-      if (byteLen > vbufCapacity) {
-        vbuf.destroy();
-        vbufCapacity = Math.max(byteLen * 2, 512 * 1024);
+      if (byteLen <= 0) return;
+      const alignedLen = (byteLen + 3) & ~3;
+      if (vbufCursor + alignedLen > vbufCapacity) {
+        retiredVbufs.push(vbuf);
+        vbufCapacity = Math.max(alignedLen * 2, vbufCapacity * 2, 512 * 1024);
         vbuf = device.createBuffer({ size: vbufCapacity, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+        vbufCursor = 0;
       }
-      device.queue.writeBuffer(vbuf, 0, bytes.buffer, bytes.byteOffset, byteLen);
+      if ((byteLen & 3) === 0) {
+        device.queue.writeBuffer(vbuf, vbufCursor, bytes.buffer, bytes.byteOffset, byteLen);
+      } else {
+        const padded = new Uint8Array(alignedLen);
+        padded.set(bytes.subarray(0, byteLen));
+        device.queue.writeBuffer(vbuf, vbufCursor, padded);
+      }
+      curVbuf = vbuf;
+      curVbOffset = vbufCursor;
+      vbufCursor += alignedLen;
     },
     setBlend(mode) { curBlend = mode; },
     bindTexture(id) { curTex = id; },
@@ -871,6 +959,8 @@ async function createWebGPUBackend(canvas, textureMap) {
       drawTex[idx] = curTex;
       drawFirst[idx] = firstVert;
       drawCount[idx] = vertCount;
+      drawVbuf[idx] = curVbuf;
+      drawVbOffset[idx] = curVbOffset;
       drawHasScissor[idx] = hasScissor ? 1 : 0;
       if (hasScissor) {
         const so = idx * 4;
@@ -879,9 +969,15 @@ async function createWebGPUBackend(canvas, textureMap) {
         drawScissor[so + 2] = scW;
         drawScissor[so + 3] = scH;
       }
+      if (!activeRtView) mainDirty = true;
     },
     endFrame() {
-      flushPass(ctx.getCurrentTexture().createView());
+      if (!mainDirty) return;
+      const scTex = ctx.getCurrentTexture();
+      flushPass(scTex.createView(), mainLoadOp, mainClearValue, scTex.width || canvas.width, scTex.height || canvas.height);
+      mainLoadOp = "load";
+      mainDirty = false;
+      flushRetiredVbufs();
     },
   };
 }
@@ -924,6 +1020,8 @@ export async function createBloodyWeb2D(canvas, textureMap) {
       const dv = cachedDV;
       const u8 = cachedU8;
 
+      if (backend.beginExecuteFrame) backend.beginExecuteFrame();
+
       let off = ptr;
       const end = ptr + len;
       let verts = 0;
@@ -934,22 +1032,22 @@ export async function createBloodyWeb2D(canvas, textureMap) {
       let inMainFrame = false;
       let inRt = false;
 
-      while (off < end) {
+      while (off + 8 <= end) {
         const op = dv.getUint32(off, true);
         const plen = dv.getUint32(off + 4, true);
         off += 8;
+        if (off + plen > end) break;
         switch (op) {
           case OP_BEGIN_RT: {
             const rtId = dv.getUint32(off, true);
-            const rtW = dv.getUint32(off + 4, true);
-            const rtH = dv.getUint32(off + 8, true);
+            const rtW = Math.max(1, dv.getUint32(off + 4, true));
+            const rtH = Math.max(1, dv.getUint32(off + 8, true));
             const r = dv.getFloat32(off + 12, true);
             const g = dv.getFloat32(off + 16, true);
             const b = dv.getFloat32(off + 20, true);
             const a = dv.getFloat32(off + 24, true);
             backend.beginRenderTarget(rtId, rtW, rtH, r, g, b, a);
             inRt = true;
-            uploadedVerts = false;
             break;
           }
           case OP_END_RT: {
@@ -957,8 +1055,6 @@ export async function createBloodyWeb2D(canvas, textureMap) {
               backend.endRenderTarget();
               inRt = false;
             }
-            uploadedVerts = false;
-            pendingVertLen = 0;
             break;
           }
           case OP_CLEAR: {
@@ -971,10 +1067,14 @@ export async function createBloodyWeb2D(canvas, textureMap) {
             break;
           }
           case OP_WRITE_BUF: {
-            const byteLen = dv.getUint32(off + 8, true);
-            pendingVertOff = off + 12;
-            pendingVertLen = byteLen;
-            uploadedVerts = false;
+            if (plen >= 12) {
+              const byteLen = dv.getUint32(off + 8, true);
+              if (byteLen <= plen - 12) {
+                pendingVertOff = off + 12;
+                pendingVertLen = byteLen;
+                uploadedVerts = false;
+              }
+            }
             break;
           }
           case OP_SET_BLEND: {
@@ -1011,6 +1111,7 @@ export async function createBloodyWeb2D(canvas, textureMap) {
             }
             backend.draw(vertCount, firstVert);
             if (!inRt) {
+              inMainFrame = true;
               verts += vertCount;
               draws++;
             }
@@ -1039,6 +1140,7 @@ export async function createBloodyWeb2D(canvas, textureMap) {
             }
             backend.draw(idxCount, firstIdx);
             if (!inRt) {
+              inMainFrame = true;
               verts += idxCount;
               draws++;
             }
@@ -1051,6 +1153,7 @@ export async function createBloodyWeb2D(canvas, textureMap) {
       }
 
       if (inMainFrame) backend.endFrame();
+      if (backend.endExecuteFrame) backend.endExecuteFrame();
       stats.vertices = verts;
       stats.draws = draws;
     },
