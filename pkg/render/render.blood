@@ -26,6 +26,18 @@ pub const render.SHAPE_DIAMOND: u32 = 3u32
 pub const render.SHAPE_TEXTURED: u32 = 4u32
 pub const render.SHAPE_DASHED_RING: u32 = 5u32
 pub const render.SHAPE_PIE: u32 = 6u32
+/// Rounded rectangle whose corner radius is `Quad2D.shape_param` as a fraction of the shorter side.
+/// `0.0` is a sharp rectangle and `0.5` is a full pill.
+pub const render.SHAPE_ROUNDED_RECT: u32 = 7u32
+
+// Two-color fill modes for `Quad2D.grad_mode`
+pub const render.GRAD_NONE: u32 = 0u32
+/// `color` to `color2` along `grad_angle` radians: `0` runs left to right and `PI / 2` runs top to bottom.
+/// The end points are the outermost corners along that direction.
+pub const render.GRAD_LINEAR: u32 = 1u32
+/// `color` at the center to `color2` at the inscribed ellipse. A positive `grad_angle` is the falloff
+/// exponent, and `0` means a falloff of `1`.
+pub const render.GRAD_RADIAL: u32 = 2u32
 
 // Render layer bitmask constants
 pub const render.LAYER_DEFAULT: u32 = 1u32
@@ -238,7 +250,11 @@ pub fn render.Color.rgba(r: f32, g: f32, b: f32, a: f32) -> render.Color {
 	render.Color { r: r, g: g, b: b, a: a }
 }
 
-/// 2D quad/circle/ring/diamond/textured sprite or arbitrary 4-corner polygon in NDC `[-1, 1]`.
+/// 2D quad/circle/ring/diamond/rounded rect/textured sprite or arbitrary 4-corner polygon in NDC `[-1, 1]`.
+///
+/// Shape masks and gradients are evaluated in the quad's UV space, so keep `u0, v0, u1, v1` at `0, 0, 1, 1`
+/// for every shape except `SHAPE_TEXTURED`. `aspect` is the on-screen width divided by height. Set it when
+/// the render target is not square, because `half_w / half_h` in NDC is only the true ratio on a square target.
 @derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
 pub struct render.Quad2D {
 	pub cx: f32 = 0.0f32
@@ -261,8 +277,12 @@ pub struct render.Quad2D {
 	pub py2: f32 = 0.0f32
 	pub px3: f32 = 0.0f32
 	pub py3: f32 = 0.0f32
-	pub additive: bool = false
+	pub blend_mode: gpu_api.BlendMode = .Alpha
 	pub shape_param: f32 = 0.0f32
+	pub aspect: f32 = 0.0f32
+	pub color2: render.Color = render.Color { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+	pub grad_mode: u32 = 0u32
+	pub grad_angle: f32 = 0.0f32
 	pub scissor_x: u32 = 0u32
 	pub scissor_y: u32 = 0u32
 	pub scissor_w: u32 = 0u32
@@ -633,9 +653,9 @@ pub fn render.RenderWorld.push_tri_2d(
 	x1: f32, y1: f32,
 	x2: f32, y2: f32,
 	color: render.Color,
-	additive: bool,
+	blend_mode: gpu_api.BlendMode,
 ) {
-	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x2, y2, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color, additive)
+	rw.push_poly_2d(x0, y0, x1, y1, x2, y2, x2, y2, render.TEX_WHITE, 0.0f32, 0.0f32, 1.0f32, 1.0f32, color, blend_mode)
 }
 
 pub fn render.RenderWorld.push_diamond_2d(mut rw: render.RenderWorld, cx: f32, cy: f32, rx: f32, ry: f32, color: render.Color) {
@@ -677,7 +697,7 @@ pub fn render.RenderWorld.push_poly_2d(
 	texture_id: u32,
 	u0: f32, v0: f32, u1: f32, v1: f32,
 	tint: render.Color,
-	additive: bool,
+	blend_mode: gpu_api.BlendMode,
 ) {
 	let sh = if texture_id == render.TEX_WHITE { render.SHAPE_RECT } else { render.SHAPE_TEXTURED }
 	rw.quads_2d.push(render.Quad2D {
@@ -693,7 +713,7 @@ pub fn render.RenderWorld.push_poly_2d(
 		px1: x1, py1: y1,
 		px2: x2, py2: y2,
 		px3: x3, py3: y3,
-		additive: additive,
+		blend_mode: blend_mode,
 	})
 }
 
@@ -707,7 +727,7 @@ pub fn render.RenderWorld.push_rotated_sprite_2d(
 	texture_id: u32,
 	u0: f32, v0: f32, u1: f32, v1: f32,
 	tint: render.Color,
-	additive: bool,
+	blend_mode: gpu_api.BlendMode,
 ) {
 	let c = std.f32.cos(angle_rad)
 	let s = std.f32.sin(angle_rad)
@@ -724,7 +744,7 @@ pub fn render.RenderWorld.push_rotated_sprite_2d(
 		cx + rx1, cy + ry1,
 		cx + rx2, cy + ry2,
 		cx + rx3, cy + ry3,
-		texture_id, u0, v0, u1, v1, tint, additive,
+		texture_id, u0, v0, u1, v1, tint, blend_mode,
 	)
 }
 
@@ -878,6 +898,11 @@ pub fn render.resolve_texture_data(rw: render.RenderWorld, tex_id: u32) -> asset
 // 3. WGSL Shaders: Textured/SDF 2D + GPU-Instanced Textured Blinn-Phong 3D
 // ---------------------------------------------------------------------------
 
+/// Single source of the 2D quad shader. `pkg/platform_wasm/web/bloody_web2d.js` carries a verbatim copy
+/// (`QUAD2D_WGSL`) that `verify_webgpu_abi.mjs` compares against this text.
+///
+/// `fs_2d` outputs straight alpha for `Alpha` and `Additive`. `fs_2d_premultiply` multiplies RGB by alpha for
+/// `Opaque` and `Multiply`. `fs_2d_premultiplied` takes colors and texels that are already premultiplied.
 pub const render.SHADER_2D_WGSL: str = r#"
 @group(0) @binding(0) var sprite_tex: texture_2d<f32>;
 @group(0) @binding(1) var sprite_samp: sampler;
@@ -886,14 +911,18 @@ struct VsIn {
 	@location(0) pos: vec2<f32>,
 	@location(1) uv: vec2<f32>,
 	@location(2) color: vec4<f32>,
-	@location(3) shape_flags: vec2<f32>,
+	// x = shape, y = shape_param, z = aspect (width / height), w = grad_mode
+	@location(3) shape_flags: vec4<f32>,
+	@location(4) color2: vec4<f32>,
+	@location(5) grad_angle: f32,
 }
 struct VsOut {
 	@builtin(position) clip: vec4<f32>,
 	@location(0) uv: vec2<f32>,
 	@location(1) color: vec4<f32>,
-	@location(2) shape: f32,
-	@location(3) param: f32,
+	@location(2) color2: vec4<f32>,
+	@location(3) shape_flags: vec4<f32>,
+	@location(4) grad_angle: f32,
 }
 @vertex
 fn vs_2d(v: VsIn) -> VsOut {
@@ -901,68 +930,112 @@ fn vs_2d(v: VsIn) -> VsOut {
 	out.clip = vec4<f32>(v.pos, 0.0, 1.0);
 	out.uv = v.uv;
 	out.color = v.color;
-	out.shape = v.shape_flags.x;
-	out.param = v.shape_flags.y;
+	out.color2 = v.color2;
+	out.shape_flags = v.shape_flags;
+	out.grad_angle = v.grad_angle;
 	return out;
+}
+
+// Half extents of the quad in units of its shorter side.
+fn quad_extent(aspect: f32) -> vec2<f32> {
+	return vec2<f32>(max(aspect, 1.0), max(1.0 / aspect, 1.0)) * 0.5;
+}
+// Rounded rectangle SDF, anti-aliased over one screen pixel.
+fn rounded_rect_mask(in: VsOut) -> f32 {
+	let ext = quad_extent(in.shape_flags.z);
+	let radius = clamp(in.shape_flags.y, 0.0, 0.5);
+	let q = abs((in.uv - vec2<f32>(0.5, 0.5)) * 2.0 * ext) - ext + vec2<f32>(radius, radius);
+	let d = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+	let aa = max(length(vec2<f32>(dpdx(d), dpdy(d))), 0.00001);
+	return clamp(0.5 - d / aa, 0.0, 1.0);
+}
+// Anti-aliased ring with normalized thickness.
+fn ring_mask(r: f32, th: f32) -> f32 {
+	let inner_r = clamp(0.96 - th, 0.05, 0.94);
+	let aa = min(0.04, th * 0.35);
+	return (1.0 - smoothstep(0.96 - aa, 1.0, r)) * smoothstep(inner_r - aa, inner_r + aa, r);
+}
+fn quad_mask(in: VsOut) -> f32 {
+	// Screen-space derivatives must run before the per-shape branch.
+	let rounded = rounded_rect_mask(in);
+	let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+	let r = length(p);
+	let param = in.shape_flags.y;
+	switch (u32(in.shape_flags.x + 0.5)) {
+		case 1u: {
+			return 1.0 - smoothstep(0.92, 1.0, r);
+		}
+		case 2u: {
+			return ring_mask(r, select(param, 0.34, param <= 0.001));
+		}
+		case 3u: {
+			return 1.0 - smoothstep(0.92, 1.0, abs(p.x) + abs(p.y));
+		}
+		case 5u: {
+			// 14 dashes around the circumference
+			return ring_mask(r, select(param, 0.06, param <= 0.001)) * step(0.0, sin(atan2(p.y, p.x) * 14.0));
+		}
+		case 6u: {
+			// Clockwise pie wedge from 12 o'clock (param = fraction in [0, 1])
+			let ang = atan2(p.x, -p.y);
+			let turn = select(ang, ang + 6.2831853, ang < 0.0) / 6.2831853;
+			return (1.0 - smoothstep(0.92, 1.0, r)) * step(turn, param);
+		}
+		case 7u: {
+			return rounded;
+		}
+		default: {
+			return 1.0;
+		}
+	}
+}
+fn grad_t(in: VsOut) -> f32 {
+	if (in.shape_flags.w < 1.5) {
+		let ext = quad_extent(in.shape_flags.z);
+		let dir = vec2<f32>(cos(in.grad_angle), sin(in.grad_angle));
+		let p = (in.uv - vec2<f32>(0.5, 0.5)) * 2.0 * ext;
+		return clamp(dot(p, dir) / (2.0 * dot(abs(dir), ext)) + 0.5, 0.0, 1.0);
+	}
+	let r = clamp(length(in.uv * 2.0 - vec2<f32>(1.0, 1.0)), 0.0, 1.0);
+	return pow(r, select(1.0, in.grad_angle, in.grad_angle > 0.0));
+}
+// Straight-alpha fill. Both stops are mixed premultiplied so a transparent stop adds no color fringe.
+fn fill_straight(in: VsOut) -> vec4<f32> {
+	if (in.shape_flags.w < 0.5) {
+		return in.color;
+	}
+	let t = grad_t(in);
+	let a = mix(in.color.a, in.color2.a, t);
+	let rgb = mix(in.color.rgb * in.color.a, in.color2.rgb * in.color2.a, t);
+	return vec4<f32>(rgb / max(a, 0.00001), a);
+}
+fn fill_premultiplied(in: VsOut) -> vec4<f32> {
+	if (in.shape_flags.w < 0.5) {
+		return in.color;
+	}
+	return mix(in.color, in.color2, grad_t(in));
+}
+
+// Straight-alpha color of the masked quad.
+fn shade_straight(in: VsOut) -> vec4<f32> {
+	let c = textureSample(sprite_tex, sprite_samp, in.uv) * fill_straight(in);
+	return vec4<f32>(c.rgb, c.a * quad_mask(in));
 }
 @fragment
 fn fs_2d(in: VsOut) -> @location(0) vec4<f32> {
-	let texel = textureSample(sprite_tex, sprite_samp, in.uv);
-	let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
-	let r = length(p);
-	var alpha = in.color.a;
-	if (in.shape > 0.5 && in.shape < 1.5) {
-		// Anti-aliased SDF Circle
-		let mask = 1.0 - smoothstep(0.92, 1.0, r);
-		if (mask <= 0.01) { discard; }
-		alpha = alpha * mask;
-		return vec4<f32>(in.color.rgb, alpha);
-	} else if (in.shape >= 1.5 && in.shape < 2.5) {
-		// Anti-aliased SDF Ring with configurable normalized thickness (`param`, default 0.34)
-		let th = select(in.param, 0.34, in.param <= 0.001);
-		let inner_r = clamp(0.96 - th, 0.05, 0.94);
-		let aa = min(0.04, th * 0.35);
-		let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-		let inner = smoothstep(inner_r - aa, inner_r + aa, r);
-		let mask = outer * inner;
-		if (mask <= 0.01) { discard; }
-		alpha = alpha * mask;
-		return vec4<f32>(in.color.rgb, alpha);
-	} else if (in.shape >= 2.5 && in.shape < 3.5) {
-		// Anti-aliased SDF Diamond
-		let d = abs(p.x) + abs(p.y);
-		let mask = 1.0 - smoothstep(0.92, 1.0, d);
-		if (mask <= 0.01) { discard; }
-		alpha = alpha * mask;
-		return vec4<f32>(in.color.rgb, alpha);
-	} else if (in.shape >= 4.5 && in.shape < 5.5) {
-		// Anti-aliased Dashed SDF Ring (14 crisp dashes around the circumference)
-		let th = select(in.param, 0.06, in.param <= 0.001);
-		let inner_r = clamp(0.96 - th, 0.05, 0.94);
-		let aa = min(0.04, th * 0.35);
-		let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-		let inner = smoothstep(inner_r - aa, inner_r + aa, r);
-		let ang = atan2(p.y, p.x);
-		let dash = step(0.0, sin(ang * 14.0));
-		let mask = outer * inner * dash;
-		if (mask <= 0.01) { discard; }
-		alpha = alpha * mask;
-		return vec4<f32>(in.color.rgb, alpha);
-	} else if (in.shape >= 3.5 && in.shape < 4.5) {
-		// Sampled RGBA8 texture tinted by vertex color
-		let c = texel * in.color;
-		if (c.a <= 0.01) { discard; }
-		return c;
-	} else if (in.shape >= 5.5 && in.shape < 6.5) {
-		// Clockwise radial pie wedge from 12 o'clock (param = fraction in [0, 1])
-		let ang = atan2(p.x, -p.y);
-		let normalized = select(ang, ang + 6.2831853, ang < 0.0) / 6.2831853;
-		if (normalized > in.param) { discard; }
-		let mask = 1.0 - smoothstep(0.92, 1.0, r);
-		if (mask <= 0.01) { discard; }
-		return vec4<f32>(in.color.rgb, alpha * mask);
-	}
-	return vec4<f32>(in.color.rgb * texel.rgb, alpha * texel.a);
+	let c = shade_straight(in);
+	if (in.shape_flags.x > 0.5 && c.a <= 0.002) { discard; }
+	return c;
+}
+@fragment
+fn fs_2d_premultiply(in: VsOut) -> @location(0) vec4<f32> {
+	let c = shade_straight(in);
+	if (in.shape_flags.x > 0.5 && c.a <= 0.002) { discard; }
+	return vec4<f32>(c.rgb * c.a, c.a);
+}
+@fragment
+fn fs_2d_premultiplied(in: VsOut) -> @location(0) vec4<f32> {
+	return textureSample(sprite_tex, sprite_samp, in.uv) * fill_premultiplied(in) * quad_mask(in);
 }
 "#
 
@@ -1037,45 +1110,10 @@ priv fn push_f32_le(mut out: std.bytes.Bytes, v: f32) {
 	out.push_u32_le(std.f32.to_bits(v))
 }
 
-priv fn push_vert_2d(mut out: std.bytes.Bytes, x: f32, y: f32, u: f32, v: f32, c: render.Color, shape: u32, param: f32) {
-	push_f32_le(mut out, x)
-	push_f32_le(mut out, y)
-	push_f32_le(mut out, u)
-	push_f32_le(mut out, v)
-	push_f32_le(mut out, c.r)
-	push_f32_le(mut out, c.g)
-	push_f32_le(mut out, c.b)
-	push_f32_le(mut out, c.a)
-	push_f32_le(mut out, shape.to_f32())
-	push_f32_le(mut out, param)
-}
-
+/// Packs `quads` into a fresh buffer. Render loops should reuse a buffer with `build_2d_vertex_bytes_into`.
 pub fn render.build_2d_vertex_bytes(quads: Vec<render.Quad2D>) -> (Vec<u8>, u32) {
-	let out = std.bytes.Bytes.with_capacity(quads.len() * 6u64 * 40u64)
-	for i in 0..quads.len() {
-		let q = quads[i]
-		if q.custom_corners {
-			// p0=TL(u0,v0), p1=TR(u1,v0), p2=BR(u1,v1), p3=BL(u0,v1)
-			push_vert_2d(mut out, q.px3, q.py3, q.u0, q.v1, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, q.px2, q.py2, q.u1, q.v1, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, q.px1, q.py1, q.u1, q.v0, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, q.px3, q.py3, q.u0, q.v1, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, q.px1, q.py1, q.u1, q.v0, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, q.px0, q.py0, q.u0, q.v0, q.color, q.shape, q.shape_param)
-		} else {
-			let x0 = q.cx - q.half_w
-			let x1 = q.cx + q.half_w
-			let y0 = q.cy - q.half_h
-			let y1 = q.cy + q.half_h
-			push_vert_2d(mut out, x0, y0, q.u0, q.v1, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, x1, y0, q.u1, q.v1, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, x1, y1, q.u1, q.v0, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, x0, y0, q.u0, q.v1, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, x1, y1, q.u1, q.v0, q.color, q.shape, q.shape_param)
-			push_vert_2d(mut out, x0, y1, q.u0, q.v0, q.color, q.shape, q.shape_param)
-		}
-	}
-	let vcount = (quads.len() * 6u64).to_u32()
+	let out = std.bytes.Bytes.with_capacity(quads.len() * 6u64 * render.QUAD2D_VERT_STRIDE.to_u64())
+	let vcount = render.build_2d_vertex_bytes_into(quads, mut out)
 	(std.bytes.Bytes.into_vec(move out), vcount)
 }
 
@@ -1131,26 +1169,8 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 	let sh = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
 	defer gpu_api.Gpu.destroy_shader(move sh)
 
-	let vlayout = gpu_api.VertexLayoutDesc {
-		stride: 40u32,
-		attrs: [
-			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x2 },
-			gpu_api.VertexAttrDesc { location: 1u32, offset: 8u32, format: .Float32x2 },
-			gpu_api.VertexAttrDesc { location: 2u32, offset: 16u32, format: .Float32x4 },
-			gpu_api.VertexAttrDesc { location: 3u32, offset: 32u32, format: .Float32x2 },
-		],
-	}
-	let pipe_alpha = gpu_api.Gpu.create_render_pipeline(
-		sh, "vs_2d", "fs_2d",
-		gpu_api.RenderPipelineDesc { color_format: .Rgba8Unorm, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout.clone()) },
-	)?
-	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_alpha)
-
-	let pipe_add = gpu_api.Gpu.create_render_pipeline(
-		sh, "vs_2d", "fs_2d",
-		gpu_api.RenderPipelineDesc { color_format: .Rgba8Unorm, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout) },
-	)?
-	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_add)
+	let pipes = render.Quad2DPipelines.create(sh, .Rgba8Unorm, render.quad_blend_modes_used(rw.quads_2d))?
+	defer render.Quad2DPipelines.destroy(move pipes)
 
 	if rw.quads_2d.is_empty() {
 		let enc = gpu_api.Gpu.begin_encoder()
@@ -1168,9 +1188,9 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 		defer cached_bg.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 		defer cached_tex.drain_with { move gt => gpu_api.Gpu.destroy_texture(move gt) }
 
-		// 2. Group contiguous runs of identical (texture_id, additive, scissor) while preserving exact painter's order
+		// 2. Group contiguous runs of identical (texture_id, blend_mode, scissor) while preserving exact painter's order
 		let run_tex_slot: Vec<u64> = []
-		let run_additive: Vec<bool> = []
+		let run_blend: Vec<gpu_api.BlendMode> = []
 		let run_sx: Vec<u32> = []
 		let run_sy: Vec<u32> = []
 		let run_sw: Vec<u32> = []
@@ -1212,11 +1232,11 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 				&& run_sy[n_runs - 1u64] == q.scissor_y
 				&& run_sw[n_runs - 1u64] == q.scissor_w
 				&& run_sh[n_runs - 1u64] == q.scissor_h
-			if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive && same_sc {
+			if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_blend[n_runs - 1u64] == q.blend_mode && same_sc {
 				run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
 			} else {
 				run_tex_slot.push(slot)
-				run_additive.push(q.additive)
+				run_blend.push(q.blend_mode)
 				run_sx.push(q.scissor_x)
 				run_sy.push(q.scissor_y)
 				run_sw.push(q.scissor_w)
@@ -1246,11 +1266,7 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 		let cur_sw: u32 = 0u32
 		let cur_sh: u32 = 0u32
 		for r_i in 0..run_tex_slot.len() {
-			if run_additive[r_i] {
-				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
-			} else {
-				gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
-			}
+			pipes.bind(mut pass, run_blend[r_i])
 			let sw = run_sw[r_i]
 			let sh = run_sh[r_i]
 			let sx = run_sx[r_i]
@@ -1297,25 +1313,8 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 	let sh = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_2D_WGSL)?
 	defer gpu_api.Gpu.destroy_shader(move sh)
 
-	let vlayout = gpu_api.VertexLayoutDesc {
-		stride: 40u32,
-		attrs: [
-			gpu_api.VertexAttrDesc { location: 0u32, offset: 0u32, format: .Float32x2 },
-			gpu_api.VertexAttrDesc { location: 1u32, offset: 8u32, format: .Float32x2 },
-			gpu_api.VertexAttrDesc { location: 2u32, offset: 16u32, format: .Float32x4 },
-			gpu_api.VertexAttrDesc { location: 3u32, offset: 32u32, format: .Float32x2 },
-		],
-	}
-	let pipe_alpha = gpu_api.Gpu.create_render_pipeline(
-		sh, "vs_2d", "fs_2d",
-		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: false, vertex_layout: .Some(vlayout.clone()) },
-	)?
-	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_alpha)
-	let pipe_add = gpu_api.Gpu.create_render_pipeline(
-		sh, "vs_2d", "fs_2d",
-		gpu_api.RenderPipelineDesc { color_format: caps.swapchain_format, depth_format: .None, cull_back: false, additive: true, vertex_layout: .Some(vlayout) },
-	)?
-	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_add)
+	let pipes = render.Quad2DPipelines.create(sh, caps.swapchain_format, render.quad_blend_modes_used(rw.quads_2d))?
+	defer render.Quad2DPipelines.destroy(move pipes)
 
 	if rw.quads_2d.is_empty() {
 		let enc = gpu_api.Gpu.begin_encoder()
@@ -1334,7 +1333,7 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 	defer cached_tex.drain_with { move gt => gpu_api.Gpu.destroy_texture(move gt) }
 
 	let run_tex_slot: Vec<u64> = []
-	let run_additive: Vec<bool> = []
+	let run_blend: Vec<gpu_api.BlendMode> = []
 	let run_sx: Vec<u32> = []
 	let run_sy: Vec<u32> = []
 	let run_sw: Vec<u32> = []
@@ -1376,11 +1375,11 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 			&& run_sy[n_runs - 1u64] == q.scissor_y
 			&& run_sw[n_runs - 1u64] == q.scissor_w
 			&& run_sh[n_runs - 1u64] == q.scissor_h
-		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_additive[n_runs - 1u64] == q.additive && same_sc {
+		if n_runs > 0u64 && run_tex_slot[n_runs - 1u64] == slot && run_blend[n_runs - 1u64] == q.blend_mode && same_sc {
 			run_vcount[n_runs - 1u64] = run_vcount[n_runs - 1u64] + 6u32
 		} else {
 			run_tex_slot.push(slot)
-			run_additive.push(q.additive)
+			run_blend.push(q.blend_mode)
 			run_sx.push(q.scissor_x)
 			run_sy.push(q.scissor_y)
 			run_sw.push(q.scissor_w)
@@ -1411,11 +1410,7 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 	let cur_sw: u32 = 0u32
 	let cur_sh: u32 = 0u32
 	for r_i in 0..run_tex_slot.len() {
-		if run_additive[r_i] {
-			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_add)
-		} else {
-			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_alpha)
-		}
+		pipes.bind(mut pass, run_blend[r_i])
 		let sx = run_sx[r_i]
 		let sy = run_sy[r_i]
 		let sw = run_sw[r_i]
@@ -1629,7 +1624,7 @@ pub fn render.render_2d_swapchain(rw: render.RenderWorld) needs { gpu_api.Gpu } 
 	let tex = gpu_api.Gpu.acquire_swapchain_texture()?
 	defer gpu_api.Gpu.present_swapchain_texture(move tex)
 	let (vbytes, vcount) = render.build_2d_vertex_bytes(rw.quads_2d)
-	let vb_size = if vbytes.len() > 0u64 { vbytes.len() } else { 40u64 }
+	let vb_size = if vbytes.len() > 0u64 { vbytes.len() } else { render.QUAD2D_VERT_STRIDE.to_u64() }
 	let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
 		size: vb_size, usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
 	})?

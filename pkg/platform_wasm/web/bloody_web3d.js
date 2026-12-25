@@ -1,31 +1,49 @@
-// Game-agnostic browser host for Bloody Wasm modules that emit the SKY3 v1 binary
+// Game-agnostic browser host for Bloody Wasm modules that emit the SKY3 v2 binary
 // Pull-ABI frame (procedural sky dome + depth-tested 3D + 2D HUD runs).
 // Renders on WebGPU when available and falls back to WebGL2 otherwise.
 // Also provides pointer-lock mouse-look, keyboard, and gamepad input bridging.
 //
-// SKY3 v1 frame layout (all little-endian):
+// SKY3 v2 frame layout (all little-endian):
 //   Header (48 bytes, 12 x u32):
 //     [0]  magic = 0x33594B53 ("SKY3")
-//     [4]  version = 1
+//     [4]  version = 2
 //     [8]  width, [12] height
 //     [16] opaque_vcount, [20] translucent_vcount, [24] additive_vcount (48B per vertex)
-//     [28] hud_vcount (40B per vertex), [32] hud_run_count (16B per run)
+//     [28] hud_vcount (68B per vertex), [32] hud_run_count (16B per run)
 //     [36] flags, [40] reserved0, [44] reserved1
 //   Body (from byte 48):
 //     [48..240]   SkyUniforms (12 x vec4<f32>, 192B)
 //     [240..416]  Scene3DUniforms (mat4x4 view_proj + 7 x vec4<f32>, 176B)
 //     opaque 3D vertices, then translucent, then additive (pre-sorted back-to-front)
-//     2D HUD vertices, then HUD runs { first_vert, vert_count, tex_id, additive }
+//     2D HUD vertices, then HUD runs { first_vert, vert_count, tex_id, blend_code }
+
+import {
+  BLEND_ADDITIVE,
+  BLEND_ALPHA,
+  BLEND_CODES,
+  BLEND_MULTIPLY,
+  BLEND_OPAQUE,
+  BLEND_PREMULTIPLIED,
+  QUAD2D_GLSL_FRAG_COMMON,
+  QUAD2D_GLSL_VERT,
+  QUAD2D_WGSL,
+  VERT_ATTRIBUTES,
+  VERT_STRIDE,
+  applyGlBlendState,
+  bindGlQuadAttributes,
+  blendStateFromCode,
+  quadFragmentEntry,
+} from "./bloody_web2d.js";
 
 const SKY3_MAGIC = 0x33594B53;
-const SKY3_VERSION = 1;
+const SKY3_VERSION = 2;
 const SKY3_FLAG_UPLOAD_STATIC = 1;
 const SKY3_FLAG_DRAW_STATIC = 2;
 const SKY3_HEADER_BYTES = 48;
 const SKY3_SKY_UNIFORM_BYTES = 192;
 const SKY3_SCENE_UNIFORM_BYTES = 176;
 const SKY3_VERT3D_BYTES = 48;
-const SKY3_VERTHUD_BYTES = 40;
+const SKY3_VERTHUD_BYTES = VERT_STRIDE;
 const SKY3_RUN_BYTES = 16;
 
 const TEX_WHITE = 0;
@@ -285,81 +303,6 @@ fn fs_color3d(in: VsOut, @builtin(front_facing) front: bool) -> @location(0) vec
 	let ft = ft_raw * ft_raw * (3.0 - 2.0 * ft_raw) * (0.82 - em_t * 0.52);
 	let final_rgb = mix(min(rgb, vec3<f32>(1.0)), scene.fog_color_pad.rgb, clamp(ft, 0.0, 0.88));
 	return vec4<f32>(final_rgb, alpha);
-}
-`;
-
-const SHADER_2D_WGSL = `
-@group(0) @binding(0) var sprite_tex: texture_2d<f32>;
-@group(0) @binding(1) var sprite_samp: sampler;
-
-struct VsIn {
-	@location(0) pos: vec2<f32>,
-	@location(1) uv: vec2<f32>,
-	@location(2) color: vec4<f32>,
-	@location(3) shape_flags: vec2<f32>,
-}
-struct VsOut {
-	@builtin(position) clip: vec4<f32>,
-	@location(0) uv: vec2<f32>,
-	@location(1) color: vec4<f32>,
-	@location(2) shape: f32,
-	@location(3) param: f32,
-}
-@vertex
-fn vs_2d(v: VsIn) -> VsOut {
-	var out: VsOut;
-	out.clip = vec4<f32>(v.pos, 0.0, 1.0);
-	out.uv = v.uv;
-	out.color = v.color;
-	out.shape = v.shape_flags.x;
-	out.param = v.shape_flags.y;
-	return out;
-}
-@fragment
-fn fs_2d(in: VsOut) -> @location(0) vec4<f32> {
-	let texel = textureSample(sprite_tex, sprite_samp, in.uv);
-	let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
-	let r = length(p);
-	var alpha = in.color.a;
-	if (in.shape > 0.5 && in.shape < 1.5) {
-		let mask = 1.0 - smoothstep(0.92, 1.0, r);
-		if (mask <= 0.01) { discard; }
-		alpha = alpha * mask;
-		return vec4<f32>(in.color.rgb, alpha);
-	} else if (in.shape >= 1.5 && in.shape < 2.5) {
-		let th = select(in.param, 0.34, in.param <= 0.001);
-		let inner_r = clamp(0.96 - th, 0.05, 0.94);
-		let aa = min(0.04, th * 0.35);
-		let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-		let inner = smoothstep(inner_r - aa, inner_r + aa, r);
-		let mask = outer * inner;
-		if (mask <= 0.01) { discard; }
-		alpha = alpha * mask;
-		return vec4<f32>(in.color.rgb, alpha);
-	} else if (in.shape >= 2.5 && in.shape < 3.5) {
-		let d = abs(p.x) + abs(p.y);
-		let mask = 1.0 - smoothstep(0.92, 1.0, d);
-		if (mask <= 0.01) { discard; }
-		alpha = alpha * mask;
-		return vec4<f32>(in.color.rgb, alpha);
-	} else if (in.shape >= 4.5 && in.shape < 5.5) {
-		let th = select(in.param, 0.06, in.param <= 0.001);
-		let inner_r = clamp(0.96 - th, 0.05, 0.94);
-		let aa = min(0.04, th * 0.35);
-		let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-		let inner = smoothstep(inner_r - aa, inner_r + aa, r);
-		let ang = atan2(p.y, p.x);
-		let dash = step(0.0, sin(ang * 14.0));
-		let mask = outer * inner * dash;
-		if (mask <= 0.01) { discard; }
-		alpha = alpha * mask;
-		return vec4<f32>(in.color.rgb, alpha);
-	} else if (in.shape >= 3.5 && in.shape < 4.5) {
-		let c = texel * in.color;
-		if (c.a <= 0.01) { discard; }
-		return c;
-	}
-	return vec4<f32>(in.color.rgb * texel.rgb, alpha * texel.a);
 }
 `;
 
@@ -665,84 +608,22 @@ void main() {
 }
 `;
 
-const HUD_VS_GLSL = `#version 300 es
-precision highp float;
-layout(location = 0) in vec2 a_pos;
-layout(location = 1) in vec2 a_uv;
-layout(location = 2) in vec4 a_color;
-layout(location = 3) in vec2 a_shape;
-out vec2 v_uv;
-out vec4 v_color;
-out float v_shape;
-out float v_param;
+// HUD textures keep straight alpha, so the outputs match the entry points of QUAD2D_WGSL.
+const HUD_FS_GLSL = QUAD2D_GLSL_FRAG_COMMON + `
+uniform int u_blend;
 void main() {
-  gl_Position = vec4(a_pos, 0.0, 1.0);
-  v_uv = a_uv;
-  v_color = a_color;
-  v_shape = a_shape.x;
-  v_param = a_shape.y;
-}
-`;
-
-const HUD_FS_GLSL = `#version 300 es
-precision highp float;
-uniform sampler2D u_tex;
-in vec2 v_uv;
-in vec4 v_color;
-in float v_shape;
-in float v_param;
-out vec4 o_col;
-void main() {
-  if (v_shape < 0.5) {
-    o_col = v_color;
+  vec4 texel = texture(u_tex, v_uv);
+  float mask = quad_mask();
+  if (u_blend == ${BLEND_PREMULTIPLIED}) {
+    outColor = texel * fill_premultiplied() * mask;
     return;
   }
-  if (v_shape >= 3.5 && v_shape < 4.5) {
-    vec4 c = texture(u_tex, v_uv) * v_color;
-    if (c.a <= 0.01) discard;
-    o_col = c;
-    return;
-  }
-  vec2 p = v_uv * 2.0 - vec2(1.0, 1.0);
-  float r = length(p);
-  float alpha = v_color.a;
-  if (v_shape < 1.5) {
-    float mask = 1.0 - smoothstep(0.92, 1.0, r);
-    if (mask <= 0.01) discard;
-    o_col = vec4(v_color.rgb, alpha * mask);
-    return;
-  } else if (v_shape < 2.5) {
-    float th = v_param <= 0.001 ? 0.34 : v_param;
-    float inner_r = clamp(0.96 - th, 0.05, 0.94);
-    float aa = min(0.04, th * 0.35);
-    float outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-    float inner = smoothstep(inner_r - aa, inner_r + aa, r);
-    float mask = outer * inner;
-    if (mask <= 0.01) discard;
-    o_col = vec4(v_color.rgb, alpha * mask);
-    return;
-  } else if (v_shape < 3.5) {
-    float d = abs(p.x) + abs(p.y);
-    float mask = 1.0 - smoothstep(0.92, 1.0, d);
-    if (mask <= 0.01) discard;
-    o_col = vec4(v_color.rgb, alpha * mask);
-    return;
-  } else if (v_shape >= 4.5 && v_shape < 5.5) {
-    float th = v_param <= 0.001 ? 0.06 : v_param;
-    float inner_r = clamp(0.96 - th, 0.05, 0.94);
-    float aa = min(0.04, th * 0.35);
-    float outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-    float inner = smoothstep(inner_r - aa, inner_r + aa, r);
-    float ang = atan(p.y, p.x);
-    float dash = step(0.0, sin(ang * 14.0));
-    float mask = outer * inner * dash;
-    if (mask <= 0.01) discard;
-    o_col = vec4(v_color.rgb, alpha * mask);
-    return;
-  }
-  o_col = v_color * texture(u_tex, v_uv);
-}
-`;
+  vec4 c = texel * fill_straight();
+  c.a *= mask;
+  if (v_shape_flags.x > 0.5 && c.a <= 0.002) discard;
+  if (u_blend == ${BLEND_MULTIPLY} || u_blend == ${BLEND_OPAQUE}) c.rgb *= c.a;
+  outColor = c;
+}`;
 
 function parseSky3Frame(dv, len) {
   if (len < SKY3_HEADER_BYTES) {
@@ -833,16 +714,7 @@ async function createWebGpuBackend(canvas, options) {
 
   const skyModule = device.createShaderModule({ code: SHADER_SKY_DOME_WGSL });
   const colorModule = device.createShaderModule({ code: SHADER_COLOR_3D_WGSL });
-  const hudModule = device.createShaderModule({ code: SHADER_2D_WGSL });
-
-  const BLEND_ALPHA = {
-    color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-    alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-  };
-  const BLEND_ADDITIVE = {
-    color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
-    alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-  };
+  const hudModule = device.createShaderModule({ code: QUAD2D_WGSL });
 
   const bgLayoutSky = device.createBindGroupLayout({
     entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, buffer: { type: "uniform" } }],
@@ -889,46 +761,32 @@ async function createWebGpuBackend(canvas, options) {
   const pipe3dOpaque = device.createRenderPipeline({
     layout: layoutScene,
     vertex: { module: colorModule, entryPoint: "vs_color3d", buffers: [vertexLayout3d] },
-    fragment: { module: colorModule, entryPoint: "fs_color3d", targets: [{ format, blend: BLEND_ALPHA }] },
+    fragment: { module: colorModule, entryPoint: "fs_color3d", targets: [{ format, blend: blendStateFromCode(BLEND_ALPHA) }] },
     primitive: { topology: "triangle-list", cullMode: "none" },
     depthStencil: depthStencil(true),
   });
   const pipe3dTranslucent = device.createRenderPipeline({
     layout: layoutScene,
     vertex: { module: colorModule, entryPoint: "vs_color3d", buffers: [vertexLayout3d] },
-    fragment: { module: colorModule, entryPoint: "fs_color3d", targets: [{ format, blend: BLEND_ALPHA }] },
+    fragment: { module: colorModule, entryPoint: "fs_color3d", targets: [{ format, blend: blendStateFromCode(BLEND_ALPHA) }] },
     primitive: { topology: "triangle-list", cullMode: "none" },
     depthStencil: depthStencil(false),
   });
   const pipe3dAdditive = device.createRenderPipeline({
     layout: layoutScene,
     vertex: { module: colorModule, entryPoint: "vs_color3d", buffers: [vertexLayout3d] },
-    fragment: { module: colorModule, entryPoint: "fs_color3d", targets: [{ format, blend: BLEND_ADDITIVE }] },
+    fragment: { module: colorModule, entryPoint: "fs_color3d", targets: [{ format, blend: blendStateFromCode(BLEND_ADDITIVE) }] },
     primitive: { topology: "triangle-list", cullMode: "none" },
     depthStencil: depthStencil(false),
   });
 
-  const vertexLayoutHud = {
-    arrayStride: SKY3_VERTHUD_BYTES,
-    attributes: [
-      { shaderLocation: 0, offset: 0, format: "float32x2" },
-      { shaderLocation: 1, offset: 8, format: "float32x2" },
-      { shaderLocation: 2, offset: 16, format: "float32x4" },
-      { shaderLocation: 3, offset: 32, format: "float32x2" },
-    ],
-  };
-  const pipeHudAlpha = device.createRenderPipeline({
+  // Indexed by blend code
+  const hudPipelines = BLEND_CODES.map((code) => device.createRenderPipeline({
     layout: layoutHud,
-    vertex: { module: hudModule, entryPoint: "vs_2d", buffers: [vertexLayoutHud] },
-    fragment: { module: hudModule, entryPoint: "fs_2d", targets: [{ format, blend: BLEND_ALPHA }] },
+    vertex: { module: hudModule, entryPoint: "vs_2d", buffers: [{ arrayStride: SKY3_VERTHUD_BYTES, attributes: VERT_ATTRIBUTES }] },
+    fragment: { module: hudModule, entryPoint: quadFragmentEntry(code), targets: [{ format, blend: blendStateFromCode(code) }] },
     primitive: { topology: "triangle-list" },
-  });
-  const pipeHudAdd = device.createRenderPipeline({
-    layout: layoutHud,
-    vertex: { module: hudModule, entryPoint: "vs_2d", buffers: [vertexLayoutHud] },
-    fragment: { module: hudModule, entryPoint: "fs_2d", targets: [{ format, blend: BLEND_ADDITIVE }] },
-    primitive: { topology: "triangle-list" },
-  });
+  }));
 
   const skyUniformBuf = device.createBuffer({
     size: SKY3_SKY_UNIFORM_BYTES,
@@ -997,7 +855,7 @@ async function createWebGpuBackend(canvas, options) {
     }
     if (hudBytes > vbufHudSize) {
       if (vbufHud) vbufHud.destroy();
-      vbufHudSize = Math.max(hudBytes * 2, 40);
+      vbufHudSize = Math.max(hudBytes * 2, SKY3_VERTHUD_BYTES);
       vbufHud = device.createBuffer({ size: vbufHudSize, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
     }
   }
@@ -1114,10 +972,10 @@ async function createWebGpuBackend(canvas, options) {
         const firstVert = dv.getUint32(ro, true);
         const vertCount = dv.getUint32(ro + 4, true);
         const texId = dv.getUint32(ro + 8, true);
-        const additive = dv.getUint32(ro + 12, true) !== 0;
+        const blendCode = dv.getUint32(ro + 12, true);
         if (vertCount === 0) continue;
         const tex = textures.get(texId) || white;
-        passHud.setPipeline(additive ? pipeHudAdd : pipeHudAlpha);
+        passHud.setPipeline(hudPipelines[blendCode]);
         passHud.setBindGroup(0, tex.bindGroup);
         passHud.draw(vertCount, 1, firstVert, 0);
       }
@@ -1185,12 +1043,14 @@ function createWebGl2Backend(canvas, options) {
 
   const progSky = createProgram(SKY_VS_GLSL, isSoftware ? SKY_FS_GLSL_FAST : SKY_FS_GLSL);
   const prog3d = createProgram(COLOR_3D_VS_GLSL, COLOR_3D_FS_GLSL);
-  const progHud = createProgram(HUD_VS_GLSL, HUD_FS_GLSL);
+  const progHud = createProgram(QUAD2D_GLSL_VERT, HUD_FS_GLSL);
 
   const uSky = gl.getUniformLocation(progSky, "u_sky[0]");
   const uViewProj = gl.getUniformLocation(prog3d, "u_view_proj");
   const uScene = gl.getUniformLocation(prog3d, "u_scene[0]");
   const uTex = gl.getUniformLocation(progHud, "u_tex");
+  const uFlipY = gl.getUniformLocation(progHud, "u_flip_y");
+  const uBlend = gl.getUniformLocation(progHud, "u_blend");
 
   const vaoSky = gl.createVertexArray();
   const vao3d = gl.createVertexArray();
@@ -1218,14 +1078,7 @@ function createWebGl2Backend(canvas, options) {
 
   gl.bindVertexArray(vaoHud);
   gl.bindBuffer(gl.ARRAY_BUFFER, vboHud);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, SKY3_VERTHUD_BYTES, 0);
-  gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, SKY3_VERTHUD_BYTES, 8);
-  gl.enableVertexAttribArray(2);
-  gl.vertexAttribPointer(2, 4, gl.FLOAT, false, SKY3_VERTHUD_BYTES, 16);
-  gl.enableVertexAttribArray(3);
-  gl.vertexAttribPointer(3, 2, gl.FLOAT, false, SKY3_VERTHUD_BYTES, 32);
+  bindGlQuadAttributes(gl);
   gl.bindVertexArray(null);
 
   const textures = new Map();
@@ -1361,9 +1214,9 @@ function createWebGl2Backend(canvas, options) {
     if (f.hudRunCount > 0 && f.hudVCount > 0) {
       vboHudSize = uploadArrayBuffer(vboHud, vboHudSize, bytes, f.hudVertsOff, hudBytes);
       gl.disable(gl.DEPTH_TEST);
-      gl.enable(gl.BLEND);
       gl.useProgram(progHud);
       gl.uniform1i(uTex, 0);
+      gl.uniform1f(uFlipY, 1.0);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindVertexArray(vaoHud);
       const white = textures.get(TEX_WHITE);
@@ -1372,15 +1225,12 @@ function createWebGl2Backend(canvas, options) {
         const firstVert = dv.getUint32(ro, true);
         const vertCount = dv.getUint32(ro + 4, true);
         const texId = dv.getUint32(ro + 8, true);
-        const additive = dv.getUint32(ro + 12, true) !== 0;
+        const blendCode = dv.getUint32(ro + 12, true);
         if (vertCount === 0) continue;
         const tex = textures.get(texId) || white;
         gl.bindTexture(gl.TEXTURE_2D, tex.tex);
-        if (additive) {
-          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
-        } else {
-          gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-        }
+        gl.uniform1i(uBlend, blendCode);
+        applyGlBlendState(gl, blendStateFromCode(blendCode));
         gl.drawArrays(gl.TRIANGLES, firstVert, vertCount);
       }
     }

@@ -825,6 +825,34 @@ void bgn_destroy_shader(uint64_t sh_h) {
     if (sh_h) wgpuShaderModuleRelease((WGPUShaderModule)(uintptr_t)sh_h);
 }
 
+/* Blend codes match gpu_native.blend_code: 0 Opaque, 1 Alpha, 2 Additive, 3 Premultiplied, 4 Multiply.
+ * Returns 0 when the target must be written without blending. */
+static int bgn_blend_state(uint32_t blend_mode, WGPUBlendState *out) {
+    *out = (WGPUBlendState)WGPU_BLEND_STATE_INIT;
+    out->color.operation = WGPUBlendOperation_Add;
+    out->color.srcFactor = WGPUBlendFactor_SrcAlpha;
+    out->color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    out->alpha.operation = WGPUBlendOperation_Add;
+    out->alpha.srcFactor = WGPUBlendFactor_One;
+    out->alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    switch (blend_mode) {
+        case 0u:
+            return 0;
+        case 2u:
+            out->color.dstFactor = WGPUBlendFactor_One;
+            out->alpha.dstFactor = WGPUBlendFactor_One;
+            return 1;
+        case 3u:
+            out->color.srcFactor = WGPUBlendFactor_One;
+            return 1;
+        case 4u:
+            out->color.srcFactor = WGPUBlendFactor_Dst;
+            return 1;
+        default:
+            return 1;
+    }
+}
+
 uint64_t bgn_create_render_pipeline(
     uint64_t dev_h,
     uint64_t sh_h,
@@ -833,24 +861,20 @@ uint64_t bgn_create_render_pipeline(
     uint32_t color_fmt,
     uint32_t has_depth,
     uint32_t depth_fmt,
-    uint32_t cull_back,
+    uint32_t flags,
+    uint32_t blend_mode,
     uint32_t vertex_stride,
     const uint8_t *attr_bytes, size_t attr_len)
 {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
     if (!d || !sh_h) return 0;
 
-    WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
-    blend.color.operation = WGPUBlendOperation_Add;
-    blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-    blend.color.dstFactor = (cull_back & 2u) ? WGPUBlendFactor_One : WGPUBlendFactor_OneMinusSrcAlpha;
-    blend.alpha.operation = WGPUBlendOperation_Add;
-    blend.alpha.srcFactor = WGPUBlendFactor_One;
-    blend.alpha.dstFactor = (cull_back & 2u) ? WGPUBlendFactor_One : WGPUBlendFactor_OneMinusSrcAlpha;
+    WGPUBlendState blend;
+    int use_blend = bgn_blend_state(blend_mode, &blend);
 
     WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
     color_target.format = map_tex_format(color_fmt);
-    color_target.blend = &blend;
+    color_target.blend = use_blend ? &blend : NULL;
     color_target.writeMask = WGPUColorWriteMask_All;
 
     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
@@ -888,11 +912,11 @@ uint64_t bgn_create_render_pipeline(
 
     desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     desc.primitive.frontFace = WGPUFrontFace_CCW;
-    desc.primitive.cullMode = (cull_back & 1u) ? WGPUCullMode_Back : WGPUCullMode_None;
+    desc.primitive.cullMode = (flags & 1u) ? WGPUCullMode_Back : WGPUCullMode_None;
     desc.multisample.count = 1;
     desc.multisample.mask = 0xFFFFFFFFu;
-    uint32_t depth_only = (cull_back & 8u) != 0u;
-    uint32_t depth_write = (cull_back & 4u) == 0u;
+    uint32_t depth_only = (flags & 8u) != 0u;
+    uint32_t depth_write = (flags & 4u) == 0u;
     desc.fragment = depth_only ? NULL : &frag;
 
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
@@ -946,36 +970,8 @@ uint64_t bgn_create_render_pipeline_ex(
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
     if (!d || !sh_h) return 0;
 
-    WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
-    int use_blend = 1;
-    if (blend_mode == 0u) {
-        /* Opaque */
-        use_blend = 0;
-    } else if (blend_mode == 2u) {
-        /* Additive */
-        blend.color.operation = WGPUBlendOperation_Add;
-        blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-        blend.color.dstFactor = WGPUBlendFactor_One;
-        blend.alpha.operation = WGPUBlendOperation_Add;
-        blend.alpha.srcFactor = WGPUBlendFactor_One;
-        blend.alpha.dstFactor = WGPUBlendFactor_One;
-    } else if (blend_mode == 3u) {
-        /* Premultiplied */
-        blend.color.operation = WGPUBlendOperation_Add;
-        blend.color.srcFactor = WGPUBlendFactor_One;
-        blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-        blend.alpha.operation = WGPUBlendOperation_Add;
-        blend.alpha.srcFactor = WGPUBlendFactor_One;
-        blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-    } else {
-        /* Alpha */
-        blend.color.operation = WGPUBlendOperation_Add;
-        blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-        blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-        blend.alpha.operation = WGPUBlendOperation_Add;
-        blend.alpha.srcFactor = WGPUBlendFactor_One;
-        blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-    }
+    WGPUBlendState blend;
+    int use_blend = bgn_blend_state(blend_mode, &blend);
 
     WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
     color_target.format = map_tex_format(color_fmt);
@@ -1069,32 +1065,8 @@ uint64_t bgn_create_render_pipeline_mrt(
     uint32_t color_count = (uint32_t)(color_fmts_len / 4);
     if (!d || !sh_h || color_count == 0u || color_count > 4u) return 0;
 
-    WGPUBlendState blend = WGPU_BLEND_STATE_INIT;
-    int use_blend = 1;
-    if (blend_mode == 0u) {
-        use_blend = 0;
-    } else if (blend_mode == 2u) {
-        blend.color.operation = WGPUBlendOperation_Add;
-        blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-        blend.color.dstFactor = WGPUBlendFactor_One;
-        blend.alpha.operation = WGPUBlendOperation_Add;
-        blend.alpha.srcFactor = WGPUBlendFactor_One;
-        blend.alpha.dstFactor = WGPUBlendFactor_One;
-    } else if (blend_mode == 3u) {
-        blend.color.operation = WGPUBlendOperation_Add;
-        blend.color.srcFactor = WGPUBlendFactor_One;
-        blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-        blend.alpha.operation = WGPUBlendOperation_Add;
-        blend.alpha.srcFactor = WGPUBlendFactor_One;
-        blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-    } else {
-        blend.color.operation = WGPUBlendOperation_Add;
-        blend.color.srcFactor = WGPUBlendFactor_SrcAlpha;
-        blend.color.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-        blend.alpha.operation = WGPUBlendOperation_Add;
-        blend.alpha.srcFactor = WGPUBlendFactor_One;
-        blend.alpha.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
-    }
+    WGPUBlendState blend;
+    int use_blend = bgn_blend_state(blend_mode, &blend);
 
     WGPUColorTargetState color_targets[4];
     for (uint32_t i = 0; i < color_count; ++i) {

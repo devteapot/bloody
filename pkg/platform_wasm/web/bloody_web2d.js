@@ -14,11 +14,87 @@ const OP_WRITE_TEX = 10;
 const OP_BEGIN_RT = 11;
 const OP_END_RT = 12;
 
-const BLEND_ALPHA = 0;
-const BLEND_ADDITIVE = 1;
-const BLEND_PREMULTIPLIED = 2;
+// Blend codes from gpu_api.wasm_blend_code, used by SET_BLEND and every pipeline-creation opcode.
+export const BLEND_OPAQUE = 0;
+export const BLEND_ALPHA = 1;
+export const BLEND_ADDITIVE = 2;
+export const BLEND_PREMULTIPLIED = 3;
+export const BLEND_MULTIPLY = 4;
+export const BLEND_CODES = Object.freeze([BLEND_OPAQUE, BLEND_ALPHA, BLEND_ADDITIVE, BLEND_PREMULTIPLIED, BLEND_MULTIPLY]);
 
-const VERT_STRIDE = 40; // pos(2) + uv(2) + color(4) + shape_flags(2) = 10 floats
+// Vertex layout from render.quad2d_vertex_layout: 17 floats.
+export const VERT_STRIDE = 68;
+export const VERT_ATTRIBUTES = Object.freeze([
+  Object.freeze({ shaderLocation: 0, offset: 0, format: "float32x2" }), // pos
+  Object.freeze({ shaderLocation: 1, offset: 8, format: "float32x2" }), // uv
+  Object.freeze({ shaderLocation: 2, offset: 16, format: "float32x4" }), // color
+  Object.freeze({ shaderLocation: 3, offset: 32, format: "float32x4" }), // shape, shape_param, aspect, grad_mode
+  Object.freeze({ shaderLocation: 4, offset: 48, format: "float32x4" }), // color2
+  Object.freeze({ shaderLocation: 5, offset: 64, format: "float32" }), // grad_angle
+]);
+const VERT_FORMAT_FLOATS = { "float32": 1, "float32x2": 2, "float32x4": 4 };
+
+function makeBlend(colorSrc, colorDst, alphaDst) {
+  return {
+    color: { srcFactor: colorSrc, dstFactor: colorDst, operation: "add" },
+    alpha: { srcFactor: "one", dstFactor: alphaDst, operation: "add" },
+  };
+}
+
+/// GPUBlendState for a blend code, matching bgn_blend_state in gpu_native_shim.c.
+/// Returns undefined for BLEND_OPAQUE, which writes without blending.
+export function blendStateFromCode(code) {
+  switch (code) {
+    case BLEND_OPAQUE: return undefined;
+    case BLEND_ALPHA: return makeBlend("src-alpha", "one-minus-src-alpha", "one-minus-src-alpha");
+    case BLEND_ADDITIVE: return makeBlend("src-alpha", "one", "one");
+    case BLEND_PREMULTIPLIED: return makeBlend("one", "one-minus-src-alpha", "one-minus-src-alpha");
+    case BLEND_MULTIPLY: return makeBlend("dst", "one-minus-src-alpha", "one-minus-src-alpha");
+    default: throw new Error(`Bloody: unknown blend code ${code}`);
+  }
+}
+
+/// Same modes for shaders that already output premultiplied alpha in every mode, as this file's do.
+export function premultipliedOutputBlendState(code) {
+  const blend = blendStateFromCode(code);
+  if (blend && blend.color.srcFactor === "src-alpha") blend.color.srcFactor = "one";
+  return blend;
+}
+
+/// Applies a GPUBlendState to a WebGL2 context. `undefined` disables blending.
+export function applyGlBlendState(gl, blend) {
+  if (!blend) {
+    gl.disable(gl.BLEND);
+    return;
+  }
+  const factors = {
+    "one": gl.ONE,
+    "dst": gl.DST_COLOR,
+    "src-alpha": gl.SRC_ALPHA,
+    "one-minus-src-alpha": gl.ONE_MINUS_SRC_ALPHA,
+  };
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(
+    factors[blend.color.srcFactor],
+    factors[blend.color.dstFactor],
+    factors[blend.alpha.srcFactor],
+    factors[blend.alpha.dstFactor],
+  );
+}
+
+/// Declares the 2D vertex attributes on the bound VAO and ARRAY_BUFFER.
+export function bindGlQuadAttributes(gl) {
+  for (const a of VERT_ATTRIBUTES) {
+    gl.enableVertexAttribArray(a.shaderLocation);
+    gl.vertexAttribPointer(a.shaderLocation, VERT_FORMAT_FLOATS[a.format], gl.FLOAT, false, VERT_STRIDE, a.offset);
+  }
+}
+
+/// QUAD2D_WGSL fragment entry point for a blend code, matching render.quad_fragment_entry.
+export function quadFragmentEntry(code) {
+  if (code === BLEND_PREMULTIPLIED) return "fs_2d_premultiplied";
+  return code === BLEND_MULTIPLY || code === BLEND_OPAQUE ? "fs_2d_premultiply" : "fs_2d";
+}
 
 // ---------------------------------------------------------------------------
 // Procedural textures
@@ -73,181 +149,279 @@ export function createProceduralTextures() {
 // Shader source (shared layout between WebGPU WGSL and WebGL2 GLSL)
 // ---------------------------------------------------------------------------
 
-const WGSL_SHADER = `
+// Verbatim copy of render.SHADER_2D_WGSL from pkg/render/render.blood. verify_webgpu_abi.mjs compares them.
+export const QUAD2D_WGSL = `
 @group(0) @binding(0) var sprite_tex: texture_2d<f32>;
 @group(0) @binding(1) var sprite_samp: sampler;
 
 struct VsIn {
-  @location(0) pos: vec2<f32>,
-  @location(1) uv: vec2<f32>,
-  @location(2) color: vec4<f32>,
-  @location(3) shape_flags: vec2<f32>,
+	@location(0) pos: vec2<f32>,
+	@location(1) uv: vec2<f32>,
+	@location(2) color: vec4<f32>,
+	// x = shape, y = shape_param, z = aspect (width / height), w = grad_mode
+	@location(3) shape_flags: vec4<f32>,
+	@location(4) color2: vec4<f32>,
+	@location(5) grad_angle: f32,
 }
 struct VsOut {
-  @builtin(position) clip: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) color: vec4<f32>,
-  @location(2) shape: f32,
-  @location(3) param: f32,
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+	@location(1) color: vec4<f32>,
+	@location(2) color2: vec4<f32>,
+	@location(3) shape_flags: vec4<f32>,
+	@location(4) grad_angle: f32,
 }
-@vertex fn vs_2d(v: VsIn) -> VsOut {
-  var o: VsOut;
-  o.clip = vec4<f32>(v.pos, 0.0, 1.0);
-  o.uv = v.uv;
-  o.color = v.color;
-  o.shape = v.shape_flags.x;
-  o.param = v.shape_flags.y;
-  return o;
+@vertex
+fn vs_2d(v: VsIn) -> VsOut {
+	var out: VsOut;
+	out.clip = vec4<f32>(v.pos, 0.0, 1.0);
+	out.uv = v.uv;
+	out.color = v.color;
+	out.color2 = v.color2;
+	out.shape_flags = v.shape_flags;
+	out.grad_angle = v.grad_angle;
+	return out;
 }
-@fragment fn fs_2d(i: VsOut) -> @location(0) vec4<f32> {
-  let texel = textureSample(sprite_tex, sprite_samp, i.uv);
-  let p = i.uv * 2.0 - vec2<f32>(1.0, 1.0);
-  let r = length(p);
-  let alpha = i.color.a;
-  if (i.shape > 0.5 && i.shape < 1.5) {
-    let mask = 1.0 - smoothstep(0.92, 1.0, r);
-    if (mask <= 0.01) { discard; }
-    let a = alpha * mask;
-    return vec4<f32>(i.color.rgb * a, a);
-  } else if (i.shape >= 1.5 && i.shape < 2.5) {
-    let th = select(i.param, 0.34, i.param <= 0.001);
-    let inner_r = clamp(0.96 - th, 0.05, 0.94);
-    let aa = min(0.04, th * 0.35);
-    let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-    let inner = smoothstep(inner_r - aa, inner_r + aa, r);
-    let mask = outer * inner;
-    if (mask <= 0.01) { discard; }
-    let a = alpha * mask;
-    return vec4<f32>(i.color.rgb * a, a);
-  } else if (i.shape >= 2.5 && i.shape < 3.5) {
-    let d = abs(p.x) + abs(p.y);
-    let mask = 1.0 - smoothstep(0.92, 1.0, d);
-    if (mask <= 0.01) { discard; }
-    let a = alpha * mask;
-    return vec4<f32>(i.color.rgb * a, a);
-  } else if (i.shape >= 4.5 && i.shape < 5.5) {
-    let th = select(i.param, 0.06, i.param <= 0.001);
-    let inner_r = clamp(0.96 - th, 0.05, 0.94);
-    let aa = min(0.04, th * 0.35);
-    let outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-    let inner = smoothstep(inner_r - aa, inner_r + aa, r);
-    let ang = atan2(p.y, p.x);
-    let dash = step(0.0, sin(ang * 14.0));
-    let mask = outer * inner * dash;
-    if (mask <= 0.01) { discard; }
-    let a = alpha * mask;
-    return vec4<f32>(i.color.rgb * a, a);
-  } else if (i.shape >= 3.5 && i.shape < 4.5) {
-    let a = texel.a * alpha;
-    if (a <= 0.01) { discard; }
-    return vec4<f32>(texel.rgb * i.color.rgb * alpha, a);
-  } else if (i.shape >= 5.5 && i.shape < 6.5) {
-    let ang = atan2(p.x, -p.y);
-    let normalized = select(ang, ang + 6.2831853, ang < 0.0) / 6.2831853;
-    if (normalized > i.param) { discard; }
-    let mask = 1.0 - smoothstep(0.92, 1.0, r);
-    if (mask <= 0.01) { discard; }
-    let a = alpha * mask;
-    return vec4<f32>(i.color.rgb * a, a);
-  }
-  return vec4<f32>(i.color.rgb * texel.rgb * alpha, texel.a * alpha);
+
+// Half extents of the quad in units of its shorter side.
+fn quad_extent(aspect: f32) -> vec2<f32> {
+	return vec2<f32>(max(aspect, 1.0), max(1.0 / aspect, 1.0)) * 0.5;
+}
+// Rounded rectangle SDF, anti-aliased over one screen pixel.
+fn rounded_rect_mask(in: VsOut) -> f32 {
+	let ext = quad_extent(in.shape_flags.z);
+	let radius = clamp(in.shape_flags.y, 0.0, 0.5);
+	let q = abs((in.uv - vec2<f32>(0.5, 0.5)) * 2.0 * ext) - ext + vec2<f32>(radius, radius);
+	let d = length(max(q, vec2<f32>(0.0, 0.0))) + min(max(q.x, q.y), 0.0) - radius;
+	let aa = max(length(vec2<f32>(dpdx(d), dpdy(d))), 0.00001);
+	return clamp(0.5 - d / aa, 0.0, 1.0);
+}
+// Anti-aliased ring with normalized thickness.
+fn ring_mask(r: f32, th: f32) -> f32 {
+	let inner_r = clamp(0.96 - th, 0.05, 0.94);
+	let aa = min(0.04, th * 0.35);
+	return (1.0 - smoothstep(0.96 - aa, 1.0, r)) * smoothstep(inner_r - aa, inner_r + aa, r);
+}
+fn quad_mask(in: VsOut) -> f32 {
+	// Screen-space derivatives must run before the per-shape branch.
+	let rounded = rounded_rect_mask(in);
+	let p = in.uv * 2.0 - vec2<f32>(1.0, 1.0);
+	let r = length(p);
+	let param = in.shape_flags.y;
+	switch (u32(in.shape_flags.x + 0.5)) {
+		case 1u: {
+			return 1.0 - smoothstep(0.92, 1.0, r);
+		}
+		case 2u: {
+			return ring_mask(r, select(param, 0.34, param <= 0.001));
+		}
+		case 3u: {
+			return 1.0 - smoothstep(0.92, 1.0, abs(p.x) + abs(p.y));
+		}
+		case 5u: {
+			// 14 dashes around the circumference
+			return ring_mask(r, select(param, 0.06, param <= 0.001)) * step(0.0, sin(atan2(p.y, p.x) * 14.0));
+		}
+		case 6u: {
+			// Clockwise pie wedge from 12 o'clock (param = fraction in [0, 1])
+			let ang = atan2(p.x, -p.y);
+			let turn = select(ang, ang + 6.2831853, ang < 0.0) / 6.2831853;
+			return (1.0 - smoothstep(0.92, 1.0, r)) * step(turn, param);
+		}
+		case 7u: {
+			return rounded;
+		}
+		default: {
+			return 1.0;
+		}
+	}
+}
+fn grad_t(in: VsOut) -> f32 {
+	if (in.shape_flags.w < 1.5) {
+		let ext = quad_extent(in.shape_flags.z);
+		let dir = vec2<f32>(cos(in.grad_angle), sin(in.grad_angle));
+		let p = (in.uv - vec2<f32>(0.5, 0.5)) * 2.0 * ext;
+		return clamp(dot(p, dir) / (2.0 * dot(abs(dir), ext)) + 0.5, 0.0, 1.0);
+	}
+	let r = clamp(length(in.uv * 2.0 - vec2<f32>(1.0, 1.0)), 0.0, 1.0);
+	return pow(r, select(1.0, in.grad_angle, in.grad_angle > 0.0));
+}
+// Straight-alpha fill. Both stops are mixed premultiplied so a transparent stop adds no color fringe.
+fn fill_straight(in: VsOut) -> vec4<f32> {
+	if (in.shape_flags.w < 0.5) {
+		return in.color;
+	}
+	let t = grad_t(in);
+	let a = mix(in.color.a, in.color2.a, t);
+	let rgb = mix(in.color.rgb * in.color.a, in.color2.rgb * in.color2.a, t);
+	return vec4<f32>(rgb / max(a, 0.00001), a);
+}
+fn fill_premultiplied(in: VsOut) -> vec4<f32> {
+	if (in.shape_flags.w < 0.5) {
+		return in.color;
+	}
+	return mix(in.color, in.color2, grad_t(in));
+}
+
+// Straight-alpha color of the masked quad.
+fn shade_straight(in: VsOut) -> vec4<f32> {
+	let c = textureSample(sprite_tex, sprite_samp, in.uv) * fill_straight(in);
+	return vec4<f32>(c.rgb, c.a * quad_mask(in));
+}
+@fragment
+fn fs_2d(in: VsOut) -> @location(0) vec4<f32> {
+	let c = shade_straight(in);
+	if (in.shape_flags.x > 0.5 && c.a <= 0.002) { discard; }
+	return c;
+}
+@fragment
+fn fs_2d_premultiply(in: VsOut) -> @location(0) vec4<f32> {
+	let c = shade_straight(in);
+	if (in.shape_flags.x > 0.5 && c.a <= 0.002) { discard; }
+	return vec4<f32>(c.rgb * c.a, c.a);
+}
+@fragment
+fn fs_2d_premultiplied(in: VsOut) -> @location(0) vec4<f32> {
+	return textureSample(sprite_tex, sprite_samp, in.uv) * fill_premultiplied(in) * quad_mask(in);
 }
 `;
 
-const GLSL_VERT = `#version 300 es
+// This backend uploads textures premultiplied, so its entry points take premultiplied texels and always
+// output premultiplied alpha. Render targets keep whatever was drawn into them, so BLEND_PREMULTIPLIED
+// samples them unchanged through fs_2d_premultiplied, and recovers the original bytes of uploaded textures.
+const WGSL_SHADER = QUAD2D_WGSL + `
+@fragment
+fn fs_2d_premul_tex(in: VsOut) -> @location(0) vec4<f32> {
+	let fill = fill_straight(in);
+	let texel = textureSample(sprite_tex, sprite_samp, in.uv);
+	let c = vec4<f32>(texel.rgb * fill.rgb * fill.a, texel.a * fill.a) * quad_mask(in);
+	if (in.shape_flags.x > 0.5 && c.a <= 0.002) { discard; }
+	return c;
+}
+@fragment
+fn fs_2d_premultiplied_upload(in: VsOut) -> @location(0) vec4<f32> {
+	let texel = textureSample(sprite_tex, sprite_samp, in.uv);
+	let raw = vec4<f32>(texel.rgb / max(texel.a, 0.00001), texel.a);
+	return raw * fill_premultiplied(in) * quad_mask(in);
+}
+`;
+
+// GLSL ES 3.00 port of QUAD2D_WGSL. bloody_web3d.js shares these pieces.
+export const QUAD2D_GLSL_VERT = `#version 300 es
 precision highp float;
 layout(location=0) in vec2 a_pos;
 layout(location=1) in vec2 a_uv;
 layout(location=2) in vec4 a_color;
-layout(location=3) in vec2 a_shape_flags;
+layout(location=3) in vec4 a_shape_flags;
+layout(location=4) in vec4 a_color2;
+layout(location=5) in float a_grad_angle;
 uniform float u_flip_y;
 out vec2 v_uv;
 out vec4 v_color;
-out float v_shape;
-out float v_param;
+out vec4 v_color2;
+out vec4 v_shape_flags;
+out float v_grad_angle;
 void main() {
   gl_Position = vec4(a_pos.x, a_pos.y * u_flip_y, 0.0, 1.0);
   v_uv = a_uv;
   v_color = a_color;
-  v_shape = a_shape_flags.x;
-  v_param = a_shape_flags.y;
+  v_color2 = a_color2;
+  v_shape_flags = a_shape_flags;
+  v_grad_angle = a_grad_angle;
 }`;
 
-const GLSL_FRAG = `#version 300 es
+export const QUAD2D_GLSL_FRAG_COMMON = `#version 300 es
 precision highp float;
 in vec2 v_uv;
 in vec4 v_color;
-in float v_shape;
-in float v_param;
+in vec4 v_color2;
+in vec4 v_shape_flags; // x = shape, y = shape_param, z = aspect, w = grad_mode
+in float v_grad_angle;
 uniform sampler2D u_tex;
 out vec4 outColor;
-void main() {
-  if (v_shape < 0.5) {
-    vec4 texel = texture(u_tex, v_uv);
-    float a = v_color.a * texel.a;
-    if (a <= 0.005) discard;
-    outColor = vec4(v_color.rgb * texel.rgb * v_color.a, a);
-    return;
-  }
-  if (v_shape >= 3.5 && v_shape < 4.5) {
-    vec4 texel = texture(u_tex, v_uv);
-    float a = texel.a * v_color.a;
-    if (a <= 0.01) discard;
-    outColor = vec4(texel.rgb * v_color.rgb * v_color.a, a);
-    return;
-  }
-  vec2 p = v_uv * 2.0 - vec2(1.0, 1.0);
+
+vec2 quad_extent(float aspect) {
+  return vec2(max(aspect, 1.0), max(1.0 / aspect, 1.0)) * 0.5;
+}
+float rounded_rect_mask() {
+  vec2 ext = quad_extent(v_shape_flags.z);
+  float radius = clamp(v_shape_flags.y, 0.0, 0.5);
+  vec2 q = abs((v_uv - vec2(0.5)) * 2.0 * ext) - ext + vec2(radius);
+  float d = length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+  float aa = max(length(vec2(dFdx(d), dFdy(d))), 0.00001);
+  return clamp(0.5 - d / aa, 0.0, 1.0);
+}
+float ring_mask(float r, float th) {
+  float inner_r = clamp(0.96 - th, 0.05, 0.94);
+  float aa = min(0.04, th * 0.35);
+  return (1.0 - smoothstep(0.96 - aa, 1.0, r)) * smoothstep(inner_r - aa, inner_r + aa, r);
+}
+float quad_mask() {
+  float rounded = rounded_rect_mask();
+  vec2 p = v_uv * 2.0 - vec2(1.0);
   float r = length(p);
-  float alpha = v_color.a;
-  if (v_shape < 1.5) {
-    float mask = 1.0 - smoothstep(0.92, 1.0, r);
-    if (mask <= 0.01) discard;
-    float a = alpha * mask;
-    outColor = vec4(v_color.rgb * a, a);
-    return;
-  } else if (v_shape < 2.5) {
-    float th = v_param <= 0.001 ? 0.34 : v_param;
-    float inner_r = clamp(0.96 - th, 0.05, 0.94);
-    float aa = min(0.04, th * 0.35);
-    float outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-    float inner = smoothstep(inner_r - aa, inner_r + aa, r);
-    float mask = outer * inner;
-    if (mask <= 0.01) discard;
-    float a = alpha * mask;
-    outColor = vec4(v_color.rgb * a, a);
-    return;
-  } else if (v_shape < 3.5) {
-    float d = abs(p.x) + abs(p.y);
-    float mask = 1.0 - smoothstep(0.92, 1.0, d);
-    if (mask <= 0.01) discard;
-    float a = alpha * mask;
-    outColor = vec4(v_color.rgb * a, a);
-    return;
-  } else if (v_shape < 5.5) {
-    float th = v_param <= 0.001 ? 0.06 : v_param;
-    float inner_r = clamp(0.96 - th, 0.05, 0.94);
-    float aa = min(0.04, th * 0.35);
-    float outer = 1.0 - smoothstep(0.96 - aa, 1.0, r);
-    float inner = smoothstep(inner_r - aa, inner_r + aa, r);
-    float ang = atan(p.y, p.x);
-    float dash = step(0.0, sin(ang * 14.0));
-    float mask = outer * inner * dash;
-    if (mask <= 0.01) discard;
-    float a = alpha * mask;
-    outColor = vec4(v_color.rgb * a, a);
-    return;
-  } else if (v_shape < 6.5) {
-    float ang = atan(p.x, -p.y);
-    float normalized = (ang < 0.0 ? ang + 6.2831853 : ang) / 6.2831853;
-    if (normalized > v_param) discard;
-    float mask = 1.0 - smoothstep(0.92, 1.0, r);
-    if (mask <= 0.01) discard;
-    float a = alpha * mask;
-    outColor = vec4(v_color.rgb * a, a);
+  float param = v_shape_flags.y;
+  switch (int(v_shape_flags.x + 0.5)) {
+    case 1:
+      return 1.0 - smoothstep(0.92, 1.0, r);
+    case 2:
+      return ring_mask(r, param <= 0.001 ? 0.34 : param);
+    case 3:
+      return 1.0 - smoothstep(0.92, 1.0, abs(p.x) + abs(p.y));
+    case 5:
+      return ring_mask(r, param <= 0.001 ? 0.06 : param) * step(0.0, sin(atan(p.y, p.x) * 14.0));
+    case 6: {
+      float ang = atan(p.x, -p.y);
+      float turn = (ang < 0.0 ? ang + 6.2831853 : ang) / 6.2831853;
+      return (1.0 - smoothstep(0.92, 1.0, r)) * step(turn, param);
+    }
+    case 7:
+      return rounded;
+    default:
+      return 1.0;
+  }
+}
+float grad_t() {
+  if (v_shape_flags.w < 1.5) {
+    vec2 ext = quad_extent(v_shape_flags.z);
+    vec2 dir = vec2(cos(v_grad_angle), sin(v_grad_angle));
+    vec2 p = (v_uv - vec2(0.5)) * 2.0 * ext;
+    return clamp(dot(p, dir) / (2.0 * dot(abs(dir), ext)) + 0.5, 0.0, 1.0);
+  }
+  float r = clamp(length(v_uv * 2.0 - vec2(1.0)), 0.0, 1.0);
+  return pow(r, v_grad_angle > 0.0 ? v_grad_angle : 1.0);
+}
+vec4 fill_straight() {
+  if (v_shape_flags.w < 0.5) return v_color;
+  float t = grad_t();
+  float a = mix(v_color.a, v_color2.a, t);
+  vec3 rgb = mix(v_color.rgb * v_color.a, v_color2.rgb * v_color2.a, t);
+  return vec4(rgb / max(a, 0.00001), a);
+}
+vec4 fill_premultiplied() {
+  if (v_shape_flags.w < 0.5) return v_color;
+  return mix(v_color, v_color2, grad_t());
+}
+`;
+
+const FILL_STRAIGHT = 0; // straight fill, premultiplied texel (every mode except BLEND_PREMULTIPLIED)
+const FILL_PREMULTIPLIED = 1; // premultiplied fill, texel sampled unchanged (render targets)
+const FILL_PREMULTIPLIED_UPLOAD = 2; // premultiplied fill, original bytes of an uploaded texel
+
+const GLSL_FRAG = QUAD2D_GLSL_FRAG_COMMON + `
+uniform int u_fill;
+void main() {
+  vec4 texel = texture(u_tex, v_uv);
+  float mask = quad_mask();
+  if (u_fill == ${FILL_STRAIGHT}) {
+    vec4 fill = fill_straight();
+    vec4 c = vec4(texel.rgb * fill.rgb * fill.a, texel.a * fill.a) * mask;
+    if (v_shape_flags.x > 0.5 && c.a <= 0.002) discard;
+    outColor = c;
     return;
   }
-  vec4 texel = texture(u_tex, v_uv);
-  outColor = vec4(v_color.rgb * texel.rgb * alpha, texel.a * alpha);
+  if (u_fill == ${FILL_PREMULTIPLIED_UPLOAD}) texel.rgb /= max(texel.a, 0.00001);
+  outColor = texel * fill_premultiplied() * mask;
 }`;
 
 // ---------------------------------------------------------------------------
@@ -282,7 +456,7 @@ function createWebGL2Backend(canvas, textureMap) {
     return sh;
   }
 
-  const vs = compileShader(gl.VERTEX_SHADER, GLSL_VERT);
+  const vs = compileShader(gl.VERTEX_SHADER, QUAD2D_GLSL_VERT);
   const fs = compileShader(gl.FRAGMENT_SHADER, GLSL_FRAG);
   const prog = gl.createProgram();
   gl.attachShader(prog, vs);
@@ -299,26 +473,22 @@ function createWebGL2Backend(canvas, textureMap) {
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
   gl.bufferData(gl.ARRAY_BUFFER, vboCapacity, gl.DYNAMIC_DRAW);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, VERT_STRIDE, 0);
-  gl.enableVertexAttribArray(1);
-  gl.vertexAttribPointer(1, 2, gl.FLOAT, false, VERT_STRIDE, 8);
-  gl.enableVertexAttribArray(2);
-  gl.vertexAttribPointer(2, 4, gl.FLOAT, false, VERT_STRIDE, 16);
-  gl.enableVertexAttribArray(3);
-  gl.vertexAttribPointer(3, 2, gl.FLOAT, false, VERT_STRIDE, 32);
+  bindGlQuadAttributes(gl);
   gl.bindVertexArray(null);
 
   const uTexLoc = gl.getUniformLocation(prog, "u_tex");
   const uFlipYLoc = gl.getUniformLocation(prog, "u_flip_y");
+  const uFillLoc = gl.getUniformLocation(prog, "u_fill");
   gl.useProgram(prog);
   gl.uniform1i(uTexLoc, 0);
   gl.uniform1f(uFlipYLoc, 1.0);
+  gl.uniform1i(uFillLoc, FILL_STRAIGHT);
+  let curFill = FILL_STRAIGHT;
 
   const glTextures = new Map();
   const glFbos = new Map();
   let activeRtTex = null;
-  let activeRtId = -1;
+  const rtIds = new Set(); // texture ids last written by a render target pass
   const whiteTex = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, whiteTex);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 2, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(16).fill(255));
@@ -381,14 +551,12 @@ function createWebGL2Backend(canvas, textureMap) {
   let curTex = -1;
   let scissorEnabled = false;
 
+  const blendStates = BLEND_CODES.map(premultipliedOutputBlendState);
+
   function applyBlend(mode) {
     if (mode === curBlend) return;
     curBlend = mode;
-    if (mode === BLEND_ADDITIVE) {
-      gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
-    } else {
-      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    }
+    applyGlBlendState(gl, blendStates[mode]);
   }
 
   function applyTexture(id) {
@@ -403,6 +571,7 @@ function createWebGL2Backend(canvas, textureMap) {
     gl,
     uploadTexture(id, source) {
       uploadTexture(id, source);
+      rtIds.delete(id);
       curTex = -1;
     },
     beginRenderTarget(id, w, h, clearR, clearG, clearB, clearA) {
@@ -429,7 +598,7 @@ function createWebGL2Backend(canvas, textureMap) {
         gl.bindFramebuffer(gl.FRAMEBUFFER, entry.fbo);
       }
       activeRtTex = entry.tex;
-      activeRtId = id;
+      rtIds.add(id);
       if (scissorEnabled) {
         gl.disable(gl.SCISSOR_TEST);
         scissorEnabled = false;
@@ -440,7 +609,6 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.useProgram(prog);
       gl.uniform1f(uFlipYLoc, -1.0);
       gl.bindVertexArray(vao);
-      gl.enable(gl.BLEND);
       gl.activeTexture(gl.TEXTURE0);
       curBlend = -1;
       curTex = -1;
@@ -455,7 +623,6 @@ function createWebGL2Backend(canvas, textureMap) {
         gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       }
       activeRtTex = null;
-      activeRtId = -1;
       gl.useProgram(prog);
       gl.uniform1f(uFlipYLoc, 1.0);
       curTex = -1;
@@ -472,7 +639,6 @@ function createWebGL2Backend(canvas, textureMap) {
       gl.useProgram(prog);
       gl.uniform1f(uFlipYLoc, 1.0);
       gl.bindVertexArray(vao);
-      gl.enable(gl.BLEND);
       gl.activeTexture(gl.TEXTURE0);
       curBlend = -1;
       curTex = -1;
@@ -492,9 +658,17 @@ function createWebGL2Backend(canvas, textureMap) {
     setScissor(x, y, w, h) {
       gl.enable(gl.SCISSOR_TEST);
       scissorEnabled = true;
-      gl.scissor(x, canvas.height - y - h, w, h);
+      // Render targets are drawn with u_flip_y = -1, so their row 0 is already the top row.
+      gl.scissor(x, activeRtTex ? y : canvas.height - y - h, w, h);
     },
     draw(vertCount, firstVert) {
+      const fill = curBlend !== BLEND_PREMULTIPLIED
+        ? FILL_STRAIGHT
+        : rtIds.has(curTex) ? FILL_PREMULTIPLIED : FILL_PREMULTIPLIED_UPLOAD;
+      if (fill !== curFill) {
+        gl.uniform1i(uFillLoc, fill);
+        curFill = fill;
+      }
       gl.drawArrays(gl.TRIANGLES, firstVert, vertCount);
     },
     endFrame() {
@@ -529,46 +703,28 @@ async function createWebGPUBackend(canvas, textureMap) {
   });
   const pipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bgLayout] });
 
-  function makePipeline(blendMode) {
-    let blend;
-    if (blendMode === BLEND_ADDITIVE) {
-      blend = {
-        color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-        alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-      };
-    } else {
-      blend = {
-        color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-        alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-      };
-    }
+  function makePipeline(blendMode, entryPoint) {
     return device.createRenderPipeline({
       layout: pipeLayout,
       vertex: {
         module,
         entryPoint: "vs_2d",
-        buffers: [{
-          arrayStride: VERT_STRIDE,
-          attributes: [
-            { shaderLocation: 0, offset: 0, format: "float32x2" },
-            { shaderLocation: 1, offset: 8, format: "float32x2" },
-            { shaderLocation: 2, offset: 16, format: "float32x4" },
-            { shaderLocation: 3, offset: 32, format: "float32x2" },
-          ],
-        }],
+        buffers: [{ arrayStride: VERT_STRIDE, attributes: VERT_ATTRIBUTES }],
       },
-      fragment: { module, entryPoint: "fs_2d", targets: [{ format, blend }] },
+      fragment: { module, entryPoint, targets: [{ format, blend: premultipliedOutputBlendState(blendMode) }] },
       primitive: { topology: "triangle-list" },
     });
   }
 
-  const pipeAlpha = makePipeline(BLEND_ALPHA);
-  const pipeAdd = makePipeline(BLEND_ADDITIVE);
-  const pipePremul = makePipeline(BLEND_PREMULTIPLIED);
+  // Indexed by blend code
+  const pipelines = BLEND_CODES.map((code) =>
+    makePipeline(code, code === BLEND_PREMULTIPLIED ? "fs_2d_premultiplied_upload" : "fs_2d_premul_tex"));
+  const pipePremultipliedRt = makePipeline(BLEND_PREMULTIPLIED, "fs_2d_premultiplied");
   const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
 
   const gpuTextures = new Map();
   const bindGroups = new Map();
+  const rtIds = new Set(); // texture ids last written by a render target pass
 
   function uploadTexture(id, source) {
     const width = source.width || source.displayWidth || 2;
@@ -661,15 +817,16 @@ async function createWebGPUBackend(canvas, textureMap) {
       }],
     });
     pass.setVertexBuffer(0, vbuf);
-    let lastBlend = -1;
+    let lastPipe = null;
     let lastTex = -1;
     for (let i = 0; i < numDraws; i++) {
-      const b = drawBlend[i];
-      if (b !== lastBlend) {
-        pass.setPipeline(b === BLEND_ADDITIVE ? pipeAdd : b === BLEND_PREMULTIPLIED ? pipePremul : pipeAlpha);
-        lastBlend = b;
-      }
       const t = drawTex[i];
+      const b = drawBlend[i];
+      const pipe = b === BLEND_PREMULTIPLIED && rtIds.has(t) ? pipePremultipliedRt : pipelines[b];
+      if (pipe !== lastPipe) {
+        pass.setPipeline(pipe);
+        lastPipe = pipe;
+      }
       if (t !== lastTex) {
         pass.setBindGroup(0, bindGroups.get(t) || bindGroups.get(0));
         lastTex = t;
@@ -688,8 +845,12 @@ async function createWebGPUBackend(canvas, textureMap) {
   return {
     kind: "WebGPU",
     device,
-    uploadTexture(id, source) { uploadTexture(id, source); },
+    uploadTexture(id, source) {
+      uploadTexture(id, source);
+      rtIds.delete(id);
+    },
     beginRenderTarget(id, w, h, r, g, b, a) {
+      rtIds.add(id);
       let tex = gpuTextures.get(id);
       if (!tex || tex.width !== w || tex.height !== h) {
         if (tex) tex.destroy();

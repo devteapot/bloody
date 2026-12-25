@@ -2,6 +2,16 @@
 // Executes BOTH legacy 2D opcodes (1..12) and unified 3D/PBR/shadow/depth/bind-group/compute opcodes (13..36)
 // emitted into Wasm linear memory, polls up to 4 connected gamepads via `navigator.getGamepads()`, and drives dual-rumble haptics.
 
+import {
+  BLEND_ALPHA,
+  BLEND_CODES,
+  QUAD2D_WGSL,
+  VERT_ATTRIBUTES,
+  VERT_STRIDE,
+  blendStateFromCode,
+  quadFragmentEntry,
+} from "./bloody_web2d.js";
+
 export const WASM_OP = Object.freeze({
   CLEAR_PASS: 1,
   WRITE_BUF: 2,
@@ -55,7 +65,6 @@ export const WASM_OP = Object.freeze({
 });
 
 const PIPE_FLAG_CULL_BACK = 1;
-const PIPE_FLAG_ADDITIVE = 2;
 const PIPE_FLAG_DEPTH_WRITE = 4;
 const PIPE_FLAG_DEPTH_ONLY = 8;
 
@@ -64,10 +73,6 @@ const PASS_FLAG_DEPTH_ONLY = 1;
 const BG_KIND_BUFFER = 1;
 const BG_KIND_TEXTURE = 2;
 const BG_KIND_SAMPLER = 3;
-
-const BLEND_ALPHA = 0;
-const BLEND_ADDITIVE = 1;
-const BLEND_PREMULTIPLIED = 2;
 
 // Numeric WebGPU usage/stage constants so the executor runs cleanly in Node.js without browser globals
 const BUF_USAGE_COPY_DST = 0x0008;
@@ -93,41 +98,6 @@ const PAD_DPAD_UP = 1 << 10;
 const PAD_DPAD_DOWN = 1 << 11;
 const PAD_DPAD_LEFT = 1 << 12;
 const PAD_DPAD_RIGHT = 1 << 13;
-
-const SHADER_2D_WGSL = `
-@group(0) @binding(0) var sprite_tex: texture_2d<f32>;
-@group(0) @binding(1) var sprite_samp: sampler;
-
-struct VsIn {
-  @location(0) pos: vec2<f32>,
-  @location(1) uv: vec2<f32>,
-  @location(2) color: vec4<f32>,
-  @location(3) shape_flags: vec2<f32>,
-}
-struct VsOut {
-  @builtin(position) clip: vec4<f32>,
-  @location(0) uv: vec2<f32>,
-  @location(1) color: vec4<f32>,
-  @location(2) shape: f32,
-}
-@vertex fn vs_2d(v: VsIn) -> VsOut {
-  var o: VsOut;
-  o.clip = vec4<f32>(v.pos, 0.0, 1.0);
-  o.uv = v.uv;
-  o.color = v.color;
-  o.shape = v.shape_flags.x;
-  return o;
-}
-@fragment fn fs_2d(i: VsOut) -> @location(0) vec4<f32> {
-  let texel = textureSample(sprite_tex, sprite_samp, i.uv);
-  let p = i.uv * 2.0 - vec2<f32>(1.0, 1.0);
-  let r = length(p);
-  if (i.shape > 0.5 && i.shape < 1.5 && r > 1.0) { discard; }
-  if (i.shape >= 1.5 && i.shape < 2.5 && (r > 1.0 || r < 0.6)) { discard; }
-  if (i.shape >= 2.5 && i.shape < 3.5 && (abs(p.x) + abs(p.y)) > 1.0) { discard; }
-  return vec4<f32>(i.color.rgb * texel.rgb, i.color.a * texel.a);
-}
-`;
 
 const textDecoder = new TextDecoder("utf-8");
 
@@ -171,6 +141,10 @@ function vertexFormatFromCode(code) {
     case 5: return "unorm8x4";
     default: return "float32x3";
   }
+}
+
+function compareFunctionFromCode(code) {
+  return ["less", "less-equal", "equal", "greater", "greater-equal", "not-equal", "never", "always"][code] ?? "less";
 }
 
 function indexFormatFromCode(code) {
@@ -224,7 +198,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
   let legacy2d = null;
   function ensureLegacy2D() {
     if (legacy2d) return legacy2d;
-    const module = device.createShaderModule({ code: SHADER_2D_WGSL });
+    const module = device.createShaderModule({ code: QUAD2D_WGSL });
     const bgLayout = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: SHADER_STAGE_FRAGMENT, texture: { sampleType: "float" } },
@@ -233,40 +207,17 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     });
     const pipeLayout = device.createPipelineLayout({ bindGroupLayouts: [bgLayout] });
 
-    const makePipe = (blendMode) => {
-      const blend = blendMode === BLEND_ADDITIVE
-        ? {
-            color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-            alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-          }
-        : blendMode === BLEND_PREMULTIPLIED
-          ? {
-              color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-              alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-            }
-          : {
-              color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-              alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-            };
-      return device.createRenderPipeline({
-        layout: pipeLayout,
-        vertex: {
-          module,
-          entryPoint: "vs_2d",
-          buffers: [{
-            arrayStride: 40,
-            attributes: [
-              { shaderLocation: 0, offset: 0, format: "float32x2" },
-              { shaderLocation: 1, offset: 8, format: "float32x2" },
-              { shaderLocation: 2, offset: 16, format: "float32x4" },
-              { shaderLocation: 3, offset: 32, format: "float32x2" },
-            ],
-          }],
-        },
-        fragment: { module, entryPoint: "fs_2d", targets: [{ format, blend }] },
-        primitive: { topology: "triangle-list" },
-      });
-    };
+    // Indexed by blend code
+    const pipelines = BLEND_CODES.map((code) => device.createRenderPipeline({
+      layout: pipeLayout,
+      vertex: {
+        module,
+        entryPoint: "vs_2d",
+        buffers: [{ arrayStride: VERT_STRIDE, attributes: VERT_ATTRIBUTES }],
+      },
+      fragment: { module, entryPoint: quadFragmentEntry(code), targets: [{ format, blend: blendStateFromCode(code) }] },
+      primitive: { topology: "triangle-list" },
+    }));
 
     const whiteTex = device.createTexture({
       size: [2, 2, 1],
@@ -297,9 +248,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
 
     legacy2d = {
       bgLayout,
-      pipeAlpha: makePipe(BLEND_ALPHA),
-      pipeAdd: makePipe(BLEND_ADDITIVE),
-      pipePremul: makePipe(BLEND_PREMULTIPLIED),
+      pipelines,
       whiteTex,
       texBindGroups,
       vbuf,
@@ -438,13 +387,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         let lastTex = -1;
         for (const d of legacyDraws) {
           if (d.blend !== lastBlend) {
-            pass.setPipeline(
-              d.blend === BLEND_ADDITIVE
-                ? l2d.pipeAdd
-                : d.blend === BLEND_PREMULTIPLIED
-                  ? l2d.pipePremul
-                  : l2d.pipeAlpha,
-            );
+            pass.setPipeline(l2d.pipelines[d.blend]);
             lastBlend = d.blend;
           }
           if (d.tex !== lastTex) {
@@ -764,15 +707,16 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const hasDepth = dv.getUint32(off + 12, true) !== 0;
           const depthFmt = textureFormatFromCode(dv.getUint32(off + 16, true));
           const flags = dv.getUint32(off + 20, true);
-          const vertexStride = dv.getUint32(off + 24, true);
-          const attrCount = dv.getUint32(off + 28, true);
+          const blendCode = dv.getUint32(off + 24, true);
+          const vertexStride = dv.getUint32(off + 28, true);
+          const attrCount = dv.getUint32(off + 32, true);
 
           const shader = shaders.get(shaderId);
           if (!shader) {
             throw new Error(`Bloody WebGPU: render pipeline ${id} references unknown shader ${shaderId}`);
           }
 
-          let cur = off + 32;
+          let cur = off + 36;
           const attributes = [];
           for (let i = 0; i < attrCount; i++) {
             const shaderLocation = dv.getUint32(cur, true);
@@ -792,7 +736,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const fsEntry = textDecoder.decode(u8.subarray(cur, cur + fsLen));
 
           const cullBack = (flags & PIPE_FLAG_CULL_BACK) !== 0;
-          const additive = (flags & PIPE_FLAG_ADDITIVE) !== 0;
           const depthWrite = (flags & PIPE_FLAG_DEPTH_WRITE) !== 0;
           const depthOnly = (flags & PIPE_FLAG_DEPTH_ONLY) !== 0;
 
@@ -815,22 +758,10 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           };
 
           if (!depthOnly) {
-            const blend = {
-              color: {
-                operation: "add",
-                srcFactor: "src-alpha",
-                dstFactor: additive ? "one" : "one-minus-src-alpha",
-              },
-              alpha: {
-                operation: "add",
-                srcFactor: "one",
-                dstFactor: additive ? "one" : "one-minus-src-alpha",
-              },
-            };
             pipeDesc.fragment = {
               module: shader,
               entryPoint: fsEntry,
-              targets: [{ format: colorFmt, blend }],
+              targets: [{ format: colorFmt, blend: blendStateFromCode(blendCode) }],
             };
           }
 
@@ -1173,9 +1104,10 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const sampleCount = Math.max(1, dv.getUint32(off + 36, true));
           const depthWrite = dv.getUint32(off + 40, true) !== 0;
           const depthOnly = dv.getUint32(off + 44, true) !== 0;
-          const stride = dv.getUint32(off + 48, true);
-          const attrCount = dv.getUint32(off + 52, true);
-          let cur = off + 56;
+          const depthCompare = compareFunctionFromCode(dv.getUint32(off + 48, true));
+          const stride = dv.getUint32(off + 52, true);
+          const attrCount = dv.getUint32(off + 56, true);
+          let cur = off + 60;
           const attrs = [];
           for (let i = 0; i < attrCount; i++) {
             attrs.push({
@@ -1206,30 +1138,14 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             multisample: { count: sampleCount },
           };
           if (!depthOnly) {
-            const target = { format: colorFmt };
-            if (blendCode === 1) {
-              target.blend = {
-                color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-              };
-            } else if (blendCode === 2) {
-              target.blend = {
-                color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
-                alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-              };
-            } else if (blendCode === 3) {
-              target.blend = {
-                color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-              };
-            }
+            const target = { format: colorFmt, blend: blendStateFromCode(blendCode) };
             desc.fragment = { module, entryPoint: fsEntry, targets: [target] };
           }
           if (hasDepth || depthOnly) {
             desc.depthStencil = {
               format: depthFmt,
               depthWriteEnabled: depthWrite,
-              depthCompare: depthOnly ? "less-equal" : "less",
+              depthCompare,
             };
           }
           if (renderPipelines.has(id)) {
@@ -1354,26 +1270,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           if (!module) {
             throw new Error(`Bloody WebGPU: MRT pipeline ${id} references unknown shader ${shaderId}`);
           }
-          const targets = colorFmts.map((fmt) => {
-            const t = { format: fmt };
-            if (blendCode === 1) {
-              t.blend = {
-                color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
-                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-              };
-            } else if (blendCode === 2) {
-              t.blend = {
-                color: { srcFactor: "src-alpha", dstFactor: "one", operation: "add" },
-                alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-              };
-            } else if (blendCode === 3) {
-              t.blend = {
-                color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-                alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
-              };
-            }
-            return t;
-          });
+          const targets = colorFmts.map((fmt) => ({ format: fmt, blend: blendStateFromCode(blendCode) }));
           const vertexBuffers = stride > 0 && attrs.length > 0
             ? [{ arrayStride: stride, attributes: attrs }]
             : [];
