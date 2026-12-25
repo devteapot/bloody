@@ -17,7 +17,9 @@ This repository incorporates adapted code from the following third-party project
   - `src/stage/shape/offset.blood`
   - `src/stage/shape/merge_edges.blood`
   - `src/stage/shape/merge.blood`
-- Destination in this repository: `pkg/path2d/`
+  - `src/verify/picture/golden.blood` (tile-statistics fingerprint algorithm)
+  - `src/verify/picture/flicker_qa.blood` (`check_pops_rgba8` 3-frame pop detector)
+- Destination in this repository: `pkg/path2d/`, `pkg/image_verify/`
 
 ```text
 MIT License
