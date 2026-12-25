@@ -20,6 +20,10 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0600
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
 #include <windows.h>
 #include <ctype.h>
 #else
@@ -102,6 +106,10 @@ typedef struct BhrWatchEntry {
     /* The system writes here while a read is pending, so it must not move with the entry. */
     OVERLAPPED *overlapped;
     uint8_t *buf;
+    DWORD vol_serial;
+    DWORD file_index_high;
+    DWORD file_index_low;
+    int has_id;
     int is_dir;
     int armed;
     char *leaf_name;
@@ -240,7 +248,6 @@ static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, 
 #if defined(__linux__)
 /* Returns 0 if a subdirectory exists but cannot be watched. Without `recursive` it only reports the entries. */
 static int bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int recursive, int emit_initial, int depth) {
-    if (depth >= BHR_MAX_RECURSIVE_DEPTH) return 0;
     DIR *dir = opendir(dir_path);
     if (!dir) return errno == ENOENT;
 
@@ -254,13 +261,18 @@ static int bhr_linux_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t d
         size_t name_len = strlen(name);
         size_t full_len = 0;
         char *full = bhr_join_path(dir_path, dir_len, name, name_len, &full_len);
-        if (!full) continue;
+        if (!full) {
+            ok = 0;
+            continue;
+        }
         struct stat st;
         if (lstat(full, &st) == 0) {
             // Files can arrive before the first inotify watch on a new directory.
             if (emit_initial) bhr_push_pending(w, full, full_len);
             if (recursive && S_ISDIR(st.st_mode)) {
-                if (bhr_watch_internal(w, full, full_len, 1, 0)) {
+                if (depth >= BHR_MAX_RECURSIVE_DEPTH) {
+                    ok = 0;
+                } else if (bhr_watch_internal(w, full, full_len, 1, 0)) {
                     ok = bhr_linux_watch_subdirs(w, full, full_len, 1, emit_initial, depth + 1) && ok;
                 } else if (lstat(full, &st) == 0) {
                     ok = 0;
@@ -368,12 +380,28 @@ static void bhr_apple_free_entry(BhrWatcher *w, size_t idx) {
 
 static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_changes, int depth);
 
-/* Without `recursive` it only reports the entries. */
-static void bhr_apple_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int recursive, int emit_initial, int depth) {
-    if (depth >= BHR_MAX_RECURSIVE_DEPTH) return;
-    DIR *dir = opendir(dir_path);
-    if (!dir) return;
+static void bhr_apple_push_user_root(BhrWatcher *w, const char *path, size_t len) {
+    int pushed = 0;
+    for (size_t i = 0; i < w->watch_len; ++i) {
+        const BhrWatchEntry *entry = &w->watches[i];
+        if (entry->dead || !entry->is_user) continue;
+        if ((entry->path_len == len && memcmp(entry->path, path, len) == 0) ||
+            bhr_is_descendant_path(entry->path, entry->path_len, path, len)) {
+            bhr_push_pending(w, entry->path, entry->path_len);
+            pushed = 1;
+        }
+    }
+    if (!pushed) {
+        bhr_push_pending(w, path, len);
+    }
+}
 
+/* Returns 0 if a subdirectory exists but cannot be watched. Without `recursive` it only reports the entries. */
+static int bhr_apple_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t dir_len, int recursive, int emit_initial, int depth) {
+    DIR *dir = opendir(dir_path);
+    if (!dir) return errno == ENOENT;
+
+    int ok = 1;
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
         const char *name = de->d_name;
@@ -383,17 +411,27 @@ static void bhr_apple_watch_subdirs(BhrWatcher *w, const char *dir_path, size_t 
         size_t name_len = strlen(name);
         size_t full_len = 0;
         char *full = bhr_join_path(dir_path, dir_len, name, name_len, &full_len);
-        if (!full) continue;
+        if (!full) {
+            ok = 0;
+            continue;
+        }
         struct stat st;
         if (lstat(full, &st) == 0) {
             if (emit_initial) bhr_push_pending(w, full, full_len);
-            if (recursive && S_ISDIR(st.st_mode) && bhr_watch_internal(w, full, full_len, 1, 0)) {
-                bhr_apple_watch_subdirs(w, full, full_len, 1, emit_initial, depth + 1);
+            if (recursive && S_ISDIR(st.st_mode)) {
+                if (depth >= BHR_MAX_RECURSIVE_DEPTH) {
+                    ok = 0;
+                } else if (bhr_watch_internal(w, full, full_len, 1, 0)) {
+                    ok = bhr_apple_watch_subdirs(w, full, full_len, 1, emit_initial, depth + 1) && ok;
+                } else if (lstat(full, &st) == 0) {
+                    ok = 0;
+                }
             }
         }
         free(full);
     }
     closedir(dir);
+    return ok;
 }
 
 /* Opens what `entry->path` names now and registers it with the kqueue. */
@@ -445,9 +483,14 @@ static void bhr_apple_check_user(BhrWatcher *w) {
         if (was_missing && !is_watched) continue; /* It was reported when it went missing. */
         bhr_push_pending(w, entry->path, entry->path_len);
         if (is_watched && entry->is_dir) {
+            char *entry_path = entry->path;
+            size_t entry_path_len = entry->path_len;
+            int entry_recursive = entry->recursive;
             bhr_apple_scan_dir_by_id(w, entry->watch_id, 0, 0);
             /* This can move the entries, but not their path strings. */
-            bhr_apple_watch_subdirs(w, entry->path, entry->path_len, entry->recursive, 1, 0);
+            if (!bhr_apple_watch_subdirs(w, entry_path, entry_path_len, entry_recursive, 1, 0)) {
+                bhr_push_pending(w, entry_path, entry_path_len);
+            }
         }
     }
     bhr_sweep(w);
@@ -460,6 +503,7 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
 
     DIR *dir = opendir(entry->path);
     if (!dir) {
+        int saved_errno = errno;
         if (emit_changes) {
             for (size_t i = 0; i < entry->child_len; ++i) {
                 size_t full_len = 0;
@@ -468,6 +512,9 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
                     bhr_push_pending(w, full, full_len);
                     free(full);
                 }
+            }
+            if (saved_errno != ENOENT) {
+                bhr_apple_push_user_root(w, entry->path, entry->path_len);
             }
         }
         bhr_apple_free_children(entry->children, entry->child_len);
@@ -484,6 +531,7 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
     size_t *new_subdir_lens = NULL;
     size_t new_subdir_len = 0;
     size_t new_subdir_cap = 0;
+    int subdir_failed = 0;
 
     struct dirent *de;
     while ((de = readdir(dir)) != NULL) {
@@ -494,7 +542,10 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
         size_t name_len = strlen(name);
         size_t full_len = 0;
         char *full = bhr_join_path(entry->path, entry->path_len, name, name_len, &full_len);
-        if (!full) continue;
+        if (!full) {
+            if (emit_changes) subdir_failed = 1;
+            continue;
+        }
 
         struct stat st;
         int64_t mt_sec = 0;
@@ -520,25 +571,30 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
                 bhr_push_pending(w, full, full_len);
             }
             if (is_new) bhr_forget_dir(w, full, full_len, 1);
-            if (is_new && child_is_dir && entry->recursive && depth < BHR_MAX_RECURSIVE_DEPTH) {
-                if (new_subdir_len == new_subdir_cap) {
-                    size_t ncap = new_subdir_cap == 0 ? 4u : new_subdir_cap * 2u;
-                    char **gp = (char **)realloc(new_subdirs, ncap * sizeof(char *));
-                    size_t *gl = (size_t *)realloc(new_subdir_lens, ncap * sizeof(size_t));
-                    if (gp && gl) {
-                        new_subdirs = gp;
-                        new_subdir_lens = gl;
-                        new_subdir_cap = ncap;
-                    } else {
-                        if (gp) new_subdirs = gp;
-                        if (gl) new_subdir_lens = gl;
+            if (is_new && child_is_dir && entry->recursive) {
+                if (depth >= BHR_MAX_RECURSIVE_DEPTH) {
+                    subdir_failed = 1;
+                } else {
+                    if (new_subdir_len == new_subdir_cap) {
+                        size_t ncap = new_subdir_cap == 0 ? 4u : new_subdir_cap * 2u;
+                        char **gp = (char **)realloc(new_subdirs, ncap * sizeof(char *));
+                        size_t *gl = (size_t *)realloc(new_subdir_lens, ncap * sizeof(size_t));
+                        if (gp && gl) {
+                            new_subdirs = gp;
+                            new_subdir_lens = gl;
+                            new_subdir_cap = ncap;
+                        } else {
+                            if (gp) new_subdirs = gp;
+                            if (gl) new_subdir_lens = gl;
+                            subdir_failed = 1;
+                        }
                     }
-                }
-                if (new_subdir_len < new_subdir_cap) {
-                    new_subdirs[new_subdir_len] = full;
-                    new_subdir_lens[new_subdir_len] = full_len;
-                    new_subdir_len += 1u;
-                    full = NULL; /* ownership transferred */
+                    if (new_subdir_len < new_subdir_cap) {
+                        new_subdirs[new_subdir_len] = full;
+                        new_subdir_lens[new_subdir_len] = full_len;
+                        new_subdir_len += 1u;
+                        full = NULL; /* ownership transferred */
+                    }
                 }
             }
         }
@@ -577,6 +633,9 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
                 }
             }
         }
+        if (subdir_failed) {
+            bhr_apple_push_user_root(w, entry->path, entry->path_len);
+        }
     }
 
     bhr_apple_free_children(entry->children, entry->child_len);
@@ -585,8 +644,15 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
 
     /* Watch newly created subdirectories after releasing pointer into w->watches */
     for (size_t i = 0; i < new_subdir_len; ++i) {
+        int attached = 0;
         if (bhr_watch_internal(w, new_subdirs[i], new_subdir_lens[i], 1, 0)) {
-            bhr_apple_watch_subdirs(w, new_subdirs[i], new_subdir_lens[i], 1, 1, depth + 1);
+            attached = bhr_apple_watch_subdirs(w, new_subdirs[i], new_subdir_lens[i], 1, 1, depth + 1);
+        } else {
+            struct stat st;
+            attached = (lstat(new_subdirs[i], &st) != 0 && errno == ENOENT);
+        }
+        if (!attached) {
+            bhr_apple_push_user_root(w, new_subdirs[i], new_subdir_lens[i]);
         }
         free(new_subdirs[i]);
     }
@@ -594,6 +660,27 @@ static void bhr_apple_scan_dir_by_id(BhrWatcher *w, uint64_t watch_id, int emit_
     free(new_subdir_lens);
 }
 #elif defined(_WIN32)
+static WCHAR *bhr_win_utf8_to_wide(const char *utf8) {
+    if (!utf8) return NULL;
+    int needed = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, NULL, 0);
+    if (needed <= 0) return NULL;
+    WCHAR *wide = (WCHAR *)malloc((size_t)needed * sizeof(WCHAR));
+    if (!wide) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8, -1, wide, needed) != needed) {
+        free(wide);
+        return NULL;
+    }
+    return wide;
+}
+
+static DWORD bhr_win_get_attrs(const char *path) {
+    WCHAR *wpath = bhr_win_utf8_to_wide(path);
+    if (!wpath) return INVALID_FILE_ATTRIBUTES;
+    DWORD attrs = GetFileAttributesW(wpath);
+    free(wpath);
+    return attrs;
+}
+
 static int bhr_win_arm(BhrWatchEntry *entry) {
     if (entry->dir_handle == INVALID_HANDLE_VALUE) return 0;
     ResetEvent(entry->overlapped->hEvent);
@@ -621,18 +708,22 @@ static void bhr_win_close(BhrWatchEntry *entry) {
     if (entry->armed) {
         /* The system may write to `overlapped` and `buf` until the cancelled read has ended. */
         DWORD ignored = 0;
-        CancelIo(entry->dir_handle);
-        GetOverlappedResult(entry->dir_handle, entry->overlapped, &ignored, TRUE);
+        if (CancelIoEx(entry->dir_handle, entry->overlapped) || GetLastError() != ERROR_NOT_FOUND) {
+            GetOverlappedResult(entry->dir_handle, entry->overlapped, &ignored, TRUE);
+        }
         entry->armed = 0;
     }
     CloseHandle(entry->dir_handle);
     entry->dir_handle = INVALID_HANDLE_VALUE;
+    entry->has_id = 0;
 }
 
 /* Opens the directory that `entry->dir_path` names now and starts to read its changes. */
 static int bhr_win_open(BhrWatchEntry *entry) {
-    entry->dir_handle = CreateFileA(
-        entry->dir_path,
+    WCHAR *wdir = bhr_win_utf8_to_wide(entry->dir_path);
+    if (!wdir) return 0;
+    entry->dir_handle = CreateFileW(
+        wdir,
         FILE_LIST_DIRECTORY,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL,
@@ -640,9 +731,49 @@ static int bhr_win_open(BhrWatchEntry *entry) {
         FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
         NULL
     );
+    free(wdir);
+    if (entry->dir_handle == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (GetFileInformationByHandle(entry->dir_handle, &info)) {
+        entry->vol_serial = info.dwVolumeSerialNumber;
+        entry->file_index_high = info.nFileIndexHigh;
+        entry->file_index_low = info.nFileIndexLow;
+        entry->has_id = 1;
+    } else {
+        entry->has_id = 0;
+    }
     if (bhr_win_arm(entry)) return 1;
     bhr_win_close(entry);
     return 0;
+}
+
+/* Returns 1 if `entry->dir_path` still names the same directory as `entry->dir_handle`. */
+static int bhr_win_dir_matches(const BhrWatchEntry *entry) {
+    if (entry->dir_handle == INVALID_HANDLE_VALUE) return 0;
+    WCHAR *wdir = bhr_win_utf8_to_wide(entry->dir_path);
+    if (!wdir) return 0;
+    HANDLE probe = CreateFileW(
+        wdir,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS,
+        NULL
+    );
+    free(wdir);
+    if (probe == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    BOOL ok = GetFileInformationByHandle(probe, &info);
+    CloseHandle(probe);
+    if (!ok) {
+        return entry->has_id ? 0 : 1;
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) return 0;
+    if (!entry->has_id) return 1;
+    return info.dwVolumeSerialNumber == entry->vol_serial
+        && info.nFileIndexHigh == entry->file_index_high
+        && info.nFileIndexLow == entry->file_index_low;
 }
 
 static int bhr_win_ieq(const char *a, size_t alen, const char *b, size_t blen) {
@@ -813,7 +944,7 @@ static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, 
     }
     return 1;
 #elif defined(_WIN32)
-    DWORD attrs = GetFileAttributesA(cpath);
+    DWORD attrs = bhr_win_get_attrs(cpath);
     if (attrs == INVALID_FILE_ATTRIBUTES) {
         free(cpath);
         return 0;
@@ -873,7 +1004,7 @@ static uint32_t bhr_watch_internal(BhrWatcher *w, const char *path, size_t len, 
     fresh.leaf_len = leaf_len;
     fresh.buf = (uint8_t *)malloc(BHR_WIN_BUF_SIZE);
     fresh.overlapped = (OVERLAPPED *)calloc(1, sizeof(OVERLAPPED));
-    HANDLE ev = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (fresh.overlapped) fresh.overlapped->hEvent = ev;
     if (!ev || !fresh.buf || !fresh.overlapped || !bhr_win_open(&fresh)) {
         if (ev) CloseHandle(ev);
@@ -915,37 +1046,58 @@ uint32_t bhr_watcher_unwatch(uint64_t handle, const uint8_t *path, size_t len);
 uint32_t bhr_watcher_watch_recursive(uint64_t handle, const uint8_t *path, size_t len) {
     if (handle == 0 || !path || len == 0) return 0;
     BhrWatcher *w = (BhrWatcher *)(uintptr_t)handle;
-    if (!bhr_watch_internal(w, (const char *)path, len, 1, 1)) {
+#if defined(__linux__) || defined(__APPLE__)
+    char *cpath = (char *)malloc(len + 1u);
+    if (!cpath) return 0;
+    memcpy(cpath, path, len);
+    cpath[len] = '\0';
+
+    size_t prev_watch_len = w->watch_len;
+    uint8_t *prev_flags = NULL;
+    if (prev_watch_len > 0u) {
+        prev_flags = (uint8_t *)malloc(prev_watch_len);
+        if (!prev_flags) {
+            free(cpath);
+            return 0;
+        }
+        for (size_t i = 0; i < prev_watch_len; ++i) {
+            prev_flags[i] = (uint8_t)((w->watches[i].recursive ? 1u : 0u) | (w->watches[i].is_user ? 2u : 0u));
+        }
+    }
+
+    if (!bhr_watch_internal(w, cpath, len, 1, 1)) {
+        free(prev_flags);
+        free(cpath);
         return 0;
     }
+
+    struct stat st;
+    int subdirs_ok = 1;
+    if (stat(cpath, &st) == 0 && S_ISDIR(st.st_mode)) {
 #if defined(__linux__)
-    char *cpath = (char *)malloc(len + 1u);
-    if (cpath) {
-        memcpy(cpath, path, len);
-        cpath[len] = '\0';
-        struct stat st;
-        if (stat(cpath, &st) == 0 && S_ISDIR(st.st_mode)) {
-            if (!bhr_linux_watch_subdirs(w, cpath, len, 1, 0, 0)) {
-                free(cpath);
-                bhr_watcher_unwatch(handle, path, len);
-                return 0;
-            }
-        }
-        free(cpath);
-    }
-#elif defined(__APPLE__)
-    char *cpath = (char *)malloc(len + 1u);
-    if (cpath) {
-        memcpy(cpath, path, len);
-        cpath[len] = '\0';
-        struct stat st;
-        if (stat(cpath, &st) == 0 && S_ISDIR(st.st_mode)) {
-            bhr_apple_watch_subdirs(w, cpath, len, 1, 0, 0);
-        }
-        free(cpath);
-    }
+        subdirs_ok = bhr_linux_watch_subdirs(w, cpath, len, 1, 0, 0);
+#else
+        subdirs_ok = bhr_apple_watch_subdirs(w, cpath, len, 1, 0, 0);
 #endif
+    }
+    if (!subdirs_ok) {
+        while (w->watch_len > prev_watch_len) {
+            bhr_remove_watch_at(w, w->watch_len - 1u);
+        }
+        for (size_t i = 0; i < prev_watch_len; ++i) {
+            w->watches[i].recursive = (prev_flags[i] & 1u) ? 1 : 0;
+            w->watches[i].is_user = (prev_flags[i] & 2u) ? 1 : 0;
+        }
+        free(prev_flags);
+        free(cpath);
+        return 0;
+    }
+    free(prev_flags);
+    free(cpath);
     return 1;
+#else
+    return bhr_watch_internal(w, (const char *)path, len, 1, 1);
+#endif
 }
 
 uint32_t bhr_watcher_unwatch(uint64_t handle, const uint8_t *path, size_t len) {
@@ -967,7 +1119,11 @@ uint32_t bhr_watcher_unwatch(uint64_t handle, const uint8_t *path, size_t len) {
     if (was_recursive) {
         size_t i = 0;
         while (i < w->watch_len) {
-            if (bhr_is_descendant_path((const char *)path, len, w->watches[i].path, w->watches[i].path_len)) {
+            if (
+#if defined(__linux__) || defined(__APPLE__)
+                !w->watches[i].is_user &&
+#endif
+                bhr_is_descendant_path((const char *)path, len, w->watches[i].path, w->watches[i].path_len)) {
                 bhr_remove_watch_at(w, i);
             } else {
                 ++i;
@@ -1031,11 +1187,22 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
                                 (ev->mask & (IN_CREATE | IN_MOVED_TO | IN_DELETE | IN_MOVED_FROM))) {
                                 /* A watch follows its directory, so an older one no longer belongs to this path. */
                                 bhr_forget_dir(w, full, full_len, 1);
-                                if ((ev->mask & (IN_CREATE | IN_MOVED_TO)) && bhr_watch_internal(w, full, full_len, 1, 0)) {
-                                    bhr_linux_watch_subdirs(w, full, full_len, 1, 1, 0);
+                                if (ev->mask & (IN_CREATE | IN_MOVED_TO)) {
+                                    int attached = 0;
+                                    if (bhr_watch_internal(w, full, full_len, 1, 0)) {
+                                        attached = bhr_linux_watch_subdirs(w, full, full_len, 1, 1, 0);
+                                    } else {
+                                        struct stat st;
+                                        attached = (lstat(full, &st) != 0 && errno == ENOENT);
+                                    }
+                                    if (!attached) {
+                                        w->lost_events = 1;
+                                    }
                                 }
                             }
                             free(full);
+                        } else {
+                            w->lost_events = 1;
                         }
                     } else {
                         bhr_push_pending(w, w->watches[i].path, w->watches[i].path_len);
@@ -1103,6 +1270,13 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
             if (bhr_win_open(entry)) bhr_push_pending(w, entry->path, entry->path_len);
             continue;
         }
+        if (!bhr_win_dir_matches(entry)) {
+            /* The watched directory was removed, renamed away, or replaced. */
+            bhr_win_close(entry);
+            bhr_win_open(entry);
+            bhr_push_pending(w, entry->path, entry->path_len);
+            continue;
+        }
         DWORD bytes_transferred = 0;
         if (!GetOverlappedResult(entry->dir_handle, entry->overlapped, &bytes_transferred, FALSE)) {
             if (GetLastError() == ERROR_IO_INCOMPLETE) continue;
@@ -1117,47 +1291,67 @@ uint32_t bhr_watcher_poll(uint64_t handle) {
         if (bytes_transferred == 0) {
             bhr_push_pending(w, entry->path, entry->path_len);
         } else {
+            size_t total = (size_t)bytes_transferred;
+            if (total > BHR_WIN_BUF_SIZE) total = BHR_WIN_BUF_SIZE;
+            size_t hdr_size = offsetof(FILE_NOTIFY_INFORMATION, FileName);
             size_t offset = 0;
-            while (offset < (size_t)bytes_transferred) {
+            while (offset < total) {
+                if (hdr_size > total - offset) break;
                 const FILE_NOTIFY_INFORMATION *fni = (const FILE_NOTIFY_INFORMATION *)(entry->buf + offset);
-                int wchars = (int)(fni->FileNameLength / sizeof(WCHAR));
-                int utf8_len = WideCharToMultiByte(CP_UTF8, 0, fni->FileName, wchars, NULL, 0, NULL, NULL);
-                if (utf8_len > 0) {
-                    char *rel = (char *)malloc((size_t)utf8_len + 1u);
-                    if (rel) {
-                        WideCharToMultiByte(CP_UTF8, 0, fni->FileName, wchars, rel, utf8_len, NULL, NULL);
-                        rel[utf8_len] = '\0';
-                        for (int k = 0; k < utf8_len; ++k) {
-                            if (rel[k] == '\\') rel[k] = '/';
-                        }
-                        if (entry->is_dir) {
-                            int has_sep = (entry->path_len > 0 && (entry->path[entry->path_len - 1] == '/' || entry->path[entry->path_len - 1] == '\\'));
-                            size_t full_len = entry->path_len + (has_sep ? 0u : 1u) + (size_t)utf8_len;
-                            char *full = (char *)malloc(full_len + 1u);
-                            if (full) {
-                                memcpy(full, entry->path, entry->path_len);
-                                size_t pos = entry->path_len;
-                                if (!has_sep) full[pos++] = '/';
-                                memcpy(full + pos, rel, (size_t)utf8_len);
-                                full[full_len] = '\0';
-                                /* A directory counts as modified when one of its entries changes, which has its own record. */
-                                DWORD full_attrs = fni->Action == FILE_ACTION_MODIFIED ? GetFileAttributesA(full) : INVALID_FILE_ATTRIBUTES;
-                                if (full_attrs == INVALID_FILE_ATTRIBUTES || (full_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-                                    bhr_push_pending(w, full, full_len);
-                                }
-                                free(full);
+                size_t name_bytes = (size_t)fni->FileNameLength;
+                if (name_bytes > total - offset - hdr_size) break;
+                int wchars = (int)(name_bytes / sizeof(WCHAR));
+                if (wchars > 0) {
+                    int utf8_len = WideCharToMultiByte(CP_UTF8, 0, fni->FileName, wchars, NULL, 0, NULL, NULL);
+                    if (utf8_len > 0) {
+                        char *rel = (char *)malloc((size_t)utf8_len + 1u);
+                        if (rel) {
+                            WideCharToMultiByte(CP_UTF8, 0, fni->FileName, wchars, rel, utf8_len, NULL, NULL);
+                            rel[utf8_len] = '\0';
+                            for (int k = 0; k < utf8_len; ++k) {
+                                if (rel[k] == '\\') rel[k] = '/';
                             }
-                        } else if (entry->leaf_name && bhr_win_ieq(rel, (size_t)utf8_len, entry->leaf_name, entry->leaf_len)) {
-                            bhr_push_pending(w, entry->path, entry->path_len);
+                            if (entry->is_dir) {
+                                int has_sep = (entry->path_len > 0 && (entry->path[entry->path_len - 1] == '/' || entry->path[entry->path_len - 1] == '\\'));
+                                size_t full_len = entry->path_len + (has_sep ? 0u : 1u) + (size_t)utf8_len;
+                                char *full = (char *)malloc(full_len + 1u);
+                                if (full) {
+                                    memcpy(full, entry->path, entry->path_len);
+                                    size_t pos = entry->path_len;
+                                    if (!has_sep) full[pos++] = '/';
+                                    memcpy(full + pos, rel, (size_t)utf8_len);
+                                    full[full_len] = '\0';
+                                    /* A directory counts as modified when one of its entries changes, which has its own record. */
+                                    int skip_dir_mod = 0;
+                                    if (fni->Action == FILE_ACTION_MODIFIED) {
+                                        DWORD full_attrs = bhr_win_get_attrs(full);
+                                        if (full_attrs != INVALID_FILE_ATTRIBUTES && (full_attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                                            skip_dir_mod = 1;
+                                        }
+                                    }
+                                    if (!skip_dir_mod) {
+                                        bhr_push_pending(w, full, full_len);
+                                    }
+                                    free(full);
+                                }
+                            } else if (entry->leaf_name && bhr_win_ieq(rel, (size_t)utf8_len, entry->leaf_name, entry->leaf_len)) {
+                                bhr_push_pending(w, entry->path, entry->path_len);
+                            }
+                            free(rel);
                         }
-                        free(rel);
                     }
                 }
                 if (fni->NextEntryOffset == 0) break;
-                offset += (size_t)fni->NextEntryOffset;
+                size_t step = (size_t)fni->NextEntryOffset;
+                if (step < hdr_size || step > total - offset) break;
+                offset += step;
             }
         }
-        if (!bhr_win_arm(entry)) bhr_win_close(entry);
+        if (!bhr_win_arm(entry)) {
+            bhr_win_close(entry);
+            bhr_win_open(entry);
+            bhr_push_pending(w, entry->path, entry->path_len);
+        }
     }
 #else
     for (size_t i = 0; i < w->watch_len; ++i) {
