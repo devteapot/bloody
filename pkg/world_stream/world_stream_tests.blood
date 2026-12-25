@@ -567,3 +567,201 @@ test "WorldPartition supports hysteresis, per-tick spawn/despawn budgets, multi-
 	let st_d3 = world_stream.sync_cells(mut bpart, mut w, far2.view_of(), 11u64)
 	assert(st_d3.despawned_entities == 1u64 && bpart.pending_despawns.is_empty() && w.entities.live_count == 0u64)
 }
+
+test "world_stream S6-30 extreme cells, i32::MAX margin, and non-finite positions do not overflow" {
+	let part = world_stream.WorldPartition.new(100.0, 1i32, 2i32, 1u64)
+	part.set_unload_margin(2147483647i32)
+	let w = make_test_stream_world()
+
+	let extreme_cell = world_stream.CellCoord { cx: 2147483647i32, cy: 0i32, cz: 0i32, layer_id: 0u16, hlod_level: 0u8 }
+	part.register_record(world_stream.EntityRecord { guid: "far-east", cell: extreme_cell, rows: [] })
+	let origin_cell = world_stream.CellCoord { cx: 0i32, cy: 0i32, cz: 0i32, layer_id: 0u16, hlod_level: 0u8 }
+	part.register_record(world_stream.EntityRecord { guid: "origin", cell: origin_cell, rows: [] })
+
+	// Source at x = -50 vs cx = i32::MAX must not overflow distance
+	let s_neg: Vec<spatial.WorldPos> = [spatial.WorldPos.new(-50.0, 0.0, 0.0)]
+	let _ = world_stream.sync_cells(mut part, mut w, s_neg.view_of(), 1u64)
+	assert(part.cell_state(origin_cell) == world_stream.CellState.Loaded)
+	assert(part.cell_state(extreme_cell) == world_stream.CellState.Unloaded)
+
+	// With unload_margin == i32::MAX, hysteresis must not overflow i32
+	let s_far: Vec<spatial.WorldPos> = [spatial.WorldPos.new(5000.0, 0.0, 0.0)]
+	let _ = world_stream.sync_cells(mut part, mut w, s_far.view_of(), 2u64)
+	assert(part.cell_state(origin_cell) == world_stream.CellState.Loaded)
+
+	// Non-finite and extreme negative positions must not abort
+	let neg_inf = -1.0 / 0.0
+	let nan = 0.0 / 0.0
+	let c_ninf = world_stream.world_pos_to_cell(spatial.WorldPos.new(neg_inf, nan, -1.0e300), 1.0, 0u16, 0u8)
+	assert(c_ninf.cx == -2147483648i32 && c_ninf.cy == 0i32 && c_ninf.cz == -2147483648i32)
+
+	let bad_sources: Vec<spatial.WorldPos> = [spatial.WorldPos.new(neg_inf, 0.0, 0.0)]
+	assert(world_stream.desired_cell_state(origin_cell, 100.0, 1i32, 2i32, 1u64, bad_sources.view_of()) == world_stream.CellState.Unloaded)
+	let _ = world_stream.sync_cells(mut part, mut w, bad_sources.view_of(), 3u64)
+	assert(part.cell_state(origin_cell) == world_stream.CellState.Unloaded)
+}
+
+test "world_stream S6-31 far positions saturate instead of wrapping to wrong cell" {
+	let c_pos = world_stream.world_pos_to_cell(spatial.WorldPos.new(4294967296.0, 0.0, 0.0), 1.0, 0u16, 0u8)
+	assert(c_pos.cx == 2147483647i32)
+	let c_neg = world_stream.world_pos_to_cell(spatial.WorldPos.new(-4294967296.0, 0.0, 0.0), 1.0, 0u16, 0u8)
+	assert(c_neg.cx == -2147483648i32)
+}
+
+test "world_stream S6-32 deep prefab chain hits depth limit without stack overflow" {
+	let reg = world_stream.PrefabRegistry.new()
+	let chain_len: u32 = 200u32
+	for i in 0u32..chain_len {
+		let children: Vec<world_stream.PrefabChildRef> = if i + 1u32 < chain_len {
+			[world_stream.PrefabChildRef { prefab_name: "P${i + 1u32}", parent_local: 1i32 }]
+		} else {
+			[]
+		}
+		reg.register(world_stream.PrefabDef {
+			name: "P${i}",
+			nodes: [world_stream.PrefabNode { local_id: 1u32 }],
+			children: children,
+		})
+	}
+	// Iterative cycle detection succeeds cleanly on deep acyclic chains
+	assert(!reg.has_cycle("P0"))
+	// Instantiation beyond max_depth fails cleanly and rolls back all entities
+	let w = make_rich_world()
+	assert(reg.instantiate(mut w, "P0", .None, "child_of", 1u64, 1u64).is_none())
+	assert(w.entities.live_count == 0u64)
+}
+
+test "world_stream S6-33 exponential prefab expansion hits entity budget and rolls back" {
+	let reg = world_stream.PrefabRegistry.new()
+	for i in 0u32..17u32 {
+		let children: Vec<world_stream.PrefabChildRef> = if i < 16u32 {
+			[
+				world_stream.PrefabChildRef { prefab_name: "Exp${i + 1u32}", parent_local: 1i32 },
+				world_stream.PrefabChildRef { prefab_name: "Exp${i + 1u32}", parent_local: 1i32 },
+			]
+		} else {
+			[]
+		}
+		reg.register(world_stream.PrefabDef {
+			name: "Exp${i}",
+			nodes: [world_stream.PrefabNode { local_id: 1u32 }],
+			children: children,
+		})
+	}
+	let w = make_rich_world()
+	assert(reg.instantiate(mut w, "Exp0", .None, "child_of", 1u64, 1u64).is_none())
+	assert(w.entities.live_count == 0u64)
+}
+
+test "world_stream S6-34 unloading a cell does not remove another cell's GUID mapping" {
+	let part = world_stream.WorldPartition.new(100.0, 1i32, 2i32, 1u64)
+	let w = make_test_stream_world()
+	let c0 = world_stream.CellCoord { cx: 0i32, cy: 0i32, cz: 0i32 }
+	let c1 = world_stream.CellCoord { cx: 1i32, cy: 0i32, cz: 0i32 }
+	part.register_record(world_stream.EntityRecord { guid: "hero", cell: c0, rows: [] })
+	part.register_record(world_stream.EntityRecord { guid: "hero", cell: c1, rows: [] })
+
+	let _ = world_stream.transition_cell(mut part, mut w, c0, world_stream.CellState.Loaded, 1u64)
+	let _ = world_stream.transition_cell(mut part, mut w, c1, world_stream.CellState.Loaded, 2u64)
+	let .Some(e1) = part.entity_by_guid("hero") else { assert(false); return () }
+
+	// Unloading cell 0 must NOT delete cell 1's active "hero" mapping
+	let _ = world_stream.transition_cell(mut part, mut w, c0, world_stream.CellState.Unloaded, 3u64)
+	assert(part.entity_by_guid("hero") == .Some(e1))
+	assert(w.entities.is_alive(e1))
+
+	// Unloading cell 1 removes the mapping once its owner despawns
+	let _ = world_stream.transition_cell(mut part, mut w, c1, world_stream.CellState.Unloaded, 4u64)
+	assert(part.entity_by_guid("hero").is_none())
+}
+
+test "world_stream S6-35 EntityMapper only remaps local generation and preserves external entities" {
+	let mapper = world_stream.EntityMapper.new()
+	let spawned = ecs.Entity { index: 50u32, gen: 1u32 }
+	mapper.insert(3u32, spawned)
+
+	// Local reference (gen == 0) is remapped
+	let local_ref = world_stream.local_entity(3u32)
+	assert(mapper.remap_entity(local_ref) == .Some(spawned))
+	assert(mapper.remap_json(std.json.encode(local_ref)) == std.json.encode(spawned))
+
+	// External live entity with same index (gen == 9) must NOT be rewritten
+	let external = ecs.Entity { index: 3u32, gen: 9u32 }
+	assert(mapper.remap_entity(external).is_none())
+	assert(mapper.remap_json(std.json.encode(external)) == std.json.encode(external))
+}
+
+test "world_stream S6-36 malformed field override preserves base component row and reports error" {
+	let base = std.json.encode(world_stream.TestProp { kind: 7u32, hp: 100.0f32 })
+	assert(world_stream.try_merge_json_objects(base, "{\"hp\":}").is_none())
+	assert(world_stream.merge_json_objects(base, "{\"hp\":}") == base)
+
+	let w = make_rich_world()
+	let prefab = world_stream.PrefabDef {
+		name: "BadPatchPrefab",
+		nodes: [
+			world_stream.PrefabNode {
+				local_id: 1u32,
+				rows: [("props", base)],
+			},
+		],
+		field_overrides: [
+			world_stream.PrefabFieldOverride {
+				local_id: 1u32,
+				table_name: "props",
+				patch_json: "{\"hp\":}",
+			},
+		],
+	}
+	let inst = world_stream.instantiate_prefab_groups(mut w, prefab, .None, "child_of", 1u64, 1u64)
+	assert(inst.entities.len() == 1u64)
+	assert(inst.field_override_errors.len() == 1u64)
+	let .Some(prop) = w.props.get(inst.entities[0]) else { assert(false); return () }
+	assert(prop.kind == 7u32 && prop.hp == 100.0f32)
+}
+
+test "world_stream S6-37 cyclic and self-parenting parent_local links are rejected before spawning" {
+	let w = make_rich_world()
+	let cyclic = world_stream.PrefabDef {
+		name: "CyclicChildren",
+		nodes: [
+			world_stream.PrefabNode { local_id: 0u32, parent_local: 1i32 },
+			world_stream.PrefabNode { local_id: 1u32, parent_local: 0i32 },
+			world_stream.PrefabNode { local_id: 2u32, parent_local: 2i32 },
+		],
+	}
+	assert(world_stream.prefab_has_parent_cycle(cyclic, 1u64))
+	let ents = world_stream.instantiate_prefab(mut w, cyclic, .None, "child_of", 1u64)
+	assert(ents.is_empty())
+	assert(w.entities.live_count == 0u64)
+	assert(w.child_of.len() == 0u64)
+
+	let reg = world_stream.PrefabRegistry.new()
+	reg.register(move cyclic)
+	assert(reg.instantiate(mut w, "CyclicChildren", .None, "child_of", 1u64, 2u64).is_none())
+	assert(w.entities.live_count == 0u64)
+}
+
+test "world_stream S6-38 HLOD levels are capped at 255 and never wrap u8" {
+	let part = world_stream.WorldPartition.new(100.0, 0i32, 300i32, 1u64)
+	let levels: Vec<i32> = []
+	for i in 1i32..301i32 {
+		levels.push(i)
+	}
+	part.set_hlod_levels(levels)
+	assert(part.hlod_levels.len() == 255u64)
+
+	let w = make_test_stream_world()
+	let c0 = world_stream.CellCoord { cx: 0i32, cy: 0i32, cz: 0i32 }
+	part.register_record(world_stream.EntityRecord { guid: "far", cell: c0, rows: [] })
+	// Distance 256 is beyond the 255th band -> must unload, not wrap to level 1
+	let s256: Vec<spatial.WorldPos> = [spatial.WorldPos.new(25650.0, 0.0, 0.0)]
+	let _ = world_stream.sync_cells(mut part, mut w, s256.view_of(), 1u64)
+	assert(part.cell_state(c0) == world_stream.CellState.Unloaded)
+
+	// Distance 255 hits band 255 cleanly
+	let s255: Vec<spatial.WorldPos> = [spatial.WorldPos.new(25550.0, 0.0, 0.0)]
+	let _ = world_stream.sync_cells(mut part, mut w, s255.view_of(), 2u64)
+	assert(part.cell_state(c0) == world_stream.CellState.Hlod)
+	assert(part.cell_hlod_level_of(c0) == 255u8)
+}

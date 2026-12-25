@@ -21,6 +21,9 @@ pub const gas.CUE_CANCELLED: u32 = 5u32
 
 pub const gas.TAG_NONE: u32 = 0u32
 
+pub const gas.MAX_TAGS: u32 = 256u32
+pub const gas.MIN_PERIOD_S: f32 = 0.001f32
+pub const gas.MAX_PULSES_PER_STEP: u32 = 1024u32
 @derive(Copy, std.Eq, std.Hash, std.Show, std.Json, bind.Pack)
 pub struct gas.TagSet {
 	pub w0: u64 = 0u64
@@ -131,6 +134,9 @@ priv fn register_single_tag(mut reg: gas.TagRegistry, full_name: str, parent_id:
 	if reg.by_name.lookup(full_name) is .Some(existing) {
 		return existing
 	}
+	if reg.names.len() >= gas.MAX_TAGS.to_u64() {
+		return gas.TAG_NONE
+	}
 	let id = (reg.names.len() + 1u64).to_u32()
 	let mask = if parent_id != gas.TAG_NONE {
 		reg.mask_of_id(parent_id)
@@ -146,6 +152,8 @@ priv fn register_single_tag(mut reg: gas.TagRegistry, full_name: str, parent_id:
 }
 
 /// Registers a dot-delimited tag and all of its parent prefixes, returning its dense `u32` tag ID.
+/// Returns `TAG_NONE` if `name` is empty, contains empty segments (e.g. `"A..B"`, `"."`),
+/// or registering its missing prefixes would exceed `MAX_TAGS`.
 pub fn gas.TagRegistry.register(mut reg: gas.TagRegistry, name: str) -> u32 {
 	if name.is_empty() {
 		return gas.TAG_NONE
@@ -154,6 +162,24 @@ pub fn gas.TagRegistry.register(mut reg: gas.TagRegistry, name: str) -> u32 {
 		return existing
 	}
 	let parts = name.split(".")
+	// Reject empty segments and count how many new tags are needed before mutating state.
+	let probe = ""
+	let needed: u64 = 0u64
+	for i in 0..parts.len() {
+		if parts[i].is_empty() {
+			return gas.TAG_NONE
+		}
+		if i > 0u64 {
+			probe.push(".")
+		}
+		probe.push(parts[i])
+		if reg.by_name.lookup(probe).is_none() {
+			needed += 1u64
+		}
+	}
+	if reg.names.len() + needed > gas.MAX_TAGS.to_u64() {
+		return gas.TAG_NONE
+	}
 	let cur = ""
 	let parent_id = gas.TAG_NONE
 	for i in 0..parts.len() {
@@ -162,6 +188,9 @@ pub fn gas.TagRegistry.register(mut reg: gas.TagRegistry, name: str) -> u32 {
 		}
 		cur.push(parts[i])
 		parent_id = register_single_tag(mut reg, cur, parent_id)
+		if parent_id == gas.TAG_NONE {
+			return gas.TAG_NONE
+		}
 	}
 	parent_id
 }
@@ -298,12 +327,87 @@ pub fn gas.AttributeBank.new() -> gas.AttributeBank {
 	}
 }
 
+priv fn sanitize_bounds(min_v: f32, max_v: f32) -> (f32, f32) {
+	let lo = if min_v.is_finite() { min_v } else { 0.0f32 }
+	let hi = if max_v.is_finite() { max_v } else { 1000000.0f32 }
+	if lo <= hi { (lo, hi) } else { (hi, lo) }
+}
+
+priv fn safe_clamp_f32(val: f32, min_v: f32, max_v: f32, fallback: f32) -> f32 {
+	let (lo, hi) = sanitize_bounds(min_v, max_v)
+	if !val.is_finite() {
+		if fallback.is_finite() {
+			return std.f32.clamp(fallback, lo, hi)
+		}
+		return lo
+	}
+	std.f32.clamp(val, lo, hi)
+}
+
+priv fn pow_f32_u32(base: f32, exp: u32) -> f32 {
+	let result = 1.0f32
+	let factor = base
+	let n = exp
+	while n > 0u32 {
+		if (n & 1u32) != 0u32 {
+			result = result * factor
+		}
+		n = n >> 1u32
+		if n > 0u32 {
+			factor = factor * factor
+		}
+	}
+	result
+}
+
+priv fn compute_periodic_pulses(accum_s: f32, period_s: f32, remaining_s: f32, dt: f32) -> (u32, f32) {
+	let base_accum = if accum_s.is_finite() && accum_s >= 0.0f32 { accum_s } else { 0.0f32 }
+	if !period_s.is_finite() || period_s <= 0.0f32 || !dt.is_finite() || dt <= 0.0f32 {
+		return (0u32, base_accum)
+	}
+	let eff_dt = if remaining_s < 0.0f32 {
+		dt
+	} else if remaining_s.is_finite() {
+		if dt < remaining_s { dt } else { remaining_s }
+	} else {
+		0.0f32
+	}
+	if eff_dt <= 0.0f32 {
+		return (0u32, base_accum)
+	}
+	let eff_period = if period_s < gas.MIN_PERIOD_S { gas.MIN_PERIOD_S } else { period_s }
+	let total = base_accum.to_f64() + eff_dt.to_f64()
+	let period64 = eff_period.to_f64()
+	if !total.is_finite() || total < period64 {
+		let next_a = if total.is_finite() { total.to_f32() } else { 0.0f32 }
+		return (0u32, next_a)
+	}
+	let raw_pulses = (total / period64).floor()
+	let max_p = gas.MAX_PULSES_PER_STEP.to_f64()
+	if !raw_pulses.is_finite() || raw_pulses > max_p {
+		return (gas.MAX_PULSES_PER_STEP, 0.0f32)
+	}
+	let pulses = raw_pulses.to_u32()
+	let rem = total - (pulses.to_f64() * period64)
+	let next_accum = if rem > 0.0f64 && rem.is_finite() { rem.to_f32() } else { 0.0f32 }
+	(pulses, next_accum)
+}
+
 pub fn gas.AttributeBank.set(mut bank: gas.AttributeBank, e: ecs.Entity, attr: gas.Attribute) {
+	let (lo, hi) = sanitize_bounds(attr.min_val, attr.max_val)
+	let base = safe_clamp_f32(attr.base, lo, hi, lo)
+	let current = safe_clamp_f32(attr.current, lo, hi, base)
 	let key = gas.AttrKey { entity: e, attr_id: attr.attr_id }
 	if bank.entries.lookup(key).is_none() {
 		bank.order.push(key)
 	}
-	bank.entries.insert(key, attr)
+	bank.entries.insert(key, gas.Attribute {
+		attr_id: attr.attr_id,
+		base: base,
+		current: current,
+		min_val: lo,
+		max_val: hi,
+	})
 }
 
 pub fn gas.AttributeBank.get(bank: gas.AttributeBank, e: ecs.Entity, attr_id: u32) -> Option<gas.Attribute> {
@@ -318,41 +422,50 @@ pub fn gas.AttributeBank.get_current(bank: gas.AttributeBank, e: ecs.Entity, att
 }
 
 pub fn gas.AttributeBank.set_base(mut bank: gas.AttributeBank, e: ecs.Entity, attr_id: u32, new_base: f32) -> bool {
+	if !new_base.is_finite() {
+		return false
+	}
 	let key = gas.AttrKey { entity: e, attr_id: attr_id }
 	let .Some(a) = bank.entries.lookup(key) else { return false }
-	let clamped = std.f32.clamp(new_base, a.min_val, a.max_val)
+	let (lo, hi) = sanitize_bounds(a.min_val, a.max_val)
+	let clamped = std.f32.clamp(new_base, lo, hi)
 	bank.entries.insert(key, gas.Attribute {
 		attr_id: a.attr_id,
 		base: clamped,
 		current: clamped,
-		min_val: a.min_val,
-		max_val: a.max_val,
+		min_val: lo,
+		max_val: hi,
 	})
 	true
 }
 
 pub fn gas.AttributeBank.modify_base(mut bank: gas.AttributeBank, e: ecs.Entity, attr_id: u32, op: u32, magnitude: f32, stacks: u32) -> bool {
+	if !magnitude.is_finite() {
+		return false
+	}
 	let key = gas.AttrKey { entity: e, attr_id: attr_id }
 	let .Some(a) = bank.entries.lookup(key) else { return false }
+	let (lo, hi) = sanitize_bounds(a.min_val, a.max_val)
 	let st = if stacks == 0u32 { 1u32 } else { stacks }
 	let raw = if op == gas.OP_ADD {
 		a.base + magnitude * st.to_f32()
 	} else if op == gas.OP_MUL {
-		let prod = a.base
-		for _ in 0u32..st { prod = prod * magnitude }
-		prod
+		a.base * pow_f32_u32(magnitude, st)
 	} else if op == gas.OP_OVERRIDE {
 		magnitude
 	} else {
 		a.base
 	}
-	let clamped = std.f32.clamp(raw, a.min_val, a.max_val)
+	if raw.is_nan() {
+		return false
+	}
+	let clamped = std.f32.clamp(raw, lo, hi)
 	bank.entries.insert(key, gas.Attribute {
 		attr_id: a.attr_id,
 		base: clamped,
 		current: clamped,
-		min_val: a.min_val,
-		max_val: a.max_val,
+		min_val: lo,
+		max_val: hi,
 	})
 	true
 }
@@ -407,44 +520,102 @@ pub fn gas.AbilityLoadout.slots_for_entity(lo: gas.AbilityLoadout, e: ecs.Entity
 	out
 }
 
+priv fn effects_same_identity(cur: gas.ActiveEffect, ef: gas.ActiveEffect) -> bool {
+	if cur.target != ef.target {
+		return false
+	}
+	if ef.effect_id != 0u32 {
+		cur.effect_id == ef.effect_id
+	} else {
+		cur.attr_id == ef.attr_id && cur.op == ef.op && cur.grants_tag == ef.grants_tag
+	}
+}
+
 /// Applies an effect to `effects` respecting its stacking policy (`STACK_NONE`, `STACK_REFRESH`, `STACK_ADD_STACK`).
-/// Returns the resulting stack count of the applied effect.
+/// Predicted stacks (`prediction_key != 0`) are stored as separate entries from confirmed entries so
+/// rollback removes only the predicted delta. Returns the resulting total stack count.
 pub fn gas.apply_effect(mut effects: Vec<gas.ActiveEffect>, ef: gas.ActiveEffect) -> u32 {
 	let eff_stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
 	let cap = if ef.max_stacks == 0u32 { 1u32 } else { ef.max_stacks }
+	let cap64 = cap.to_u64()
 	if ef.stack_policy == gas.STACK_REFRESH || ef.stack_policy == gas.STACK_ADD_STACK {
+		// Compute total existing stacks across all entries for this effect identity,
+		// and locate an entry with the exact same prediction_key (if any).
+		let total_existing: u64 = 0u64
+		let same_key_idx: Option<u64> = .None
+		let has_any_match = false
 		for i in 0u64..effects.len() {
 			let cur = effects[i]
-			let same_id = if ef.effect_id != 0u32 {
-				cur.effect_id == ef.effect_id
+			if effects_same_identity(cur, ef) {
+				has_any_match = true
+				let cur_st = if cur.stacks == 0u32 { 1u32 } else { cur.stacks }
+				total_existing = total_existing + cur_st.to_u64()
+				if cur.prediction_key == ef.prediction_key && same_key_idx.is_none() {
+					same_key_idx = .Some(i)
+				}
+			}
+		}
+		if same_key_idx is .Some(idx) {
+			let cur = effects[idx]
+			let cur_st = if cur.stacks == 0u32 { 1u32 } else { cur.stacks }
+			let next_stacks = if ef.stack_policy == gas.STACK_ADD_STACK {
+				let others = if total_existing > cur_st.to_u64() { total_existing - cur_st.to_u64() } else { 0u64 }
+				let room_for_entry = if cap64 > others { cap64 - others } else { cur_st.to_u64() }
+				let sum64 = cur_st.to_u64() + eff_stacks.to_u64()
+				let clamped64 = if sum64 > room_for_entry { room_for_entry } else { sum64 }
+				if clamped64 > std.u32.MAX.to_u64() { std.u32.MAX } else { clamped64.to_u32() }
 			} else {
-				cur.attr_id == ef.attr_id && cur.op == ef.op && cur.grants_tag == ef.grants_tag
+				cur_st
 			}
-			if cur.target == ef.target && same_id {
-				let next_stacks = if ef.stack_policy == gas.STACK_ADD_STACK {
-					let sum = cur.stacks + eff_stacks
-					if sum > cap { cap } else { sum }
-				} else {
-					cur.stacks
-				}
-				effects[i] = gas.ActiveEffect {
-					target: cur.target,
-					attr_id: cur.attr_id,
-					op: cur.op,
-					magnitude: ef.magnitude,
-					remaining_s: ef.remaining_s,
-					grants_tag: ef.grants_tag,
-					prediction_key: ef.prediction_key,
-					stacks: next_stacks,
-					effect_id: cur.effect_id,
-					instant: cur.instant,
-					period_s: ef.period_s,
-					period_accum_s: cur.period_accum_s,
-					stack_policy: ef.stack_policy,
-					max_stacks: cap,
-				}
-				return next_stacks
+			effects[idx] = gas.ActiveEffect {
+				target: cur.target,
+				attr_id: cur.attr_id,
+				op: cur.op,
+				magnitude: ef.magnitude,
+				remaining_s: ef.remaining_s,
+				grants_tag: ef.grants_tag,
+				prediction_key: cur.prediction_key,
+				stacks: next_stacks,
+				effect_id: cur.effect_id,
+				instant: cur.instant,
+				period_s: ef.period_s,
+				period_accum_s: cur.period_accum_s,
+				stack_policy: ef.stack_policy,
+				max_stacks: cap,
 			}
+			let total_after = (total_existing - cur_st.to_u64()) + next_stacks.to_u64()
+			return if total_after > std.u32.MAX.to_u64() { std.u32.MAX } else { total_after.to_u32() }
+		}
+		if has_any_match {
+			// Different prediction key: never overwrite an existing entry's prediction_key.
+			if ef.stack_policy == gas.STACK_REFRESH {
+				return if total_existing > std.u32.MAX.to_u64() { std.u32.MAX } else { total_existing.to_u32() }
+			}
+			// STACK_ADD_STACK: add only the delta stacks within max_stacks as a separate entry.
+			if total_existing >= cap64 {
+				return if total_existing > std.u32.MAX.to_u64() { std.u32.MAX } else { total_existing.to_u32() }
+			}
+			let room = cap64 - total_existing
+			let add64 = if eff_stacks.to_u64() > room { room } else { eff_stacks.to_u64() }
+			let add_stacks = if add64 > std.u32.MAX.to_u64() { std.u32.MAX } else { add64.to_u32() }
+			effects.push(gas.ActiveEffect {
+				target: ef.target,
+				attr_id: ef.attr_id,
+				op: ef.op,
+				magnitude: ef.magnitude,
+				remaining_s: ef.remaining_s,
+				grants_tag: ef.grants_tag,
+				prediction_key: ef.prediction_key,
+				stacks: add_stacks,
+				effect_id: ef.effect_id,
+				instant: ef.instant,
+				period_s: ef.period_s,
+				period_accum_s: ef.period_accum_s,
+				stack_policy: ef.stack_policy,
+				max_stacks: cap,
+			})
+			let total_after = total_existing + add_stacks.to_u64()
+			return if total_after > std.u32.MAX.to_u64() { std.u32.MAX } else { total_after.to_u32() }
 		}
 	}
 	let initial_stacks = if ef.stack_policy == gas.STACK_ADD_STACK && eff_stacks > cap { cap } else { eff_stacks }
@@ -506,13 +677,14 @@ pub fn gas.step_ability_slot(
 	let .Some(row) = slots.row_of(e) else {
 		return gas.PHASE_IDLE
 	}
+	let safe_dt = if dt.is_finite() && dt > 0.0f32 { dt } else { 0.0f32 }
 	if slots.cooldown_t[row] > 0.0f32 {
-		let nc = slots.cooldown_t[row] - dt
+		let nc = slots.cooldown_t[row] - safe_dt
 		slots.cooldown_t[row] = if nc > 0.0f32 { nc } else { 0.0f32 }
 	}
 	let phase = slots.phase[row]
 	if phase != gas.PHASE_IDLE {
-		let rem = slots.phase_t[row] - dt
+		let rem = slots.phase_t[row] - safe_dt
 		if rem > 0.0f32 {
 			slots.phase_t[row] = rem
 		} else if phase == gas.PHASE_WINDUP {
@@ -524,7 +696,6 @@ pub fn gas.step_ability_slot(
 		} else {
 			slots.phase[row] = gas.PHASE_IDLE
 			slots.phase_t[row] = 0.0f32
-			slots.prediction_key[row] = 0u64
 		}
 	}
 	slots.mark_changed(tick)
@@ -591,22 +762,28 @@ pub fn gas.try_activate_loadout_ability(
 	if !actor_tags.has_all(spec.required_tags) || actor_tags.has_any(spec.blocked_tags) {
 		return false
 	}
-	if spec.cost_attr_id != 0u32 && spec.cost_amount > 0.0f32 {
-		let .Some(res_attr) = bank.get(e, spec.cost_attr_id) else {
+	if spec.cost_attr_id != 0u32 {
+		if !spec.cost_amount.is_finite() || spec.cost_amount < 0.0f32 {
 			return false
 		}
-		if res_attr.current < spec.cost_amount {
-			return false
+		if spec.cost_amount > 0.0f32 {
+			let .Some(res_attr) = bank.get(e, spec.cost_attr_id) else {
+				return false
+			}
+			let (lo, hi) = sanitize_bounds(res_attr.min_val, res_attr.max_val)
+			if !res_attr.base.is_finite() || res_attr.base < spec.cost_amount || (res_attr.base - spec.cost_amount) < lo {
+				return false
+			}
+			let next_base = std.f32.clamp(res_attr.base - spec.cost_amount, lo, hi)
+			let next_cur = safe_clamp_f32(res_attr.current - spec.cost_amount, lo, hi, next_base)
+			bank.set(e, gas.Attribute {
+				attr_id: res_attr.attr_id,
+				base: next_base,
+				current: next_cur,
+				min_val: lo,
+				max_val: hi,
+			})
 		}
-		let next_base = std.f32.clamp(res_attr.base - spec.cost_amount, res_attr.min_val, res_attr.max_val)
-		let next_cur = std.f32.clamp(res_attr.current - spec.cost_amount, res_attr.min_val, res_attr.max_val)
-		bank.set(e, gas.Attribute {
-			attr_id: res_attr.attr_id,
-			base: next_base,
-			current: next_cur,
-			min_val: res_attr.min_val,
-			max_val: res_attr.max_val,
-		})
 	}
 	let next_phase = if spec.windup_s > 0.0f32 { gas.PHASE_WINDUP } else { gas.PHASE_ACTIVE }
 	let next_t = if spec.windup_s > 0.0f32 { spec.windup_s } else { spec.active_s }
@@ -644,8 +821,9 @@ pub fn gas.step_loadout_ability(
 	let .Some(slot) = loadout.slots.lookup(key) else {
 		return gas.PHASE_IDLE
 	}
+	let safe_dt = if dt.is_finite() && dt > 0.0f32 { dt } else { 0.0f32 }
 	let next_cd = if slot.cooldown_t > 0.0f32 {
-		let c = slot.cooldown_t - dt
+		let c = slot.cooldown_t - safe_dt
 		if c > 0.0f32 { c } else { 0.0f32 }
 	} else {
 		0.0f32
@@ -655,7 +833,7 @@ pub fn gas.step_loadout_ability(
 	let next_t = slot.phase_t
 	let next_pred = slot.prediction_key
 	if prev_phase != gas.PHASE_IDLE {
-		let rem = slot.phase_t - dt
+		let rem = slot.phase_t - safe_dt
 		if rem > 0.0f32 {
 			next_t = rem
 		} else if prev_phase == gas.PHASE_WINDUP {
@@ -667,7 +845,6 @@ pub fn gas.step_loadout_ability(
 		} else {
 			next_phase = gas.PHASE_IDLE
 			next_t = 0.0f32
-			next_pred = 0u64
 		}
 	}
 	loadout.set_slot(e, slot_idx, gas.AbilitySlot {
@@ -717,7 +894,7 @@ pub fn gas.cancel_abilities_with_tag(
 				phase: gas.PHASE_IDLE,
 				phase_t: 0.0f32,
 				cooldown_t: slot.cooldown_t,
-				prediction_key: 0u64,
+				prediction_key: slot.prediction_key,
 			})
 			cues.push(gas.GameplayCueEvent {
 				entity: e,
@@ -736,21 +913,26 @@ pub fn gas.cancel_abilities_with_tag(
 }
 
 priv fn apply_base_mod_columns(mut attrs: gas.Attribute.Columns, ef: gas.ActiveEffect) {
+	if !ef.magnitude.is_finite() {
+		return ()
+	}
 	let stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
 	for row in 0u64..attrs.len() {
 		if attrs.entities[row] == ef.target && attrs.attr_id[row] == ef.attr_id {
+			let (lo, hi) = sanitize_bounds(attrs.min_val[row], attrs.max_val[row])
+			let base_v = safe_clamp_f32(attrs.base[row], lo, hi, lo)
 			let raw = if ef.op == gas.OP_ADD {
-				attrs.base[row] + ef.magnitude * stacks.to_f32()
+				base_v + ef.magnitude * stacks.to_f32()
 			} else if ef.op == gas.OP_MUL {
-				let prod = attrs.base[row]
-				for _ in 0u32..stacks { prod = prod * ef.magnitude }
-				prod
+				base_v * pow_f32_u32(ef.magnitude, stacks)
 			} else if ef.op == gas.OP_OVERRIDE {
 				ef.magnitude
 			} else {
-				attrs.base[row]
+				base_v
 			}
-			attrs.base[row] = std.f32.clamp(raw, attrs.min_val[row], attrs.max_val[row])
+			if !raw.is_nan() {
+				attrs.base[row] = std.f32.clamp(raw, lo, hi)
+			}
 		}
 	}
 }
@@ -789,6 +971,7 @@ pub fn gas.step_effects_with_base_tags(
 	dt: f32,
 	tick: u64,
 ) {
+	let safe_dt = if dt.is_finite() && dt > 0.0f32 { dt } else { 0.0f32 }
 	let kept: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
 	for i in 0u64..effects.len() {
 		let ef = effects[i]
@@ -796,13 +979,9 @@ pub fn gas.step_effects_with_base_tags(
 			apply_base_mod_columns(mut attrs, ef)
 			continue
 		}
-		let accum = ef.period_accum_s
-		if ef.period_s > 0.0f32 && dt > 0.0f32 {
-			accum = accum + dt
-			while accum >= ef.period_s {
-				accum = accum - ef.period_s
-				apply_base_mod_columns(mut attrs, ef)
-			}
+		let (pulses, accum) = compute_periodic_pulses(ef.period_accum_s, ef.period_s, ef.remaining_s, safe_dt)
+		for _ in 0u32..pulses {
+			apply_base_mod_columns(mut attrs, ef)
 		}
 		if ef.remaining_s < 0.0f32 {
 			kept.push(gas.ActiveEffect {
@@ -821,8 +1000,8 @@ pub fn gas.step_effects_with_base_tags(
 				stack_policy: ef.stack_policy,
 				max_stacks: ef.max_stacks,
 			})
-		} else {
-			let next_rem = ef.remaining_s - dt
+		} else if ef.remaining_s.is_finite() {
+			let next_rem = ef.remaining_s - safe_dt
 			if next_rem > 0.0f32 {
 				kept.push(gas.ActiveEffect {
 					target: ef.target,
@@ -850,6 +1029,8 @@ pub fn gas.step_effects_with_base_tags(
 	for row in 0u64..attrs.len() {
 		let e = attrs.entities[row]
 		let aid = attrs.attr_id[row]
+		let (lo, hi) = sanitize_bounds(attrs.min_val[row], attrs.max_val[row])
+		let base_v = safe_clamp_f32(attrs.base[row], lo, hi, lo)
 		let add_sum = 0.0f32
 		let mul_prod = 1.0f32
 		let has_override = false
@@ -857,14 +1038,12 @@ pub fn gas.step_effects_with_base_tags(
 
 		for j in 0u64..effects.len() {
 			let ef = effects[j]
-			if ef.period_s <= 0.0f32 && ef.target == e && ef.attr_id == aid {
+			if ef.period_s <= 0.0f32 && ef.target == e && ef.attr_id == aid && ef.magnitude.is_finite() {
 				let stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
 				if ef.op == gas.OP_ADD {
 					add_sum = add_sum + ef.magnitude * stacks.to_f32()
 				} else if ef.op == gas.OP_MUL {
-					for _ in 0u32..stacks {
-						mul_prod = mul_prod * ef.magnitude
-					}
+					mul_prod = mul_prod * pow_f32_u32(ef.magnitude, stacks)
 				} else if ef.op == gas.OP_OVERRIDE {
 					has_override = true
 					override_val = ef.magnitude
@@ -875,9 +1054,9 @@ pub fn gas.step_effects_with_base_tags(
 		let raw = if has_override {
 			override_val
 		} else {
-			(attrs.base[row] + add_sum) * mul_prod
+			(base_v + add_sum) * mul_prod
 		}
-		attrs.current[row] = std.f32.clamp(raw, attrs.min_val[row], attrs.max_val[row])
+		attrs.current[row] = if raw.is_nan() { base_v } else { std.f32.clamp(raw, lo, hi) }
 	}
 	attrs.mark_changed(tick)
 }
@@ -904,6 +1083,7 @@ pub fn gas.step_bank_effects(
 	mut entity_tags: Map<ecs.Entity, gas.TagSet>,
 	dt: f32,
 ) {
+	let safe_dt = if dt.is_finite() && dt > 0.0f32 { dt } else { 0.0f32 }
 	let kept: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
 	for i in 0u64..effects.len() {
 		let ef = effects[i]
@@ -911,13 +1091,9 @@ pub fn gas.step_bank_effects(
 			let _ = bank.modify_base(ef.target, ef.attr_id, ef.op, ef.magnitude, ef.stacks)
 			continue
 		}
-		let accum = ef.period_accum_s
-		if ef.period_s > 0.0f32 && dt > 0.0f32 {
-			accum = accum + dt
-			while accum >= ef.period_s {
-				accum = accum - ef.period_s
-				let _ = bank.modify_base(ef.target, ef.attr_id, ef.op, ef.magnitude, ef.stacks)
-			}
+		let (pulses, accum) = compute_periodic_pulses(ef.period_accum_s, ef.period_s, ef.remaining_s, safe_dt)
+		for _ in 0u32..pulses {
+			let _ = bank.modify_base(ef.target, ef.attr_id, ef.op, ef.magnitude, ef.stacks)
 		}
 		if ef.remaining_s < 0.0f32 {
 			kept.push(gas.ActiveEffect {
@@ -936,8 +1112,8 @@ pub fn gas.step_bank_effects(
 				stack_policy: ef.stack_policy,
 				max_stacks: ef.max_stacks,
 			})
-		} else {
-			let next_rem = ef.remaining_s - dt
+		} else if ef.remaining_s.is_finite() {
+			let next_rem = ef.remaining_s - safe_dt
 			if next_rem > 0.0f32 {
 				kept.push(gas.ActiveEffect {
 					target: ef.target,
@@ -965,39 +1141,43 @@ pub fn gas.step_bank_effects(
 	for i in 0u64..bank.order.len() {
 		let key = bank.order[i]
 		let .Some(attr) = bank.entries.lookup(key) else { continue }
+		let (lo, hi) = sanitize_bounds(attr.min_val, attr.max_val)
+		let base_v = safe_clamp_f32(attr.base, lo, hi, lo)
 		let add_sum = 0.0f32
 		let mul_prod = 1.0f32
 		let has_override = false
 		let override_val = 0.0f32
 		for j in 0u64..effects.len() {
 			let ef = effects[j]
-			if ef.period_s <= 0.0f32 && ef.target == key.entity && ef.attr_id == key.attr_id {
+			if ef.period_s <= 0.0f32 && ef.target == key.entity && ef.attr_id == key.attr_id && ef.magnitude.is_finite() {
 				let stacks = if ef.stacks == 0u32 { 1u32 } else { ef.stacks }
 				if ef.op == gas.OP_ADD {
 					add_sum = add_sum + ef.magnitude * stacks.to_f32()
 				} else if ef.op == gas.OP_MUL {
-					for _ in 0u32..stacks {
-						mul_prod = mul_prod * ef.magnitude
-					}
+					mul_prod = mul_prod * pow_f32_u32(ef.magnitude, stacks)
 				} else if ef.op == gas.OP_OVERRIDE {
 					has_override = true
 					override_val = ef.magnitude
 				}
 			}
 		}
-		let raw = if has_override { override_val } else { (attr.base + add_sum) * mul_prod }
-		let cur = std.f32.clamp(raw, attr.min_val, attr.max_val)
+		let raw = if has_override { override_val } else { (base_v + add_sum) * mul_prod }
+		let cur = if raw.is_nan() { base_v } else { std.f32.clamp(raw, lo, hi) }
 		bank.entries.insert(key, gas.Attribute {
 			attr_id: attr.attr_id,
-			base: attr.base,
+			base: base_v,
 			current: cur,
-			min_val: attr.min_val,
-			max_val: attr.max_val,
+			min_val: lo,
+			max_val: hi,
 		})
 	}
 }
 
+/// Key `0` represents confirmed effects and is always rejected.
 pub fn gas.rollback_prediction_key(mut effects: Vec<gas.ActiveEffect>, key: u64) -> u64 {
+	if key == 0u64 {
+		return 0u64
+	}
 	let kept: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
 	let removed: u64 = 0u64
 	for i in 0..effects.len() {
@@ -1011,8 +1191,49 @@ pub fn gas.rollback_prediction_key(mut effects: Vec<gas.ActiveEffect>, key: u64)
 	removed
 }
 
+/// Confirms all predicted effects tagged with `key` (clearing their prediction key to `0` and
+/// merging stacked entries into matching confirmed entries), returning the count confirmed.
+pub fn gas.confirm_prediction_key(mut effects: Vec<gas.ActiveEffect>, key: u64) -> u64 {
+	if key == 0u64 {
+		return 0u64
+	}
+	let confirmed: u64 = 0u64
+	let rebuilt: Vec<gas.ActiveEffect> = Vec.with_capacity<gas.ActiveEffect>(effects.len())
+	for i in 0u64..effects.len() {
+		let ef = effects[i]
+		if ef.prediction_key == key {
+			confirmed += 1u64
+			let promoted = gas.ActiveEffect {
+				target: ef.target,
+				attr_id: ef.attr_id,
+				op: ef.op,
+				magnitude: ef.magnitude,
+				remaining_s: ef.remaining_s,
+				grants_tag: ef.grants_tag,
+				prediction_key: 0u64,
+				stacks: ef.stacks,
+				effect_id: ef.effect_id,
+				instant: ef.instant,
+				period_s: ef.period_s,
+				period_accum_s: ef.period_accum_s,
+				stack_policy: ef.stack_policy,
+				max_stacks: ef.max_stacks,
+			}
+			let _ = gas.apply_effect(mut rebuilt, promoted)
+		} else {
+			rebuilt.push(ef)
+		}
+	}
+	effects = move rebuilt
+	confirmed
+}
+
 /// Resets any ability slot carrying `key` back to `PHASE_IDLE`, returning the count rolled back.
+/// Key `0` represents confirmed state and is always rejected.
 pub fn gas.rollback_ability_prediction(mut slots: gas.AbilitySlot.Columns, key: u64, tick: u64) -> u64 {
+	if key == 0u64 {
+		return 0u64
+	}
 	let removed: u64 = 0u64
 	for i in 0..slots.len() {
 		if slots.prediction_key[i] == key {
@@ -1027,4 +1248,69 @@ pub fn gas.rollback_ability_prediction(mut slots: gas.AbilitySlot.Columns, key: 
 		slots.mark_changed(tick)
 	}
 	removed
+}
+
+/// Confirms any ability slot carrying `key` by clearing its prediction key to `0`.
+pub fn gas.confirm_ability_prediction(mut slots: gas.AbilitySlot.Columns, key: u64, tick: u64) -> u64 {
+	if key == 0u64 {
+		return 0u64
+	}
+	let confirmed: u64 = 0u64
+	for i in 0..slots.len() {
+		if slots.prediction_key[i] == key {
+			slots.prediction_key[i] = 0u64
+			confirmed += 1u64
+		}
+	}
+	if confirmed > 0u64 {
+		slots.mark_changed(tick)
+	}
+	confirmed
+}
+
+/// Resets any loadout slot carrying `key` back to `PHASE_IDLE` with zero cooldown.
+/// Key `0` represents confirmed state and is always rejected.
+pub fn gas.rollback_loadout_prediction(mut loadout: gas.AbilityLoadout, key: u64) -> u64 {
+	if key == 0u64 {
+		return 0u64
+	}
+	let removed: u64 = 0u64
+	for i in 0u64..loadout.order.len() {
+		let sk = loadout.order[i]
+		let .Some(slot) = loadout.slots.lookup(sk) else { continue }
+		if slot.prediction_key == key {
+			loadout.slots.insert(sk, gas.AbilitySlot {
+				ability_id: slot.ability_id,
+				phase: gas.PHASE_IDLE,
+				phase_t: 0.0f32,
+				cooldown_t: 0.0f32,
+				prediction_key: 0u64,
+			})
+			removed += 1u64
+		}
+	}
+	removed
+}
+
+/// Confirms any loadout slot carrying `key` by clearing its prediction key to `0`.
+pub fn gas.confirm_loadout_prediction(mut loadout: gas.AbilityLoadout, key: u64) -> u64 {
+	if key == 0u64 {
+		return 0u64
+	}
+	let confirmed: u64 = 0u64
+	for i in 0u64..loadout.order.len() {
+		let sk = loadout.order[i]
+		let .Some(slot) = loadout.slots.lookup(sk) else { continue }
+		if slot.prediction_key == key {
+			loadout.slots.insert(sk, gas.AbilitySlot {
+				ability_id: slot.ability_id,
+				phase: slot.phase,
+				phase_t: slot.phase_t,
+				cooldown_t: slot.cooldown_t,
+				prediction_key: 0u64,
+			})
+			confirmed += 1u64
+		}
+	}
+	confirmed
 }
