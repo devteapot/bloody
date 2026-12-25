@@ -29,13 +29,25 @@ priv fn script_sorted_module_names(rt: scripting.ScriptRuntime) -> Vec<str> {
 	names
 }
 
+priv fn script_error_text(module: str, err: scripting.ScriptError) -> str {
+	match err {
+		.LexError { message, line, .. } | .ParseError { message, line, .. } | .RuntimeError { message, line, .. } => "${module}:${line}: ${message}",
+		.FuelExhausted { max_steps } => "${module}: used all ${max_steps} fuel steps",
+		.DepthExceeded { max_depth } => "${module}: calls nest deeper than ${max_depth}",
+		.ModuleNotFound { name } => "${name}: module not found",
+		.FunctionNotFound { name, .. } => "${module}: function ${name} not found",
+	}
+}
+
+/// Calls the hook in every module that has it. Returns the last error, or an empty text if there was none.
 priv fn script_run_hook_all(
 	mut rt: scripting.ScriptRuntime,
 	hook_name: str,
 	dt: f64,
 	tick: u64,
 	mut ctx: plugin.PluginCtx,
-) {
+) -> str {
+	let last_error = ""
 	let names = script_sorted_module_names(rt)
 	for i in 0u64..names.len() {
 		let mname = names[i]
@@ -49,17 +61,12 @@ priv fn script_run_hook_all(
 		if arity >= 2u64 {
 			args.push(scripting.ScriptValue.Int(tick.to_i64()))
 		}
-		let _ = try {
-			let _ = rt.call_fn(mname, hook_name, args)?
-			true
-		} catch {
-			scripting.ScriptError.LexError { message, .. } => { ctx.log("scripting:err:${mname}:${message}"); false }
-			scripting.ScriptError.ParseError { message, .. } => { ctx.log("scripting:err:${mname}:${message}"); false }
-			scripting.ScriptError.RuntimeError { message, .. } => { ctx.log("scripting:err:${mname}:${message}"); false }
-			scripting.ScriptError.FuelExhausted { .. } => { ctx.log("scripting:fuel:${mname}"); false }
-			scripting.ScriptError.DepthExceeded { .. } => { ctx.log("scripting:depth:${mname}"); false }
-			scripting.ScriptError.ModuleNotFound { .. } => false,
-			scripting.ScriptError.FunctionNotFound { .. } => false,
+		match try rt.call_fn(mname, hook_name, args) {
+			.Ok(_) => (),
+			.Err(err) => {
+				last_error = script_error_text(mname, err)
+				ctx.log("scripting:err:${last_error}")
+			}
 		}
 	}
 	let cmds = rt.drain_commands()
@@ -69,6 +76,7 @@ priv fn script_run_hook_all(
 			ctx.emit_message("script.command.${env.plugin_id}.${command_id}", "bloody.scripting", params_json)
 		}
 	}
+	last_error
 }
 
 pub struct scripting.ScriptingPlugin {
@@ -76,7 +84,8 @@ pub struct scripting.ScriptingPlugin {
 	pub active_module: str = ""
 	pub draft_source: str = ""
 	pub enabled: bool = true
-	pub show_overlay: bool = true
+	/// The newest load, reload or hook error. A successful load or reload clears it.
+	pub last_error: str = ""
 	pub sources: Map<str, str>
 }
 
@@ -86,7 +95,7 @@ pub fn scripting.ScriptingPlugin.new() -> scripting.ScriptingPlugin {
 		active_module: "",
 		draft_source: "",
 		enabled: true,
-		show_overlay: true,
+		last_error: "",
 		sources: Map.new<str, str>(),
 	}
 }
@@ -97,26 +106,26 @@ pub fn scripting.ScriptingPlugin.load_module(
 	name: str,
 	src: str,
 ) -> bool {
-	let ok = try {
-		p.runtime.load_source(name, src)?
-		true
-	} catch {
-		scripting.ScriptError.LexError { .. } => false,
-		scripting.ScriptError.ParseError { .. } => false,
-		scripting.ScriptError.RuntimeError { .. } => false,
-		scripting.ScriptError.FuelExhausted { .. } => false,
-		scripting.ScriptError.DepthExceeded { .. } => false,
-		scripting.ScriptError.ModuleNotFound { .. } => false,
-		scripting.ScriptError.FunctionNotFound { .. } => false,
-	}
-	if ok {
-		p.sources.insert(name.clone(), src.clone())
-		if p.active_module.is_empty() || p.active_module == name {
-			p.active_module = name.clone()
-			p.draft_source = src.clone()
+	match try p.runtime.load_source(name, src) {
+		.Ok(_) => {
+			p.last_error = ""
+			p.sources.insert(name.clone(), src.clone())
+			if p.active_module.is_empty() || p.active_module == name {
+				p.active_module = name.clone()
+				p.draft_source = src.clone()
+			}
+			true
+		}
+		.Err(err) => {
+			p.last_error = script_error_text(name, err)
+			false
 		}
 	}
-	ok
+}
+
+/// The module that the editor shows and that `apply_reload` saves to.
+priv fn script_target(p: scripting.ScriptingPlugin) -> str {
+	if p.active_module.is_empty() { "main.bs" } else { p.active_module.clone() }
 }
 
 impl plugin.Plugin for scripting.ScriptingPlugin {
@@ -135,13 +144,15 @@ impl plugin.Plugin for scripting.ScriptingPlugin {
 
 	fn fixed_update(mut p: scripting.ScriptingPlugin, mut ctx: plugin.PluginCtx) {
 		if p.enabled {
-			script_run_hook_all(mut p.runtime, "on_tick", ctx.fixed_dt.to_f64(), ctx.tick, mut ctx)
+			let err = script_run_hook_all(mut p.runtime, "on_tick", ctx.fixed_dt.to_f64(), ctx.tick, mut ctx)
+			if !err.is_empty() { p.last_error = err }
 		}
 	}
 
 	fn update(mut p: scripting.ScriptingPlugin, mut ctx: plugin.PluginCtx) {
 		if p.enabled && !ctx.paused {
-			script_run_hook_all(mut p.runtime, "on_update", ctx.dt.to_f64(), ctx.tick, mut ctx)
+			let err = script_run_hook_all(mut p.runtime, "on_update", ctx.dt.to_f64(), ctx.tick, mut ctx)
+			if !err.is_empty() { p.last_error = err }
 		}
 	}
 
@@ -168,33 +179,36 @@ impl plugin.Plugin for scripting.ScriptingPlugin {
 			})
 		}
 
-		let editor_title = if p.active_module.is_empty() { "untitled.bs" } else { p.active_module.clone() }
-		let base = scripting.studio_contribution(p.runtime, p.show_overlay)
 
 		let widgets: Vec<agent.StudioWidget> = [
-			agent.StudioWidget.SectionHeader { title: "Scripts", meta: "${mod_count} loaded" },
+			agent.StudioWidget.SectionHeader { title: "Scripts", meta: "" },
 			agent.StudioWidget.TreeList { id: "script_modules", items: tree_items },
 			agent.StudioWidget.CodeEditor {
 				id: "script_src",
-				title: editor_title,
+				title: script_target(p),
 				source: p.draft_source.clone(),
 				read_only: false,
 			},
 			agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
-			agent.StudioWidget.Button { id: "apply_reload", label: "Apply & Reload", accent: "green" },
-			agent.StudioWidget.Button { id: "clear_logs", label: "Clear Logs", accent: "amber" },
+			agent.StudioWidget.Button { id: "apply_reload", label: "Apply and reload", accent: "green" },
+			agent.StudioWidget.Button { id: "clear_logs", label: "Clear logs", accent: "amber" },
 			agent.StudioWidget.Metric {
-				label: "modules",
+				label: "Status",
+				value: if p.last_error.is_empty() { "OK" } else { p.last_error.clone() },
+				status: if p.last_error.is_empty() { "ok" } else { "error" },
+			},
+			agent.StudioWidget.Metric {
+				label: "Modules",
 				value: "${mod_count}",
 				status: if mod_count > 0u64 { "ok" } else { "info" },
 			},
 			agent.StudioWidget.Metric {
-				label: "fuel_used",
+				label: "Fuel used",
 				value: "${p.runtime.vm.total_steps}",
 				status: "info",
 			},
 			agent.StudioWidget.Metric {
-				label: "logs",
+				label: "Log lines",
 				value: "${p.runtime.vm.logs.len()}",
 				status: "info",
 			},
@@ -206,7 +220,7 @@ impl plugin.Plugin for scripting.ScriptingPlugin {
 			version: "0.1",
 			slot: agent.StudioSlot.Workspace { tab_label: "Scripts" },
 			widgets: widgets,
-			overlays: base.overlays,
+			overlays: [],
 			handles: [],
 			media_entries: [],
 		})
@@ -240,23 +254,18 @@ impl plugin.Plugin for scripting.ScriptingPlugin {
 			}
 			agent.StudioEvent.Command { command_id, .. } => {
 				if command_id == "apply_reload" {
-					let target = if p.active_module.is_empty() { "main.bs" } else { p.active_module.clone() }
-					let ok = try {
-						p.runtime.reload_source(target, p.draft_source)?
-						true
-					} catch {
-						scripting.ScriptError.LexError { message, .. } => { ctx.log("scripting:reload_err:${message}"); false }
-						scripting.ScriptError.ParseError { message, .. } => { ctx.log("scripting:reload_err:${message}"); false }
-						scripting.ScriptError.RuntimeError { message, .. } => { ctx.log("scripting:reload_err:${message}"); false }
-						scripting.ScriptError.FuelExhausted { .. } => { ctx.log("scripting:reload_fuel"); false }
-						scripting.ScriptError.DepthExceeded { .. } => { ctx.log("scripting:reload_depth"); false }
-						scripting.ScriptError.ModuleNotFound { .. } => false,
-						scripting.ScriptError.FunctionNotFound { .. } => false,
-					}
-					if ok {
-						p.active_module = target.clone()
-						p.sources.insert(target.clone(), p.draft_source.clone())
-						ctx.log("scripting:reloaded:${target}")
+					let target = script_target(p)
+					match try p.runtime.reload_source(target, p.draft_source) {
+						.Ok(_) => {
+							p.last_error = ""
+							p.active_module = target.clone()
+							p.sources.insert(target.clone(), p.draft_source.clone())
+							ctx.log("scripting:reloaded:${target}")
+						}
+						.Err(err) => {
+							p.last_error = script_error_text(target, err)
+							ctx.log("scripting:reload_err:${p.last_error}")
+						}
 					}
 					true
 				} else if command_id == "clear_logs" {
@@ -335,4 +344,45 @@ test "scripting ScriptingPlugin runs on_tick, emits Scripts Workspace with CodeE
 	assert(p.runtime.get_global("game.bs", "counter") == .Some(scripting.ScriptValue.Int(11i64)))
 
 	plugin.Plugin.shutdown(mut p, mut ctx)
+}
+
+test "ScriptingPlugin saves a new script to the title it shows and keeps a reload error visible" {
+	let p = scripting.ScriptingPlugin.new()
+	let ctx = plugin.PluginCtx.new(1.0f32 / 60.0f32)
+	let apply = agent.StudioEvent.Command { command_id: "apply_reload", params_json: "{}" }
+	assert(shown_title(p) == "main.bs" && shown_status(p) == ("OK", "ok"))
+
+	p.draft_source = "let a = 1;\nfn broken( {"
+	assert(plugin.Plugin.on_studio_event(mut p, apply, mut ctx))
+	let (text, status) = shown_status(p)
+	assert(status == "error" && text.starts_with("main.bs:2: "))
+	plugin.Plugin.fixed_update(mut p, mut ctx)
+	assert(shown_status(p) == (text, "error"))
+
+	p.draft_source = "let a = 1;"
+	assert(plugin.Plugin.on_studio_event(mut p, apply, mut ctx))
+	assert(p.active_module == "main.bs" && shown_title(p) == "main.bs" && shown_status(p) == ("OK", "ok"))
+	assert(p.runtime.get_global("main.bs", "a") == .Some(scripting.ScriptValue.Int(1i64)))
+
+	assert(!p.load_module("bad.bs", "fn ("))
+	assert(shown_status(p).0.starts_with("bad.bs:1: "))
+	assert(p.load_module("div.bs", "fn on_tick(dt) { return 1 / 0 }"))
+	plugin.Plugin.fixed_update(mut p, mut ctx)
+	assert(shown_status(p).0.starts_with("div.bs:1: "))
+}
+
+priv fn shown_title(p: scripting.ScriptingPlugin) -> str {
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery {}) else { return "" }
+	for w in contrib.widgets {
+		if w is .CodeEditor { title, .. } { return title.clone() }
+	}
+	""
+}
+
+priv fn shown_status(p: scripting.ScriptingPlugin) -> (str, str) {
+	let .Some(contrib) = plugin.Plugin.studio_view(p, agent.StudioQuery {}) else { return ("", "") }
+	for w in contrib.widgets {
+		if w is .Metric { label, value, status } && label == "Status" { return (value.clone(), status.clone()) }
+	}
+	("", "")
 }
