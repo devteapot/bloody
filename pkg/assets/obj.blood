@@ -1,0 +1,403 @@
+namespace assets;
+
+// Ported and bounded from Bloodshot's `src/geometry/io/obj3d.blood` (MIT).
+
+/// Resource bounds enforced while parsing a Wavefront OBJ mesh.
+@derive(Copy, std.Eq, std.Show)
+pub struct assets.ObjParseLimits {
+	pub max_input_bytes: u64 = 33554432u64
+	pub max_vertices: u64 = 1000000u64
+	pub max_triangles: u64 = 2000000u64
+}
+
+pub fn assets.ObjParseLimits.default() -> assets.ObjParseLimits {
+	assets.ObjParseLimits {}
+}
+
+/// Typed failure returned by the bounded Wavefront OBJ parser.
+@derive(std.Eq, std.Show)
+pub enum assets.ObjError {
+	InputTooLarge { bytes: u64, limit: u64 }
+	VertexLimitExceeded { line: u64, count: u64, limit: u64 }
+	TriangleLimitExceeded { line: u64, count: u64, limit: u64 }
+	IndexOverflow { line: u64, index: u64 }
+	InvalidNumber { line: u64, token: str }
+	NonFiniteNumber { line: u64, token: str }
+	InvalidIndex { line: u64, token: str }
+	ZeroIndex { line: u64 }
+	IndexOutOfRange { line: u64, index: i64, table_len: u64 }
+	IncompleteDirective { line: u64, directive: str }
+	InvalidFace { line: u64, detail: str }
+	EmptyMesh
+}
+
+priv const MAX_U32_INDEX: u64 = 4294967295u64
+priv const MAX_I64_AS_U64: u64 = 9223372036854775807u64
+
+@derive(Copy)
+priv struct ObjUv {
+	u: f32
+	v: f32
+}
+
+priv struct ObjTables {
+	points: Vec<spatial.Vec3> = []
+	uvs: Vec<ObjUv> = []
+	normals: Vec<spatial.Vec3> = []
+}
+
+priv struct ObjLineTokens {
+	starts: Vec<u64>
+	ends: Vec<u64>
+	line: u64 = 0u64
+}
+
+priv fn checked_u32_index(idx: u64, line: u64) -> u32 fails { assets.ObjError } {
+	if idx > MAX_U32_INDEX {
+		fail assets.ObjError.IndexOverflow { line: line, index: idx }
+	}
+	idx.to_u32()
+}
+
+priv fn is_non_finite_literal(token: str) -> bool {
+	let low = token.lower()
+	low == "nan"
+		|| low == "+nan"
+		|| low == "-nan"
+		|| low == "inf"
+		|| low == "+inf"
+		|| low == "-inf"
+		|| low == "infinity"
+		|| low == "+infinity"
+		|| low == "-infinity"
+}
+
+priv fn parse_obj_f32(raw: [u8], start: u64, end: u64, line: u64) -> f32 fails { assets.ObjError } {
+	let token = bytes_range_to_str(raw, start, end)
+	let v = try {
+		std.num.parse_f64(token)?
+	} catch {
+		std.Malformed { .. } => {
+			if is_non_finite_literal(token) {
+				fail assets.ObjError.NonFiniteNumber { line: line, token: move token }
+			}
+			fail assets.ObjError.InvalidNumber { line: line, token: move token }
+		}
+	}
+	if !std.f64.is_finite(v) {
+		fail assets.ObjError.NonFiniteNumber { line: line, token: move token }
+	}
+	let f = v.to_f32()
+	if !std.f32.is_finite(f) {
+		fail assets.ObjError.NonFiniteNumber { line: line, token: move token }
+	}
+	f
+}
+
+priv fn bytes_range_to_str(raw: [u8], start: u64, end: u64) -> str {
+	let buf = std.bytes.Bytes.with_capacity(end - start)
+	for i in start..end {
+		buf.push_byte(raw[i])
+	}
+	try {
+		buf.to_str()?
+	} catch {
+		std.Malformed { .. } => "<invalid-utf8>",
+	}
+}
+
+priv fn resolve_obj_index(raw: [u8], start: u64, end: u64, table_len: u64, line: u64) -> u64 fails { assets.ObjError } {
+	if start >= end {
+		fail assets.ObjError.InvalidIndex { line: line, token: "" }
+	}
+	let neg = false
+	let pos = start
+	if raw[pos] == 45u8 {
+		neg = true
+		pos += 1u64
+	} else if raw[pos] == 43u8 {
+		pos += 1u64
+	}
+	if pos >= end {
+		fail assets.ObjError.InvalidIndex { line: line, token: bytes_range_to_str(raw, start, end) }
+	}
+	let max_mag = if neg { 9223372036854775808u64 } else { MAX_I64_AS_U64 }
+	let acc = 0u64
+	for i in pos..end {
+		let b = raw[i]
+		if b < 48u8 || b > 57u8 {
+			fail assets.ObjError.InvalidIndex { line: line, token: bytes_range_to_str(raw, start, end) }
+		}
+		let d = (b - 48u8).to_u64()
+		if acc > (max_mag - d) / 10u64 {
+			fail assets.ObjError.InvalidIndex { line: line, token: bytes_range_to_str(raw, start, end) }
+		}
+		acc = acc * 10u64 + d
+	}
+	if acc == 0u64 {
+		fail assets.ObjError.ZeroIndex { line: line }
+	}
+	if acc > table_len {
+		let signed_idx = if neg {
+			if acc == 9223372036854775808u64 { -9223372036854775807i64 - 1i64 } else { -acc.to_i64() }
+		} else {
+			acc.to_i64()
+		}
+		fail assets.ObjError.IndexOutOfRange { line: line, index: signed_idx, table_len: table_len }
+	}
+	if neg { table_len - acc } else { acc - 1u64 }
+}
+
+priv fn compute_face_flat_normal(verts: Vec<assets.Vertex3D>, first: u64, end: u64) -> spatial.Vec3 {
+	let p0 = verts[first]
+	for i in (first + 2u64)..end {
+		let p1 = verts[i - 1u64]
+		let p2 = verts[i]
+		let dx1 = (p1.px - p0.px).to_f64()
+		let dy1 = (p1.py - p0.py).to_f64()
+		let dz1 = (p1.pz - p0.pz).to_f64()
+		let dx2 = (p2.px - p0.px).to_f64()
+		let dy2 = (p2.py - p0.py).to_f64()
+		let dz2 = (p2.pz - p0.pz).to_f64()
+		let cx = dy1 * dz2 - dz1 * dy2
+		let cy = dz1 * dx2 - dx1 * dz2
+		let cz = dx1 * dy2 - dy1 * dx2
+		let m = std.f64.max(std.f64.abs(cx), std.f64.max(std.f64.abs(cy), std.f64.abs(cz)))
+		if !std.f64.is_finite(m) || m <= 0.0 {
+			continue
+		}
+		let sx = cx / m
+		let sy = cy / m
+		let sz = cz / m
+		let slen = std.f64.sqrt(sx * sx + sy * sy + sz * sz)
+		let area_len = m * slen
+		if std.f64.is_finite(area_len) && area_len > 1.0e-9 && slen > 0.0 {
+			let inv = 1.0 / slen
+			let nx = (sx * inv).to_f32()
+			let ny = (sy * inv).to_f32()
+			let nz = (sz * inv).to_f32()
+			if std.f32.is_finite(nx) && std.f32.is_finite(ny) && std.f32.is_finite(nz) {
+				return spatial.Vec3.new(nx, ny, nz)
+			}
+		}
+	}
+	spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+}
+
+priv fn parse_obj_face(
+	tables: ObjTables,
+	mut mesh: assets.MeshData,
+	raw: [u8],
+	tok: ObjLineTokens,
+	limits: assets.ObjParseLimits,
+) fails { assets.ObjError } {
+	let line = tok.line
+	let corner_count = tok.starts.len() - 1u64
+	if corner_count < 3u64 {
+		fail assets.ObjError.InvalidFace { line: line, detail: "expected at least 3 corners" }
+	}
+	let first = mesh.vertices.len()
+	for i in 1u64..tok.starts.len() {
+		let a = tok.starts[i]
+		let b = tok.ends[i]
+		let s1 = b
+		let s2 = b
+		let slashes = 0u64
+		for k in a..b {
+			if raw[k] == 47u8 {
+				if slashes == 0u64 {
+					s1 = k
+				} else if slashes == 1u64 {
+					s2 = k
+				}
+				slashes += 1u64
+			}
+		}
+		if slashes > 2u64 {
+			fail assets.ObjError.InvalidFace { line: line, detail: "too many '/' separators in corner" }
+		}
+		let pi = resolve_obj_index(raw, a, s1, tables.points.len(), line)?
+		let p = tables.points[pi]
+		let uv = if slashes >= 1u64 && s2 > s1 + 1u64 {
+			let ti = resolve_obj_index(raw, s1 + 1u64, s2, tables.uvs.len(), line)?
+			tables.uvs[ti]
+		} else {
+			ObjUv { u: 0.0f32, v: 0.0f32 }
+		}
+		let n = if slashes == 2u64 && b > s2 + 1u64 {
+			let ni = resolve_obj_index(raw, s2 + 1u64, b, tables.normals.len(), line)?
+			tables.normals[ni]
+		} else {
+			spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+		}
+		let cur_verts = mesh.vertices.len()
+		if cur_verts >= limits.max_vertices {
+			fail assets.ObjError.VertexLimitExceeded { line: line, count: cur_verts + 1u64, limit: limits.max_vertices }
+		}
+		let _ = checked_u32_index(cur_verts, line)?
+		mesh.vertices.push(assets.Vertex3D {
+			px: p.x,
+			py: p.y,
+			pz: p.z,
+			nx: n.x,
+			ny: n.y,
+			nz: n.z,
+			u: uv.u,
+			v: uv.v,
+		})
+	}
+	let end = mesh.vertices.len()
+	let flat = compute_face_flat_normal(mesh.vertices, first, end)
+	let i0 = checked_u32_index(first, line)?
+	for i in first..end {
+		let vi = mesh.vertices[i]
+		if vi.nx == 0.0f32 && vi.ny == 0.0f32 && vi.nz == 0.0f32 {
+			mesh.vertices[i] = assets.Vertex3D {
+				px: vi.px,
+				py: vi.py,
+				pz: vi.pz,
+				nx: flat.x,
+				ny: flat.y,
+				nz: flat.z,
+				u: vi.u,
+				v: vi.v,
+			}
+		}
+		if i >= first + 2u64 {
+			let tri_count = mesh.indices.len() / 3u64
+			if tri_count >= limits.max_triangles {
+				fail assets.ObjError.TriangleLimitExceeded { line: line, count: tri_count + 1u64, limit: limits.max_triangles }
+			}
+			let i1 = checked_u32_index(i - 1u64, line)?
+			let i2 = checked_u32_index(i, line)?
+			mesh.indices.push(i0)
+			mesh.indices.push(i1)
+			mesh.indices.push(i2)
+		}
+	}
+}
+
+/// Parses geometry-only Wavefront OBJ text into `assets.MeshData` under explicit resource bounds.
+/// Supports `v`, `vt`, `vn`, all four `f` corner syntaxes (`v`, `v/vt`, `v//vn`, `v/vt/vn`),
+/// negative relative indices, and fan triangulation of convex polygons with 3 or more corners.
+/// Missing or zero normals are synthesized per face from the first non-degenerate fan triangle,
+/// falling back to `+Z` on completely degenerate faces.
+pub fn assets.parse_obj_with_limits(text: str, limits: assets.ObjParseLimits) -> assets.MeshData fails { assets.ObjError } {
+	let raw_vec = std.bytes.of_str(text)
+	let raw = raw_vec.view_of()
+	let n = raw.len()
+	if n > limits.max_input_bytes {
+		fail assets.ObjError.InputTooLarge { bytes: n, limit: limits.max_input_bytes }
+	}
+	let tables = ObjTables {}
+	let mesh = assets.MeshData { vertices: [], indices: [] }
+	let est_verts = std.num.min(n / 64u64, limits.max_vertices)
+	let est_tris = std.num.min(n / 64u64, limits.max_triangles)
+	tables.points.reserve(est_verts)
+	tables.uvs.reserve(est_verts)
+	tables.normals.reserve(est_verts)
+	mesh.vertices.reserve(est_verts)
+	mesh.indices.reserve(est_tris * 3u64)
+
+	let tok = ObjLineTokens {
+		starts: Vec.with_capacity<u64>(16u64),
+		ends: Vec.with_capacity<u64>(16u64),
+		line: 0u64,
+	}
+	let pos = if n >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
+		3u64
+	} else {
+		0u64
+	}
+	while pos < n {
+		tok.line += 1u64
+		let line = tok.line
+		let ls = pos
+		while pos < n && raw[pos] != 10u8 {
+			pos += 1u64
+		}
+		let le = pos
+		if pos < n {
+			pos += 1u64
+		}
+		tok.starts.clear()
+		tok.ends.clear()
+		let k = ls
+		while k < le {
+			while k < le && raw[k] <= 32u8 {
+				k += 1u64
+			}
+			if k >= le || raw[k] == 35u8 {
+				break
+			}
+			let s = k
+			while k < le && raw[k] > 32u8 && raw[k] != 35u8 {
+				k += 1u64
+			}
+			tok.starts.push(s)
+			tok.ends.push(k)
+		}
+		if tok.starts.is_empty() {
+			continue
+		}
+		let k0 = tok.starts[0u64]
+		let kl = tok.ends[0u64] - k0
+		if kl == 1u64 && raw[k0] == 102u8 {
+			parse_obj_face(tables, mut mesh, raw, tok, limits)?
+		} else if kl == 1u64 && raw[k0] == 118u8 {
+			if tok.starts.len() < 4u64 {
+				fail assets.ObjError.IncompleteDirective { line: line, directive: "v" }
+			}
+			if tables.points.len() >= limits.max_vertices {
+				fail assets.ObjError.VertexLimitExceeded { line: line, count: tables.points.len() + 1u64, limit: limits.max_vertices }
+			}
+			let x = parse_obj_f32(raw, tok.starts[1u64], tok.ends[1u64], line)?
+			let y = parse_obj_f32(raw, tok.starts[2u64], tok.ends[2u64], line)?
+			let z = parse_obj_f32(raw, tok.starts[3u64], tok.ends[3u64], line)?
+			tables.points.push(spatial.Vec3.new(x, y, z))
+		} else if kl == 2u64 && raw[k0] == 118u8 && raw[k0 + 1u64] == 116u8 {
+			if tok.starts.len() < 3u64 {
+				fail assets.ObjError.IncompleteDirective { line: line, directive: "vt" }
+			}
+			if tables.uvs.len() >= limits.max_vertices {
+				fail assets.ObjError.VertexLimitExceeded { line: line, count: tables.uvs.len() + 1u64, limit: limits.max_vertices }
+			}
+			let u = parse_obj_f32(raw, tok.starts[1u64], tok.ends[1u64], line)?
+			let v = parse_obj_f32(raw, tok.starts[2u64], tok.ends[2u64], line)?
+			tables.uvs.push(ObjUv { u: u, v: v })
+		} else if kl == 2u64 && raw[k0] == 118u8 && raw[k0 + 1u64] == 110u8 {
+			if tok.starts.len() < 4u64 {
+				fail assets.ObjError.IncompleteDirective { line: line, directive: "vn" }
+			}
+			if tables.normals.len() >= limits.max_vertices {
+				fail assets.ObjError.VertexLimitExceeded { line: line, count: tables.normals.len() + 1u64, limit: limits.max_vertices }
+			}
+			let nx = parse_obj_f32(raw, tok.starts[1u64], tok.ends[1u64], line)?
+			let ny = parse_obj_f32(raw, tok.starts[2u64], tok.ends[2u64], line)?
+			let nz = parse_obj_f32(raw, tok.starts[3u64], tok.ends[3u64], line)?
+			tables.normals.push(spatial.Vec3.new(nx, ny, nz).unit())
+		}
+	}
+	if mesh.indices.is_empty() {
+		fail assets.ObjError.EmptyMesh
+	}
+	mesh
+}
+
+/// Parses geometry-only Wavefront OBJ text into `assets.MeshData` using default `ObjParseLimits`.
+pub fn assets.parse_obj(text: str) -> assets.MeshData fails { assets.ObjError } {
+	assets.parse_obj_with_limits(text, assets.ObjParseLimits.default())?
+}
+
+test "checked_u32_index accepts u32 max and rejects overflow" {
+	assert(checked_u32_index(0u64, 1u64)? == 0u32)
+	assert(checked_u32_index(4294967295u64, 2u64)? == 4294967295u32)
+	let overflowed = try {
+		let _ = checked_u32_index(4294967296u64, 9u64)?
+		false
+	} catch {
+		assets.ObjError.IndexOverflow { line, index } => line == 9u64 && index == 4294967296u64,
+		other => fail other,
+	}
+	assert(overflowed)
+}
