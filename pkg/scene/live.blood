@@ -14,18 +14,23 @@ priv fn apply_live_scene<W: ecs.Reflect>(mut loaded: scene.LoadedScene, mut w: W
 	let name = loaded.name.clone()
 	let pending: Vec<scene.Delta> = []
 	let deleted: Vec<str> = []
+	let restored = Map.new<str, Vec<u8>>()
+	let row_edited = Set.new<str>()
 	// Every new entity exists before any row changes, so a row can refer to it.
 	for d in deltas {
 		if d.scene != name {
 			continue
 		}
 		if d.table.is_some() {
+			let _ = row_edited.insert(d.id.clone())
 			pending.push(d.clone())
 		} else if d.after is .Some(text) {
 			remove_live(mut loaded, mut w, d.id, tick)
+			let raw_bytes = std.bytes.of_str(text)
+			restored.insert(d.id.clone(), raw_bytes.clone())
 			loaded.entities.push(scene.SceneEntity { id: d.id.clone(), entity: ecs.Reflect.spawn_entity(mut w), bytes: std.bytes.of_str(entity_text(d.id, [])) })
 			let ignored: Vec<str> = []
-			for row in read_entity(std.bytes.of_str(text), d.id, mut ignored) {
+			for row in read_entity(raw_bytes, d.id, mut ignored) {
 				pending.push(scene.Delta { scene: name.clone(), id: d.id.clone(), table: .Some(row.0.clone()), before: .None, after: .Some(row.1.clone()) })
 			}
 		} else {
@@ -53,6 +58,18 @@ priv fn apply_live_scene<W: ecs.Reflect>(mut loaded: scene.LoadedScene, mut w: W
 		}
 		pending = refused
 	}
+	let failed_ids = Set.new<str>()
+	for d in pending {
+		let _ = failed_ids.insert(d.id.clone())
+	}
+	for i in 0..loaded.entities.len() {
+		let id = loaded.entities[i].id.clone()
+		if !failed_ids.contains(id) && !row_edited.contains(id) {
+			if restored.lookup(id) is .Some(exact_bytes) {
+				loaded.entities[i].bytes = exact_bytes
+			}
+		}
+	}
 	for id in deleted {
 		remove_live(mut loaded, mut w, id, tick)
 	}
@@ -63,6 +80,91 @@ priv fn remove_live<W: ecs.Reflect>(mut loaded: scene.LoadedScene, mut w: W, id:
 		let _ = ecs.Reflect.despawn_entity(mut w, loaded.entities[i].entity, tick)
 		loaded.entities.retain { item => item.id != id }
 	}
+}
+
+/// Round-trips a file-form component row through table `idx` so omitted struct defaults are expanded.
+/// References stay in file form even if their target entity was despawned in `w`.
+priv fn normalize_row<W: ecs.Reflect>(mut w: W, idx: u64, probe: ecs.Entity, json: str, tick: u64) -> Option<str> {
+	let id_to_fake = Map.new<str, ecs.Entity>()
+	let fake_to_id = Map.new<ecs.Entity, str>()
+	let next_idx: u32 = 0u32
+	let malformed = false
+	let live = try {
+		ecs.rewrite_json_objects(json) { obj, mut out =>
+			match read_ref(obj)? {
+				RefKind.NotRef => false,
+				RefKind.Nothing => {
+					out.push_str(std.json.encode(ecs.ENTITY_INVALID))
+					true
+				}
+				RefKind.Id(id) => {
+					let fake = if id_to_fake.lookup(id) is .Some(found) {
+						found
+					} else {
+						let e = ecs.Entity { index: next_idx, gen: 1u32 }
+						next_idx += 1u32
+						id_to_fake.insert(id.clone(), e)
+						fake_to_id.insert(e, id.clone())
+						e
+					}
+					out.push_str(std.json.encode(fake))
+					true
+				}
+				RefKind.Malformed => {
+					malformed = true
+					false
+				}
+			}
+		}?
+	} catch {
+		std.json.Bad { .. } => return .None,
+		std.Malformed { .. } => return .None,
+	}
+	if malformed || !ecs.Reflect.set_json(mut w, idx, probe, live, tick) {
+		return .None
+	}
+	let saved = ecs.Reflect.get_json(w, idx, probe)?
+	let restored = try {
+		ecs.rewrite_json_objects(saved) { obj, mut out =>
+			if ecs.entity_at_cursor(obj) is .Some(e) {
+				let target: Option<str> = if e.is_valid() { fake_to_id.lookup(e) } else { .None }
+				out.push_str("{\"$$ref\":${std.json.encode(target)}}")
+				true
+			} else {
+				false
+			}
+		}?
+	} catch {
+		std.json.Bad { .. } => return .None,
+		std.Malformed { .. } => return .None,
+	}
+	.Some(restored)
+}
+
+/// Returns true if `a` and `b` have different key sets at any object level, so omitted struct defaults may differ.
+priv fn has_key_mismatch(a: std.json.Cursor, b: std.json.Cursor) -> bool fails { std.json.Bad } {
+	if a.kind()? != std.json.Kind.Object || b.kind()? != std.json.Kind.Object {
+		return false
+	}
+	if !(read_ref(a)? is RefKind.NotRef) || !(read_ref(b)? is RefKind.NotRef) {
+		return false
+	}
+	let left = a
+	let left_count: u64 = 0u64
+	while left.next_field()? is .Some(f) {
+		let key = f.key_str()?
+		let .Some(other) = b.get_field(key)? else { return true }
+		if has_key_mismatch(f.value, other)? {
+			return true
+		}
+		left_count += 1u64
+	}
+	let right = b
+	let right_count: u64 = 0u64
+	while right.next_field()? is .Some(_) {
+		right_count += 1u64
+	}
+	left_count != right_count
 }
 
 /// Applies one row change, or returns false and changes nothing.
@@ -82,17 +184,58 @@ priv fn apply_live_row<W: ecs.Reflect>(
 		if d.before.is_some() && now.is_none() {
 			return false
 		}
+		let is_relation = if ecs.Reflect.table_info(w, idx) is .Some(info) { info.storage == "relation" } else { false }
+		let norm_before = d.before.clone()
+		let norm_after = after.clone()
+		let touched_live = false
+		if !is_relation && d.before is .Some(raw_before) {
+			let needs_norm = try {
+				has_key_mismatch(std.json.Cursor.new(raw_before), std.json.Cursor.new(after))?
+			} catch {
+				std.json.Bad { .. } => false,
+			}
+			if needs_norm {
+				if normalize_row(mut w, idx, entity, raw_before, tick) is .Some(nb) {
+					norm_before = .Some(nb)
+					touched_live = true
+				}
+				if normalize_row(mut w, idx, entity, after, tick) is .Some(na) {
+					norm_after = na
+					touched_live = true
+				}
+			}
+		}
 		let causes: Vec<str> = []
 		let row = try {
-			let resolved = resolve_refs(after, table, ids, ecs.ENTITY_INVALID, mut causes)?
 			let out = std.bytes.Bytes.new()
-			push_merged(std.json.Cursor.new(d.before ?? "null"), std.json.Cursor.new(after), std.json.Cursor.new(resolved), std.json.Cursor.new(now ?? "null"), mut out)?
+			push_merged(
+				std.json.Cursor.new(norm_before ?? "null"),
+				std.json.Cursor.new(norm_after),
+				std.json.Cursor.new(now ?? "null"),
+				table,
+				ids,
+				mut causes,
+				mut out,
+			)?
 			out.to_str()?
 		} catch {
-			std.json.Bad { .. } => return false,
-			std.Malformed { .. } => return false,
+			std.json.Bad { .. } => {
+				if touched_live && now is .Some(prev) {
+					let _ = ecs.Reflect.set_json(mut w, idx, entity, prev, tick)
+				}
+				return false
+			}
+			std.Malformed { .. } => {
+				if touched_live && now is .Some(prev) {
+					let _ = ecs.Reflect.set_json(mut w, idx, entity, prev, tick)
+				}
+				return false
+			}
 		}
 		if !causes.is_empty() || is_below(w, idx, entity, row) || !ecs.Reflect.set_json(mut w, idx, entity, row, tick) {
+			if touched_live && now is .Some(prev) {
+				let _ = ecs.Reflect.set_json(mut w, idx, entity, prev, tick)
+			}
 			return false
 		}
 	} else {
@@ -126,20 +269,22 @@ priv fn is_below<W: ecs.Reflect>(w: W, idx: u64, entity: ecs.Entity, parents: st
 
 /// Writes the live value `now` with the changes from `before` to `after`.
 /// Nested objects are merged by field. Any other changed value, such as a list, is replaced whole.
-/// `resolved` is `after` with live handles in place of references.
+/// References in `after` are resolved lazily only for changed or added values.
 priv fn push_merged(
 	before: std.json.Cursor,
 	after: std.json.Cursor,
-	resolved: std.json.Cursor,
 	now: std.json.Cursor,
+	table: str,
+	ids: Map<str, ecs.Entity>,
+	mut causes: Vec<str>,
 	mut out: std.bytes.Bytes,
-) fails { std.json.Bad } {
+) fails { std.json.Bad, std.Malformed } {
 	if same_value(before, after)? {
 		out.push_bytes(now.raw()?)
 		return
 	}
 	if !can_merge(before, after, now)? {
-		out.push_bytes(resolved.raw()?)
+		push_resolved(after, table, ids, mut causes, mut out)?
 		return
 	}
 	let first = true
@@ -154,31 +299,42 @@ priv fn push_merged(
 		push_key(key, mut first, mut out)
 		if new is .Some(changed) {
 			if old is .Some(replaced) {
-				push_merged(replaced, changed, resolved.field(key)?, f.value, mut out)?
+				push_merged(replaced, changed, f.value, table, ids, mut causes, mut out)?
 			} else {
-				out.push_bytes(resolved.field(key)?.raw()?)
+				push_resolved(changed, table, ids, mut causes, mut out)?
 			}
 		} else {
 			out.push_bytes(f.value.raw()?)
 		}
 	}
-	let added = resolved
+	let added = after
 	while added.next_field()? is .Some(f) {
 		let key = f.key_str()?
 		if now.get_field(key)?.is_some() {
 			continue
 		}
 		// The game removed this key. Only a change by the edit brings it back.
-		let is_changed = if before.get_field(key)? is .Some(old) { !same_value(old, after.field(key)?)? } else { true }
+		let is_changed = if before.get_field(key)? is .Some(old) { !same_value(old, f.value)? } else { true }
 		if is_changed {
 			push_key(key, mut first, mut out)
-			out.push_bytes(f.value.raw()?)
+			push_resolved(f.value, table, ids, mut causes, mut out)?
 		}
 	}
 	if first {
 		out.push_byte('{')
 	}
 	out.push_byte('}')
+}
+
+priv fn push_resolved(
+	cur: std.json.Cursor,
+	table: str,
+	ids: Map<str, ecs.Entity>,
+	mut causes: Vec<str>,
+	mut out: std.bytes.Bytes,
+) fails { std.json.Bad, std.Malformed } {
+	let raw = std.text.from_utf8_slice(cur.raw()?)?
+	out.push_str(resolve_refs(raw, table, ids, ecs.ENTITY_INVALID, mut causes)?)
 }
 
 priv fn push_key(key: str, mut first: bool, mut out: std.bytes.Bytes) {

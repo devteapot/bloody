@@ -97,9 +97,8 @@ pub fn scene.edit<W: ecs.Reflect + std.Clone>(
 			}
 		}
 	}
-	let next = w.clone()
-	plan_deletes(set, mut plan, mut next, deletes)
-	let deltas = apply(mut set, mut w, move next, root, move plan, tick, true)?
+	plan_deletes(set, mut plan, w, deletes)
+	let deltas = apply(mut set, mut w, root, move plan, tick, true)?
 	if !deltas.is_empty() {
 		history.undo.push(deltas.clone())
 		history.redo.clear()
@@ -161,9 +160,8 @@ priv fn revert_last<W: ecs.Reflect + std.Clone>(
 	for d in from[last] {
 		plan_delta(set, mut plan, scene.Delta { scene: d.scene.clone(), id: d.id.clone(), table: d.table.clone(), before: d.after.clone(), after: d.before.clone() })
 	}
-	let next = w.clone()
 	let deltas = try {
-		apply(mut set, mut w, move next, root, move plan, tick, false)?
+		apply(mut set, mut w, root, move plan, tick, false)?
 	} catch {
 		scene.Refused { problems } => {
 			from.truncate(last)
@@ -370,9 +368,31 @@ priv fn random_id(prefix: str, mut rng: std.rand.Rng) -> str {
 	id
 }
 
+/// Maps each parent ID in `entities` to its direct children across all `ecs.ChildOf` tables.
+priv fn child_map<W: ecs.Reflect>(w: W, entities: [scene.SceneEntity]) -> Map<str, Vec<str>> {
+	let children = Map.new<str, Vec<str>>()
+	for item in entities {
+		let ignored: Vec<str> = []
+		for row in read_entity(item.bytes, item.id, mut ignored) {
+			if !is_parent_table(w, row.0) {
+				continue
+			}
+			let targets = try {
+				relation_targets(row.1, row.0, mut ignored)?
+			} catch {
+				std.json.Bad { .. } => Vec.new<str>(),
+			}
+			for up in targets {
+				children.push_entry(up.clone(), item.id.clone())
+			}
+		}
+	}
+	children
+}
+
 /// Plans the deletion of each entity in `deletes` and of its descendants after the other changes in `plan`.
 /// It needs `w` only to find the `ecs.ChildOf` tables.
-priv fn plan_deletes<W: ecs.Reflect>(set: scene.SceneSet, mut plan: scene.Plan, mut w: W, deletes: [(str, str)]) {
+priv fn plan_deletes<W: ecs.Reflect>(set: scene.SceneSet, mut plan: scene.Plan, w: W, deletes: [(str, str)]) {
 	for at in 0..set.scenes.len() {
 		let name = set.scenes[at].name.clone()
 		let pending: Vec<str> = []
@@ -386,16 +406,7 @@ priv fn plan_deletes<W: ecs.Reflect>(set: scene.SceneSet, mut plan: scene.Plan, 
 		}
 		pending.reverse()
 		let entities = edited_entities(set.scenes[at], at, plan)
-		let ignored: Vec<scene.Problem> = []
-		let parent_tables = load_rows(mut w, name, entities, Map.new<str, ecs.Entity>(), 0u64, mut ignored) { _, _ => false }
-		let children = Map.new<str, Vec<str>>()
-		for pt in parent_tables {
-			pt.parents.for_each { child, ups =>
-				for up in ups {
-					children.push_entry(up.clone(), child.clone())
-				}
-			}
-		}
+		let children = child_map(w, entities)
 		let texts = Map.new<str, str>()
 		for item in entities {
 			texts.insert(item.id.clone(), text_of(item.bytes))
@@ -448,19 +459,25 @@ priv struct scene.StagedScene {
 }
 
 /// Checks `plan`, writes its files, and then replaces the edited scenes in `set` and `w`.
-/// `next` is a clone of `w`. With `tidy` the new rows are written the way `scene.write` writes them.
+/// With `tidy` the new rows are written the way `scene.write` writes them.
 /// Without it they are written as `plan` holds them.
 priv fn apply<W: ecs.Reflect + std.Clone>(
 	mut set: scene.SceneSet,
 	mut w: W,
-	move next: W,
 	root: str,
 	move plan: scene.Plan,
 	tick: u64,
 	tidy: bool,
 ) -> Vec<scene.Delta> needs { std.sys.Fs } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
 	// This comes first, because the other checks mean nothing if `set` is out of date.
-	check_disk(set, root, plan.files)?
+	check_disk(w, set, root, plan)?
+	if plan.files.is_empty() {
+		if !plan.problems.is_empty() {
+			fail scene.Refused { problems: plan.problems.clone() }
+		}
+		return plan.deltas.clone()
+	}
+	let next = w.clone()
 	let staged: Vec<scene.StagedScene> = []
 	for at in 0..set.scenes.len() {
 		let is_edited = false
@@ -474,7 +491,9 @@ priv fn apply<W: ecs.Reflect + std.Clone>(
 	if !plan.problems.is_empty() {
 		fail scene.Refused { problems: plan.problems.clone() }
 	}
-	write_files(order_writes(set, root, plan, staged))?
+	let writes = order_writes(w, set, root, plan, staged)
+	check_disk(w, set, root, plan)?
+	write_files(writes)?
 	for s in staged {
 		set.scenes[s.at] = s.loaded.clone()
 	}
@@ -504,25 +523,41 @@ priv fn stage_scene<W: ecs.Reflect>(
 		ids.insert(entities[i].id.clone(), entities[i].entity)
 	}
 
-	// Only a deletion or a new parent can make a file invalid that the edit does not touch.
-	let check_all = false
-	for file in plan.files {
-		if file.scene == at {
-			check_all = check_all || file.after.is_none()
-			for table in file.tables {
-				check_all = check_all || is_parent_table(w, table)
+	// Reload rows of live entities that reference a freshly respawned entity so they point at its new handle.
+	let reloaded_rows = Set.new<str>()
+	let reloaded_entities = Set.new<str>()
+	if !fresh.is_empty() {
+		for item in entities {
+			if fresh.contains(item.id) || !ecs.Reflect.is_entity_alive(w, item.entity) {
+				continue
+			}
+			let ignored: Vec<str> = []
+			for row in read_entity(item.bytes, item.id, mut ignored) {
+				let references_fresh = false
+				for target_id in refs_in(row.1) {
+					if fresh.contains(target_id) {
+						references_fresh = true
+					}
+				}
+				if references_fresh {
+					let _ = reloaded_rows.insert("${item.id}/${row.0}")
+					let _ = reloaded_entities.insert(item.id.clone())
+				}
 			}
 		}
 	}
+
+	// Only a deletion or a new parent can make a file invalid that the edit does not touch.
+	let check_all = scene_needs_full_check(w, plan, at)
 	let touched: Vec<scene.SceneEntity> = []
 	for item in entities {
-		if plan.by_key.contains(file_key(at, item.id)) {
+		if plan.by_key.contains(file_key(at, item.id)) || reloaded_entities.contains(item.id) {
 			touched.push(item.clone())
 		}
 	}
 	let problems: Vec<scene.Problem> = []
 	let parent_tables = load_rows(mut w, loaded.name, if check_all { entities.clone() } else { touched }, ids, tick, mut problems) { id, table =>
-		fresh.contains(id) || changes_row(plan, at, id, table)
+		fresh.contains(id) || changes_row(plan, at, id, table) || reloaded_rows.contains("${id}/${table}")
 	}
 	for p in problems {
 		plan.problems.push(p.clone())
@@ -595,6 +630,12 @@ priv fn is_parent_table<W: ecs.Reflect>(w: W, table: str) -> bool {
 	let .Some(idx) = ecs.find_table_by_name(w, table) else { return false }
 	let .Some(info) = ecs.Reflect.table_info(w, idx) else { return false }
 	info.relation == "ecs.ChildOf"
+}
+
+priv fn is_relation_table<W: ecs.Reflect>(w: W, table: str) -> bool {
+	let .Some(idx) = ecs.find_table_by_name(w, table) else { return false }
+	let .Some(info) = ecs.Reflect.table_info(w, idx) else { return false }
+	info.storage == "relation"
 }
 
 priv fn changes_row(plan: scene.Plan, at: u64, id: str, table: str) -> bool {
