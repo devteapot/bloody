@@ -1911,3 +1911,199 @@ test "r5_s4_4_5: RTL visual-order kerning in wrap_shaped_lines and Arabic joinin
 		assert(out == [0xFE91u32, cp, 0xFE90u32])
 	}
 }
+
+priv fn r6_line_cps(line: [render.ShapedGlyph]) -> Vec<u32> {
+	let out: Vec<u32> = Vec.with_capacity<u32>(line.len())
+	for i in 0..line.len() {
+		out.push(line[i].cp)
+	}
+	out
+}
+
+test "r6_s4_3_7_8: scale-invariant AO normals, static PBR face culling, and shared built-in mesh table" {
+	// R6-S4-3: normal_at normalizes dx and dy before cross(ndy, ndx) so close-ups and high-res AO do not vanish.
+	assert(render.SHADER_AO_WGSL.contains("let ndx = dx * inverseSqrt(dx_len2);"))
+	assert(render.SHADER_AO_WGSL.contains("let cr = cross(ndy, ndx);"))
+	assert(!render.SHADER_AO_WGSL.contains("if (len2 < 1e-12)"))
+
+	// R6-S4-7: Static PBR opaque and masked draws use Back culling for normal single-sided,
+	// Front culling for mirrored single-sided, and None for double_sided in shadow and PBR passes.
+	let scene = render.PbrScene.new()
+	let quad_id = scene.register_mesh(assets.gen_quad_mesh())
+	let mirror_m = spatial.Mat4.scale(spatial.Vec3.new(-1.0f32, 1.0f32, 1.0f32))
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: quad_id,
+		material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.2f32, 0.2f32), double_sided: false },
+		model: spatial.Mat4.identity(),
+	})
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: quad_id,
+		material: render.PbrMaterial { albedo: render.Color.rgb(0.2f32, 0.8f32, 0.2f32), double_sided: false },
+		model: mirror_m,
+	})
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: quad_id,
+		material: render.PbrMaterial { albedo: render.Color.rgb(0.2f32, 0.2f32, 0.8f32), double_sided: true },
+		model: spatial.Mat4.identity(),
+	})
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: quad_id,
+		material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.2f32), alpha_mode: .Mask(0.5f32), double_sided: false },
+		model: spatial.Mat4.identity(),
+	})
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: quad_id,
+		material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.2f32, 0.8f32), alpha_mode: .Mask(0.5f32), double_sided: false },
+		model: mirror_m,
+	})
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: quad_id,
+		material: render.PbrMaterial { albedo: render.Color.rgb(0.2f32, 0.8f32, 0.8f32), alpha_mode: .Mask(0.5f32), double_sided: true },
+		model: spatial.Mat4.identity(),
+	})
+
+	let ubox = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(ubox)
+	gpu_api.wasm_state_begin_frame(ubox)
+	provide { gpu_api.Gpu.Wasm(ubox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		render.render_pbr_to_surface_cached(mut cache, scene)?
+	}
+	let (cull_none_draws, cull_back_draws, cull_front_draws) =
+		std.hot.with_box<gpu_api.WasmGpuState, (u32, u32, u32)>(ubox) { st =>
+			let bytes = st.cmd_buf.view_of()
+			let pipe_cull = Map.new<u32, u32>()
+			let cur_pipe: u32 = 0u32
+			let n0: u32 = 0u32
+			let n1: u32 = 0u32
+			let n2: u32 = 0u32
+			let off: u64 = 0u64
+			while off + 8u64 <= bytes.len() {
+				let op = std.bytes.load_u32_le(bytes, off)
+				let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+				if op == gpu_api.WASM_OP_CREATE_RENDER_PIPELINE_EX && plen >= 44u64 {
+					let pid = std.bytes.load_u32_le(bytes, off + 8u64)
+					let cull = std.bytes.load_u32_le(bytes, off + 40u64)
+					pipe_cull.insert(pid, cull)
+				} else if op == gpu_api.WASM_OP_SET_RENDER_PIPELINE && plen >= 4u64 {
+					cur_pipe = std.bytes.load_u32_le(bytes, off + 8u64)
+				} else if op == gpu_api.WASM_OP_DRAW_INDEXED {
+					if pipe_cull.lookup(cur_pipe) is .Some(c) {
+						if c == 0u32 { n0 += 1u32 }
+						else if c == 1u32 { n1 += 1u32 }
+						else if c == 2u32 { n2 += 1u32 }
+					}
+				}
+				off += 8u64 + plen
+			}
+			(n0, n1, n2)
+		}
+	// Each of Back (1), Front (2), and None (0) is bound for opaque+masked across near shadow, far shadow, prepass, and PBR (8 indexed draws each).
+	assert(cull_none_draws == 8u32 && cull_back_draws == 8u32 && cull_front_draws == 8u32)
+
+	// R6-S4-8: Built-in mesh ids resolve identically in RenderWorld stats/offscreen and GpuCache cached rendering.
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		for mid in 0u32..6u32 {
+			let rw = render.RenderWorld.new()
+			rw.push_mesh_3d(spatial.Transform3D {}, mid, render.TEX_WHITE, render.Color.rgb(1.0f32, 1.0f32, 1.0f32))
+			let stats = render.compute_3d_stats(rw)
+			let slot = pbr_cache_ensure_mesh(mut cache, rw.custom_meshes, mid)?
+			let shared = render.resolve_mesh_by_id(rw.custom_meshes, mid)
+			assert(stats.total_triangles == shared.indices.len() / 3u64)
+			assert(cache.mesh_idx_counts[slot].to_u64() == shared.indices.len())
+		}
+	}
+}
+
+priv fn r6_shape_ar(cps: Vec<u32>) -> Vec<u32> {
+	render.shape_arabic_joining(cps.view_of())
+}
+
+test "r6_s4_4_5_6: Arabic alef maksura forms, extended joining classes, and UAX #14 line wrapping" {
+	// R6-S4-4: U+0649 (alef maksura) uses U+FBE8 initial and U+FBE9 medial forms.
+	assert(r6_shape_ar([0x0628u32, 0x0649u32, 0x0628u32]) == [0xFE91u32, 0xFBE9u32, 0xFE90u32])
+	assert(r6_shape_ar([0x0647u32, 0x062Fu32, 0x0649u32, 0x0670u32, 0x0647u32, 0x0645u32]) == [0xFEEBu32, 0xFEAAu32, 0xFBE8u32, 0x0670u32, 0xFEECu32, 0xFEE2u32])
+
+	// R6-S4-5: U+200B and Arabic Extended-A marks U+08D4 / U+08F0 are transparent to joining,
+	// U+08E2 is non-joining, and Persian/Urdu letters join their neighbours properly.
+	let trans: Vec<u32> = [0x200Bu32, 0x08D4u32, 0x08F0u32]
+	for i in 0..trans.len() {
+		let t = trans[i]
+		assert(r6_shape_ar([0x0628u32, t, 0x0628u32]) == [0xFE91u32, t, 0xFE90u32])
+	}
+	assert(r6_shape_ar([0x0628u32, 0x08E2u32, 0x0628u32]) == [0xFE8Fu32, 0x08E2u32, 0xFE8Fu32])
+	assert(r6_shape_ar([0x0633u32, 0x06AFu32]) == [0xFEB3u32, 0x06AFu32])
+	assert(r6_shape_ar([0x067Eu32, 0x0633u32, 0x0631u32]) == [0x067Eu32, 0xFEB4u32, 0xFEAEu32])
+	assert(r6_shape_ar([0x0628u32, 0x0698u32, 0x0628u32]) == [0xFE91u32, 0x0698u32, 0xFE8Fu32])
+
+	// R6-S4-6: UAX #14 wrapping with 10 px fixed-advance glyphs.
+	let desc = s4_make_font_desc(16u32, 6u32, 16.0f32, 16.0f32, 16.0f32, 1.0f32)
+	let font = render.FontAtlas.from_wasm_desc(desc.view_of(), 55u32)
+	let chain = render.FontFallbackChain.new()
+	chain.push_font(font, false)
+	let empty_ligs = render.LigatureTable.empty()
+
+	// LB25: Do not break between hyphen and digit in "Set gain to -10 now" at 130 px.
+	let l_num = render.wrap_shaped_lines("Set gain to -10 now", chain, 10.0f32, 130.0f32, .Ltr, empty_ligs)
+	assert(l_num.len() == 2u64)
+	assert(r6_line_cps(l_num[0].view_of()) == render.decode_utf8_codepoints("Set gain to"))
+	assert(r6_line_cps(l_num[1].view_of()) == render.decode_utf8_codepoints("-10 now"))
+
+	// LB30a: Keep Regional Indicator flag pairs together, while allowing breaks between adjacent flags.
+	let l_flag = render.wrap_shaped_lines("go \u{1F1FA}\u{1F1F8} now", chain, 10.0f32, 40.0f32, .Ltr, empty_ligs)
+	assert(l_flag.len() == 3u64)
+	assert(r6_line_cps(l_flag[0].view_of()) == [103u32, 111u32])
+	assert(r6_line_cps(l_flag[1].view_of()) == [0x1F1FAu32, 0x1F1F8u32])
+	assert(r6_line_cps(l_flag[2].view_of()) == [110u32, 111u32, 119u32])
+
+	let l_two_flags = render.wrap_shaped_lines("go \u{1F1FA}\u{1F1F8}\u{1F1EC}\u{1F1E7} now", chain, 10.0f32, 40.0f32, .Ltr, empty_ligs)
+	assert(l_two_flags.len() == 3u64)
+	assert(r6_line_cps(l_two_flags[1].view_of()) == [0x1F1FAu32, 0x1F1F8u32, 0x1F1ECu32, 0x1F1E7u32])
+
+	let l_two_flags_tight = render.wrap_shaped_lines("\u{1F1FA}\u{1F1F8}\u{1F1EC}\u{1F1E7}", chain, 10.0f32, 20.0f32, .Ltr, empty_ligs)
+	assert(l_two_flags_tight.len() == 2u64)
+	assert(r6_line_cps(l_two_flags_tight[0].view_of()) == [0x1F1FAu32, 0x1F1F8u32])
+	assert(r6_line_cps(l_two_flags_tight[1].view_of()) == [0x1F1ECu32, 0x1F1E7u32])
+
+	// LB30b: Keep emoji base and skin tone modifier together.
+	let l_skin = render.wrap_shaped_lines("hi \u{1F44B}\u{1F3FD} ok", chain, 10.0f32, 40.0f32, .Ltr, empty_ligs)
+	assert(l_skin.len() == 3u64)
+	assert(r6_line_cps(l_skin[0].view_of()) == [104u32, 105u32])
+	assert(r6_line_cps(l_skin[1].view_of()) == [0x1F44Bu32, 0x1F3FDu32])
+	assert(r6_line_cps(l_skin[2].view_of()) == [111u32, 107u32])
+
+	// LB8a + LB9: Keep ZWJ family emoji sequence intact.
+	let l_fam = render.wrap_shaped_lines("hi \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F466} ok", chain, 10.0f32, 50.0f32, .Ltr, empty_ligs)
+	assert(l_fam.len() == 3u64)
+	assert(r6_line_cps(l_fam[0].view_of()) == [104u32, 105u32])
+	assert(r6_line_cps(l_fam[1].view_of()) == [0x1F468u32, 0x1F469u32, 0x1F466u32])
+	assert(r6_line_cps(l_fam[2].view_of()) == [111u32, 107u32])
+
+	// LB12 / LB12a: Do not break before or after NBSP between CJK characters.
+	let l_nbsp = render.wrap_shaped_lines("ab\u{4E00}\u{00A0}\u{4E01}", chain, 10.0f32, 40.0f32, .Ltr, empty_ligs)
+	assert(l_nbsp.len() == 2u64)
+	assert(r6_line_cps(l_nbsp[0].view_of()) == [97u32, 98u32])
+	assert(r6_line_cps(l_nbsp[1].view_of()) == [0x4E00u32, 0x00A0u32, 0x4E01u32])
+
+	// LB8: Allow a break after U+200B (ZWSP).
+	let l_zwsp = render.wrap_shaped_lines("line one\u{200B}line", chain, 10.0f32, 100.0f32, .Ltr, empty_ligs)
+	assert(l_zwsp.len() == 2u64)
+	assert(r6_line_cps(l_zwsp[0].view_of()) == render.decode_utf8_codepoints("line one"))
+	assert(r6_line_cps(l_zwsp[1].view_of()) == render.decode_utf8_codepoints("line"))
+
+	// LB11 + normal hyphen break: WJ forbids break even after space, while "foo-bar" breaks after hyphen.
+	let l_wj = render.wrap_shaped_lines("ab cd \u{2060}ef", chain, 10.0f32, 60.0f32, .Ltr, empty_ligs)
+	assert(l_wj.len() == 2u64)
+	assert(r6_line_cps(l_wj[0].view_of()) == render.decode_utf8_codepoints("ab"))
+	assert(r6_line_cps(l_wj[1].view_of()) == render.decode_utf8_codepoints("cd ef"))
+
+	let l_hyph = render.wrap_shaped_lines("foo-bar", chain, 10.0f32, 50.0f32, .Ltr, empty_ligs)
+	assert(l_hyph.len() == 2u64)
+	assert(r6_line_cps(l_hyph[0].view_of()) == render.decode_utf8_codepoints("foo-"))
+	assert(r6_line_cps(l_hyph[1].view_of()) == render.decode_utf8_codepoints("bar"))
+}

@@ -548,3 +548,115 @@ test "r4_s4_2_6_7: sky dome vertical basis alignment, ortho 3D uniforms, and ort
 	// Depth order: z=0.0 (depth 10.0) -> z=0.3 (depth 9.7) -> z=12.0 (depth -2.0, behind eye)
 	assert(std.f32.abs(z0 - 0.0f32) < 0.0001f32 && std.f32.abs(z1 - 0.3f32) < 0.0001f32 && std.f32.abs(z2 - 12.0f32) < 0.0001f32)
 }
+
+priv fn r6_sky_3d_draw_flags(ubox: u64) -> Vec<(u32, u32)> {
+	std.hot.with_box<gpu_api.WasmGpuState, Vec<(u32, u32)>>(ubox) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let pipe_flags = Map.new<u32, (u32, u32)>()
+		let cur_pipe: u32 = 0u32
+		let out: Vec<(u32, u32)> = []
+		let off: u64 = 0u64
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if op == gpu_api.WASM_OP_CREATE_RENDER_PIPELINE && plen >= 36u64 {
+				let pid = std.bytes.load_u32_le(bytes, off + 8u64)
+				let flags = std.bytes.load_u32_le(bytes, off + 28u64)
+				let blend = std.bytes.load_u32_le(bytes, off + 32u64)
+				let has_depth = std.bytes.load_u32_le(bytes, off + 20u64)
+				if has_depth == 1u32 {
+					pipe_flags.insert(pid, (flags, blend))
+				}
+			} else if op == gpu_api.WASM_OP_SET_RENDER_PIPELINE && plen >= 4u64 {
+				cur_pipe = std.bytes.load_u32_le(bytes, off + 8u64)
+			} else if op == gpu_api.WASM_OP_DRAW {
+				if pipe_flags.lookup(cur_pipe) is .Some(fb) {
+					out.push(fb)
+				}
+			}
+			off += 8u64 + plen
+		}
+		out
+	}
+}
+
+priv fn r6_find_bytes(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+	if needle.is_empty() || needle.len() > hay.len() {
+		return .None
+	}
+	let limit = hay.len() - needle.len()
+	let i = start
+	while i <= limit {
+		let ok = true
+		for j in 0..needle.len() {
+			if hay[i + j] != needle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return .Some(i)
+		}
+		i += 1u64
+	}
+	.None
+}
+
+test "r6_s4_1_2: uniform fwidth in sky mesh shader and depth_write=false for translucent and additive sky passes" {
+	// R6-S4-1: fwidth must execute before the non-uniform `if (in.mat.y > 0.5)` branch,
+	// with no other derivative or implicit-LOD textureSample calls inside render_sky WGSL.
+	let wgsl = render_sky.SHADER_COLOR_3D_WGSL
+	assert(wgsl.contains("fwidth(grid_uv * grid_freq)"))
+	assert(!wgsl.contains("dpdx") && !wgsl.contains("dpdy") && !wgsl.contains("textureSample"))
+	assert(!render_sky.SHADER_SKY_DOME_WGSL.contains("fwidth") && !render_sky.SHADER_SKY_DOME_WGSL.contains("dpdx") && !render_sky.SHADER_SKY_DOME_WGSL.contains("dpdy"))
+	let hb = std.bytes.of_str(wgsl)
+	let fw_idx = r6_find_bytes(hb, std.bytes.of_str("fwidth("), 0u64) ?? 999999u64
+	let br_idx = r6_find_bytes(hb, std.bytes.of_str("if (in.mat.y > 0.5)"), 0u64) ?? 0u64
+	assert(fw_idx < br_idx)
+	assert(r6_find_bytes(hb, std.bytes.of_str("fwidth"), br_idx).is_none())
+
+	// R6-S4-2: Opaque keeps depth_write=true while translucent and additive disable depth_write
+	// in both uncached (sky_composite.blood) and cached (sky_cache.blood) paths.
+	let scene = render_sky.SkyScene.new()
+	scene.opaque.push_tri_flat(
+		spatial.Vec3.new(-1.0f32, -1.0f32, -2.0f32),
+		spatial.Vec3.new(1.0f32, -1.0f32, -2.0f32),
+		spatial.Vec3.new(0.0f32, 1.0f32, -2.0f32),
+		render.Color.rgb(0.1f32, 0.1f32, 0.1f32), 0.0f32,
+	)
+	scene.translucent.push_tri_flat(
+		spatial.Vec3.new(-1.0f32, -1.0f32, -0.5f32),
+		spatial.Vec3.new(1.0f32, -1.0f32, -0.5f32),
+		spatial.Vec3.new(0.0f32, 1.0f32, -0.5f32),
+		render.Color.rgba(0.0f32, 0.0f32, 1.0f32, 0.25f32), 0.0f32,
+	)
+	scene.additive.push_tri_flat(
+		spatial.Vec3.new(-1.0f32, -1.0f32, -1.0f32),
+		spatial.Vec3.new(1.0f32, -1.0f32, -1.0f32),
+		spatial.Vec3.new(0.0f32, 1.0f32, -1.0f32),
+		render.Color.rgb(1.0f32, 0.0f32, 0.0f32), 1.0f32,
+	)
+
+	let u_cached = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(u_cached)
+	gpu_api.wasm_state_begin_frame(u_cached)
+	provide { gpu_api.Gpu.Wasm(u_cached) } {
+		let cache = render_sky.SkyGpuCache.init()?
+		defer render_sky.SkyGpuCache.destroy(move cache)
+		render_sky.render_sky_scene_to_surface_cached(mut cache, scene, 32u32, 32u32)?
+	}
+	let cached_draws = r6_sky_3d_draw_flags(u_cached)
+	assert(cached_draws.len() == 3u64)
+	assert((cached_draws[0].0 & gpu_api.WASM_PIPE_FLAG_DEPTH_WRITE) != 0u32 && cached_draws[0].1 == gpu_api.wasm_blend_code(.Alpha))
+	assert((cached_draws[1].0 & gpu_api.WASM_PIPE_FLAG_DEPTH_WRITE) == 0u32 && cached_draws[1].1 == gpu_api.wasm_blend_code(.Alpha))
+	assert((cached_draws[2].0 & gpu_api.WASM_PIPE_FLAG_DEPTH_WRITE) == 0u32 && cached_draws[2].1 == gpu_api.wasm_blend_code(.Additive))
+
+	let u_uncached = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(u_uncached)
+	gpu_api.wasm_state_begin_frame(u_uncached)
+	provide { gpu_api.Gpu.Wasm(u_uncached) } {
+		render_sky.render_sky_scene_to_surface(scene, 32u32, 32u32)?
+	}
+	let uncached_draws = r6_sky_3d_draw_flags(u_uncached)
+	assert(uncached_draws == cached_draws)
+}
