@@ -1,0 +1,224 @@
+#!/usr/bin/env node
+// Verifies the starter template in an isolated temporary copy with `.Git` dependencies
+// pointed at a local Bloody checkout (defaulting to the parent repository when run in-tree).
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const STARTER_ROOT = path.resolve(__dirname, "..");
+
+function parseArgs(argv) {
+  let bloodyRoot = path.resolve(STARTER_ROOT, "../..");
+  let rev = null;
+  let buildNative = false;
+  let keepTemp = false;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--bloody" && i + 1 < argv.length) {
+      bloodyRoot = path.resolve(argv[++i]);
+    } else if (arg.startsWith("--bloody=")) {
+      bloodyRoot = path.resolve(arg.slice("--bloody=".length));
+    } else if (arg === "--rev" && i + 1 < argv.length) {
+      rev = argv[++i];
+    } else if (arg.startsWith("--rev=")) {
+      rev = arg.slice("--rev=".length);
+    } else if (arg === "--native") {
+      buildNative = true;
+    } else if (arg === "--keep-temp") {
+      keepTemp = true;
+    } else if (arg === "-h" || arg === "--help") {
+      console.log(
+        [
+          "usage: node scripts/verify_local.mjs [--bloody <repo>] [--rev <sha>] [--native] [--keep-temp]",
+          "  --bloody <repo>  Path to local Bloody checkout (default: ../.. from templates/starter)",
+          "  --rev <sha>      Git commit SHA to pin (default: HEAD of --bloody)",
+          "  --native         Also build game_native.main and run headless GPU verification",
+          "  --keep-temp      Preserve temporary verification directory on disk",
+        ].join("\n"),
+      );
+      process.exit(0);
+    } else {
+      throw new Error(`Unknown argument: ${arg}`);
+    }
+  }
+  return { bloodyRoot, rev, buildNative, keepTemp };
+}
+
+function resolveHeadCommit(repoRoot) {
+  const res = spawnSync("git", ["rev-parse", "HEAD"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  if (res.status !== 0) {
+    throw new Error(`git rev-parse HEAD failed in ${repoRoot}: ${(res.stderr || res.stdout || "").trim()}`);
+  }
+  return res.stdout.trim();
+}
+
+function copyStarterTree(srcDir, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name === "target" || entry.name === "package.lock" || entry.name === ".git") continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyStarterTree(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function rewriteGitSources(starterDir, repoUrl, rev) {
+  const pkgRoot = path.join(starterDir, "pkg");
+  for (const entry of fs.readdirSync(pkgRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = path.join(pkgRoot, entry.name, "package.blood");
+    if (!fs.existsSync(manifestPath)) continue;
+    const before = fs.readFileSync(manifestPath, "utf8");
+    const after = before.replace(
+      /\.Git\s*\{\s*url:\s*"[^"]+"\s*,\s*rev:\s*"[^"]+"\s*,\s*path:\s*"([^"]+)"\s*\}/g,
+      `.Git { url: "${repoUrl}", rev: "${rev}", path: "$1" }`,
+    );
+    fs.writeFileSync(manifestPath, after, "utf8");
+  }
+}
+
+function runCmd(cmd, args, cwd, extraEnv = {}) {
+  const res = spawnSync(cmd, args, {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, ...extraEnv },
+  });
+  if (res.error) {
+    throw new Error(`Failed to spawn ${cmd} ${args.join(" ")}: ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    const out = [res.stdout, res.stderr].filter(Boolean).join("\n").trim();
+    throw new Error(`${cmd} ${args.join(" ")} failed (exit ${res.status}):\n${out}`);
+  }
+  return (res.stdout || "").trim();
+}
+
+async function verifyBuiltWasm(wasmPath, bloodyRoot) {
+  const webhostPath = path.join(bloodyRoot, "pkg/platform_wasm/web/bloody_webhost.js");
+  const { REQUIRED_WASM_EXPORTS, validateWasmExports } = await import(pathToFileURL(webhostPath).href);
+
+  const bytes = fs.readFileSync(wasmPath);
+  const mod = new WebAssembly.Module(bytes);
+  const imports = WebAssembly.Module.imports(mod);
+  assert.equal(imports.length, 0, `expected 0 Wasm imports, got ${JSON.stringify(imports)}`);
+
+  const exportNames = new Set(WebAssembly.Module.exports(mod).map((e) => e.name));
+  for (const name of REQUIRED_WASM_EXPORTS) {
+    assert.ok(exportNames.has(name), `starter.wasm missing required export: ${name}`);
+  }
+
+  const instance = new WebAssembly.Instance(mod, {});
+  const exp = instance.exports;
+  if (typeof exp.__wasm_call_ctors === "function") exp.__wasm_call_ctors();
+  validateWasmExports(exp);
+
+  exp.bloody_wasm_canvas_set(800, 600, 1.0);
+  assert.equal(exp.init() >>> 0, 1, "init() must return 1");
+
+  const startX = exp.player_x_milli() | 0;
+  // Trigger a latched HID_SPACE (0x2C = 44 -> u32 half 1, bit 12) press on frame 1
+  // so game_sim plays live voice ID 1, then report voice 1 ended before frame 2.
+  exp.bloody_wasm_hid_set_edges_u32(1, 1 << (44 - 32), 0);
+
+  let sawAudioEvents = false;
+  let lastCmdLen = 0;
+  for (let i = 1; i <= 15; i++) {
+    const tick = exp.step_frame(1.0 / 60.0) >>> 0;
+    assert.equal(tick, i, `expected tick ${i}, got ${tick}`);
+    lastCmdLen = exp.cmd_len() >>> 0;
+    assert.ok(lastCmdLen > 0, `expected non-empty WebGPU command buffer on frame ${i}`);
+    if ((exp.audio_event_len() >>> 0) > 0) sawAudioEvents = true;
+    // Clear one-shot press edges after frame 1 and simulate browser WebAudio voice 1 ending.
+    if (i === 1) {
+      exp.bloody_wasm_hid_set_edges_u32(1, 0, 0);
+      exp.bloody_wasm_audio_push_ended_voice(1);
+    }
+  }
+
+  assert.ok(sawAudioEvents, "expected non-empty WebAudio events after latched Space press");
+  assert.equal(exp.pulse_count() >>> 0, 1, "expected exactly 1 pulse from latched Space press");
+  assert.equal(exp.ended_voice_count() >>> 0, 1, "expected ended voice drain to record live voice 1");
+  const endX = exp.player_x_milli() | 0;
+  assert.notEqual(startX, endX, "expected player motion over 15 frames");
+
+  return {
+    wasmBytes: bytes.length,
+    imports: imports.length,
+    requiredExports: REQUIRED_WASM_EXPORTS.length,
+    lastCmdLen,
+    pulses: exp.pulse_count() >>> 0,
+    endedVoices: exp.ended_voice_count() >>> 0,
+  };
+}
+
+async function main() {
+  const { bloodyRoot, rev: argRev, buildNative, keepTemp } = parseArgs(process.argv.slice(2));
+  const rev = argRev || resolveHeadCommit(bloodyRoot);
+  const repoUrl = pathToFileURL(bloodyRoot).href;
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloody-starter-verify-"));
+  try {
+    copyStarterTree(STARTER_ROOT, tempDir);
+    rewriteGitSources(tempDir, repoUrl, rev);
+
+    const localEnv = { BLOOD_PKG_ALLOW_LOCAL: "1" };
+    runCmd("blood", ["pkg", "lock"], tempDir, localEnv);
+    runCmd("blood", ["pkg", "fetch"], tempDir, localEnv);
+    runCmd("blood", ["check"], tempDir, localEnv);
+    runCmd("blood", ["test", "game_sim"], tempDir, localEnv);
+
+    const wasmOut = path.join(tempDir, "target", "starter.wasm");
+    fs.mkdirSync(path.dirname(wasmOut), { recursive: true });
+    runCmd(
+      "blood",
+      ["build", "game_wasm", "--release", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", wasmOut],
+      tempDir,
+      localEnv,
+    );
+    const wasmSummary = await verifyBuiltWasm(wasmOut, bloodyRoot);
+
+    let nativeSummary = null;
+    if (buildNative) {
+      const nativeOut = path.join(tempDir, "target", "game_native");
+      runCmd("blood", ["build", "game_native.main", "-o", nativeOut], tempDir, localEnv);
+      nativeSummary = runCmd(nativeOut, ["headless", "-", "20"], tempDir);
+    }
+
+    console.log(
+      JSON.stringify(
+        {
+          status: "OK",
+          rev: rev.slice(0, 12),
+          wasm: wasmSummary,
+          native: nativeSummary,
+        },
+        null,
+        2,
+      ),
+    );
+  } finally {
+    if (!keepTemp) {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } else {
+      console.error(`Preserved temp directory: ${tempDir}`);
+    }
+  }
+}
+
+main().catch((err) => {
+  console.error(`starter verify_local: FAILED: ${err.message}`);
+  process.exit(1);
+});

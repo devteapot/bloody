@@ -119,6 +119,28 @@ blood build studio.main -o /tmp/bloody_studio
 
 [Studio](#studio) shows how to edit a game's scenes with Bloody Studio.
 
+### External game starter and API lookup
+
+Copy [templates/starter/](templates/starter/README.md) to start an out-of-tree game that consumes Bloody packages through `.Git` dependencies. The template includes a pure `caps: []` simulation (`pkg/game_sim`), a native desktop binary (`pkg/game_native`), a WebAssembly module (`pkg/game_wasm`), and a browser page (`web/`).
+
+Search Bloody public symbols, signatures, and doc comments with `scripts/api-search.mjs`:
+
+```sh
+node scripts/api-search.mjs "Draw2D" --pkg render
+node scripts/api-search.mjs "InputFrame" --pkg input
+```
+
+Verify out-of-tree `.Git` resolution, Linux Xvfb desktop launches, and headless Chromium WebGPU rendering with these scripts:
+
+```sh
+node scripts/verify_external_git.mjs
+node templates/starter/scripts/verify_local.mjs --native
+node scripts/verify_native_xvfb.mjs
+node scripts/verify_browser_webgpu.mjs
+```
+
+`scripts/verify_native_xvfb.mjs` skips with exit code `0` when `xvfb-run` is not installed. `scripts/verify_browser_webgpu.mjs` skips with exit code `0` when Playwright is not installed. Pass `--require` to either script to exit with status `1` instead.
+
 ## Scene files
 
 Each entity lives in one JSON file at `scenes/<scene>/<id>.json`. The file is a single line with an `id` and a `rows` object. References inside the same scene use `{"$ref":"<id>"}`. This example is `games/arena3d/scenes/station/satellite-75121b53.json`:

@@ -1,0 +1,216 @@
+namespace game_native
+
+priv fn parse_u64_arg(s: str) -> Option<u64> {
+	let n = s.len()
+	if n == 0u64 { return .None }
+	let acc: u64 = 0u64
+	for i in 0..n {
+		let b = s.byte(i)
+		if b < 48u8 || b > 57u8 { return .None }
+		let d = (b - 48u8).to_u64()
+		if acc > (18446744073709551615u64 - d) / 10u64 { return .None }
+		acc = acc * 10u64 + d
+	}
+	.Some(acc)
+}
+
+priv fn init_gpu_for_window(
+	handle: platform_native.RawWindowHandle,
+	require_window: bool,
+) -> (u64, bool, u32, u32) needs { gpu_native.NativeShim } fails { gpu_api.Error } {
+	match handle {
+		.Wayland { display, surface, width, height } => {
+			let dev = gpu_native.device_init_windowed(gpu_native.SURFACE_KIND_WAYLAND, display, surface, width, height, false)?
+			(dev, true, width, height)
+		}
+		.X11 { display, window, width, height } => {
+			let dev = gpu_native.device_init_windowed(gpu_native.SURFACE_KIND_X11, display, window, width, height, false)?
+			(dev, true, width, height)
+		}
+		.Metal { layer, width, height } => {
+			let dev = gpu_native.device_init_windowed(gpu_native.SURFACE_KIND_METAL, layer, 0u64, width, height, false)?
+			(dev, true, width, height)
+		}
+		.Win32 { hinstance, hwnd, width, height } => {
+			let dev = gpu_native.device_init_windowed(gpu_native.SURFACE_KIND_WIN32, hinstance, hwnd, width, height, false)?
+			(dev, true, width, height)
+		}
+		.Headless { width, height } => {
+			if require_window {
+				fail gpu_api.Error.DeviceError("no desktop display server available for windowed launch")
+			}
+			let dev = gpu_native.device_init_headless(false)?
+			(dev, false, width, height)
+		}
+	}
+}
+
+priv fn run_windowed(
+	max_frames: u64,
+	require_window: bool,
+	init_w: u32,
+	init_h: u32,
+) needs { std.sys.Stdio, gpu_native.NativeShim, platform_native.WindowShim, audio_native.AudioShim } fails { gpu_api.Error, std.sys.IoError } {
+	let win = platform_native.open_window(platform_native.WindowConfig {
+		title: "Bloody Starter",
+		width: init_w,
+		height: init_h,
+		headless: false,
+	})
+	defer platform_native.close_window(win)
+
+	let (dev, has_surface, cur_w, cur_h) = init_gpu_for_window(win.handle, require_window)?
+	defer gpu_native.device_shutdown(dev)
+
+	let adev = audio_native.device_init(has_surface)
+	defer audio_native.device_shutdown(adev)
+
+	let state = game_sim.GameState.new(cur_w.to_f32(), cur_h.to_f32())
+	let dt = 1.0f32 / 60.0f32
+	let tick: u64 = 0u64
+
+	provide { gpu_native.Gpu.Native(dev), audio_native.Audio.Native(adev) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+		let caps = gpu_api.Gpu.capabilities()
+
+		while max_frames == 0u64 || tick < max_frames {
+			tick += 1u64
+			let poll = platform_native.poll_input(win, tick)
+			if poll.should_close || poll.frame.is_hid_pressed(input.HID_ESC) {
+				break
+			}
+			if poll.width > 0u32 && poll.height > 0u32 {
+				cur_w = poll.width
+				cur_h = poll.height
+				if has_surface && poll.resized {
+					gpu_api.Gpu.configure_swapchain(gpu_api.SwapchainDesc {
+						width: cur_w,
+						height: cur_h,
+						format: caps.swapchain_format,
+						vsync: true,
+					})?
+				}
+			}
+
+			let frame = poll.frame
+			if max_frames > 0u64 && tick == 2u64 {
+				frame.hid_pressed.set(input.HID_SPACE)
+			}
+			game_sim.step(mut state, frame, dt, cur_w.to_f32(), cur_h.to_f32())
+			let rw = game_sim.extract_2d(state)
+
+			if has_surface {
+				if !poll.occluded {
+					let _ = render.render_2d_swapchain_cached(mut cache, rw, mut scratch)?
+				}
+			} else {
+				let _ = render.render_2d_offscreen(rw, cur_w, cur_h)?
+			}
+		}
+
+		let errs = gpu_native.device_error_count(dev)
+		let mode_str = if has_surface { "windowed" } else { "headless-fallback" }
+		std.sys.Stdio.write_out("game_native ${mode_str}: frames=${tick} size=${cur_w}x${cur_h} pulses=${state.pulse_count} wgpu_errors=${errs}\n")?
+		if errs != 0u32 {
+			fail gpu_api.Error.DeviceError("wgpu device reported ${errs} errors")
+		}
+	}
+}
+
+priv fn run_headless_verify(
+	out_path: str,
+	frames: u64,
+) needs { std.sys.Fs, std.sys.Stdio, gpu_native.NativeShim, audio_native.AudioShim } fails { gpu_api.Error, std.sys.IoError } {
+	let width: u32 = 640u32
+	let height: u32 = 360u32
+	let dev = gpu_native.device_init_headless(false)?
+	defer gpu_native.device_shutdown(dev)
+
+	let adev = audio_native.device_init(false)
+	defer audio_native.device_shutdown(adev)
+
+	let state = game_sim.GameState.new(width.to_f32(), height.to_f32())
+	let total = if frames > 0u64 { frames } else { 30u64 }
+
+	provide { gpu_native.Gpu.Native(dev), audio_native.Audio.Native(adev) } {
+		for t in 1u64..=total {
+			let f = input.InputFrame.empty(t)
+			if t == 10u64 {
+				f.hid_pressed.set(input.HID_SPACE)
+			}
+			game_sim.step(mut state, f, 1.0f32 / 60.0f32, width.to_f32(), height.to_f32())
+		}
+		let rw = game_sim.extract_2d(state)
+		let pixels = render.render_2d_offscreen(rw, width, height)?
+		if out_path != "" && out_path != "-" {
+			let png = render.encode_png_rgba8(width, height, pixels.view_of())
+			std.sys.Fs.write(out_path, png)?
+		}
+		let errs = gpu_native.device_error_count(dev)
+		std.sys.Stdio.write_out("game_native headless: frames=${total} size=${width}x${height} pulses=${state.pulse_count} quads=${rw.quads_2d.len()} wgpu_errors=${errs}\n")?
+		if errs != 0u32 {
+			fail gpu_api.Error.DeviceError("wgpu device reported ${errs} errors")
+		}
+	}
+}
+
+pub fn game_native.main() -> u8 {
+	provide { std.sys.Host } {
+		provide { gpu_native.NativeShim, platform_native.WindowShim, audio_native.AudioShim } {
+			let args = std.os.args()
+			let cmd = if args.len() > 0u64 { args[0u64] } else { "run" }
+
+			let ok = try {
+				if cmd == "headless" {
+					let out_path = if args.len() > 1u64 { args[1u64] } else { "" }
+					let frames = if args.len() > 2u64 {
+						parse_u64_arg(args[2u64]) ?? 30u64
+					} else {
+						30u64
+					}
+					run_headless_verify(out_path, frames)?
+					true
+				} else if cmd == "run" || cmd.starts_with("--") {
+					let max_frames: u64 = 0u64
+					let require_window = false
+					let width: u32 = 800u32
+					let height: u32 = 600u32
+					let i: u64 = if cmd == "run" { 1u64 } else { 0u64 }
+					while i < args.len() {
+						let a = args[i]
+						if a == "--require-window" {
+							require_window = true
+							i += 1u64
+						} else if a == "--frames" && i + 1u64 < args.len() {
+							max_frames = parse_u64_arg(args[i + 1u64]) ?? 0u64
+							i += 2u64
+						} else if a == "--width" && i + 1u64 < args.len() {
+							width = (parse_u64_arg(args[i + 1u64]) ?? 800u64).to_u32()
+							i += 2u64
+						} else if a == "--height" && i + 1u64 < args.len() {
+							height = (parse_u64_arg(args[i + 1u64]) ?? 600u64).to_u32()
+							i += 2u64
+						} else {
+							std.sys.Stdio.eprintln("usage: game_native [run [--frames N] [--require-window] [--width W] [--height H] | headless [out.png] [frames]]")
+							return 1u8
+						}
+					}
+					run_windowed(max_frames, require_window, width, height)?
+					true
+				} else {
+					std.sys.Stdio.eprintln("usage: game_native [run [--frames N] [--require-window] [--width W] [--height H] | headless [out.png] [frames]]")
+					false
+				}
+			} catch {
+				gpu_api.Error.InvalidHandle => { std.sys.Stdio.eprintln("error: GPU invalid handle"); false }
+				gpu_api.Error.BadState => { std.sys.Stdio.eprintln("error: GPU bad state"); false }
+				gpu_api.Error.SwapchainOutdated => { std.sys.Stdio.eprintln("error: GPU swapchain outdated"); false }
+				gpu_api.Error.DeviceError(msg) => { std.sys.Stdio.eprintln("error: GPU device error: ${msg}"); false }
+				std.sys.IoError { .. } => { std.sys.Stdio.eprintln("error: I/O failure"); false }
+			}
+			if ok { 0u8 } else { 1u8 }
+		}
+	}
+}
