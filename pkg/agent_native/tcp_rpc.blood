@@ -609,6 +609,12 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 	let panels_dirty = false
 	loop {
 		while srv.next_request() is .Some((at, req)) {
+			let pre_evs = srv.drain_plugin_events()
+			if !pre_evs.is_empty() {
+				had_evs = true
+				let _ = plugin.AppRunner.dispatch_events_all(mut app, pre_evs.view_of(), mut lp.ctx)
+				panels_dirty = true
+			}
 			if req.method == "events.next" {
 				srv.start_wait(at, req, app, false)
 				continue
@@ -618,15 +624,13 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 				panels_dirty = false
 			}
 			let out = srv.dispatch_studio_or_agent(mut app, req, lp.ctx.tick, frame_us)
+			if lp.ctx.paused != srv.paused {
+				panels_dirty = true
+			}
 			lp.ctx.paused = srv.paused
 			if out.control is .Some(ctrl) {
 				match move ctrl {
 					agent.ControlAction.Step { ticks } => {
-						let pre_evs = srv.drain_plugin_events()
-						if !pre_evs.is_empty() {
-							had_evs = true
-							let _ = plugin.AppRunner.dispatch_events_all(mut app, pre_evs.view_of(), mut lp.ctx)
-						}
 						lp.step_fixed_n_with(mut app, ticks, on_fixed_step)
 						panels_dirty = true
 					}
@@ -1765,6 +1769,7 @@ priv struct PipelineOrderPlugin {
 	pub armed: bool = false
 	pub armed_before_step: bool = false
 	pub paused_during_step: bool = false
+	pub paused_on_event: bool = false
 	pub axis_sum: f32 = 0.0f32
 	pub steps: u64 = 0u64
 }
@@ -1786,13 +1791,29 @@ impl plugin.Plugin for PipelineOrderPlugin {
 	fn update(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
 	fn post_update(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
 	fn extract(_p: PipelineOrderPlugin, mut _rw: render.RenderWorld) {}
-	fn studio_view(_p: PipelineOrderPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
-		.Some(agent.StudioContribution { id: "pipe.order", name: "Pipeline Order" })
+	fn studio_view(p: PipelineOrderPlugin, query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: "pipe.order",
+			name: "Pipeline Order",
+			widgets: [
+				agent.StudioWidget.Toggle { id: "armed", label: "Armed", value: p.armed },
+				agent.StudioWidget.Toggle { id: "paused", label: "Paused", value: query.paused },
+			],
+		})
 	}
-	fn on_studio_event(mut p: PipelineOrderPlugin, ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool {
-		if ev is agent.StudioEvent.Command { command_id, .. } && command_id == "arm" {
-			p.armed = true
-			return true
+	fn on_studio_event(mut p: PipelineOrderPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		if ev is agent.StudioEvent.Command { command_id, .. } {
+			if command_id == "arm" {
+				p.armed = true
+				p.paused_on_event = ctx.paused
+				return true
+			}
+			if command_id == "spawn_arm" {
+				p.armed = true
+				p.paused_on_event = ctx.paused
+				let _ = ctx.world_spawn()
+				return true
+			}
 		}
 		false
 	}
@@ -1865,5 +1886,63 @@ test "poll_app_with executes pipelined sim.step, sim.input, studio.status, and w
 		let st2 = std.json.decode<agent_native.StudioStatus>(resps[8].result_json)?
 		let ents2 = std.json.decode<Vec<ecs.Entity>>(resps[9].result_json)?
 		assert(st2.tick == 3u64 && st2.paused && st2.entity_count == 3u64 && ents2.len() == 3u64)
+	}
+}
+
+test "poll_app_with drains plugin_event and refreshes contributions for pipelined pause, status, entities, and contributions" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "PipelinePluginOrder")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = PipelineOrderApp {
+			world: StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() },
+			pipe: PipelineOrderPlugin {},
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let spawn_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "pipe.order",
+			event: agent.StudioEvent.Command { command_id: "spawn_arm", params_json: "{}" },
+		})
+		let reqs: Vec<str> = [
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.pause" }),
+			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.plugin_event", params_json: spawn_ev }),
+			std.json.encode(agent.RpcRequest { id: 3u64, method: "studio.status" }),
+			std.json.encode(agent.RpcRequest { id: 4u64, method: "world.entities" }),
+			std.json.encode(agent.RpcRequest { id: 5u64, method: "studio.contributions" }),
+			std.json.encode(agent.RpcRequest { id: 6u64, method: "studio.resume" }),
+			std.json.encode(agent.RpcRequest { id: 7u64, method: "studio.contributions" }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 7u64 && pend == 0u64 { break }
+		}
+		assert(srv.requests_served == 7u64)
+		assert(app.pipe.armed && app.pipe.paused_on_event && !srv.paused && !lp.ctx.paused)
+
+		let rx = std.bytes.Bytes.with_capacity(4096u64)
+		let resps: Vec<agent.RpcResponse> = []
+		for _ in 0u64..7u64 {
+			let r = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+			assert(r.ok)
+			resps.push(r)
+		}
+		let st = std.json.decode<agent_native.StudioStatus>(resps[2].result_json)?
+		let ents = std.json.decode<Vec<ecs.Entity>>(resps[3].result_json)?
+		let contribs_paused = std.json.decode<Vec<agent.StudioContribution>>(resps[4].result_json)?
+		let contribs_resumed = std.json.decode<Vec<agent.StudioContribution>>(resps[6].result_json)?
+
+		assert(st.paused && st.entity_count == 1u64 && ents.len() == 1u64)
+		assert(contribs_paused.len() == 1u64)
+		assert(contribs_paused[0].widgets[0] == agent.StudioWidget.Toggle { id: "armed", label: "Armed", value: true })
+		assert(contribs_paused[0].widgets[1] == agent.StudioWidget.Toggle { id: "paused", label: "Paused", value: true })
+		assert(contribs_resumed.len() == 1u64)
+		assert(contribs_resumed[0].widgets[0] == agent.StudioWidget.Toggle { id: "armed", label: "Armed", value: true })
+		assert(contribs_resumed[0].widgets[1] == agent.StudioWidget.Toggle { id: "paused", label: "Paused", value: false })
 	}
 }
