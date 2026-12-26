@@ -21,7 +21,36 @@ import {
   quadFragmentEntry,
 } from "./bloody_web2d.js";
 
-function extractWgslUsedBindings(code) {
+function parseWgslFunctions(stripped) {
+  const fns = new Map();
+  const fnRe = /\bfn\s+([A-Za-z_]\w*)\s*\(/g;
+  let m;
+  while ((m = fnRe.exec(stripped)) !== null) {
+    const name = m[1];
+    let i = m.index + m[0].length;
+    let parenDepth = 1;
+    while (i < stripped.length && parenDepth > 0) {
+      if (stripped[i] === "(") parenDepth++;
+      else if (stripped[i] === ")") parenDepth--;
+      i++;
+    }
+    while (i < stripped.length && stripped[i] !== "{") i++;
+    if (i >= stripped.length) break;
+    const bodyStart = i;
+    let braceDepth = 1;
+    i++;
+    while (i < stripped.length && braceDepth > 0) {
+      if (stripped[i] === "{") braceDepth++;
+      else if (stripped[i] === "}") braceDepth--;
+      i++;
+    }
+    fns.set(name, stripped.slice(bodyStart, i));
+    fnRe.lastIndex = i;
+  }
+  return fns;
+}
+
+function extractWgslUsedBindings(code, entryPoints = null) {
   const stripped = code.replace(/\/\/[^\n]*/g, "").replace(/\/\*[\s\S]*?\*\//g, "");
   const declRe = /@(?:group\(\s*(\d+)\s*\)\s*@binding\(\s*(\d+)\s*\)|binding\(\s*(\d+)\s*\)\s*@group\(\s*(\d+)\s*\))\s*var(?:<[^>]*>)?\s+([A-Za-z_]\w*)\b/g;
   const decls = [];
@@ -36,13 +65,39 @@ function extractWgslUsedBindings(code) {
     });
   }
   if (decls.length === 0) return null;
-  let withoutDecls = stripped;
-  for (let i = decls.length - 1; i >= 0; i--) {
-    withoutDecls = withoutDecls.slice(0, decls[i].start) + " " + withoutDecls.slice(decls[i].end);
+
+  let searchText = null;
+  if (Array.isArray(entryPoints) && entryPoints.length > 0) {
+    const fns = parseWgslFunctions(stripped);
+    if (entryPoints.every((ep) => fns.has(ep))) {
+      const visited = new Set(entryPoints);
+      const queue = [...entryPoints];
+      const reachableBodies = [];
+      while (queue.length > 0) {
+        const cur = queue.shift();
+        const body = fns.get(cur);
+        reachableBodies.push(body);
+        for (const fnName of fns.keys()) {
+          if (!visited.has(fnName) && new RegExp(`\\b${fnName}\\b`).test(body)) {
+            visited.add(fnName);
+            queue.push(fnName);
+          }
+        }
+      }
+      searchText = reachableBodies.join("\n");
+    }
   }
+  if (searchText === null) {
+    let withoutDecls = stripped;
+    for (let i = decls.length - 1; i >= 0; i--) {
+      withoutDecls = withoutDecls.slice(0, decls[i].start) + " " + withoutDecls.slice(decls[i].end);
+    }
+    searchText = withoutDecls;
+  }
+
   const byGroup = new Map();
   for (const d of decls) {
-    if (new RegExp(`\\b${d.name}\\b`).test(withoutDecls)) {
+    if (new RegExp(`\\b${d.name}\\b`).test(searchText)) {
       if (!byGroup.has(d.group)) byGroup.set(d.group, new Set());
       byGroup.get(d.group).add(d.binding);
     }
@@ -247,14 +302,21 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
       }
       let autoLayouts = null;
       if (desc.layout === "auto") {
-        autoLayouts = extractWgslUsedBindings(desc.vertex.module.code);
-        if (!isDepthOnly && desc.fragment.module !== desc.vertex.module) {
-          const fragLayouts = extractWgslUsedBindings(desc.fragment.module.code);
-          if (fragLayouts) {
-            if (!autoLayouts) autoLayouts = new Map();
-            for (const [g, set] of fragLayouts) {
-              if (!autoLayouts.has(g)) autoLayouts.set(g, new Set());
-              for (const b of set) autoLayouts.get(g).add(b);
+        if (!isDepthOnly && desc.fragment.module === desc.vertex.module) {
+          autoLayouts = extractWgslUsedBindings(desc.vertex.module.code, [
+            desc.vertex.entryPoint,
+            desc.fragment.entryPoint,
+          ]);
+        } else {
+          autoLayouts = extractWgslUsedBindings(desc.vertex.module.code, [desc.vertex.entryPoint]);
+          if (!isDepthOnly) {
+            const fragLayouts = extractWgslUsedBindings(desc.fragment.module.code, [desc.fragment.entryPoint]);
+            if (fragLayouts) {
+              if (!autoLayouts) autoLayouts = new Map();
+              for (const [g, set] of fragLayouts) {
+                if (!autoLayouts.has(g)) autoLayouts.set(g, new Set());
+                for (const b of set) autoLayouts.get(g).add(b);
+              }
             }
           }
         }
@@ -277,7 +339,9 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
     createComputePipeline(desc) {
       assert.equal(desc?.compute?.module?.__kind, "shaderModule", "computePipeline compute.module must be GPUShaderModule");
       assert.ok(typeof desc.compute.entryPoint === "string" && desc.compute.entryPoint.length > 0);
-      const autoLayouts = desc.layout === "auto" ? extractWgslUsedBindings(desc.compute.module.code) : null;
+      const autoLayouts = desc.layout === "auto"
+        ? extractWgslUsedBindings(desc.compute.module.code, [desc.compute.entryPoint])
+        : null;
       const pipe = {
         __kind: "computePipeline",
         id: nextHandle++,
@@ -2256,6 +2320,130 @@ assert.deepEqual(
 );
 samplerLegacyExec.destroy();
 
+// 12. Wave 2E: real PBR + LoadOp.Load 2D HUD overlay frame on WASM unified WebGPU ABI
+const pbrHudOk = exp.run_unified_pbr_hud_frame(320, 180) >>> 0;
+assert.equal(pbrHudOk, 1, "run_unified_pbr_hud_frame(320, 180) must return 1");
+const pbrHudPtr = exp.cmd_ptr() >>> 0;
+const pbrHudLen = exp.cmd_len() >>> 0;
+assert.ok(pbrHudPtr > 0 && pbrHudLen > 0, `run_unified_pbr_hud_frame must emit commands, got ptr=${pbrHudPtr} len=${pbrHudLen}`);
+
+const pbrHudMock = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 320, swapchainHeight: 180 });
+const pbrHudExec = createBloodyWebGpuExecutor(pbrHudMock.device, pbrHudMock.ctx, "bgra8unorm");
+pbrHudExec.execute(exp.memory, pbrHudPtr, pbrHudLen);
+
+const pbrLog = pbrHudMock.log;
+assert.ok(pbrLog.shaders.length >= 4, `expected PBR + shadow + post + 2D shaders, got ${pbrLog.shaders.length}`);
+assert.ok(pbrLog.textures.some((t) => t.format === "depth32float"), "PBR frame must allocate depth32float textures");
+assert.ok(pbrLog.textures.some((t) => t.format === "rgba16float"), "PBR frame must allocate rgba16float HDR textures");
+assert.ok(
+  pbrLog.samplers.some(
+    (s) => s.desc.magFilter === "nearest" && s.desc.minFilter === "nearest"
+      && s.desc.addressModeU === "clamp-to-edge" && s.desc.addressModeV === "clamp-to-edge",
+  ),
+  "PBR frame must create NearestClamp sampler",
+);
+assert.ok(
+  pbrLog.samplers.some((s) => s.desc.compare === "less-equal"),
+  "PBR frame must create ComparisonLessEqual shadow sampler",
+);
+
+const pbrMainBindGroup = pbrLog.bindGroups.find((bg) => {
+  const b3 = bg.entries.find((e) => e.binding === 3);
+  const b13 = bg.entries.find((e) => e.binding === 13);
+  const b16 = bg.entries.find((e) => e.binding === 16);
+  const b17 = bg.entries.find((e) => e.binding === 17);
+  return (
+    b3?.resource?.__kind === "sampler" &&
+    b3.resource.desc.magFilter === "nearest" &&
+    b3.resource.desc.addressModeU === "clamp-to-edge" &&
+    b13?.resource?.__kind === "sampler" &&
+    b13.resource.desc.compare === "less-equal" &&
+    b16?.resource?.__kind === "sampler" &&
+    b16.resource.desc.magFilter === "linear" &&
+    b17?.resource?.buffer?.__kind === "buffer" &&
+    (b17.resource.size === undefined || b17.resource.size >= 32)
+  );
+});
+assert.ok(
+  pbrMainBindGroup,
+  "PBR frame must materialize a main bind group with binding 3 (NearestClamp), binding 13 (ComparisonLessEqual), binding 16 (mat_env_samp), and binding 17 (pbr_fog buffer)",
+);
+const fogEntry = pbrMainBindGroup.entries.find((e) => e.binding === 17);
+const fogDv = new DataView(
+  fogEntry.resource.buffer.bytes.buffer,
+  fogEntry.resource.buffer.bytes.byteOffset + (fogEntry.resource.offset ?? 0),
+  32,
+);
+assert.equal(fogDv.getFloat32(12, true), 4.0, "pbr_fog buffer must encode fog_near = 4.0");
+assert.equal(fogDv.getFloat32(16, true), 32.0, "pbr_fog buffer must encode fog_far = 32.0");
+
+const maskedShadowBg = pbrLog.bindGroups.find((bg) => {
+  const b3 = bg.entries.find((e) => e.binding === 3);
+  const b4 = bg.entries.find((e) => e.binding === 4);
+  return (
+    bg.entries.length === 4 &&
+    b3?.resource?.__kind === "textureView" &&
+    b4?.resource?.__kind === "sampler" &&
+    b4.resource.desc.magFilter === "nearest" &&
+    b4.resource.desc.addressModeU === "clamp-to-edge"
+  );
+});
+assert.ok(maskedShadowBg, "alpha-masked draw must bind NearestClamp sampler at binding 4 in masked shadow pass");
+
+assert.ok(pbrLog.renderPasses.every((p) => p.ended), "every PBR + HUD render pass must end cleanly");
+const pbrDepthOnlyPasses = pbrLog.renderPasses.filter(
+  (p) => p.depthOnly && p.desc.depthStencilAttachment?.view?.format === "depth32float",
+);
+assert.ok(pbrDepthOnlyPasses.length >= 2, `expected at least 2 depth-only shadow/prepass passes, got ${pbrDepthOnlyPasses.length}`);
+const pbrHdrPassIdx = pbrLog.renderPasses.findIndex(
+  (p) => !p.depthOnly && p.desc.colorAttachments[0]?.view?.format === "rgba16float" && p.desc.depthStencilAttachment,
+);
+assert.ok(pbrHdrPassIdx > 0, "PBR HDR main pass must execute after shadow/depth passes");
+assert.ok(
+  pbrLog.renderPasses[pbrHdrPassIdx].indexedDraws.length >= 2,
+  `PBR HDR main pass must draw both cube and alpha-masked sprite, got ${pbrLog.renderPasses[pbrHdrPassIdx].indexedDraws.length} indexed draws`,
+);
+
+const pbrSwapchainPasses = pbrLog.renderPasses
+  .map((pass, idx) => ({ pass, idx }))
+  .filter(({ pass }) => pass.usesSwapchain);
+assert.equal(pbrSwapchainPasses.length, 2, `expected 2 swapchain passes (PBR post + 2D HUD overlay), got ${pbrSwapchainPasses.length}`);
+const postSwapPass = pbrSwapchainPasses[0];
+const hudSwapPass = pbrSwapchainPasses[1];
+assert.ok(postSwapPass.idx > pbrHdrPassIdx, "PBR post pass must execute after HDR main pass");
+assert.equal(
+  postSwapPass.pass.desc.colorAttachments[0].loadOp,
+  "clear",
+  "PBR post pass targeting swapchain must use loadOp === 'clear'",
+);
+assert.equal(
+  hudSwapPass.idx,
+  pbrLog.renderPasses.length - 1,
+  "2D HUD overlay pass must be the final render pass",
+);
+assert.equal(
+  hudSwapPass.pass.desc.colorAttachments[0].loadOp,
+  "load",
+  "final 2D HUD overlay pass targeting swapchain must use loadOp === 'load' so PBR output is preserved",
+);
+assert.ok(hudSwapPass.pass.draws.length >= 1, "2D HUD overlay pass must issue at least 1 draw");
+assert.ok(pbrLog.submits >= 2, `expected at least 2 submits (PBR + 2D HUD overlay), got ${pbrLog.submits}`);
+assert.equal(pbrLog.destroyedBuffers, pbrLog.buffers.length, "PBR + HUD caches must destroy all buffers cleanly");
+assert.equal(pbrLog.destroyedTextures, pbrLog.textures.length, "PBR + HUD caches must destroy all textures cleanly");
+pbrHudExec.destroy();
+
+// Verify swapchain format adaptation when browser canvas format is rgba8unorm instead of bgra8unorm
+const pbrHudRgbaMock = createStrictMockGpuDevice("rgba8unorm", { swapchainWidth: 320, swapchainHeight: 180 });
+const pbrHudRgbaExec = createBloodyWebGpuExecutor(pbrHudRgbaMock.device, pbrHudRgbaMock.ctx, "rgba8unorm");
+pbrHudRgbaExec.execute(exp.memory, pbrHudPtr, pbrHudLen);
+const rgbaSwapPasses = pbrHudRgbaMock.log.renderPasses.filter((p) => p.usesSwapchain);
+assert.equal(rgbaSwapPasses.length, 2, "rgba8unorm canvas must still run PBR post + 2D HUD swapchain passes");
+assert.equal(rgbaSwapPasses[0].desc.colorAttachments[0].loadOp, "clear");
+assert.equal(rgbaSwapPasses[0].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
+assert.equal(rgbaSwapPasses[1].desc.colorAttachments[0].loadOp, "load");
+assert.equal(rgbaSwapPasses[1].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
+pbrHudRgbaExec.destroy();
+
 console.log(JSON.stringify({
   wasmPath,
   wasmBytes: wasmBytes.length,
@@ -2272,6 +2460,11 @@ console.log(JSON.stringify({
   computePasses: log.computePasses.length,
   bufferCopies: log.bufferCopies.length,
   submits: log.submits,
+  pbrHudCmdBytes: pbrHudLen,
+  pbrHudRenderPasses: pbrLog.renderPasses.length,
+  pbrHudBindGroups: pbrLog.bindGroups.length,
+  pbrHudSubmits: pbrLog.submits,
+  pbrHudFinalLoadOp: hudSwapPass.pass.desc.colorAttachments[0].loadOp,
   legacy2dVerified: true,
   blendModesVerified: BLEND_CODES.length,
   shader2dParityVerified: true,
