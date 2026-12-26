@@ -602,6 +602,53 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.ok(Math.abs(v2.elapsedSec - 1.9) < 1e-5, "R5-S8-5: paused tone seek must apply on resume");
 }
 
+// S4-1 & S4-3: short/truncated payloads skip cleanly both when locked and unlocked, and trailing partial PCM bytes stay in bounds
+{
+  const locked = new BloodyWebAudio();
+  // Short PLAY_TONE (28 < 32) and short PLAY_CLIP (28 < 36) while locked must skip without queueing bogus voice ids
+  send(locked,
+    [AUDIO_OP.PLAY_TONE, u(1), f(440), f(0.5), f(0), f(0.1), u(0), u(777)],
+    [AUDIO_OP.PLAY_CLIP, u(1), f(1), f(0), f(1), u(0), u(0), u(888)],
+    playTone(999),
+  );
+  assert.deepEqual(locked.drainEndedVoices(), [999],
+    "S4-1: locked context must skip short PLAY_TONE/PLAY_CLIP before queueing ended voice ids");
+
+  const audio = await newAudio();
+  const reports = [];
+  audio.setClipReadinessCallback((id, st) => reports.push([id, st]));
+  send(audio,
+    [AUDIO_OP.PLAY_TONE, u(1), f(440)], // short (8 < 32)
+    [AUDIO_OP.PLAY_CLIP, u(1), f(1), f(0)], // short (12 < 36)
+    [AUDIO_OP.SET_MASTER], // short (0 < 4)
+    [AUDIO_OP.SET_BUS_FX, u(0), u(1)], // short (8 < 20)
+    [AUDIO_OP.DEFINE_CLIP, u(55), u(48000)], // short (8 < 12)
+    [AUDIO_OP.SET_BUS_GAIN, u(0)], // short (4 < 8)
+    [AUDIO_OP.SET_TRACK, u(0), u(1)], // short (8 < 12)
+    [AUDIO_OP.SET_VOICE_PARAMS, u(1), f(0.5)], // short (8 < 16)
+    [AUDIO_OP.SEEK_VOICE, u(1), u(0)], // short (8 < 12)
+    [AUDIO_OP.FADE_VOICE, u(1), f(0.5)], // short (8 < 12)
+    [AUDIO_OP.PUSH_STREAM_PCM, u(1), u(48000)], // short (8 < 12)
+    playTone(95),
+  );
+  assert.equal(audio.voices.has(95), true, "S4-1: valid event after short commands must still execute");
+  assert.deepEqual(reports, [], "S4-1: short DEFINE_CLIP must skip cleanly without mutating clip readiness");
+
+  // Unaligned trailing bytes in DEFINE_CLIP (12 header + 6 bytes = 1 sample + 2 stray bytes) must stay within off + plen
+  const rawBuf = new ArrayBuffer(64);
+  const dv = new DataView(rawBuf);
+  dv.setUint32(0, AUDIO_OP.DEFINE_CLIP, true);
+  dv.setUint32(4, 18, true); // 12 header + 6 bytes (not a multiple of 4)
+  dv.setUint32(8, 56, true); // clipId
+  dv.setUint32(12, 48000, true); // sampleRate
+  dv.setUint32(16, 1, true); // channels
+  dv.setFloat32(20, 0.25, true); // 1 valid sample
+  dv.setUint16(24, 0xFFFF, true); // 2 stray trailing bytes
+  audio.drainEvents({ buffer: rawBuf }, 0, 26);
+  assert.equal(audio.clips.has(56), true, "S4-3: DEFINE_CLIP with stray trailing bytes must decode complete frames within plen");
+  assert.equal(audio.clips.get(56).getChannelData(0).length, 1);
+}
+
 {
   globalThis.window = {};
   const audio = new BloodyWebAudio();

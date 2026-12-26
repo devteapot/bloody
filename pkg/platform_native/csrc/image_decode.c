@@ -20,6 +20,9 @@
 #include <windows.h>
 #endif
 
+#define BPN_MAX_IMAGE_PIXELS 67108864ULL /* 64M pixels (256 MiB RGBA8) */
+#define BPN_MAX_PNG_DIM 16384u
+
 typedef struct BpnImage {
     uint8_t *rgba;
     uint32_t width;
@@ -64,6 +67,7 @@ static uint64_t decode_png(const uint8_t *bytes, size_t len) {
 
     PngMemReader reader = { bytes, len, 0 };
     png_set_read_fn(png, &reader, png_mem_read_cb);
+    png_set_user_limits(png, BPN_MAX_PNG_DIM, BPN_MAX_PNG_DIM);
     png_read_info(png, info);
 
     png_uint_32 w = png_get_image_width(png, info);
@@ -71,7 +75,9 @@ static uint64_t decode_png(const uint8_t *bytes, size_t len) {
     png_byte color_type = png_get_color_type(png, info);
     png_byte bit_depth = png_get_bit_depth(png, info);
 
-    if (w == 0u || h == 0u || (size_t)w > (SIZE_MAX / 4u) / (size_t)h) {
+    if (w == 0u || h == 0u ||
+        (uint64_t)w * (uint64_t)h > BPN_MAX_IMAGE_PIXELS ||
+        (size_t)w > (SIZE_MAX / 4u) / (size_t)h) {
         png_destroy_read_struct(&png, &info, NULL);
         return 0;
     }
@@ -121,9 +127,11 @@ static uint64_t decode_png(const uint8_t *bytes, size_t len) {
 }
 #endif
 
+typedef int (*WebPGetInfoFn)(const uint8_t *, size_t, int *, int *);
 typedef uint8_t *(*WebPDecodeRGBAFn)(const uint8_t *, size_t, int *, int *);
 typedef void (*WebPFreeFn)(void *);
 
+static WebPGetInfoFn g_webp_get_info = NULL;
 static WebPDecodeRGBAFn g_webp_decode = NULL;
 static WebPFreeFn g_webp_free = NULL;
 static int g_webp_probed = 0;
@@ -142,6 +150,7 @@ static void ensure_webp_loaded(void) {
     if (!h) h = dlopen("libwebp.so", RTLD_LAZY);
 #endif
     if (h) {
+        g_webp_get_info = (WebPGetInfoFn)dlsym(h, "WebPGetInfo");
         g_webp_decode = (WebPDecodeRGBAFn)dlsym(h, "WebPDecodeRGBA");
         g_webp_free = (WebPFreeFn)dlsym(h, "WebPFree");
     }
@@ -149,6 +158,7 @@ static void ensure_webp_loaded(void) {
     HMODULE h = LoadLibraryA("libwebp.dll");
     if (!h) h = LoadLibraryA("webp.dll");
     if (h) {
+        g_webp_get_info = (WebPGetInfoFn)(void *)GetProcAddress(h, "WebPGetInfo");
         g_webp_decode = (WebPDecodeRGBAFn)(void *)GetProcAddress(h, "WebPDecodeRGBA");
         g_webp_free = (WebPFreeFn)(void *)GetProcAddress(h, "WebPFree");
     }
@@ -159,10 +169,22 @@ static uint64_t decode_webp(const uint8_t *bytes, size_t len) {
     if (len < 12) return 0;
     if (memcmp(bytes, "RIFF", 4) != 0 || memcmp(bytes + 8, "WEBP", 4) != 0) return 0;
     ensure_webp_loaded();
-    if (!g_webp_decode) return 0;
+    if (!g_webp_decode || !g_webp_get_info) return 0;
+    int info_w = 0, info_h = 0;
+    if (!g_webp_get_info(bytes, len, &info_w, &info_h) ||
+        info_w <= 0 || info_h <= 0 ||
+        (uint64_t)info_w * (uint64_t)info_h > BPN_MAX_IMAGE_PIXELS) {
+        return 0;
+    }
     int w = 0, h = 0;
     uint8_t *rgba = g_webp_decode(bytes, len, &w, &h);
-    if (!rgba || w <= 0 || h <= 0) return 0;
+    if (!rgba || w <= 0 || h <= 0 || (uint64_t)w * (uint64_t)h > BPN_MAX_IMAGE_PIXELS) {
+        if (rgba) {
+            if (g_webp_free) g_webp_free(rgba);
+            else free(rgba);
+        }
+        return 0;
+    }
     BpnImage *img = (BpnImage *)calloc(1, sizeof(BpnImage));
     if (!img) {
         if (g_webp_free) g_webp_free(rgba);

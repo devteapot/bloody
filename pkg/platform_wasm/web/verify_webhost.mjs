@@ -370,8 +370,20 @@ check("the IndexedDB backend resolves on transaction completion and reopens afte
 });
 
 check("frame deltas are clamped", () => {
-  assert.deepEqual([clampFrameDt(0.016), clampFrameDt(5), clampFrameDt(-1), clampFrameDt(NaN), clampFrameDt(1, 0.25)],
-    [0.016, 0.1, 0, 0, 0.25]);
+  assert.deepEqual(
+    [
+      clampFrameDt(0.016),
+      clampFrameDt(5),
+      clampFrameDt(-1),
+      clampFrameDt(NaN),
+      clampFrameDt(1, 0.25),
+      clampFrameDt(1, 0),
+      clampFrameDt(5, Infinity),
+      clampFrameDt(1, NaN),
+      clampFrameDt(1, -0.5),
+    ],
+    [0.016, 0.1, 0, 0, 0.25, 0, 5, 0.1, 0.1],
+  );
 });
 
 const EMPTY_WASM = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);

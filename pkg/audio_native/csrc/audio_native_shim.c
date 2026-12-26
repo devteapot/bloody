@@ -652,6 +652,12 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
         }
         done_frames += chunk;
     }
+    uint64_t total_samples = frames * 2u;
+    for (uint64_t i = 0; i < total_samples; ++i) {
+        if (!isfinite(out_stereo[i])) {
+            out_stereo[i] = 0.0f;
+        }
+    }
     return frames;
 }
 
@@ -659,8 +665,7 @@ static uint64_t ban_mix_internal(BanDevice *d, uint32_t sr, float *out_stereo, u
 static void ban_float_to_s16(const float *src, int16_t *dst, uint32_t sample_count) {
     for (uint32_t i = 0; i < sample_count; ++i) {
         float x = src[i];
-        if (!isfinite(x)) x = 0.0f;
-        else if (x > 1.0f) x = 1.0f;
+        if (x > 1.0f) x = 1.0f;
         else if (x < -1.0f) x = -1.0f;
         dst[i] = (int16_t)(x * 32767.0f);
     }
@@ -1655,19 +1660,19 @@ void ban_fade_voice(uint64_t dev_h, uint32_t voice_id, float target_gain, uint32
     ban_mutex_unlock(&d->mu);
 }
 
-uint32_t ban_voice_is_playing(uint64_t dev_h, uint32_t voice_id) {
+uint32_t ban_voice_state(uint64_t dev_h, uint32_t voice_id) {
     BanDevice *d = (BanDevice *)(uintptr_t)dev_h;
     if (!d || voice_id == 0u) return 0u;
-    uint32_t playing = 0u;
+    uint32_t state = 0u;
     ban_mutex_lock(&d->mu);
     for (int i = 0; i < BAN_MAX_VOICES; ++i) {
         if (d->voices[i].active && d->voices[i].id == voice_id) {
-            playing = d->voices[i].paused ? 0u : 1u;
+            state = d->voices[i].paused ? 2u : 1u;
             break;
         }
     }
     ban_mutex_unlock(&d->mu);
-    return playing;
+    return state;
 }
 
 void ban_push_stream_pcm(uint64_t dev_h, uint32_t stream_id, const float *samples, size_t sample_len, uint32_t channels, uint32_t sample_rate) {

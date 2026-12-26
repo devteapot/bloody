@@ -1011,7 +1011,7 @@ export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", 
 
 /** Limits a frame delta to `[0, maxDtSec]` seconds. A NaN delta becomes 0. */
 export function clampFrameDt(dtSec, maxDtSec = 0.1) {
-  return dtSec > 0 ? Math.min(dtSec, maxDtSec) : 0;
+  return dtSec > 0 ? Math.min(dtSec, maxDtSec >= 0 ? maxDtSec : 0.1) : 0;
 }
 
 /**

@@ -746,7 +746,7 @@ const pipeExec = createBloodyWebGpuExecutor(pipeMock.device, pipeMock.ctx, "bgra
   const cmd = (op, payload) => words.push(op, payload.length * 4, ...payload);
   const entry = [4, 0x6e69616d];
   const attr = [0, 0, 1];
-  cmd(WASM_OP.COMPILE_SHADER, [1, 4, 0x6e69616d]);
+  cmd(WASM_OP.COMPILE_SHADER, [1, 0, 4, 0x6e69616d]);
   let id = 10;
   for (const code of BLEND_CODES) {
     cmd(WASM_OP.CREATE_RENDER_PIPELINE, [id++, 1, 0, 0, 2, 0, code, 12, 1, ...attr, ...entry, ...entry]);
@@ -2443,6 +2443,192 @@ assert.equal(rgbaSwapPasses[0].pipelines[0].desc.fragment.targets[0].format, "rg
 assert.equal(rgbaSwapPasses[1].desc.colorAttachments[0].loadOp, "load");
 assert.equal(rgbaSwapPasses[1].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
 pbrHudRgbaExec.destroy();
+
+// 13. Round 1 fuzz consensus regressions: S4-1, S4-2, S4-3, S4-7, S4-8
+{
+  const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
+  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
+
+  // S4-1: short payloads throw on WebGPU (including BEGIN_RT < 28), while 28-byte and 32-byte BEGIN_RT both work
+  const shortCases = [
+    ["CLEAR_PASS", new CmdBuilder().op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0))],
+    ["SET_SCISSOR", new CmdBuilder().op(WASM_OP.SET_SCISSOR, (p) => p.u(0).u(0))],
+    ["BEGIN_RT(24)", new CmdBuilder().op(WASM_OP.BEGIN_RT, (p) => p.u(1).u(8).u(8).f(0).f(0).f(0))],
+    ["CREATE_BUFFER", new CmdBuilder().op(WASM_OP.CREATE_BUFFER, (p) => p.u(1).q(16))],
+    ["CREATE_BIND_GROUP", new CmdBuilder().op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1))],
+    ["CREATE_RENDER_PIPELINE", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1))],
+    ["CREATE_COMPUTE_PIPELINE", new CmdBuilder().op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(1).u(1))],
+    ["BEGIN_RENDER_PASS_FULL", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0))],
+    ["BEGIN_RENDER_PASS_MSAA", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(1).u(0))],
+    ["BEGIN_RENDER_PASS_MRT", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(0).u(0).u(0))],
+    ["SET_TEX_SAMPLER", new CmdBuilder().op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(1))],
+  ];
+  for (const [label, builder] of shortCases) {
+    assert.throws(() => ex.executeBytes(builder.bytes()), /short payload/, `S4-1: ${label} short payload must throw`);
+  }
+
+  // S4-3: variable-length count/length overruns throw before reading past off + plen or invoking device
+  const validShader = new CmdBuilder()
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s("@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"));
+  ex.executeBytes(validShader.bytes());
+
+  const overrunCases = [
+    ["COMPILE_SHADER codeLen", new CmdBuilder().op(WASM_OP.COMPILE_SHADER, (p) => p.u(2).u(0).u(999).raw([65, 66, 67, 68]))],
+    ["CREATE_COMPUTE_PIPELINE entryLen", new CmdBuilder().op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(2).u(1).u(64).raw([109, 97, 105, 110]))],
+    ["CREATE_BIND_GROUP entryCount", new CmdBuilder().op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(2).u(5))],
+    ["CREATE_RENDER_PIPELINE attrCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(1).u(0).u(2).u(0).u(0).u(12).u(4).u(0).u(0))],
+    ["CREATE_RENDER_PIPELINE vsLen", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).u(100).u(0))],
+    ["CREATE_RENDER_PIPELINE_EX attrCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE_EX, (p) => p.u(2).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).u(1).u(0).u(0).u(0).u(12).u(3).u(0).u(0))],
+    ["CREATE_RENDER_PIPELINE_MRT colorCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE_MRT, (p) => p.u(2).u(1).u(10).u(0).u(0).u(0).u(0).u(0).u(1).u(0).u(0).u(0).u(0).u(0))],
+    ["BEGIN_RENDER_PASS_MRT count", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(4).u(0).u(0).u(0).u(0).u(0).u(0).f(1))],
+    ["WRITE_TEX dims", new CmdBuilder().op(WASM_OP.WRITE_TEX, (p) => p.u(5).u(16).u(16).raw([1, 2, 3, 4]))],
+  ];
+  for (const [label, builder] of overrunCases) {
+    assert.throws(() => ex.executeBytes(builder.bytes()), /exceeds payload/, `S4-3: ${label} overrun must throw`);
+  }
+
+  // S4-2: adversarial huge legacy WRITE_BUF offset hits 256 MiB cap without signed-32-bit wraparound or OOM
+  const hugeOff = new CmdBuilder()
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(9999).u(0xFFFFFFF0).u(4).raw([1, 2, 3, 4]));
+  assert.throws(() => ex.executeBytes(hugeOff.bytes()), RangeError, "S4-2: huge legacy WRITE_BUF offset must throw RangeError");
+
+  // S4-7: unsigned scissor width/height >= 0x80000000 clamps to target size instead of wrapping negative to 0
+  const bScissor = new CmdBuilder()
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.SET_SCISSOR, (p) => p.u(0).u(0).u(0x80000000).u(0xFFFFFFFF))
+    .op(WASM_OP.SET_SCISSOR, (p) => p.u(0x80000000).u(0).u(32).u(32))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.SUBMIT);
+  ex.executeBytes(bScissor.bytes());
+  assert.deepEqual(m.log.renderPasses.at(-1).scissors, [
+    { x: 0, y: 0, w: 64, h: 64 },
+    { x: 64, y: 0, w: 0, h: 32 },
+  ], "S4-7: high-bit unsigned scissor coordinates must clamp cleanly without signed |0 wrap");
+
+  // S4-8: replacing an existing basic render or compute pipeline ID invalidates cached bind groups for that pipeline
+  const rWgsl1 = `
+@group(0) @binding(0) var<uniform> u0: vec4<f32>;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return u0; }
+@fragment fn fs() -> @location(0) vec4<f32> { return u0; }
+`;
+  const rWgsl2 = `
+@group(0) @binding(0) var<uniform> u0: vec4<f32>;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return u0 * 2.0; }
+@fragment fn fs() -> @location(0) vec4<f32> { return u0; }
+`;
+  const cWgsl1 = `
+@group(0) @binding(0) var<storage, read_write> b: array<u32>;
+@compute @workgroup_size(1) fn main() { b[0] = 1u; }
+`;
+  const cWgsl2 = `
+@group(0) @binding(0) var<storage, read_write> b: array<u32>;
+@compute @workgroup_size(1) fn main() { b[0] = 2u; }
+`;
+  const bReplace = new CmdBuilder()
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(200).q(16).q(0x48))
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(201).q(16).q(0x8c))
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(200).u(0).s(rWgsl1))
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(201).u(0).s(rWgsl2))
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(202).u(0).s(cWgsl1))
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(203).u(0).s(cWgsl2))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(300).u(200).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(301).u(202).s("main"))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(300).u(1).u(0).u(1).u(200).q(0).q(16))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(301).u(1).u(0).u(1).u(201).q(0).q(16))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(300))
+    .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(300))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_COMPUTE)
+    .op(WASM_OP.SET_COMPUTE_PIPELINE, (p) => p.u(301))
+    .op(WASM_OP.SET_COMPUTE_BIND_GROUP, (p) => p.u(0).u(301))
+    .op(WASM_OP.DISPATCH, (p) => p.u(1).u(1).u(1))
+    .op(WASM_OP.END_COMPUTE)
+    // Replace pipeline IDs 300 and 301 in place and draw/dispatch with the same bind groups
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(300).u(201).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(301).u(203).s("main"))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(300))
+    .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(300))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_COMPUTE)
+    .op(WASM_OP.SET_COMPUTE_PIPELINE, (p) => p.u(301))
+    .op(WASM_OP.SET_COMPUTE_BIND_GROUP, (p) => p.u(0).u(301))
+    .op(WASM_OP.DISPATCH, (p) => p.u(1).u(1).u(1))
+    .op(WASM_OP.END_COMPUTE)
+    .op(WASM_OP.SUBMIT);
+  const rpBefore = m.log.renderPasses.length;
+  const cpBefore = m.log.computePasses.length;
+  ex.executeBytes(bReplace.bytes());
+  const rPass1 = m.log.renderPasses[rpBefore];
+  const rPass2 = m.log.renderPasses[rpBefore + 1];
+  assert.notEqual(rPass1.bindGroups[0].bg.layout.ownerId, rPass2.bindGroups[0].bg.layout.ownerId,
+    "S4-8: replacing render pipeline ID must invalidate cached bind group");
+  assert.equal(rPass2.bindGroups[0].bg.layout.ownerId, rPass2.pipelines[0].id);
+  const cPass1 = m.log.computePasses[cpBefore];
+  const cPass2 = m.log.computePasses[cpBefore + 1];
+  assert.notEqual(cPass1.bindGroups[0].bg.layout.ownerId, cPass2.bindGroups[0].bg.layout.ownerId,
+    "S4-8: replacing compute pipeline ID must invalidate cached bind group");
+  assert.equal(cPass2.bindGroups[0].bg.layout.ownerId, cPass2.pipelines[0].id);
+  ex.destroy();
+}
+
+// S4-1 & S4-2 on bloody_web2d.js: short commands skip cleanly, and huge WRITE_BUF offset hits 256 MiB cap
+{
+  const prevNav = globalThis.navigator;
+  const prevStage = globalThis.GPUShaderStage;
+  const prevTexUsage = globalThis.GPUTextureUsage;
+  const prevBufUsage = globalThis.GPUBufferUsage;
+  try {
+    globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
+    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
+    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
+    const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ requestDevice: async () => m.device }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const fakeCanvas = {
+      width: 64,
+      height: 64,
+      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m.ctx.getCurrentTexture() } : null),
+    };
+    const w2d = await createBloodyWeb2D(fakeCanvas);
+    const shortAndValid = new CmdBuilder()
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0)) // short (8 < 16) -> skipped
+      .op(WASM_OP.BEGIN_RT, (p) => p.u(1).u(8).u(8).f(0).f(0).f(0)) // short (24 < 28) -> skipped
+      .op(WASM_OP.SET_SCISSOR, (p) => p.u(0)) // short (4 < 16) -> skipped
+      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1)) // valid
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1)) // short (8 < 16) -> skipped
+      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0)) // valid
+      .op(WASM_OP.SUBMIT)
+      .bytes();
+    w2d.executeFrame({ buffer: shortAndValid.buffer }, shortAndValid.byteOffset, shortAndValid.byteLength);
+    assert.equal(m.log.renderPasses.length, 1, "S4-1 Web2D: short commands must skip cleanly and allow valid pass");
+    assert.equal(m.log.renderPasses[0].draws.length, 1, "S4-1 Web2D: short DRAW must be skipped");
+
+    const hugeWrite = new CmdBuilder()
+      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0xFFFFFFF0).u(4).raw([1, 2, 3, 4]))
+      .bytes();
+    assert.throws(
+      () => w2d.executeFrame({ buffer: hugeWrite.buffer }, hugeWrite.byteOffset, hugeWrite.byteLength),
+      RangeError,
+      "S4-2 Web2D: huge WRITE_BUF offset must throw RangeError",
+    );
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+    globalThis.GPUShaderStage = prevStage;
+    globalThis.GPUTextureUsage = prevTexUsage;
+    globalThis.GPUBufferUsage = prevBufUsage;
+  }
+}
 
 console.log(JSON.stringify({
   wasmPath,

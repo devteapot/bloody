@@ -1,6 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <math.h>
 
 #ifdef __APPLE__
 #include <TargetConditionals.h>
@@ -85,7 +86,7 @@ void bpn_mobile_set_surface(uint64_t handle, uint32_t width, uint32_t height, fl
     g_mobile.surface_handle = handle;
     g_mobile.surface_width = width;
     g_mobile.surface_height = height;
-    g_mobile.surface_scale = scale > 0.0f ? scale : 1.0f;
+    g_mobile.surface_scale = (isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
 }
 
 uint64_t bpn_mobile_surface_handle(void) {
@@ -101,7 +102,7 @@ uint32_t bpn_mobile_surface_height(void) {
 }
 
 float bpn_mobile_surface_scale(void) {
-    return g_mobile.surface_scale > 0.0f ? g_mobile.surface_scale : 1.0f;
+    return g_mobile.surface_scale;
 }
 
 void bpn_mobile_set_lifecycle(uint32_t state) {

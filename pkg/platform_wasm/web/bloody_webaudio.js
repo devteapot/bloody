@@ -16,6 +16,24 @@ export const AUDIO_OP = Object.freeze({
   PUSH_STREAM_PCM: 15,
 });
 
+const AUDIO_OP_MIN_PAYLOAD = Object.freeze({
+  [AUDIO_OP.PLAY_TONE]: 32,
+  [AUDIO_OP.PLAY_CLIP]: 36,
+  [AUDIO_OP.STOP_VOICE]: 4,
+  [AUDIO_OP.SET_MASTER]: 4,
+  [AUDIO_OP.SET_BUS_FX]: 20,
+  [AUDIO_OP.DEFINE_CLIP]: 12,
+  [AUDIO_OP.SET_BUS_GAIN]: 8,
+  [AUDIO_OP.SET_TRACK]: 12,
+  [AUDIO_OP.UNLOAD_CLIP]: 4,
+  [AUDIO_OP.PAUSE_VOICE]: 4,
+  [AUDIO_OP.RESUME_VOICE]: 4,
+  [AUDIO_OP.SET_VOICE_PARAMS]: 16,
+  [AUDIO_OP.SEEK_VOICE]: 12,
+  [AUDIO_OP.FADE_VOICE]: 12,
+  [AUDIO_OP.PUSH_STREAM_PCM]: 12,
+});
+
 export const CLIP_READINESS = Object.freeze({
   MISSING: 0,
   LOADING: 1,
@@ -1009,8 +1027,13 @@ export class BloodyWebAudio {
       const plen = dv.getUint32(off + 4, true);
       off += 8;
       if (off + plen > end) break;
+      const minPlen = AUDIO_OP_MIN_PAYLOAD[op];
+      if (minPlen === undefined || plen < minPlen) {
+        off += plen;
+        continue;
+      }
       if (!canPlay && (op === AUDIO_OP.PLAY_TONE || op === AUDIO_OP.PLAY_CLIP)) {
-        if (plen >= 28) this._queueEndedVoice(dv.getUint32(off + 24, true));
+        this._queueEndedVoice(dv.getUint32(off + 24, true));
         off += plen;
         continue;
       }

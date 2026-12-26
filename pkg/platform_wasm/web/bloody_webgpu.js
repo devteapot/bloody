@@ -61,6 +61,60 @@ export const WASM_OP = Object.freeze({
   SET_TEX_SAMPLER: 50,
 });
 
+const WASM_OP_MIN_PAYLOAD = Object.freeze({
+  [WASM_OP.CLEAR_PASS]: 16,
+  [WASM_OP.WRITE_BUF]: 12,
+  [WASM_OP.DRAW]: 16,
+  [WASM_OP.DRAW_INDEXED]: 20,
+  [WASM_OP.SUBMIT]: 0,
+  [WASM_OP.SET_BLEND]: 4,
+  [WASM_OP.SET_SCISSOR]: 16,
+  [WASM_OP.DEFINE_TEX]: 12,
+  [WASM_OP.WRITE_TEX]: 12,
+  [WASM_OP.BEGIN_RT]: 28,
+  [WASM_OP.END_RT]: 0,
+  [WASM_OP.CREATE_BUFFER]: 20,
+  [WASM_OP.DESTROY_BUFFER]: 4,
+  [WASM_OP.CREATE_TEXTURE_FULL]: 32,
+  [WASM_OP.DESTROY_TEXTURE]: 4,
+  [WASM_OP.COMPILE_SHADER]: 12,
+  [WASM_OP.DESTROY_SHADER]: 4,
+  [WASM_OP.CREATE_RENDER_PIPELINE]: 44,
+  [WASM_OP.DESTROY_RENDER_PIPELINE]: 4,
+  [WASM_OP.CREATE_COMPUTE_PIPELINE]: 12,
+  [WASM_OP.DESTROY_COMPUTE_PIPELINE]: 4,
+  [WASM_OP.CREATE_BIND_GROUP]: 8,
+  [WASM_OP.DESTROY_BIND_GROUP]: 4,
+  [WASM_OP.BEGIN_RENDER_PASS_FULL]: 52,
+  [WASM_OP.SET_RENDER_PIPELINE]: 4,
+  [WASM_OP.SET_RENDER_BIND_GROUP]: 8,
+  [WASM_OP.SET_VERTEX_BUFFER]: 24,
+  [WASM_OP.SET_INDEX_BUFFER]: 24,
+  [WASM_OP.END_RENDER_PASS]: 0,
+  [WASM_OP.BEGIN_COMPUTE]: 0,
+  [WASM_OP.SET_COMPUTE_PIPELINE]: 4,
+  [WASM_OP.SET_COMPUTE_BIND_GROUP]: 8,
+  [WASM_OP.DISPATCH]: 12,
+  [WASM_OP.END_COMPUTE]: 0,
+  [WASM_OP.COPY_BUFFER]: 32,
+  [WASM_OP.SET_VIEWPORT]: 24,
+  [WASM_OP.DRAW_INDIRECT]: 12,
+  [WASM_OP.DRAW_INDEXED_INDIRECT]: 12,
+  [WASM_OP.CREATE_TEXTURE_ARRAY]: 40,
+  [WASM_OP.CREATE_RENDER_PIPELINE_EX]: 68,
+  [WASM_OP.BEGIN_RENDER_PASS_MSAA]: 52,
+  [WASM_OP.WRITE_TEX_MIP]: 28,
+  [WASM_OP.CREATE_RENDER_PIPELINE_MRT]: 56,
+  [WASM_OP.BEGIN_RENDER_PASS_MRT]: 32,
+  [WASM_OP.CREATE_TIMESTAMP_QUERY_SET]: 8,
+  [WASM_OP.WRITE_TIMESTAMP]: 8,
+  [WASM_OP.RESOLVE_TIMESTAMPS]: 24,
+  [WASM_OP.DESTROY_TIMESTAMP_QUERY_SET]: 4,
+  [WASM_OP.SET_TEX_SAMPLER]: 8,
+});
+
+const MAX_LEGACY_STAGE_BYTES = 256 * 1024 * 1024;
+
 const PIPE_FLAG_CULL_BACK = 1;
 const PIPE_FLAG_DEPTH_WRITE = 4;
 const PIPE_FLAG_DEPTH_ONLY = 8;
@@ -182,10 +236,10 @@ function textureBlockSize(format) {
 
 function clampScissorRect(x, y, w, h, maxW, maxH) {
   if (!(maxW > 0 && maxH > 0)) return { x, y, w, h };
-  const cx = Math.min(Math.max(0, x | 0), maxW);
-  const cy = Math.min(Math.max(0, y | 0), maxH);
-  const cw = Math.min(Math.max(0, w | 0), maxW - cx);
-  const ch = Math.min(Math.max(0, h | 0), maxH - cy);
+  const cx = Math.min(x, maxW);
+  const cy = Math.min(y, maxH);
+  const cw = Math.min(w, maxW - cx);
+  const ch = Math.min(h, maxH - cy);
   return { x: cx, y: cy, w: cw, h: ch };
 }
 
@@ -404,8 +458,12 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
   }
 
   function ensureLegacyStage(l2d, minLen) {
+    if (minLen > MAX_LEGACY_STAGE_BYTES) {
+      throw new RangeError(`Bloody WebGPU: legacy staging buffer size ${minLen} exceeds ${MAX_LEGACY_STAGE_BYTES} byte limit`);
+    }
     if (minLen <= l2d.stage.length) return;
-    const next = new Uint8Array(Math.max(minLen * 2, l2d.stage.length * 2));
+    const nextLen = Math.min(MAX_LEGACY_STAGE_BYTES, Math.max(minLen * 2, l2d.stage.length * 2));
+    const next = new Uint8Array(nextLen);
     next.set(l2d.stage.subarray(0, l2d.stageLen), 0);
     l2d.stage = next;
   }
@@ -841,6 +899,11 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
       if (off + plen > end) {
         throw new Error(`Bloody WebGPU: truncated payload for opcode ${op} (need ${plen} bytes)`);
       }
+      const minPlen = WASM_OP_MIN_PAYLOAD[op];
+      if (minPlen !== undefined && plen < minPlen) {
+        throw new Error(`Bloody WebGPU: short payload for opcode ${op} (${plen} < ${minPlen} bytes)`);
+      }
+      const cmdEnd = off + plen;
 
       switch (op) {
         case WASM_OP.CLEAR_PASS: {
@@ -864,9 +927,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           break;
         }
         case WASM_OP.WRITE_BUF: {
-          if (plen < 12) {
-            throw new Error(`Bloody WebGPU: truncated WRITE_BUF payload (${plen} bytes)`);
-          }
           const bufId = dv.getUint32(off, true);
           const bufOffset = dv.getUint32(off + 4, true);
           const dataLen = dv.getUint32(off + 8, true);
@@ -881,14 +941,14 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           } else if (dataLen > 0) {
             const l2d = ensureLegacy2D();
             if (bufOffset === 0) {
-              const alignedLen = (dataLen + 3) & ~3;
+              const alignedLen = Math.ceil(dataLen / 4) * 4;
               ensureLegacyStage(l2d, alignedLen);
               l2d.stage.set(data, 0);
               if (alignedLen > dataLen) l2d.stage.fill(0, dataLen, alignedLen);
               l2d.stageLen = dataLen;
               if (l2d.vbufCursor + alignedLen > l2d.vbufSize) {
                 pendingDestroys.push(l2d.vbuf);
-                l2d.vbufSize = Math.max(alignedLen * 2, l2d.vbufSize * 2, 65536);
+                l2d.vbufSize = Math.min(MAX_LEGACY_STAGE_BYTES, Math.max(alignedLen * 2, l2d.vbufSize * 2, 65536));
                 l2d.vbuf = device.createBuffer({
                   size: l2d.vbufSize,
                   usage: BUF_USAGE_VERTEX | BUF_USAGE_COPY_DST,
@@ -901,8 +961,8 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
               l2d.vbufCursor += alignedLen;
             } else {
               const endOff = bufOffset + dataLen;
-              const alignedStart = bufOffset & ~3;
-              const alignedEnd = (endOff + 3) & ~3;
+              const alignedStart = bufOffset - (bufOffset % 4);
+              const alignedEnd = Math.ceil(endOff / 4) * 4;
               ensureLegacyStage(l2d, alignedEnd);
               if (bufOffset > l2d.stageLen) l2d.stage.fill(0, l2d.stageLen, bufOffset);
               l2d.stage.set(data, bufOffset);
@@ -912,9 +972,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
               }
               const writeEnd = l2d.lastWriteOffset + alignedEnd;
               if (l2d.lastWriteVbuf !== l2d.vbuf || writeEnd > l2d.vbufSize) {
-                const totalAligned = (l2d.stageLen + 3) & ~3;
+                const totalAligned = Math.ceil(l2d.stageLen / 4) * 4;
                 pendingDestroys.push(l2d.vbuf);
-                l2d.vbufSize = Math.max(totalAligned * 2, l2d.vbufSize * 2, 65536);
+                l2d.vbufSize = Math.min(MAX_LEGACY_STAGE_BYTES, Math.max(totalAligned * 2, l2d.vbufSize * 2, 65536));
                 l2d.vbuf = device.createBuffer({
                   size: l2d.vbufSize,
                   usage: BUF_USAGE_VERTEX | BUF_USAGE_COPY_DST,
@@ -1082,8 +1142,13 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const texId = dv.getUint32(off, true);
           const w = dv.getUint32(off + 4, true);
           const h = dv.getUint32(off + 8, true);
-          const rgba = u8.subarray(off + 12, off + plen);
-          if (w === 0 || h === 0 || rgba.byteLength < w * h * 4) break;
+          if (w === 0 || h === 0) break;
+          const needBytes = w * h * 4;
+          const availBytes = plen - 12;
+          if (needBytes > availBytes) {
+            throw new Error(`Bloody WebGPU: WRITE_TEX data (${w}x${h}) exceeds payload (${availBytes})`);
+          }
+          const rgba = u8.subarray(off + 12, off + 12 + needBytes);
           let rec = textures.get(texId);
           if (!rec || w > rec.width || h > rec.height) {
             if (rec) {
@@ -1268,6 +1333,10 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         case WASM_OP.COMPILE_SHADER: {
           const id = dv.getUint32(off, true);
           const codeLen = dv.getUint32(off + 8, true);
+          const maxCodeLen = plen - 12;
+          if (codeLen > maxCodeLen) {
+            throw new Error(`Bloody WebGPU: COMPILE_SHADER codeLen (${codeLen}) exceeds payload (${maxCodeLen})`);
+          }
           const code = textDecoder.decode(u8.subarray(off + 12, off + 12 + codeLen));
           const mod = device.createShaderModule({ code });
           shaders.set(id, mod);
@@ -1295,6 +1364,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           }
 
           let cur = off + 36;
+          if (cur + attrCount * 12 + 8 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE attrCount (${attrCount}) exceeds payload (${plen})`);
+          }
           const attributes = [];
           for (let i = 0; i < attrCount; i++) {
             const shaderLocation = dv.getUint32(cur, true);
@@ -1306,11 +1378,17 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
 
           const vsLen = dv.getUint32(cur, true);
           cur += 4;
+          if (cur + vsLen + 4 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE vsLen (${vsLen}) exceeds payload (${plen})`);
+          }
           const vsEntry = textDecoder.decode(u8.subarray(cur, cur + vsLen));
           cur += vsLen;
 
           const fsLen = dv.getUint32(cur, true);
           cur += 4;
+          if (cur + fsLen > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE fsLen (${fsLen}) exceeds payload (${plen})`);
+          }
           const fsEntry = textDecoder.decode(u8.subarray(cur, cur + fsLen));
 
           const cullBack = (flags & PIPE_FLAG_CULL_BACK) !== 0;
@@ -1357,6 +1435,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           }
 
           const pipe = device.createRenderPipeline(pipeDesc);
+          if (renderPipelines.has(id)) {
+            invalidateBindGroupsForPipeline("r", id);
+          }
           renderPipelines.set(id, pipe);
           renderPipelineDescs.set(id, pipeDesc);
           deleteSwapVariants(id);
@@ -1374,6 +1455,10 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const id = dv.getUint32(off, true);
           const shaderId = dv.getUint32(off + 4, true);
           const entryLen = dv.getUint32(off + 8, true);
+          const maxEntryLen = plen - 12;
+          if (entryLen > maxEntryLen) {
+            throw new Error(`Bloody WebGPU: CREATE_COMPUTE_PIPELINE entryLen (${entryLen}) exceeds payload (${maxEntryLen})`);
+          }
           const entryPoint = textDecoder.decode(u8.subarray(off + 12, off + 12 + entryLen));
           const shader = shaders.get(shaderId);
           if (!shader) {
@@ -1383,6 +1468,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             layout: "auto",
             compute: { module: shader, entryPoint },
           });
+          if (computePipelines.has(id)) {
+            invalidateBindGroupsForPipeline("c", id);
+          }
           computePipelines.set(id, pipe);
           break;
         }
@@ -1395,6 +1483,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         case WASM_OP.CREATE_BIND_GROUP: {
           const id = dv.getUint32(off, true);
           const entryCount = dv.getUint32(off + 4, true);
+          if (entryCount * 28 > plen - 8) {
+            throw new Error(`Bloody WebGPU: CREATE_BIND_GROUP entryCount (${entryCount}) exceeds payload (${plen})`);
+          }
           const entries = [];
           let cur = off + 8;
           for (let i = 0; i < entryCount; i++) {
@@ -1739,6 +1830,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const stride = dv.getUint32(off + 52, true);
           const attrCount = dv.getUint32(off + 56, true);
           let cur = off + 60;
+          if (cur + attrCount * 12 + 8 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_EX attrCount (${attrCount}) exceeds payload (${plen})`);
+          }
           const attrs = [];
           for (let i = 0; i < attrCount; i++) {
             attrs.push({
@@ -1749,8 +1843,14 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             cur += 12;
           }
           const vsLen = dv.getUint32(cur, true); cur += 4;
+          if (cur + vsLen + 4 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_EX vsLen (${vsLen}) exceeds payload (${plen})`);
+          }
           const vsEntry = textDecoder.decode(u8.subarray(cur, cur + vsLen)); cur += vsLen;
           const fsLen = dv.getUint32(cur, true); cur += 4;
+          if (cur + fsLen > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_EX fsLen (${fsLen}) exceeds payload (${plen})`);
+          }
           const fsEntry = textDecoder.decode(u8.subarray(cur, cur + fsLen));
 
           const module = shaders.get(shaderId);
@@ -1869,9 +1969,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           break;
         }
         case WASM_OP.WRITE_TEX_MIP: {
-          if (plen < 28) {
-            throw new Error(`Bloody WebGPU: truncated WRITE_TEX_MIP payload (${plen} bytes)`);
-          }
           const texId = dv.getUint32(off, true);
           const mipLevel = dv.getUint32(off + 4, true);
           const arrayLayer = dv.getUint32(off + 8, true);
@@ -1903,6 +2000,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const shaderId = dv.getUint32(off + 4, true);
           const colorCount = dv.getUint32(off + 8, true);
           let cur = off + 12;
+          if (cur + colorCount * 4 + 36 + 8 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_MRT colorCount (${colorCount}) exceeds payload (${plen})`);
+          }
           const colorFmts = [];
           for (let i = 0; i < colorCount; i++) {
             colorFmts.push(textureFormatFromCode(dv.getUint32(cur, true)));
@@ -1917,6 +2017,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const depthWrite = dv.getUint32(cur, true) !== 0; cur += 4;
           const stride = dv.getUint32(cur, true); cur += 4;
           const attrCount = dv.getUint32(cur, true); cur += 4;
+          if (cur + attrCount * 12 + 8 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_MRT attrCount (${attrCount}) exceeds payload (${plen})`);
+          }
           const attrs = [];
           for (let i = 0; i < attrCount; i++) {
             attrs.push({
@@ -1927,8 +2030,14 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             cur += 12;
           }
           const vsLen = dv.getUint32(cur, true); cur += 4;
+          if (cur + vsLen + 4 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_MRT vsLen (${vsLen}) exceeds payload (${plen})`);
+          }
           const vsEntry = textDecoder.decode(u8.subarray(cur, cur + vsLen)); cur += vsLen;
           const fsLen = dv.getUint32(cur, true); cur += 4;
+          if (cur + fsLen > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_MRT fsLen (${fsLen}) exceeds payload (${plen})`);
+          }
           const fsEntry = textDecoder.decode(u8.subarray(cur, cur + fsLen));
 
           const module = shaders.get(shaderId);
@@ -1966,6 +2075,9 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           const loadOp = loadOpFromCode(dv.getUint32(off + 4, true));
           const storeOp = storeOpFromCode(dv.getUint32(off + 8, true));
           let cur = off + 12;
+          if (cur + count * 20 + 20 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: BEGIN_RENDER_PASS_MRT count (${count}) exceeds payload (${plen})`);
+          }
           const colorAttachments = [];
           activePassWidth = 0;
           activePassHeight = 0;

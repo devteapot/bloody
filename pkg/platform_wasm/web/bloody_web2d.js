@@ -11,6 +11,23 @@ const OP_BEGIN_RT = 11;
 const OP_END_RT = 12;
 const OP_SET_TEX_SAMPLER = 50;
 
+const OP_MIN_PAYLOAD = Object.freeze({
+  [OP_CLEAR]: 16,
+  [OP_WRITE_BUF]: 12,
+  [OP_DRAW]: 16,
+  [OP_DRAW_INDEXED]: 20,
+  [OP_SUBMIT]: 0,
+  [OP_SET_BLEND]: 4,
+  [OP_SET_SCISSOR]: 16,
+  [OP_DEFINE_TEX]: 12,
+  [OP_WRITE_TEX]: 12,
+  [OP_BEGIN_RT]: 28,
+  [OP_END_RT]: 0,
+  [OP_SET_TEX_SAMPLER]: 8,
+});
+
+const MAX_STAGE_BYTES = 256 * 1024 * 1024;
+
 export const SAMPLER_NEAREST_REPEAT = 0;
 export const SAMPLER_LINEAR_REPEAT = 1;
 export const SAMPLER_LINEAR_CLAMP = 2;
@@ -809,11 +826,15 @@ function createWebGL2Backend(canvas, textureMap) {
     },
     writeVertices(bytes, byteLen, bufOffset = 0) {
       if (byteLen <= 0) return;
+      const end = bufOffset + byteLen;
+      if (end > MAX_STAGE_BYTES) {
+        throw new RangeError(`Bloody Web2D: vertex staging buffer size ${end} exceeds ${MAX_STAGE_BYTES} byte limit`);
+      }
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       const src = bytes.subarray(0, byteLen);
       if (bufOffset === 0) {
         if (byteLen > vboCapacity) {
-          vboCapacity = Math.max(byteLen * 2, 512 * 1024);
+          vboCapacity = Math.min(MAX_STAGE_BYTES, Math.max(byteLen * 2, 512 * 1024));
           vboData = new Uint8Array(vboCapacity);
         }
         vboData.set(src, 0);
@@ -822,9 +843,8 @@ function createWebGL2Backend(canvas, textureMap) {
         gl.bufferSubData(gl.ARRAY_BUFFER, 0, src);
         return;
       }
-      const end = bufOffset + byteLen;
       if (end > vboCapacity) {
-        vboCapacity = Math.max(end * 2, vboCapacity * 2, 512 * 1024);
+        vboCapacity = Math.min(MAX_STAGE_BYTES, Math.max(end * 2, vboCapacity * 2, 512 * 1024));
         const next = new Uint8Array(vboCapacity);
         next.set(vboData.subarray(0, vboLen), 0);
         vboData = next;
@@ -1087,8 +1107,12 @@ async function createWebGPUBackend(canvas, textureMap) {
   const retiredVbufs = [];
 
   function ensureStage(minLen) {
+    if (minLen > MAX_STAGE_BYTES) {
+      throw new RangeError(`Bloody Web2D: vertex staging buffer size ${minLen} exceeds ${MAX_STAGE_BYTES} byte limit`);
+    }
     if (minLen <= stage.length) return;
-    const next = new Uint8Array(Math.max(minLen * 2, stage.length * 2));
+    const nextLen = Math.min(MAX_STAGE_BYTES, Math.max(minLen * 2, stage.length * 2));
+    const next = new Uint8Array(nextLen);
     next.set(stage.subarray(0, stageLen), 0);
     stage = next;
   }
@@ -1366,14 +1390,14 @@ async function createWebGPUBackend(canvas, textureMap) {
       if (byteLen <= 0) return;
       const src = bytes.subarray(0, byteLen);
       if (bufOffset === 0) {
-        const alignedLen = (byteLen + 3) & ~3;
+        const alignedLen = Math.ceil(byteLen / 4) * 4;
         ensureStage(alignedLen);
         stage.set(src, 0);
         if (alignedLen > byteLen) stage.fill(0, byteLen, alignedLen);
         stageLen = byteLen;
         if (vbufCursor + alignedLen > vbufCapacity) {
           retiredVbufs.push(vbuf);
-          vbufCapacity = Math.max(alignedLen * 2, vbufCapacity * 2, 512 * 1024);
+          vbufCapacity = Math.min(MAX_STAGE_BYTES, Math.max(alignedLen * 2, vbufCapacity * 2, 512 * 1024));
           vbuf = device.createBuffer({ size: vbufCapacity, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
           vbufCursor = 0;
         }
@@ -1384,8 +1408,8 @@ async function createWebGPUBackend(canvas, textureMap) {
         return;
       }
       const end = bufOffset + byteLen;
-      const alignedStart = bufOffset & ~3;
-      const alignedEnd = (end + 3) & ~3;
+      const alignedStart = bufOffset - (bufOffset % 4);
+      const alignedEnd = Math.ceil(end / 4) * 4;
       ensureStage(alignedEnd);
       if (bufOffset > stageLen) stage.fill(0, stageLen, bufOffset);
       stage.set(src, bufOffset);
@@ -1395,9 +1419,9 @@ async function createWebGPUBackend(canvas, textureMap) {
       }
       const writeEnd = curVbOffset + alignedEnd;
       if (curVbuf !== vbuf || writeEnd > vbufCapacity) {
-        const totalAligned = (stageLen + 3) & ~3;
+        const totalAligned = Math.ceil(stageLen / 4) * 4;
         retiredVbufs.push(vbuf);
-        vbufCapacity = Math.max(totalAligned * 2, vbufCapacity * 2, 512 * 1024);
+        vbufCapacity = Math.min(MAX_STAGE_BYTES, Math.max(totalAligned * 2, vbufCapacity * 2, 512 * 1024));
         vbuf = device.createBuffer({ size: vbufCapacity, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
         device.queue.writeBuffer(vbuf, 0, stage.subarray(0, totalAligned));
         curVbuf = vbuf;
@@ -1497,6 +1521,11 @@ export async function createBloodyWeb2D(canvas, textureMap) {
         const plen = dv.getUint32(off + 4, true);
         off += 8;
         if (off + plen > end) break;
+        const minPlen = OP_MIN_PAYLOAD[op];
+        if (minPlen === undefined || plen < minPlen) {
+          off += plen;
+          continue;
+        }
         switch (op) {
           case OP_BEGIN_RT: {
             const rtId = dv.getUint32(off, true);
@@ -1528,12 +1557,10 @@ export async function createBloodyWeb2D(canvas, textureMap) {
             break;
           }
           case OP_WRITE_BUF: {
-            if (plen >= 12) {
-              const bufOffset = dv.getUint32(off + 4, true);
-              const byteLen = dv.getUint32(off + 8, true);
-              if (byteLen <= plen - 12 && byteLen > 0) {
-                backend.writeVertices(u8.subarray(off + 12, off + 12 + byteLen), byteLen, bufOffset);
-              }
+            const bufOffset = dv.getUint32(off + 4, true);
+            const byteLen = dv.getUint32(off + 8, true);
+            if (byteLen <= plen - 12 && byteLen > 0) {
+              backend.writeVertices(u8.subarray(off + 12, off + 12 + byteLen), byteLen, bufOffset);
             }
             break;
           }
