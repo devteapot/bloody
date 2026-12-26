@@ -1,0 +1,276 @@
+namespace render
+
+priv fn approx_eq_f32(a: f32, b: f32, eps: f32) -> bool {
+	std.f32.abs(a - b) <= eps
+}
+
+test "render overlay: LoadOp.Load preserves target passes and skips empty overlay submission on Gpu.Sim" {
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let rw_base = render.RenderWorld.new()
+	rw_base.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.5f32, half_h: 0.5f32, color: white })
+	let rw_hud = render.RenderWorld.new()
+	rw_hud.push_quad(render.Quad2D { cx: -0.5f32, cy: 0.5f32, half_w: 0.2f32, half_h: 0.1f32, color: red })
+	let rw_empty = render.RenderWorld.new()
+
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 320u32,
+			height: 240u32,
+			format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+		let scratch = render.FrameScratch2D.new()
+
+		// 1. Base clear pass draws 1 run (6 verts) and submits 1 command buffer.
+		let r1 = render.render_2d_to_target_offscreen(mut cache, rt.target(), rw_base, mut scratch, 320u32, 240u32)?
+		assert(r1 == 1u32 && scratch.last_verts == 6u32 && scratch.last_runs == 1u32)
+		let (draws1, submits1) = gpu_api.sim_stats(sim_box)
+		assert(draws1 == 1u64 && submits1 == 1u64)
+
+		// 2. Non-empty offscreen overlay pass draws HUD quad + staged triangle without clearing.
+		cache.push_triangle(render.Triangle2D.solid(-0.1f32, -0.1f32, 0.1f32, -0.1f32, 0.0f32, 0.1f32, red))
+		let r2 = render.render_2d_overlay_to_target_offscreen(mut cache, rt.target(), rw_hud, mut scratch, 320u32, 240u32)?
+		assert(r2 == 2u32 && scratch.last_verts == 9u32 && scratch.last_runs == 2u32)
+		assert(cache.pending_vertex_count() == 0u32)
+		let (draws2, submits2) = gpu_api.sim_stats(sim_box)
+		assert(draws2 == 3u64 && submits2 == 2u64)
+
+		// 3. Zero-quad offscreen overlay (.Load) skips GPU submission cleanly and resets scratch counts.
+		let r3 = render.render_2d_overlay_to_target_offscreen(mut cache, rt.target(), rw_empty, mut scratch, 320u32, 240u32)?
+		assert(r3 == 0u32 && scratch.last_verts == 0u32 && scratch.last_runs == 0u32)
+		let (draws3, submits3) = gpu_api.sim_stats(sim_box)
+		assert(draws3 == 3u64 && submits3 == 2u64)
+
+		// 4. Zero-quad offscreen clear (.Clear) still submits the clear pass.
+		let r4 = render.render_2d_to_target_offscreen(mut cache, rt.target(), rw_empty, mut scratch, 320u32, 240u32)?
+		assert(r4 == 0u32 && scratch.last_verts == 0u32 && scratch.last_runs == 0u32)
+		let (draws4, submits4) = gpu_api.sim_stats(sim_box)
+		assert(draws4 == 3u64 && submits4 == 3u64)
+
+		// 5. Swapchain overlay (.Load): empty skips submit, non-empty submits 1 pass, empty .Clear submits.
+		let sc = gpu_api.Gpu.acquire_swapchain_texture()?
+		defer gpu_api.Gpu.present_swapchain_texture(move sc)
+		let r5 = render.render_2d_overlay_to_target(mut cache, sc.target(), rw_empty, mut scratch)?
+		assert(r5 == 0u32)
+		let (draws5, submits5) = gpu_api.sim_stats(sim_box)
+		assert(draws5 == 3u64 && submits5 == 3u64)
+
+		let r6 = render.render_2d_overlay_to_target(mut cache, sc.target(), rw_hud, mut scratch)?
+		assert(r6 == 1u32 && scratch.last_verts == 6u32 && scratch.last_runs == 1u32)
+		let (draws6, submits6) = gpu_api.sim_stats(sim_box)
+		assert(draws6 == 4u64 && submits6 == 4u64)
+
+		let r7 = render.render_2d_to_target(mut cache, sc.target(), rw_empty, mut scratch)?
+		assert(r7 == 0u32)
+		let (draws7, submits7) = gpu_api.sim_stats(sim_box)
+		assert(draws7 == 4u64 && submits7 == 5u64)
+	}
+}
+
+test "render overlay: Gpu.Wasm records LoadOp.Clear vs LoadOp.Load accurately in unified and legacy streams" {
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let rw_one = render.RenderWorld.new()
+	rw_one.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.25f32, half_h: 0.25f32, color: white })
+	let rw_empty = render.RenderWorld.new()
+
+	// Unified WASM ABI: inspect WASM_OP_BEGIN_RENDER_PASS_FULL load_op codes (0 = Clear, 1 = Load).
+	let ubox = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(ubox)
+	gpu_api.wasm_state_begin_frame(ubox)
+	provide { gpu_api.Gpu.Wasm(ubox) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 128u32,
+			height: 128u32,
+			format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+		let scratch = render.FrameScratch2D.new()
+
+		let _ = render.render_2d_to_target_offscreen(mut cache, rt.target(), rw_one, mut scratch, 128u32, 128u32)?
+		let _ = render.render_2d_overlay_to_target_offscreen(mut cache, rt.target(), rw_one, mut scratch, 128u32, 128u32)?
+		// Empty overlay must emit no render pass at all.
+		let _ = render.render_2d_overlay_to_target_offscreen(mut cache, rt.target(), rw_empty, mut scratch, 128u32, 128u32)?
+		// Empty clear must still emit a Clear pass.
+		let _ = render.render_2d_to_target_offscreen(mut cache, rt.target(), rw_empty, mut scratch, 128u32, 128u32)?
+
+		let sc = gpu_api.Gpu.acquire_swapchain_texture()?
+		defer gpu_api.Gpu.present_swapchain_texture(move sc)
+		let _ = render.render_2d_overlay_to_target(mut cache, sc.target(), rw_one, mut scratch)?
+	}
+	let unified_loads = std.hot.with_box<gpu_api.WasmGpuState, Vec<u32>>(ubox) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let out: Vec<u32> = []
+		let off: u64 = 0u64
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if op == gpu_api.WASM_OP_BEGIN_RENDER_PASS_FULL && plen >= 8u64 {
+				// Payload offset +4 (header +12) is wasm_load_op_code(desc.load).
+				out.push(std.bytes.load_u32_le(bytes, off + 12u64))
+			}
+			off += 8u64 + plen
+		}
+		out
+	}
+	assert(unified_loads == [0u32, 1u32, 0u32, 1u32])
+
+	// Legacy WASM ABI: BEGIN_RT carries load_op at payload offset +28; swapchain .Load omits CLEAR_PASS.
+	let lbox = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(lbox)
+	gpu_api.wasm_state_begin_frame(lbox)
+	provide { gpu_api.Gpu.Wasm(lbox) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 128u32,
+			height: 128u32,
+			format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+		let scratch = render.FrameScratch2D.new()
+
+		let _ = render.render_2d_to_target_offscreen(mut cache, rt.target(), rw_one, mut scratch, 128u32, 128u32)?
+		let _ = render.render_2d_overlay_to_target_offscreen(mut cache, rt.target(), rw_one, mut scratch, 128u32, 128u32)?
+		let sc = gpu_api.Gpu.acquire_swapchain_texture()?
+		defer gpu_api.Gpu.present_swapchain_texture(move sc)
+		let _ = render.render_2d_to_target(mut cache, sc.target(), rw_one, mut scratch)?
+		let _ = render.render_2d_overlay_to_target(mut cache, sc.target(), rw_one, mut scratch)?
+	}
+	let (rt_loads, clear_pass_count) = std.hot.with_box<gpu_api.WasmGpuState, (Vec<u32>, u32)>(lbox) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let loads: Vec<u32> = []
+		let clears: u32 = 0u32
+		let off: u64 = 0u64
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if op == gpu_api.WASM_OP_BEGIN_RT && plen == 32u64 {
+				loads.push(std.bytes.load_u32_le(bytes, off + 36u64))
+			} else if op == gpu_api.WASM_OP_CLEAR_PASS {
+				clears += 1u32
+			}
+			off += 8u64 + plen
+		}
+		(loads, clears)
+	}
+	assert(rt_loads == [0u32, 1u32])
+	assert(clear_pass_count == 1u32)
+}
+
+test "render parallax: ParallaxLayer2D.camera_for scroll factors, zoom modes, and camera attributes" {
+	let base = render.Camera2D.new(100.0f32, -40.0f32, 2.5f32, 0.25f32, 1280.0f32, 720.0f32).with_pixel_snap(true)
+
+	// Scroll 0.0: fixed sky / HUD ignores camera pan, applies offset, preserves viewport/rot/snap.
+	let fixed = render.ParallaxLayer2D {
+		scroll_x: 0.0f32,
+		scroll_y: 0.0f32,
+		offset_x: 12.0f32,
+		offset_y: -8.0f32,
+		scale: 1.0f32,
+		ignore_zoom: true,
+	}
+	let c_fixed = fixed.camera_for(base)
+	assert(c_fixed.cx == 12.0f32 && c_fixed.cy == -8.0f32)
+	assert(c_fixed.zoom == 1.0f32)
+	assert(c_fixed.rot_rad == 0.25f32 && c_fixed.view_w == 1280.0f32 && c_fixed.view_h == 720.0f32 && c_fixed.pixel_snap)
+
+	// Scroll 0.5: mid-ground scrolls at half speed and scales zoom by layer.scale.
+	let mid = render.ParallaxLayer2D {
+		scroll_x: 0.5f32,
+		scroll_y: 0.25f32,
+		offset_x: 5.0f32,
+		offset_y: 10.0f32,
+		scale: 0.8f32,
+		ignore_zoom: false,
+	}
+	let c_mid = mid.camera_for(base)
+	assert(approx_eq_f32(c_mid.cx, 55.0f32, 1.0e-5f32))
+	assert(approx_eq_f32(c_mid.cy, 0.0f32, 1.0e-5f32))
+	assert(approx_eq_f32(c_mid.zoom, 2.0f32, 1.0e-5f32))
+	assert(c_mid.rot_rad == base.rot_rad && c_mid.view_w == base.view_w && c_mid.view_h == base.view_h && c_mid.pixel_snap)
+
+	// Scroll 1.0 with defaults: world space matches base camera identically.
+	let world_layer = render.ParallaxLayer2D.default()
+	let c_world = world_layer.camera_for(base)
+	assert(c_world == base)
+
+	// ignore_zoom = true with custom scale overrides base.zoom without multiplying it.
+	let no_zoom = render.ParallaxLayer2D {
+		scroll_x: 1.0f32,
+		scroll_y: 1.0f32,
+		scale: 1.5f32,
+		ignore_zoom: true,
+	}
+	let c_no_zoom = no_zoom.camera_for(base)
+	assert(c_no_zoom.cx == 100.0f32 && c_no_zoom.cy == -40.0f32 && c_no_zoom.zoom == 1.5f32)
+}
+
+test "render parallax: CanvasLayer2D z_base ordering, follow_viewport camera, and foot_y_z_order sorting" {
+	let base = render.Camera2D.new(200.0f32, 80.0f32, 3.0f32, 0.5f32, 800.0f32, 600.0f32).with_pixel_snap(true)
+
+	// Screen-locked HUD layer (follow_viewport = false) ignores base pan, zoom, and rotation.
+	let hud_layer = render.CanvasLayer2D {
+		order: 2i32,
+		follow_viewport: false,
+		parallax: render.ParallaxLayer2D { offset_x: 10.0f32, offset_y: -4.0f32, scale: 1.25f32, z_base: 5.0f32 },
+	}
+	let c_hud = hud_layer.camera_for(base)
+	assert(c_hud.cx == 10.0f32 && c_hud.cy == -4.0f32 && c_hud.zoom == 1.25f32 && c_hud.rot_rad == 0.0f32)
+	assert(c_hud.view_w == 800.0f32 && c_hud.view_h == 600.0f32 && c_hud.pixel_snap)
+
+	// World-following layer (follow_viewport = true) delegates to parallax.camera_for(base).
+	let bg_layer = render.CanvasLayer2D {
+		order: -1i32,
+		follow_viewport: true,
+		parallax: render.ParallaxLayer2D { scroll_x: 0.5f32, scroll_y: 0.5f32, z_base: -2.0f32 },
+	}
+	let c_bg = bg_layer.camera_for(base)
+	assert(c_bg == bg_layer.parallax.camera_for(base))
+
+	let play_layer = render.CanvasLayer2D.default()
+	assert(bg_layer.z_base() < play_layer.z_base())
+	assert(play_layer.z_base() < hud_layer.z_base())
+	assert(hud_layer.z_base() == 2.0f32 * render.CANVAS_LAYER_Z_STRIDE + 5.0f32)
+
+	// foot_y_z_order: smaller world_y (+Y up) maps to higher z_order so it draws on top.
+	let play_z = play_layer.z_base()
+	let z_back = render.foot_y_z_order(120.0f32, play_z, 1u32)
+	let z_mid_a = render.foot_y_z_order(40.0f32, play_z, 10u32)
+	let z_mid_b = render.foot_y_z_order(40.0f32, play_z, 11u32)
+	let z_front = render.foot_y_z_order(-25.0f32, play_z, 0u32)
+	assert(z_back < z_mid_a)
+	assert(z_mid_a < z_mid_b)
+	assert(z_mid_b < z_front)
+
+	// Y separation beats even maximal tie_id.
+	assert(render.foot_y_z_order(10.0f32, play_z, 4294967295u32) < render.foot_y_z_order(9.0f32, play_z, 0u32))
+
+	// Tie-breaking stays strictly monotonic even on non-zero CanvasLayer2D order.
+	let fg_layer = render.CanvasLayer2D { order: 1i32, follow_viewport: true }
+	let fg_z = fg_layer.z_base()
+	assert(render.foot_y_z_order(0.0f32, fg_z, 1u32) < render.foot_y_z_order(0.0f32, fg_z, 2u32))
+	// Layer separation holds across large Y spans.
+	assert(render.foot_y_z_order(-4000.0f32, play_z, 4294967295u32) < render.foot_y_z_order(4000.0f32, fg_z, 0u32))
+
+	// Integration with render.sort_quads_by_z: quads sort back-to-front by (world_y desc, tie_id asc).
+	let rw = render.RenderWorld.new()
+	rw.push_quad(render.Quad2D { cx: 3.0f32, color: render.Color.rgb(1.0f32, 0.0f32, 0.0f32), z_order: z_front })
+	rw.push_quad(render.Quad2D { cx: 2.0f32, color: render.Color.rgb(0.0f32, 1.0f32, 0.0f32), z_order: z_mid_b })
+	rw.push_quad(render.Quad2D { cx: 0.0f32, color: render.Color.rgb(0.0f32, 0.0f32, 1.0f32), z_order: z_back })
+	rw.push_quad(render.Quad2D { cx: 1.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 0.0f32), z_order: z_mid_a })
+	render.sort_quads_by_z(mut rw.quads_2d)
+	assert(rw.quads_2d[0].cx == 0.0f32)
+	assert(rw.quads_2d[1].cx == 1.0f32)
+	assert(rw.quads_2d[2].cx == 2.0f32)
+	assert(rw.quads_2d[3].cx == 3.0f32)
+}
