@@ -27,6 +27,7 @@ pub extern service AudioShim {
 	fn active_voices(dev: u64) -> u64 = "ban_active_voices"
 	fn total_played(dev: u64) -> u64 = "ban_total_played"
 	fn mix_block(dev: u64, sample_rate: u32, mut out_stereo: [f32]) -> u64 = "ban_mix_block"
+	fn soft_limit(sample: f32) -> f32 = "ban_soft_limit"
 }
 
 pub const audio_native.BUS_SFX: u32 = 0u32
@@ -74,6 +75,10 @@ pub fn audio_native.set_bus_gain(dev: u64, bus: u32, gain: f32) needs { audio_na
 
 pub fn audio_native.total_played(dev: u64) -> u64 needs { audio_native.AudioShim } {
 	audio_native.AudioShim.total_played(dev)
+}
+
+pub fn audio_native.soft_limit_sample(sample: f32) -> f32 needs { audio_native.AudioShim } {
+	audio_native.AudioShim.soft_limit(sample)
 }
 
 pub layer Audio.Native(dev: u64): audio_api.Audio needs { audio_native.AudioShim } {
@@ -832,6 +837,161 @@ test "audio_native supports 5000ms delay echoes, phase-continuous pitch changes,
 			assert(audio_api.Audio.mix_block(48000u32, mut small.items.slice_mut(0u64, 4u64)) == 2u64)
 			for i in 0u64..4u64 {
 				assert(std.f32.is_finite(small[i]) && small[i] == 0.0f32)
+			}
+		}
+	}
+}
+
+test "audio_native voice stealing enforces silent/looping/gain/age priority and admission rejection" {
+	provide { audio_native.AudioShim } {
+		let dev = audio_native.device_init(false)
+		assert(dev != 0u64)
+		defer audio_native.device_shutdown(dev)
+
+		provide { audio_native.Audio.Native(dev) } {
+			let clip_pcm: Vec<f32> = [0.25f32, 0.25f32, 0.25f32, 0.25f32]
+			let cid = audio_api.Audio.upload_clip(clip_pcm.view_of(), 48000u32, 1u16)
+			assert(cid > 0u32)
+
+			// Silent incoming voices (gain <= 0 or NaN) are rejected even with free slots.
+			let nan_f = std.f32.from_bits(0x7FC0_0000u32)
+			assert(audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 }, gain: 0.0f32, duration_sec: 1.0f32,
+			}).id == 0u32)
+			assert(audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 }, gain: -0.5f32, duration_sec: 1.0f32,
+			}).id == 0u32)
+			assert(audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 }, gain: nan_f, duration_sec: 1.0f32,
+			}).id == 0u32)
+			assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+				clip_id: cid, gain: 0.0f32,
+			}) == 0u32)
+			assert(audio_api.Audio.active_voices() == 0u64)
+
+			// Fill all 64 slots with looping voices at gain 0.5.
+			let loops: Vec<u32> = []
+			for _ in 0..64u32 {
+				let v = audio_api.Audio.play(audio_api.PlayDesc {
+					sound: audio_api.SoundId { id: 1u32 },
+					freq_hz: 220.0f32,
+					gain: 0.5f32,
+					duration_sec: 5.0f32,
+					looping: true,
+				})
+				assert(v.id > 0u32)
+				loops.push(v.id)
+			}
+			assert(audio_api.Audio.active_voices() == 64u64)
+
+			// Audible non-looping cannot evict audible looping (even with much higher gain).
+			assert(audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				gain: 2.0f32,
+				duration_sec: 5.0f32,
+				looping: false,
+			}).id == 0u32)
+			assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+				clip_id: cid,
+				gain: 2.0f32,
+				looping: false,
+			}) == 0u32)
+			assert(audio_api.Audio.drain_ended_voices().is_empty())
+
+			// Quieter looping cannot evict louder looping.
+			assert(audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				gain: 0.2f32,
+				duration_sec: 5.0f32,
+				looping: true,
+			}).id == 0u32)
+			assert(audio_api.Audio.drain_ended_voices().is_empty())
+
+			// Equal-gain looping evicts the oldest looping voice (lowest id = loops[0]).
+			let loop_eq = audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				gain: 0.5f32,
+				duration_sec: 5.0f32,
+				looping: true,
+			})
+			assert(loop_eq.id > 0u32 && !audio_api.Audio.voice_is_playing(loops[0]))
+			assert(audio_api.Audio.drain_ended_voices() == [loops[0]])
+
+			// A muted (silent) active looping voice is stolen before any audible voice, even by a quiet non-looping voice.
+			audio_api.Audio.set_voice_params(loops[10], 0.0f32, 0.0f32, 1.0f32)
+			let quiet_oneshot = audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				gain: 0.02f32,
+				duration_sec: 5.0f32,
+				looping: false,
+			})
+			assert(quiet_oneshot.id > 0u32 && !audio_api.Audio.voice_is_playing(loops[10]))
+			assert(audio_api.Audio.drain_ended_voices() == [loops[10]])
+
+			// Now 63 voices are looping (0.5) and 1 is non-looping (quiet_oneshot at 0.02, boost it to 1.0).
+			audio_api.Audio.set_voice_params(quiet_oneshot.id, 1.0f32, 0.0f32, 1.0f32)
+			// A quieter non-looping voice cannot evict the louder non-looping voice.
+			assert(audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				gain: 0.5f32,
+				duration_sec: 5.0f32,
+				looping: false,
+			}).id == 0u32)
+			// A looping voice (even quiet at 0.05) evicts the non-looping voice.
+			let loop_steals_oneshot = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+				clip_id: cid,
+				gain: 0.05f32,
+				looping: true,
+			})
+			assert(loop_steals_oneshot > 0u32 && !audio_api.Audio.voice_is_playing(quiet_oneshot.id))
+			assert(audio_api.Audio.drain_ended_voices() == [quiet_oneshot.id])
+		}
+	}
+}
+
+test "audio_native output soft-limiter is linear below 0.85, smoothly bounded, and sanitizes non-finite samples" {
+	provide { audio_native.AudioShim } {
+		// Exact unity gain for |x| <= 0.85.
+		for x in [0.0f32, 0.25f32, -0.5f32, 0.85f32, -0.85f32] {
+			assert(audio_native.soft_limit_sample(x) == x)
+		}
+
+		// Smooth monotonic saturation above 0.85, strictly bounded in [-1, 1] and odd-symmetric.
+		let y90 = audio_native.soft_limit_sample(0.90f32)
+		let y100 = audio_native.soft_limit_sample(1.00f32)
+		let y200 = audio_native.soft_limit_sample(2.00f32)
+		let y1000 = audio_native.soft_limit_sample(10.00f32)
+		assert(y90 > 0.85f32 && y90 < 0.90f32)
+		assert(y100 > y90 && y100 < 0.99f32)
+		assert(y200 > y100 && y200 <= 1.0f32)
+		assert(y1000 >= y200 && y1000 <= 1.0f32)
+		assert(std.f32.abs(audio_native.soft_limit_sample(-1.00f32) + y100) < 0.0001f32)
+		assert(audio_native.soft_limit_sample(-10.00f32) >= -1.0f32 && audio_native.soft_limit_sample(-10.00f32) < -0.99f32)
+
+		// Non-finite samples sanitize to 0.0.
+		let nan_f = std.f32.from_bits(0x7FC0_0000u32)
+		let inf_f = std.f32.from_bits(0x7F80_0000u32)
+		let ninf_f = std.f32.from_bits(0xFF80_0000u32)
+		assert(audio_native.soft_limit_sample(nan_f) == 0.0f32)
+		assert(audio_native.soft_limit_sample(inf_f) == 0.0f32)
+		assert(audio_native.soft_limit_sample(ninf_f) == 0.0f32)
+
+		// Multi-voice hot mix stays finite and within [-1.0, 1.0] after output limiting.
+		let dev = audio_native.device_init(false)
+		assert(dev != 0u64)
+		defer audio_native.device_shutdown(dev)
+		provide { audio_native.Audio.Native(dev) } {
+			let dc: Vec<f32> = [0.8f32, 0.8f32, 0.8f32, 0.8f32]
+			let cid = audio_api.Audio.upload_clip(dc.view_of(), 48000u32, 1u16)
+			for _ in 0..8u32 {
+				let _ = audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, gain: 1.0f32 })
+			}
+			let pcm: Vec<f32> = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+			assert(audio_api.Audio.mix_block(48000u32, mut pcm.items.slice_mut(0u64, 4u64)) == 2u64)
+			assert(pcm[0] > 6.0f32)
+			for i in 0u64..4u64 {
+				let limited = audio_native.soft_limit_sample(pcm[i])
+				assert(limited.is_finite() && limited >= -1.0f32 && limited <= 1.0f32 && limited > 0.99f32)
 			}
 		}
 	}

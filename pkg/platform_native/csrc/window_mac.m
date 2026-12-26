@@ -249,12 +249,17 @@ static void hidClearBit(uint64_t words[4], uint8_t hid) {
     words[hid >> 6] &= ~(1ull << (hid & 63u));
 }
 
+static int hidIsSet(const uint64_t words[4], uint8_t hid) {
+    if (hid == 0) return 0;
+    return (words[hid >> 6] & (1ull << (hid & 63u))) != 0ull;
+}
+
 @interface BpnWindow : NSWindow {
 @public
     uint64_t windowId;
-    uint32_t width, height, buttons, clicks, pendingClicks;
-    uint64_t keys, pressed, pendingPressed;
-    uint64_t hidKeys[4], hidPressed[4], pendingHidPressed[4];
+    uint32_t width, height, buttons, clicks, pendingClicks, mouseReleased, pendingMouseReleased;
+    uint64_t keys, pressed, pendingPressed, released, pendingReleased;
+    uint64_t hidKeys[4], hidPressed[4], pendingHidPressed[4], hidReleased[4], pendingHidReleased[4];
     float mouseX, mouseY, dx, dy, scroll, scrollX, scaleFactor;
     float pendingDx, pendingDy, pendingScroll, pendingScrollX;
     float pinchDelta, rotateDelta, pendingPinchDelta, pendingRotateDelta;
@@ -525,10 +530,11 @@ static NSString *bpnExtractString(id stringObj) {
 - (void)resignKeyWindow {
     focused = NO;
     [self grab:NO];
-    keys = pressed = pendingPressed = buttons = clicks = pendingClicks = 0;
+    pendingReleased |= keys;
+    for (int i = 0; i < 4; i++) pendingHidReleased[i] |= hidKeys[i];
+    pendingMouseReleased |= buttons;
+    keys = buttons = 0;
     memset(hidKeys, 0, sizeof(hidKeys));
-    memset(hidPressed, 0, sizeof(hidPressed));
-    memset(pendingHidPressed, 0, sizeof(pendingHidPressed));
     [super resignKeyWindow];
 }
 - (void)dealloc {
@@ -661,10 +667,16 @@ static NSString *bpnExtractString(id stringObj) {
 - (void)commitPendingFrame {
     pressed = pendingPressed;
     pendingPressed = 0;
+    released = pendingReleased;
+    pendingReleased = 0;
     memcpy(hidPressed, pendingHidPressed, sizeof(hidPressed));
     memset(pendingHidPressed, 0, sizeof(pendingHidPressed));
+    memcpy(hidReleased, pendingHidReleased, sizeof(hidReleased));
+    memset(pendingHidReleased, 0, sizeof(pendingHidReleased));
     clicks = pendingClicks;
     pendingClicks = 0;
+    mouseReleased = pendingMouseReleased;
+    pendingMouseReleased = 0;
     dx = pendingDx;
     dy = pendingDy;
     scroll = pendingScroll;
@@ -725,11 +737,12 @@ static NSString *bpnExtractString(id stringObj) {
                 }
                 break;
             }
-            keys |= keyMask(event.keyCode);
-            pendingPressed |= keyMask(event.keyCode);
+            uint64_t kbit = keyMask(event.keyCode);
+            if (kbit && (keys & kbit) == 0ull) pendingPressed |= kbit;
+            keys |= kbit;
             uint8_t hid = macKeyToHid(event.keyCode);
+            if (hid && !hidIsSet(hidKeys, hid)) hidSetBit(pendingHidPressed, hid);
             hidSetBit(hidKeys, hid);
-            hidSetBit(pendingHidPressed, hid);
             if (!(event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand))) {
                 if ([self.contentView isKindOfClass:[BpnMetalView class]]) {
                     [(BpnMetalView *)self.contentView interpretKeyEvents:@[event]];
@@ -738,46 +751,67 @@ static NSString *bpnExtractString(id stringObj) {
             return;
         }
         case NSEventTypeKeyUp: {
-            keys &= ~keyMask(event.keyCode);
-            hidClearBit(hidKeys, macKeyToHid(event.keyCode));
+            uint64_t kbit = keyMask(event.keyCode);
+            if (kbit && (keys & kbit) != 0ull) pendingReleased |= kbit;
+            keys &= ~kbit;
+            uint8_t hid = macKeyToHid(event.keyCode);
+            if (hid && hidIsSet(hidKeys, hid)) hidSetBit(pendingHidReleased, hid);
+            hidClearBit(hidKeys, hid);
             return;
         }
         case NSEventTypeFlagsChanged: {
             NSEventModifierFlags flags = event.modifierFlags;
             if (flags & NSEventModifierFlagShift) {
+                if ((keys & (1ull << 20)) == 0ull) pendingPressed |= 1ull << 20;
                 keys |= 1ull << 20;
+                if (!hidIsSet(hidKeys, 225)) hidSetBit(pendingHidPressed, 225);
                 hidSetBit(hidKeys, 225);
-                hidSetBit(pendingHidPressed, 225);
             } else {
+                if ((keys & (1ull << 20)) != 0ull) pendingReleased |= 1ull << 20;
                 keys &= ~(1ull << 20);
+                if (hidIsSet(hidKeys, 225)) hidSetBit(pendingHidReleased, 225);
+                if (hidIsSet(hidKeys, 229)) hidSetBit(pendingHidReleased, 229);
                 hidClearBit(hidKeys, 225);
                 hidClearBit(hidKeys, 229);
             }
             if (flags & NSEventModifierFlagControl) {
+                if ((keys & (1ull << 21)) == 0ull) pendingPressed |= 1ull << 21;
                 keys |= 1ull << 21;
+                if (!hidIsSet(hidKeys, 224)) hidSetBit(pendingHidPressed, 224);
                 hidSetBit(hidKeys, 224);
-                hidSetBit(pendingHidPressed, 224);
             } else {
+                if ((keys & (1ull << 21)) != 0ull) pendingReleased |= 1ull << 21;
                 keys &= ~(1ull << 21);
+                if (hidIsSet(hidKeys, 224)) hidSetBit(pendingHidReleased, 224);
+                if (hidIsSet(hidKeys, 228)) hidSetBit(pendingHidReleased, 228);
                 hidClearBit(hidKeys, 224);
                 hidClearBit(hidKeys, 228);
             }
             if (flags & NSEventModifierFlagOption) {
+                if (!hidIsSet(hidKeys, 226)) hidSetBit(pendingHidPressed, 226);
                 hidSetBit(hidKeys, 226);
-                hidSetBit(pendingHidPressed, 226);
             } else {
+                if (hidIsSet(hidKeys, 226)) hidSetBit(pendingHidReleased, 226);
+                if (hidIsSet(hidKeys, 230)) hidSetBit(pendingHidReleased, 230);
                 hidClearBit(hidKeys, 226);
                 hidClearBit(hidKeys, 230);
             }
             if (flags & NSEventModifierFlagCommand) {
+                if (!hidIsSet(hidKeys, 227)) hidSetBit(pendingHidPressed, 227);
                 hidSetBit(hidKeys, 227);
-                hidSetBit(pendingHidPressed, 227);
             } else {
+                if (hidIsSet(hidKeys, 227)) hidSetBit(pendingHidReleased, 227);
+                if (hidIsSet(hidKeys, 231)) hidSetBit(pendingHidReleased, 231);
                 hidClearBit(hidKeys, 227);
                 hidClearBit(hidKeys, 231);
             }
-            if (flags & NSEventModifierFlagCapsLock) hidSetBit(hidKeys, 57);
-            else hidClearBit(hidKeys, 57);
+            if (flags & NSEventModifierFlagCapsLock) {
+                if (!hidIsSet(hidKeys, 57)) hidSetBit(pendingHidPressed, 57);
+                hidSetBit(hidKeys, 57);
+            } else {
+                if (hidIsSet(hidKeys, 57)) hidSetBit(pendingHidReleased, 57);
+                hidClearBit(hidKeys, 57);
+            }
             break;
         }
         case NSEventTypeScrollWheel:
@@ -796,13 +830,19 @@ static NSString *bpnExtractString(id stringObj) {
         case NSEventTypeOtherMouseDragged: {
             NSView *view = self.contentView;
             NSPoint p = [view convertPoint:event.locationInWindow fromView:nil];
-            if (event.type == NSEventTypeLeftMouseUp) buttons &= ~1u;
-            if (event.type == NSEventTypeRightMouseUp) buttons &= ~2u;
+            if (event.type == NSEventTypeLeftMouseUp) {
+                if (buttons & 1u) pendingMouseReleased |= 1u;
+                buttons &= ~1u;
+            }
+            if (event.type == NSEventTypeRightMouseUp) {
+                if (buttons & 2u) pendingMouseReleased |= 2u;
+                buttons &= ~2u;
+            }
             if (event.type == NSEventTypeOtherMouseUp) {
                 NSInteger bn = event.buttonNumber;
-                if (bn == 2) buttons &= ~4u;
-                else if (bn == 3) buttons &= ~8u;
-                else if (bn == 4) buttons &= ~16u;
+                if (bn == 2) { if (buttons & 4u) pendingMouseReleased |= 4u; buttons &= ~4u; }
+                else if (bn == 3) { if (buttons & 8u) pendingMouseReleased |= 8u; buttons &= ~8u; }
+                else if (bn == 4) { if (buttons & 16u) pendingMouseReleased |= 16u; buttons &= ~16u; }
             }
             if (!grabbed && !NSPointInRect(p, view.bounds)) break;
             if (event.type == NSEventTypeMouseMoved || event.type == NSEventTypeLeftMouseDragged ||
@@ -810,17 +850,25 @@ static NSString *bpnExtractString(id stringObj) {
                 pendingDx += (float)event.deltaX;
                 pendingDy += (float)event.deltaY;
             }
-            if (event.type == NSEventTypeLeftMouseDown) { buttons |= 1u; pendingClicks |= 1u; }
-            if (event.type == NSEventTypeRightMouseDown) { buttons |= 2u; pendingClicks |= 2u; }
+            if (event.type == NSEventTypeLeftMouseDown) {
+                if ((buttons & 1u) == 0u) pendingClicks |= 1u;
+                buttons |= 1u;
+            }
+            if (event.type == NSEventTypeRightMouseDown) {
+                if ((buttons & 2u) == 0u) pendingClicks |= 2u;
+                buttons |= 2u;
+            }
             if (event.type == NSEventTypeOtherMouseDown) {
                 NSInteger bn = event.buttonNumber;
-                if (bn == 2) { buttons |= 4u; pendingClicks |= 4u; }
-                else if (bn == 3) { buttons |= 8u; pendingClicks |= 8u; }
-                else if (bn == 4) { buttons |= 16u; pendingClicks |= 16u; }
+                if (bn == 2) { if ((buttons & 4u) == 0u) pendingClicks |= 4u; buttons |= 4u; }
+                else if (bn == 3) { if ((buttons & 8u) == 0u) pendingClicks |= 8u; buttons |= 8u; }
+                else if (bn == 4) { if ((buttons & 16u) == 0u) pendingClicks |= 16u; buttons |= 16u; }
             }
-            if (view.bounds.size.width > 0 && view.bounds.size.height > 0) {
-                mouseX = (float)(2.0 * p.x / view.bounds.size.width - 1.0);
-                mouseY = (float)(2.0 * p.y / view.bounds.size.height - 1.0);
+            NSSize bsize = [view convertSizeToBacking:view.bounds.size];
+            NSPoint bp = [view convertPointToBacking:p];
+            if (bsize.width > 0 && bsize.height > 0) {
+                mouseX = (float)bp.x;
+                mouseY = (float)(bsize.height - bp.y);
             }
             break;
         }
@@ -992,10 +1040,32 @@ uint64_t bpn_window_keys_mask(uint64_t h) {
     return win ? win->keys | win->pressed : 0;
 }
 
+uint64_t bpn_window_keys_pressed_mask(uint64_t h) {
+    BpnWindow *win = (BpnWindow *)h;
+    return win ? win->pressed : 0;
+}
+
+uint64_t bpn_window_keys_released_mask(uint64_t h) {
+    BpnWindow *win = (BpnWindow *)h;
+    return win ? win->released : 0;
+}
+
 uint64_t bpn_window_hid_word(uint64_t h, uint32_t word_idx) {
     BpnWindow *win = (BpnWindow *)h;
     if (!win || word_idx >= 4u) return 0;
     return win->hidKeys[word_idx] | win->hidPressed[word_idx];
+}
+
+uint64_t bpn_window_hid_pressed_word(uint64_t h, uint32_t word_idx) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win || word_idx >= 4u) return 0;
+    return win->hidPressed[word_idx];
+}
+
+uint64_t bpn_window_hid_released_word(uint64_t h, uint32_t word_idx) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win || word_idx >= 4u) return 0;
+    return win->hidReleased[word_idx];
 }
 
 uint32_t bpn_window_text_len(uint64_t h) {
@@ -1109,6 +1179,14 @@ float bpn_window_mouse_y(uint64_t h) { return h ? ((BpnWindow *)h)->mouseY : 0; 
 uint32_t bpn_window_mouse_buttons(uint64_t h) {
     BpnWindow *win = (BpnWindow *)h;
     return win ? win->buttons | win->clicks : 0;
+}
+uint32_t bpn_window_mouse_pressed(uint64_t h) {
+    BpnWindow *win = (BpnWindow *)h;
+    return win ? win->clicks : 0;
+}
+uint32_t bpn_window_mouse_released(uint64_t h) {
+    BpnWindow *win = (BpnWindow *)h;
+    return win ? win->mouseReleased : 0;
 }
 
 static uint8_t *g_mac_clip_buf = NULL;
