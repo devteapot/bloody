@@ -1,0 +1,148 @@
+namespace agent_native
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+priv struct DiagCounter {
+	pub count: i32
+	pub edge_hits: i32
+}
+
+@derive(ecs.World)
+priv struct DiagWorld {
+	pub entities: ecs.Entities
+	pub counters: ecs.Dense<DiagCounter>
+}
+
+@derive(Copy)
+priv struct DiagPlugin {}
+
+impl plugin.Plugin for DiagPlugin {
+	fn meta(_p: DiagPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "diag.counter", name: "Diag Counter" }
+	}
+	fn init(mut _p: DiagPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut _p: DiagPlugin, mut ctx: plugin.PluginCtx) {
+		let ents = ctx.world_entities()
+		if !ents.is_empty() {
+			if ctx.world_get<DiagCounter>("counters", ents[0]) is .Some(c) {
+				let step_val = if ctx.input.axis_y > 0.5f32 { 2i32 } else { 1i32 }
+				let edge_add = if ctx.input.pointer_pressed != 0u8 { 1i32 } else { 0i32 }
+				ctx.world_set("counters", ents[0], DiagCounter { count: c.count + step_val, edge_hits: c.edge_hits + edge_add })
+			}
+		}
+	}
+	fn update(mut _p: DiagPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: DiagPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: DiagPlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(_p: DiagPlugin, _q: agent.StudioQuery) -> Option<agent.StudioContribution> { .None }
+	fn on_studio_event(mut _p: DiagPlugin, _ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool { false }
+	fn shutdown(mut _p: DiagPlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct DiagApp {
+	@plugin.App(kind: "world")
+	pub world: DiagWorld
+
+	@plugin.App(order: "1")
+	pub diag: DiagPlugin
+}
+
+test "viewport_frame and events.next reject invalid JSON and unknown fields with byte offset" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "DiagStrict")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = DiagWorld { entities: ecs.Entities.new(), counters: ecs.Dense.new<DiagCounter>() }
+		let tick: u64 = 0u64
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let reqs: Vec<str> = [
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.viewport_frame", params_json: "not json" }),
+			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.viewport_frame", params_json: "{\"since_sq\":1}" }),
+			std.json.encode(agent.RpcRequest { id: 3u64, method: "events.next", params_json: "not json" }),
+			std.json.encode(agent.RpcRequest { id: 4u64, method: "events.next", params_json: "{\"keys\":[\"entities\"],\"sincee\":1}" }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv.poll_once(mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 4u64 && pend == 0u64 { break }
+		}
+		assert(srv.requests_served == 4u64)
+
+		let rx = std.bytes.Bytes.with_capacity(1024u64)
+		for expected_id in 1u64..=4u64 {
+			let r = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+			assert(!r.ok && r.id == expected_id && r.error == "bad_params")
+			let det = std.json.decode<agent.JsonBadDetails>(r.result_json)?
+			assert(!det.expected.is_empty())
+			if expected_id == 2u64 || expected_id == 4u64 {
+				assert(det.at > 0u64)
+			}
+		}
+	}
+}
+
+test "poll_app_with executes sim.step until pre-tick match, mid-run early exit, unmet cap, and held sim.input edges" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "DiagUntil")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = DiagWorld { entities: ecs.Entities.new(), counters: ecs.Dense.new<DiagCounter>() }
+		let e0 = w.entities.spawn()
+		w.counters.insert(e0, DiagCounter { count: 0i32, edge_hits: 0i32 }, 0u64)
+		let app = DiagApp { world: w, diag: DiagPlugin {} }
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let e_js = std.json.encode(e0)
+		// 1. Pre-tick already-satisfied predicate runs 0 ticks.
+		let r_pre = std.json.encode(agent.RpcRequest {
+			id: 1u64,
+			method: "sim.step",
+			params_json: "{\"ticks\":10,\"until\":{\"table\":\"counters\",\"entity\":${e_js},\"field\":\"count\",\"op\":\"==\",\"value\":0}}",
+		})
+		// 2. Queue held input (axis_y=1.0 -> +2/tick, pointer_pressed=1 -> +1 edge on tick 1 only) for 2 ticks.
+		let r_inp = std.json.encode(agent.RpcRequest {
+			id: 2u64,
+			method: "sim.input",
+			params_json: "{\"frame\":{\"axis_y\":1.0,\"pointer_pressed\":1},\"hold_ticks\":2}",
+		})
+		// 3. Step up to 10 ticks until count >= 5: tick1=+2(2), tick2=+2(4), tick3(expired)=+1(5) -> stops at 3 ticks!
+		let r_mid = std.json.encode(agent.RpcRequest {
+			id: 3u64,
+			method: "sim.step",
+			params_json: "{\"ticks\":10,\"until\":{\"table\":\"counters\",\"entity\":${e_js},\"field\":\"count\",\"op\":\">=\",\"value\":5}}",
+		})
+		// 4. Step up to 2 ticks until count >= 100 -> unmet after 2 ticks (count=7).
+		let r_unmet = std.json.encode(agent.RpcRequest {
+			id: 4u64,
+			method: "sim.step",
+			params_json: "{\"ticks\":2,\"until\":{\"table\":\"counters\",\"entity\":${e_js},\"field\":\"count\",\"op\":\">=\",\"value\":100}}",
+		})
+
+		std.sys.Net.send(cli.fd, "${r_pre}\n${r_inp}\n${r_mid}\n${r_unmet}\n")?
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 4u64 && pend == 0u64 { break }
+		}
+		assert(srv.requests_served == 4u64)
+
+		let rx = std.bytes.Bytes.with_capacity(2048u64)
+		let resp1 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let resp2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let resp3 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let resp4 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+
+		assert(resp1.ok && std.json.decode<agent.StepResult>(resp1.result_json)? == agent.StepResult { ticks_run: 0u64, matched: true })
+		assert(resp2.ok && resp2.result_json == "{\"queued_tick\":1,\"hold_ticks\":2}")
+		assert(resp3.ok && std.json.decode<agent.StepResult>(resp3.result_json)? == agent.StepResult { ticks_run: 3u64, matched: true })
+		assert(resp4.ok && std.json.decode<agent.StepResult>(resp4.result_json)? == agent.StepResult { ticks_run: 2u64, matched: false })
+		assert(lp.clock.tick == 5u64)
+		// edge_hits == 1 proves pointer_pressed fired on tick 1 only and NOT on held tick 2.
+		assert(app.world.counters.get_cloned(e0) == .Some(DiagCounter { count: 7i32, edge_hits: 1i32 }))
+	}
+}

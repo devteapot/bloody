@@ -1,0 +1,257 @@
+namespace agent
+
+@derive(bloody_core.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct PredUnit {
+	pub hp: i32
+	pub speed: f32
+	pub alive: bool
+	pub name: str
+	pub note: Option<str> = .None
+}
+
+@derive(Copy, bloody_core.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct PredMarker {
+	pub team: u8
+}
+
+@derive(ecs.World)
+priv struct PredWorld {
+	pub entities: ecs.Entities
+	pub units: ecs.Sparse<PredUnit>
+	pub markers: ecs.Sparse<PredMarker>
+}
+
+test "strict JSON decoding rejects unknown fields with byte offset and typo hints suggest nearest matches" {
+	let w = PredWorld {
+		entities: ecs.Entities.new(),
+		units: ecs.Sparse.new<PredUnit>(),
+		markers: ecs.Sparse.new<PredMarker>(),
+	}
+	let e = w.entities.spawn()
+	w.units.insert(e, PredUnit { hp: 50i32, speed: 3.5f32, alive: true, name: "hero", note: .None }, 1u64)
+
+	// Unknown field in sim.step params returns bad_params with byte offset.
+	let step_bad = agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 1u64, method: "sim.step", params_json: "{\"tikcs\":5}" }),
+		1u64,
+	)
+	let step_resp = std.json.decode<agent.RpcResponse>(step_bad.response_json)?
+	assert(!step_resp.ok && step_resp.error == "bad_params")
+	let det = std.json.decode<agent.JsonBadDetails>(step_resp.result_json)?
+	assert(det.at > 0u64 && !det.expected.is_empty())
+
+	// Unknown field on RpcRequest itself fails with invalid_rpc_json and byte offset.
+	let req_bad = agent.dispatch_rpc(mut w, "{\"id\":2,\"method\":\"world.schema\",\"extra_key\":1}", 1u64)
+	let req_resp = std.json.decode<agent.RpcResponse>(req_bad.response_json)?
+	assert(!req_resp.ok && req_resp.error == "invalid_rpc_json")
+	let req_det = std.json.decode<agent.JsonBadDetails>(req_resp.result_json)?
+	assert(req_det.at > 0u64)
+
+	// Typo hints on unknown_table, unknown_method, and unknown predicate field.
+	let get_bad = agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest {
+			id: 3u64,
+			method: "world.get_by_name",
+			params_json: std.json.encode(agent.GetByNameParams { table_name: "unts", entity: e }),
+		}),
+		1u64,
+	)
+	let get_resp = std.json.decode<agent.RpcResponse>(get_bad.response_json)?
+	assert(!get_resp.ok && get_resp.error == "unknown_table")
+	assert(std.json.decode<agent.HintDetail>(get_resp.result_json)? == agent.HintDetail { hint: "units" })
+
+	let meth_bad = agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 4u64, method: "world.entites" }),
+		1u64,
+	)
+	let meth_resp = std.json.decode<agent.RpcResponse>(meth_bad.response_json)?
+	assert(!meth_resp.ok && meth_resp.error == "unknown_method:world.entites")
+	assert(std.json.decode<agent.HintDetail>(meth_resp.result_json)? == agent.HintDetail { hint: "world.entities" })
+
+	let field_bad = agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest {
+			id: 5u64,
+			method: "world.expect",
+			params_json: "{\"table\":\"units\",\"entity\":${std.json.encode(e)},\"field\":\"sped\",\"op\":\">\",\"value\":1.0}",
+		}),
+		1u64,
+	)
+	let field_resp = std.json.decode<agent.RpcResponse>(field_bad.response_json)?
+	assert(!field_resp.ok && field_resp.error == "bad_params")
+	assert(std.json.decode<agent.HintDetail>(field_resp.result_json)? == agent.HintDetail { hint: "speed" })
+
+	// Deterministic lexicographic tie-break when two candidates have equal edit distance.
+	assert(agent.nearest_match("cat", ["bat", "hat", "rat"]) == .Some("bat"))
+	assert(agent.nearest_match("zzz", ["alpha", "beta"]).is_none())
+}
+
+test "world.expect evaluates exists, scalar comparisons, missing rows, and rejects schema or type errors" {
+	let w = PredWorld {
+		entities: ecs.Entities.new(),
+		units: ecs.Sparse.new<PredUnit>(),
+		markers: ecs.Sparse.new<PredMarker>(),
+	}
+	let e1 = w.entities.spawn()
+	let e2 = w.entities.spawn()
+	w.units.insert(e1, PredUnit { hp: 50i32, speed: 3.5f32, alive: true, name: "beta", note: .None }, 1u64)
+
+	// Exists mode: true/false on present and absent rows.
+	let ex_true = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 1u64, method: "world.expect", params_json: "{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"exists\":true}" }),
+		1u64,
+	).response_json)?
+	assert(ex_true.ok && std.json.decode<agent.ExpectResult>(ex_true.result_json)? == agent.ExpectResult { matched: true, actual: .Some(std.json.Value.Bool { value: true }) })
+
+	let ex_absent = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 2u64, method: "world.expect", params_json: "{\"table\":\"units\",\"entity\":${std.json.encode(e2)},\"exists\":false}" }),
+		1u64,
+	).response_json)?
+	assert(ex_absent.ok && std.json.decode<agent.ExpectResult>(ex_absent.result_json)? == agent.ExpectResult { matched: true, actual: .Some(std.json.Value.Bool { value: false }) })
+
+	// Numeric, bool, string, and null comparisons.
+	for (params, want_match) in [
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"hp\",\"op\":\">=\",\"value\":50}", true),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"hp\",\"op\":\">\",\"value\":50}", false),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"speed\",\"op\":\"<\",\"value\":4.0}", true),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"alive\",\"op\":\"==\",\"value\":true}", true),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"alive\",\"op\":\"!=\",\"value\":true}", false),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"name\",\"op\":\"==\",\"value\":\"beta\"}", true),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"name\",\"op\":\">\",\"value\":\"alpha\"}", true),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"note\",\"op\":\"==\",\"value\":null}", true),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e2)},\"field\":\"hp\",\"op\":\"==\",\"value\":50}", false),
+	] {
+		let r = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+			mut w,
+			std.json.encode(agent.RpcRequest { id: 10u64, method: "world.expect", params_json: params.clone() }),
+			1u64,
+		).response_json)?
+		assert(r.ok)
+		let er = std.json.decode<agent.ExpectResult>(r.result_json)?
+		assert(er.matched == want_match)
+	}
+
+	// Schema, operator, and type errors return ok: false.
+	for (params, want_err) in [
+		("{\"table\":\"missing_tbl\",\"entity\":${std.json.encode(e1)},\"exists\":true}", "unknown_table"),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"exists\":true,\"field\":\"hp\"}", "bad_params"),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"alive\",\"op\":\"<\",\"value\":true}", "bad_params"),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"hp\",\"op\":\"==\",\"value\":\"50\"}", "bad_params"),
+		("{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"hp\",\"op\":\"~=\",\"value\":50}", "bad_params"),
+	] {
+		let r = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+			mut w,
+			std.json.encode(agent.RpcRequest { id: 20u64, method: "world.expect", params_json: params.clone() }),
+			1u64,
+		).response_json)?
+		assert(!r.ok && r.error == want_err)
+	}
+
+	// sim.step with already-satisfied until short-circuits to 0 ticks with no control action.
+	let pre = agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest {
+			id: 30u64,
+			method: "sim.step",
+			params_json: "{\"ticks\":10,\"until\":{\"table\":\"units\",\"entity\":${std.json.encode(e1)},\"field\":\"hp\",\"op\":\"==\",\"value\":50}}",
+		}),
+		1u64,
+	)
+	let pre_resp = std.json.decode<agent.RpcResponse>(pre.response_json)?
+	assert(pre_resp.ok && pre.control.is_none())
+	assert(std.json.decode<agent.StepResult>(pre_resp.result_json)? == agent.StepResult { ticks_run: 0u64, matched: true })
+}
+
+test "world.entities filters by has tables, applies limit, and reports pre-limit total_count" {
+	let w = PredWorld {
+		entities: ecs.Entities.new(),
+		units: ecs.Sparse.new<PredUnit>(),
+		markers: ecs.Sparse.new<PredMarker>(),
+	}
+	let e0 = w.entities.spawn()
+	let e1 = w.entities.spawn()
+	let e2 = w.entities.spawn()
+	let e3 = w.entities.spawn()
+	w.units.insert(e0, PredUnit { hp: 10i32, speed: 1.0f32, alive: true, name: "a" }, 1u64)
+	w.units.insert(e1, PredUnit { hp: 20i32, speed: 1.0f32, alive: true, name: "b" }, 1u64)
+	w.units.insert(e2, PredUnit { hp: 30i32, speed: 1.0f32, alive: true, name: "c" }, 1u64)
+	w.markers.insert(e1, PredMarker { team: 1u8 }, 1u64)
+	w.markers.insert(e2, PredMarker { team: 2u8 }, 1u64)
+	w.markers.insert(e3, PredMarker { team: 3u8 }, 1u64)
+
+	// Unfiltered with limit: returns 2 entities, total_count = 4.
+	let r_all = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 1u64, method: "world.entities", params_json: "{\"limit\":2}" }),
+		1u64,
+	).response_json)?
+	assert(r_all.ok)
+	let all_res = std.json.decode<agent.EntitiesResult>(r_all.result_json)?
+	assert(all_res.total_count == 4u64 && all_res.entities == [e0, e1])
+
+	// Filtered by both tables with limit 1: matches [e1, e2], capped to [e1], total_count = 2.
+	let r_filt = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 2u64, method: "world.entities", params_json: "{\"has\":[\"units\",\"markers\"],\"limit\":1}" }),
+		1u64,
+	).response_json)?
+	assert(r_filt.ok)
+	let filt_res = std.json.decode<agent.EntitiesResult>(r_filt.result_json)?
+	assert(filt_res.total_count == 2u64 && filt_res.entities == [e1])
+
+	// Unknown table in has returns unknown_table with typo hint.
+	let r_bad = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 3u64, method: "world.entities", params_json: "{\"has\":[\"markrs\"]}" }),
+		1u64,
+	).response_json)?
+	assert(!r_bad.ok && r_bad.error == "unknown_table")
+	assert(std.json.decode<agent.HintDetail>(r_bad.result_json)? == agent.HintDetail { hint: "markers" })
+}
+
+test "sim.input validates SimInputParams, hold_ticks >= 1, and tick scheduling" {
+	let w = PredWorld {
+		entities: ecs.Entities.new(),
+		units: ecs.Sparse.new<PredUnit>(),
+		markers: ecs.Sparse.new<PredMarker>(),
+	}
+	// Default hold_ticks = 1 and tick = 0 schedules on current tick + 1.
+	let ok0 = agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 1u64, method: "sim.input", params_json: "{\"frame\":{\"axis_y\":1.0}}" }),
+		5u64,
+	)
+	let resp0 = std.json.decode<agent.RpcResponse>(ok0.response_json)?
+	assert(resp0.ok && resp0.result_json == "{\"queued_tick\":6,\"hold_ticks\":1}")
+	assert(ok0.control is .Some(agent.ControlAction.InjectInput { hold_ticks: 1u64, .. }))
+
+	// hold_ticks == 0 rejected with bad_params.
+	let bad_hold = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 2u64, method: "sim.input", params_json: "{\"frame\":{},\"hold_ticks\":0}" }),
+		5u64,
+	).response_json)?
+	assert(!bad_hold.ok && bad_hold.error == "bad_params")
+
+	// Past tick (<= current tick) rejected with bad_params.
+	let bad_tick = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 3u64, method: "sim.input", params_json: "{\"frame\":{\"tick\":5},\"hold_ticks\":1}" }),
+		5u64,
+	).response_json)?
+	assert(!bad_tick.ok && bad_tick.error == "bad_params")
+
+	// Unknown field rejected with bad_input_frame and byte offset.
+	let bad_field = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 4u64, method: "sim.input", params_json: "{\"frame\":{},\"hold_tiks\":2}" }),
+		5u64,
+	).response_json)?
+	assert(!bad_field.ok && bad_field.error == "bad_input_frame")
+	assert(std.json.decode<agent.JsonBadDetails>(bad_field.result_json)?.at > 0u64)
+}

@@ -417,8 +417,8 @@ pub fn agent_native.RpcServer.next_request(mut srv: agent_native.RpcServer) -> O
 			let req = try {
 				std.json.decode<agent.RpcRequest>(line)?
 			} catch {
-				std.json.Bad { .. } => {
-					srv.reply(at, agent.error_response(0u64, "invalid_rpc_json", ""))
+				bad => {
+					srv.reply(at, agent.error_response(0u64, "invalid_rpc_json", agent.json_bad_details(bad)))
 					srv.peers[at].closing = true
 					break
 				}
@@ -502,7 +502,12 @@ pub fn agent_native.RpcServer.dispatch_studio_or_agent<W: ecs.Reflect>(
 		return agent.RpcDispatchOut { response_json: std.json.encode(ext_resp), control: .None }
 	}
 	let result: Option<str> = match req.method {
-		"studio.viewport_frame" => .Some(std.json.encode(viewport_frame(srv, req.params_json))),
+		"studio.viewport_frame" => {
+			let p = try { std.json.decode<agent.ViewportFrameParams>(req.params_json)? } catch {
+				bad => return agent.RpcDispatchOut { response_json: agent.bad_params_response(req.id, bad), control: .None },
+			}
+			.Some(std.json.encode(viewport_frame(srv, p)))
+		}
 		"studio.media_catalog" => .Some(std.json.encode(srv.media_catalog)),
 		"studio.status" => .Some(std.json.encode(srv.studio_status(w, tick, frame_us))),
 		"studio.pause" => {
@@ -521,7 +526,7 @@ pub fn agent_native.RpcServer.dispatch_studio_or_agent<W: ecs.Reflect>(
 		}
 		"studio.inspect_entity" => {
 			let p = try { std.json.decode<agent.EntityParam>(req.params_json)? } catch {
-				std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
+				bad => return agent.RpcDispatchOut { response_json: agent.bad_params_response(req.id, bad), control: .None },
 			}
 			.Some(std.json.encode(entity_rows(w, p.entity)))
 		}
@@ -537,10 +542,7 @@ pub fn agent_native.RpcServer.dispatch_studio_or_agent<W: ecs.Reflect>(
 	out
 }
 
-priv fn viewport_frame(srv: agent_native.RpcServer, params_json: str) -> agent.ViewportFrameResult {
-	let p = try { std.json.decode<agent.ViewportFrameParams>(params_json)? } catch {
-		std.json.Bad { .. } => agent.ViewportFrameParams {},
-	}
+priv fn viewport_frame(srv: agent_native.RpcServer, p: agent.ViewportFrameParams) -> agent.ViewportFrameResult {
 	let has_frame = !srv.viewport_data_b64.is_empty()
 	let unchanged = has_frame && p.since_seq > 0u64 && srv.viewport_seq == p.since_seq
 	agent.ViewportFrameResult {
@@ -622,8 +624,8 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 			}
 			if req.method == "studio.plugin_event" {
 				let resp = match agent.decode_plugin_event(req, lp.ctx.tick) {
-					.None => agent.error_response(req.id, "bad_plugin_event_params", ""),
-					.Some(env) => {
+					Result.Err(bad) => agent.error_response(req.id, "bad_plugin_event_params", agent.json_bad_details(bad)),
+					Result.Ok(env) => {
 						let target = env.plugin_id.clone()
 						let evs: Vec<agent.PluginEventEnvelope> = [env]
 						had_evs = true
@@ -641,23 +643,62 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 				srv.sync_app_studio(app, lp, agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused })
 				panels_dirty = false
 			}
+			let req_id = req.id
 			let out = srv.dispatch_studio_or_agent(mut app, req, lp.ctx.tick, frame_us)
 			if lp.ctx.paused != srv.paused {
 				panels_dirty = true
 			}
 			lp.ctx.paused = srv.paused
+			let response_json = out.response_json
 			if out.control is .Some(ctrl) {
 				match move ctrl {
-					agent.ControlAction.Step { ticks } => {
-						lp.step_fixed_n_with(mut app, ticks, on_fixed_step)
-						panels_dirty = true
+					agent.ControlAction.Step { ticks, until } => {
+						match until {
+							.None => {
+								lp.step_fixed_n_with(mut app, ticks, on_fixed_step)
+								panels_dirty = true
+								response_json = agent.ok_response(req_id, std.json.encode(agent.StepResult { ticks_run: ticks, matched: true }))
+							}
+							.Some(pred) => {
+								let ticks_run: u64 = 0u64
+								let matched = false
+								let step_err: Option<(str, str)> = .None
+								match agent.eval_predicate(app, pred) {
+									agent.PredicateEval.Ok { result } => {
+										if result.matched { matched = true }
+									}
+									agent.PredicateEval.Err { error, details_json } => {
+										step_err = .Some((error, details_json))
+									}
+								}
+								while !matched && step_err.is_none() && ticks_run < ticks {
+									lp.step_fixed_n_with(mut app, 1u64, on_fixed_step)
+									ticks_run += 1u64
+									match agent.eval_predicate(app, pred) {
+										agent.PredicateEval.Ok { result } => {
+											if result.matched { matched = true }
+										}
+										agent.PredicateEval.Err { error, details_json } => {
+											step_err = .Some((error, details_json))
+										}
+									}
+								}
+								if ticks_run > 0u64 {
+									panels_dirty = true
+								}
+								response_json = match step_err {
+									.Some((err, details)) => agent.error_response(req_id, err, details),
+									.None => agent.ok_response(req_id, std.json.encode(agent.StepResult { ticks_run: ticks_run, matched: matched })),
+								}
+							}
+						}
 					}
-					agent.ControlAction.InjectInput { frame } => {
-						lp.ctx.input = frame
+					agent.ControlAction.InjectInput { frame, hold_ticks } => {
+						lp.queue_input(frame, hold_ticks)
 					}
 				}
 			}
-			srv.reply(at, out.response_json)
+			srv.reply(at, response_json)
 		}
 		if panels_dirty {
 			srv.sync_app_studio(app, lp, agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused })
@@ -710,11 +751,36 @@ pub fn agent_native.RpcServer.poll_once<W: ecs.Reflect>(
 				srv.start_wait(at, req, w, false)
 				continue
 			}
+			let req_id = req.id
 			let out = srv.dispatch_studio_or_agent(mut w, req, tick, frame_us)
+			let response_json = out.response_json
 			if out.control is .Some(ctrl) {
-				on_control(mut w, move ctrl, mut tick)
+				match move ctrl {
+					agent.ControlAction.Step { ticks, until: .Some(pred) } => {
+						let ticks_run: u64 = 0u64
+						let matched = false
+						let step_err: Option<(str, str)> = .None
+						while !matched && step_err.is_none() && ticks_run < ticks {
+							on_control(mut w, agent.ControlAction.Step { ticks: 1u64, until: .None }, mut tick)
+							ticks_run += 1u64
+							match agent.eval_predicate(w, pred) {
+								agent.PredicateEval.Ok { result } => {
+									if result.matched { matched = true }
+								}
+								agent.PredicateEval.Err { error, details_json } => {
+									step_err = .Some((error, details_json))
+								}
+							}
+						}
+						response_json = match step_err {
+							.Some((err, details)) => agent.error_response(req_id, err, details),
+							.None => agent.ok_response(req_id, std.json.encode(agent.StepResult { ticks_run: ticks_run, matched: matched })),
+						}
+					}
+					other => on_control(mut w, move other, mut tick),
+				}
 			}
-			srv.reply(at, out.response_json)
+			srv.reply(at, response_json)
 		}
 		note_host_events(mut srv, w)
 		if !srv.answer_events() { break }
@@ -1652,16 +1718,19 @@ test "poll_with_app applies sim.input and RpcClient.call returns ID-0 server err
 
 		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
 		defer agent_native.RpcClient.close(move cli)
-		let inp = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "sim.input", params_json: "{\"axis_y\":2.0,\"action_bits\":5}" })}\n"
-		std.sys.Net.send(cli.fd, inp)?
+		let inp = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "sim.input", params_json: "{\"frame\":{\"axis_y\":2.0,\"action_bits\":5},\"hold_ticks\":1}" })}\n"
+		let stp = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "sim.step", params_json: "{\"ticks\":1}" })}\n"
+		std.sys.Net.send(cli.fd, "${inp}${stp}")?
 		for _ in 0u32..4096u32 {
 			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
-			if srv.requests_served >= 1u64 && pend == 0u64 { break }
+			if srv.requests_served >= 2u64 && pend == 0u64 { break }
 		}
 		assert(lp.ctx.input.axis_y == 2.0f32 && lp.ctx.input.action_bits == 5u64)
-		let rx = std.bytes.Bytes.with_capacity(256u64)
+		let rx = std.bytes.Bytes.with_capacity(512u64)
 		let resp = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
-		assert(resp.ok)
+		assert(resp.ok && resp.result_json == "{\"queued_tick\":1,\"hold_ticks\":1}")
+		let step_resp = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(step_resp.ok && std.json.decode<agent.StepResult>(step_resp.result_json)? == agent.StepResult { ticks_run: 1u64, matched: true })
 
 		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
 		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4i32 })?
@@ -1863,11 +1932,11 @@ test "poll_app_with executes pipelined sim.step, sim.input, studio.status, and w
 		let reqs: Vec<str> = [
 			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.pause" }),
 			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.plugin_event", params_json: arm_ev }),
-			std.json.encode(agent.RpcRequest { id: 3u64, method: "sim.input", params_json: "{\"axis_y\":2.0}" }),
+			std.json.encode(agent.RpcRequest { id: 3u64, method: "sim.input", params_json: "{\"frame\":{\"axis_y\":2.0},\"hold_ticks\":2}" }),
 			std.json.encode(agent.RpcRequest { id: 4u64, method: "sim.step", params_json: "{\"ticks\":2}" }),
 			std.json.encode(agent.RpcRequest { id: 5u64, method: "studio.status" }),
 			std.json.encode(agent.RpcRequest { id: 6u64, method: "world.entities" }),
-			std.json.encode(agent.RpcRequest { id: 7u64, method: "sim.input", params_json: "{\"axis_y\":5.0}" }),
+			std.json.encode(agent.RpcRequest { id: 7u64, method: "sim.input", params_json: "{\"frame\":{\"axis_y\":5.0},\"hold_ticks\":1}" }),
 			std.json.encode(agent.RpcRequest { id: 8u64, method: "sim.step", params_json: "{\"ticks\":1}" }),
 			std.json.encode(agent.RpcRequest { id: 9u64, method: "studio.status" }),
 			std.json.encode(agent.RpcRequest { id: 10u64, method: "world.entities" }),
@@ -1893,12 +1962,12 @@ test "poll_app_with executes pipelined sim.step, sim.input, studio.status, and w
 			resps.push(r)
 		}
 		let st1 = std.json.decode<agent_native.StudioStatus>(resps[4].result_json)?
-		let ents1 = std.json.decode<Vec<bloody_core.Entity>>(resps[5].result_json)?
-		assert(st1.tick == 2u64 && st1.paused && st1.entity_count == 2u64 && ents1.len() == 2u64)
+		let ents1 = std.json.decode<agent.EntitiesResult>(resps[5].result_json)?
+		assert(st1.tick == 2u64 && st1.paused && st1.entity_count == 2u64 && ents1.entities.len() == 2u64 && ents1.total_count == 2u64)
 
 		let st2 = std.json.decode<agent_native.StudioStatus>(resps[8].result_json)?
-		let ents2 = std.json.decode<Vec<bloody_core.Entity>>(resps[9].result_json)?
-		assert(st2.tick == 3u64 && st2.paused && st2.entity_count == 3u64 && ents2.len() == 3u64)
+		let ents2 = std.json.decode<agent.EntitiesResult>(resps[9].result_json)?
+		assert(st2.tick == 3u64 && st2.paused && st2.entity_count == 3u64 && ents2.entities.len() == 3u64 && ents2.total_count == 3u64)
 	}
 }
 
@@ -1946,11 +2015,11 @@ test "poll_app_with drains plugin_event and refreshes contributions for pipeline
 			resps.push(r)
 		}
 		let st = std.json.decode<agent_native.StudioStatus>(resps[2].result_json)?
-		let ents = std.json.decode<Vec<bloody_core.Entity>>(resps[3].result_json)?
+		let ents = std.json.decode<agent.EntitiesResult>(resps[3].result_json)?
 		let contribs_paused = std.json.decode<Vec<agent.StudioContribution>>(resps[4].result_json)?
 		let contribs_resumed = std.json.decode<Vec<agent.StudioContribution>>(resps[6].result_json)?
 
-		assert(st.paused && st.entity_count == 1u64 && ents.len() == 1u64)
+		assert(st.paused && st.entity_count == 1u64 && ents.entities.len() == 1u64 && ents.total_count == 1u64)
 		assert(contribs_paused.len() == 1u64)
 		assert(contribs_paused[0].widgets[0] == agent.StudioWidget.Toggle { id: "armed", label: "Armed", value: true })
 		assert(contribs_paused[0].widgets[1] == agent.StudioWidget.Toggle { id: "paused", label: "Paused", value: true })
