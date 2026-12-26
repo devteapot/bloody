@@ -665,3 +665,164 @@ test "r6_s1_render: sun_angular_radius_deg non-finite, static CSM +Inf bounding_
 	font.configure_sdf(0.42f32, 0.12f32)
 	assert(font.sdf_alpha_threshold == 0.42f32 && font.sdf_edge_smoothness == 0.12f32)
 }
+
+test "r7_s1_render: Camera3D.is_orthographic, KerningTable/GlyphMetrics non-finite guards, and text measure/kerning_px height guards" {
+	let nan = 0.0f32 / 0.0f32
+	let inf = std.f32.INFINITY
+	let ninf = std.f32.NEG_INFINITY
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+
+	// R7-S1-1: Camera3D with ortho_height = +Inf is non-orthographic, keeps view_proj finite,
+	// writes is_ortho == 0.0 in pbr_pack_frame_uniforms, and writes ortho_half_h == 0.0 in SSR uniforms.
+	let cam_persp = render.Camera3D.default()
+	assert(!cam_persp.is_orthographic())
+	let cam_ortho = render.Camera3D { ortho_height: 10.0f32, ..cam_persp }
+	assert(cam_ortho.is_orthographic())
+	let cam_inf = render.Camera3D { ortho_height: inf, ..cam_persp }
+	let cam_ninf = render.Camera3D { ortho_height: ninf, ..cam_persp }
+	let cam_nan = render.Camera3D { ortho_height: nan, ..cam_persp }
+	let cam_neg = render.Camera3D { ortho_height: -4.0f32, ..cam_persp }
+	assert(!cam_inf.is_orthographic() && !cam_ninf.is_orthographic() && !cam_nan.is_orthographic() && !cam_neg.is_orthographic())
+
+	let vp_persp = cam_persp.view_proj(1.5f32)
+	let vp_inf = cam_inf.view_proj(1.5f32)
+	assert(fuzz_mat4_is_finite(vp_inf))
+	assert(vp_inf == vp_persp)
+
+	let s_persp = render.PbrScene.new()
+	let csm_persp = render.compute_csm_cascades(s_persp)
+	let u_persp = pbr_pack_frame_uniforms(s_persp, 1.5f32, csm_persp, 0u64, 256u32)
+	let s_inf = render.PbrScene.new()
+	s_inf.camera.ortho_height = inf
+	let u_inf = pbr_pack_frame_uniforms(s_inf, 1.5f32, csm_persp, 0u64, 256u32)
+	let is_ortho_u = std.f32.from_bits(std.bytes.load_u32_le(u_inf.view_of(), 428u64))
+	assert(is_ortho_u == 0.0f32)
+	assert(u_inf == u_persp)
+
+	let ubox = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(ubox)
+	gpu_api.wasm_state_begin_frame(ubox)
+	let ssr_rejected = provide { gpu_api.Gpu.Wasm(ubox) } {
+		try {
+			let _ = render.execute_gbuffer_ssao_ssr_offscreen(s_inf, 16u32, 16u32)?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			gpu_api.Error.BadState => false,
+			gpu_api.Error.InvalidHandle => false,
+			gpu_api.Error.SwapchainOutdated => false,
+		}
+	}
+	assert(ssr_rejected)
+	let (saw_ssr, ssr_half_w, ssr_half_h, ssr_is_ortho) = std.hot.with_box<gpu_api.WasmGpuState, (bool, f32, f32, f32)>(ubox) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let off: u64 = 0u64
+		let found = false
+		let hw = nan
+		let hh = nan
+		let iso = nan
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if op == gpu_api.WASM_OP_WRITE_BUF {
+				let blen = std.bytes.load_u32_le(bytes, off + 16u64).to_u64()
+				if blen == 48u64 {
+					found = true
+					hw = std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 20u64 + 32u64))
+					hh = std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 20u64 + 36u64))
+					iso = std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 20u64 + 40u64))
+				}
+			}
+			off += 8u64 + plen
+		}
+		(found, hw, hh, iso)
+	}
+	assert(saw_ssr)
+	assert(ssr_half_w == 0.0f32 && ssr_half_h == 0.0f32 && ssr_is_ortho == 0.0f32)
+
+	// R7-S1-2: KerningTable.set_kerning ignores NaN/+Inf/-Inf, preserving existing valid kerning
+	// and keeping measure_text_px, push_text_px, and shape_text finite.
+	let desc = fuzz_valid_wasm_font_desc()
+	let font_k = render.FontAtlas.from_wasm_desc(desc.view_of(), 0u32)
+	assert(font_k.valid)
+	font_k.set_kerning(65u32, 86u32, -0.15f32)
+	let bad_floats: [f32; 3] = [nan, inf, ninf]
+	for i in 0..3u64 {
+		let bad = bad_floats[i]
+		font_k.set_kerning(65u32, 86u32, bad)
+		font_k.set_kerning(86u32, 65u32, bad)
+	}
+	assert(font_k.kerning.get_kerning(65u32, 86u32) == -0.15f32)
+	assert(font_k.kerning.get_kerning(86u32, 65u32) == 0.0f32)
+
+	let w_av = render.measure_text_px(font_k, "AVA", 20.0f32)
+	assert(std.f32.is_finite(w_av) && w_av > 0.0f32)
+	let rw_k = render.RenderWorld.new()
+	render.push_text_px(mut rw_k, font_k, 10.0f32, 20.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, "AVA", white, 800.0f32, 600.0f32)
+	assert(rw_k.quads_2d.len() == 3u64)
+	for qi in 0..rw_k.quads_2d.len() {
+		let q = rw_k.quads_2d[qi]
+		assert(std.f32.is_finite(q.cx) && std.f32.is_finite(q.cy) && std.f32.is_finite(q.half_w) && std.f32.is_finite(q.half_h))
+	}
+	let chain_k = render.FontFallbackChain.new()
+	chain_k.push_font(font_k, false)
+	let shaped_k = render.shape_text("AVA", chain_k, 20.0f32, .Ltr, render.LigatureTable.empty())
+	assert(shaped_k.len() == 3u64)
+	for gi in 0..shaped_k.len() {
+		let g = shaped_k[gi]
+		assert(std.f32.is_finite(g.x_advance) && std.f32.is_finite(g.x_offset) && std.f32.is_finite(g.y_offset))
+	}
+
+	// R7-S1-3: FontAtlas.register_unicode_glyph ignores metrics with any non-finite float field.
+	let font_g = render.FontAtlas.from_wasm_desc(desc.view_of(), 0u32)
+	let good_gm = render.GlyphMetrics {
+		u0: 0.0f32, v0: 0.0f32, u1: 0.25f32, v1: 0.25f32,
+		advance: 0.80f32, bearing_x: 0.05f32, bearing_y: 0.0f32,
+		width_ratio: 0.70f32, height_ratio: 1.0f32, tex_id: 77u32,
+	}
+	font_g.register_unicode_glyph(0x03A9u32, good_gm)
+	let bad_gms: [render.GlyphMetrics; 9] = [
+		render.GlyphMetrics { u0: nan, ..good_gm },
+		render.GlyphMetrics { v0: inf, ..good_gm },
+		render.GlyphMetrics { u1: ninf, ..good_gm },
+		render.GlyphMetrics { v1: nan, ..good_gm },
+		render.GlyphMetrics { advance: inf, ..good_gm },
+		render.GlyphMetrics { bearing_x: ninf, ..good_gm },
+		render.GlyphMetrics { bearing_y: nan, ..good_gm },
+		render.GlyphMetrics { width_ratio: inf, ..good_gm },
+		render.GlyphMetrics { height_ratio: ninf, ..good_gm },
+	]
+	for i in 0..9u64 {
+		font_g.register_unicode_glyph(0x03A9u32, bad_gms[i])
+		font_g.register_unicode_glyph(0x03A3u32, bad_gms[i])
+	}
+	assert(font_g.unicode_glyphs.lookup(0x03A3u32).is_none())
+	assert(match font_g.unicode_glyphs.lookup(0x03A9u32) { .Some(m) => m == good_gm, .None => false })
+
+	let w_g = render.measure_text_px(font_g, "ΩΣ", 20.0f32)
+	assert(std.f32.is_finite(w_g) && w_g > 0.0f32)
+	let rw_g = render.RenderWorld.new()
+	render.push_text_px(mut rw_g, font_g, 10.0f32, 20.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, "ΩΣ", white, 800.0f32, 600.0f32)
+	assert(!rw_g.quads_2d.is_empty())
+	for qi in 0..rw_g.quads_2d.len() {
+		let q = rw_g.quads_2d[qi]
+		assert(std.f32.is_finite(q.cx) && std.f32.is_finite(q.cy) && std.f32.is_finite(q.half_w) && std.f32.is_finite(q.half_h))
+	}
+
+	// R7-S1-4: kerning_px, measure_text_px, measure_rich_text_px, and measure_and_truncate_px
+	// return finite 0.0 for NaN, +Inf, -Inf, 0, and negative height_px.
+	let spans_r: Vec<render.TextSpan> = [
+		render.TextSpan { text: "A", color: white, scale: 1.0f32 },
+		render.TextSpan { text: "V", color: white, scale: 1.5f32 },
+	]
+	let bad_heights: [f32; 5] = [nan, inf, ninf, 0.0f32, -10.0f32]
+	for i in 0..5u64 {
+		let h = bad_heights[i]
+		assert(font_k.kerning_px(65u32, 86u32, h) == 0.0f32)
+		assert(font_k.kerning_px(86u32, 65u32, h) == 0.0f32)
+		assert(render.measure_text_px(font_k, "AV", h) == 0.0f32)
+		assert(render.measure_rich_text_px(font_k, spans_r.view_of(), h) == 0.0f32)
+		let (trunc_s, trunc_w) = render.measure_and_truncate_px(font_k, "HelloWorld", h, 100.0f32)
+		assert(trunc_s == "HelloWorld" && trunc_w == 0.0f32)
+	}
+}
