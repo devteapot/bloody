@@ -1404,7 +1404,12 @@ export function attachBloodyInput(canvas, options = {}) {
   canvas.addEventListener("contextmenu", onContextMenu);
 
   function pollGamepads() {
-    const pads = typeof navigator.getGamepads === "function" ? navigator.getGamepads() : [];
+    let pads = [];
+    if (typeof navigator !== "undefined" && typeof navigator.getGamepads === "function") {
+      try {
+        pads = navigator.getGamepads() || [];
+      } catch (_) {}
+    }
     const out = [];
     for (let slot = 0; slot < 4; slot++) {
       const gp = pads[slot] || null;

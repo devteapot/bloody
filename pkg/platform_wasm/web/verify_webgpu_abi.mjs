@@ -2195,12 +2195,12 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     const timelineBefore = m1.log.timeline.length;
     w2d1.executeFrame({ buffer: b2dBytes.buffer }, b2dBytes.byteOffset, b2dBytes.byteLength);
     assert.equal(m1.log.destroyedTextures, destroysBefore, "R5-S8-1: sub-rect OP_WRITE_TEX must not destroy existing texture");
-    assert.equal(m1.log.writeTextures[writesBefore + 2].id, m1.log.writeTextures[writesBefore + 1].id,
+    assert.equal(m1.log.writeTextures[writesBefore + 1].id, m1.log.writeTextures[writesBefore].id,
       "R5-S8-1: sub-rect OP_WRITE_TEX must write into the same premul texture");
-    assert.deepEqual(m1.log.writeTextures[writesBefore + 2].size, [4, 4]);
-    assert.deepEqual(m1.log.writeTextures[writesBefore + 2].firstPixel, [64, 0, 0, 128],
+    assert.deepEqual(m1.log.writeTextures[writesBefore + 1].size, [4, 4]);
+    assert.deepEqual(m1.log.writeTextures[writesBefore + 1].firstPixel, [64, 0, 0, 128],
       "A6-PL-2 WebGPU: premul texture receives premultiplied bytes");
-    assert.deepEqual(m1.log.writeTextures[writesBefore + 3].firstPixel, [128, 0, 0, 128],
+    assert.deepEqual(m1.log.writeTextures[writesBefore + 2].firstPixel, [128, 0, 0, 128],
       "A6-PL-2 WebGPU: raw companion texture receives raw unpremultiplied bytes");
     const newCopies = m1.log.textureCopies.slice(copiesBefore);
     assert.equal(newCopies.length, 3, "A6-PL-2 WebGPU: sub-rect writes into tex 10, RT 12, and RT 13 must copy into raw companions");
@@ -2622,6 +2622,183 @@ pbrHudRgbaExec.destroy();
       RangeError,
       "S4-2 Web2D: huge WRITE_BUF offset must throw RangeError",
     );
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+    globalThis.GPUShaderStage = prevStage;
+    globalThis.GPUTextureUsage = prevTexUsage;
+    globalThis.GPUBufferUsage = prevBufUsage;
+  }
+}
+
+// 14. Round 2 fuzz consensus regressions: R2-S4-2 (shadow sync for non-COPY_SRC / non-compute buffers) and R2-S4-3 (zero-CPU OP_DEFINE_TEX)
+{
+  // R2-S4-2a: MAP_READ | COPY_DST buffer (cannot add COPY_SRC) preserves prior aligned writes on subsequent unaligned writes
+  const m = createStrictMockGpuDevice("bgra8unorm");
+  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
+  const b = new CmdBuilder()
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(1).q(8).q(0x09)) // MAP_READ | COPY_DST
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(8).raw([10, 11, 12, 13, 14, 15, 16, 17]))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(1).u(1).raw([99]))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(3).u(2).raw([77, 88]))
+    .op(WASM_OP.SUBMIT);
+  ex.executeBytes(b.bytes());
+  assert.deepEqual([...ex.resources.buffers.get(1).bytes], [10, 99, 12, 77, 88, 15, 16, 17],
+    "R2-S4-2: MAP_READ | COPY_DST buffer must merge unaligned writes against prior aligned bytes");
+  assert.equal(m.log.computePipelines.length, 0, "R2-S4-2: MAP_READ buffer must use shadow path, not compute merge");
+  ex.destroy();
+
+  // R2-S4-2b: device without createComputePipeline preserves prior aligned writes on subsequent unaligned writes
+  const mNoComp = createStrictMockGpuDevice("bgra8unorm");
+  delete mNoComp.device.createComputePipeline;
+  const exNoComp = createBloodyWebGpuExecutor(mNoComp.device, mNoComp.ctx, "bgra8unorm");
+  const bNoComp = new CmdBuilder()
+    .op(WASM_OP.CREATE_BUFFER, (p) => p.u(1).q(8).q(0x0c)) // COPY_SRC | COPY_DST
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(8).raw([1, 2, 3, 4, 5, 6, 7, 8]))
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(2).u(3).raw([55, 66, 77]))
+    .op(WASM_OP.SUBMIT);
+  exNoComp.executeBytes(bNoComp.bytes());
+  assert.deepEqual([...exNoComp.resources.buffers.get(1).bytes], [1, 2, 55, 66, 77, 6, 7, 8],
+    "R2-S4-2: device without createComputePipeline must merge unaligned writes against prior aligned bytes");
+  exNoComp.destroy();
+}
+
+{
+  // R2-S4-3: OP_DEFINE_TEX allocates no CPU pixel buffer and recreates/clears same-size textures on both WebGPU and WebGL2
+  const prevNav = globalThis.navigator;
+  const prevStage = globalThis.GPUShaderStage;
+  const prevTexUsage = globalThis.GPUTextureUsage;
+  const prevBufUsage = globalThis.GPUBufferUsage;
+  try {
+    globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
+    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
+    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
+
+    // WebGPU backend
+    const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ requestDevice: async () => m.device }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const gpuCanvas = {
+      width: 64,
+      height: 64,
+      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m.ctx.getCurrentTexture() } : null),
+    };
+    const w2dGpu = await createBloodyWeb2D(gpuCanvas);
+    const halfPx = new Uint8Array(8 * 8 * 4);
+    for (let i = 0; i < halfPx.length; i += 4) { halfPx[i] = 128; halfPx[i + 3] = 128; }
+
+    // Initial large DEFINE_TEX allocates zero CPU pixels and issues no writeTexture
+    const writesBeforeLarge = m.log.writeTextures.length;
+    const texCountBeforeLarge = m.log.textures.length;
+    const defineLarge = new CmdBuilder()
+      .op(WASM_OP.DEFINE_TEX, (p) => p.u(40).u(16384).u(16384))
+      .bytes();
+    w2dGpu.executeFrame({ buffer: defineLarge.buffer }, defineLarge.byteOffset, defineLarge.byteLength);
+    assert.equal(m.log.writeTextures.length, writesBeforeLarge,
+      "R2-S4-3 WebGPU: OP_DEFINE_TEX must not call writeTexture");
+    assert.equal(m.log.textures.length, texCountBeforeLarge + 1);
+    assert.equal(m.log.textures.at(-1).width, 16384);
+    assert.equal(m.log.textures.at(-1).height, 16384);
+
+    // Populate tex 41 (8x8 with semi-transparent pixels -> creates premul + raw textures), then redefine same 8x8 via DEFINE_TEX
+    const populate = new CmdBuilder()
+      .op(WASM_OP.WRITE_TEX, (p) => p.u(41).u(8).u(8).raw(halfPx))
+      .bytes();
+    w2dGpu.executeFrame({ buffer: populate.buffer }, populate.byteOffset, populate.byteLength);
+    const oldMainTexId = m.log.textures.at(-2).id;
+    const writesBeforeRedef = m.log.writeTextures.length;
+    const destroysBeforeRedef = m.log.destroyedTextures;
+    const texCountBeforeRedef = m.log.textures.length;
+    const redefineSame = new CmdBuilder()
+      .op(WASM_OP.DEFINE_TEX, (p) => p.u(41).u(8).u(8))
+      .bytes();
+    w2dGpu.executeFrame({ buffer: redefineSame.buffer }, redefineSame.byteOffset, redefineSame.byteLength);
+    assert.equal(m.log.writeTextures.length, writesBeforeRedef,
+      "R2-S4-3 WebGPU: redefining same-size texture via OP_DEFINE_TEX must not call writeTexture");
+    assert.equal(m.log.destroyedTextures, destroysBeforeRedef + 2,
+      "R2-S4-3 WebGPU: redefining same-size texture via OP_DEFINE_TEX must destroy old main and raw textures");
+    assert.equal(m.log.textures.length, texCountBeforeRedef + 1,
+      "R2-S4-3 WebGPU: redefining same-size texture via OP_DEFINE_TEX must allocate a fresh GPU texture");
+    assert.notEqual(m.log.textures.at(-1).id, oldMainTexId,
+      "R2-S4-3 WebGPU: redefined same-size texture must have a new GPU texture handle");
+
+    // WebGL2 backend
+    Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
+    let glTexId = 1;
+    const glTexImages = [];
+    const glDeleted = [];
+    const glMock = new Proxy({
+      getExtension: () => null,
+      createShader: () => ({}),
+      shaderSource() {},
+      compileShader() {},
+      getShaderParameter: () => true,
+      createProgram: () => ({}),
+      attachShader() {},
+      linkProgram() {},
+      getProgramParameter: () => true,
+      createVertexArray: () => ({}),
+      createBuffer: () => ({}),
+      bindVertexArray() {},
+      bindBuffer() {},
+      bufferData() {},
+      bufferSubData() {},
+      enableVertexAttribArray() {},
+      vertexAttribPointer() {},
+      getUniformLocation: () => ({}),
+      useProgram() {},
+      uniform1i() {},
+      uniform1f() {},
+      createTexture: () => ({ id: glTexId++ }),
+      deleteTexture(tex) { glDeleted.push(tex); },
+      deleteFramebuffer() {},
+      bindTexture(_t, tex) { glMock._bound = tex; },
+      texImage2D(...args) {
+        glTexImages.push({ tex: glMock._bound, w: args[3], h: args[4], data: args[8] });
+      },
+      texSubImage2D() {},
+      texParameteri() {},
+      pixelStorei() {},
+      activeTexture() {},
+      enable() {},
+      disable() {},
+      blendFuncSeparate() {},
+      clearColor() {},
+      clear() {},
+      drawArrays() {},
+      scissor() {},
+      viewport() {},
+    }, { get: (t, k) => (k in t ? t[k] : k) });
+    const glCanvas = { width: 64, height: 64, getContext: (kind) => (kind === "webgl2" ? glMock : null) };
+    const w2dGl = await createBloodyWeb2D(glCanvas);
+    assert.equal(w2dGl.backend, "WebGL2");
+
+    glTexImages.length = 0;
+    glDeleted.length = 0;
+    w2dGl.executeFrame({ buffer: defineLarge.buffer }, defineLarge.byteOffset, defineLarge.byteLength);
+    assert.equal(glTexImages.length, 1, "R2-S4-3 WebGL2: OP_DEFINE_TEX must call gl.texImage2D once");
+    assert.equal(glTexImages[0].w, 16384);
+    assert.equal(glTexImages[0].h, 16384);
+    assert.equal(glTexImages[0].data, null, "R2-S4-3 WebGL2: OP_DEFINE_TEX must pass null data to gl.texImage2D");
+
+    glTexImages.length = 0;
+    glDeleted.length = 0;
+    w2dGl.executeFrame({ buffer: populate.buffer }, populate.byteOffset, populate.byteLength);
+    assert.equal(glTexImages.length, 2, "R2-S4-3 WebGL2: semi-transparent WRITE_TEX allocates premul + raw");
+    const rawTex = glTexImages[1].tex;
+    glTexImages.length = 0;
+    w2dGl.executeFrame({ buffer: redefineSame.buffer }, redefineSame.byteOffset, redefineSame.byteLength);
+    assert.equal(glTexImages.length, 1, "R2-S4-3 WebGL2: same-size OP_DEFINE_TEX must reallocate storage via texImage2D");
+    assert.equal(glTexImages[0].w, 8);
+    assert.equal(glTexImages[0].h, 8);
+    assert.equal(glTexImages[0].data, null, "R2-S4-3 WebGL2: same-size OP_DEFINE_TEX must pass null data to clear storage");
+    assert.ok(glDeleted.includes(rawTex), "R2-S4-3 WebGL2: same-size OP_DEFINE_TEX must delete stale raw companion texture");
   } finally {
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
     globalThis.GPUShaderStage = prevStage;

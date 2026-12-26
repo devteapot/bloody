@@ -834,19 +834,23 @@ static int bgn_read_buffer_word(BgnDevice *d, WGPUBuffer buf, uint64_t word_off,
         return ok;
     }
     if (usage & WGPUBufferUsage_MapRead) {
+        wgpuQueueSubmit(d->queue, 0u, NULL);
         (void)(wgpuDevicePoll(d->device, WGPU_TRUE, NULL) & 1u);
+        uint64_t map_off = word_off & ~7ULL;
+        uint64_t delta = word_off - map_off;
+        uint64_t map_size = delta + 4ULL;
         BgnReadback rb;
         memset(&rb, 0, sizeof(rb));
         rb.dev = d;
         rb.buf = buf;
-        rb.offset = word_off;
-        rb.size = 4u;
+        rb.offset = map_off;
+        rb.size = map_size;
         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
         cb.mode = WGPUCallbackMode_AllowSpontaneous;
         cb.callback = on_map_cb;
         cb.userdata1 = &rb;
         bgn_push_validation_scope(d);
-        wgpuBufferMapAsync(buf, WGPUMapMode_Read, (size_t)word_off, 4u, cb);
+        wgpuBufferMapAsync(buf, WGPUMapMode_Read, (size_t)map_off, (size_t)map_size, cb);
         int map_err = bgn_pop_validation_scope(d);
         if (map_err) return 0;
         if (!rb.done) {
@@ -854,9 +858,9 @@ static int bgn_read_buffer_word(BgnDevice *d, WGPUBuffer buf, uint64_t word_off,
         }
         int ok = 0;
         if (rb.done && rb.status == 1u) {
-            const uint8_t *mapped = (const uint8_t *)wgpuBufferGetConstMappedRange(buf, (size_t)word_off, 4u);
+            const uint8_t *mapped = (const uint8_t *)wgpuBufferGetConstMappedRange(buf, (size_t)map_off, (size_t)map_size);
             if (mapped) {
-                memcpy(out, mapped, 4u);
+                memcpy(out, mapped + delta, 4u);
                 ok = 1;
             }
             wgpuBufferUnmap(buf);

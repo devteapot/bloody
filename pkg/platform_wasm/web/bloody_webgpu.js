@@ -616,12 +616,16 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
       device.queue.writeBuffer(buf, bufOffset, data);
       return;
     }
+    const needsShadow = (meta.usage & BUF_USAGE_COPY_SRC) === 0 || typeof device.createComputePipeline !== "function";
     if ((bufOffset % 4) === 0 && (len % 4) === 0) {
+      if (needsShadow && !meta.shadow) {
+        meta.shadow = new Uint8Array(meta.alignedSize);
+      }
       if (meta.shadow) meta.shadow.set(data, bufOffset);
       device.queue.writeBuffer(buf, bufOffset, data);
       return;
     }
-    if ((meta.usage & BUF_USAGE_COPY_SRC) !== 0 && typeof device.createComputePipeline === "function") {
+    if (!needsShadow) {
       if (flushOpenEncoder) flushOpenEncoder();
       const headWord = bufOffset - (bufOffset % 4);
       const tailWord = (endOff - 1) - ((endOff - 1) % 4);

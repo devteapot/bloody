@@ -608,6 +608,8 @@ function createWebGL2Backend(canvas, textureMap) {
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     if (source.data) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, source.data);
+    } else if (source.data === null) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     } else if (isExternal) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSrc);
     }
@@ -1046,7 +1048,7 @@ async function createWebGPUBackend(canvas, textureMap) {
     const width = source.naturalWidth || source.width || source.displayWidth || 2;
     const height = source.naturalHeight || source.height || source.displayHeight || 2;
     let tex = gpuTextures.get(id);
-    if (!tex || tex.width !== width || tex.height !== height) {
+    if (!tex || tex.width !== width || tex.height !== height || source.data === null) {
       tex = allocGpuTexture(width, height, id, false);
     }
     if (source.data) {
@@ -1613,7 +1615,7 @@ export async function createBloodyWeb2D(canvas, textureMap) {
             const texId = dv.getUint32(off, true);
             const w = Math.max(1, dv.getUint32(off + 4, true));
             const h = Math.max(1, dv.getUint32(off + 8, true));
-            backend.uploadTexture(texId, { width: w, height: h, data: new Uint8Array(w * h * 4) });
+            backend.uploadTexture(texId, { width: w, height: h, data: null });
             break;
           }
           case OP_DRAW_INDEXED: {

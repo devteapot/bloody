@@ -1176,6 +1176,30 @@ check("R3-S8-14: lifting one of three fingers resets two-finger gesture baseline
   input.detach();
 });
 
+check("R2-S4-4: attachBloodyInput.pollGamepads handles missing, null, or throwing navigator.getGamepads", () => {
+  const prevNav = globalThis.navigator;
+  const canvas = new FakeElement("canvas");
+  const input = attachBloodyInput(canvas);
+  try {
+    Object.defineProperty(globalThis, "navigator", { value: undefined, configurable: true });
+    assert.equal(input.pollGamepads().every((s) => s.connected === 0), true);
+
+    Object.defineProperty(globalThis, "navigator", { value: { getGamepads: () => null }, configurable: true });
+    assert.equal(input.pollGamepads().every((s) => s.connected === 0), true);
+
+    Object.defineProperty(globalThis, "navigator", {
+      value: { getGamepads: () => { throw new Error("SecurityError: Permissions-Policy"); } },
+      configurable: true,
+    });
+    const pads = input.pollGamepads();
+    assert.equal(pads.length, 4);
+    assert.equal(pads.every((s) => s.connected === 0), true);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+    input.destroy();
+  }
+});
+
 for (const [name, fn] of checks) {
   try {
     await fn();
