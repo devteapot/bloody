@@ -132,7 +132,8 @@ function main() {
 
     const lockArgs = ["pkg", "lock"];
     const fetchArgs = ["pkg", "fetch"];
-    if (offline) {
+    const isLocalFileUrl = repoUrl.startsWith("file://");
+    if (offline && !isLocalFileUrl) {
       lockArgs.push("--offline");
       fetchArgs.push("--offline");
     }
