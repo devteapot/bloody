@@ -142,6 +142,20 @@ function main() {
     );
     assert.equal(Buffer.compare(bytes1, embedded.bytes), 0, "re-baked BSDF bytes differ from default_font_data.blood");
     console.log("ok   re-baked Noto Sans BSDF matches golden render.default_font_sdf_bytes() byte-for-byte");
+
+    const badOut = path.join(tmpDir, "oversized.bsdf");
+    const badW = spawnSync(binPath, [...common, "--width", "8193", "--height", "128", "--out", badOut], {
+      encoding: "utf8",
+    });
+    assert.notEqual(badW.status, 0, "expected --width 8193 to fail with non-zero exit code");
+    assert.ok(badW.stderr.includes("8192"), `expected max-dim error mentioning 8192, got: ${badW.stderr}`);
+
+    const badH = spawnSync(binPath, [...common, "--width", "128", "--height", "8193", "--out", badOut], {
+      encoding: "utf8",
+    });
+    assert.notEqual(badH.status, 0, "expected --height 8193 to fail with non-zero exit code");
+    assert.ok(badH.stderr.includes("8192"), `expected max-dim error mentioning 8192, got: ${badH.stderr}`);
+    console.log("ok   rejected oversized atlas dimensions (> 8192)");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

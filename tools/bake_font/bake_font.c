@@ -26,6 +26,7 @@
 #define BSDF_MAGIC_2 0x44u /* 'D' */
 #define BSDF_MAGIC_3 0x46u /* 'F' */
 #define BSDF_VERSION 1u
+#define BSDF_MAX_ATLAS_DIM 8192u
 
 #define ASCII_FIRST 32u
 #define ASCII_LAST 126u
@@ -406,8 +407,8 @@ static void print_usage(void) {
         "  --size <px>           Pixel em size (default: 28, range: 8..128)\n"
         "  --spread <px>         SDF spread radius in pixels (default: 3, range: 2..32)\n"
         "  --padding <px>        Atlas gutter between glyphs in pixels (default: 1)\n"
-        "  --width <px>          Fixed atlas width (default: auto)\n"
-        "  --height <px>         Fixed atlas height (default: auto)\n"
+        "  --width <px>          Fixed atlas width (default: auto, max: 8192)\n"
+        "  --height <px>         Fixed atlas height (default: auto, max: 8192)\n"
         "  --out <file.bsdf>     Output BSDF binary file\n"
         "  --blood-out <file>    Output // @generated Blood file\n"
         "  --fn-name <name>      Blood function name (default: render.default_font_sdf_bytes)\n");
@@ -421,8 +422,8 @@ int main(int argc, char **argv) {
     uint32_t pixel_size = 28u;
     uint32_t spread_px = 3u;
     uint32_t padding = 1u;
-    uint32_t fixed_w = 0u;
-    uint32_t fixed_h = 0u;
+    unsigned long fixed_w_ul = 0ul;
+    unsigned long fixed_h_ul = 0ul;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--input") == 0 && i + 1 < argc) {
@@ -434,9 +435,9 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[i], "--padding") == 0 && i + 1 < argc) {
             padding = (uint32_t)strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--width") == 0 && i + 1 < argc) {
-            fixed_w = (uint32_t)strtoul(argv[++i], NULL, 10);
+            fixed_w_ul = strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
-            fixed_h = (uint32_t)strtoul(argv[++i], NULL, 10);
+            fixed_h_ul = strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             out_path = argv[++i];
         } else if (strcmp(argv[i], "--blood-out") == 0 && i + 1 < argc) {
@@ -470,6 +471,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bake_font: --padding must be in 0..16\n");
         return 1;
     }
+    if (fixed_w_ul > (unsigned long)BSDF_MAX_ATLAS_DIM) {
+        fprintf(stderr, "bake_font: --width must be in 0..%u\n", BSDF_MAX_ATLAS_DIM);
+        return 1;
+    }
+    if (fixed_h_ul > (unsigned long)BSDF_MAX_ATLAS_DIM) {
+        fprintf(stderr, "bake_font: --height must be in 0..%u\n", BSDF_MAX_ATLAS_DIM);
+        return 1;
+    }
+    uint32_t fixed_w = (uint32_t)fixed_w_ul;
+    uint32_t fixed_h = (uint32_t)fixed_h_ul;
 
     FT_Library lib = NULL;
     if (FT_Init_FreeType(&lib) != 0 || !lib) {
@@ -652,6 +663,10 @@ int main(int argc, char **argv) {
 
     if (!packed) {
         fprintf(stderr, "bake_font: failed to pack glyphs into atlas\n");
+        goto cleanup;
+    }
+    if (atlas_w == 0u || atlas_h == 0u || atlas_w > BSDF_MAX_ATLAS_DIM || atlas_h > BSDF_MAX_ATLAS_DIM) {
+        fprintf(stderr, "bake_font: atlas dimensions %ux%u exceed maximum %u\n", atlas_w, atlas_h, BSDF_MAX_ATLAS_DIM);
         goto cleanup;
     }
 

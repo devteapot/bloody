@@ -35,19 +35,44 @@ priv fn adv_mesh_vertex_layout() -> gpu_api.VertexBufferLayout {
 	}
 }
 
-priv fn adv_pack_mesh(mesh: assets.MeshData) -> (Vec<u8>, Vec<u8>) {
-	let vb = std.bytes.Bytes.with_capacity(mesh.vertices.len() * 32u64)
-	for i in 0..mesh.vertices.len() {
-		let v = mesh.vertices[i]
-		adv_push_f32_le(mut vb, v.px); adv_push_f32_le(mut vb, v.py); adv_push_f32_le(mut vb, v.pz)
-		adv_push_f32_le(mut vb, v.nx); adv_push_f32_le(mut vb, v.ny); adv_push_f32_le(mut vb, v.nz)
-		adv_push_f32_le(mut vb, v.u); adv_push_f32_le(mut vb, v.v)
+@derive(Copy)
+priv struct AdvDrawMesh {
+	pub owned: bool
+	pub slot: u64
+	pub vb_size: u64
+	pub ib_size: u64
+	pub idx_count: u32
+}
+
+priv fn adv_resolve_draw_mesh(
+	cache: render.GpuCache,
+	scene: render.PbrScene,
+	d: render.PbrMeshDraw,
+	mut vbufs: Vec<gpu_api.Buffer>,
+	mut ibufs: Vec<gpu_api.Buffer>,
+) -> Option<AdvDrawMesh> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if d.mesh_handle.is_valid() {
+		let .Some(oslot) = cache.owned_meshes.resolve_slot(d.mesh_handle) else {
+			fail gpu_api.Error.InvalidHandle
+		}
+		return .Some(AdvDrawMesh {
+			owned: true, slot: oslot,
+			vb_size: cache.owned_meshes.vb_sizes[oslot],
+			ib_size: cache.owned_meshes.ib_sizes[oslot],
+			idx_count: cache.owned_meshes.idx_counts[oslot],
+		})
 	}
-	let ib = std.bytes.Bytes.with_capacity(mesh.indices.len() * 4u64)
-	for i in 0..mesh.indices.len() {
-		ib.push_u32_le(mesh.indices[i])
-	}
-	(std.bytes.Bytes.into_vec(move vb), std.bytes.Bytes.into_vec(move ib))
+	let mesh = render.resolve_mesh_by_id(scene.custom_meshes, d.mesh_id)
+	if mesh.vertices.is_empty() || mesh.indices.is_empty() { return .None }
+	let (vbytes, ibytes) = render.pack_static_mesh_bytes(mesh)
+	let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
+	gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
+	let slot = vbufs.len_linear()
+	vbufs.push_linear(move vb)
+	let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
+	gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
+	ibufs.push_linear(move ib)
+	.Some(AdvDrawMesh { owned: false, slot: slot, vb_size: vbytes.len(), ib_size: ibytes.len(), idx_count: mesh.indices.len().to_u32() })
 }
 
 priv fn adv_readback_rgba8_tex(tex: gpu_api.Texture, width: u32, height: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
@@ -1040,6 +1065,7 @@ priv fn adv_clustered_pipeline(shader: gpu_api.Shader, cull: gpu_api.CullMode) -
 }
 
 pub fn render.execute_clustered_pbr_offscreen(
+	cache: render.GpuCache,
 	scene: render.PbrScene,
 	width: u32,
 	height: u32,
@@ -1164,9 +1190,7 @@ pub fn render.execute_clustered_pbr_offscreen(
 	defer ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
 	defer vbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
 
-	let vb_sizes: Vec<u64> = []
-	let ib_sizes: Vec<u64> = []
-	let idx_counts: Vec<u32> = []
+	let draw_meshes: Vec<AdvDrawMesh> = []
 	let cull_kinds: Vec<u8> = []
 
 	for i in 0..scene.draws.len() {
@@ -1174,18 +1198,9 @@ pub fn render.execute_clustered_pbr_offscreen(
 		if (scene.layer_mask & d.layer_mask) == 0u32 {
 			continue
 		}
-		let mesh = render.resolve_mesh_by_id(scene.custom_meshes, d.mesh_id)
-		if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+		let .Some(dm) = adv_resolve_draw_mesh(cache, scene, d, mut vbufs, mut ibufs)? else {
 			continue
 		}
-		let (vbytes, ibytes) = adv_pack_mesh(mesh)
-		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
-		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
-		vbufs.push_linear(move vb)
-
-		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
-		gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
-		ibufs.push_linear(move ib)
 
 		let resolved_model = d.resolved_model(scene.camera.origin)
 		let inst_b = std.bytes.Bytes.with_capacity(112u64)
@@ -1206,9 +1221,7 @@ pub fn render.execute_clustered_pbr_offscreen(
 		gpu_api.Gpu.bind_buffer(mut bgb, 4u32, ibuf_c, 0u64, idx_bytes.len())
 		bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
 
-		vb_sizes.push(vbytes.len())
-		ib_sizes.push(ibytes.len())
-		idx_counts.push(mesh.indices.len().to_u32())
+		draw_meshes.push(dm)
 		cull_kinds.push(adv_cull_kind(d.material.double_sided, resolved_model))
 	}
 
@@ -1232,9 +1245,15 @@ pub fn render.execute_clustered_pbr_offscreen(
 			gpu_api.Gpu.set_render_pipeline(mut pass, pipe_back)
 		}
 		gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[i])
-		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[i], 0u64, vb_sizes[i])
-		gpu_api.Gpu.set_index_buffer(mut pass, ibufs[i], .Uint32, 0u64, ib_sizes[i])
-		gpu_api.Gpu.draw_indexed(mut pass, idx_counts[i], 1u32, 0u32, 0i32, 0u32)
+		let dm = draw_meshes[i]
+		if dm.owned {
+			gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, cache.owned_meshes.vbufs[dm.slot], 0u64, dm.vb_size)
+			gpu_api.Gpu.set_index_buffer(mut pass, cache.owned_meshes.ibufs[dm.slot], .Uint32, 0u64, dm.ib_size)
+		} else {
+			gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[dm.slot], 0u64, dm.vb_size)
+			gpu_api.Gpu.set_index_buffer(mut pass, ibufs[dm.slot], .Uint32, 0u64, dm.ib_size)
+		}
+		gpu_api.Gpu.draw_indexed(mut pass, dm.idx_count, 1u32, 0u32, 0i32, 0u32)
 	}
 	let enc2 = gpu_api.Gpu.end_render(move pass)
 	let cmd = gpu_api.Gpu.finish(move enc2)
@@ -1438,7 +1457,7 @@ pub fn render.render_spot_point_shadow_atlas(
 		if meshes[i].vertices.is_empty() || meshes[i].indices.is_empty() {
 			continue
 		}
-		let (vbytes, ibytes) = adv_pack_mesh(meshes[i])
+		let (vbytes, ibytes) = render.pack_static_mesh_bytes(meshes[i])
 		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
 		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
 		vbufs.push_linear(move vb)
@@ -1808,6 +1827,7 @@ priv fn adv_gbuffer_pipeline(sh_gbuf: gpu_api.Shader, cull: gpu_api.CullMode) ->
 }
 
 pub fn render.execute_gbuffer_ssao_ssr_offscreen(
+	cache: render.GpuCache,
 	scene: render.PbrScene,
 	width: u32,
 	height: u32,
@@ -1934,9 +1954,7 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 	defer sbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
 	defer ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
 	defer vbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
-	let vb_sizes: Vec<u64> = []
-	let ib_sizes: Vec<u64> = []
-	let idx_counts: Vec<u32> = []
+	let draw_meshes: Vec<AdvDrawMesh> = []
 	let cull_kinds: Vec<u8> = []
 
 	for i in 0..scene.draws.len() {
@@ -1944,17 +1962,9 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 		if (scene.layer_mask & d.layer_mask) == 0u32 {
 			continue
 		}
-		let mesh = render.resolve_mesh_by_id(scene.custom_meshes, d.mesh_id)
-		if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+		let .Some(dm) = adv_resolve_draw_mesh(cache, scene, d, mut vbufs, mut ibufs)? else {
 			continue
 		}
-		let (vbytes, ibytes) = adv_pack_mesh(mesh)
-		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST })?
-		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
-		vbufs.push_linear(move vb)
-		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
-		gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
-		ibufs.push_linear(move ib)
 
 		let resolved_model = d.resolved_model(scene.camera.origin)
 		let inst_b = std.bytes.Bytes.with_capacity(96u64)
@@ -1971,9 +1981,7 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 		gpu_api.Gpu.bind_buffer(mut bgb, 1u32, sbufs[cur_idx], 0u64, inst_b.len())
 		gb_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
 
-		vb_sizes.push(vbytes.len())
-		ib_sizes.push(ibytes.len())
-		idx_counts.push(mesh.indices.len().to_u32())
+		draw_meshes.push(dm)
 		cull_kinds.push(adv_cull_kind(d.material.double_sided, resolved_model))
 	}
 
@@ -2028,9 +2036,15 @@ pub fn render.execute_gbuffer_ssao_ssr_offscreen(
 			gpu_api.Gpu.set_render_pipeline(mut pass_gb, pipe_gbuf_back)
 		}
 		gpu_api.Gpu.set_render_bind_group(mut pass_gb, 0u32, gb_bgs[i])
-		gpu_api.Gpu.set_vertex_buffer(mut pass_gb, 0u32, vbufs[i], 0u64, vb_sizes[i])
-		gpu_api.Gpu.set_index_buffer(mut pass_gb, ibufs[i], .Uint32, 0u64, ib_sizes[i])
-		gpu_api.Gpu.draw_indexed(mut pass_gb, idx_counts[i], 1u32, 0u32, 0i32, 0u32)
+		let dm = draw_meshes[i]
+		if dm.owned {
+			gpu_api.Gpu.set_vertex_buffer(mut pass_gb, 0u32, cache.owned_meshes.vbufs[dm.slot], 0u64, dm.vb_size)
+			gpu_api.Gpu.set_index_buffer(mut pass_gb, cache.owned_meshes.ibufs[dm.slot], .Uint32, 0u64, dm.ib_size)
+		} else {
+			gpu_api.Gpu.set_vertex_buffer(mut pass_gb, 0u32, vbufs[dm.slot], 0u64, dm.vb_size)
+			gpu_api.Gpu.set_index_buffer(mut pass_gb, ibufs[dm.slot], .Uint32, 0u64, dm.ib_size)
+		}
+		gpu_api.Gpu.draw_indexed(mut pass_gb, dm.idx_count, 1u32, 0u32, 0i32, 0u32)
 	}
 	let enc1 = gpu_api.Gpu.end_render(move pass_gb)
 
@@ -2363,7 +2377,7 @@ pub fn render.render_morph_draws_offscreen(
 		if d.mesh.base_mesh.vertices.is_empty() || d.mesh.base_mesh.indices.is_empty() {
 			continue
 		}
-		let (vbytes, ibytes) = adv_pack_mesh(d.mesh.base_mesh)
+		let (vbytes, ibytes) = render.pack_static_mesh_bytes(d.mesh.base_mesh)
 		let dbytes = render.pack_morph_deltas_buffer(d.mesh)
 		let tcount = if d.mesh.targets.len() > render.MAX_MORPH_TARGETS { render.MAX_MORPH_TARGETS } else { d.mesh.targets.len() }
 

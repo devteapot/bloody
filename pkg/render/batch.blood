@@ -292,6 +292,8 @@ pub linear struct render.Batch2DCache {
 	pub pipes_offscreen: render.Quad2DPipelines
 	pub vbuf_holder: Vec<gpu_api.Buffer>
 	pub vbuf_cap: u64
+	priv vbuf_cursor: u64
+	priv frame_vbufs: Vec<gpu_api.Buffer>
 	pub tex_ids: Vec<u32>
 	pub textures: Vec<gpu_api.Texture>
 	pub bind_groups: Vec<gpu_api.BindGroup>
@@ -330,6 +332,8 @@ pub fn render.Batch2DCache.init() -> render.Batch2DCache needs { gpu_api.Gpu } f
 		pipes_offscreen: move pipes_offscreen,
 		vbuf_holder: move vbuf_holder,
 		vbuf_cap: init_cap,
+		vbuf_cursor: 0u64,
+		frame_vbufs: Vec.new_linear<gpu_api.Buffer>(),
 		tex_ids: [],
 		textures: Vec.new_linear<gpu_api.Texture>(),
 		bind_groups: Vec.new_linear<gpu_api.BindGroup>(),
@@ -351,6 +355,8 @@ pub fn render.Batch2DCache.destroy(move cache: render.Batch2DCache) needs { gpu_
 		pipes_offscreen,
 		vbuf_holder,
 		vbuf_cap: _,
+		vbuf_cursor: _,
+		frame_vbufs,
 		tex_ids: _,
 		textures,
 		bind_groups,
@@ -365,6 +371,7 @@ pub fn render.Batch2DCache.destroy(move cache: render.Batch2DCache) needs { gpu_
 	} = move cache
 	bind_groups.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 	textures.drain_with { move tex => gpu_api.Gpu.destroy_texture(move tex) }
+	frame_vbufs.drain_with { move vb => gpu_api.Gpu.destroy_buffer(move vb) }
 	vbuf_holder.drain_with { move vb => gpu_api.Gpu.destroy_buffer(move vb) }
 	render.Quad2DPipelines.destroy(move pipes_offscreen)
 	render.Quad2DPipelines.destroy(move pipes_swapchain)
@@ -779,19 +786,37 @@ priv fn batch_cache_ensure_texture(
 	find_u32_slot(cache.tex_ids, tid) ?? (cache.tex_ids.len() - 1u64)
 }
 
-priv fn batch_cache_ensure_vbuf(mut cache: render.Batch2DCache, needed: u64) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	if needed <= cache.vbuf_cap && !cache.vbuf_holder.is_empty_linear() {
-		return ()
+/// Resets the per-frame vertex buffer cursor and destroys any overflow vertex buffers retained
+/// across multiple `encode_2d_overlay` passes. Call after submitting the encoder.
+pub fn render.Batch2DCache.release_frame_resources(mut cache: render.Batch2DCache) needs { gpu_api.Gpu } {
+	cache.vbuf_cursor = 0u64
+	let old = std.mem.replace(mut cache.frame_vbufs, Vec.new_linear<gpu_api.Buffer>())
+	old.drain_with { move vb => gpu_api.Gpu.destroy_buffer(move vb) }
+}
+
+priv fn batch_cache_alloc_vbuf_slice(mut cache: render.Batch2DCache, needed: u64) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let aligned = (needed + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+	if !cache.vbuf_holder.is_empty_linear() && cache.vbuf_cursor + aligned <= cache.vbuf_cap {
+		let off = cache.vbuf_cursor
+		cache.vbuf_cursor = off + aligned
+		return off
 	}
-	let new_cap = if needed * 2u64 > 65536u64 { needed * 2u64 } else { 65536u64 }
+	let doubled = if aligned * 2u64 > 65536u64 { aligned * 2u64 } else { 65536u64 }
+	let new_cap = if cache.vbuf_cap > doubled { cache.vbuf_cap } else { doubled }
 	let nb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
 		size: new_cap,
 		usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
 	})?
 	let old_vbufs = std.mem.replace(mut cache.vbuf_holder, Vec.new_linear<gpu_api.Buffer>())
-	old_vbufs.drain_with { move old => gpu_api.Gpu.destroy_buffer(move old) }
+	if cache.vbuf_cursor > 0u64 {
+		old_vbufs.drain_with { move old => cache.frame_vbufs.push_linear(move old) }
+	} else {
+		old_vbufs.drain_with { move old => gpu_api.Gpu.destroy_buffer(move old) }
+	}
 	cache.vbuf_holder.push_linear(move nb)
 	cache.vbuf_cap = new_cap
+	cache.vbuf_cursor = aligned
+	0u64
 }
 
 priv fn batch_strip_row_padding(padded: Vec<u8>, width: u32, height: u32, bpr: u32) -> Vec<u8> {
@@ -874,9 +899,7 @@ priv fn encode_2d_overlay_impl(
 		scratch.verts.len()
 	}
 
-	let needed = if upload_len > 0u64 { upload_len } else { render.QUAD2D_VERT_STRIDE.to_u64() }
-	batch_cache_ensure_vbuf(mut cache, needed)?
-
+	let vbuf_offset = 0u64
 	if vcount > 0u32 {
 		let validated_tids = Set.new<u32>()
 		for qi in 0..rw.quads_2d.len() {
@@ -892,10 +915,11 @@ priv fn encode_2d_overlay_impl(
 				let _ = batch_cache_ensure_texture(mut cache, rw, tid)?
 			}
 		}
+		vbuf_offset = batch_cache_alloc_vbuf_slice(mut cache, upload_len)?
 		if quad_vcount == 0u32 && pending_vcount > 0u32 {
-			gpu_api.Gpu.write_buffer(mut cache.vbuf_holder[0], 0u64, cache.pending_verts.view_of())
+			gpu_api.Gpu.write_buffer(mut cache.vbuf_holder[0], vbuf_offset, cache.pending_verts.view_of())
 		} else {
-			gpu_api.Gpu.write_buffer(mut cache.vbuf_holder[0], 0u64, scratch.verts.view_of())
+			gpu_api.Gpu.write_buffer(mut cache.vbuf_holder[0], vbuf_offset, scratch.verts.view_of())
 		}
 	}
 
@@ -908,7 +932,7 @@ priv fn encode_2d_overlay_impl(
 
 	let runs: u32 = 0u32
 	if vcount > 0u32 {
-		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, cache.vbuf_holder[0], 0u64, upload_len)
+		gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, cache.vbuf_holder[0], vbuf_offset, upload_len)
 
 		let cur_sc_on = false
 		let cur_sx: u32 = 0u32
@@ -1084,6 +1108,7 @@ priv fn render_2d_to_target_impl(
 		scratch.last_runs = 0u32
 		return 0u32
 	}
+	cache.release_frame_resources()
 	let enc = gpu_api.Gpu.begin_encoder()
 	let (enc2, runs) = encode_2d_overlay_impl(
 		mut cache, target, rw, mut scratch, use_offscreen_pipe, target_w, target_h, load_op, move enc,
@@ -1091,6 +1116,7 @@ priv fn render_2d_to_target_impl(
 	let cmd = gpu_api.Gpu.finish(move enc2)
 	let fence = gpu_api.Gpu.submit(move cmd)?
 	gpu_api.Gpu.release_fence(move fence)
+	cache.release_frame_resources()
 	runs
 }
 
