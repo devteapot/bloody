@@ -1145,3 +1145,120 @@ test "RenderWorld unifies PBR draws, billboards, and reserved sprite texture slo
 		assert(found_main_nearest && found_shadow_nearest)
 	}
 }
+
+test "clustered PBR and G-buffer resolve f64 world_pos draws and lights against camera.origin" {
+	let origin = spatial.WorldPos.new(100_000_000.0, 0.0, -50_000_000.0)
+	let draw_pos = spatial.WorldPos.new(100_000_002.0, 0.0, -50_000_000.0)
+	let light_pos = spatial.WorldPos.new(100_000_002.0, 1.5, -49_999_998.0)
+
+	let scene_world = render.PbrScene.new()
+	scene_world.camera = render.Camera3D {
+		origin: origin,
+		eye: spatial.Vec3.new(2.0f32, 1.5f32, 5.0f32),
+		target: spatial.Vec3.new(2.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.9f32, z_near: 0.1f32, z_far: 100.0f32,
+	}
+	scene_world.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.3f32, 0.2f32) },
+		model: spatial.Mat4.identity(),
+		world_pos: draw_pos,
+		has_world_pos: true,
+	})
+	scene_world.add_world_light(light_pos, render.Color.rgb(1.0f32, 0.9f32, 0.7f32), 10.0f32, 8.0f32)
+
+	let scene_rel = render.PbrScene.new()
+	scene_rel.camera = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: scene_world.camera.eye,
+		target: scene_world.camera.target,
+		up: scene_world.camera.up,
+		fov_y_rad: 0.9f32, z_near: 0.1f32, z_far: 100.0f32,
+	}
+	scene_rel.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.3f32, 0.2f32) },
+		model: spatial.Mat4.translation(spatial.Vec3.new(2.0f32, 0.0f32, 0.0f32)),
+	})
+	scene_rel.add_light(render.PointLight {
+		pos: spatial.Vec3.new(2.0f32, 1.5f32, 2.0f32),
+		color: render.Color.rgb(1.0f32, 0.9f32, 0.7f32),
+		intensity: 10.0f32,
+		radius: 8.0f32,
+	})
+
+	let gbox_a = gpu_api.sim_state_new()
+	let gbox_b = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox_a)
+	defer gpu_api.sim_state_drop(gbox_b)
+	provide { gpu_api.Gpu.Sim(gbox_a) } {
+		let _ = render.execute_clustered_pbr_offscreen(scene_world, 32u32, 32u32)?
+		let _ = render.execute_gbuffer_ssao_ssr_offscreen(scene_world, 32u32, 32u32)?
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+	provide { gpu_api.Gpu.Sim(gbox_b) } {
+		let _ = render.execute_clustered_pbr_offscreen(scene_rel, 32u32, 32u32)?
+		let _ = render.execute_gbuffer_ssao_ssr_offscreen(scene_rel, 32u32, 32u32)?
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+
+	// Verify exact uploaded storage-buffer and uniform bytes match between world_pos and camera-relative scenes
+	// for both Clustered PBR and G-buffer SSAO/SSR passes.
+	let ubox_a = gpu_api.wasm_state_new_unified()
+	let ubox_b = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(ubox_a)
+	defer gpu_api.wasm_state_drop(ubox_b)
+	provide { gpu_api.Gpu.Wasm(ubox_a) } {
+		gpu_api.wasm_state_begin_frame(ubox_a)
+		let c_err = try { render.execute_clustered_pbr_offscreen(scene_world, 16u32, 16u32)?; false } catch { gpu_api.Error.DeviceError(_) => true, _ => ? }
+		let g_err = try { render.execute_gbuffer_ssao_ssr_offscreen(scene_world, 16u32, 16u32)?; false } catch { gpu_api.Error.DeviceError(_) => true, _ => ? }
+		assert(c_err && g_err)
+	}
+	provide { gpu_api.Gpu.Wasm(ubox_b) } {
+		gpu_api.wasm_state_begin_frame(ubox_b)
+		let c_err = try { render.execute_clustered_pbr_offscreen(scene_rel, 16u32, 16u32)?; false } catch { gpu_api.Error.DeviceError(_) => true, _ => ? }
+		let g_err = try { render.execute_gbuffer_ssao_ssr_offscreen(scene_rel, 16u32, 16u32)?; false } catch { gpu_api.Error.DeviceError(_) => true, _ => ? }
+		assert(c_err && g_err)
+	}
+	let bytes_a = std.hot.with_box<gpu_api.WasmGpuState, Vec<u8>>(ubox_a) { st => std.bytes.Bytes.into_vec(st.cmd_buf.clone()) }
+	let bytes_b = std.hot.with_box<gpu_api.WasmGpuState, Vec<u8>>(ubox_b) { st => std.bytes.Bytes.into_vec(st.cmd_buf.clone()) }
+	assert(bytes_a == bytes_b && bytes_a.len() > 200u64)
+}
+
+test "compute_3d_stats counts skinned draws and distinguishes material, blend, cull, and shadow batches" {
+	let rw = render.RenderWorld.new()
+	let smesh = render.SkinnedMeshData {
+		vertices: [
+			render.SkinnedVertex3D { px: 0.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 0.0f32, v: 0.0f32 },
+			render.SkinnedVertex3D { px: 1.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 1.0f32, v: 0.0f32 },
+			render.SkinnedVertex3D { px: 0.0f32, py: 1.0f32, pz: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, u: 0.0f32, v: 1.0f32 },
+		],
+		indices: [0u32, 1u32, 2u32],
+	}
+	rw.custom_skinned_meshes.push(move smesh)
+	rw.skinned_draws.push(render.SkinnedDraw3D {
+		mesh_id: 0u32,
+		palette_id: 0u32,
+		model: spatial.Mat4.identity(),
+		material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+	})
+	let s1 = render.compute_3d_stats(rw)
+	assert(s1.draw_batches == 1u32 && s1.total_instances == 1u32 && s1.total_triangles == 1u64)
+
+	// Two static cubes with different blend/cull/shadow flags count as distinct batches.
+	rw.pbr_draws.push(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), alpha_mode: .Opaque },
+		model: spatial.Mat4.identity(),
+		cast_shadows: true,
+	})
+	rw.pbr_draws.push(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), alpha_mode: .Blend },
+		model: spatial.Mat4.identity(),
+		cast_shadows: false,
+	})
+	let s2 = render.compute_3d_stats(rw)
+	assert(s2.draw_batches == 3u32 && s2.total_instances == 3u32 && s2.total_triangles == 25u64)
+}
