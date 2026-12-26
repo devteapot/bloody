@@ -1,0 +1,411 @@
+namespace tilemap
+
+/// Configuration for baking 2D tilemap chunks into 3D extruded meshes and wall colliders.
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+pub struct tilemap.TileExtrudeConfig {
+	pub tile_world_size: f32 = 1.0f32
+	pub floor_y: f32 = 0.0f32
+	pub wall_height: f32 = 1.0f32
+	pub invert_y_to_z: bool = true
+	pub wall_top_only: bool = false
+	pub emit_floors: bool = true
+	pub uv_inset: f32 = 0.0f32
+}
+
+pub fn tilemap.TileExtrudeConfig.default() -> tilemap.TileExtrudeConfig {
+	tilemap.TileExtrudeConfig {}
+}
+
+@derive(Copy)
+priv struct tilemap.QuadUv3D {
+	pub u0: f32
+	pub v0: f32
+	pub u1: f32
+	pub v1: f32
+	pub u2: f32
+	pub v2: f32
+	pub u3: f32
+	pub v3: f32
+}
+
+priv fn extrude_world_size(cfg: tilemap.TileExtrudeConfig) -> f32 {
+	if std.f32.is_finite(cfg.tile_world_size) && cfg.tile_world_size > 0.0f32 {
+		cfg.tile_world_size
+	} else {
+		1.0f32
+	}
+}
+
+priv fn extrude_floor_y(cfg: tilemap.TileExtrudeConfig) -> f32 {
+	if std.f32.is_finite(cfg.floor_y) {
+		cfg.floor_y
+	} else {
+		0.0f32
+	}
+}
+
+priv fn extrude_wall_height(cfg: tilemap.TileExtrudeConfig) -> f32 {
+	if std.f32.is_finite(cfg.wall_height) && cfg.wall_height > 0.0f32 {
+		cfg.wall_height
+	} else {
+		0.0f32
+	}
+}
+
+priv fn norm_zero_f32(v: f32) -> f32 {
+	if v == 0.0f32 { 0.0f32 } else { v }
+}
+
+priv fn norm_zero_f64(v: f64) -> f64 {
+	if v == 0.0 { 0.0 } else { v }
+}
+
+priv fn is_solid_at_i64(layer: tilemap.Layer, tset: tilemap.TileSet, tx: i64, ty: i64) -> bool {
+	if tx < -2147483648i64 || tx > 2147483647i64 || ty < -2147483648i64 || ty > 2147483647i64 {
+		return false
+	}
+	tset.is_solid(layer.get_tile(tx.to_i32(), ty.to_i32()))
+}
+
+priv fn compute_quad_uv_3d(
+	tile_id: u32,
+	flags: u32,
+	cols: u32,
+	rows: u32,
+	inv_cols: f32,
+	inv_rows: f32,
+	uv_inset: f32,
+) -> tilemap.QuadUv3D {
+	let slot = if tile_id > 0u32 { tile_id - 1u32 } else { 0u32 }
+	let col = (slot % cols).to_f32()
+	let row = ((slot / cols) % rows).to_f32()
+	let raw_u0 = col * inv_cols
+	let raw_u1 = (col + 1.0f32) * inv_cols
+	let raw_v0 = row * inv_rows
+	let raw_v1 = (row + 1.0f32) * inv_rows
+
+	let inset = if std.f32.is_finite(uv_inset) && uv_inset > 0.0f32 { uv_inset } else { 0.0f32 }
+	let du = std.f32.min(inset, (raw_u1 - raw_u0) * 0.5f32)
+	let dv = std.f32.min(inset, (raw_v1 - raw_v0) * 0.5f32)
+
+	let u0 = std.f32.clamp(raw_u0 + du, 0.0f32, 1.0f32)
+	let u1 = std.f32.clamp(raw_u1 - du, 0.0f32, 1.0f32)
+	let v0 = std.f32.clamp(raw_v0 + dv, 0.0f32, 1.0f32)
+	let v1 = std.f32.clamp(raw_v1 - dv, 0.0f32, 1.0f32)
+	if u0 > u1 {
+		let mid_u = std.f32.clamp((raw_u0 + raw_u1) * 0.5f32, 0.0f32, 1.0f32)
+		u0 = mid_u
+		u1 = mid_u
+	}
+	if v0 > v1 {
+		let mid_v = std.f32.clamp((raw_v0 + raw_v1) * 0.5f32, 0.0f32, 1.0f32)
+		v0 = mid_v
+		v1 = mid_v
+	}
+
+	if (flags & tilemap.TILE_FLIP_X) != 0u32 {
+		let tmp = u0
+		u0 = u1
+		u1 = tmp
+	}
+	if (flags & tilemap.TILE_FLIP_Y) != 0u32 {
+		let tmp = v0
+		v0 = v1
+		v1 = tmp
+	}
+
+	if (flags & tilemap.TILE_ROT_90) != 0u32 {
+		tilemap.QuadUv3D {
+			u0: u1, v0: v1,
+			u1: u1, v1: v0,
+			u2: u0, v2: v0,
+			u3: u0, v3: v1,
+		}
+	} else {
+		tilemap.QuadUv3D {
+			u0: u0, v0: v1,
+			u1: u1, v1: v1,
+			u2: u1, v2: v0,
+			u3: u0, v3: v0,
+		}
+	}
+}
+
+priv fn push_quad_3d(
+	mut verts: Vec<assets.Vertex3D>,
+	mut inds: Vec<u32>,
+	p0: spatial.Vec3,
+	p1: spatial.Vec3,
+	p2: spatial.Vec3,
+	p3: spatial.Vec3,
+	n: spatial.Vec3,
+	uv: tilemap.QuadUv3D,
+) {
+	let base = verts.len().to_u32()
+	verts.push(assets.Vertex3D { px: p0.x, py: p0.y, pz: p0.z, nx: n.x, ny: n.y, nz: n.z, u: uv.u0, v: uv.v0 })
+	verts.push(assets.Vertex3D { px: p1.x, py: p1.y, pz: p1.z, nx: n.x, ny: n.y, nz: n.z, u: uv.u1, v: uv.v1 })
+	verts.push(assets.Vertex3D { px: p2.x, py: p2.y, pz: p2.z, nx: n.x, ny: n.y, nz: n.z, u: uv.u2, v: uv.v2 })
+	verts.push(assets.Vertex3D { px: p3.x, py: p3.y, pz: p3.z, nx: n.x, ny: n.y, nz: n.z, u: uv.u3, v: uv.v3 })
+	inds.push(base)
+	inds.push(base + 1u32)
+	inds.push(base + 2u32)
+	inds.push(base)
+	inds.push(base + 2u32)
+	inds.push(base + 3u32)
+}
+
+priv fn append_chunk_mesh_3d(
+	layer: tilemap.Layer,
+	tset: tilemap.TileSet,
+	cx: i32,
+	cy: i32,
+	cfg: tilemap.TileExtrudeConfig,
+	mut verts: Vec<assets.Vertex3D>,
+	mut inds: Vec<u32>,
+) {
+	let key = tilemap.ChunkKey { cx: cx, cy: cy }
+	let .Some(chunk) = layer.chunks.get_view(key) else {
+		return ()
+	}
+
+	let world_s = extrude_world_size(cfg)
+	let y0 = norm_zero_f32(extrude_floor_y(cfg))
+	let wall_h = extrude_wall_height(cfg)
+	let y1 = norm_zero_f32(y0 + wall_h)
+	let cols = if tset.atlas_cols > 0u32 { tset.atlas_cols } else { 1u32 }
+	let rows = if tset.atlas_rows > 0u32 { tset.atlas_rows } else { 1u32 }
+	let inv_cols = 1.0f32 / cols.to_f32()
+	let inv_rows = 1.0f32 / rows.to_f32()
+
+	let base_tx = cx.to_i64() * 16i64
+	let base_ty = cy.to_i64() * 16i64
+	let tile_count = chunk.tiles.len()
+
+	let n_up = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	let n_pos_z = spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+	let n_neg_z = spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)
+	let n_pos_x = spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	let n_neg_x = spatial.Vec3.new(-1.0f32, 0.0f32, 0.0f32)
+	let dy_neg_z = if cfg.invert_y_to_z { 1i64 } else { -1i64 }
+	let dy_pos_z = if cfg.invert_y_to_z { -1i64 } else { 1i64 }
+
+	for ly in 0..16i32 {
+		let ty = base_ty + ly.to_i64()
+		let (z0, z1) = if cfg.invert_y_to_z {
+			(norm_zero_f32(-((ty + 1i64).to_f32() * world_s)), norm_zero_f32(-(ty.to_f32() * world_s)))
+		} else {
+			(norm_zero_f32(ty.to_f32() * world_s), norm_zero_f32((ty + 1i64).to_f32() * world_s))
+		}
+		for lx in 0..16i32 {
+			let idx = (ly * 16i32 + lx).to_u64()
+			if idx >= tile_count {
+				continue
+			}
+			let raw = chunk.tiles[idx]
+			let tid = tilemap.unpack_tile_id(raw)
+			if tid == tilemap.TILE_EMPTY {
+				continue
+			}
+
+			let tx = base_tx + lx.to_i64()
+			let x0 = norm_zero_f32(tx.to_f32() * world_s)
+			let x1 = norm_zero_f32((tx + 1i64).to_f32() * world_s)
+			let flags = tilemap.unpack_tile_flags(raw)
+			let uv = compute_quad_uv_3d(tid, flags, cols, rows, inv_cols, inv_rows, cfg.uv_inset)
+
+			if tset.is_solid(raw) {
+				push_quad_3d(
+					mut verts,
+					mut inds,
+					spatial.Vec3.new(x0, y1, z1),
+					spatial.Vec3.new(x1, y1, z1),
+					spatial.Vec3.new(x1, y1, z0),
+					spatial.Vec3.new(x0, y1, z0),
+					n_up,
+					uv,
+				)
+				if !cfg.wall_top_only && wall_h > 0.0f32 {
+					if !is_solid_at_i64(layer, tset, tx, ty + dy_neg_z) {
+						push_quad_3d(
+							mut verts,
+							mut inds,
+							spatial.Vec3.new(x1, y0, z0),
+							spatial.Vec3.new(x0, y0, z0),
+							spatial.Vec3.new(x0, y1, z0),
+							spatial.Vec3.new(x1, y1, z0),
+							n_neg_z,
+							uv,
+						)
+					}
+					if !is_solid_at_i64(layer, tset, tx, ty + dy_pos_z) {
+						push_quad_3d(
+							mut verts,
+							mut inds,
+							spatial.Vec3.new(x0, y0, z1),
+							spatial.Vec3.new(x1, y0, z1),
+							spatial.Vec3.new(x1, y1, z1),
+							spatial.Vec3.new(x0, y1, z1),
+							n_pos_z,
+							uv,
+						)
+					}
+					if !is_solid_at_i64(layer, tset, tx + 1i64, ty) {
+						push_quad_3d(
+							mut verts,
+							mut inds,
+							spatial.Vec3.new(x1, y0, z1),
+							spatial.Vec3.new(x1, y0, z0),
+							spatial.Vec3.new(x1, y1, z0),
+							spatial.Vec3.new(x1, y1, z1),
+							n_pos_x,
+							uv,
+						)
+					}
+					if !is_solid_at_i64(layer, tset, tx - 1i64, ty) {
+						push_quad_3d(
+							mut verts,
+							mut inds,
+							spatial.Vec3.new(x0, y0, z0),
+							spatial.Vec3.new(x0, y0, z1),
+							spatial.Vec3.new(x0, y1, z1),
+							spatial.Vec3.new(x0, y1, z0),
+							n_neg_x,
+							uv,
+						)
+					}
+				}
+			} else if cfg.emit_floors {
+				push_quad_3d(
+					mut verts,
+					mut inds,
+					spatial.Vec3.new(x0, y0, z1),
+					spatial.Vec3.new(x1, y0, z1),
+					spatial.Vec3.new(x1, y0, z0),
+					spatial.Vec3.new(x0, y0, z0),
+					n_up,
+					uv,
+				)
+			}
+		}
+	}
+}
+
+/// Bakes chunk `(cx, cy)` of `layer` into an extruded 3D mesh with cross-chunk neighbor culling.
+pub fn tilemap.bake_chunk_mesh_3d(
+	layer: tilemap.Layer,
+	tset: tilemap.TileSet,
+	cx: i32,
+	cy: i32,
+	config: tilemap.TileExtrudeConfig,
+) -> assets.MeshData {
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+	append_chunk_mesh_3d(layer, tset, cx, cy, config, mut verts, mut inds)
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+/// Bakes chunks in `[min_cx..=max_cx] x [min_cy..=max_cy]` into one combined 3D mesh in deterministic `(cy, cx)` order.
+pub fn tilemap.bake_layer_mesh_3d(
+	layer: tilemap.Layer,
+	tset: tilemap.TileSet,
+	min_cx: i32,
+	min_cy: i32,
+	max_cx: i32,
+	max_cy: i32,
+	config: tilemap.TileExtrudeConfig,
+) -> assets.MeshData {
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+	if layer.chunks.is_empty() || min_cx > max_cx || min_cy > max_cy {
+		return assets.MeshData { vertices: verts, indices: inds }
+	}
+
+	let span_x: i64 = max_cx.to_i64() - min_cx.to_i64() + 1i64
+	let span_y: i64 = max_cy.to_i64() - min_cy.to_i64() + 1i64
+	let n_chunks = layer.chunks.len()
+	let use_grid = span_x <= 4096i64 && span_y <= 4096i64 && (span_x * span_y).to_u64() <= n_chunks
+
+	if use_grid {
+		let cy = min_cy.to_i64()
+		let max_cy64 = max_cy.to_i64()
+		let min_cx64 = min_cx.to_i64()
+		let max_cx64 = max_cx.to_i64()
+		while cy <= max_cy64 {
+			let cx = min_cx64
+			while cx <= max_cx64 {
+				append_chunk_mesh_3d(layer, tset, cx.to_i32(), cy.to_i32(), config, mut verts, mut inds)
+				cx += 1i64
+			}
+			cy += 1i64
+		}
+	} else {
+		let keys = layer.chunks.keys()
+		let selected: Vec<tilemap.ChunkKey> = []
+		for i in 0..keys.len() {
+			let k = keys[i]
+			if k.cx >= min_cx && k.cx <= max_cx && k.cy >= min_cy && k.cy <= max_cy {
+				selected.push(k)
+			}
+		}
+		let i: u64 = 1u64
+		while i < selected.len() {
+			let cur = selected[i]
+			let j = i
+			while j > 0u64 && (selected[j - 1u64].cy > cur.cy || (selected[j - 1u64].cy == cur.cy && selected[j - 1u64].cx > cur.cx)) {
+				selected[j] = selected[j - 1u64]
+				j -= 1u64
+			}
+			selected[j] = cur
+			i += 1u64
+		}
+		for si in 0..selected.len() {
+			let k = selected[si]
+			append_chunk_mesh_3d(layer, tset, k.cx, k.cy, config, mut verts, mut inds)
+		}
+	}
+
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+/// Bakes merged 3D wall collider AABBs for chunk `(cx, cy)` reusing the 2D run-length collider merger.
+pub fn tilemap.bake_chunk_colliders_3d(
+	layer: tilemap.Layer,
+	tset: tilemap.TileSet,
+	cx: i32,
+	cy: i32,
+	config: tilemap.TileExtrudeConfig,
+) -> Vec<spatial.Aabb3D> {
+	let unit_tset = tilemap.TileSet {
+		tile_size: 1.0f32,
+		atlas_cols: tset.atlas_cols,
+		atlas_rows: tset.atlas_rows,
+		tex_id: tset.tex_id,
+		solid_flags: tset.solid_flags.clone(),
+		autotile_lut: [],
+	}
+	let cols2d = tilemap.bake_chunk_colliders(layer, unit_tset, cx, cy)
+	let out: Vec<spatial.Aabb3D> = Vec.with_capacity<spatial.Aabb3D>(cols2d.len())
+	let world_s = extrude_world_size(config).to_f64()
+	let min_y = norm_zero_f64(extrude_floor_y(config).to_f64())
+	let max_y = norm_zero_f64(min_y + extrude_wall_height(config).to_f64())
+
+	for i in 0..cols2d.len() {
+		let c = cols2d[i]
+		let min_x = norm_zero_f64(c.min_x.to_f64() * world_s)
+		let max_x = norm_zero_f64(c.max_x.to_f64() * world_s)
+		let (min_z, max_z) = if config.invert_y_to_z {
+			(norm_zero_f64(-(c.max_y.to_f64() * world_s)), norm_zero_f64(-(c.min_y.to_f64() * world_s)))
+		} else {
+			(norm_zero_f64(c.min_y.to_f64() * world_s), norm_zero_f64(c.max_y.to_f64() * world_s))
+		}
+		out.push(spatial.Aabb3D {
+			min_x: min_x,
+			min_y: min_y,
+			min_z: min_z,
+			max_x: max_x,
+			max_y: max_y,
+			max_z: max_z,
+		})
+	}
+	out
+}
