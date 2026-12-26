@@ -324,6 +324,14 @@ function ensureWasmFile(requestedPath) {
   };
 }
 
+function hasRealWebGpuWork(report) {
+  return (
+    Number(report.submits || 0) > 0 &&
+    (Number(report.draws || 0) > 0 || Number(report.renderPasses || 0) > 0) &&
+    Number(report.cmdBytes || 0) > 0
+  );
+}
+
 async function runSelfTest() {
   const srv = await startStaticServer({ wasmPath: null, pagePath: null });
   try {
@@ -343,7 +351,13 @@ async function runSelfTest() {
     if (rHost.status !== 200 || !rHost.headers.get("content-type")?.includes("javascript")) {
       throw new Error(`Unexpected bloody_webhost.js response: ${rHost.status}`);
     }
-    console.log("verify_browser_webgpu: self-test OK (static server, /favicon.ico 204, GPU instrumentation, MIME headers)");
+    if (hasRealWebGpuWork({ draws: 0, submits: 0, renderPasses: 0, cmdBytes: 129690 })) {
+      throw new Error("hasRealWebGpuWork must reject cmdBytes-only reports with zero submits/draws");
+    }
+    if (!hasRealWebGpuWork({ draws: 4, submits: 1, renderPasses: 1, cmdBytes: 1024 })) {
+      throw new Error("hasRealWebGpuWork must accept reports with submits, draws, and cmdBytes");
+    }
+    console.log("verify_browser_webgpu: self-test OK (static server, /favicon.ico 204, GPU execution gate, MIME headers)");
   } finally {
     await srv.close();
   }
@@ -455,9 +469,9 @@ async function main() {
     if (report.frames < minFrames) {
       throw new Error(`Expected at least ${minFrames} rendered frames, got ${report.frames}`);
     }
-    if (!(report.draws > 0 || report.submits > 0 || report.cmdBytes > 0)) {
+    if (!hasRealWebGpuWork(report)) {
       throw new Error(
-        `Expected real WebGPU draw or submission progress, got draws=${report.draws}, submits=${report.submits}, cmdBytes=${report.cmdBytes}`,
+        `Expected real WebGPU execution (submits > 0, draws or renderPasses > 0, cmdBytes > 0), got draws=${report.draws}, submits=${report.submits}, renderPasses=${report.renderPasses}, cmdBytes=${report.cmdBytes}`,
       );
     }
 

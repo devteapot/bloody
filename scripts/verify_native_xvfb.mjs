@@ -109,6 +109,9 @@ function parseArgs(argv) {
   let customBin = null;
   let resizeChild = false;
   let childCwd = REPO_ROOT;
+  let targetWidth = 700;
+  let targetHeight = 510;
+  let expectOversized = false;
   const binArgs = [];
 
   for (let i = 0; i < argv.length; i++) {
@@ -120,6 +123,12 @@ function parseArgs(argv) {
       requireXvfb = true;
     } else if (arg === "--_resize-child") {
       resizeChild = true;
+    } else if (arg === "--expect-oversized") {
+      expectOversized = true;
+    } else if (arg === "--target-width" && i + 1 < argv.length) {
+      targetWidth = Number.parseInt(argv[++i], 10);
+    } else if (arg === "--target-height" && i + 1 < argv.length) {
+      targetHeight = Number.parseInt(argv[++i], 10);
     } else if (arg === "--cwd" && i + 1 < argv.length) {
       childCwd = path.resolve(argv[++i]);
     } else if (arg === "--mode" && i + 1 < argv.length) {
@@ -170,7 +179,19 @@ function parseArgs(argv) {
   if ((mode === "bin" || resizeChild) && !customBin) {
     throw new Error("--mode bin requires --bin <path>");
   }
-  return { requireXvfb, mode, frames, timeoutMs, customBin, binArgs, resizeChild, childCwd };
+  return {
+    requireXvfb,
+    mode,
+    frames,
+    timeoutMs,
+    customBin,
+    binArgs,
+    resizeChild,
+    childCwd,
+    targetWidth,
+    targetHeight,
+    expectOversized,
+  };
 }
 
 function findExecutable(name, extraPaths = []) {
@@ -386,13 +407,14 @@ function runUnderXvfb(xvfbTool, directDisplay, cmd, args, cwd, timeoutMs) {
   return res;
 }
 
-function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs) {
+function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs, targetW = 700, targetH = 510, expectOversized = false) {
   return new Promise((resolve, reject) => {
     const env = buildX11Env(process.env.DISPLAY || null);
+    const maxFrames = 24;
     const appArgs = [
       "run",
       "--frames",
-      "24",
+      String(maxFrames),
       "--frame-delay-ms",
       "25",
       "--require-window",
@@ -421,43 +443,50 @@ function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs) {
       }
     }, timeoutMs);
 
-    // Issue a live X11 resize from 640x480 to 700x510 using python3 + libX11.so.6 while the window is open.
+    // Issue a live X11 resize from 640x480 to targetWxtargetH using python3 + libX11.so.6 while the window is open.
     const pyBin = findExecutable("python3", ["/usr/bin/python3"]);
-    let resizerProc = null;
+    if (!pyBin) {
+      clearTimeout(timer);
+      try {
+        appProc.kill("SIGKILL");
+      } catch {
+        // Ignore cleanup errors.
+      }
+      reject(new Error(`Resize test (${targetW}x${targetH}) requires python3 to drive X11 XResizeWindow`));
+      return;
+    }
+    const resizerProc = spawn(pyBin, ["-c", X11_RESIZE_PYTHON, String(targetW), String(targetH), "5.0"], {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     let resizerOut = "";
     let resizerStatus = null;
-    if (pyBin) {
-      resizerProc = spawn(pyBin, ["-c", X11_RESIZE_PYTHON, "700", "510", "5.0"], {
-        cwd,
-        env,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      resizerProc.stdout.on("data", (d) => {
-        resizerOut += d.toString("utf8");
-      });
-      resizerProc.stderr.on("data", (d) => {
-        resizerOut += d.toString("utf8");
-      });
-      resizerProc.once("close", (code) => {
-        resizerStatus = code;
-      });
-    }
+    resizerProc.stdout.on("data", (d) => {
+      resizerOut += d.toString("utf8");
+    });
+    resizerProc.stderr.on("data", (d) => {
+      resizerOut += d.toString("utf8");
+    });
+    resizerProc.once("close", (code) => {
+      resizerStatus = code;
+    });
 
     appProc.once("error", (err) => {
       clearTimeout(timer);
-      if (resizerProc && resizerStatus === null) {
+      if (resizerStatus === null) {
         try {
           resizerProc.kill("SIGTERM");
         } catch {
           // Ignore cleanup errors.
         }
       }
-      reject(new Error(`Resize test failed to launch binary: ${err.message}`));
+      reject(new Error(`Resize test (${targetW}x${targetH}) failed to launch binary: ${err.message}`));
     });
 
     appProc.once("close", (code, signal) => {
       clearTimeout(timer);
-      if (resizerProc && resizerStatus === null) {
+      if (resizerStatus === null) {
         try {
           resizerProc.kill("SIGTERM");
         } catch {
@@ -465,26 +494,48 @@ function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs) {
         }
       }
       if (timedOut) {
-        reject(new Error(`Resize test timed out after ${timeoutMs}ms:\n${stdout}\n${stderr}`));
+        reject(new Error(`Resize test (${targetW}x${targetH}) timed out after ${timeoutMs}ms:\n${stdout}\n${stderr}`));
         return;
       }
       if (signal) {
-        reject(new Error(`Resize test crashed with signal ${signal}:\n${stdout}\n${stderr}`));
+        reject(new Error(`Resize test (${targetW}x${targetH}) crashed with signal ${signal}:\n${stdout}\n${stderr}`));
         return;
       }
       if (code !== 0) {
-        reject(new Error(`Resize test exited with code ${code}:\n${stdout}\n${stderr}`));
+        reject(new Error(`Resize test (${targetW}x${targetH}) exited with code ${code}:\n${stdout}\n${stderr}`));
         return;
       }
       const trimmedOut = stdout.trim();
       if (!trimmedOut.includes("wgpu_errors=0")) {
-        reject(new Error(`Resize test expected wgpu_errors=0, got:\n${trimmedOut}`));
+        reject(new Error(`Resize test (${targetW}x${targetH}) expected wgpu_errors=0, got:\n${trimmedOut}`));
         return;
       }
-      const x11Resized = resizerOut.includes("RESIZED 700x510");
-      if (x11Resized) {
-        if (!trimmedOut.includes("size=700x510")) {
-          reject(new Error(`Resize test issued X11 resize to 700x510, but app reported:\n${trimmedOut}`));
+      const expectedToken = `RESIZED ${targetW}x${targetH}`;
+      const x11Resized = resizerOut.includes(expectedToken);
+      if (!x11Resized) {
+        reject(
+          new Error(
+            `Resize test (${targetW}x${targetH}) failed: X11 resize helper did not emit '${expectedToken}' (status=${resizerStatus}, out='${resizerOut.trim()}'); app output:\n${trimmedOut}`,
+          ),
+        );
+        return;
+      }
+      const framesMatch = /frames=(\d+)/.exec(trimmedOut);
+      if (!framesMatch || Number.parseInt(framesMatch[1], 10) > maxFrames) {
+        reject(
+          new Error(
+            `Resize test (${targetW}x${targetH}) exceeded frame bound ${maxFrames}, got:\n${trimmedOut}`,
+          ),
+        );
+        return;
+      }
+      if (!expectOversized) {
+        if (!trimmedOut.includes(`size=${targetW}x${targetH}`)) {
+          reject(
+            new Error(
+              `Resize test issued X11 resize to ${targetW}x${targetH}, but app reported:\n${trimmedOut}`,
+            ),
+          );
           return;
         }
         const m = /resizes=(\d+)/.exec(trimmedOut);
@@ -495,29 +546,38 @@ function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs) {
       }
       resolve({
         stdout: trimmedOut,
-        x11Resized,
-        resizerNote: pyBin ? resizerOut.trim() : "python3 unavailable",
+        x11Resized: true,
+        target: `${targetW}x${targetH}`,
+        resizerNote: resizerOut.trim(),
       });
     });
   });
 }
 
-async function runStarterResizeCheck(xvfbTool, directDisplay, binPath, cwd, timeoutMs) {
+async function runStarterResizeCheck(xvfbTool, directDisplay, binPath, cwd, timeoutMs, targetW = 700, targetH = 510, expectOversized = false) {
   if (xvfbTool.kind === "xvfb-run") {
-    const res = runUnderXvfb(
-      xvfbTool,
-      null,
-      process.execPath,
-      [__filename, "--_resize-child", "--bin", binPath, "--cwd", cwd, "--timeout-ms", String(timeoutMs)],
+    const childArgs = [
+      __filename,
+      "--_resize-child",
+      "--bin",
+      binPath,
+      "--cwd",
       cwd,
-      timeoutMs + 5000,
-    );
+      "--timeout-ms",
+      String(timeoutMs),
+      "--target-width",
+      String(targetW),
+      "--target-height",
+      String(targetH),
+    ];
+    if (expectOversized) childArgs.push("--expect-oversized");
+    const res = runUnderXvfb(xvfbTool, null, process.execPath, childArgs, cwd, timeoutMs + 5000);
     return JSON.parse(res.stdout.trim());
   }
   const prevDisplay = process.env.DISPLAY;
   process.env.DISPLAY = directDisplay;
   try {
-    return await runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs);
+    return await runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs, targetW, targetH, expectOversized);
   } finally {
     if (prevDisplay === undefined) delete process.env.DISPLAY;
     else process.env.DISPLAY = prevDisplay;
@@ -556,12 +616,29 @@ function runOversizedStartupCheck(xvfbTool, directDisplay, binPath, cwd, timeout
 }
 
 async function main() {
-  const { requireXvfb, mode, frames, timeoutMs, customBin, binArgs, resizeChild, childCwd } = parseArgs(
-    process.argv.slice(2),
-  );
+  const {
+    requireXvfb,
+    mode,
+    frames,
+    timeoutMs,
+    customBin,
+    binArgs,
+    resizeChild,
+    childCwd,
+    targetWidth,
+    targetHeight,
+    expectOversized,
+  } = parseArgs(process.argv.slice(2));
 
   if (resizeChild) {
-    const report = await runStarterResizeInCurrentDisplay(customBin, childCwd, timeoutMs);
+    const report = await runStarterResizeInCurrentDisplay(
+      customBin,
+      childCwd,
+      timeoutMs,
+      targetWidth,
+      targetHeight,
+      expectOversized,
+    );
     console.log(JSON.stringify(report));
     return;
   }
@@ -650,10 +727,22 @@ async function main() {
       }
 
       // Case 2: Live X11 window resize (640x480 -> 700x510).
-      const resizeReport = await runStarterResizeCheck(xvfbTool, directDisplay, binPath, tempDir, timeoutMs);
+      const resizeReport = await runStarterResizeCheck(xvfbTool, directDisplay, binPath, tempDir, timeoutMs, 700, 510, false);
 
       // Case 3: Oversized startup (--width 8193 --height 64) asserts clean non-abort error exit.
       const oversizedReport = runOversizedStartupCheck(xvfbTool, directDisplay, binPath, tempDir, timeoutMs);
+
+      // Case 4: Live X11 oversized resize (640x480 -> 8193x64) asserts bounded clean exit (no SIGABRT, no hang).
+      const oversizedResizeReport = await runStarterResizeCheck(
+        xvfbTool,
+        directDisplay,
+        binPath,
+        tempDir,
+        timeoutMs,
+        8193,
+        64,
+        true,
+      );
 
       console.log(
         JSON.stringify(
@@ -665,6 +754,7 @@ async function main() {
             normal: normalOut,
             resize: resizeReport,
             oversized: oversizedReport,
+            oversizedResize: oversizedResizeReport,
           },
           null,
           2,
