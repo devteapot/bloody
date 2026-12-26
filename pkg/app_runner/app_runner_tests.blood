@@ -1,0 +1,339 @@
+namespace app_runner
+
+@derive(Copy, std.Show)
+priv struct HeadlessCounter {
+	pub frames: u64 = 0u64
+	pub total_dt: f32 = 0.0f32
+	pub saw_gpu_dev: bool = false
+	pub saw_audio_dev: bool = false
+	pub last_frame_index: u64 = 0u64
+	pub last_width: u32 = 0u32
+	pub last_height: u32 = 0u32
+	pub gpu_errors: u32 = 0u32
+}
+
+test "app_runner clamp_frame_dt and delta_sec_from_ns clamp non-finite, negative, and spikes" {
+	let nan_f = std.f32.from_bits(0x7FC0_0000u32)
+	let inf_f = std.f32.from_bits(0x7F80_0000u32)
+	assert(app_runner.clamp_frame_dt(0.016f32, 0.1f32) == 0.016f32)
+	assert(app_runner.clamp_frame_dt(5.0f32, 0.1f32) == 0.1f32)
+	assert(app_runner.clamp_frame_dt(-0.5f32, 0.1f32) == 0.0f32)
+	assert(app_runner.clamp_frame_dt(nan_f, 0.1f32) == 0.0f32)
+	assert(app_runner.clamp_frame_dt(inf_f, 0.1f32) == 0.0f32)
+	assert(app_runner.clamp_frame_dt(1.0f32, nan_f) == app_runner.DEFAULT_MAX_FRAME_DT)
+	assert(app_runner.clamp_frame_dt(1.0f32, -1.0f32) == app_runner.DEFAULT_MAX_FRAME_DT)
+	assert(app_runner.clamp_frame_dt(1.0f32, 0.0f32) == 0.0f32)
+
+	// Monotonic nanosecond delta clamping.
+	assert(app_runner.delta_sec_from_ns(500u64, 500u64, 0.1f32) == 0.0f32)
+	assert(app_runner.delta_sec_from_ns(500u64, 100u64, 0.1f32) == 0.0f32)
+	let d16 = app_runner.delta_sec_from_ns(1_000_000_000u64, 1_016_000_000u64, 0.1f32)
+	assert(std.f32.abs(d16 - 0.016f32) < 0.0001f32)
+	assert(app_runner.delta_sec_from_ns(0u64, 5_000_000_000u64, 0.05f32) == 0.05f32)
+}
+
+test "app_runner init_gpu_for_window maps headless and rejects null windowed handles" {
+	provide { platform_native.WindowShim, gpu_native.NativeShim } {
+		let win = platform_native.open_window(platform_native.WindowConfig {
+			title: "Headless Init",
+			width: 320u32,
+			height: 240u32,
+			headless: true,
+		})
+		defer platform_native.close_window(win)
+		assert(!app_runner.handle_has_surface(win.handle))
+		let dev = app_runner.init_gpu_for_window(win, false)?
+		assert(dev != 0u64)
+		assert(gpu_native.device_error_count(dev) == 0u32)
+		gpu_native.device_shutdown(dev)
+
+		let bad_handles: Vec<platform_native.RawWindowHandle> = [
+			platform_native.RawWindowHandle.Wayland { display: 0u64, surface: 0u64, width: 640u32, height: 480u32 },
+			platform_native.RawWindowHandle.X11 { display: 0u64, window: 0u64, width: 640u32, height: 480u32 },
+			platform_native.RawWindowHandle.Metal { layer: 0u64, width: 640u32, height: 480u32 },
+			platform_native.RawWindowHandle.Win32 { hinstance: 0u64, hwnd: 0u64, width: 640u32, height: 480u32 },
+		]
+		for i in 0u64..bad_handles.len() {
+			let h = bad_handles[i]
+			assert(app_runner.handle_has_surface(h))
+			let ok = try {
+				let d = app_runner.init_gpu_for_handle(h, false)?
+				gpu_native.device_shutdown(d)
+				true
+			} catch {
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState | gpu_api.Error.InvalidHandle | gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(!ok)
+		}
+	}
+}
+
+test "app_runner run_headless_frames executes fixed frames, optional audio, and clean early exit" {
+	provide { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } {
+		let cfg = app_runner.AppConfig {
+			title: "Headless Test",
+			width: 320u32,
+			height: 180u32,
+			headless: true,
+			fixed_dt: 0.02f32,
+			max_frame_dt: 0.1f32,
+			open_audio: false,
+		}
+		let st = app_runner.run_headless_frames<HeadlessCounter>(cfg, 5u32, HeadlessCounter {}) { mut s, move ctx =>
+			assert(ctx.frame_index == s.frames)
+			assert(ctx.input.tick == s.frames)
+			assert(!ctx.resized && !ctx.has_surface)
+			assert(ctx.gpu_dev != 0u64)
+			assert(ctx.audio_dev == 0u64)
+			s.frames += 1u64
+			s.total_dt = s.total_dt + ctx.dt
+			s.saw_gpu_dev = ctx.gpu_dev != 0u64
+			s.last_frame_index = ctx.frame_index
+			s.last_width = ctx.width
+			s.last_height = ctx.height
+			s.gpu_errors = gpu_native.device_error_count(ctx.gpu_dev)
+			true
+		}?
+		assert(st.frames == 5u64)
+		assert(st.last_frame_index == 4u64)
+		assert(st.last_width == 320u32 && st.last_height == 180u32)
+		assert(std.f32.abs(st.total_dt - 0.1f32) < 0.0001f32)
+		assert(st.saw_gpu_dev && st.gpu_errors == 0u32)
+
+		// Session-scoped headless run with gpu_api.Gpu wired around the callback.
+		let session = app_runner.open_session(cfg)?
+		defer app_runner.close_session(session)
+		let (st_gpu, stats_gpu) = provide { gpu_native.Gpu.Native(session.gpu_dev) } {
+			app_runner.run_session_headless<HeadlessCounter>(session, 2u32, HeadlessCounter {}) { mut s, move ctx =>
+				if ctx.frame_index == 0u64 {
+					let rt: Option<gpu_api.Texture> = try {
+						Option.Some(gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+							width: 16u32,
+							height: 16u32,
+							format: .Rgba8Unorm,
+							usage: gpu_api.TEX_RENDER_ATTACHMENT,
+						})?)
+					} catch {
+						gpu_api.Error.InvalidHandle | gpu_api.Error.BadState | gpu_api.Error.SwapchainOutdated | gpu_api.Error.DeviceError(_) => Option.None,
+					}
+					match move rt {
+						Option.Some(t) => gpu_api.Gpu.destroy_texture(move t),
+						Option.None => assert(false),
+					}
+				}
+				s.frames += 1u64
+				s.gpu_errors = gpu_native.device_error_count(ctx.gpu_dev)
+				true
+			}
+		}
+		assert(st_gpu.frames == 2u64 && stats_gpu.frames_run == 2u64 && st_gpu.gpu_errors == 0u32)
+
+		// Audio enabled + early exit when callback returns false on frame 2.
+		let audio_cfg = app_runner.AppConfig {
+			title: "Headless Audio Early Stop",
+			width: 256u32,
+			height: 256u32,
+			headless: true,
+			fixed_dt: 0.016f32,
+			open_audio: true,
+		}
+		let st2 = app_runner.run_headless_frames<HeadlessCounter>(audio_cfg, 20u32, HeadlessCounter {}) { mut s, move ctx =>
+			s.frames += 1u64
+			s.saw_gpu_dev = ctx.gpu_dev != 0u64
+			s.saw_audio_dev = ctx.audio_dev != 0u64
+			s.last_frame_index = ctx.frame_index
+			ctx.frame_index < 2u64
+		}?
+		assert(st2.frames == 3u64)
+		assert(st2.last_frame_index == 2u64)
+		assert(st2.saw_gpu_dev && st2.saw_audio_dev)
+	}
+}
+
+test "app_runner drive_frame_loop_steps handles resize, occluded frames, SwapchainOutdated recovery, and close" {
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cfg = app_runner.AppConfig {
+			title: "Resize Recovery Test",
+			width: 800u32,
+			height: 600u32,
+			vsync: false,
+			fixed_dt: 0.016f32,
+			max_frame_dt: 0.05f32,
+		}
+		let poll_step: u64 = 0u64
+		let seen_sizes: Vec<(u32, u32, bool)> = []
+		let seen_dts: Vec<f32> = []
+		let (final_count, stats) = app_runner.drive_frame_loop_steps<u64>(
+			cfg,
+			true,
+			11u64,
+			0u64,
+			.Some(10u32),
+			0u64,
+			{ tick =>
+				let p = poll_step
+				poll_step += 1u64
+				if p == 0u64 {
+					// Initial frame at 800x600.
+					platform_native.PollResult {
+						should_close: false,
+						resized: false,
+						width: 800u32,
+						height: 600u32,
+						frame: input.InputFrame.empty(tick),
+					}
+				} else if p == 1u64 {
+					// Minimized/occluded frame must be skipped without reconfiguring to 0x0.
+					platform_native.PollResult {
+						should_close: false,
+						occluded: true,
+						resized: true,
+						width: 0u32,
+						height: 0u32,
+						frame: input.InputFrame.empty(tick),
+					}
+				} else if p == 2u64 {
+					// Resize to 1280x720 must reconfigure swapchain.
+					platform_native.PollResult {
+						should_close: false,
+						resized: true,
+						width: 1280u32,
+						height: 720u32,
+						frame: input.InputFrame.empty(tick),
+					}
+				} else if p == 3u64 {
+					// Steady frame at 1280x720 where callback triggers SwapchainOutdated recovery.
+					platform_native.PollResult {
+						should_close: false,
+						resized: false,
+						width: 1280u32,
+						height: 720u32,
+						frame: input.InputFrame.empty(tick),
+					}
+				} else {
+					// Window close ends the loop cleanly without invoking another frame.
+					platform_native.PollResult {
+						should_close: true,
+						resized: false,
+						width: 1280u32,
+						height: 720u32,
+						frame: input.InputFrame.empty(tick),
+					}
+				}
+			},
+			{ idx => if idx == 0u64 { 0.016f32 } else if idx == 1u64 { 0.5f32 } else { 0.02f32 } },
+			{ mut count, move ctx =>
+				seen_sizes.push((ctx.width, ctx.height, ctx.resized))
+				seen_dts.push(ctx.dt)
+				count += 1u64
+				if ctx.frame_index == 2u64 {
+					app_runner.FrameStep.SwapchainOutdated
+				} else {
+					app_runner.FrameStep.Continue
+				}
+			},
+		)
+
+		assert(final_count == 3u64)
+		assert(stats.frames_run == 3u64)
+		assert(stats.skipped_occluded == 1u64)
+		assert(stats.resize_reconfigures == 1u64)
+		assert(stats.outdated_recoveries == 1u64)
+		assert(stats.last_width == 1280u32 && stats.last_height == 720u32)
+
+		assert(seen_sizes.len() == 3u64)
+		assert(seen_sizes[0] == (800u32, 600u32, false))
+		assert(seen_sizes[1] == (1280u32, 720u32, true))
+		assert(seen_sizes[2] == (1280u32, 720u32, false))
+		// Frame 1 raw dt 0.5s was clamped to max_frame_dt 0.05s.
+		assert(seen_dts[0] == 0.016f32 && seen_dts[1] == 0.05f32 && seen_dts[2] == 0.02f32)
+
+		let caps = gpu_api.Gpu.capabilities()
+		assert(caps.swapchain_width == 1280u32 && caps.swapchain_height == 720u32)
+
+		// acquire_swapchain_or_recover succeeds on live surface and returns None on headless.
+		let live_ctx = app_runner.FrameCtx {
+			dt: 0.016f32,
+			frame_index: 0u64,
+			width: 1280u32,
+			height: 720u32,
+			resized: false,
+			input: input.InputFrame.empty(0u64),
+			gpu_dev: 11u64,
+			audio_dev: 0u64,
+			has_surface: true,
+		}
+		let sc_opt = app_runner.acquire_swapchain_or_recover(live_ctx, false)
+		match move sc_opt {
+			Option.Some(tex) => {
+				gpu_api.Gpu.present_swapchain_texture(move tex)
+			}
+			Option.None => {
+				assert(false)
+			}
+		}
+		let headless_ctx = app_runner.FrameCtx {
+			dt: 0.016f32,
+			frame_index: 0u64,
+			width: 1280u32,
+			height: 720u32,
+			resized: false,
+			input: input.InputFrame.empty(0u64),
+			gpu_dev: 11u64,
+			audio_dev: 0u64,
+			has_surface: false,
+		}
+		match app_runner.acquire_swapchain_or_recover(headless_ctx, false) {
+			Option.Some(tex) => {
+				gpu_api.Gpu.present_swapchain_texture(move tex)
+				assert(false)
+			}
+			Option.None => {}
+		}
+	}
+}
+
+test "app_runner run_native_timed clamps wall-clock deltas and stops cleanly on false" {
+	provide { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } {
+		let clock_steps: Vec<u64> = [1_000_000_000u64, 1_016_000_000u64, 2_000_000_000u64, 2_020_000_000u64]
+		let step_idx: u64 = 0u64
+		let recorded_dts: Vec<f32> = []
+		let cfg = app_runner.AppConfig {
+			title: "Timed Headless",
+			width: 160u32,
+			height: 90u32,
+			headless: true,
+			max_frame_dt: 0.05f32,
+		}
+		let count = app_runner.run_native_timed<u64>(
+			cfg,
+			0u64,
+			|| {
+				let i = if step_idx < clock_steps.len() { step_idx } else { clock_steps.len() - 1u64 }
+				step_idx += 1u64
+				clock_steps[i]
+			},
+			{ mut n, move ctx =>
+				recorded_dts.push(ctx.dt)
+				n += 1u64
+				n < 3u64
+			},
+		)?
+		assert(count == 3u64)
+		assert(recorded_dts.len() == 3u64)
+		assert(recorded_dts[0] == 0.0f32)
+		assert(recorded_dts[1] == 0.05f32)
+		assert(std.f32.abs(recorded_dts[2] - 0.02f32) < 0.0001f32)
+
+		// run_native runs fixed_dt frames until callback returns false and tears down cleanly.
+		let native_count = app_runner.run_native<u64>(cfg, 0u64) { mut n, move ctx =>
+			assert(ctx.width == 160u32 && ctx.height == 90u32 && ctx.gpu_dev != 0u64)
+			n += 1u64
+			n < 2u64
+		}?
+		assert(native_count == 2u64)
+	}
+}

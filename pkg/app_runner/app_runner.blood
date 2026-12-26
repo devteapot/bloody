@@ -1,0 +1,593 @@
+namespace app_runner
+
+pub const app_runner.DEFAULT_FIXED_DT: f32 = 0.016666668f32
+pub const app_runner.DEFAULT_MAX_FRAME_DT: f32 = 0.1f32
+
+@derive(std.Eq, std.Show)
+pub struct app_runner.AppConfig {
+	pub title: str = "Bloody App"
+	pub width: u32 = 1280u32
+	pub height: u32 = 720u32
+	pub vsync: bool = true
+	pub headless: bool = false
+	pub fixed_dt: f32 = app_runner.DEFAULT_FIXED_DT
+	pub max_frame_dt: f32 = app_runner.DEFAULT_MAX_FRAME_DT
+	pub open_audio: bool = false
+	pub force_fallback_gpu: bool = false
+}
+
+@derive(std.Show)
+pub struct app_runner.FrameCtx {
+	pub dt: f32
+	pub frame_index: u64
+	pub width: u32
+	pub height: u32
+	pub resized: bool
+	pub input: input.InputFrame
+	pub gpu_dev: u64
+	pub audio_dev: u64
+	pub scale_factor: f32 = 1.0f32
+	pub has_surface: bool = false
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum app_runner.FrameStep {
+	Continue
+	Stop
+	SwapchainOutdated
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct app_runner.LoopStats {
+	pub frames_run: u64 = 0u64
+	pub resize_reconfigures: u64 = 0u64
+	pub outdated_recoveries: u64 = 0u64
+	pub skipped_occluded: u64 = 0u64
+	pub last_width: u32 = 0u32
+	pub last_height: u32 = 0u32
+}
+
+/// Active native application session owning the OS window, GPU device, and optional audio device.
+/// Created by `app_runner.open_session` and torn down in LIFO order by `app_runner.close_session`.
+@derive(std.Show)
+pub struct app_runner.AppSession {
+	pub config: app_runner.AppConfig
+	pub window: platform_native.NativeWindow
+	pub gpu_dev: u64
+	pub audio_dev: u64
+	pub has_surface: bool
+}
+
+/// Clamps a frame delta in seconds into `[0, max_frame_dt]`.
+/// Non-finite or negative inputs clamp to `0.0`; non-finite or negative `max_frame_dt` falls back to `0.1`.
+pub fn app_runner.clamp_frame_dt(raw_dt: f32, max_frame_dt: f32) -> f32 {
+	if !std.f32.is_finite(raw_dt) || raw_dt <= 0.0f32 {
+		return 0.0f32
+	}
+	let cap = if std.f32.is_finite(max_frame_dt) && max_frame_dt >= 0.0f32 {
+		max_frame_dt
+	} else {
+		app_runner.DEFAULT_MAX_FRAME_DT
+	}
+	if raw_dt > cap { cap } else { raw_dt }
+}
+
+/// Computes a clamped frame delta in seconds from monotonic nanosecond timestamps.
+pub fn app_runner.delta_sec_from_ns(prev_ns: u64, now_ns: u64, max_frame_dt: f32) -> f32 {
+	if now_ns <= prev_ns {
+		return 0.0f32
+	}
+	let dt = ((now_ns - prev_ns).to_f64() / 1_000_000_000.0).to_f32()
+	app_runner.clamp_frame_dt(dt, max_frame_dt)
+}
+
+/// Maps any `platform_native.RawWindowHandle` variant directly to a surface-aware windowed or
+/// headless `gpu_native` device handle.
+pub fn app_runner.init_gpu_for_handle(
+	handle: platform_native.RawWindowHandle,
+	force_fallback: bool,
+) -> u64 needs { gpu_native.NativeShim } fails { gpu_api.Error } {
+	match handle {
+		platform_native.RawWindowHandle.Headless { .. } => {
+			gpu_native.device_init_headless(force_fallback)?
+		}
+		platform_native.RawWindowHandle.Wayland { display, surface, width, height } => {
+			gpu_native.device_init_windowed(
+				gpu_native.SURFACE_KIND_WAYLAND,
+				display,
+				surface,
+				width,
+				height,
+				force_fallback,
+			)?
+		}
+		platform_native.RawWindowHandle.X11 { display, window, width, height } => {
+			gpu_native.device_init_windowed(
+				gpu_native.SURFACE_KIND_X11,
+				display,
+				window,
+				width,
+				height,
+				force_fallback,
+			)?
+		}
+		platform_native.RawWindowHandle.Metal { layer, width, height } => {
+			gpu_native.device_init_windowed(
+				gpu_native.SURFACE_KIND_METAL,
+				layer,
+				0u64,
+				width,
+				height,
+				force_fallback,
+			)?
+		}
+		platform_native.RawWindowHandle.Win32 { hinstance, hwnd, width, height } => {
+			gpu_native.device_init_windowed(
+				gpu_native.SURFACE_KIND_WIN32,
+				hinstance,
+				hwnd,
+				width,
+				height,
+				force_fallback,
+			)?
+		}
+	}
+}
+
+/// Opens a `gpu_native` device compatible with `win`'s native OS surface or headless fallback.
+pub fn app_runner.init_gpu_for_window(
+	win: platform_native.NativeWindow,
+	force_fallback: bool,
+) -> u64 needs { gpu_native.NativeShim } fails { gpu_api.Error } {
+	app_runner.init_gpu_for_handle(win.handle, force_fallback)?
+}
+
+/// Returns `true` when `handle` represents a live OS presentation surface rather than a headless target.
+pub fn app_runner.handle_has_surface(handle: platform_native.RawWindowHandle) -> bool {
+	!(handle is platform_native.RawWindowHandle.Headless { .. })
+}
+
+/// Reconfigures the active GPU swapchain for the given dimensions and vsync mode.
+/// Returns `true` when reconfiguration succeeded, or `false` if dimensions are zero or the surface is outdated.
+pub fn app_runner.reconfigure_swapchain(
+	width: u32,
+	height: u32,
+	format: gpu_api.TextureFormat,
+	vsync: bool,
+) -> bool needs { gpu_api.Gpu } {
+	if width == 0u32 || height == 0u32 {
+		return false
+	}
+	try {
+		gpu_api.Gpu.configure_swapchain(gpu_api.SwapchainDesc {
+			width: width,
+			height: height,
+			format: format,
+			vsync: vsync,
+		})?
+		true
+	} catch {
+		gpu_api.Error.SwapchainOutdated => false,
+		gpu_api.Error.InvalidHandle => false,
+		gpu_api.Error.BadState => false,
+		gpu_api.Error.DeviceError(_) => false,
+	}
+}
+
+/// Acquires a swapchain texture, automatically reconfiguring and retrying once if `SwapchainOutdated` occurs.
+pub fn app_runner.acquire_swapchain_or_recover(
+	ctx: app_runner.FrameCtx,
+	vsync: bool,
+) -> Option<gpu_api.SwapchainTexture> needs { gpu_api.Gpu } {
+	if !ctx.has_surface || ctx.width == 0u32 || ctx.height == 0u32 {
+		return Option.None
+	}
+	let needs_reconfigure = try {
+		return Option.Some(gpu_api.Gpu.acquire_swapchain_texture()?)
+	} catch {
+		gpu_api.Error.SwapchainOutdated => true,
+		gpu_api.Error.InvalidHandle => false,
+		gpu_api.Error.BadState => false,
+		gpu_api.Error.DeviceError(_) => false,
+	}
+	if !needs_reconfigure {
+		return Option.None
+	}
+	let caps = gpu_api.Gpu.capabilities()
+	if !app_runner.reconfigure_swapchain(ctx.width, ctx.height, caps.swapchain_format, vsync) {
+		return Option.None
+	}
+	try {
+		Option.Some(gpu_api.Gpu.acquire_swapchain_texture()?)
+	} catch {
+		gpu_api.Error.SwapchainOutdated => Option.None,
+		gpu_api.Error.InvalidHandle => Option.None,
+		gpu_api.Error.BadState => Option.None,
+		gpu_api.Error.DeviceError(_) => Option.None,
+	}
+}
+
+/// Core frame loop driver supporting resize swapchain reconfiguration, occluded-frame skipping,
+/// clamped frame delta timing, and `FrameStep.SwapchainOutdated` recovery.
+pub fn app_runner.drive_frame_loop_steps<S>(
+	config: app_runner.AppConfig,
+	has_surface: bool,
+	gpu_dev: u64,
+	audio_dev: u64,
+	max_frames: Option<u32>,
+	move state: S,
+	poll_frame: (u64) -> platform_native.PollResult,
+	next_dt: (u64) -> f32,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> app_runner.FrameStep,
+) -> (S, app_runner.LoopStats) needs { gpu_api.Gpu } {
+	let caps = gpu_api.Gpu.capabilities()
+	let swap_fmt = caps.swapchain_format
+	let cur_w = config.width
+	let cur_h = config.height
+	let stats = app_runner.LoopStats {
+		frames_run: 0u64,
+		resize_reconfigures: 0u64,
+		outdated_recoveries: 0u64,
+		skipped_occluded: 0u64,
+		last_width: cur_w,
+		last_height: cur_h,
+	}
+
+	if has_surface && cur_w > 0u32 && cur_h > 0u32 {
+		let _ = app_runner.reconfigure_swapchain(cur_w, cur_h, swap_fmt, config.vsync)
+	}
+
+	let frame_index: u64 = 0u64
+	while true {
+		if max_frames is .Some(limit) && frame_index >= limit.to_u64() {
+			break
+		}
+		let polled = poll_frame(frame_index)
+		if polled.should_close {
+			break
+		}
+		if polled.occluded || (has_surface && (polled.width == 0u32 || polled.height == 0u32)) {
+			stats.skipped_occluded += 1u64
+			continue
+		}
+		let next_w = if polled.width > 0u32 { polled.width } else { cur_w }
+		let next_h = if polled.height > 0u32 { polled.height } else { cur_h }
+		let resized = polled.resized || next_w != cur_w || next_h != cur_h
+		cur_w = next_w
+		cur_h = next_h
+		stats.last_width = cur_w
+		stats.last_height = cur_h
+
+		if resized && has_surface && cur_w > 0u32 && cur_h > 0u32 {
+			if app_runner.reconfigure_swapchain(cur_w, cur_h, swap_fmt, config.vsync) {
+				stats.resize_reconfigures += 1u64
+			}
+		}
+
+		let dt = app_runner.clamp_frame_dt(next_dt(frame_index), config.max_frame_dt)
+		let ctx = app_runner.FrameCtx {
+			dt: dt,
+			frame_index: frame_index,
+			width: cur_w,
+			height: cur_h,
+			resized: resized,
+			input: polled.frame,
+			gpu_dev: gpu_dev,
+			audio_dev: audio_dev,
+			scale_factor: polled.scale_factor,
+			has_surface: has_surface,
+		}
+
+		let step = step_and_render(mut state, move ctx)
+		stats.frames_run += 1u64
+		frame_index += 1u64
+		match step {
+			app_runner.FrameStep.Continue => {}
+			app_runner.FrameStep.Stop => { break }
+			app_runner.FrameStep.SwapchainOutdated => {
+				if has_surface && cur_w > 0u32 && cur_h > 0u32 {
+					if app_runner.reconfigure_swapchain(cur_w, cur_h, swap_fmt, config.vsync) {
+						stats.outdated_recoveries += 1u64
+					}
+				}
+			}
+		}
+	}
+	(move state, stats)
+}
+
+/// Core boolean-callback frame loop driver shared by `run_native`, `run_native_timed`, and `run_headless_frames`.
+pub fn app_runner.drive_frame_loop<S>(
+	config: app_runner.AppConfig,
+	has_surface: bool,
+	gpu_dev: u64,
+	audio_dev: u64,
+	max_frames: Option<u32>,
+	move state: S,
+	poll_frame: (u64) -> platform_native.PollResult,
+	next_dt: (u64) -> f32,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> bool,
+) -> (S, app_runner.LoopStats) needs { gpu_api.Gpu } {
+	app_runner.drive_frame_loop_steps<S>(
+		config,
+		has_surface,
+		gpu_dev,
+		audio_dev,
+		max_frames,
+		move state,
+		poll_frame,
+		next_dt,
+		{ mut st, move ctx =>
+			if step_and_render(mut st, move ctx) {
+				app_runner.FrameStep.Continue
+			} else {
+				app_runner.FrameStep.Stop
+			}
+		},
+	)
+}
+
+/// Opens a native application session: creates the OS or headless window, initializes a
+/// surface-compatible `gpu_native` device via `init_gpu_for_window`, and optionally initializes
+/// native audio when `config.open_audio` is true. Pair with `defer app_runner.close_session(session)`.
+pub fn app_runner.open_session(
+	config: app_runner.AppConfig,
+) -> app_runner.AppSession needs { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } fails { gpu_api.Error } {
+	let win = platform_native.open_window(platform_native.WindowConfig {
+		title: config.title.clone(),
+		width: config.width,
+		height: config.height,
+		headless: config.headless,
+	})
+	let gpu_dev = try {
+		app_runner.init_gpu_for_window(win, config.force_fallback_gpu)?
+	} catch {
+		e => {
+			platform_native.close_window(win)
+			fail e
+		}
+	}
+	let audio_dev = if config.open_audio {
+		audio_native.device_init(!config.headless)
+	} else {
+		0u64
+	}
+	let has_surface = app_runner.handle_has_surface(win.handle)
+	let (init_w, init_h) = win.handle.dimensions()
+	let eff_config = app_runner.AppConfig {
+		title: config.title.clone(),
+		width: if init_w > 0u32 { init_w } else { config.width },
+		height: if init_h > 0u32 { init_h } else { config.height },
+		vsync: config.vsync,
+		headless: config.headless,
+		fixed_dt: config.fixed_dt,
+		max_frame_dt: config.max_frame_dt,
+		open_audio: config.open_audio,
+		force_fallback_gpu: config.force_fallback_gpu,
+	}
+	app_runner.AppSession {
+		config: eff_config,
+		window: win,
+		gpu_dev: gpu_dev,
+		audio_dev: audio_dev,
+		has_surface: has_surface,
+	}
+}
+
+/// Shuts down an `app_runner.AppSession` in LIFO order: audio first, GPU second, OS window last.
+pub fn app_runner.close_session(
+	session: app_runner.AppSession,
+) needs { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } {
+	if session.audio_dev != 0u64 {
+		audio_native.device_shutdown(session.audio_dev)
+	}
+	if session.gpu_dev != 0u64 {
+		gpu_native.device_shutdown(session.gpu_dev)
+	}
+	platform_native.close_window(session.window)
+}
+
+/// Runs the native frame loop on an open `AppSession` with `gpu_api.Gpu` already provided in the
+/// caller's scope, allowing closures to call `gpu_api.Gpu.*` directly.
+pub fn app_runner.run_session<S>(
+	session: app_runner.AppSession,
+	move state: S,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> bool,
+) -> (S, app_runner.LoopStats) needs { platform_native.WindowShim, gpu_api.Gpu } {
+	let win = session.window
+	let fixed_dt = session.config.fixed_dt
+	app_runner.drive_frame_loop<S>(
+		session.config.clone(),
+		session.has_surface,
+		session.gpu_dev,
+		session.audio_dev,
+		.None,
+		move state,
+		{ tick => platform_native.poll_input(win, tick) },
+		{ _ => fixed_dt },
+		step_and_render,
+	)
+}
+
+/// Runs the native frame loop on an open `AppSession` with explicit `FrameStep` swapchain recovery.
+pub fn app_runner.run_session_steps<S>(
+	session: app_runner.AppSession,
+	move state: S,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> app_runner.FrameStep,
+) -> (S, app_runner.LoopStats) needs { platform_native.WindowShim, gpu_api.Gpu } {
+	let win = session.window
+	let fixed_dt = session.config.fixed_dt
+	app_runner.drive_frame_loop_steps<S>(
+		session.config.clone(),
+		session.has_surface,
+		session.gpu_dev,
+		session.audio_dev,
+		.None,
+		move state,
+		{ tick => platform_native.poll_input(win, tick) },
+		{ _ => fixed_dt },
+		step_and_render,
+	)
+}
+
+/// Runs a deterministic fixed-frame headless/offscreen loop on an open `AppSession` with
+/// `gpu_api.Gpu` already provided in the caller's scope.
+pub fn app_runner.run_session_headless<S>(
+	session: app_runner.AppSession,
+	frames: u32,
+	move state: S,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> bool,
+) -> (S, app_runner.LoopStats) needs { platform_native.WindowShim, gpu_api.Gpu } {
+	let win = session.window
+	let fixed_dt = session.config.fixed_dt
+	app_runner.drive_frame_loop<S>(
+		session.config.clone(),
+		session.has_surface,
+		session.gpu_dev,
+		session.audio_dev,
+		.Some(frames),
+		move state,
+		{ tick => platform_native.poll_input(win, tick) },
+		{ _ => fixed_dt },
+		step_and_render,
+	)
+}
+
+priv fn run_lifecycle_steps_inner<S>(
+	config: app_runner.AppConfig,
+	max_frames: Option<u32>,
+	move state: S,
+	next_dt: (u64) -> f32,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> app_runner.FrameStep,
+) -> S needs { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } fails { gpu_api.Error } {
+	let session = app_runner.open_session(config)?
+	defer app_runner.close_session(session)
+
+	let win = session.window
+	if session.audio_dev != 0u64 {
+		provide { gpu_native.Gpu.Native(session.gpu_dev), audio_native.Audio.Native(session.audio_dev) } {
+			let (out_state, _) = app_runner.drive_frame_loop_steps<S>(
+				session.config.clone(),
+				session.has_surface,
+				session.gpu_dev,
+				session.audio_dev,
+				max_frames,
+				move state,
+				{ tick => platform_native.poll_input(win, tick) },
+				next_dt,
+				step_and_render,
+			)
+			out_state
+		}
+	} else {
+		provide { gpu_native.Gpu.Native(session.gpu_dev) } {
+			let (out_state, _) = app_runner.drive_frame_loop_steps<S>(
+				session.config.clone(),
+				session.has_surface,
+				session.gpu_dev,
+				0u64,
+				max_frames,
+				move state,
+				{ tick => platform_native.poll_input(win, tick) },
+				next_dt,
+				step_and_render,
+			)
+			out_state
+		}
+	}
+}
+
+priv fn run_lifecycle_inner<S>(
+	config: app_runner.AppConfig,
+	max_frames: Option<u32>,
+	move state: S,
+	next_dt: (u64) -> f32,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> bool,
+) -> S needs { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } fails { gpu_api.Error } {
+	run_lifecycle_steps_inner<S>(
+		config,
+		max_frames,
+		move state,
+		next_dt,
+		{ mut st, move ctx =>
+			if step_and_render(mut st, move ctx) {
+				app_runner.FrameStep.Continue
+			} else {
+				app_runner.FrameStep.Stop
+			}
+		},
+	)?
+}
+
+/// Runs a native windowed (or headless-fallback) application loop with fixed-delta stepping.
+/// Owns window creation, surface-aware GPU device initialization, optional native audio setup,
+/// input polling, swapchain resize recovery, and LIFO resource teardown.
+pub fn app_runner.run_native<S>(
+	config: app_runner.AppConfig,
+	move state: S,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> bool,
+) -> S needs { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } fails { gpu_api.Error } {
+	let fixed_dt = config.fixed_dt
+	run_lifecycle_inner<S>(config, .None, move state, { _ => fixed_dt }, step_and_render)?
+}
+
+/// Runs a native windowed application loop with explicit `FrameStep` outcomes, including
+/// automatic swapchain reconfiguration when `FrameStep.SwapchainOutdated` is returned.
+pub fn app_runner.run_native_steps<S>(
+	config: app_runner.AppConfig,
+	move state: S,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> app_runner.FrameStep,
+) -> S needs { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } fails { gpu_api.Error } {
+	let fixed_dt = config.fixed_dt
+	run_lifecycle_steps_inner<S>(config, .None, move state, { _ => fixed_dt }, step_and_render)?
+}
+
+/// Runs a native windowed application loop with wall-clock clamped frame deltas sampled from `now_ns`.
+pub fn app_runner.run_native_timed<S>(
+	config: app_runner.AppConfig,
+	move state: S,
+	now_ns: () -> u64,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> bool,
+) -> S needs { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } fails { gpu_api.Error } {
+	let max_dt = config.max_frame_dt
+	let last_ns = now_ns()
+	run_lifecycle_inner<S>(
+		config,
+		.None,
+		move state,
+		{ frame_idx =>
+			let cur_ns = now_ns()
+			let dt = if frame_idx == 0u64 {
+				0.0f32
+			} else {
+				app_runner.delta_sec_from_ns(last_ns, cur_ns, max_dt)
+			}
+			last_ns = cur_ns
+			dt
+		},
+		step_and_render,
+	)?
+}
+
+/// Runs a deterministic headless/offscreen lifecycle for up to `frames` frames (or until
+/// `step_and_render` returns `false`), using the exact same GPU/audio lifecycle as `run_native`.
+pub fn app_runner.run_headless_frames<S>(
+	config: app_runner.AppConfig,
+	frames: u32,
+	move state: S,
+	step_and_render: (mut S, move app_runner.FrameCtx) -> bool,
+) -> S needs { platform_native.WindowShim, gpu_native.NativeShim, audio_native.AudioShim } fails { gpu_api.Error } {
+	let hcfg = app_runner.AppConfig {
+		title: config.title.clone(),
+		width: config.width,
+		height: config.height,
+		vsync: config.vsync,
+		headless: true,
+		fixed_dt: config.fixed_dt,
+		max_frame_dt: config.max_frame_dt,
+		open_audio: config.open_audio,
+		force_fallback_gpu: config.force_fallback_gpu,
+	}
+	let fixed_dt = hcfg.fixed_dt
+	run_lifecycle_inner<S>(hcfg, .Some(frames), move state, { _ => fixed_dt }, step_and_render)?
+}
