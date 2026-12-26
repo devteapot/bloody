@@ -344,7 +344,7 @@ pub fn physics3d.voxel_dda_raycast(
 }
 
 /// Collision query service consumed by `move_and_slide_3d_query` and `move_and_slide_3d_ex_query`.
-/// Standalone games can supply custom geometry layers without depending on `ecs`, `Columns`, or `BvhTree3D`.
+/// Standalone games can supply custom geometry layers without depending on `ecs`, `Columns`, or `spatial.Bvh3D`.
 pub service ColliderQuery3D {
 	fn depenetrate(ch: physics3d.Character3D) -> spatial.WorldPos
 	fn sweep_capsule(
@@ -367,6 +367,777 @@ pub service ColliderQuery3D {
 		layer_bits: u32,
 		mask_bits: u32,
 	) -> Vec<bloody_core.Entity>
+}
+
+priv struct SlidePlanes3D {
+	pub nx: [f64; 8]
+	pub ny: [f64; 8]
+	pub nz: [f64; 8]
+	pub count: u64
+}
+
+priv fn slide_planes_new() -> SlidePlanes3D {
+	SlidePlanes3D {
+		nx: [0.0; 8],
+		ny: [0.0; 8],
+		nz: [0.0; 8],
+		count: 0u64,
+	}
+}
+
+priv fn slide_planes_add(
+	mut planes: SlidePlanes3D,
+	nx: f64,
+	ny: f64,
+	nz: f64,
+	cur_vx: f64,
+	cur_vy: f64,
+	cur_vz: f64,
+	cur_rem_x: f64,
+	cur_rem_y: f64,
+	cur_rem_z: f64,
+) -> bool {
+	let len_sq = nx * nx + ny * ny + nz * nz
+	if !(len_sq > 1e-12) {
+		return false
+	}
+	let inv = 1.0 / std.f64.sqrt(len_sq)
+	let ux = nx * inv
+	let uy = ny * inv
+	let uz = nz * inv
+	let dv = cur_vx * ux + cur_vy * uy + cur_vz * uz
+	let dr = cur_rem_x * ux + cur_rem_y * uy + cur_rem_z * uz
+	let violated = dv < -1e-9 || dr < -1e-9
+	for i in 0..planes.count {
+		let dx = ux - planes.nx[i]
+		let dy = uy - planes.ny[i]
+		let dz = uz - planes.nz[i]
+		let diff_sq = dx * dx + dy * dy + dz * dz
+		if diff_sq <= 1e-24 || (!violated && diff_sq <= 2e-12) {
+			return true
+		}
+	}
+	if planes.count >= 8u64 {
+		return false
+	}
+	let idx = planes.count
+	planes.nx[idx] = ux
+	planes.ny[idx] = uy
+	planes.nz[idx] = uz
+	planes.count = idx + 1u64
+	true
+}
+
+priv fn recovery_planes_contains(
+	rec_nx: [f64],
+	rec_ny: [f64],
+	rec_nz: [f64],
+	nx: f64,
+	ny: f64,
+	nz: f64,
+) -> bool {
+	let len_sq = nx * nx + ny * ny + nz * nz
+	if !(len_sq > 1e-12) {
+		return false
+	}
+	let inv = 1.0 / std.f64.sqrt(len_sq)
+	let ux = nx * inv
+	let uy = ny * inv
+	let uz = nz * inv
+	for i in 0..rec_nx.len() {
+		let dx = ux - rec_nx[i]
+		let dy = uy - rec_ny[i]
+		let dz = uz - rec_nz[i]
+		if dx * dx + dy * dy + dz * dz <= 1e-24 {
+			return true
+		}
+	}
+	false
+}
+
+priv fn recovery_planes_push(
+	mut rec_nx: Vec<f64>,
+	mut rec_ny: Vec<f64>,
+	mut rec_nz: Vec<f64>,
+	nx: f64,
+	ny: f64,
+	nz: f64,
+) -> bool {
+	let len_sq = nx * nx + ny * ny + nz * nz
+	if !(len_sq > 1e-12) {
+		return false
+	}
+	let inv = 1.0 / std.f64.sqrt(len_sq)
+	let ux = nx * inv
+	let uy = ny * inv
+	let uz = nz * inv
+	for i in 0..rec_nx.len() {
+		let dx = ux - rec_nx[i]
+		let dy = uy - rec_ny[i]
+		let dz = uz - rec_nz[i]
+		if dx * dx + dy * dy + dz * dz <= 1e-24 {
+			return true
+		}
+	}
+	rec_nx.push(ux)
+	rec_ny.push(uy)
+	rec_nz.push(uz)
+	true
+}
+
+/// Exact 3D minimum-norm affine projection onto `{ u : dot(u, n_i) >= 0, dot(u, f) >= floor_min }`
+/// over an arbitrary number of unit obstacle normals using incremental active-set dimension reduction
+/// (3D to 2D to 1D). Returns `.None` if infeasible.
+priv fn recovery_planes_clip_with_floor(
+	rec_nx: [f64],
+	rec_ny: [f64],
+	rec_nz: [f64],
+	fx: f64,
+	fy: f64,
+	fz: f64,
+	floor_min: f64,
+	vx: f64,
+	vy: f64,
+	vz: f64,
+) -> Option<(f64, f64, f64)> {
+	let v_len_sq = vx * vx + vy * vy + vz * vz
+	if !v_len_sq.is_finite() || !floor_min.is_finite() {
+		return .None
+	}
+	let scale = std.f64.max(1.0, std.f64.max(std.f64.sqrt(v_len_sq), std.f64.abs(floor_min)))
+	let floor_nonzero = std.f64.abs(floor_min) > 1e-12
+	let final_tol = 1e-9
+
+	// Step 0: satisfy floor constraint `dot(u, f) >= floor_min`.
+	let ux = vx
+	let uy = vy
+	let uz = vz
+	let df0 = vx * fx + vy * fy + vz * fz
+	if df0 < floor_min {
+		let shift0 = floor_min - df0
+		ux = vx + shift0 * fx
+		uy = vy + shift0 * fy
+		uz = vz + shift0 * fz
+	}
+
+	let count = rec_nx.len()
+	for i in 0..count {
+		let nix = rec_nx[i]
+		let niy = rec_ny[i]
+		let niz = rec_nz[i]
+		let u_scale = std.f64.max(scale, std.f64.sqrt(ux * ux + uy * uy + uz * uz))
+		let u_tol = std.f64.min(5e-10, 1e-12 * u_scale)
+		if ux * nix + uy * niy + uz * niz >= -u_tol {
+			continue
+		}
+
+		// Plane `i` must be active (`dot(u, n_i) == 0`). Solve the exact 2D subproblem on `E_i`.
+		let vn = vx * nix + vy * niy + vz * niz
+		let v2x = vx - vn * nix
+		let v2y = vy - vn * niy
+		let v2z = vz - vn * niz
+
+		// Project floor normal onto `E_i` via Gram-Schmidt to avoid cancellation near `f == +-n_i`.
+		let nf = nix * fx + niy * fy + niz * fz
+		let bx = if nf >= 0.0 { fx - nix } else { fx + nix }
+		let by = if nf >= 0.0 { fy - niy } else { fy + niy }
+		let bz = if nf >= 0.0 { fz - niz } else { fz + niz }
+		let bdot = bx * nix + by * niy + bz * niz
+		let f2x = bx - bdot * nix
+		let f2y = by - bdot * niy
+		let f2z = bz - bdot * niz
+		let f2_len_sq = f2x * f2x + f2y * f2y + f2z * f2z
+
+		let u2x = v2x
+		let u2y = v2y
+		let u2z = v2z
+		if !(f2_len_sq > 1e-24) {
+			if floor_min > final_tol {
+				return .None
+			}
+		} else {
+			let f2_len = std.f64.sqrt(f2_len_sq)
+			let inv_f2 = 1.0 / f2_len
+			let t2x = f2x * inv_f2
+			let t2y = f2y * inv_f2
+			let t2z = f2z * inv_f2
+			let v2_t2 = v2x * t2x + v2y * t2y + v2z * t2z
+			let df2 = v2_t2 * f2_len
+			if df2 < floor_min {
+				let shift = floor_min * inv_f2 - v2_t2
+				u2x = v2x + shift * t2x
+				u2y = v2y + shift * t2y
+				u2z = v2z + shift * t2z
+			}
+		}
+		if !u2x.is_finite() || !u2y.is_finite() || !u2z.is_finite() {
+			return .None
+		}
+
+		for j in 0..i {
+			let njx = rec_nx[j]
+			let njy = rec_ny[j]
+			let njz = rec_nz[j]
+			let u2_scale = std.f64.max(scale, std.f64.sqrt(u2x * u2x + u2y * u2y + u2z * u2z))
+			let u2_tol = std.f64.min(5e-10, 1e-12 * u2_scale)
+			if u2x * njx + u2y * njy + u2z * njz >= -u2_tol {
+				continue
+			}
+
+			// Plane `j` is also active on `E_i`. Solve the exact 1D interval on `L_{i,j} = { t * d }`.
+			match slide_planes_crease(nix, niy, niz, njx, njy, njz) {
+				.None => {
+					return .None
+				}
+				.Some(d) => {
+					let (dx, dy, dz) = d
+					let t_lo = std.f64.NEG_INFINITY
+					let t_hi = std.f64.INFINITY
+					let df = dx * fx + dy * fy + dz * fz
+					if df > 1e-12 {
+						let bound = if floor_nonzero { floor_min / df } else { 0.0 }
+						if bound > t_lo {
+							t_lo = bound
+						}
+					} else if df < -1e-12 {
+						let bound = if floor_nonzero { floor_min / df } else { 0.0 }
+						if bound < t_hi {
+							t_hi = bound
+						}
+					} else if floor_min > final_tol {
+						return .None
+					}
+
+					for k in 0..j {
+						let ak = dx * rec_nx[k] + dy * rec_ny[k] + dz * rec_nz[k]
+						if ak > 1e-12 {
+							if 0.0 > t_lo {
+								t_lo = 0.0
+							}
+						} else if ak < -1e-12 {
+							if 0.0 < t_hi {
+								t_hi = 0.0
+							}
+						}
+					}
+
+					if t_lo > t_hi {
+						let t_scale = std.f64.max(scale, std.f64.max(std.f64.abs(t_lo), std.f64.abs(t_hi)))
+						if t_lo > t_hi + 1e-11 * t_scale {
+							return .None
+						}
+						let mid = 0.5 * (t_lo + t_hi)
+						t_lo = mid
+						t_hi = mid
+					}
+
+					let t_opt = vx * dx + vy * dy + vz * dz
+					if t_opt < t_lo {
+						t_opt = t_lo
+					}
+					if t_opt > t_hi {
+						t_opt = t_hi
+					}
+					u2x = dx * t_opt
+					u2y = dy * t_opt
+					u2z = dz * t_opt
+					if !u2x.is_finite() || !u2y.is_finite() || !u2z.is_finite() {
+						return .None
+					}
+				}
+			}
+		}
+
+		ux = u2x
+		uy = u2y
+		uz = u2z
+	}
+
+	if !ux.is_finite() || !uy.is_finite() || !uz.is_finite() {
+		return .None
+	}
+	if ux * fx + uy * fy + uz * fz < floor_min - final_tol {
+		return .None
+	}
+	for i in 0..count {
+		if ux * rec_nx[i] + uy * rec_ny[i] + uz * rec_nz[i] < -final_tol {
+			return .None
+		}
+	}
+	.Some((ux, uy, uz))
+}
+
+/// Computes a unit crease direction orthogonal to both unit normals using Gram-Schmidt orthogonalization
+/// so nearly parallel and nearly antiparallel plane pairs stay accurate in `f64`.
+priv fn slide_planes_crease(
+	nix: f64,
+	niy: f64,
+	niz: f64,
+	njx: f64,
+	njy: f64,
+	njz: f64,
+) -> Option<(f64, f64, f64)> {
+	let d = nix * njx + niy * njy + niz * njz
+	let bx = if d >= 0.0 { njx - nix } else { njx + nix }
+	let by = if d >= 0.0 { njy - niy } else { njy + niy }
+	let bz = if d >= 0.0 { njz - niz } else { njz + niz }
+	let bdot = bx * nix + by * niy + bz * niz
+	let px = bx - bdot * nix
+	let py = by - bdot * niy
+	let pz = bz - bdot * niz
+	let p_len_sq = px * px + py * py + pz * pz
+	if !(p_len_sq > 1e-24) {
+		return .None
+	}
+	let inv_p = 1.0 / std.f64.sqrt(p_len_sq)
+	let tx = px * inv_p
+	let ty = py * inv_p
+	let tz = pz * inv_p
+	let ux = niy * tz - niz * ty
+	let uy = niz * tx - nix * tz
+	let uz = nix * ty - niy * tx
+	let u_len_sq = ux * ux + uy * uy + uz * uz
+	if !(u_len_sq > 1e-24) {
+		return .None
+	}
+	let inv_u = 1.0 / std.f64.sqrt(u_len_sq)
+	.Some((ux * inv_u, uy * inv_u, uz * inv_u))
+}
+
+priv fn slide_planes_feasible(planes: SlidePlanes3D, vx: f64, vy: f64, vz: f64, tol: f64) -> bool {
+	if !vx.is_finite() || !vy.is_finite() || !vz.is_finite() {
+		return false
+	}
+	for i in 0..planes.count {
+		if vx * planes.nx[i] + vy * planes.ny[i] + vz * planes.nz[i] < -tol {
+			return false
+		}
+	}
+	true
+}
+
+/// Projects `(vx, vy, vz)` onto the feasible cone `{ u : dot(u, n_i) >= 0 }` across all accumulated planes.
+priv fn slide_planes_clip(planes: SlidePlanes3D, vx: f64, vy: f64, vz: f64) -> (f64, f64, f64) {
+	if planes.count == 0u64 {
+		return (vx, vy, vz)
+	}
+	let v_len_sq = vx * vx + vy * vy + vz * vz
+	if !(v_len_sq > 0.0) || !v_len_sq.is_finite() {
+		return (0.0, 0.0, 0.0)
+	}
+	let tol = 1e-9 * std.f64.max(1.0, std.f64.sqrt(v_len_sq))
+	if slide_planes_feasible(planes, vx, vy, vz, tol) {
+		return (vx, vy, vz)
+	}
+
+	let best_x = 0.0
+	let best_y = 0.0
+	let best_z = 0.0
+	let best_dist_sq = v_len_sq
+
+	// 1-plane candidates: project onto each violated plane.
+	for i in 0..planes.count {
+		let d = vx * planes.nx[i] + vy * planes.ny[i] + vz * planes.nz[i]
+		if d < 0.0 {
+			let cx = vx - d * planes.nx[i]
+			let cy = vy - d * planes.ny[i]
+			let cz = vz - d * planes.nz[i]
+			if slide_planes_feasible(planes, cx, cy, cz, tol) {
+				let dx = cx - vx
+				let dy = cy - vy
+				let dz = cz - vz
+				let dist_sq = dx * dx + dy * dy + dz * dz
+				if dist_sq < best_dist_sq {
+					best_dist_sq = dist_sq
+					best_x = cx
+					best_y = cy
+					best_z = cz
+				}
+			}
+		}
+	}
+
+	// 2-plane crease candidates: project onto orthogonalized crease line of `(n_i, n_j)`.
+	for i in 0..planes.count {
+		let nix = planes.nx[i]
+		let niy = planes.ny[i]
+		let niz = planes.nz[i]
+		for j in (i + 1u64)..planes.count {
+			let njx = planes.nx[j]
+			let njy = planes.ny[j]
+			let njz = planes.nz[j]
+			if slide_planes_crease(nix, niy, niz, njx, njy, njz) is .Some(e) {
+				let (ex, ey, ez) = e
+				let proj = vx * ex + vy * ey + vz * ez
+				let cx = ex * proj
+				let cy = ey * proj
+				let cz = ez * proj
+				if slide_planes_feasible(planes, cx, cy, cz, tol) {
+					let dx = cx - vx
+					let dy = cy - vy
+					let dz = cz - vz
+					let dist_sq = dx * dx + dy * dy + dz * dz
+					if dist_sq < best_dist_sq {
+						best_dist_sq = dist_sq
+						best_x = cx
+						best_y = cy
+						best_z = cz
+					}
+				}
+			}
+		}
+	}
+
+	(best_x, best_y, best_z)
+}
+
+/// Clips `(vx, vy, vz)` when a distinct plane overflows the fixed 8-plane array so no inward component remains.
+priv fn slide_planes_clip_overflow(
+	planes: SlidePlanes3D,
+	vx: f64,
+	vy: f64,
+	vz: f64,
+	nx: f64,
+	ny: f64,
+	nz: f64,
+) -> (f64, f64, f64) {
+	let (cx, cy, cz) = slide_planes_clip(planes, vx, vy, vz)
+	let len_sq = nx * nx + ny * ny + nz * nz
+	if !(len_sq > 1e-12) {
+		return (0.0, 0.0, 0.0)
+	}
+	let inv = 1.0 / std.f64.sqrt(len_sq)
+	let ux = nx * inv
+	let uy = ny * inv
+	let uz = nz * inv
+	let d = cx * ux + cy * uy + cz * uz
+	if d >= 0.0 {
+		return (cx, cy, cz)
+	}
+	let qx = cx - d * ux
+	let qy = cy - d * uy
+	let qz = cz - d * uz
+	let c_len_sq = cx * cx + cy * cy + cz * cz
+	let tol = 1e-9 * std.f64.max(1.0, std.f64.sqrt(c_len_sq))
+	if slide_planes_feasible(planes, qx, qy, qz, tol) {
+		(qx, qy, qz)
+	} else {
+		(0.0, 0.0, 0.0)
+	}
+}
+
+/// Clips `(vx, vy, vz)` when a steep wall's physical and horizontalized planes overflow the 8-plane array.
+priv fn slide_planes_clip_overflow_pair(
+	planes: SlidePlanes3D,
+	vx: f64,
+	vy: f64,
+	vz: f64,
+	n1x: f64,
+	n1y: f64,
+	n1z: f64,
+	n2x: f64,
+	n2y: f64,
+	n2z: f64,
+) -> (f64, f64, f64) {
+	let len1_sq = n1x * n1x + n1y * n1y + n1z * n1z
+	let len2_sq = n2x * n2x + n2y * n2y + n2z * n2z
+	if !(len1_sq > 1e-12) || !(len2_sq > 1e-12) {
+		return (0.0, 0.0, 0.0)
+	}
+	let inv1 = 1.0 / std.f64.sqrt(len1_sq)
+	let u1x = n1x * inv1
+	let u1y = n1y * inv1
+	let u1z = n1z * inv1
+	let inv2 = 1.0 / std.f64.sqrt(len2_sq)
+	let u2x = n2x * inv2
+	let u2y = n2y * inv2
+	let u2z = n2z * inv2
+
+	let (cx, cy, cz) = slide_planes_clip(planes, vx, vy, vz)
+	let c_len_sq = cx * cx + cy * cy + cz * cz
+	if !(c_len_sq > 0.0) || !c_len_sq.is_finite() {
+		return (0.0, 0.0, 0.0)
+	}
+	let tol = 1e-9 * std.f64.max(1.0, std.f64.sqrt(c_len_sq))
+	let d1 = cx * u1x + cy * u1y + cz * u1z
+	let d2 = cx * u2x + cy * u2y + cz * u2z
+	if d1 >= -tol && d2 >= -tol {
+		return (cx, cy, cz)
+	}
+
+	let best_x = 0.0
+	let best_y = 0.0
+	let best_z = 0.0
+	let best_dist_sq = vx * vx + vy * vy + vz * vz
+
+	if d1 < 0.0 {
+		let qx = cx - d1 * u1x
+		let qy = cy - d1 * u1y
+		let qz = cz - d1 * u1z
+		if qx * u2x + qy * u2y + qz * u2z >= -tol && slide_planes_feasible(planes, qx, qy, qz, tol) {
+			let dx = qx - vx
+			let dy = qy - vy
+			let dz = qz - vz
+			let dist_sq = dx * dx + dy * dy + dz * dz
+			if dist_sq < best_dist_sq {
+				best_dist_sq = dist_sq
+				best_x = qx
+				best_y = qy
+				best_z = qz
+			}
+		}
+	}
+
+	if d2 < 0.0 {
+		let qx = cx - d2 * u2x
+		let qy = cy - d2 * u2y
+		let qz = cz - d2 * u2z
+		if qx * u1x + qy * u1y + qz * u1z >= -tol && slide_planes_feasible(planes, qx, qy, qz, tol) {
+			let dx = qx - vx
+			let dy = qy - vy
+			let dz = qz - vz
+			let dist_sq = dx * dx + dy * dy + dz * dz
+			if dist_sq < best_dist_sq {
+				best_dist_sq = dist_sq
+				best_x = qx
+				best_y = qy
+				best_z = qz
+			}
+		}
+	}
+
+	if slide_planes_crease(u1x, u1y, u1z, u2x, u2y, u2z) is .Some(e) {
+		let (ex, ey, ez) = e
+		let proj = cx * ex + cy * ey + cz * ez
+		let qx = ex * proj
+		let qy = ey * proj
+		let qz = ez * proj
+		if qx * u1x + qy * u1y + qz * u1z >= -tol
+			&& qx * u2x + qy * u2y + qz * u2z >= -tol
+			&& slide_planes_feasible(planes, qx, qy, qz, tol)
+		{
+			let dx = qx - vx
+			let dy = qy - vy
+			let dz = qz - vz
+			let dist_sq = dx * dx + dy * dy + dz * dz
+			if dist_sq < best_dist_sq {
+				best_dist_sq = dist_sq
+				best_x = qx
+				best_y = qy
+				best_z = qz
+			}
+		}
+	}
+
+	(best_x, best_y, best_z)
+}
+
+priv fn slide_planes_affine_feasible(
+	planes: SlidePlanes3D,
+	fx: f64,
+	fy: f64,
+	fz: f64,
+	floor_min: f64,
+	ux: f64,
+	uy: f64,
+	uz: f64,
+	tol: f64,
+) -> bool {
+	if !ux.is_finite() || !uy.is_finite() || !uz.is_finite() {
+		return false
+	}
+	if ux * fx + uy * fy + uz * fz < floor_min - tol {
+		return false
+	}
+	slide_planes_feasible(planes, ux, uy, uz, tol)
+}
+
+/// Projects `(vx, vy, vz)` onto `{ u : dot(u, n_i) >= 0, dot(u, f) >= floor_min }`
+/// where `f = (fx, fy, fz)` is a unit floor normal. Returns `.None` if infeasible.
+priv fn slide_planes_clip_with_floor(
+	planes: SlidePlanes3D,
+	fx: f64,
+	fy: f64,
+	fz: f64,
+	floor_min: f64,
+	vx: f64,
+	vy: f64,
+	vz: f64,
+) -> Option<(f64, f64, f64)> {
+	let v_len_sq = vx * vx + vy * vy + vz * vz
+	if !v_len_sq.is_finite() || !floor_min.is_finite() {
+		return .None
+	}
+	let tol = 1e-9
+	if slide_planes_affine_feasible(planes, fx, fy, fz, floor_min, vx, vy, vz, tol) {
+		return .Some((vx, vy, vz))
+	}
+
+	let has_best = false
+	let best_x = 0.0
+	let best_y = 0.0
+	let best_z = 0.0
+	let best_dist_sq = std.f64.INFINITY
+
+	// 3-obstacle-plane vertex (origin): feasible when `0 >= floor_min - tol`.
+	if floor_min <= tol {
+		has_best = true
+		best_dist_sq = v_len_sq
+	}
+
+	// 1-plane candidate: project onto the floor plane `dot(u, f) = floor_min`.
+	let df = vx * fx + vy * fy + vz * fz
+	if df < floor_min {
+		let shift = floor_min - df
+		let cx = vx + shift * fx
+		let cy = vy + shift * fy
+		let cz = vz + shift * fz
+		if slide_planes_affine_feasible(planes, fx, fy, fz, floor_min, cx, cy, cz, tol) {
+			let dx = cx - vx
+			let dy = cy - vy
+			let dz = cz - vz
+			let dist_sq = dx * dx + dy * dy + dz * dz
+			if !has_best || dist_sq < best_dist_sq {
+				has_best = true
+				best_dist_sq = dist_sq
+				best_x = cx
+				best_y = cy
+				best_z = cz
+			}
+		}
+	}
+
+	// 1-plane obstacle candidates and 2-plane (obstacle, floor) intersection lines.
+	for i in 0..planes.count {
+		let nix = planes.nx[i]
+		let niy = planes.ny[i]
+		let niz = planes.nz[i]
+		let d = vx * nix + vy * niy + vz * niz
+		if d < 0.0 {
+			let cx = vx - d * nix
+			let cy = vy - d * niy
+			let cz = vz - d * niz
+			if slide_planes_affine_feasible(planes, fx, fy, fz, floor_min, cx, cy, cz, tol) {
+				let dx = cx - vx
+				let dy = cy - vy
+				let dz = cz - vz
+				let dist_sq = dx * dx + dy * dy + dz * dz
+				if !has_best || dist_sq < best_dist_sq {
+					has_best = true
+					best_dist_sq = dist_sq
+					best_x = cx
+					best_y = cy
+					best_z = cz
+				}
+			}
+		}
+
+		// Intersection line of `dot(u, n_i) = 0` and `dot(u, f) = floor_min`.
+		let nf = nix * fx + niy * fy + niz * fz
+		let bx = if nf >= 0.0 { fx - nix } else { fx + nix }
+		let by = if nf >= 0.0 { fy - niy } else { fy + niy }
+		let bz = if nf >= 0.0 { fz - niz } else { fz + niz }
+		let bdot = bx * nix + by * niy + bz * niz
+		let gx = bx - bdot * nix
+		let gy = by - bdot * niy
+		let gz = bz - bdot * niz
+		let g_len_sq = gx * gx + gy * gy + gz * gz
+		if g_len_sq > 1e-24 {
+			let g_len = std.f64.sqrt(g_len_sq)
+			let inv_g = 1.0 / g_len
+			let tx = gx * inv_g
+			let ty = gy * inv_g
+			let tz = gz * inv_g
+			let ex = niy * tz - niz * ty
+			let ey = niz * tx - nix * tz
+			let ez = nix * ty - niy * tx
+			let e_len_sq = ex * ex + ey * ey + ez * ez
+			if e_len_sq > 1e-24 {
+				let inv_e = 1.0 / std.f64.sqrt(e_len_sq)
+				let ux = ex * inv_e
+				let uy = ey * inv_e
+				let uz = ez * inv_e
+				let p_scale = floor_min * inv_g
+				let proj = vx * ux + vy * uy + vz * uz
+				let cx = tx * p_scale + ux * proj
+				let cy = ty * p_scale + uy * proj
+				let cz = tz * p_scale + uz * proj
+				if slide_planes_affine_feasible(planes, fx, fy, fz, floor_min, cx, cy, cz, tol) {
+					let dx = cx - vx
+					let dy = cy - vy
+					let dz = cz - vz
+					let dist_sq = dx * dx + dy * dy + dz * dz
+					if !has_best || dist_sq < best_dist_sq {
+						has_best = true
+						best_dist_sq = dist_sq
+						best_x = cx
+						best_y = cy
+						best_z = cz
+					}
+				}
+			}
+		}
+	}
+
+	// 2-plane obstacle creases and 3-plane (n_i, n_j, floor) vertices.
+	for i in 0..planes.count {
+		let nix = planes.nx[i]
+		let niy = planes.ny[i]
+		let niz = planes.nz[i]
+		for j in (i + 1u64)..planes.count {
+			let njx = planes.nx[j]
+			let njy = planes.ny[j]
+			let njz = planes.nz[j]
+			if slide_planes_crease(nix, niy, niz, njx, njy, njz) is .Some(e) {
+				let (ex, ey, ez) = e
+				let proj = vx * ex + vy * ey + vz * ez
+				let cx = ex * proj
+				let cy = ey * proj
+				let cz = ez * proj
+				if slide_planes_affine_feasible(planes, fx, fy, fz, floor_min, cx, cy, cz, tol) {
+					let dx = cx - vx
+					let dy = cy - vy
+					let dz = cz - vz
+					let dist_sq = dx * dx + dy * dy + dz * dz
+					if !has_best || dist_sq < best_dist_sq {
+						has_best = true
+						best_dist_sq = dist_sq
+						best_x = cx
+						best_y = cy
+						best_z = cz
+					}
+				}
+				if std.f64.abs(floor_min) > 1e-12 {
+					let fe = fx * ex + fy * ey + fz * ez
+					if std.f64.abs(fe) > 1e-12 {
+						let t = floor_min / fe
+						let vx3 = ex * t
+						let vy3 = ey * t
+						let vz3 = ez * t
+						if slide_planes_affine_feasible(planes, fx, fy, fz, floor_min, vx3, vy3, vz3, tol) {
+							let dx = vx3 - vx
+							let dy = vy3 - vy
+							let dz = vz3 - vz
+							let dist_sq = dx * dx + dy * dy + dz * dz
+							if !has_best || dist_sq < best_dist_sq {
+								has_best = true
+								best_dist_sq = dist_sq
+								best_x = vx3
+								best_y = vy3
+								best_z = vz3
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if has_best && slide_planes_affine_feasible(planes, fx, fy, fz, floor_min, best_x, best_y, best_z, tol) {
+		.Some((best_x, best_y, best_z))
+	} else {
+		.None
+	}
 }
 
 pub fn physics3d.move_and_slide_3d_query(
@@ -393,9 +1164,16 @@ pub fn physics3d.move_and_slide_3d_query(
 	let r = ch.radius.to_f64()
 	let hh = ch.half_height.to_f64()
 	let dt64 = dt.to_f64()
-	let rem_x = ch.vx.to_f64() * dt64
-	let rem_y = ch.vy.to_f64() * dt64
-	let rem_z = ch.vz.to_f64() * dt64
+	let primal_vx = ch.vx.to_f64()
+	let primal_vy = ch.vy.to_f64()
+	let primal_vz = ch.vz.to_f64()
+	let primal_rem_x = primal_vx * dt64
+	let primal_rem_y = primal_vy * dt64
+	let primal_rem_z = primal_vz * dt64
+	let rem_x = primal_rem_x
+	let rem_y = primal_rem_y
+	let rem_z = primal_rem_z
+	let planes = slide_planes_new()
 
 	let skin = 0.0005
 	let slides = if max_slides == 0u64 { 1u64 } else { max_slides }
@@ -458,6 +1236,13 @@ pub fn physics3d.move_and_slide_3d_query(
 										rem_x = rem_x * left_frac
 										rem_y = 0.0
 										rem_z = rem_z * left_frac
+										primal_rem_x = rem_x
+										primal_rem_y = rem_y
+										primal_rem_z = rem_z
+										primal_vx = ch.vx.to_f64()
+										primal_vy = ch.vy.to_f64()
+										primal_vz = ch.vz.to_f64()
+										planes = slide_planes_new()
 										hits.push(physics3d.SlideHit3D {
 											entity: dh.entity,
 											hit_pos: dh.hit_pos,
@@ -497,34 +1282,80 @@ pub fn physics3d.move_and_slide_3d_query(
 							stepped_up: false,
 						})
 
-						let slide_nx = nx.to_f64()
-						let slide_ny = ny.to_f64()
-						let slide_nz = nz.to_f64()
+						let phys_nx = nx.to_f64()
+						let phys_ny = ny.to_f64()
+						let phys_nz = nz.to_f64()
+						let has_horiz = false
+						let horiz_nx = 0.0
+						let horiz_nz = 0.0
 						if is_wall && ny > 0.0f32 {
-							let hlen = std.f64.sqrt(slide_nx * slide_nx + slide_nz * slide_nz)
+							let hlen = std.f64.sqrt(phys_nx * phys_nx + phys_nz * phys_nz)
 							if hlen > 1e-6 {
-								slide_nx = slide_nx / hlen
-								slide_ny = 0.0
-								slide_nz = slide_nz / hlen
+								has_horiz = true
+								horiz_nx = phys_nx / hlen
+								horiz_nz = phys_nz / hlen
 							}
 						}
 
 						let left = 1.0 - hit.frac
-						rem_x = rem_x * left
-						rem_y = rem_y * left
-						rem_z = rem_z * left
-						let rdot = rem_x * slide_nx + rem_y * slide_ny + rem_z * slide_nz
-						if rdot < 0.0 {
-							rem_x = rem_x - rdot * slide_nx
-							rem_y = rem_y - rdot * slide_ny
-							rem_z = rem_z - rdot * slide_nz
+						primal_rem_x = primal_rem_x * left
+						primal_rem_y = primal_rem_y * left
+						primal_rem_z = primal_rem_z * left
+
+						let cur_vx = ch.vx.to_f64()
+						let cur_vy = ch.vy.to_f64()
+						let cur_vz = ch.vz.to_f64()
+						let saved_count = planes.count
+						let added_phys = slide_planes_add(
+							mut planes, phys_nx, phys_ny, phys_nz,
+							cur_vx, cur_vy, cur_vz,
+							rem_x, rem_y, rem_z,
+						)
+						let added_all = if added_phys && has_horiz {
+							if slide_planes_add(
+								mut planes, horiz_nx, 0.0, horiz_nz,
+								cur_vx, cur_vy, cur_vz,
+								rem_x, rem_y, rem_z,
+							) {
+								true
+							} else {
+								planes.count = saved_count
+								false
+							}
+						} else {
+							added_phys
 						}
 
-						let vdot = ch.vx.to_f64() * slide_nx + ch.vy.to_f64() * slide_ny + ch.vz.to_f64() * slide_nz
-						if vdot < 0.0 {
-							ch.vx = (ch.vx.to_f64() - vdot * slide_nx).to_f32()
-							ch.vy = (ch.vy.to_f64() - vdot * slide_ny).to_f32()
-							ch.vz = (ch.vz.to_f64() - vdot * slide_nz).to_f32()
+						if added_all {
+							let (nrx, nry, nrz) = slide_planes_clip(planes, primal_rem_x, primal_rem_y, primal_rem_z)
+							rem_x = nrx
+							rem_y = nry
+							rem_z = nrz
+
+							let (nvx, nvy, nvz) = slide_planes_clip(planes, primal_vx, primal_vy, primal_vz)
+							ch.vx = nvx.to_f32()
+							ch.vy = nvy.to_f32()
+							ch.vz = nvz.to_f32()
+						} else {
+							let (nvx, nvy, nvz) = if has_horiz {
+								slide_planes_clip_overflow_pair(
+									planes, primal_vx, primal_vy, primal_vz,
+									phys_nx, phys_ny, phys_nz,
+									horiz_nx, 0.0, horiz_nz,
+								)
+							} else {
+								slide_planes_clip_overflow(
+									planes, primal_vx, primal_vy, primal_vz,
+									phys_nx, phys_ny, phys_nz,
+								)
+							}
+							ch.vx = nvx.to_f32()
+							ch.vy = nvy.to_f32()
+							ch.vz = nvz.to_f32()
+							rem_x = 0.0
+							rem_y = 0.0
+							rem_z = 0.0
+							break
 						}
 					}
 					iter += 1u64
@@ -596,14 +1427,47 @@ pub fn physics3d.move_and_slide_3d_ex_query(
 			let pv = physics3d.ColliderQuery3D.platform_velocity(fe)
 			if pv.x != 0.0f32 || pv.y != 0.0f32 || pv.z != 0.0f32 {
 				let dt64 = dt.to_f64()
-				let rem_px = pv.x.to_f64() * dt64
-				let rem_py = pv.y.to_f64() * dt64
-				let rem_pz = pv.z.to_f64() * dt64
+				let raw_fn_x = ch.floor_nx.to_f64()
+				let raw_fn_y = ch.floor_ny.to_f64()
+				let raw_fn_z = ch.floor_nz.to_f64()
+				let fn_len_sq = raw_fn_x * raw_fn_x + raw_fn_y * raw_fn_y + raw_fn_z * raw_fn_z
+				let has_floor = fn_len_sq > 1e-12
+				let inv_fn = if has_floor { 1.0 / std.f64.sqrt(fn_len_sq) } else { 0.0 }
+				let fn_x = raw_fn_x * inv_fn
+				let fn_y = raw_fn_y * inv_fn
+				let fn_z = raw_fn_z * inv_fn
+				let carry_start_x = ch.px
+				let carry_start_y = ch.py
+				let carry_start_z = ch.pz
+				let primal_vx = ch.vx.to_f64()
+				let primal_vy = ch.vy.to_f64()
+				let primal_vz = ch.vz.to_f64()
+				let primal_px = pv.x.to_f64() * dt64
+				let primal_py = pv.y.to_f64() * dt64
+				let primal_pz = pv.z.to_f64() * dt64
+				let floor_target_d = if has_floor {
+					primal_px * fn_x + primal_py * fn_y + primal_pz * fn_z
+				} else {
+					0.0
+				}
+				let rem_px = primal_px
+				let rem_py = primal_py
+				let rem_pz = primal_pz
+				let p_planes = slide_planes_new()
 				let r_ch = ch.radius.to_f64()
 				let hh_ch = ch.half_height.to_f64()
 				let skin = 0.0005
 				let p_slides = if max_slides == 0u64 { 1u64 } else { max_slides }
 				let p_iter: u64 = 0u64
+				let carry_overflowed = false
+				let carry_infeasible = false
+				let has_ov1 = false
+				let ov1_x: f64 = 0.0
+				let ov1_y: f64 = 0.0
+				let ov1_z: f64 = 0.0
+				let has_ov2 = false
+				let ov2_x: f64 = 0.0
+				let ov2_z: f64 = 0.0
 				while p_iter < p_slides {
 					let rem_sq = rem_px * rem_px + rem_py * rem_py + rem_pz * rem_pz
 					if rem_sq <= 1e-12 {
@@ -627,12 +1491,26 @@ pub fn physics3d.move_and_slide_3d_ex_query(
 							let nx = ph.normal.x.to_f64()
 							let ny = ph.normal.y.to_f64()
 							let nz = ph.normal.z.to_f64()
-							ch.px = ch.px + rem_px * sc + nx * skin
-							ch.py = ch.py + rem_py * sc + ny * skin
-							ch.pz = ch.pz + rem_pz * sc + nz * skin
-							if ph.normal.y >= ch.max_slope_cos {
+							let skin_x = nx * skin
+							let skin_y = ny * skin
+							let skin_z = nz * skin
+							if has_floor {
+								let skin_fn = skin_x * fn_x + skin_y * fn_y + skin_z * fn_z
+								if skin_fn < 0.0 {
+									skin_x = skin_x - skin_fn * fn_x
+									skin_y = skin_y - skin_fn * fn_y
+									skin_z = skin_z - skin_fn * fn_z
+								}
+							}
+							ch.px = ch.px + rem_px * sc + skin_x
+							ch.py = ch.py + rem_py * sc + skin_y
+							ch.pz = ch.pz + rem_pz * sc + skin_z
+							let is_floor_p = ph.normal.y >= ch.max_slope_cos
+							let is_ceiling_p = ph.normal.y <= -ch.max_slope_cos
+							let is_wall_p = !is_floor_p && !is_ceiling_p
+							if is_floor_p {
 								ch.on_floor = true
-							} else if ph.normal.y <= -ch.max_slope_cos {
+							} else if is_ceiling_p {
 								ch.on_ceiling = true
 							} else {
 								ch.on_wall = true
@@ -643,17 +1521,321 @@ pub fn physics3d.move_and_slide_3d_ex_query(
 								normal: ph.normal,
 								stepped_up: false,
 							})
+							let has_horiz_p = false
+							let horiz_nx_p = 0.0
+							let horiz_nz_p = 0.0
+							if is_wall_p && ph.normal.y > 0.0f32 {
+								let hlen = std.f64.sqrt(nx * nx + nz * nz)
+								if hlen > 1e-6 {
+									has_horiz_p = true
+									horiz_nx_p = nx / hlen
+									horiz_nz_p = nz / hlen
+								}
+							}
 							let left = 1.0 - ph.frac
-							rem_px = rem_px * left
-							rem_py = rem_py * left
-							rem_pz = rem_pz * left
-							let rdot = rem_px * nx + rem_py * ny + rem_pz * nz
-							if rdot < 0.0 {
-								rem_px = rem_px - rdot * nx
-								rem_py = rem_py - rdot * ny
-								rem_pz = rem_pz - rdot * nz
+							primal_px = primal_px * left
+							primal_py = primal_py * left
+							primal_pz = primal_pz * left
+							let traveled_d = if has_floor {
+								(ch.px - carry_start_x) * fn_x
+									+ (ch.py - carry_start_y) * fn_y
+									+ (ch.pz - carry_start_z) * fn_z
+							} else {
+								0.0
+							}
+							let need_d = floor_target_d - traveled_d
+							if has_floor && floor_target_d > 0.0 {
+								let primal_fn = primal_px * fn_x + primal_py * fn_y + primal_pz * fn_z
+								if primal_fn < need_d {
+									let delta_fn = need_d - primal_fn
+									primal_px = primal_px + delta_fn * fn_x
+									primal_py = primal_py + delta_fn * fn_y
+									primal_pz = primal_pz + delta_fn * fn_z
+								}
+							}
+							let cur_vx = ch.vx.to_f64()
+							let cur_vy = ch.vy.to_f64()
+							let cur_vz = ch.vz.to_f64()
+							let saved_p_count = p_planes.count
+							let added_p = slide_planes_add(
+								mut p_planes, nx, ny, nz,
+								cur_vx, cur_vy, cur_vz,
+								rem_px, rem_py, rem_pz,
+							)
+							let added_p_all = if added_p && has_horiz_p {
+								if slide_planes_add(
+									mut p_planes, horiz_nx_p, 0.0, horiz_nz_p,
+									cur_vx, cur_vy, cur_vz,
+									rem_px, rem_py, rem_pz,
+								) {
+									true
+								} else {
+									p_planes.count = saved_p_count
+									false
+								}
+							} else {
+								added_p
+							}
+							if added_p_all {
+								if has_floor {
+									let floor_min_p = if floor_target_d > 0.0 {
+										need_d
+									} else {
+										primal_px * fn_x + primal_py * fn_y + primal_pz * fn_z
+									}
+									match slide_planes_clip_with_floor(
+										p_planes, fn_x, fn_y, fn_z, floor_min_p,
+										primal_px, primal_py, primal_pz,
+									) {
+										.Some(np) => {
+											let (npx, npy, npz) = np
+											rem_px = npx
+											rem_py = npy
+											rem_pz = npz
+										}
+										.None => {
+											carry_infeasible = true
+											rem_px = 0.0
+											rem_py = 0.0
+											rem_pz = 0.0
+										}
+									}
+
+									let (nvx, nvy, nvz): (f64, f64, f64) = match slide_planes_clip_with_floor(
+										p_planes, fn_x, fn_y, fn_z, 0.0,
+										primal_vx, primal_vy, primal_vz,
+									) {
+										.Some(nv) => nv,
+										.None => (0.0, 0.0, 0.0),
+									}
+									ch.vx = nvx.to_f32()
+									ch.vy = nvy.to_f32()
+									ch.vz = nvz.to_f32()
+								} else {
+									let (npx, npy, npz) = slide_planes_clip(p_planes, primal_px, primal_py, primal_pz)
+									rem_px = npx
+									rem_py = npy
+									rem_pz = npz
+
+									let (nvx, nvy, nvz) = slide_planes_clip(p_planes, primal_vx, primal_vy, primal_vz)
+									ch.vx = nvx.to_f32()
+									ch.vy = nvy.to_f32()
+									ch.vz = nvz.to_f32()
+								}
+							} else {
+								let (nvx, nvy, nvz): (f64, f64, f64) = if has_floor {
+									if has_horiz_p {
+										let (qx, qy, qz) = slide_planes_clip_overflow_pair(
+											p_planes, primal_vx, primal_vy, primal_vz,
+											nx, ny, nz,
+											horiz_nx_p, 0.0, horiz_nz_p,
+										)
+										let q_len_sq = qx * qx + qy * qy + qz * qz
+										let q_tol = 1e-9 * std.f64.max(1.0, std.f64.sqrt(q_len_sq))
+										let qf = qx * fn_x + qy * fn_y + qz * fn_z
+										if qf >= -q_tol {
+											(qx, qy, qz)
+										} else {
+											let rx = qx - qf * fn_x
+											let ry = qy - qf * fn_y
+											let rz = qz - qf * fn_z
+											if rx * nx + ry * ny + rz * nz >= -q_tol
+												&& rx * horiz_nx_p + rz * horiz_nz_p >= -q_tol
+												&& slide_planes_feasible(p_planes, rx, ry, rz, q_tol)
+											{
+												(rx, ry, rz)
+											} else {
+												(0.0, 0.0, 0.0)
+											}
+										}
+									} else {
+										slide_planes_clip_overflow_pair(
+											p_planes, primal_vx, primal_vy, primal_vz,
+											nx, ny, nz,
+											fn_x, fn_y, fn_z,
+										)
+									}
+								} else if has_horiz_p {
+									slide_planes_clip_overflow_pair(
+										p_planes, primal_vx, primal_vy, primal_vz,
+										nx, ny, nz,
+										horiz_nx_p, 0.0, horiz_nz_p,
+									)
+								} else {
+									slide_planes_clip_overflow(
+										p_planes, primal_vx, primal_vy, primal_vz,
+										nx, ny, nz,
+									)
+								}
+								ch.vx = nvx.to_f32()
+								ch.vy = nvy.to_f32()
+								ch.vz = nvz.to_f32()
+								carry_overflowed = true
+								let n_len_sq = nx * nx + ny * ny + nz * nz
+								if n_len_sq > 1e-12 {
+									let inv_n = 1.0 / std.f64.sqrt(n_len_sq)
+									has_ov1 = true
+									ov1_x = nx * inv_n
+									ov1_y = ny * inv_n
+									ov1_z = nz * inv_n
+								}
+								if has_horiz_p {
+									has_ov2 = true
+									ov2_x = horiz_nx_p
+									ov2_z = horiz_nz_p
+								}
+								rem_px = 0.0
+								rem_py = 0.0
+								rem_pz = 0.0
+								break
 							}
 							p_iter += 1u64
+						}
+					}
+				}
+				if has_floor && floor_target_d > 0.0 && (carry_overflowed || (p_iter >= p_slides && !carry_infeasible)) {
+					let rec_nx: Vec<f64> = []
+					let rec_ny: Vec<f64> = []
+					let rec_nz: Vec<f64> = []
+					for i in 0..p_planes.count {
+						rec_nx.push(p_planes.nx[i])
+						rec_ny.push(p_planes.ny[i])
+						rec_nz.push(p_planes.nz[i])
+					}
+					if has_ov1 {
+						let _ = recovery_planes_push(mut rec_nx, mut rec_ny, mut rec_nz, ov1_x, ov1_y, ov1_z)
+					}
+					if has_ov2 {
+						let _ = recovery_planes_push(mut rec_nx, mut rec_ny, mut rec_nz, ov2_x, 0.0, ov2_z)
+					}
+					let stall_streak: u64 = 0u64
+					while true {
+						let rec_traveled_d = (ch.px - carry_start_x) * fn_x
+							+ (ch.py - carry_start_y) * fn_y
+							+ (ch.pz - carry_start_z) * fn_z
+						let rec_need_d = floor_target_d - rec_traveled_d
+						if !(rec_need_d > 1e-9) {
+							break
+						}
+						match recovery_planes_clip_with_floor(
+							rec_nx.view_of(), rec_ny.view_of(), rec_nz.view_of(),
+							fn_x, fn_y, fn_z, rec_need_d,
+							fn_x * rec_need_d, fn_y * rec_need_d, fn_z * rec_need_d,
+						) {
+							.None => {
+								break
+							}
+							.Some(rec) => {
+								let (rec_x, rec_y, rec_z) = rec
+								let rec_len_sq = rec_x * rec_x + rec_y * rec_y + rec_z * rec_z
+								if !(rec_len_sq > 1e-12) {
+									break
+								}
+								let cur_p = spatial.WorldPos.new(ch.px, ch.py, ch.pz)
+								match physics3d.ColliderQuery3D.sweep_capsule(
+									cur_p, r_ch, hh_ch, rec_x, rec_y, rec_z,
+									ch.layer_bits, ch.mask_bits, fe,
+								) {
+									.None => {
+										ch.px = ch.px + rec_x
+										ch.py = ch.py + rec_y
+										ch.pz = ch.pz + rec_z
+										break
+									}
+									.Some(uh) => {
+										let rec_len = std.f64.sqrt(rec_len_sq)
+										let travel = std.f64.max(0.0, uh.frac * rec_len - skin)
+										let sc = travel / rec_len
+										let hnx = uh.normal.x.to_f64()
+										let hny = uh.normal.y.to_f64()
+										let hnz = uh.normal.z.to_f64()
+										let already_known = recovery_planes_contains(
+											rec_nx.view_of(), rec_ny.view_of(), rec_nz.view_of(),
+											hnx, hny, hnz,
+										)
+										let added_new_plane = false
+										if travel <= 1e-9 && already_known {
+											let (nx_s, ny_s, nz_s): (f64, f64, f64) = match recovery_planes_clip_with_floor(
+												rec_nx.view_of(), rec_ny.view_of(), rec_nz.view_of(),
+												fn_x, fn_y, fn_z, 0.0,
+												hnx * skin, hny * skin, hnz * skin,
+											) {
+												.Some(ns) => ns,
+												.None => (0.0, 0.0, 0.0),
+											}
+											if nx_s * hnx + ny_s * hny + nz_s * hnz <= 1e-9 {
+												break
+											}
+											ch.px = ch.px + nx_s
+											ch.py = ch.py + ny_s
+											ch.pz = ch.pz + nz_s
+										} else {
+											let is_floor_u = uh.normal.y >= ch.max_slope_cos
+											let is_ceiling_u = uh.normal.y <= -ch.max_slope_cos
+											let is_wall_u = !is_floor_u && !is_ceiling_u
+											if is_floor_u {
+												ch.on_floor = true
+											} else if is_ceiling_u {
+												ch.on_ceiling = true
+											} else {
+												ch.on_wall = true
+											}
+											hits.push(physics3d.SlideHit3D {
+												entity: uh.entity,
+												hit_pos: uh.hit_pos,
+												normal: uh.normal,
+												stepped_up: false,
+											})
+											let prev_rec_count = rec_nx.len()
+											let added_phys = recovery_planes_push(mut rec_nx, mut rec_ny, mut rec_nz, hnx, hny, hnz)
+											if is_wall_u && uh.normal.y > 0.0f32 {
+												let hlen = std.f64.sqrt(hnx * hnx + hnz * hnz)
+												if hlen > 1e-6 {
+													let _ = recovery_planes_push(mut rec_nx, mut rec_ny, mut rec_nz, hnx / hlen, 0.0, hnz / hlen)
+												}
+											}
+											added_new_plane = rec_nx.len() > prev_rec_count
+											let (skin_x, skin_y, skin_z): (f64, f64, f64) = match recovery_planes_clip_with_floor(
+												rec_nx.view_of(), rec_ny.view_of(), rec_nz.view_of(),
+												fn_x, fn_y, fn_z, 0.0,
+												hnx * skin, hny * skin, hnz * skin,
+											) {
+												.Some(sv) => sv,
+												.None => (0.0, 0.0, 0.0),
+											}
+											ch.px = ch.px + rec_x * sc + skin_x
+											ch.py = ch.py + rec_y * sc + skin_y
+											ch.pz = ch.pz + rec_z * sc + skin_z
+											let (nvx, nvy, nvz): (f64, f64, f64) = match recovery_planes_clip_with_floor(
+												rec_nx.view_of(), rec_ny.view_of(), rec_nz.view_of(),
+												fn_x, fn_y, fn_z, 0.0,
+												primal_vx, primal_vy, primal_vz,
+											) {
+												.Some(nv) => nv,
+												.None => (0.0, 0.0, 0.0),
+											}
+											ch.vx = nvx.to_f32()
+											ch.vy = nvy.to_f32()
+											ch.vz = nvz.to_f32()
+											if (!added_phys && !already_known) || (!added_new_plane && travel <= 1e-9) {
+												break
+											}
+										}
+										let next_traveled_d = (ch.px - carry_start_x) * fn_x
+											+ (ch.py - carry_start_y) * fn_y
+											+ (ch.pz - carry_start_z) * fn_z
+										let next_need_d = floor_target_d - next_traveled_d
+										if added_new_plane || (travel > 1e-9 && (rec_need_d - next_need_d) > 1e-9) {
+											stall_streak = 0u64
+										} else {
+											stall_streak += 1u64
+											if stall_streak >= 16u64 {
+												break
+											}
+										}
+									}
+								}
+							}
 						}
 					}
 				}

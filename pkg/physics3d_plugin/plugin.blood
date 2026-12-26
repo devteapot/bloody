@@ -5,7 +5,7 @@ pub struct physics3d_plugin.Physics3DPlugin {
 	pub manifolds: physics3d.ManifoldCache3D
 	pub hulls: Map<u64, physics3d.ConvexHull3D> = Map.new<u64, physics3d.ConvexHull3D>()
 	pub joints: Vec<physics3d.Joint3D> = []
-	pub bvh: physics3d.BvhTree3D = physics3d.BvhTree3D.new()
+	pub bvh: spatial.Bvh3D = spatial.Bvh3D.new()
 	pub gravity_y: f32 = -9.81f32
 	pub iterations: u32 = 8u32
 	pub enabled: bool = true
@@ -24,7 +24,7 @@ pub fn physics3d_plugin.Physics3DPlugin.new() -> physics3d_plugin.Physics3DPlugi
 		manifolds: physics3d.ManifoldCache3D.new(),
 		hulls: Map.new<u64, physics3d.ConvexHull3D>(),
 		joints: [],
-		bvh: physics3d.BvhTree3D.new(),
+		bvh: spatial.Bvh3D.new(),
 		gravity_y: -9.81f32,
 		iterations: 8u32,
 		enabled: true,
@@ -52,7 +52,90 @@ priv fn rebuild_bvh_3d(mut p: physics3d_plugin.Physics3DPlugin) {
 			bounds: physics3d.rigid_body_row_aabb(p.bodies, i, p.hulls),
 		})
 	}
-	p.bvh = physics3d.BvhTree3D.build(entries.view_of())
+	p.bvh = spatial.Bvh3D.build(entries.view_of())
+}
+
+pub fn physics3d_plugin.Physics3DPlugin.capture_state(p: physics3d_plugin.Physics3DPlugin) -> physics3d.Physics3DState {
+	let plugin_bodies: Vec<physics3d.PluginBodyEntry3D> = []
+	let has_sync = !p.sync_world_table.is_empty()
+	for i in 0u64..p.bodies.len() {
+		let e = p.bodies.entities[i]
+		let is_synced = has_sync && p.synced_world_entities.contains(e.to_u64())
+		if !is_synced {
+			if p.bodies.get(e) is .Some(rb) {
+				plugin_bodies.push(physics3d.PluginBodyEntry3D {
+					entity: e,
+					body: rb,
+				})
+			}
+		}
+	}
+	physics3d.Physics3DState.from_parts(
+		p.manifolds,
+		p.joints.view_of(),
+		p.hulls,
+		plugin_bodies.view_of(),
+		p.gravity_y,
+		p.iterations,
+		p.enabled,
+		p.sync_world_table,
+	)
+}
+
+pub fn physics3d_plugin.Physics3DPlugin.restore_state(
+	mut p: physics3d_plugin.Physics3DPlugin,
+	state: physics3d.Physics3DState,
+) {
+	let (cache, joints, hulls) = physics3d.Physics3DState.into_parts(state)
+	let keep_synced = !state.sync_world_table.is_empty() && p.sync_world_table == state.sync_world_table
+	p.manifolds = move cache
+	p.joints = move joints
+	p.hulls = move hulls
+	p.gravity_y = state.gravity_y
+	p.iterations = state.iterations
+	p.enabled = state.enabled
+	p.sync_world_table = state.sync_world_table.clone()
+	p.last_islands = 0u64
+
+	if keep_synced {
+		let restored_plugin_indices = Set.new<u32>()
+		for i in 0u64..state.plugin_bodies.len() {
+			let _ = restored_plugin_indices.insert(state.plugin_bodies[i].entity.index)
+		}
+		let stale: Vec<bloody_core.Entity> = []
+		for i in 0u64..p.bodies.len() {
+			let e = p.bodies.entities[i]
+			if !p.synced_world_entities.contains(e.to_u64()) || restored_plugin_indices.contains(e.index) {
+				stale.push(e)
+			}
+		}
+		for i in 0u64..stale.len() {
+			let _ = p.bodies.remove(stale[i], 0u64)
+			let _ = p.synced_world_entities.remove(stale[i].to_u64())
+		}
+	} else {
+		p.bodies = physics3d.RigidBody3D.Columns.new()
+		p.synced_world_entities = Set.new<u64>()
+	}
+
+	let restored_plugin_ids = Set.new<u64>()
+	for i in 0u64..state.plugin_bodies.len() {
+		let entry = state.plugin_bodies[i]
+		let _ = restored_plugin_ids.insert(entry.entity.to_u64())
+		p.bodies.insert(entry.entity, entry.body, 0u64)
+	}
+	if keep_synced {
+		let next_synced = Set.new<u64>()
+		for i in 0u64..p.bodies.len() {
+			let id = p.bodies.entities[i].to_u64()
+			if p.synced_world_entities.contains(id) && !restored_plugin_ids.contains(id) {
+				let _ = next_synced.insert(id)
+			}
+		}
+		p.synced_world_entities = next_synced
+	}
+
+	rebuild_bvh_3d(mut p)
 }
 
 priv fn wake_all_3d(mut p: physics3d_plugin.Physics3DPlugin, tick: u64) {
@@ -73,6 +156,19 @@ priv fn import_synced_bodies_3d(mut p: physics3d_plugin.Physics3DPlugin, ctx: pl
 		return was_sleeping
 	}
 	let rows = ctx.world_table_rows(sync_tbl)
+	rows.sort_by { a, b =>
+		let (ea, _ja) = a
+		let (eb, _jb) = b
+		let ka = ea.to_u64()
+		let kb = eb.to_u64()
+		if ka < kb {
+			.Less
+		} else if ka > kb {
+			.Greater
+		} else {
+			.Equal
+		}
+	}
 	let current_ids = Set.new<u64>()
 	for i in 0u64..rows.len() {
 		let (e, _js) = rows[i]
@@ -125,8 +221,8 @@ priv fn write_back_synced_bodies_3d(p: physics3d_plugin.Physics3DPlugin, mut ctx
 priv fn build_bvh_overlays_3d(p: physics3d_plugin.Physics3DPlugin) -> Vec<agent.ExtOverlay> {
 	let overlays: Vec<agent.ExtOverlay> = []
 	let node_n = p.bvh.node_count()
-	if !p.bvh.empty && node_n > 0u64 {
-		let root_b = p.bvh.nodes[p.bvh.root].bounds
+	if !p.bvh.is_empty() && node_n > 0u64 {
+		let root_b = p.bvh.nodes[0u64].bounds
 		let span_x = (root_b.max_x - root_b.min_x).to_f32()
 		let span_z = (root_b.max_z - root_b.min_z).to_f32()
 		let span = std.f32.max(span_x, span_z)
@@ -136,6 +232,7 @@ priv fn build_bvh_overlays_3d(p: physics3d_plugin.Physics3DPlugin) -> Vec<agent.
 		let cap = if node_n < 24u64 { node_n } else { 24u64 }
 		for i in 0u64..cap {
 			let nd = p.bvh.nodes[i]
+			let is_leaf = nd.count > 0u32
 			let b = nd.bounds
 			let nx0 = std.f32.clamp(0.50f32 + (b.min_x.to_f32() - cx) * inv, 0.12f32, 0.88f32)
 			let nx1 = std.f32.clamp(0.50f32 + (b.max_x.to_f32() - cx) * inv, 0.12f32, 0.88f32)
@@ -147,10 +244,10 @@ priv fn build_bvh_overlays_3d(p: physics3d_plugin.Physics3DPlugin) -> Vec<agent.
 				y0: ny0,
 				x1: nx1,
 				y1: ny1,
-				label: if i == p.bvh.root { "BVH root" } else { "" },
-				r: if nd.is_leaf { 0.98f32 } else { 0.22f32 },
-				g: if nd.is_leaf { 0.72f32 } else { 0.90f32 },
-				b: if nd.is_leaf { 0.20f32 } else { 0.56f32 },
+				label: if i == 0u64 { "BVH root" } else { "" },
+				r: if is_leaf { 0.98f32 } else { 0.22f32 },
+				g: if is_leaf { 0.72f32 } else { 0.90f32 },
+				b: if is_leaf { 0.20f32 } else { 0.56f32 },
 				a: 0.85f32,
 			})
 		}
@@ -169,6 +266,7 @@ impl plugin.Plugin for physics3d_plugin.Physics3DPlugin {
 	}
 
 	fn init(mut p: physics3d_plugin.Physics3DPlugin, mut ctx: plugin.PluginCtx) {
+		let _ = import_synced_bodies_3d(mut p, ctx)
 		rebuild_bvh_3d(mut p)
 		ctx.log("physics3d:init")
 	}
@@ -182,6 +280,7 @@ impl plugin.Plugin for physics3d_plugin.Physics3DPlugin {
 		let _ = physics3d.solve_manifolds_warm_3d(
 			mut p.bodies,
 			mut p.manifolds,
+			mut p.bvh,
 			p.hulls,
 			p.joints.view_of(),
 			ctx.fixed_dt,
@@ -191,6 +290,7 @@ impl plugin.Plugin for physics3d_plugin.Physics3DPlugin {
 		let islands = physics3d.build_and_sleep_islands_3d(
 			mut p.bodies,
 			p.manifolds,
+			p.hulls,
 			p.joints.view_of(),
 			0.05f32,
 			0.05f32,
@@ -199,7 +299,6 @@ impl plugin.Plugin for physics3d_plugin.Physics3DPlugin {
 			ctx.tick,
 		)
 		p.last_islands = islands.len()
-		rebuild_bvh_3d(mut p)
 		write_back_synced_bodies_3d(p, mut ctx, was_sleeping)
 	}
 
@@ -317,7 +416,7 @@ impl plugin.Plugin for physics3d_plugin.Physics3DPlugin {
 
 	fn shutdown(mut p: physics3d_plugin.Physics3DPlugin, mut ctx: plugin.PluginCtx) {
 		p.manifolds = physics3d.ManifoldCache3D.new()
-		p.bvh = physics3d.BvhTree3D.new()
+		p.bvh = spatial.Bvh3D.new()
 		p.last_islands = 0u64
 		ctx.log("physics3d:shutdown")
 	}

@@ -37,7 +37,7 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 | Package | Role |
 | :--- | :--- |
 | `pkg/physics2d` | Deterministic 2D rigid bodies, convex hulls, GJK and EPA narrowphase, manifolds, joints, `Character2D` `move_and_slide_2d`, triggers, `raycast_2d`, and `Physics2DPlugin`. |
-| `pkg/physics3d` | Binned-SAH `BvhTree3D`, `RigidBody3D`, 3D convex hulls, GJK and EPA, warm-started manifolds, island sleeping, joints, `TriMesh3D`, `RaycastVehicle3D`, `Character3D`, `Integrate3DKern` (`Serial` and `Pool`), and `Physics3DPlugin`. |
+| `pkg/physics3d` | `spatial.Bvh3D` ray, sphere, capsule, and overlap queries (`bvh_raycast`, `bvh_sphere_cast`, `bvh_capsule_cast`, `bvh_overlap_sphere`), `RigidBody3D`, 3D convex hulls, GJK and EPA, warm-started manifolds, island sleeping, joints, `TriMesh3D`, `RaycastVehicle3D`, `Character3D`, `Integrate3DKern` (`Serial` and `Pool`), and `Physics3DPlugin`. |
 | `pkg/nav` | Convex polygon `NavMesh`, 3D triangle mesh builder, A* and funnel string-pulling (`find_path`), dynamic obstacles, `CrowdAvoidKern` ORCA avoidance, and `NavPlugin`. |
 | `pkg/anim` | `SkeletonAsset`, `AnimClip`, `AnimationGraph` DAG, 1D and 2D blend spaces, morph target tracks, Two-Bone, FABRIK, and Aim IK, `SkinningKern`, `TimelineAsset`, and `AnimPlugin`. |
 | `pkg/camera` | `VirtualCamera`, `CameraImpulse`, `CameraBrain` priority blending with 64-bit origin recentering, and `CameraPlugin`. |

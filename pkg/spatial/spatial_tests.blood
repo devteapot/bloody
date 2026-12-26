@@ -945,3 +945,312 @@ test "SpatialGrid2D.query_into reuses caller buffer with deduplication across fr
 	g.query_into(spatial.Aabb2D { min_x: -2.0f32, min_y: -2.0f32, max_x: 12.0f32, max_y: 12.0f32 }, mut buf)
 	assert(buf.len() == 2u64 && buf.contains(e1) && buf.contains(e2))
 }
+
+test "Bvh3D.build skips invalid boxes and Bvh3D.refit updates ancestor bounds after entry moves" {
+	let es = ecs.Entities.new()
+	let nan = 0.0 / 0.0
+	let inf = std.f64.INFINITY
+
+	let bad_only: Vec<spatial.BvhEntry3D> = [
+		spatial.BvhEntry3D { entity: es.spawn(), bounds: spatial.Aabb3D { min_x: nan, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 } },
+		spatial.BvhEntry3D { entity: es.spawn(), bounds: spatial.Aabb3D { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: inf, max_y: 1.0, max_z: 1.0 } },
+		spatial.BvhEntry3D { entity: es.spawn(), bounds: spatial.Aabb3D { min_x: 3.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 } },
+	]
+	let empty_bvh = spatial.Bvh3D.build(bad_only.view_of())
+	assert(empty_bvh.is_empty() && empty_bvh.node_count() == 0u64)
+
+	let entries: Vec<spatial.BvhEntry3D> = [
+		bad_only[0],
+		bad_only[1],
+		bad_only[2],
+	]
+	let valid_ents: Vec<bloody_core.Entity> = []
+	for i in 0u64..12u64 {
+		let e = es.spawn()
+		valid_ents.push(e)
+		let x = i.to_f64() * 3.0
+		entries.push(spatial.BvhEntry3D {
+			entity: e,
+			bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(x, 0.0, 0.0), 0.5, 0.5, 0.5),
+		})
+	}
+	let bvh = spatial.Bvh3D.build(entries.view_of())
+	assert(bvh.len() == 12u64 && !bvh.dirty && bvh.node_count() > 1u64)
+
+	// Move target entry far away and invalidate another entry, then refit bottom-up.
+	let moved_ent = valid_ents[0]
+	let bad_ent = valid_ents[1]
+	let sibling_ent = valid_ents[2]
+	for i in 0u64..bvh.entries.len() {
+		if bvh.entries[i].entity == moved_ent {
+			bvh.entries[i].bounds = spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 100.0, 0.0), 0.5, 0.5, 0.5)
+		} else if bvh.entries[i].entity == bad_ent {
+			bvh.entries[i].bounds = spatial.Aabb3D { min_x: nan, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 }
+		}
+	}
+	bvh.refit()
+
+	// Root bounds must include the moved box at y=100 and exclude the stale y=0 box at x=0.
+	assert(bvh.nodes[0].bounds.max_y >= 100.5)
+	assert(bvh.query_box(spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 0.0, 0.0), 0.75, 0.75, 0.75)).is_empty())
+	let moved_hits = bvh.query_box(spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 100.0, 0.0), 1.0, 1.0, 1.0))
+	assert(moved_hits.len() == 1u64 && moved_hits[0] == moved_ent)
+
+	let ray_moved = spatial.Ray3D.new(spatial.WorldPos.new(-5.0, 100.0, 0.0), spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+	let .Some(rh) = bvh.raycast(ray_moved, 20.0) else { assert(false); return () }
+	assert(rh.entity == moved_ent && approx_eq_f64(rh.distance, 4.5, 0.001))
+
+	// Invalidated entry is skipped while sibling remains queryable.
+	let sib_hits = bvh.query_box(spatial.Aabb3D.from_center(spatial.WorldPos.new(6.0, 0.0, 0.0), 1.0, 1.0, 1.0))
+	assert(sib_hits.len() == 1u64 && sib_hits[0] == sibling_ent)
+	assert(!bvh.query_box(spatial.Aabb3D.from_center(spatial.WorldPos.new(3.0, 0.0, 0.0), 1.0, 1.0, 1.0)).contains(bad_ent))
+}
+
+test "Bvh3D inline TreeStack overflow fallback handles deep degenerate trees (> 64 depth) matching brute force" {
+	let es = ecs.Entities.new()
+	let n: u64 = 80u64
+	let entries = Vec.with_capacity<spatial.BvhEntry3D>(n)
+	let x_val = 1.0
+	for _ in 0u64..n {
+		let half = x_val * 0.1
+		entries.push(spatial.BvhEntry3D {
+			entity: es.spawn(),
+			bounds: spatial.Aabb3D {
+				min_x: x_val - half, min_y: -1.0, min_z: -1.0,
+				max_x: x_val + half, max_y: 1.0, max_z: 1.0,
+			},
+		})
+		x_val = x_val * 16.0
+	}
+	let bvh = spatial.Bvh3D.build(entries.view_of())
+	assert(bvh.len() == n)
+
+	// Measure actual tree depth to prove traversal overflows the 64-entry inline stack.
+	let max_depth: u64 = 0u64
+	let walk_idx: Vec<u64> = [0u64]
+	let walk_dep: Vec<u64> = [1u64]
+	while !walk_idx.is_empty() {
+		let ni = walk_idx.pop() catch { std.NotFound { .. } => 0u64 }
+		let dp = walk_dep.pop() catch { std.NotFound { .. } => 0u64 }
+		if dp > max_depth { max_depth = dp }
+		let nd = bvh.nodes[ni]
+		if nd.count == 0u32 {
+			walk_idx.push(nd.left_or_first.to_u64())
+			walk_dep.push(dp + 1u64)
+			walk_idx.push(nd.right.to_u64())
+			walk_dep.push(dp + 1u64)
+		}
+	}
+	assert(max_depth > 64u64)
+
+	// Query spanning all 80 boxes forces the traversal stack past 64 entries into heap overflow.
+	let all_q = spatial.Aabb3D { min_x: 0.0, min_y: -2.0, min_z: -2.0, max_x: x_val, max_y: 2.0, max_z: 2.0 }
+	let all_hits = bvh.query_box(all_q)
+	assert(all_hits.len() == n)
+	for i in 0u64..n {
+		assert(all_hits.contains(entries[i].entity))
+	}
+
+	// Partial query targeting deep left spine matches brute force.
+	let sub_q = spatial.Aabb3D { min_x: 0.5, min_y: -2.0, min_z: -2.0, max_x: entries[9].bounds.max_x, max_y: 2.0, max_z: 2.0 }
+	let sub_hits: Vec<bloody_core.Entity> = []
+	bvh.query_box_into(sub_q, mut sub_hits)
+	let expected: u64 = 0u64
+	for i in 0u64..n {
+		if entries[i].bounds.intersects(sub_q) {
+			expected += 1u64
+			assert(sub_hits.contains(entries[i].entity))
+		}
+	}
+	assert(sub_hits.len() == expected && expected == 10u64)
+
+	// Raycast and query_ray through the deep spine also succeed via overflow fallback.
+	let ray = spatial.Ray3D.new(spatial.WorldPos.new(0.0, 0.0, 0.0), spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+	let .Some(rh) = bvh.raycast(ray, x_val) else { assert(false); return () }
+	assert(rh.entity == entries[0].entity)
+	let ray_all = bvh.query_ray(ray, x_val)
+	assert(ray_all.len() == n)
+
+	// Plane query covering all 80 boxes exercises TreeStack overflow in query_planes.
+	let planes: Vec<spatial.Plane3D> = [spatial.Plane3D.new(1.0, 0.0, 0.0, 1.0)]
+	let plane_hits = bvh.query_planes(planes.view_of())
+	assert(plane_hits.len() == n)
+}
+
+test "Bvh3D.query_box_into matches query_box and reuses caller buffer" {
+	let es = ecs.Entities.new()
+	let bvh = spatial.Bvh3D.new()
+	let stale = es.spawn()
+	for i in 0u64..20u64 {
+		let x = i.to_f64() * 2.0
+		bvh.insert(es.spawn(), spatial.Aabb3D.from_center(spatial.WorldPos.new(x, 0.0, 0.0), 0.5, 0.5, 0.5))
+	}
+
+	let buf = Vec.with_capacity<bloody_core.Entity>(32u64)
+	buf.push(stale)
+	let q_small = spatial.Aabb3D { min_x: -1.0, min_y: -1.0, min_z: -1.0, max_x: 5.0, max_y: 1.0, max_z: 1.0 }
+	let q_large = spatial.Aabb3D { min_x: -1.0, min_y: -1.0, min_z: -1.0, max_x: 25.0, max_y: 1.0, max_z: 1.0 }
+	let q_empty = spatial.Aabb3D { min_x: 500.0, min_y: 500.0, min_z: 500.0, max_x: 505.0, max_y: 505.0, max_z: 505.0 }
+
+	// Dirty (un-rebuilt) path clears stale contents and matches query_box.
+	bvh.query_box_into(q_small, mut buf)
+	let ref_dirty = bvh.query_box(q_small)
+	assert(!buf.contains(stale) && buf.len() == ref_dirty.len())
+	for i in 0u64..ref_dirty.len() { assert(buf.contains(ref_dirty[i])) }
+
+	// Built SAH path reuses the caller buffer across sequential queries.
+	bvh.rebuild()
+	bvh.query_box_into(q_small, mut buf)
+	let ref_small = bvh.query_box(q_small)
+	assert(buf.len() == ref_small.len() && buf.len() == 3u64)
+	for i in 0u64..ref_small.len() { assert(buf.contains(ref_small[i])) }
+
+	bvh.query_box_into(q_large, mut buf)
+	let ref_large = bvh.query_box(q_large)
+	assert(buf.len() == ref_large.len() && buf.len() == 13u64)
+	for i in 0u64..ref_large.len() { assert(buf.contains(ref_large[i])) }
+
+	bvh.query_box_into(q_empty, mut buf)
+	assert(buf.is_empty())
+}
+
+test "Bvh3D refit and rebuild exclude invalid bounds in dirty, clean, and initially empty trees without hiding valid siblings" {
+	let es = ecs.Entities.new()
+	let inf = std.f64.INFINITY
+	let nan = 0.0 / 0.0
+	let empty_planes: Vec<spatial.Plane3D> = []
+	let wide_box = spatial.Aabb3D { min_x: -100.0, min_y: -100.0, min_z: -100.0, max_x: 100.0, max_y: 100.0, max_z: 100.0 }
+	let out: Vec<bloody_core.Entity> = []
+
+	// Case 1: Dirty tree minimal repro (2 entries, first gets +Inf max_x before refit).
+	let dirty_min = spatial.Bvh3D.new()
+	let dm_bad = es.spawn()
+	let dm_good = es.spawn()
+	dirty_min.insert(dm_bad, spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0))
+	dirty_min.insert(dm_good, spatial.Aabb3D.from_center(spatial.WorldPos.new(10.0, 0.0, 0.0), 1.0, 1.0, 1.0))
+	dirty_min.entries[0].bounds.max_x = inf
+	assert(dirty_min.dirty)
+	dirty_min.refit()
+	assert(!dirty_min.dirty && dirty_min.len() == 1u64)
+
+	let dm_box = dirty_min.query_box(wide_box)
+	assert(dm_box.len() == 1u64 && dm_box[0] == dm_good)
+	dirty_min.query_box_into(wide_box, mut out)
+	assert(out.len() == 1u64 && out[0] == dm_good)
+	let dm_planes = dirty_min.query_planes(empty_planes.view_of())
+	assert(dm_planes.len() == 1u64 && dm_planes[0] == dm_good)
+	let dm_ray = spatial.Ray3D.new(spatial.WorldPos.new(10.0, 5.0, 0.0), spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+	let .Some(dm_hit) = dirty_min.raycast(dm_ray, 20.0) else { assert(false); return () }
+	assert(dm_hit.entity == dm_good && approx_eq_f64(dm_hit.distance, 4.0, 0.001))
+
+	// Case 2: Dirty tree with mixed valid and +Inf, NaN, and inverted entries.
+	let dirty_mix = spatial.Bvh3D.new()
+	let dx_inf = es.spawn()
+	let dx_nan = es.spawn()
+	let dx_inv = es.spawn()
+	let dx_v1 = es.spawn()
+	let dx_v2 = es.spawn()
+	dirty_mix.insert(dx_inf, spatial.Aabb3D.from_center(spatial.WorldPos.new(-10.0, 0.0, 0.0), 1.0, 1.0, 1.0))
+	dirty_mix.insert(dx_v1, spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0))
+	dirty_mix.insert(dx_nan, spatial.Aabb3D.from_center(spatial.WorldPos.new(5.0, 0.0, 0.0), 1.0, 1.0, 1.0))
+	dirty_mix.insert(dx_v2, spatial.Aabb3D.from_center(spatial.WorldPos.new(20.0, 0.0, 0.0), 1.0, 1.0, 1.0))
+	dirty_mix.insert(dx_inv, spatial.Aabb3D.from_center(spatial.WorldPos.new(30.0, 0.0, 0.0), 1.0, 1.0, 1.0))
+	dirty_mix.entries[0].bounds.max_x = inf
+	dirty_mix.entries[2].bounds.min_y = nan
+	dirty_mix.entries[4].bounds = spatial.Aabb3D { min_x: 35.0, min_y: -1.0, min_z: -1.0, max_x: 25.0, max_y: 1.0, max_z: 1.0 }
+	dirty_mix.refit()
+	assert(!dirty_mix.dirty && dirty_mix.len() == 2u64)
+
+	let dmx_box = dirty_mix.query_box(wide_box)
+	assert(dmx_box.len() == 2u64 && dmx_box.contains(dx_v1) && dmx_box.contains(dx_v2))
+	dirty_mix.query_box_into(wide_box, mut out)
+	assert(out.len() == 2u64 && out.contains(dx_v1) && out.contains(dx_v2))
+	let dmx_planes = dirty_mix.query_planes(empty_planes.view_of())
+	assert(dmx_planes.len() == 2u64 && dmx_planes.contains(dx_v1) && dmx_planes.contains(dx_v2))
+	let ray_v1 = spatial.Ray3D.new(spatial.WorldPos.new(0.0, 5.0, 0.0), spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+	let ray_v2 = spatial.Ray3D.new(spatial.WorldPos.new(20.0, 5.0, 0.0), spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+	let .Some(dh1) = dirty_mix.raycast(ray_v1, 20.0) else { assert(false); return () }
+	let .Some(dh2) = dirty_mix.raycast(ray_v2, 20.0) else { assert(false); return () }
+	assert(dh1.entity == dx_v1 && dh2.entity == dx_v2)
+
+	// Case 3: Clean built multi-leaf tree mutated with +Inf, NaN, and inverted entries before refit().
+	let c_ents: Vec<bloody_core.Entity> = []
+	let c_entries: Vec<spatial.BvhEntry3D> = []
+	for i in 0u64..6u64 {
+		let e = es.spawn()
+		c_ents.push(e)
+		c_entries.push(spatial.BvhEntry3D {
+			entity: e,
+			bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(i.to_f64() * 8.0, 0.0, 0.0), 1.0, 1.0, 1.0),
+		})
+	}
+	let clean = spatial.Bvh3D.build(c_entries.view_of())
+	assert(!clean.dirty && clean.node_count() > 1u64)
+	for i in 0u64..clean.entries.len() {
+		let ent = clean.entries[i].entity
+		if ent == c_ents[0] {
+			clean.entries[i].bounds.max_x = inf
+		} else if ent == c_ents[1] {
+			clean.entries[i].bounds.min_z = nan
+		} else if ent == c_ents[3] {
+			clean.entries[i].bounds = spatial.Aabb3D { min_x: 30.0, min_y: -1.0, min_z: -1.0, max_x: 20.0, max_y: 1.0, max_z: 1.0 }
+		}
+	}
+	clean.refit()
+
+	let c_box = clean.query_box(wide_box)
+	assert(c_box.len() == 3u64 && c_box.contains(c_ents[2]) && c_box.contains(c_ents[4]) && c_box.contains(c_ents[5]))
+	clean.query_box_into(wide_box, mut out)
+	assert(out.len() == 3u64 && out.contains(c_ents[2]) && out.contains(c_ents[4]) && out.contains(c_ents[5]))
+	let c_planes = clean.query_planes(empty_planes.view_of())
+	assert(c_planes.len() == 3u64 && c_planes.contains(c_ents[2]) && c_planes.contains(c_ents[4]) && c_planes.contains(c_ents[5]))
+	let ray_c2 = spatial.Ray3D.new(spatial.WorldPos.new(16.0, 5.0, 0.0), spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+	let ray_c4 = spatial.Ray3D.new(spatial.WorldPos.new(32.0, 5.0, 0.0), spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+	let ray_c5 = spatial.Ray3D.new(spatial.WorldPos.new(40.0, 5.0, 0.0), spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32))
+	let .Some(ch2) = clean.raycast(ray_c2, 20.0) else { assert(false); return () }
+	let .Some(ch4) = clean.raycast(ray_c4, 20.0) else { assert(false); return () }
+	let .Some(ch5) = clean.raycast(ray_c5, 20.0) else { assert(false); return () }
+	assert(ch2.entity == c_ents[2] && ch4.entity == c_ents[4] && ch5.entity == c_ents[5])
+
+	// Case 4: Initially empty tree (refit on empty, refit on directly populated invalid+valid entries, and all-invalid entries).
+	let empty_tree = spatial.Bvh3D.new()
+	empty_tree.refit()
+	assert(empty_tree.is_empty() && empty_tree.node_count() == 0u64)
+	assert(empty_tree.query_box(wide_box).is_empty())
+	empty_tree.query_box_into(wide_box, mut out)
+	assert(out.is_empty())
+	assert(empty_tree.query_planes(empty_planes.view_of()).is_empty())
+	assert(empty_tree.raycast(ray_v1, 20.0).is_none())
+
+	let e_good_a = es.spawn()
+	let e_good_b = es.spawn()
+	empty_tree.entries.push(spatial.BvhEntry3D { entity: es.spawn(), bounds: spatial.Aabb3D { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: inf, max_y: 1.0, max_z: 1.0 } })
+	empty_tree.entries.push(spatial.BvhEntry3D { entity: e_good_a, bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0) })
+	empty_tree.entries.push(spatial.BvhEntry3D { entity: es.spawn(), bounds: spatial.Aabb3D { min_x: nan, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 } })
+	empty_tree.entries.push(spatial.BvhEntry3D { entity: es.spawn(), bounds: spatial.Aabb3D { min_x: 5.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 } })
+	empty_tree.entries.push(spatial.BvhEntry3D { entity: e_good_b, bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(20.0, 0.0, 0.0), 1.0, 1.0, 1.0) })
+	assert(!empty_tree.dirty && empty_tree.nodes.is_empty())
+	empty_tree.refit()
+	assert(empty_tree.len() == 2u64 && !empty_tree.dirty)
+	let e_box = empty_tree.query_box(wide_box)
+	assert(e_box.len() == 2u64 && e_box.contains(e_good_a) && e_box.contains(e_good_b))
+	empty_tree.query_box_into(wide_box, mut out)
+	assert(out.len() == 2u64 && out.contains(e_good_a) && out.contains(e_good_b))
+	let e_planes = empty_tree.query_planes(empty_planes.view_of())
+	assert(e_planes.len() == 2u64 && e_planes.contains(e_good_a) && e_planes.contains(e_good_b))
+	let .Some(eh1) = empty_tree.raycast(ray_v1, 20.0) else { assert(false); return () }
+	let .Some(eh2) = empty_tree.raycast(ray_v2, 20.0) else { assert(false); return () }
+	assert(eh1.entity == e_good_a && eh2.entity == e_good_b)
+
+	let all_bad = spatial.Bvh3D.new()
+	all_bad.entries.push(spatial.BvhEntry3D { entity: es.spawn(), bounds: spatial.Aabb3D { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: inf, max_y: 1.0, max_z: 1.0 } })
+	all_bad.entries.push(spatial.BvhEntry3D { entity: es.spawn(), bounds: spatial.Aabb3D { min_x: nan, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 } })
+	all_bad.entries.push(spatial.BvhEntry3D { entity: es.spawn(), bounds: spatial.Aabb3D { min_x: 4.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0 } })
+	all_bad.refit()
+	assert(all_bad.is_empty() && all_bad.node_count() == 0u64)
+	assert(all_bad.query_box(wide_box).is_empty())
+	all_bad.query_box_into(wide_box, mut out)
+	assert(out.is_empty())
+	assert(all_bad.query_planes(empty_planes.view_of()).is_empty())
+	assert(all_bad.raycast(ray_v1, 20.0).is_none())
+}
