@@ -750,7 +750,7 @@ class FieldAndPaintTests(unittest.TestCase):
             return m
 
         self.assertEqual(build("Head fur").paint_info["coat"]["nodes"], ["Hat", "Head fur"])
-        with self.assertRaisesRegex(RuntimeError, "Duplicate node id Head"):
+        with self.assertRaisesRegex(RuntimeError, r"duplicate node id 'Head'"):
             build("Head")
 
     def test_failed_commands_leave_no_older_output(self):
