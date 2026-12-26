@@ -1395,7 +1395,7 @@ reuploadExec.destroy();
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(allSamplersWgsl))
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(10).u(2).u(2).u(0).q(0x06).u(1).u(1))
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(11).u(2).u(2).u(3).q(0x14).u(1).u(1))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p
       .u(1).u(8)
       .u(0).u(3).u(0).q(0).q(0)
@@ -1406,12 +1406,12 @@ reuploadExec.destroy();
       .u(5).u(3).u(99).q(0).q(0)
       .u(6).u(2).u(10).q(0).q(0)
       .u(7).u(2).u(11).q(0).q(0))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   samplerAllExec.executeBytes(samplerAllCmds.bytes());
   assert.deepEqual(
     samplerAllMock.log.samplers.map((s) => s.desc),
