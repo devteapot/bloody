@@ -607,16 +607,34 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 	let served = srv.requests_served
 	let had_evs = false
 	let panels_dirty = false
+	lp.ctx.paused = srv.paused
+	let pre_evs = srv.drain_plugin_events()
+	if !pre_evs.is_empty() {
+		had_evs = true
+		let _ = plugin.AppRunner.dispatch_events_all(mut app, pre_evs.view_of(), mut lp.ctx)
+		panels_dirty = true
+	}
 	loop {
 		while srv.next_request() is .Some((at, req)) {
-			let pre_evs = srv.drain_plugin_events()
-			if !pre_evs.is_empty() {
-				had_evs = true
-				let _ = plugin.AppRunner.dispatch_events_all(mut app, pre_evs.view_of(), mut lp.ctx)
-				panels_dirty = true
-			}
 			if req.method == "events.next" {
 				srv.start_wait(at, req, app, false)
+				continue
+			}
+			if req.method == "studio.plugin_event" {
+				let resp = match agent.decode_plugin_event(req, lp.ctx.tick) {
+					.None => agent.error_response(req.id, "bad_plugin_event_params", ""),
+					.Some(env) => {
+						let target = env.plugin_id.clone()
+						let evs: Vec<agent.PluginEventEnvelope> = [env]
+						had_evs = true
+						let n = plugin.AppRunner.dispatch_events_all(mut app, evs.view_of(), mut lp.ctx)
+						if n > 0u64 {
+							panels_dirty = true
+						}
+						agent.plugin_event_response(req.id, target, n)
+					}
+				}
+				srv.reply(at, resp)
 				continue
 			}
 			if panels_dirty && (req.method == "studio.contributions" || req.method == "studio.media_catalog") {
@@ -652,11 +670,6 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 	let handled = srv.requests_served - served
 	lp.ctx.paused = srv.paused
 
-	let evs = srv.drain_plugin_events()
-	if !evs.is_empty() {
-		had_evs = true
-		let _ = plugin.AppRunner.dispatch_events_all(mut app, evs.view_of(), mut lp.ctx)
-	}
 	if handled > 0u64 || had_evs {
 		let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
 		srv.sync_app_studio(app, lp, post_q)
@@ -1944,5 +1957,72 @@ test "poll_app_with drains plugin_event and refreshes contributions for pipeline
 		assert(contribs_resumed.len() == 1u64)
 		assert(contribs_resumed[0].widgets[0] == agent.StudioWidget.Toggle { id: "armed", label: "Armed", value: true })
 		assert(contribs_resumed[0].widgets[1] == agent.StudioWidget.Toggle { id: "paused", label: "Paused", value: false })
+	}
+}
+
+test "poll_app_with reports not_handled for rejected or unknown named plugin events and succeeds for handled events and wildcard broadcasts" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "PluginEventStatus")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = PipelineOrderApp {
+			world: StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() },
+			pipe: PipelineOrderPlugin {},
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let rejected_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "pipe.order",
+			event: agent.StudioEvent.Command { command_id: "bogus", params_json: "{}" },
+		})
+		let unknown_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "missing.plugin",
+			event: agent.StudioEvent.Command { command_id: "arm", params_json: "{}" },
+		})
+		let handled_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "pipe.order",
+			event: agent.StudioEvent.Command { command_id: "arm", params_json: "{}" },
+		})
+		let wild_unhandled_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "*",
+			event: agent.StudioEvent.PlayStateChanged { paused: true, tick: 0u64 },
+		})
+		let wild_handled_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "*",
+			event: agent.StudioEvent.Command { command_id: "arm", params_json: "{}" },
+		})
+		let reqs: Vec<str> = [
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.plugin_event", params_json: rejected_ev }),
+			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.plugin_event", params_json: unknown_ev }),
+			std.json.encode(agent.RpcRequest { id: 3u64, method: "studio.plugin_event", params_json: "not json" }),
+			std.json.encode(agent.RpcRequest { id: 4u64, method: "studio.plugin_event", params_json: handled_ev }),
+			std.json.encode(agent.RpcRequest { id: 5u64, method: "studio.plugin_event", params_json: wild_unhandled_ev }),
+			std.json.encode(agent.RpcRequest { id: 6u64, method: "studio.plugin_event", params_json: wild_handled_ev }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 6u64 && pend == 0u64 { break }
+		}
+		assert(srv.requests_served == 6u64 && app.pipe.armed)
+
+		let rx = std.bytes.Bytes.with_capacity(4096u64)
+		let r1 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r3 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r4 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r5 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r6 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+
+		assert(!r1.ok && r1.error == "not_handled")
+		assert(!r2.ok && r2.error == "not_handled")
+		assert(!r3.ok && r3.error == "bad_plugin_event_params")
+		assert(r4.ok && std.json.decode<agent.PluginEventResult>(r4.result_json)? == agent.PluginEventResult { handled: 1u64, plugin_id: "pipe.order" })
+		assert(r5.ok && std.json.decode<agent.PluginEventResult>(r5.result_json)? == agent.PluginEventResult { handled: 0u64, plugin_id: "*" })
+		assert(r6.ok && std.json.decode<agent.PluginEventResult>(r6.result_json)? == agent.PluginEventResult { handled: 1u64, plugin_id: "*" })
 	}
 }
