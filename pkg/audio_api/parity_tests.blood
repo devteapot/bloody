@@ -1,0 +1,254 @@
+namespace audio_api
+
+test "audio sim voice-stealing parity matches canonical 3-backend admission and eviction rules" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+	provide { audio_api.Audio.Sim(box_id) } {
+		let clip_pcm: Vec<f32> = [0.25f32, 0.25f32, 0.25f32, 0.25f32]
+		let cid = audio_api.Audio.upload_clip(clip_pcm.view_of(), 48000u32, 1u16)
+		assert(cid > 0u32)
+
+		// 1. Silent incoming rejected even when slots are free.
+		let nan_f = std.f32.from_bits(0x7FC0_0000u32)
+		assert(audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 }, gain: 0.0f32, duration_sec: 1.0f32,
+		}).id == 0u32)
+		assert(audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 }, gain: -0.5f32, duration_sec: 1.0f32,
+		}).id == 0u32)
+		assert(audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 }, gain: nan_f, duration_sec: 1.0f32,
+		}).id == 0u32)
+		assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+			clip_id: cid, gain: 0.0f32,
+		}) == 0u32)
+		assert(audio_api.Audio.active_voices() == 0u64)
+
+		// 2. Fill all 64 slots with looping voices at gain 0.5.
+		let loops: Vec<u32> = []
+		for _ in 0u64..audio_api.MAX_VOICES {
+			let v = audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				freq_hz: 220.0f32,
+				gain: 0.5f32,
+				duration_sec: 5.0f32,
+				looping: true,
+			})
+			assert(v.id > 0u32)
+			loops.push(v.id)
+		}
+		assert(audio_api.Audio.active_voices() == audio_api.MAX_VOICES)
+
+		// 3. Audible non-looping cannot evict audible looping, even at higher gain.
+		assert(audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 }, gain: 2.0f32, duration_sec: 5.0f32, looping: false,
+		}).id == 0u32)
+		assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+			clip_id: cid, gain: 2.0f32, looping: false,
+		}) == 0u32)
+		assert(audio_api.Audio.drain_ended_voices().is_empty())
+
+		// 4. Quieter looping cannot evict louder looping.
+		assert(audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 }, gain: 0.2f32, duration_sec: 5.0f32, looping: true,
+		}).id == 0u32)
+		assert(audio_api.Audio.drain_ended_voices().is_empty())
+
+		// 5. Equal-gain looping evicts oldest looping voice (lowest id = loops[0]).
+		let loop_eq = audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 }, gain: 0.5f32, duration_sec: 5.0f32, looping: true,
+		})
+		assert(loop_eq.id > 0u32 && !audio_api.Audio.voice_exists(loops[0]))
+		assert(audio_api.Audio.drain_ended_voices() == [loops[0]])
+
+		// 6. Muted active loop is stolen before any audible voice, even by a quiet non-looping voice.
+		audio_api.Audio.set_voice_params(loops[10], 0.0f32, 0.0f32, 1.0f32)
+		let quiet_oneshot = audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 }, gain: 0.02f32, duration_sec: 5.0f32, looping: false,
+		})
+		assert(quiet_oneshot.id > 0u32 && !audio_api.Audio.voice_exists(loops[10]))
+		assert(audio_api.Audio.drain_ended_voices() == [loops[10]])
+
+		// 7. Boost one-shot to 1.0: quieter one-shot fails; quiet loop steals the one-shot.
+		audio_api.Audio.set_voice_params(quiet_oneshot.id, 1.0f32, 0.0f32, 1.0f32)
+		assert(audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 }, gain: 0.5f32, duration_sec: 5.0f32, looping: false,
+		}).id == 0u32)
+		let loop_steals = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+			clip_id: cid, gain: 0.05f32, looping: true,
+		})
+		assert(loop_steals > 0u32 && !audio_api.Audio.voice_exists(quiet_oneshot.id))
+		assert(audio_api.Audio.drain_ended_voices() == [quiet_oneshot.id])
+
+		// 8. Clear pool via stop_bus and verify gain-vs-age tie-break among non-looping voices.
+		audio_api.Audio.stop_bus(audio_api.BUS_SFX)
+		assert(audio_api.Audio.active_voices() == 0u64)
+		assert(audio_api.Audio.drain_ended_voices().is_empty())
+
+		let oneshots: Vec<u32> = []
+		for i in 0u64..audio_api.MAX_VOICES {
+			let g = if i == 7u64 { 0.15f32 } else { 0.5f32 }
+			let v = audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, gain: g, looping: false })
+			assert(v > 0u32)
+			oneshots.push(v)
+		}
+		// Incoming 0.3 steals quietest (oneshots[7] at 0.15).
+		let v_steal_quiet = audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, gain: 0.3f32 })
+		assert(v_steal_quiet > 0u32 && audio_api.Audio.drain_ended_voices() == [oneshots[7]])
+		// Now quietest is v_steal_quiet (0.3); incoming 0.2 fails; incoming 0.5 steals v_steal_quiet.
+		assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, gain: 0.2f32 }) == 0u32)
+		let v_steal_3 = audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, gain: 0.5f32 })
+		assert(v_steal_3 > 0u32 && audio_api.Audio.drain_ended_voices() == [v_steal_quiet])
+		// All 64 are now gain 0.5; equal incoming 0.5 steals oldest (oneshots[0]).
+		let v_steal_old = audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, gain: 0.5f32 })
+		assert(v_steal_old > 0u32 && audio_api.Audio.drain_ended_voices() == [oneshots[0]])
+	}
+}
+
+test "audio sim clock_sec, voice_position, sample-accurate delay_sec scheduling, and stop_bus" {
+	let box_id = audio_api.sim_state_new()
+	defer audio_api.sim_state_drop(box_id)
+	provide { audio_api.Audio.Sim(box_id) } {
+		assert(audio_api.Audio.clock_sec() == 0.0)
+		assert(audio_api.Audio.voice_position(0u32) < 0.0)
+		assert(audio_api.Audio.voice_position(999u32) < 0.0)
+
+		let ramp: Vec<f32> = Vec.with_capacity<f32>(500u64)
+		for i in 0u32..500u32 { ramp.push((i + 1u32).to_f32() * 0.001f32) }
+		let cid = audio_api.Audio.upload_clip(ramp.view_of(), 1000u32, 1u16)
+
+		// Invalid delay_sec rejected cleanly.
+		let nan_f = std.f32.from_bits(0x7FC0_0000u32)
+		assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, delay_sec: -0.1f32 }) == 0u32)
+		assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, delay_sec: nan_f }) == 0u32)
+
+		// Schedule clip with 0.05 s delay (= 50 frames at 1000 Hz) and start_sec = 0.01 (frame 10).
+		let v_del = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+			clip_id: cid,
+			gain: 1.0f32,
+			bus: audio_api.BUS_SFX,
+			start_sec: 0.01f32,
+			delay_sec: 0.05f32,
+		})
+		assert(v_del > 0u32)
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_del) - 0.01) < 1.0e-6)
+
+		// Mix 30 frames (0.03 s): still delayed, output all silence, clock_sec == 0.03, position unchanged.
+		let pcm30: Vec<f32> = Vec.filled(60u64, 0.0f32)
+		assert(audio_api.Audio.mix_block(1000u32, mut pcm30.items.slice_mut(0u64, 60u64)) == 30u64)
+		for i in 0u64..60u64 { assert(pcm30[i] == 0.0f32) }
+		assert(std.f64.abs(audio_api.Audio.clock_sec() - 0.03) < 1.0e-6)
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_del) - 0.01) < 1.0e-6)
+
+		// Mix 40 frames (0.04 s): first 20 frames silent (delay expires at frame 20), frames 20..39 play clip[10..29].
+		let pcm40: Vec<f32> = Vec.filled(80u64, 0.0f32)
+		assert(audio_api.Audio.mix_block(1000u32, mut pcm40.items.slice_mut(0u64, 80u64)) == 40u64)
+		for f in 0u64..20u64 {
+			assert(pcm40[f * 2u64] == 0.0f32)
+		}
+		assert(std.f32.abs(pcm40[20u64 * 2u64] - 0.011f32) < 1.0e-5f32)
+		assert(std.f32.abs(pcm40[39u64 * 2u64] - 0.030f32) < 1.0e-5f32)
+		assert(std.f64.abs(audio_api.Audio.clock_sec() - 0.07) < 1.0e-6)
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_del) - 0.03) < 1.0e-6)
+
+		// Tone voice position and stop_bus isolation across buses.
+		let v_sfx_tone = audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 }, duration_sec: 2.0f32, bus: audio_api.BUS_SFX,
+		})
+		let v_music = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+			clip_id: cid, bus: audio_api.BUS_MUSIC, looping: true,
+		})
+		let v_sfx_paused = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+			clip_id: cid, bus: audio_api.BUS_SFX, looping: true,
+		})
+		audio_api.Audio.pause_voice(v_sfx_paused)
+
+		let _ = audio_api.Audio.mix_block(1000u32, mut pcm30.items.slice_mut(0u64, 60u64))
+		assert(std.f64.abs(audio_api.Audio.clock_sec() - 0.10) < 1.0e-6)
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_sfx_tone.id) - 0.03) < 1.0e-6)
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_music) - 0.03) < 1.0e-6)
+
+		// stop_bus(BUS_SFX) stops playing, delayed, and paused SFX voices, leaves BUS_MUSIC alive, emits no ended ids.
+		audio_api.Audio.stop_bus(audio_api.BUS_SFX)
+		assert(!audio_api.Audio.voice_exists(v_del))
+		assert(!audio_api.Audio.voice_exists(v_sfx_tone.id))
+		assert(!audio_api.Audio.voice_exists(v_sfx_paused))
+		assert(audio_api.Audio.voice_position(v_del) < 0.0)
+		assert(audio_api.Audio.voice_exists(v_music))
+		assert(audio_api.Audio.active_voices() == 1u64)
+		assert(audio_api.Audio.drain_ended_voices().is_empty())
+
+		// Out-of-range bus is a safe no-op.
+		audio_api.Audio.stop_bus(99u32)
+		assert(audio_api.Audio.active_voices() == 1u64)
+	}
+}
+
+test "audio wasm clock_sec, voice_position, delay_sec, and stop_bus opcode 16" {
+	let box_id = audio_api.wasm_audio_state_new()
+	defer audio_api.wasm_audio_state_drop(box_id)
+	provide { audio_api.Audio.Wasm(box_id) } {
+		assert(audio_api.Audio.clock_sec() == 0.0)
+		assert(audio_api.Audio.voice_position(1u32) < 0.0)
+
+		let clip: Vec<f32> = Vec.filled(1000u64, 0.5f32)
+		let cid = audio_api.Audio.upload_clip(clip.view_of(), 1000u32, 1u16)
+
+		// Reject silent incoming and invalid delay_sec.
+		assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, gain: 0.0f32 }) == 0u32)
+		assert(audio_api.Audio.play_clip(audio_api.PlayClipDesc { clip_id: cid, delay_sec: -0.25f32 }) == 0u32)
+
+		audio_api.wasm_audio_sync_clock(box_id, 1.0)
+		// Monotonic clock ignores backward and non-finite updates.
+		audio_api.wasm_audio_sync_clock(box_id, 0.5)
+		audio_api.wasm_audio_sync_clock(box_id, 0.0 / 0.0)
+		assert(std.f64.abs(audio_api.Audio.clock_sec() - 1.0) < 1.0e-6)
+
+		let v_sfx = audio_api.Audio.play_clip(audio_api.PlayClipDesc {
+			clip_id: cid,
+			bus: audio_api.BUS_SFX,
+			start_sec: 0.1f32,
+			delay_sec: 0.5f32,
+			pitch: 2.0f32,
+		})
+		let v_music = audio_api.Audio.play(audio_api.PlayDesc {
+			sound: audio_api.SoundId { id: 1u32 },
+			bus: audio_api.BUS_MUSIC,
+			looping: true,
+		})
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_sfx) - 0.1) < 1.0e-6)
+
+		// At t = 1.3 (still within 0.5s delay), clip stays at 0.1 while music tone advances by 0.3s.
+		audio_api.wasm_audio_sync_clock(box_id, 1.3)
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_sfx) - 0.1) < 1.0e-6)
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_music.id) - 0.3) < 1.0e-6)
+
+		// At t = 1.75 (0.25s after delay at pitch 2.0 -> 0.1 + 0.5 = 0.6s).
+		audio_api.wasm_audio_sync_clock(box_id, 1.75)
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_sfx) - 0.6) < 1.0e-6)
+
+		// Pause freezes position across subsequent clock syncs.
+		audio_api.Audio.pause_voice(v_sfx)
+		audio_api.wasm_audio_sync_clock(box_id, 2.5)
+		assert(std.f64.abs(audio_api.Audio.voice_position(v_sfx) - 0.6) < 1.0e-6)
+
+		// stop_bus removes matching bus voices and encodes WASM_AUDIO_OP_STOP_BUS (16).
+		audio_api.wasm_audio_state_begin_frame(box_id)
+		audio_api.Audio.stop_bus(audio_api.BUS_SFX)
+		assert(!audio_api.Audio.voice_exists(v_sfx))
+		assert(audio_api.Audio.voice_position(v_sfx) < 0.0)
+		assert(audio_api.Audio.voice_exists(v_music.id))
+		assert(audio_api.Audio.active_voices() == 1u64)
+		assert(audio_api.Audio.drain_ended_voices().is_empty())
+
+		let _ = std.hot.with_box<audio_api.WasmAudioState, u64>(box_id) { st =>
+			let bytes = st.events.view_of()
+			assert(bytes.len() == 12u64)
+			let op = bytes[0].to_u32() | (bytes[1].to_u32() << 8u32) | (bytes[2].to_u32() << 16u32) | (bytes[3].to_u32() << 24u32)
+			let plen = bytes[4].to_u32() | (bytes[5].to_u32() << 8u32) | (bytes[6].to_u32() << 16u32) | (bytes[7].to_u32() << 24u32)
+			let bus = bytes[8].to_u32() | (bytes[9].to_u32() << 8u32) | (bytes[10].to_u32() << 16u32) | (bytes[11].to_u32() << 24u32)
+			assert(op == audio_api.WASM_AUDIO_OP_STOP_BUS && plen == 4u32 && bus == audio_api.BUS_SFX)
+			0u64
+		}
+	}
+}

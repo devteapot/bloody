@@ -14,6 +14,7 @@ export const AUDIO_OP = Object.freeze({
   SEEK_VOICE: 13,
   FADE_VOICE: 14,
   PUSH_STREAM_PCM: 15,
+  STOP_BUS: 16,
 });
 
 const AUDIO_OP_MIN_PAYLOAD = Object.freeze({
@@ -32,6 +33,7 @@ const AUDIO_OP_MIN_PAYLOAD = Object.freeze({
   [AUDIO_OP.SEEK_VOICE]: 12,
   [AUDIO_OP.FADE_VOICE]: 12,
   [AUDIO_OP.PUSH_STREAM_PCM]: 12,
+  [AUDIO_OP.STOP_BUS]: 4,
 });
 
 export const CLIP_READINESS = Object.freeze({
@@ -136,6 +138,40 @@ export class BloodyWebAudio {
   /** Number of looping voices queued while locked and awaiting unlock(). */
   get pendingLoopCount() {
     return this.pendingLoops.size;
+  }
+
+  /** Monotonic AudioContext clock in seconds, or 0 before the context is created. */
+  get clockSec() {
+    return this.ctx ? finiteOr(this.ctx.currentTime, 0) : 0;
+  }
+
+  /**
+   * Playback position in seconds for an active or pending voice, or -1 when inactive.
+   * @param {number} voiceId
+   * @returns {number}
+   */
+  getVoicePosition(voiceId) {
+    const pending = this.pendingLoops.get(voiceId);
+    if (pending) {
+      return pending.kind === "clip" ? finiteOr(pending.startSec, 0) : 0;
+    }
+    const v = this.voices.get(voiceId);
+    if (!v || !this.ctx) return -1;
+    const now = this.ctx.currentTime;
+    if (v.kind === "clip") {
+      if (v.paused) return finiteOr(v.pausedOffset, 0);
+      if (now <= v.startTime) return finiteOr(v.startOffset, 0);
+      let pos = v.startOffset + (now - v.startTime) * v.pitch;
+      if (v.looping && v.buffer) {
+        const clipEnd = v.buffer.duration;
+        const end = v.durationSec > 0 ? Math.min(clipEnd, v.startSec + v.durationSec) : clipEnd;
+        const len = end - v.startSec;
+        if (len > 0) pos = v.startSec + (((pos - v.startSec) % len) + len) % len;
+      }
+      return finiteOr(pos, 0);
+    }
+    if (v.paused) return finiteOr(v.elapsedSec, 0);
+    return finiteOr(v.elapsedSec + Math.max(0, now - v.startTime), 0);
   }
 
   /**
@@ -402,6 +438,7 @@ export class BloodyWebAudio {
   }
 
   _stealVoiceIfFull(voiceId, inLoop, inGain) {
+    if (!(inGain > 0)) return false;
     if (this.voices.has(voiceId)) {
       const existing = this.voices.get(voiceId);
       existing.stop();
@@ -409,7 +446,6 @@ export class BloodyWebAudio {
       return true;
     }
     if (this.polyphony < MAX_POLYPHONY) return true;
-    if (!(inGain > 0)) return false;
 
     let victimId = null;
     let victim = null;
@@ -618,7 +654,7 @@ export class BloodyWebAudio {
     }
   }
 
-  _startClipSource(rec, offsetSec) {
+  _startClipSource(rec, offsetSec, delaySec = 0) {
     const ctx = this.ctx;
     const src = ctx.createBufferSource();
     src.buffer = rec.buffer;
@@ -634,8 +670,10 @@ export class BloodyWebAudio {
       src.loopStart = rec.startSec;
       src.loopEnd = end;
     }
+    const clampedDelay = clampFinite(delaySec, 0, 3600, 0);
+    const when = clampedDelay > 0 ? ctx.currentTime + clampedDelay : 0;
     rec.src = src;
-    rec.startTime = ctx.currentTime;
+    rec.startTime = clampedDelay > 0 ? when : ctx.currentTime;
     rec.startOffset = startOff;
     src.onended = () => {
       if (rec.src === src && !rec.paused && !rec.looping) {
@@ -643,13 +681,13 @@ export class BloodyWebAudio {
       }
     };
     if (rec.looping || rec.durationSec === 0) {
-      src.start(0, startOff);
+      src.start(when, startOff);
     } else {
-      src.start(0, startOff, Math.max(0, rec.durationSec - (startOff - rec.startSec)));
+      src.start(when, startOff, Math.max(0, rec.durationSec - (startOff - rec.startSec)));
     }
   }
 
-  _parseClip(dv, off) {
+  _parseClip(dv, off, plen = 36) {
     return {
       kind: "clip",
       clipId: dv.getUint32(off, true),
@@ -661,18 +699,20 @@ export class BloodyWebAudio {
       voiceId: dv.getUint32(off + 24, true),
       startSec: clampFinite(dv.getFloat32(off + 28, true), 0, 1e9, 0),
       durationSec: clampFinite(dv.getFloat32(off + 32, true), 0, 1e9, 0),
+      delaySec: plen >= 40 ? clampFinite(dv.getFloat32(off + 36, true), 0, 3600, 0) : 0,
       paused: false,
       seekFramePos: null,
       pos3d: null,
     };
   }
 
-  _playClip(dv, off) {
-    this._startClipParams(this._parseClip(dv, off));
+  _playClip(dv, off, plen) {
+    this._startClipParams(this._parseClip(dv, off, plen));
   }
 
   _startClipParams(p) {
     const { clipId, gain, pan, pitch, bus, looping, voiceId, startSec, durationSec } = p;
+    const delaySec = clampFinite(p.delaySec ?? 0, 0, 3600, 0);
     const buf = this.clips.get(clipId);
     // WebAudio ignores an empty loop region and would loop the whole clip instead.
     if (!buf || (looping && startSec >= buf.duration)) {
@@ -717,9 +757,10 @@ export class BloodyWebAudio {
       startSec,
       durationSec,
       paused: Boolean(p.paused),
-      startTime: ctx.currentTime,
+      startTime: ctx.currentTime + delaySec,
       startOffset: seekOffset,
       pausedOffset: seekOffset,
+      remainingDelay: delaySec,
       stop: () => {
         if (rec.src) {
           const s = rec.src;
@@ -731,7 +772,7 @@ export class BloodyWebAudio {
     };
     this._trackVoice(voiceId, rec);
     if (!rec.paused) {
-      this._startClipSource(rec, seekOffset);
+      this._startClipSource(rec, seekOffset, delaySec);
     }
     if (p.pos3d) {
       this.setVoicePosition3D(voiceId, p.pos3d[0], p.pos3d[1], p.pos3d[2]);
@@ -755,6 +796,23 @@ export class BloodyWebAudio {
     if (v) {
       v.stop();
       this._untrackVoice(voiceId);
+    }
+  }
+
+  _stopBus(dv, off) {
+    const bus = dv.getUint32(off, true);
+    if (bus >= BUS_COUNT) return;
+    for (const [vid, p] of Array.from(this.pendingLoops.entries())) {
+      const pBus = p.bus < BUS_COUNT ? p.bus : BUS_SFX;
+      if (pBus === bus) {
+        this.pendingLoops.delete(vid);
+      }
+    }
+    for (const [vid, v] of Array.from(this.voices.entries())) {
+      if (v.busIdx === bus) {
+        v.stop();
+        this._untrackVoice(vid);
+      }
     }
   }
 
@@ -797,6 +855,7 @@ export class BloodyWebAudio {
     if (v.kind === "clip") {
       const elapsed = Math.max(0, (now - v.startTime) * v.pitch);
       v.pausedOffset = v.startOffset + elapsed;
+      v.remainingDelay = Math.max(0, v.startTime - now);
       if (v.src) {
         const s = v.src;
         v.src = null;
@@ -837,7 +896,9 @@ export class BloodyWebAudio {
       v.gainTrack = { mode: "set", startTime: now, startValue: normGain, endTime: now, endValue: normGain };
     }
     if (v.kind === "clip") {
-      this._startClipSource(v, v.pausedOffset);
+      const remDelay = v.remainingDelay ?? 0;
+      v.remainingDelay = 0;
+      this._startClipSource(v, v.pausedOffset, remDelay);
     } else if (v.kind === "tone") {
       this._startToneOscillator(v, v.elapsedSec);
     }
@@ -871,7 +932,7 @@ export class BloodyWebAudio {
       v.panner.pan.setTargetAtTime(pan, now, 0.01);
     }
     if (v.kind === "clip") {
-      if (!v.paused) {
+      if (!v.paused && now > v.startTime) {
         v.startOffset += (now - v.startTime) * v.pitch;
         v.startTime = now;
       }
@@ -1203,7 +1264,7 @@ export class BloodyWebAudio {
       }
       if (!canPlay && op === AUDIO_OP.PLAY_TONE) {
         const parsed = this._parseTone(dv, off);
-        if (parsed.looping) {
+        if (parsed.looping && parsed.gain > 0) {
           this.pendingLoops.set(parsed.voiceId, parsed);
         } else {
           this._queueEndedVoice(parsed.voiceId);
@@ -1212,8 +1273,8 @@ export class BloodyWebAudio {
         continue;
       }
       if (!canPlay && op === AUDIO_OP.PLAY_CLIP) {
-        const parsed = this._parseClip(dv, off);
-        if (parsed.looping) {
+        const parsed = this._parseClip(dv, off, plen);
+        if (parsed.looping && parsed.gain > 0) {
           const buf = this.clips.get(parsed.clipId);
           if (buf && parsed.startSec >= buf.duration) {
             this._queueEndedVoice(parsed.voiceId);
@@ -1229,7 +1290,7 @@ export class BloodyWebAudio {
       try {
         switch (op) {
           case AUDIO_OP.PLAY_TONE: this._playTone(dv, off); break;
-          case AUDIO_OP.PLAY_CLIP: this._playClip(dv, off); break;
+          case AUDIO_OP.PLAY_CLIP: this._playClip(dv, off, plen); break;
           case AUDIO_OP.STOP_VOICE: this._stopVoice(dv, off); break;
           case AUDIO_OP.SET_MASTER: this._setMaster(dv, off); break;
           case AUDIO_OP.SET_BUS_FX: this._setBusFx(dv, off); break;
@@ -1243,6 +1304,7 @@ export class BloodyWebAudio {
           case AUDIO_OP.SEEK_VOICE: this._seekVoice(dv, off); break;
           case AUDIO_OP.FADE_VOICE: this._fadeVoice(dv, off); break;
           case AUDIO_OP.PUSH_STREAM_PCM: this._pushStreamPcm(dv, off, plen); break;
+          case AUDIO_OP.STOP_BUS: this._stopBus(dv, off); break;
         }
       } catch (_) {
         if ((op === AUDIO_OP.PLAY_TONE || op === AUDIO_OP.PLAY_CLIP) && plen >= 28) {

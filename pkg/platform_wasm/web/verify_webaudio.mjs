@@ -112,10 +112,10 @@ function send(audio, ...events) {
   }
   audio.drainEvents(memory, 64, off - 64);
 }
-const playClip = (voice, clip, { loop = false, start = 0, dur = 0, pitch = 1, gain = 1 } = {}) =>
-  [AUDIO_OP.PLAY_CLIP, u(clip), f(gain), f(0), f(pitch), u(0), u(loop ? 1 : 0), u(voice), f(start), f(dur)];
-const playTone = (voice, { loop = false, gain = 0.5, dur = 0.1, freq = 440 } = {}) =>
-  [AUDIO_OP.PLAY_TONE, u(1), f(freq), f(gain), f(0), f(dur), u(loop ? 1 : 0), u(voice), u(0)];
+const playClip = (voice, clip, { loop = false, start = 0, dur = 0, pitch = 1, gain = 1, bus = 0, delay = 0 } = {}) =>
+  [AUDIO_OP.PLAY_CLIP, u(clip), f(gain), f(0), f(pitch), u(bus), u(loop ? 1 : 0), u(voice), f(start), f(dur), f(delay)];
+const playTone = (voice, { loop = false, gain = 0.5, dur = 0.1, freq = 440, bus = 0 } = {}) =>
+  [AUDIO_OP.PLAY_TONE, u(1), f(freq), f(gain), f(0), f(dur), u(loop ? 1 : 0), u(voice), u(bus)];
 const voiceOp = (op, voice) => [op, u(voice)];
 
 async function newAudio() {
@@ -658,7 +658,12 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.equal(stealsBefore({ voiceId: 10, looping: false, gain: 0.4 }, { voiceId: 1, looping: false, gain: 0.8 }), true);
   assert.equal(stealsBefore({ voiceId: 1, looping: false, gain: 0.5 }, { voiceId: 2, looping: false, gain: 0.5005 }), true);
 
-  // Silent incoming voice (gain <= 0) is rejected when pool is full
+  // Silent incoming voice (gain <= 0) is rejected even when slots are free, and when full
+  const audioFree = await newAudio();
+  send(audioFree, playClip(199, 1, { gain: 0 }), playTone(198, { gain: 0, dur: 0.5 }));
+  assert.deepEqual(audioFree.drainEndedVoices(), [199, 198], "silent incoming voices must be rejected even with free slots");
+  assert.equal(audioFree.voices.size, 0);
+
   const audio = await newAudio();
   for (let v = 1; v <= MAX_POLYPHONY; v++) send(audio, playClip(v, 1, { gain: 0.5 }));
   send(audio, playClip(200, 1, { gain: 0 }), playTone(201, { gain: 0, dur: 0.5 }));
@@ -675,9 +680,10 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.deepEqual(audio.drainEndedVoices(), [10], "incoming 0.3 must steal quietest victim (id 10, gain 0.25)");
   assert.equal(audio.voices.has(203), true);
 
-  // Silent looping voice is stolen before audible one-shots
+  // Silent (muted) looping voice is stolen before audible one-shots
   send(audio, [AUDIO_OP.STOP_VOICE, u(203)]);
-  send(audio, playClip(204, 1, { loop: true, gain: 0.0 }));
+  send(audio, playClip(204, 1, { loop: true, gain: 0.5 }));
+  send(audio, [AUDIO_OP.SET_VOICE_PARAMS, u(204), f(0.0), f(0), f(1)]);
   assert.equal(audio.voices.size, MAX_POLYPHONY);
   send(audio, playClip(205, 1, { gain: 0.1 }));
   assert.deepEqual(audio.drainEndedVoices(), [204], "silent loop must be stolen before audible one-shot");
@@ -755,6 +761,65 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.deepEqual(audio.drainEndedVoices(), []);
 }
 
+// Rank 8: scheduled clip playback (delay_sec), clockSec / getVoicePosition, and STOP_BUS (unlocked & locked)
+{
+  const audio = await newAudio();
+  audio.ctx.currentTime = 1.5;
+  assert.equal(audio.clockSec, 1.5);
+  assert.equal(audio.getVoicePosition(999), -1);
+
+  send(audio, playClip(501, 1, { start: 0.25, dur: 1.0, delay: 0.4, bus: 0 }));
+  const delStart = lastSource(audio).starts[0];
+  assert.equal(delStart.length, 3);
+  assert.ok(Math.abs(delStart[0] - 1.9) < 1e-5, `delay_sec must schedule src.start at ctx.currentTime + delaySec, got ${delStart[0]}`);
+  assert.equal(delStart[1], 0.25);
+  assert.equal(delStart[2], 1.0);
+  assert.ok(Math.abs(audio.getVoicePosition(501) - 0.25) < 1e-5, "delayed voice stays at startSec until scheduled start");
+  audio.ctx.currentTime = 2.4;
+  assert.ok(Math.abs(audio.getVoicePosition(501) - 0.75) < 1e-5, "voice position advances after scheduled start");
+
+  // Pausing before scheduled start preserves remaining delay on resume
+  audio.ctx.currentTime = 3.0;
+  send(audio, playClip(502, 1, { start: 0.0, delay: 0.5, bus: 1 }));
+  assert.deepEqual(lastSource(audio).starts, [[3.5, 0]]);
+  audio.ctx.currentTime = 3.2;
+  send(audio, voiceOp(AUDIO_OP.PAUSE_VOICE, 502));
+  assert.equal(audio.getVoicePosition(502), 0);
+  audio.ctx.currentTime = 4.0;
+  send(audio, voiceOp(AUDIO_OP.RESUME_VOICE, 502));
+  assert.ok(Math.abs(lastSource(audio).starts[0][0] - 4.3) < 1e-5, "resume must reschedule remaining 0.3s delay");
+
+  // STOP_BUS stops only voices on the targeted bus without reporting ended voices
+  send(audio,
+    playClip(510, 1, { loop: true, bus: 0 }),
+    playTone(511, { loop: true, bus: 0 }),
+    playClip(512, 1, { loop: true, bus: 2 }),
+  );
+  send(audio, [AUDIO_OP.STOP_BUS, u(0)]);
+  assert.equal(audio.voices.has(501), false);
+  assert.equal(audio.voices.has(510), false);
+  assert.equal(audio.voices.has(511), false);
+  assert.equal(audio.voices.has(502), true);
+  assert.equal(audio.voices.has(512), true);
+  assert.deepEqual(audio.drainEndedVoices(), [], "STOP_BUS is an explicit stop and must not queue ended voices");
+  assert.equal(audio.getVoicePosition(510), -1);
+
+  // STOP_BUS while locked cancels pre-unlock pending loops on that bus while preserving other buses
+  const locked = new BloodyWebAudio();
+  send(locked,
+    [AUDIO_OP.DEFINE_CLIP, u(1), u(48000), u(1), f(0.5), f(-0.5)],
+    playClip(601, 1, { loop: true, bus: 3, delay: 0.25 }),
+    playTone(602, { loop: true, bus: 3 }),
+    playClip(603, 1, { loop: true, bus: 1, delay: 0.5 }),
+    [AUDIO_OP.STOP_BUS, u(3)],
+  );
+  assert.equal(locked.pendingLoopCount, 1);
+  assert.deepEqual(locked.drainEndedVoices(), []);
+  await locked.unlock();
+  assert.deepEqual([...locked.voices.keys()], [603]);
+  assert.deepEqual(lastSource(locked).starts, [[0.5, 0]], "pending loop delay_sec must apply on unlock replay");
+}
+
 {
   globalThis.window = {};
   const audio = new BloodyWebAudio();
@@ -764,4 +829,4 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.equal(await audio.unlock(), false);
 }
 
-console.log("ok: bloody_webaudio.js sub-regions, ended voices, clip readiness, voice stealing, unlock loop retention, and regressions");
+console.log("ok: bloody_webaudio.js sub-regions, ended voices, clip readiness, voice stealing, unlock loop retention, scheduling, stop_bus, and regressions");
