@@ -151,8 +151,13 @@ async function verifyBuiltWasm(wasmPath, bloodyRoot) {
     if (i === 1) {
       exp.bloody_wasm_hid_set_edges_u32(1, 0, 0);
       exp.bloody_wasm_audio_push_ended_voice(1);
+      exp.bloody_wasm_gpu_mark_fence_completed(1, 0);
+      exp.bloody_wasm_audio_set_clock(0.512);
     }
   }
+
+  assert.equal(exp.completed_fence_id() >>> 0, 1, "expected synced completed GPU fence ID 1");
+  assert.equal(exp.audio_clock_milli() >>> 0, 512, "expected synced audio clock 512 ms");
 
   // Resize canvas to 500x500 and assert Gpu.Wasm swapchain updates immediately.
   exp.bloody_wasm_canvas_set(500, 500, 1.0);
