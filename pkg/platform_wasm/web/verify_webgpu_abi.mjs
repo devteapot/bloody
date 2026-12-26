@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { createBloodyWebGpuExecutor, requestBloodyWebGpuDevice, WASM_OP } from "./bloody_webgpu.js";
-import { createBloodyWeb3DRenderer } from "./bloody_web3d.js";
 import {
   BLEND_ADDITIVE,
   BLEND_ALPHA,
@@ -10,16 +8,11 @@ import {
   BLEND_MULTIPLY,
   BLEND_OPAQUE,
   BLEND_PREMULTIPLIED,
-  QUAD2D_WGSL,
-  SAMPLER_LINEAR_CLAMP,
-  VERT_ATTRIBUTES,
-  VERT_STRIDE,
-  applyGlBlendState,
+  WASM_OP,
   blendStateFromCode,
-  createBloodyWeb2D,
-  premultipliedOutputBlendState,
-  quadFragmentEntry,
-} from "./bloody_web2d.js";
+  createBloodyWebGpuExecutor,
+  requestBloodyWebGpuDevice,
+} from "./bloody_webgpu.js";
 
 function parseWgslFunctions(stripped) {
   const fns = new Map();
@@ -713,38 +706,6 @@ assert.equal(log.submits, 1, "expected 1 queue.submit");
 assert.equal(log.destroyedBuffers, 5, "all 5 buffers must be destroyed cleanly by defer");
 assert.equal(log.destroyedTextures, 4, "all 4 textures must be destroyed cleanly by defer");
 
-const legacyMock = createStrictMockGpuDevice("bgra8unorm");
-const legacyExec = createBloodyWebGpuExecutor(legacyMock.device, legacyMock.ctx, "bgra8unorm");
-const legacyWords = [];
-const f32Word = (v) => new Uint32Array(new Float32Array([v]).buffer)[0];
-const emit = (op, words) => legacyWords.push(op, words.length * 4, ...words);
-emit(WASM_OP.CLEAR_PASS, [0.1, 0.2, 0.3, 1.0].map(f32Word));
-emit(WASM_OP.WRITE_BUF, [99, 0, VERT_STRIDE * 6, ...new Array((VERT_STRIDE / 4) * 6).fill(0)]);
-emit(WASM_OP.DRAW, [6, 1, 0, 0]);
-for (const code of BLEND_CODES) {
-  emit(WASM_OP.SET_BLEND, [code]);
-  emit(WASM_OP.DRAW, [6, 1, 0, 0]);
-}
-emit(WASM_OP.SUBMIT, []);
-
-legacyExec.executeBytes(new Uint8Array(new Uint32Array(legacyWords).buffer));
-assert.equal(legacyMock.log.renderPasses.length, 1, "legacy 2D path must execute 1 swapchain render pass");
-assert.equal(legacyMock.log.renderPasses[0].draws.length, 1 + BLEND_CODES.length, "legacy 2D path must execute every draw");
-assert.equal(legacyMock.log.submits, 1, "legacy 2D path must submit once");
-assert.deepEqual(
-  legacyMock.log.renderPasses[0].pipelines.map((p) => p.desc.fragment.targets[0].blend),
-  [BLEND_ALPHA, ...BLEND_CODES].map(blendStateFromCode),
-  "SET_BLEND must select the pipeline with the matching blend state",
-);
-assert.deepEqual(
-  legacyMock.log.renderPasses[0].pipelines.map((p) => p.desc.fragment.entryPoint),
-  [BLEND_ALPHA, ...BLEND_CODES].map(quadFragmentEntry),
-  "SET_BLEND must select the fragment entry point that matches the blend state",
-);
-for (const p of legacyMock.log.renderPipelines) {
-  assert.equal(p.desc.vertex.buffers[0].arrayStride, VERT_STRIDE, "2D pipelines must use the 68-byte vertex");
-}
-legacyExec.destroy();
 executor.destroy();
 
 const pipeMock = createStrictMockGpuDevice("bgra8unorm");
@@ -781,7 +742,16 @@ const section = (src, start, end) => {
   return src.slice(from, src.indexOf(end, from));
 };
 
-// Full GPU opcode parity check: every WASM_OP_* constant in pkg/gpu_api/ vs bloody_webgpu.js.
+// Full GPU opcode parity check: every unified WASM_OP_* constant in pkg/gpu_api/ vs bloody_webgpu.js.
+const DEPRECATED_LEGACY_OPS = new Set([
+  "CLEAR_PASS",
+  "SET_BLEND",
+  "DEFINE_TEX",
+  "BEGIN_RT",
+  "END_RT",
+  "SET_TEX_SAMPLER",
+]);
+
 function verifyWasmOpcodeParity() {
   const gpuApiDir = path.join(repo, "pkg/gpu_api");
   const bloodFiles = fs.readdirSync(gpuApiDir).filter((f) => f.endsWith(".blood")).sort();
@@ -797,13 +767,14 @@ function verifyWasmOpcodeParity() {
       if (!m) continue;
       const name = m[1];
       const val = Number(m[2]);
+      if (DEPRECATED_LEGACY_OPS.has(name)) continue;
       assert.ok(!bloodOps.has(name), `Duplicate Blood opcode constant gpu_api.WASM_OP_${name} in ${file}`);
       assert.ok(!bloodByVal.has(val), `Duplicate Blood opcode value ${val} (${bloodByVal.get(val)} vs ${name}) in ${file}`);
       bloodOps.set(name, val);
       bloodByVal.set(val, name);
     }
   }
-  assert.ok(bloodOps.size >= 49, `Expected at least 49 GPU opcodes in pkg/gpu_api/, found ${bloodOps.size}`);
+  assert.ok(bloodOps.size >= 43, `Expected at least 43 unified GPU opcodes in pkg/gpu_api/, found ${bloodOps.size}`);
 
   const webgpuSrc = readSource("pkg/platform_wasm/web/bloody_webgpu.js");
   const jsBlock = section(webgpuSrc, "export const WASM_OP = Object.freeze({", "});");
@@ -816,6 +787,7 @@ function verifyWasmOpcodeParity() {
     assert.ok(m, `Unexpected entry in bloody_webgpu.js WASM_OP table: "${line}"`);
     const name = m[1];
     const val = Number(m[2]);
+    assert.ok(!DEPRECATED_LEGACY_OPS.has(name), `Legacy opcode WASM_OP.${name} must not exist in bloody_webgpu.js`);
     assert.ok(!jsOps.has(name), `Duplicate JS opcode key WASM_OP.${name} in bloody_webgpu.js`);
     assert.ok(!jsByVal.has(val), `Duplicate JS opcode value ${val} (${jsByVal.get(val)} vs ${name}) in bloody_webgpu.js`);
     jsOps.set(name, val);
@@ -850,7 +822,6 @@ function verifyWasmOpcodeParity() {
     }
   }
 
-  // Verify every declared opcode has a switch case in bloody_webgpu.js and no unknown case exists.
   const handledCases = new Set(
     [...webgpuSrc.matchAll(/\bcase\s+WASM_OP\.([A-Z0-9_]+)\s*:/g)].map((m) => m[1]),
   );
@@ -870,20 +841,6 @@ function verifyWasmOpcodeParity() {
 }
 
 const verifiedOpcodeCount = verifyWasmOpcodeParity();
-const renderSrc = readSource("pkg/render/render.blood");
-const wgslMarker = 'pub const render.SHADER_2D_WGSL: str = r#"';
-assert.equal(QUAD2D_WGSL, section(renderSrc, wgslMarker, '"#').slice(wgslMarker.length),
-  "QUAD2D_WGSL in bloody_web2d.js must be a verbatim copy of render.SHADER_2D_WGSL");
-
-const batchSrc = readSource("pkg/render/batch.blood");
-assert.equal(Number(batchSrc.match(/QUAD2D_VERT_STRIDE: u32 = (\d+)u32/)[1]), VERT_STRIDE);
-assert.deepEqual(
-  [...section(batchSrc, "pub fn render.quad2d_vertex_layout", "\n}\n")
-    .matchAll(/location: (\d+)u32, offset: (\d+)u32, format: \.(\w+)/g)]
-    .map((m) => ({ shaderLocation: Number(m[1]), offset: Number(m[2]), format: m[3].toLowerCase() })),
-  VERT_ATTRIBUTES.map((a) => ({ ...a })),
-  "VERT_ATTRIBUTES must match render.quad2d_vertex_layout",
-);
 
 const blendNames = {
   Opaque: BLEND_OPAQUE, Alpha: BLEND_ALPHA, Additive: BLEND_ADDITIVE, Premultiplied: BLEND_PREMULTIPLIED, Multiply: BLEND_MULTIPLY,
@@ -895,31 +852,6 @@ for (const [file, fn] of [
   const codes = Object.fromEntries(
     [...section(readSource(file), fn, "\n}\n").matchAll(/\.(\w+) => (\d+)u32/g)].map((m) => [m[1], Number(m[2])]));
   assert.deepEqual(codes, blendNames, `${fn} must match the BLEND_* constants`);
-}
-assert.deepEqual(
-  Object.fromEntries([...section(batchSrc, "pub fn render.quad_fragment_entry", "\n}\n").matchAll(/\.(\w+) => "(\w+)"/g)]
-    .map((m) => [blendNames[m[1]], m[2]])),
-  Object.fromEntries(BLEND_CODES.map((c) => [c, quadFragmentEntry(c)])),
-  "quadFragmentEntry must match render.quad_fragment_entry",
-);
-
-const glFactor = { "one": "ONE", "dst": "DST_COLOR", "src-alpha": "SRC_ALPHA", "one-minus-src-alpha": "ONE_MINUS_SRC_ALPHA" };
-const glNames = new Proxy({}, { get: (_, k) => k });
-for (const code of BLEND_CODES) {
-  for (const blend of [blendStateFromCode(code), premultipliedOutputBlendState(code)]) {
-    const calls = [];
-    const gl = new Proxy({
-      enable: (c) => calls.push(["enable", c]),
-      disable: (c) => calls.push(["disable", c]),
-      blendFuncSeparate: (...f) => calls.push(["blendFuncSeparate", ...f]),
-    }, { get: (t, k) => t[k] ?? glNames[k] });
-    applyGlBlendState(gl, blend);
-    assert.deepEqual(calls, blend === undefined
-      ? [["disable", "BLEND"]]
-      : [["enable", "BLEND"], ["blendFuncSeparate",
-          glFactor[blend.color.srcFactor], glFactor[blend.color.dstFactor],
-          glFactor[blend.alpha.srcFactor], glFactor[blend.alpha.dstFactor]]]);
-  }
 }
 assert.deepEqual(blendStateFromCode(BLEND_MULTIPLY).color, { srcFactor: "dst", dstFactor: "one-minus-src-alpha", operation: "add" });
 
@@ -1089,394 +1021,6 @@ class CmdBuilder {
   ex.destroy();
 }
 
-// S8-75, S8-76, S8-77, S8-78 on bloody_webgpu.js legacy 2D executor
-{
-  // T1: main -> RT -> main again flushes main before RT and resumes with load
-  const m1 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-  const ex1 = createBloodyWebGpuExecutor(m1.device, m1.ctx, "bgra8unorm");
-  const verts = new Uint8Array(VERT_STRIDE * 12);
-  const b1 = new CmdBuilder()
-    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(verts.byteLength).raw(verts))
-    .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-    .op(WASM_OP.BEGIN_RT, (p) => p.u(77).u(8).u(8).f(1).f(0).f(0).f(0.5))
-    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-    .op(WASM_OP.END_RT)
-    .op(WASM_OP.SET_SCISSOR, (p) => p.u(0).u(0).u(128).u(128))
-    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(6).u(0))
-    .op(WASM_OP.SUBMIT);
-  ex1.executeBytes(b1.bytes());
-  assert.equal(m1.log.renderPasses.length, 3, "S8-75: main pre-RT, RT, and main post-RT passes must all run");
-  assert.equal(m1.log.renderPasses[0].usesSwapchain, true);
-  assert.equal(m1.log.renderPasses[0].desc.colorAttachments[0].loadOp, "clear");
-  assert.equal(m1.log.renderPasses[1].usesSwapchain, false);
-  assert.deepEqual(m1.log.renderPasses[1].desc.colorAttachments[0].clearValue, { r: 0.5, g: 0, b: 0, a: 0.5 },
-    "S8-78: RT clear must premultiply RGB by alpha");
-  assert.equal(m1.log.renderPasses[2].usesSwapchain, true);
-  assert.equal(m1.log.renderPasses[2].desc.colorAttachments[0].loadOp, "load",
-    "S8-75: post-RT main pass must resume with loadOp='load'");
-  assert.deepEqual(m1.log.renderPasses[2].scissors[0], { x: 0, y: 0, w: 64, h: 64 },
-    "S8-78: scissor exceeding swapchain must be clamped");
-  ex1.destroy();
-
-  // T2: two legacy WRITE_BUF + DRAW calls must use distinct offsets
-  const m2 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-  const ex2 = createBloodyWebGpuExecutor(m2.device, m2.ctx, "bgra8unorm");
-  const quadBytes = new Uint8Array(VERT_STRIDE * 6);
-  const b2 = new CmdBuilder()
-    .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(quadBytes.byteLength).raw(quadBytes))
-    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-    .op(WASM_OP.WRITE_BUF, (p) => p.u(2).u(0).u(quadBytes.byteLength).raw(quadBytes))
-    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-    .op(WASM_OP.SUBMIT);
-  ex2.executeBytes(b2.bytes());
-  assert.equal(m2.log.writeBuffers.length, 2);
-  assert.equal(m2.log.writeBuffers[0].offset, 0);
-  assert.equal(m2.log.writeBuffers[1].offset, quadBytes.byteLength, "S8-76: second write must append at non-zero offset");
-  assert.deepEqual(m2.log.renderPasses[0].vertexBuffers.map((v) => v.offset), [0, quadBytes.byteLength],
-    "S8-76: each draw must bind its own vertex buffer offset");
-  ex2.destroy();
-
-  // T3: second SUBMIT without CLEAR must present with loadOp='load'
-  const m3 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-  const ex3 = createBloodyWebGpuExecutor(m3.device, m3.ctx, "bgra8unorm");
-  const b3 = new CmdBuilder()
-    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(verts.byteLength).raw(verts))
-    .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-    .op(WASM_OP.SUBMIT)
-    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(6).u(0))
-    .op(WASM_OP.SUBMIT);
-  ex3.executeBytes(b3.bytes());
-  assert.equal(m3.log.renderPasses.length, 2, "S8-77: second submit must execute");
-  assert.equal(m3.log.renderPasses[0].desc.colorAttachments[0].loadOp, "clear");
-  assert.equal(m3.log.renderPasses[1].desc.colorAttachments[0].loadOp, "load",
-    "S8-77: second submit without clear must use loadOp='load'");
-  ex3.destroy();
-}
-
-// S8-75..S8-78 on bloody_web2d.js (WebGPU + WebGL2 backends)
-{
-  const prevNav = globalThis.navigator;
-  const prevStage = globalThis.GPUShaderStage;
-  const prevTexUsage = globalThis.GPUTextureUsage;
-  const prevBufUsage = globalThis.GPUBufferUsage;
-  try {
-    globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
-    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
-
-    // Web2D WebGPU backend
-    const mock2d = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        gpu: {
-          requestAdapter: async () => ({ requestDevice: async () => mock2d.device }),
-          getPreferredCanvasFormat: () => "bgra8unorm",
-        },
-      },
-      configurable: true,
-    });
-    const fakeCanvas = {
-      width: 64,
-      height: 64,
-      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => mock2d.ctx.getCurrentTexture() } : null),
-    };
-    const w2d = await createBloodyWeb2D(fakeCanvas);
-    assert.equal(w2d.backend, "WebGPU");
-    const q = new Uint8Array(VERT_STRIDE * 6);
-    const frameBytes = new CmdBuilder()
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(2).u(0).u(q.byteLength).raw(q))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(77).u(8).u(8).f(1).f(0).f(0).f(0.5))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.SET_SCISSOR, (p) => p.u(0).u(0).u(128).u(128))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.SUBMIT)
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.SUBMIT)
-      .bytes();
-    const mem = { buffer: frameBytes.buffer };
-    w2d.executeFrame(mem, frameBytes.byteOffset, frameBytes.byteLength);
-    assert.equal(mock2d.log.renderPasses.length, 4, "Web2D WebGPU: pre-RT, RT, post-RT submit 1, and submit 2");
-    assert.equal(mock2d.log.renderPasses[0].desc.colorAttachments[0].loadOp, "clear");
-    assert.deepEqual(mock2d.log.renderPasses[0].vertexBuffers.map((v) => v.offset), [0, q.byteLength],
-      "S8-76 Web2D: draws must use distinct vertex buffer offsets");
-    assert.deepEqual(mock2d.log.renderPasses[1].desc.colorAttachments[0].clearValue, { r: 0.5, g: 0, b: 0, a: 0.5 },
-      "S8-78 Web2D: RT clear must premultiply RGB by alpha");
-    assert.equal(mock2d.log.renderPasses[2].desc.colorAttachments[0].loadOp, "load",
-      "S8-75 Web2D: post-RT main pass must use load");
-    assert.deepEqual(mock2d.log.renderPasses[2].scissors[0], { x: 0, y: 0, w: 64, h: 64 },
-      "S8-78 Web2D: scissor must be clamped to canvas");
-    assert.equal(mock2d.log.renderPasses[3].desc.colorAttachments[0].loadOp, "load",
-      "S8-77 Web2D: second submit must use load");
-
-    // Web2D WebGL2 backend: S8-75 endRenderTarget must restore canvas viewport, R2-S8-9 LoadOp.Load, R2-S8-10 vertex offset, R2-S8-12 texture/RT reuse
-    Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
-    const viewports = [];
-    const glClears = [];
-    const glBufferDatas = [];
-    const glBufferSubDatas = [];
-    let glTexSeq = 1;
-    const glTexUploads = [];
-    const glTexSubUploads = [];
-    const glDeletedTextures = [];
-    const glFboAttachments = [];
-    const glUniforms = [];
-    const glBlendFuncs = [];
-    const glTexCopies = [];
-    const glBoundDraws = [];
-    const glFboDraws = [];
-    let glCurDrawFbo = null;
-    const glMock = new Proxy({
-      getExtension: () => null,
-      createShader: () => ({}),
-      shaderSource() {},
-      compileShader() {},
-      getShaderParameter: () => true,
-      createProgram: () => ({}),
-      attachShader() {},
-      linkProgram() {},
-      getProgramParameter: () => true,
-      createVertexArray: () => ({}),
-      createBuffer: () => ({}),
-      bindVertexArray() {},
-      bindBuffer() {},
-      bufferData(_t, size) { glBufferDatas.push(size); },
-      bufferSubData(_t, offset, data) { glBufferSubDatas.push({ offset, byteLength: data.byteLength }); },
-      enableVertexAttribArray() {},
-      vertexAttribPointer() {},
-      getUniformLocation: (_p, name) => ({ name }),
-      useProgram() {},
-      uniform1i(loc, val) { glUniforms.push({ name: loc?.name, val }); },
-      uniform1f() {},
-      createTexture: () => ({ id: glTexSeq++ }),
-      deleteTexture(tex) { glDeletedTextures.push(tex); },
-      deleteFramebuffer() {},
-      bindTexture(_t, tex) { glMock._boundTex = tex; },
-      texImage2D(...args) {
-        if (args.length === 6) {
-          glTexUploads.push({ tex: glMock._boundTex, source: args[5], premul: !!glMock._unpackPremul });
-        } else {
-          glTexUploads.push({ tex: glMock._boundTex, w: args[3], h: args[4], hasData: args[8] !== null, premul: !!glMock._unpackPremul });
-        }
-      },
-      texSubImage2D(_t, _l, x, y, w, h) { glTexSubUploads.push({ tex: glMock._boundTex, x, y, w, h, premul: !!glMock._unpackPremul }); },
-      copyTexSubImage2D(_t, _l, xoff, yoff, x, y, w, h) { glTexCopies.push({ dstTex: glMock._boundTex, xoff, yoff, x, y, w, h }); },
-      texParameteri() {},
-      pixelStorei(pname, val) { if (pname === "UNPACK_PREMULTIPLY_ALPHA_WEBGL") glMock._unpackPremul = val; },
-      createFramebuffer: () => ({ fboId: glTexSeq++ }),
-      bindFramebuffer(target, fbo) { if (target === "FRAMEBUFFER" || target === "DRAW_FRAMEBUFFER") glCurDrawFbo = fbo; },
-      framebufferTexture2D(target, _a, _tt, tex) { if (target === "FRAMEBUFFER") glFboAttachments.push(tex); },
-      activeTexture() {},
-      enable() {},
-      disable() {},
-      blendFuncSeparate(...args) { glBlendFuncs.push(args); },
-      clearColor() {},
-      clear(mask) { glClears.push(mask); },
-      drawArrays() { glBoundDraws.push(glMock._boundTex); glFboDraws.push(glCurDrawFbo); },
-      scissor() {},
-      viewport(x, y, w, h) { viewports.push([x, y, w, h]); },
-    }, { get: (t, k) => (k in t ? t[k] : k) });
-    const glCanvas = { width: 64, height: 64, getContext: (kind) => (kind === "webgl2" ? glMock : null) };
-    const wgl = await createBloodyWeb2D(glCanvas);
-    assert.equal(wgl.backend, "WebGL2");
-    glBufferDatas.length = 0;
-    glBufferSubDatas.length = 0;
-    glClears.length = 0;
-    glFboAttachments.length = 0;
-    glTexUploads.length = 0;
-    const rgba2x2 = new Uint8Array(16).fill(200);
-    const glBytes = new CmdBuilder()
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(q.byteLength).u(q.byteLength).raw(q))
-      .op(WASM_OP.DRAW, (p) => p.u(12).u(1).u(0).u(0))
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(55).u(2).u(2).raw(rgba2x2))
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(55).u(2).u(2).f(0).f(1).f(0).f(1).u(1)) // LoadOp.Load on uploaded tex
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(77).u(8).u(8).f(0).f(1).f(0).f(1).u(0)) // LoadOp.Clear
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(77).u(8).u(8).f(0).f(0).f(1).f(1).u(1)) // LoadOp.Load
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.SUBMIT)
-      .bytes();
-    wgl.executeFrame({ buffer: glBytes.buffer }, glBytes.byteOffset, glBytes.byteLength);
-    assert.deepEqual(viewports, [[0, 0, 64, 64], [0, 0, 2, 2], [0, 0, 64, 64], [0, 0, 8, 8], [0, 0, 64, 64], [0, 0, 8, 8], [0, 0, 64, 64]],
-      "S8-75 WebGL2: endRenderTarget must restore full canvas viewport");
-    assert.equal(glClears.length, 2, "R2-S8-9 WebGL2: LoadOp.Load RT passes must not call gl.clear");
-    assert.equal(glBufferDatas.length, 1, "R2-S8-10 WebGL2: non-zero offset WRITE_BUF must not orphan VBO");
-    assert.deepEqual(glBufferSubDatas, [
-      { offset: 0, byteLength: q.byteLength },
-      { offset: q.byteLength, byteLength: q.byteLength },
-    ], "R2-S8-10 WebGL2: vertex writes must land at their given byte offsets");
-    assert.equal(glFboAttachments[0], glTexUploads[0].tex,
-      "R2-S8-12 WebGL2: BEGIN_RT on uploaded texture id must attach existing texture without wiping it");
-
-    // R6-S8-2, A6-PL-2, A6-PL-3, A6-PL-9 WebGL2:
-    // - Sub-rect write into RT copies RT texels into raw companion without destructive DST_ALPHA blend (A6-PL-2) or leaking blend factors under BLEND_OPAQUE (A6-PL-9)
-    // - LoadOp.Load RT pass without drawing preserves raw companion; drawing into LoadOp.Load RT renders to both premul and raw FBOs (A6-PL-3)
-    glUniforms.length = 0;
-    glTexSubUploads.length = 0;
-    glTexCopies.length = 0;
-    glBlendFuncs.length = 0;
-    glBoundDraws.length = 0;
-    glFboDraws.length = 0;
-    const rgba8x8 = new Uint8Array(8 * 8 * 4).fill(128);
-    const rgba4x4 = new Uint8Array(4 * 4 * 4).fill(128);
-    const glR6Bytes = new CmdBuilder()
-      // A6-PL-3 case 1: overwrite former RT 78, draw premul, then BEGIN_RT(Load) + END_RT, draw premul again -> same rawTex
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(78).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(78).u(8).u(8).raw(rgba8x8))
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(78).u(SAMPLER_LINEAR_CLAMP))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(78).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(78).u(SAMPLER_LINEAR_CLAMP))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      // A6-PL-2 & A6-PL-9: select BLEND_OPAQUE, sub-rect write into former RT 79 -> copyTexSubImage2D, no DST_ALPHA blend mutation
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(79).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_OPAQUE))
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(79).u(4).u(4).raw(rgba4x4))
-      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(79).u(SAMPLER_LINEAR_CLAMP))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      // A6-PL-3 case 2: LoadOp.Load RT with sub-rect upload + subsequent draw renders to BOTH premul and raw FBOs
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(79).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.SUBMIT)
-      .bytes();
-    wgl.executeFrame({ buffer: glR6Bytes.buffer }, glR6Bytes.byteOffset, glR6Bytes.byteLength);
-    assert.ok(
-      !glBlendFuncs.some((b) => b[1] === "DST_ALPHA"),
-      "A6-PL-2 & A6-PL-9 WebGL2: partial RT write must never run destructive DST_ALPHA blend or leak blend factors",
-    );
-    assert.deepEqual(
-      glTexCopies.map((c) => [c.w, c.h]),
-      [[8, 8]],
-      "A6-PL-2 WebGL2: sub-rect write into former RT must copy untouched RT texels via copyTexSubImage2D",
-    );
-    assert.equal(glBoundDraws[0], glBoundDraws[1],
-      "A6-PL-3 WebGL2: LoadOp.Load + END_RT without drawing must keep binding the same raw texture under BLEND_PREMULTIPLIED");
-    assert.notEqual(glBoundDraws[2], glBoundDraws[3],
-      "A6-PL-2 WebGL2: BLEND_OPAQUE and BLEND_PREMULTIPLIED on mixed RT must bind premul vs raw textures");
-    assert.ok(glFboDraws[4] && glFboDraws[5] && glFboDraws[4] !== glFboDraws[5],
-      "A6-PL-3 WebGL2: drawing into LoadOp.Load RT with uploaded texels must draw into both premul and raw FBOs");
-    assert.ok(
-      glUniforms.filter((u) => u.name === "u_fill").every((u) => u.val === 0 || u.val === 1),
-      "WebGL2: shader only uses FILL_STRAIGHT (0) and FILL_PREMULTIPLIED (1)",
-    );
-
-    // A7-PL-1 WebGL2: Canvas, HTMLImageElement, and ImageBitmap populate both premultiplied and raw companion textures,
-    // ImageBitmap rasterizes through a 2D canvas so UNPACK_PREMULTIPLY_ALPHA_WEBGL is honored, and redefining cleans up rawTex
-    {
-      const prevDoc = globalThis.document;
-      const prevCanvas = globalThis.HTMLCanvasElement;
-      const prevImg = globalThis.HTMLImageElement;
-      const prevBmp = globalThis.ImageBitmap;
-      try {
-        class FakeCanvas { constructor(w, h) { this.width = w; this.height = h; } }
-        class FakeImage { constructor(w, h) { this.naturalWidth = w; this.naturalHeight = h; this.width = w; this.height = h; } }
-        class FakeBitmap { constructor(w, h) { this.width = w; this.height = h; } }
-        globalThis.HTMLCanvasElement = FakeCanvas;
-        globalThis.HTMLImageElement = FakeImage;
-        globalThis.ImageBitmap = FakeBitmap;
-        const bitmapBlits = [];
-        globalThis.document = {
-          createElement(tag) {
-            assert.equal(tag, "canvas");
-            const c = new FakeCanvas(0, 0);
-            c.getContext = (kind) => {
-              assert.equal(kind, "2d");
-              return { drawImage(s, x, y, w, h) { bitmapBlits.push({ s, x, y, w, h }); } };
-            };
-            return c;
-          },
-        };
-
-        const sources = [
-          [91, new FakeCanvas(8, 8)],
-          [92, new FakeImage(8, 8)],
-          [93, new FakeBitmap(8, 8)],
-        ];
-        for (const [texId, src] of sources) {
-          glTexUploads.length = 0;
-          glBoundDraws.length = 0;
-          wgl.setTexture(texId, src);
-          assert.equal(glTexUploads.length, 2, `A7-PL-1 WebGL2: tex ${texId} must upload premul + raw`);
-          assert.equal(glTexUploads[0].premul, true, `A7-PL-1 WebGL2: tex ${texId} main upload must premultiply`);
-          assert.equal(glTexUploads[1].premul, false, `A7-PL-1 WebGL2: tex ${texId} raw companion must not premultiply`);
-          assert.notEqual(glTexUploads[0].tex, glTexUploads[1].tex, `A7-PL-1 WebGL2: tex ${texId} raw companion must be distinct`);
-          if (src instanceof FakeBitmap) {
-            assert.ok(glTexUploads[0].source instanceof FakeCanvas && glTexUploads[1].source === glTexUploads[0].source,
-              "A7-PL-1 WebGL2: ImageBitmap must upload via a single 2D canvas so UNPACK_PREMULTIPLY_ALPHA_WEBGL applies");
-          }
-          const drawPair = new CmdBuilder()
-            .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-            .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
-            .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(texId).u(SAMPLER_LINEAR_CLAMP))
-            .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
-            .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-            .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-            .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-            .op(WASM_OP.SUBMIT)
-            .bytes();
-          wgl.executeFrame({ buffer: drawPair.buffer }, drawPair.byteOffset, drawPair.byteLength);
-          assert.equal(glBoundDraws[0], glTexUploads[0].tex, `A7-PL-1 WebGL2: BLEND_ALPHA must bind premul tex ${texId}`);
-          assert.equal(glBoundDraws[1], glTexUploads[1].tex, `A7-PL-1 WebGL2: BLEND_PREMULTIPLIED must bind raw tex ${texId}`);
-        }
-        assert.equal(bitmapBlits.length, 1, "A7-PL-1 WebGL2: ImageBitmap must be drawn once to temp canvas");
-
-        // Redefining tex 91 with opaque bytes deletes its raw companion and binds main tex under BLEND_PREMULTIPLIED
-        const rawTex91 = glTexUploads[1].tex;
-        glDeletedTextures.length = 0;
-        glBoundDraws.length = 0;
-        wgl.setTexture(93, { width: 4, height: 4, data: new Uint8Array(4 * 4 * 4).fill(255) });
-        assert.ok(glDeletedTextures.includes(rawTex91),
-          "A7-PL-1 WebGL2: redefining external texture with opaque bytes must delete old raw companion");
-        const drawRedef = new CmdBuilder()
-          .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-          .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q.byteLength).raw(q))
-          .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(93).u(SAMPLER_LINEAR_CLAMP))
-          .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
-          .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-          .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-          .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-          .op(WASM_OP.SUBMIT)
-          .bytes();
-        wgl.executeFrame({ buffer: drawRedef.buffer }, drawRedef.byteOffset, drawRedef.byteLength);
-        assert.equal(glBoundDraws[0], glBoundDraws[1],
-          "A7-PL-1 WebGL2: after opaque redefinition, BLEND_PREMULTIPLIED must not bind a stale raw companion");
-      } finally {
-        globalThis.document = prevDoc;
-        globalThis.HTMLCanvasElement = prevCanvas;
-        globalThis.HTMLImageElement = prevImg;
-        globalThis.ImageBitmap = prevBmp;
-      }
-    }
-  } finally {
-    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
-    globalThis.GPUShaderStage = prevStage;
-    globalThis.GPUTextureUsage = prevTexUsage;
-    globalThis.GPUBufferUsage = prevBufUsage;
-  }
-}
-
 // 9. Round 2 regressions: R2-S8-1, R2-S8-7, R2-S8-8, R2-S8-9..13
 // R2-S8-7: strict mock rejects bind group entries omitted from auto layout (unused shader bindings)
 {
@@ -1503,291 +1047,6 @@ class CmdBuilder {
   assert.throws(() => ex.executeBytes(bad.bytes()), /binding index 1 not present in the bind group layout/,
     "R2-S8-7: strict mock must reject bind group entries dropped by layout:'auto'");
   ex.destroy();
-}
-
-// R2-S8-9, R2-S8-11, R2-S8-12, R2-S8-13 on bloody_webgpu.js legacy 2D executor
-{
-  const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
-
-  // R2-S8-13: WRITE_TEX as very first command before CLEAR_PASS/DRAW must bind that texture (not white fallback)
-  const red2x2 = new Uint8Array([255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]);
-  // R2-S8-11: split vertex upload across 64 KiB (40 KiB + 32 KiB)
-  const chunkA = new Uint8Array(40 * 1024);
-  chunkA[0] = 0xA1;
-  chunkA[chunkA.length - 1] = 0xA2;
-  const chunkB = new Uint8Array(32 * 1024);
-  chunkB[0] = 0xB1;
-  chunkB[chunkB.length - 1] = 0xB2;
-
-  const b = new CmdBuilder()
-    .op(WASM_OP.WRITE_TEX, (p) => p.u(42).u(2).u(2).raw(red2x2))
-    .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(chunkA.byteLength).raw(chunkA))
-    .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(chunkA.byteLength).u(chunkB.byteLength).raw(chunkB))
-    .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(42).u(SAMPLER_LINEAR_CLAMP))
-    .op(WASM_OP.DRAW, (p) => p.u(12).u(1).u(0).u(0))
-    // R2-S8-12 + R2-S8-9: BEGIN_RT with Load on uploaded tex 42, then BEGIN_RT on 43 followed by WRITE_TEX on 43
-    .op(WASM_OP.BEGIN_RT, (p) => p.u(42).u(2).u(2).f(0).f(0).f(0).f(1).u(1))
-    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-    .op(WASM_OP.END_RT)
-    .op(WASM_OP.BEGIN_RT, (p) => p.u(43).u(2).u(2).f(0).f(1).f(0).f(1).u(0))
-    .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-    .op(WASM_OP.END_RT)
-    .op(WASM_OP.WRITE_TEX, (p) => p.u(43).u(2).u(2).raw(red2x2))
-    .op(WASM_OP.SUBMIT);
-
-  ex.executeBytes(b.bytes());
-  const tex42 = ex.resources.textures.get(42).texture;
-  const mainBg = m.log.renderPasses[0].bindGroups[0].bg;
-  assert.equal(mainBg.entries[0].resource.textureId, tex42.id,
-    "R2-S8-13: texture uploaded before first 2D draw must bind its own texture, not white fallback");
-  const drawnVbId = m.log.renderPasses[0].vertexBuffers[0].bufId;
-  const drawnVb = m.log.buffers.find((buf) => buf.id === drawnVbId);
-  assert.equal(drawnVb.bytes[0], 0xA1, "R2-S8-11: grown vertex buffer must preserve first chunk start");
-  assert.equal(drawnVb.bytes[chunkA.length - 1], 0xA2, "R2-S8-11: grown vertex buffer must preserve first chunk end");
-  assert.equal(drawnVb.bytes[chunkA.length], 0xB1, "R2-S8-11: grown vertex buffer must contain second chunk start");
-  assert.equal(drawnVb.bytes[chunkA.length + chunkB.length - 1], 0xB2,
-    "R2-S8-11: grown vertex buffer must contain second chunk end");
-  assert.equal(m.log.renderPasses[1].desc.colorAttachments[0].loadOp, "load",
-    "R2-S8-9: BEGIN_RT loadOp=1 must pass loadOp='load'");
-  assert.equal(m.log.renderPasses[2].desc.colorAttachments[0].loadOp, "clear",
-    "R2-S8-9: BEGIN_RT loadOp=0 must pass loadOp='clear'");
-  ex.destroy();
-}
-
-// R2-S8-9, R2-S8-10, R2-S8-12 on bloody_web2d.js WebGPU backend
-{
-  const prevNav = globalThis.navigator;
-  const prevStage = globalThis.GPUShaderStage;
-  const prevTexUsage = globalThis.GPUTextureUsage;
-  const prevBufUsage = globalThis.GPUBufferUsage;
-  try {
-    globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
-    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
-    const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        gpu: {
-          requestAdapter: async () => ({ requestDevice: async () => m.device }),
-          getPreferredCanvasFormat: () => "bgra8unorm",
-        },
-      },
-      configurable: true,
-    });
-    const fakeCanvas = {
-      width: 64,
-      height: 64,
-      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m.ctx.getCurrentTexture() } : null),
-    };
-    const w2d = await createBloodyWeb2D(fakeCanvas);
-    const q1 = new Uint8Array(VERT_STRIDE * 6).fill(0x11);
-    const q2 = new Uint8Array(VERT_STRIDE * 6).fill(0x22);
-    const rgba2x2 = new Uint8Array(16).fill(255);
-    const frameBytes = new CmdBuilder()
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(q1.byteLength).raw(q1))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(q1.byteLength).u(q2.byteLength).raw(q2))
-      .op(WASM_OP.DRAW, (p) => p.u(12).u(1).u(0).u(0))
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(80).u(2).u(2).raw(rgba2x2))
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(80).u(2).u(2).f(0).f(0).f(0).f(1).u(1))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(81).u(2).u(2).f(0).f(0).f(0).f(1).u(0))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(81).u(2).u(2).raw(rgba2x2))
-      .op(WASM_OP.SUBMIT)
-      .bytes();
-    w2d.executeFrame({ buffer: frameBytes.buffer }, frameBytes.byteOffset, frameBytes.byteLength);
-    const vb = m.log.buffers.find((buf) => buf.id === m.log.renderPasses[0].vertexBuffers[0].bufId);
-    assert.equal(vb.bytes[0], 0x11, "R2-S8-10 Web2D WebGPU: first quad at offset 0 must be preserved");
-    assert.equal(vb.bytes[q1.byteLength], 0x22, "R2-S8-10 Web2D WebGPU: second quad must append at offset");
-    assert.equal(m.log.renderPasses[1].desc.colorAttachments[0].loadOp, "load",
-      "R2-S8-9 Web2D WebGPU: BEGIN_RT loadOp=1 must pass load");
-    assert.equal(m.log.renderPasses[2].desc.colorAttachments[0].loadOp, "clear",
-      "R2-S8-9 Web2D WebGPU: BEGIN_RT loadOp=0 must pass clear");
-  } finally {
-    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
-    globalThis.GPUShaderStage = prevStage;
-    globalThis.GPUTextureUsage = prevTexUsage;
-    globalThis.GPUBufferUsage = prevBufUsage;
-  }
-}
-
-// R2-S8-1 & R2-S8-8: bloody_web3d.js uniform fwidth, error-scope fallback, and SKY3 HUD scissors (WebGPU + WebGL2)
-{
-  const prevNav = globalThis.navigator;
-  const prevStage = globalThis.GPUShaderStage;
-  const prevTexUsage = globalThis.GPUTextureUsage;
-  const prevBufUsage = globalThis.GPUBufferUsage;
-  try {
-    globalThis.GPUShaderStage = { VERTEX: 0x0001, FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
-    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020, UNIFORM: 0x0040 };
-
-    function makeSky3FrameWithScissors(w, h) {
-      const hudVCount = 12;
-      const hudRunCount = 2;
-      const total = 48 + 192 + 176 + hudVCount * VERT_STRIDE + hudRunCount * 16 + hudRunCount * 16;
-      const buf = new ArrayBuffer(total);
-      const dv = new DataView(buf);
-      dv.setUint32(0, 0x33594B53, true); // SKY3
-      dv.setUint32(4, 2, true);          // version 2
-      dv.setUint32(8, w, true);
-      dv.setUint32(12, h, true);
-      dv.setUint32(28, hudVCount, true);
-      dv.setUint32(32, hudRunCount, true);
-      dv.setUint32(36, 4, true);         // SKY3_FLAG_HUD_SCISSOR
-      const runsOff = 48 + 192 + 176 + hudVCount * VERT_STRIDE;
-      // Run 0: verts 0..6, tex 0, blend alpha
-      dv.setUint32(runsOff + 0, 0, true);
-      dv.setUint32(runsOff + 4, 6, true);
-      dv.setUint32(runsOff + 8, 0, true);
-      dv.setUint32(runsOff + 12, BLEND_ALPHA, true);
-      // Run 1: verts 6..12, tex 0, blend alpha
-      dv.setUint32(runsOff + 16, 6, true);
-      dv.setUint32(runsOff + 20, 6, true);
-      dv.setUint32(runsOff + 24, 0, true);
-      dv.setUint32(runsOff + 28, BLEND_ALPHA, true);
-      const scOff = runsOff + hudRunCount * 16;
-      // Scissor 0: (0, 0, 16, 16)
-      dv.setUint32(scOff + 0, 0, true);
-      dv.setUint32(scOff + 4, 0, true);
-      dv.setUint32(scOff + 8, 16, true);
-      dv.setUint32(scOff + 12, 16, true);
-      // Scissor 1: none (0, 0, 0, 0)
-      return buf;
-    }
-
-    // WebGPU path: verify uniform fwidth + error scope + SKY3 HUD scissors
-    const m3d = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-    let errorScopePushed = 0;
-    let errorScopePopped = 0;
-    m3d.device.pushErrorScope = () => { errorScopePushed++; };
-    m3d.device.popErrorScope = async () => { errorScopePopped++; return null; };
-    m3d.device.destroy = () => {};
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        gpu: {
-          requestAdapter: async () => ({ requestDevice: async () => m3d.device }),
-          getPreferredCanvasFormat: () => "bgra8unorm",
-        },
-      },
-      configurable: true,
-    });
-    const gpuCanvas = {
-      width: 64,
-      height: 64,
-      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m3d.ctx.getCurrentTexture() } : null),
-    };
-    const rGpu = await createBloodyWeb3DRenderer(gpuCanvas, { webgpu: true });
-    assert.equal(rGpu.backend, "webgpu");
-    assert.equal(errorScopePushed, 1, "R2-S8-1: WebGPU backend must validate pipelines in an error scope");
-    assert.equal(errorScopePopped, 1);
-    const color3dShader = m3d.log.shaders.find((s) => s.code.includes("fs_color3d"));
-    assert.ok(color3dShader, "expected fs_color3d WGSL shader");
-    const matBranchIdx = color3dShader.code.indexOf("if (in.mat.y > 0.5)");
-    const fwidthIdx = color3dShader.code.indexOf("fwidth(");
-    assert.ok(fwidthIdx > 0 && fwidthIdx < matBranchIdx,
-      "R2-S8-1: fwidth must be evaluated before the non-uniform in.mat.y branch");
-
-    const frame = makeSky3FrameWithScissors(64, 64);
-    rGpu.renderFrame(frame, 0, frame.byteLength);
-    assert.equal(m3d.log.renderPasses.length, 2, "SKY3 frame with HUD must emit 3D pass + HUD pass");
-    assert.deepEqual(m3d.log.renderPasses[1].scissors, [
-      { x: 0, y: 0, w: 16, h: 16 },
-      { x: 0, y: 0, w: 64, h: 64 },
-    ], "R2-S8-8 WebGPU: SKY3 HUD runs must apply and reset scissor rects");
-    rGpu.destroy();
-
-    // Error scope validation failure must trigger fallback to WebGL2
-    const badDevice = {
-      ...m3d.device,
-      pushErrorScope() {},
-      popErrorScope: async () => ({ message: "simulated WGSL validation error" }),
-      destroy() {},
-    };
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        gpu: {
-          requestAdapter: async () => ({ requestDevice: async () => badDevice }),
-          getPreferredCanvasFormat: () => "bgra8unorm",
-        },
-      },
-      configurable: true,
-    });
-    const glOps = [];
-    const gl3dMock = new Proxy({
-      getExtension: () => null,
-      createShader: () => ({}),
-      shaderSource() {},
-      compileShader() {},
-      getShaderParameter: () => true,
-      createProgram: () => ({}),
-      attachShader() {},
-      linkProgram() {},
-      deleteShader() {},
-      deleteProgram() {},
-      getProgramParameter: () => true,
-      createVertexArray: () => ({}),
-      deleteVertexArray() {},
-      createBuffer: () => ({}),
-      deleteBuffer() {},
-      bindVertexArray() {},
-      bindBuffer() {},
-      bufferData() {},
-      bufferSubData() {},
-      enableVertexAttribArray() {},
-      vertexAttribPointer() {},
-      getUniformLocation: () => ({}),
-      useProgram() {},
-      uniform1i() {},
-      uniform1f() {},
-      uniform4fv() {},
-      uniformMatrix4fv() {},
-      createTexture: () => ({}),
-      deleteTexture() {},
-      bindTexture() {},
-      texImage2D() {},
-      texParameteri() {},
-      activeTexture() {},
-      enable(cap) { if (cap === "SCISSOR_TEST") glOps.push(["enable", cap]); },
-      disable(cap) { if (cap === "SCISSOR_TEST") glOps.push(["disable", cap]); },
-      depthFunc() {},
-      depthMask() {},
-      blendFuncSeparate() {},
-      clearColor() {},
-      clear() {},
-      drawArrays(_m, first, count) { glOps.push(["draw", first, count]); },
-      scissor(x, y, w, h) { glOps.push(["scissor", x, y, w, h]); },
-      viewport() {},
-    }, { get: (t, k) => (k in t ? t[k] : k) });
-    const fallbackCanvas = {
-      width: 64,
-      height: 64,
-      getContext: (kind) => (kind === "webgpu"
-        ? { configure() {}, getCurrentTexture: () => m3d.ctx.getCurrentTexture() }
-        : kind === "webgl2" ? gl3dMock : null),
-    };
-    const rFallback = await createBloodyWeb3DRenderer(fallbackCanvas);
-    assert.equal(rFallback.backend, "webgl2", "R2-S8-1: WebGPU pipeline error must fall back to WebGL2");
-    rFallback.renderFrame(frame, 0, frame.byteLength);
-    assert.deepEqual(glOps, [
-      ["draw", 0, 3], // sky
-      ["enable", "SCISSOR_TEST"],
-      ["scissor", 0, 48, 16, 16],
-      ["draw", 0, 6],
-      ["disable", "SCISSOR_TEST"],
-      ["draw", 6, 6],
-    ], "R2-S8-8 WebGL2: SKY3 HUD runs must enable, set, and disable scissor test");
-    rFallback.destroy();
-  } finally {
-    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
-    globalThis.GPUShaderStage = prevStage;
-    globalThis.GPUTextureUsage = prevTexUsage;
-    globalThis.GPUBufferUsage = prevBufUsage;
-  }
 }
 
 // 10. Round 3 regressions: R3-S8-3, R3-S8-4, R3-S8-6, R3-S8-15
@@ -2042,252 +1301,6 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
   ex.destroy();
 }
 
-// R3-S8-15 & A7-PL-1: bloody_web2d.js WebGPU backend uploads HTMLCanvasElement, HTMLImageElement (direct + canvas fallback),
-// and ImageBitmap to both premultiplied main and unpremultiplied raw companion textures, and cleans up companions on redefinition
-{
-  const prevNav = globalThis.navigator;
-  const prevDoc = globalThis.document;
-  const prevCanvas = globalThis.HTMLCanvasElement;
-  const prevImg = globalThis.HTMLImageElement;
-  const prevBmp = globalThis.ImageBitmap;
-  const prevStage = globalThis.GPUShaderStage;
-  const prevTexUsage = globalThis.GPUTextureUsage;
-  const prevBufUsage = globalThis.GPUBufferUsage;
-  try {
-    globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
-    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
-    class FakeCanvas {
-      constructor(w, h) { this.width = w; this.height = h; }
-    }
-    class FakeImage {
-      constructor(w, h) { this.naturalWidth = w; this.naturalHeight = h; this.width = w; this.height = h; }
-    }
-    class FakeBitmap {
-      constructor(w, h) { this.width = w; this.height = h; }
-    }
-    globalThis.HTMLCanvasElement = FakeCanvas;
-    globalThis.HTMLImageElement = FakeImage;
-    globalThis.ImageBitmap = FakeBitmap;
-
-    // Direct copyExternalImageToTexture acceptance across Image, Canvas, and ImageBitmap
-    const m1 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        gpu: {
-          requestAdapter: async () => ({ requestDevice: async () => m1.device }),
-          getPreferredCanvasFormat: () => "bgra8unorm",
-        },
-      },
-      configurable: true,
-    });
-    const fakeCanvas = {
-      width: 64,
-      height: 64,
-      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m1.ctx.getCurrentTexture() } : null),
-    };
-    const w2d1 = await createBloodyWeb2D(fakeCanvas);
-    const img = new FakeImage(16, 12);
-    const extCanvas = new FakeCanvas(16, 12);
-    const extBmp = new FakeBitmap(16, 12);
-    const extQuad = new Uint8Array(VERT_STRIDE * 6);
-    for (const [texId, src] of [[9, img], [20, extCanvas], [21, extBmp]]) {
-      const extBefore = m1.log.externalImageCopies.length;
-      const passesBeforeExt = m1.log.renderPasses.length;
-      w2d1.setTexture(texId, src);
-      const copies = m1.log.externalImageCopies.slice(extBefore);
-      assert.equal(copies.length, 2, `A7-PL-1 WebGPU: tex ${texId} must copy both premultiplied and raw companion`);
-      assert.equal(copies[0].source, src);
-      assert.equal(copies[1].source, src);
-      assert.equal(copies[0].premultipliedAlpha, true);
-      assert.equal(copies[1].premultipliedAlpha, false);
-      assert.notEqual(copies[0].id, copies[1].id, `A7-PL-1 WebGPU: tex ${texId} premul and raw textures must be distinct`);
-      assert.deepEqual(copies[0].size, [16, 12]);
-      assert.deepEqual(copies[1].size, [16, 12]);
-
-      const drawExt = new CmdBuilder()
-        .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-        .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(extQuad.byteLength).raw(extQuad))
-        .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(texId).u(SAMPLER_LINEAR_CLAMP))
-        .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
-        .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-        .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-        .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-        .op(WASM_OP.SUBMIT)
-        .bytes();
-      w2d1.executeFrame({ buffer: drawExt.buffer }, drawExt.byteOffset, drawExt.byteLength);
-      const extPass = m1.log.renderPasses[passesBeforeExt];
-      assert.equal(extPass.bindGroups[0].bg.entries[0].resource.textureId, copies[0].id,
-        `A7-PL-1 WebGPU: BLEND_ALPHA must bind premul texture for tex ${texId}`);
-      assert.equal(extPass.bindGroups[1].bg.entries[0].resource.textureId, copies[1].id,
-        `A7-PL-1 WebGPU: BLEND_PREMULTIPLIED must bind raw companion texture for tex ${texId}`);
-    }
-
-    // Resizing external tex 21 destroys old main + raw textures; redefining with opaque bytes destroys raw companion
-    const destroyedBeforeResize = m1.log.destroyedTextures;
-    w2d1.setTexture(21, new FakeBitmap(32, 32));
-    assert.equal(m1.log.destroyedTextures, destroyedBeforeResize + 2,
-      "A7-PL-1 WebGPU: resizing external texture must destroy previous premul and raw textures");
-    const destroyedBeforeOpaque = m1.log.destroyedTextures;
-    w2d1.setTexture(21, { width: 32, height: 32, data: new Uint8Array(32 * 32 * 4).fill(255) });
-    assert.equal(m1.log.destroyedTextures, destroyedBeforeOpaque + 1,
-      "A7-PL-1 WebGPU: redefining external texture with opaque bytes must destroy old raw companion");
-    const passesBeforeOpaqueDraw = m1.log.renderPasses.length;
-    const drawOpaqueRedef = new CmdBuilder()
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(extQuad.byteLength).raw(extQuad))
-      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(21).u(SAMPLER_LINEAR_CLAMP))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_ALPHA))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.SUBMIT)
-      .bytes();
-    w2d1.executeFrame({ buffer: drawOpaqueRedef.buffer }, drawOpaqueRedef.byteOffset, drawOpaqueRedef.byteLength);
-    const redefPass = m1.log.renderPasses[passesBeforeOpaqueDraw];
-    assert.equal(redefPass.bindGroups.length, 1,
-      "A7-PL-1 WebGPU: after opaque redefinition, BLEND_PREMULTIPLIED must reuse the main texture bind group");
-
-    // R5-S8-1, R6-S8-2, A6-PL-2, A6-PL-3, A6-PL-4 WebGPU:
-    // - Sub-rect OP_WRITE_TEX updates in place without destroying existing texture
-    // - Partial write into former RT copies RT texels into raw companion via copyTextureToTexture (no destructive DST_ALPHA pass)
-    // - LoadOp.Load RT without draws preserves raw companion; drawing into LoadOp.Load RT flushes to both premul and raw textures
-    // - OP_WRITE_TEX inside an active RT flushes the deferred clear BEFORE queue.writeTexture (A6-PL-4)
-    const qQuad = new Uint8Array(VERT_STRIDE * 6);
-    const halfRed4x4 = new Uint8Array(4 * 4 * 4);
-    for (let i = 0; i < halfRed4x4.length; i += 4) {
-      halfRed4x4[i] = 128; halfRed4x4[i + 3] = 128;
-    }
-    const halfRed8x8 = new Uint8Array(8 * 8 * 4);
-    for (let i = 0; i < halfRed8x8.length; i += 4) {
-      halfRed8x8[i] = 128; halfRed8x8[i + 3] = 128;
-    }
-    const b2d = new CmdBuilder()
-      // R5-S8-1: sub-rect write into tex 10
-      .op(WASM_OP.DEFINE_TEX, (p) => p.u(10).u(8).u(8))
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(8).u(8).raw(new Uint8Array(8 * 8 * 4).fill(255)))
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(10).u(4).u(4).raw(halfRed4x4))
-      // A6-PL-3 case 1: overwrite former RT 11, draw premul, then BEGIN_RT(Load) + END_RT without drawing, draw premul again
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(11).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(11).u(8).u(8).raw(halfRed8x8))
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(qQuad.byteLength).raw(qQuad))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(11).u(SAMPLER_LINEAR_CLAMP))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.SUBMIT)
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(11).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1))
-      .op(WASM_OP.SET_BLEND, (p) => p.u(BLEND_PREMULTIPLIED))
-      .op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(11).u(SAMPLER_LINEAR_CLAMP))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.SUBMIT)
-      // A6-PL-2 & A6-PL-3 case 2: clear RT 12, partial write 4x4, then LoadOp.Load + draw into RT 12
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(12).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
-      .op(WASM_OP.END_RT)
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(12).u(4).u(4).raw(halfRed4x4))
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(12).u(8).u(8).f(0).f(0).f(0).f(0).u(1))
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0))
-      .op(WASM_OP.END_RT)
-      // A6-PL-4: BEGIN_RT(clear) on RT 13, WRITE_TEX 4x4 BEFORE END_RT -> clear pass must submit before copy+writeTexture
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(13).u(8).u(8).f(0).f(1).f(0).f(0.5).u(0))
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(13).u(4).u(4).raw(halfRed4x4))
-      .op(WASM_OP.END_RT);
-    const b2dBytes = b2d.bytes();
-    const destroysBefore = m1.log.destroyedTextures;
-    const writesBefore = m1.log.writeTextures.length;
-    const passesBefore = m1.log.renderPasses.length;
-    const copiesBefore = m1.log.textureCopies.length;
-    const timelineBefore = m1.log.timeline.length;
-    w2d1.executeFrame({ buffer: b2dBytes.buffer }, b2dBytes.byteOffset, b2dBytes.byteLength);
-    assert.equal(m1.log.destroyedTextures, destroysBefore, "R5-S8-1: sub-rect OP_WRITE_TEX must not destroy existing texture");
-    assert.equal(m1.log.writeTextures[writesBefore + 1].id, m1.log.writeTextures[writesBefore].id,
-      "R5-S8-1: sub-rect OP_WRITE_TEX must write into the same premul texture");
-    assert.deepEqual(m1.log.writeTextures[writesBefore + 1].size, [4, 4]);
-    assert.deepEqual(m1.log.writeTextures[writesBefore + 1].firstPixel, [64, 0, 0, 128],
-      "A6-PL-2 WebGPU: premul texture receives premultiplied bytes");
-    assert.deepEqual(m1.log.writeTextures[writesBefore + 2].firstPixel, [128, 0, 0, 128],
-      "A6-PL-2 WebGPU: raw companion texture receives raw unpremultiplied bytes");
-    const newCopies = m1.log.textureCopies.slice(copiesBefore);
-    assert.equal(newCopies.length, 3, "A6-PL-2 WebGPU: sub-rect writes into tex 10, RT 12, and RT 13 must copy into raw companions");
-    const r6Passes = m1.log.renderPasses.slice(passesBefore);
-    // Passes: 0=RT11 clear, 1=draw tex11 (premul), 2=draw tex11 again after LoadOp.Load, 3=RT12 clear,
-    // 4=RT12 Load draw (premul tex), 5=RT12 Load draw (raw tex), 6=RT13 clear flushed before WRITE_TEX
-    assert.equal(r6Passes.length, 7, `WebGPU: expected 7 passes, got ${r6Passes.length}`);
-    assert.equal(r6Passes[1].pipelines[0].desc.fragment.entryPoint, "fs_2d_premultiplied");
-    assert.equal(r6Passes[1].bindGroups[0].bg.id, r6Passes[2].bindGroups[0].bg.id,
-      "A6-PL-3 WebGPU: LoadOp.Load + END_RT without drawing must keep binding the same raw texture");
-    assert.notEqual(r6Passes[4].desc.colorAttachments[0].view.textureId, r6Passes[5].desc.colorAttachments[0].view.textureId,
-      "A6-PL-3 WebGPU: drawing into LoadOp.Load RT with uploaded texels must flush to both premul and raw textures");
-    // Verify A6-PL-4 timeline order for RT 13: clear renderPass MUST precede copyTexture and writeTexture
-    const tl = m1.log.timeline.slice(timelineBefore);
-    const rt13TexId = r6Passes[6].desc.colorAttachments[0].view.textureId;
-    const clearIdx = tl.findIndex((e) => e.kind === "renderPass" && e.loadOp === "clear" && e.texId === rt13TexId);
-    const copyIdx = tl.findIndex((e) => e.kind === "copyTexture" && e.srcId === rt13TexId);
-    const writeIdx = tl.findIndex((e) => e.kind === "writeTexture" && e.id === rt13TexId);
-    assert.ok(clearIdx >= 0 && copyIdx > clearIdx && writeIdx > copyIdx,
-      `A6-PL-4 WebGPU: active RT clear (${clearIdx}) must flush before copyTexture (${copyIdx}) and writeTexture (${writeIdx})`);
-
-    // Fallback when a browser rejects HTMLImageElement in copyExternalImageToTexture
-    const m2 = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-    const origCopy = m2.device.queue.copyExternalImageToTexture;
-    m2.device.queue.copyExternalImageToTexture = (src, dst, size) => {
-      if (src.source instanceof FakeImage) throw new TypeError("HTMLImageElement unsupported");
-      origCopy(src, dst, size);
-    };
-    let drawn = null;
-    globalThis.document = {
-      createElement(tag) {
-        assert.equal(tag, "canvas");
-        return {
-          width: 0,
-          height: 0,
-          getContext(kind) {
-            assert.equal(kind, "2d");
-            return { drawImage(s, x, y, w, h) { drawn = { s, x, y, w, h }; } };
-          },
-        };
-      },
-    };
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        gpu: {
-          requestAdapter: async () => ({ requestDevice: async () => m2.device }),
-          getPreferredCanvasFormat: () => "bgra8unorm",
-        },
-      },
-      configurable: true,
-    });
-    const fakeCanvas2 = {
-      width: 64,
-      height: 64,
-      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m2.ctx.getCurrentTexture() } : null),
-    };
-    const w2d2 = await createBloodyWeb2D(fakeCanvas2);
-    w2d2.setTexture(9, img);
-    assert.deepEqual(drawn, { s: img, x: 0, y: 0, w: 16, h: 12 },
-      "R3-S8-15: rejected HTMLImageElement must be rasterized onto a 2D canvas");
-    assert.equal(m2.log.externalImageCopies.length, 2,
-      "A7-PL-1 WebGPU: fallback HTMLImageElement upload must copy both premultiplied and raw companion textures");
-    assert.equal(m2.log.externalImageCopies[0].premultipliedAlpha, true);
-    assert.equal(m2.log.externalImageCopies[1].premultipliedAlpha, false);
-    assert.notEqual(m2.log.externalImageCopies[0].id, m2.log.externalImageCopies[1].id);
-    assert.deepEqual(m2.log.externalImageCopies[0].size, [16, 12]);
-    assert.deepEqual(m2.log.externalImageCopies[1].size, [16, 12]);
-  } finally {
-    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
-    globalThis.document = prevDoc;
-    globalThis.HTMLCanvasElement = prevCanvas;
-    globalThis.HTMLImageElement = prevImg;
-    globalThis.ImageBitmap = prevBmp;
-    globalThis.GPUShaderStage = prevStage;
-    globalThis.GPUTextureUsage = prevTexUsage;
-    globalThis.GPUBufferUsage = prevBufUsage;
-  }
-}
-
 const reuploadOk = exp.run_unified_2d_reupload_frame() >>> 0;
 assert.equal(reuploadOk, 1, "run_unified_2d_reupload_frame must return 1");
 const reuploadPtr = exp.cmd_ptr() >>> 0;
@@ -2300,33 +1313,6 @@ assert.equal(reuploadMock.log.renderPasses.length, 1, "reupload 2D frame must re
 assert.equal(reuploadMock.log.renderPasses[0].draws.length, 1, "reupload 2D frame must draw 1 quad");
 assert.ok(reuploadMock.log.writeTextures.length >= 3, "reupload 2D frame must execute 3 texture writes to slot 512");
 reuploadExec.destroy();
-
-const samplerLegacyMock = createStrictMockGpuDevice("bgra8unorm");
-const samplerLegacyExec = createBloodyWebGpuExecutor(samplerLegacyMock.device, samplerLegacyMock.ctx, "bgra8unorm");
-{
-  const words = [];
-  const cmd = (op, payload) => words.push(op, payload.length * 4, ...payload);
-  cmd(WASM_OP.DEFINE_TEX, [512, 2, 2]);
-  cmd(WASM_OP.CLEAR_PASS, [0, 0, 0, 0x3f800000]);
-  cmd(WASM_OP.SET_TEX_SAMPLER, [512, 3]);
-  cmd(WASM_OP.DRAW, [6, 1, 0, 0]);
-  cmd(WASM_OP.SET_TEX_SAMPLER, [512, 2]);
-  cmd(WASM_OP.DRAW, [6, 1, 6, 0]);
-  cmd(WASM_OP.SUBMIT, []);
-  samplerLegacyExec.executeBytes(new Uint8Array(new Uint32Array(words).buffer));
-}
-const samplerBgs = samplerLegacyMock.log.renderPasses[0].bindGroups;
-assert.equal(samplerLegacyMock.log.renderPasses[0].draws.length, 2, "SET_TEX_SAMPLER must record both draws");
-assert.equal(samplerBgs.length, 2, "SET_TEX_SAMPLER must bind both sampler bind groups in order");
-assert.deepEqual(
-  samplerBgs.map((b) => b.bg.entries[1].resource.desc),
-  [
-    { magFilter: "nearest", minFilter: "nearest", mipmapFilter: "nearest", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
-    { magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
-  ],
-  "SET_TEX_SAMPLER must bind nearest clamp-to-edge first and then linear clamp-to-edge",
-);
-samplerLegacyExec.destroy();
 
 // Verify all getSamplerByMode(mode) descriptors match native gpu_native_shim.c mipmapFilter parity
 {
@@ -2388,7 +1374,6 @@ samplerLegacyExec.destroy();
   );
   samplerAllExec.destroy();
 }
-
 // 12. Wave 2E: real PBR + LoadOp.Load 2D HUD overlay frame on WASM unified WebGPU ABI
 const pbrHudOk = exp.run_unified_pbr_hud_frame(320, 180) >>> 0;
 assert.equal(pbrHudOk, 1, "run_unified_pbr_hud_frame(320, 180) must return 1");
@@ -2522,11 +1507,16 @@ pbrHudRgbaExec.destroy();
   const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
   const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
 
-  // S4-1: short payloads throw on WebGPU (including BEGIN_RT < 28), while 28-byte and 32-byte BEGIN_RT both work
+  // S4-1: short payloads throw on WebGPU, and deleted legacy opcodes are rejected as unknown opcodes
+  for (const legacyCode of [1, 6, 9, 11, 12, 50]) {
+    assert.throws(
+      () => ex.executeBytes(new CmdBuilder().op(legacyCode, (p) => p.u(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0)).bytes()),
+      /unknown opcode/,
+      `Legacy opcode ${legacyCode} must be rejected`,
+    );
+  }
   const shortCases = [
-    ["CLEAR_PASS", new CmdBuilder().op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0))],
     ["SET_SCISSOR", new CmdBuilder().op(WASM_OP.SET_SCISSOR, (p) => p.u(0).u(0))],
-    ["BEGIN_RT(24)", new CmdBuilder().op(WASM_OP.BEGIN_RT, (p) => p.u(1).u(8).u(8).f(0).f(0).f(0))],
     ["CREATE_BUFFER", new CmdBuilder().op(WASM_OP.CREATE_BUFFER, (p) => p.u(1).q(16))],
     ["CREATE_BIND_GROUP", new CmdBuilder().op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1))],
     ["CREATE_RENDER_PIPELINE", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1))],
@@ -2534,7 +1524,6 @@ pbrHudRgbaExec.destroy();
     ["BEGIN_RENDER_PASS_FULL", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0))],
     ["BEGIN_RENDER_PASS_MSAA", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(1).u(0))],
     ["BEGIN_RENDER_PASS_MRT", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(0).u(0).u(0))],
-    ["SET_TEX_SAMPLER", new CmdBuilder().op(WASM_OP.SET_TEX_SAMPLER, (p) => p.u(1))],
   ];
   for (const [label, builder] of shortCases) {
     assert.throws(() => ex.executeBytes(builder.bytes()), /short payload/, `S4-1: ${label} short payload must throw`);
@@ -2560,10 +1549,10 @@ pbrHudRgbaExec.destroy();
     assert.throws(() => ex.executeBytes(builder.bytes()), /exceeds payload/, `S4-3: ${label} overrun must throw`);
   }
 
-  // S4-2: adversarial huge legacy WRITE_BUF offset hits 256 MiB cap without signed-32-bit wraparound or OOM
-  const hugeOff = new CmdBuilder()
-    .op(WASM_OP.WRITE_BUF, (p) => p.u(9999).u(0xFFFFFFF0).u(4).raw([1, 2, 3, 4]));
-  assert.throws(() => ex.executeBytes(hugeOff.bytes()), RangeError, "S4-2: huge legacy WRITE_BUF offset must throw RangeError");
+  // Unknown buffer id in WRITE_BUF throws cleanly (no legacy fallback buffer)
+  const unknownBufWrite = new CmdBuilder()
+    .op(WASM_OP.WRITE_BUF, (p) => p.u(9999).u(0).u(4).raw([1, 2, 3, 4]));
+  assert.throws(() => ex.executeBytes(unknownBufWrite.bytes()), /unknown buffer/, "WRITE_BUF on unknown buffer must throw");
 
   // S4-7: unsigned scissor width/height >= 0x80000000 clamps to target size instead of wrapping negative to 0
   const bScissor = new CmdBuilder()
@@ -2648,61 +1637,6 @@ pbrHudRgbaExec.destroy();
   ex.destroy();
 }
 
-// S4-1 & S4-2 on bloody_web2d.js: short commands skip cleanly, and huge WRITE_BUF offset hits 256 MiB cap
-{
-  const prevNav = globalThis.navigator;
-  const prevStage = globalThis.GPUShaderStage;
-  const prevTexUsage = globalThis.GPUTextureUsage;
-  const prevBufUsage = globalThis.GPUBufferUsage;
-  try {
-    globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
-    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
-    const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        gpu: {
-          requestAdapter: async () => ({ requestDevice: async () => m.device }),
-          getPreferredCanvasFormat: () => "bgra8unorm",
-        },
-      },
-      configurable: true,
-    });
-    const fakeCanvas = {
-      width: 64,
-      height: 64,
-      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m.ctx.getCurrentTexture() } : null),
-    };
-    const w2d = await createBloodyWeb2D(fakeCanvas);
-    const shortAndValid = new CmdBuilder()
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0)) // short (8 < 16) -> skipped
-      .op(WASM_OP.BEGIN_RT, (p) => p.u(1).u(8).u(8).f(0).f(0).f(0)) // short (24 < 28) -> skipped
-      .op(WASM_OP.SET_SCISSOR, (p) => p.u(0)) // short (4 < 16) -> skipped
-      .op(WASM_OP.CLEAR_PASS, (p) => p.f(0).f(0).f(0).f(1)) // valid
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1)) // short (8 < 16) -> skipped
-      .op(WASM_OP.DRAW, (p) => p.u(6).u(1).u(0).u(0)) // valid
-      .op(WASM_OP.SUBMIT)
-      .bytes();
-    w2d.executeFrame({ buffer: shortAndValid.buffer }, shortAndValid.byteOffset, shortAndValid.byteLength);
-    assert.equal(m.log.renderPasses.length, 1, "S4-1 Web2D: short commands must skip cleanly and allow valid pass");
-    assert.equal(m.log.renderPasses[0].draws.length, 1, "S4-1 Web2D: short DRAW must be skipped");
-
-    const hugeWrite = new CmdBuilder()
-      .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0xFFFFFFF0).u(4).raw([1, 2, 3, 4]))
-      .bytes();
-    assert.throws(
-      () => w2d.executeFrame({ buffer: hugeWrite.buffer }, hugeWrite.byteOffset, hugeWrite.byteLength),
-      RangeError,
-      "S4-2 Web2D: huge WRITE_BUF offset must throw RangeError",
-    );
-  } finally {
-    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
-    globalThis.GPUShaderStage = prevStage;
-    globalThis.GPUTextureUsage = prevTexUsage;
-    globalThis.GPUBufferUsage = prevBufUsage;
-  }
-}
-
 // 14. Round 2 fuzz consensus regressions: R2-S4-2 (shadow sync for non-COPY_SRC / non-compute buffers) and R2-S4-3 (zero-CPU OP_DEFINE_TEX)
 {
   // R2-S4-2a: MAP_READ | COPY_DST buffer (cannot add COPY_SRC) preserves prior aligned writes on subsequent unaligned writes
@@ -2735,151 +1669,6 @@ pbrHudRgbaExec.destroy();
   exNoComp.destroy();
 }
 
-{
-  // R2-S4-3: OP_DEFINE_TEX allocates no CPU pixel buffer and recreates/clears same-size textures on both WebGPU and WebGL2
-  const prevNav = globalThis.navigator;
-  const prevStage = globalThis.GPUShaderStage;
-  const prevTexUsage = globalThis.GPUTextureUsage;
-  const prevBufUsage = globalThis.GPUBufferUsage;
-  try {
-    globalThis.GPUShaderStage = { FRAGMENT: 0x0002 };
-    globalThis.GPUTextureUsage = { COPY_SRC: 0x0001, COPY_DST: 0x0002, TEXTURE_BINDING: 0x0004, RENDER_ATTACHMENT: 0x0010 };
-    globalThis.GPUBufferUsage = { COPY_DST: 0x0008, VERTEX: 0x0020 };
-
-    // WebGPU backend
-    const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-    Object.defineProperty(globalThis, "navigator", {
-      value: {
-        gpu: {
-          requestAdapter: async () => ({ requestDevice: async () => m.device }),
-          getPreferredCanvasFormat: () => "bgra8unorm",
-        },
-      },
-      configurable: true,
-    });
-    const gpuCanvas = {
-      width: 64,
-      height: 64,
-      getContext: (kind) => (kind === "webgpu" ? { configure() {}, getCurrentTexture: () => m.ctx.getCurrentTexture() } : null),
-    };
-    const w2dGpu = await createBloodyWeb2D(gpuCanvas);
-    const halfPx = new Uint8Array(8 * 8 * 4);
-    for (let i = 0; i < halfPx.length; i += 4) { halfPx[i] = 128; halfPx[i + 3] = 128; }
-
-    // Initial large DEFINE_TEX allocates zero CPU pixels and issues no writeTexture
-    const writesBeforeLarge = m.log.writeTextures.length;
-    const texCountBeforeLarge = m.log.textures.length;
-    const defineLarge = new CmdBuilder()
-      .op(WASM_OP.DEFINE_TEX, (p) => p.u(40).u(16384).u(16384))
-      .bytes();
-    w2dGpu.executeFrame({ buffer: defineLarge.buffer }, defineLarge.byteOffset, defineLarge.byteLength);
-    assert.equal(m.log.writeTextures.length, writesBeforeLarge,
-      "R2-S4-3 WebGPU: OP_DEFINE_TEX must not call writeTexture");
-    assert.equal(m.log.textures.length, texCountBeforeLarge + 1);
-    assert.equal(m.log.textures.at(-1).width, 16384);
-    assert.equal(m.log.textures.at(-1).height, 16384);
-
-    // Populate tex 41 (8x8 with semi-transparent pixels -> creates premul + raw textures), then redefine same 8x8 via DEFINE_TEX
-    const populate = new CmdBuilder()
-      .op(WASM_OP.WRITE_TEX, (p) => p.u(41).u(8).u(8).raw(halfPx))
-      .bytes();
-    w2dGpu.executeFrame({ buffer: populate.buffer }, populate.byteOffset, populate.byteLength);
-    const oldMainTexId = m.log.textures.at(-2).id;
-    const writesBeforeRedef = m.log.writeTextures.length;
-    const destroysBeforeRedef = m.log.destroyedTextures;
-    const texCountBeforeRedef = m.log.textures.length;
-    const redefineSame = new CmdBuilder()
-      .op(WASM_OP.DEFINE_TEX, (p) => p.u(41).u(8).u(8))
-      .bytes();
-    w2dGpu.executeFrame({ buffer: redefineSame.buffer }, redefineSame.byteOffset, redefineSame.byteLength);
-    assert.equal(m.log.writeTextures.length, writesBeforeRedef,
-      "R2-S4-3 WebGPU: redefining same-size texture via OP_DEFINE_TEX must not call writeTexture");
-    assert.equal(m.log.destroyedTextures, destroysBeforeRedef + 2,
-      "R2-S4-3 WebGPU: redefining same-size texture via OP_DEFINE_TEX must destroy old main and raw textures");
-    assert.equal(m.log.textures.length, texCountBeforeRedef + 1,
-      "R2-S4-3 WebGPU: redefining same-size texture via OP_DEFINE_TEX must allocate a fresh GPU texture");
-    assert.notEqual(m.log.textures.at(-1).id, oldMainTexId,
-      "R2-S4-3 WebGPU: redefined same-size texture must have a new GPU texture handle");
-
-    // WebGL2 backend
-    Object.defineProperty(globalThis, "navigator", { value: {}, configurable: true });
-    let glTexId = 1;
-    const glTexImages = [];
-    const glDeleted = [];
-    const glMock = new Proxy({
-      getExtension: () => null,
-      createShader: () => ({}),
-      shaderSource() {},
-      compileShader() {},
-      getShaderParameter: () => true,
-      createProgram: () => ({}),
-      attachShader() {},
-      linkProgram() {},
-      getProgramParameter: () => true,
-      createVertexArray: () => ({}),
-      createBuffer: () => ({}),
-      bindVertexArray() {},
-      bindBuffer() {},
-      bufferData() {},
-      bufferSubData() {},
-      enableVertexAttribArray() {},
-      vertexAttribPointer() {},
-      getUniformLocation: () => ({}),
-      useProgram() {},
-      uniform1i() {},
-      uniform1f() {},
-      createTexture: () => ({ id: glTexId++ }),
-      deleteTexture(tex) { glDeleted.push(tex); },
-      deleteFramebuffer() {},
-      bindTexture(_t, tex) { glMock._bound = tex; },
-      texImage2D(...args) {
-        glTexImages.push({ tex: glMock._bound, w: args[3], h: args[4], data: args[8] });
-      },
-      texSubImage2D() {},
-      texParameteri() {},
-      pixelStorei() {},
-      activeTexture() {},
-      enable() {},
-      disable() {},
-      blendFuncSeparate() {},
-      clearColor() {},
-      clear() {},
-      drawArrays() {},
-      scissor() {},
-      viewport() {},
-    }, { get: (t, k) => (k in t ? t[k] : k) });
-    const glCanvas = { width: 64, height: 64, getContext: (kind) => (kind === "webgl2" ? glMock : null) };
-    const w2dGl = await createBloodyWeb2D(glCanvas);
-    assert.equal(w2dGl.backend, "WebGL2");
-
-    glTexImages.length = 0;
-    glDeleted.length = 0;
-    w2dGl.executeFrame({ buffer: defineLarge.buffer }, defineLarge.byteOffset, defineLarge.byteLength);
-    assert.equal(glTexImages.length, 1, "R2-S4-3 WebGL2: OP_DEFINE_TEX must call gl.texImage2D once");
-    assert.equal(glTexImages[0].w, 16384);
-    assert.equal(glTexImages[0].h, 16384);
-    assert.equal(glTexImages[0].data, null, "R2-S4-3 WebGL2: OP_DEFINE_TEX must pass null data to gl.texImage2D");
-
-    glTexImages.length = 0;
-    glDeleted.length = 0;
-    w2dGl.executeFrame({ buffer: populate.buffer }, populate.byteOffset, populate.byteLength);
-    assert.equal(glTexImages.length, 2, "R2-S4-3 WebGL2: semi-transparent WRITE_TEX allocates premul + raw");
-    const rawTex = glTexImages[1].tex;
-    glTexImages.length = 0;
-    w2dGl.executeFrame({ buffer: redefineSame.buffer }, redefineSame.byteOffset, redefineSame.byteLength);
-    assert.equal(glTexImages.length, 1, "R2-S4-3 WebGL2: same-size OP_DEFINE_TEX must reallocate storage via texImage2D");
-    assert.equal(glTexImages[0].w, 8);
-    assert.equal(glTexImages[0].h, 8);
-    assert.equal(glTexImages[0].data, null, "R2-S4-3 WebGL2: same-size OP_DEFINE_TEX must pass null data to clear storage");
-    assert.ok(glDeleted.includes(rawTex), "R2-S4-3 WebGL2: same-size OP_DEFINE_TEX must delete stale raw companion texture");
-  } finally {
-    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
-    globalThis.GPUShaderStage = prevStage;
-    globalThis.GPUTextureUsage = prevTexUsage;
-    globalThis.GPUBufferUsage = prevBufUsage;
-  }
-}
-
 console.log(JSON.stringify({
   wasmPath,
   wasmBytes: wasmBytes.length,
@@ -2901,8 +1690,6 @@ console.log(JSON.stringify({
   pbrHudBindGroups: pbrLog.bindGroups.length,
   pbrHudSubmits: pbrLog.submits,
   pbrHudFinalLoadOp: hudSwapPass.pass.desc.colorAttachments[0].loadOp,
-  legacy2dVerified: true,
   blendModesVerified: BLEND_CODES.length,
-  shader2dParityVerified: true,
   opcodesVerified: verifiedOpcodeCount,
 }, null, 2));

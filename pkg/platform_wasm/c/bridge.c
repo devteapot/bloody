@@ -1,6 +1,12 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#if defined(__wasm__)
+#define BLOODY_WASM_EXPORT(name) __attribute__((export_name(#name)))
+#else
+#define BLOODY_WASM_EXPORT(name)
+#endif
+
 static uint64_t g_bloody_wasm_slot = 0;
 
 typedef struct BloodyWasmPad {
@@ -14,20 +20,24 @@ typedef struct BloodyWasmPad {
 
 static BloodyWasmPad g_bloody_wasm_pads[4];
 
+BLOODY_WASM_EXPORT(bloody_wasm_slot_get)
 uint64_t bloody_wasm_slot_get(void) {
     return g_bloody_wasm_slot;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_slot_set)
 void bloody_wasm_slot_set(uint64_t v) {
     g_bloody_wasm_slot = v;
 }
 
 static uint64_t g_bloody_wasm_storage_slot = 0;
 
+BLOODY_WASM_EXPORT(bloody_wasm_storage_slot_get)
 uint64_t bloody_wasm_storage_slot_get(void) {
     return g_bloody_wasm_storage_slot;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_storage_slot_set)
 void bloody_wasm_storage_slot_set(uint64_t v) {
     g_bloody_wasm_storage_slot = v;
 }
@@ -37,6 +47,7 @@ uint32_t bloody_wasm_slice_ptr(const uint8_t *ptr, size_t len) {
     return (uint32_t)(uintptr_t)ptr;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_pad_set)
 void bloody_wasm_pad_set(
     uint32_t slot, uint32_t connected, uint32_t buttons,
     float lx, float ly, float rx, float ry, float lt, float rt
@@ -79,6 +90,7 @@ void bloody_wasm_rumble_set(uint32_t slot, float low_freq, float high_freq, uint
     g_bloody_wasm_pads[slot].rumble_ms = duration_ms;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_rumble_pop_ms)
 uint32_t bloody_wasm_rumble_pop_ms(uint32_t slot) {
     if (slot >= 4u) return 0u;
     uint32_t ms = g_bloody_wasm_pads[slot].rumble_ms;
@@ -86,10 +98,12 @@ uint32_t bloody_wasm_rumble_pop_ms(uint32_t slot) {
     return ms;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_rumble_low)
 float bloody_wasm_rumble_low(uint32_t slot) {
     return slot < 4u ? g_bloody_wasm_pads[slot].rumble_low : 0.0f;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_rumble_high)
 float bloody_wasm_rumble_high(uint32_t slot) {
     return slot < 4u ? g_bloody_wasm_pads[slot].rumble_high : 0.0f;
 }
@@ -103,6 +117,7 @@ static uint32_t g_pointer_down_edges = 0u;
 static uint32_t g_pointer_up_edges = 0u;
 static float g_pointer_wheel = 0.0f;
 
+BLOODY_WASM_EXPORT(bloody_wasm_pointer_set)
 void bloody_wasm_pointer_set(float x, float y, uint32_t buttons, float wheel) {
     uint32_t newly_down = buttons & ~g_pointer_buttons;
     uint32_t newly_up = g_pointer_buttons & ~buttons;
@@ -114,6 +129,7 @@ void bloody_wasm_pointer_set(float x, float y, uint32_t buttons, float wheel) {
     g_pointer_wheel += wheel;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_pointer_add_delta)
 void bloody_wasm_pointer_add_delta(float dx, float dy) {
     g_pointer_dx += dx;
     g_pointer_dy += dy;
@@ -163,6 +179,7 @@ float bloody_wasm_pointer_wheel(void) {
 
 static uint64_t g_hid_words[4];
 
+BLOODY_WASM_EXPORT(bloody_wasm_hid_set_word)
 void bloody_wasm_hid_set_word(uint32_t word_idx, uint64_t bits) {
     if (word_idx < 4u) {
         g_hid_words[word_idx] = bits;
@@ -173,6 +190,7 @@ uint64_t bloody_wasm_hid_get_word(uint32_t word_idx) {
     return word_idx < 4u ? g_hid_words[word_idx] : 0u;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_hid_set_u32)
 void bloody_wasm_hid_set_u32(uint32_t half_idx, uint32_t bits) {
     if (half_idx >= 8u) return;
     uint32_t w = half_idx >> 1;
@@ -183,6 +201,7 @@ void bloody_wasm_hid_set_u32(uint32_t half_idx, uint32_t bits) {
     }
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_hid_set_key)
 void bloody_wasm_hid_set_key(uint32_t hid_code, uint32_t down) {
     if (hid_code == 0u || hid_code >= 256u) return;
     uint32_t w = hid_code >> 6;
@@ -191,6 +210,7 @@ void bloody_wasm_hid_set_key(uint32_t hid_code, uint32_t down) {
     else g_hid_words[w] &= ~mask;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_hid_clear)
 void bloody_wasm_hid_clear(void) {
     g_hid_words[0] = 0u;
     g_hid_words[1] = 0u;
@@ -202,6 +222,7 @@ static uint32_t g_canvas_width = 1280u;
 static uint32_t g_canvas_height = 720u;
 static float g_canvas_dpr = 1.0f;
 
+BLOODY_WASM_EXPORT(bloody_wasm_canvas_set)
 void bloody_wasm_canvas_set(uint32_t width, uint32_t height, float dpr) {
     g_canvas_width = width;
     g_canvas_height = height;
@@ -226,6 +247,7 @@ void bloody_wasm_cursor_set(uint32_t style) {
     g_cursor_style = style;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_cursor_get)
 uint32_t bloody_wasm_cursor_get(void) {
     return g_cursor_style;
 }
@@ -242,6 +264,7 @@ typedef struct BloodyWasmTouch {
 
 static BloodyWasmTouch g_touches[BLOODY_WASM_MAX_TOUCHES];
 
+BLOODY_WASM_EXPORT(bloody_wasm_touch_set)
 void bloody_wasm_touch_set(uint32_t id, float x, float y, uint32_t phase) {
     if (phase > 3u) phase = 3u;
     int slot = -1;
@@ -267,6 +290,7 @@ void bloody_wasm_touch_set(uint32_t id, float x, float y, uint32_t phase) {
     g_touches[slot].phase = phase;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_touch_clear_ended)
 void bloody_wasm_touch_clear_ended(void) {
     for (uint32_t i = 0u; i < BLOODY_WASM_MAX_TOUCHES; ++i) {
         if (g_touches[i].active && g_touches[i].phase >= 2u) {
@@ -275,6 +299,7 @@ void bloody_wasm_touch_clear_ended(void) {
     }
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_touch_clear_all)
 void bloody_wasm_touch_clear_all(void) {
     for (uint32_t i = 0u; i < BLOODY_WASM_MAX_TOUCHES; ++i) {
         g_touches[i].active = 0u;
@@ -326,6 +351,7 @@ uint32_t bloody_wasm_touch_phase(uint32_t idx) {
 static float g_gesture_pinch = 0.0f;
 static float g_gesture_rotate = 0.0f;
 
+BLOODY_WASM_EXPORT(bloody_wasm_gesture_add)
 void bloody_wasm_gesture_add(float pinch_delta, float rotate_rad) {
     g_gesture_pinch += pinch_delta;
     g_gesture_rotate += rotate_rad;
@@ -376,14 +402,17 @@ static uint32_t utf8_floor_boundary(const uint8_t *buf, uint32_t len) {
     return len;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_ime_preedit_ptr)
 uint32_t bloody_wasm_ime_preedit_ptr(void) {
     return (uint32_t)(uintptr_t)g_ime_preedit;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_ime_preedit_cap)
 uint32_t bloody_wasm_ime_preedit_cap(void) {
     return BLOODY_WASM_IME_PREEDIT_CAP;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_ime_set_preedit_len)
 void bloody_wasm_ime_set_preedit_len(uint32_t len, uint32_t cursor_start, uint32_t cursor_end) {
     if (len > BLOODY_WASM_IME_PREEDIT_CAP) len = BLOODY_WASM_IME_PREEDIT_CAP;
     len = utf8_floor_boundary(g_ime_preedit, len);
@@ -393,6 +422,7 @@ void bloody_wasm_ime_set_preedit_len(uint32_t len, uint32_t cursor_start, uint32
     if (len > 0u) g_ime_active = 1u;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_ime_preedit_write_byte)
 void bloody_wasm_ime_preedit_write_byte(uint32_t idx, uint32_t byte_val) {
     if (idx < BLOODY_WASM_IME_PREEDIT_CAP) {
         g_ime_preedit[idx] = (uint8_t)(byte_val & 0xFFu);
@@ -419,6 +449,7 @@ uint32_t bloody_wasm_ime_is_active(void) {
     return g_ime_active;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_ime_set_active)
 void bloody_wasm_ime_set_active(uint32_t active) {
     g_ime_active = active ? 1u : 0u;
     if (!g_ime_active) {
@@ -428,6 +459,7 @@ void bloody_wasm_ime_set_active(uint32_t active) {
     }
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_ime_commit_push_byte)
 void bloody_wasm_ime_commit_push_byte(uint32_t byte_val) {
     uint32_t tail = (g_ime_commit_head + g_ime_commit_count) % BLOODY_WASM_IME_COMMIT_CAP;
     if (g_ime_commit_count == BLOODY_WASM_IME_COMMIT_CAP) {
@@ -456,11 +488,13 @@ uint32_t bloody_wasm_ime_commit_pop_byte(void) {
     return v;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_ime_commit_clear)
 void bloody_wasm_ime_commit_clear(void) {
     g_ime_commit_head = 0u;
     g_ime_commit_count = 0u;
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_ime_clear)
 void bloody_wasm_ime_clear(void) {
     g_ime_active = 0u;
     g_ime_preedit_len = 0u;
@@ -468,4 +502,40 @@ void bloody_wasm_ime_clear(void) {
     g_ime_cursor_end = 0u;
     g_ime_commit_head = 0u;
     g_ime_commit_count = 0u;
+}
+
+#define BLOODY_WASM_ENDED_VOICE_CAP 1024u
+
+static uint32_t g_audio_ended_voices[BLOODY_WASM_ENDED_VOICE_CAP];
+static uint32_t g_audio_ended_head = 0u;
+static uint32_t g_audio_ended_count = 0u;
+
+BLOODY_WASM_EXPORT(bloody_wasm_audio_push_ended_voice)
+void bloody_wasm_audio_push_ended_voice(uint32_t voice_id) {
+    if (voice_id == 0u) return;
+    uint32_t tail = (g_audio_ended_head + g_audio_ended_count) % BLOODY_WASM_ENDED_VOICE_CAP;
+    if (g_audio_ended_count == BLOODY_WASM_ENDED_VOICE_CAP) {
+        g_audio_ended_voices[tail] = voice_id;
+        g_audio_ended_head = (g_audio_ended_head + 1u) % BLOODY_WASM_ENDED_VOICE_CAP;
+    } else {
+        g_audio_ended_voices[tail] = voice_id;
+        g_audio_ended_count++;
+    }
+}
+
+uint32_t bloody_wasm_audio_ended_voice_len(void) {
+    return g_audio_ended_count;
+}
+
+uint32_t bloody_wasm_audio_pop_ended_voice(void) {
+    if (g_audio_ended_count == 0u) return 0u;
+    uint32_t v = g_audio_ended_voices[g_audio_ended_head];
+    g_audio_ended_head = (g_audio_ended_head + 1u) % BLOODY_WASM_ENDED_VOICE_CAP;
+    g_audio_ended_count--;
+    return v;
+}
+
+void bloody_wasm_audio_clear_ended_voices(void) {
+    g_audio_ended_head = 0u;
+    g_audio_ended_count = 0u;
 }

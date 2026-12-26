@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { AUDIO_OP, BloodyWebAudio, CLIP_READINESS, MAX_POLYPHONY } from "./bloody_webaudio.js";
+import { AUDIO_OP, AUDIO_UNLOCK_STATE, BloodyWebAudio, CLIP_READINESS, MAX_POLYPHONY, stealsBefore } from "./bloody_webaudio.js";
 
 const checkFinite = (v, name) => {
   if (!Number.isFinite(v)) throw new TypeError(`non-finite ${name}: ${v}`);
@@ -112,9 +112,10 @@ function send(audio, ...events) {
   }
   audio.drainEvents(memory, 64, off - 64);
 }
-const playClip = (voice, clip, { loop = false, start = 0, dur = 0, pitch = 1 } = {}) =>
-  [AUDIO_OP.PLAY_CLIP, u(clip), f(1), f(0), f(pitch), u(0), u(loop ? 1 : 0), u(voice), f(start), f(dur)];
-const playTone = (voice) => [AUDIO_OP.PLAY_TONE, u(1), f(440), f(0.5), f(0), f(0.1), u(0), u(voice), u(0)];
+const playClip = (voice, clip, { loop = false, start = 0, dur = 0, pitch = 1, gain = 1 } = {}) =>
+  [AUDIO_OP.PLAY_CLIP, u(clip), f(gain), f(0), f(pitch), u(0), u(loop ? 1 : 0), u(voice), f(start), f(dur)];
+const playTone = (voice, { loop = false, gain = 0.5, dur = 0.1, freq = 440 } = {}) =>
+  [AUDIO_OP.PLAY_TONE, u(1), f(freq), f(gain), f(0), f(dur), u(loop ? 1 : 0), u(voice), u(0)];
 const voiceOp = (op, voice) => [op, u(voice)];
 
 async function newAudio() {
@@ -649,12 +650,118 @@ const lastSource = (audio) => audio.ctx.sources.at(-1);
   assert.equal(audio.clips.get(56).getChannelData(0).length, 1);
 }
 
+// Canonical Bloody voice stealing policy (F6)
+{
+  // Comparator unit checks: silent -> non-looping -> lower gain -> older id
+  assert.equal(stealsBefore({ voiceId: 10, looping: true, gain: 0 }, { voiceId: 1, looping: false, gain: 0.1 }), true);
+  assert.equal(stealsBefore({ voiceId: 10, looping: false, gain: 1.0 }, { voiceId: 1, looping: true, gain: 0.1 }), true);
+  assert.equal(stealsBefore({ voiceId: 10, looping: false, gain: 0.4 }, { voiceId: 1, looping: false, gain: 0.8 }), true);
+  assert.equal(stealsBefore({ voiceId: 1, looping: false, gain: 0.5 }, { voiceId: 2, looping: false, gain: 0.5005 }), true);
+
+  // Silent incoming voice (gain <= 0) is rejected when pool is full
+  const audio = await newAudio();
+  for (let v = 1; v <= MAX_POLYPHONY; v++) send(audio, playClip(v, 1, { gain: 0.5 }));
+  send(audio, playClip(200, 1, { gain: 0 }), playTone(201, { gain: 0, dur: 0.5 }));
+  assert.deepEqual(audio.drainEndedVoices(), [200, 201], "silent incoming voices must be rejected when full");
+  assert.equal(audio.voices.size, MAX_POLYPHONY);
+
+  // Quieter non-looping incoming cannot steal louder non-looping victim
+  send(audio, playClip(202, 1, { gain: 0.2 }));
+  assert.deepEqual(audio.drainEndedVoices(), [202], "quieter non-looping voice must be dropped");
+
+  // Louder or equal non-looping incoming steals lowest-gain / oldest non-looping victim
+  send(audio, [AUDIO_OP.SET_VOICE_PARAMS, u(10), f(0.25), f(0), f(1)]);
+  send(audio, playClip(203, 1, { gain: 0.3 }));
+  assert.deepEqual(audio.drainEndedVoices(), [10], "incoming 0.3 must steal quietest victim (id 10, gain 0.25)");
+  assert.equal(audio.voices.has(203), true);
+
+  // Silent looping voice is stolen before audible one-shots
+  send(audio, [AUDIO_OP.STOP_VOICE, u(203)]);
+  send(audio, playClip(204, 1, { loop: true, gain: 0.0 }));
+  assert.equal(audio.voices.size, MAX_POLYPHONY);
+  send(audio, playClip(205, 1, { gain: 0.1 }));
+  assert.deepEqual(audio.drainEndedVoices(), [204], "silent loop must be stolen before audible one-shot");
+  assert.equal(audio.voices.has(205), true);
+
+  // Looping incoming evicts audible non-looping even when non-looping is louder
+  const audio2 = await newAudio();
+  for (let v = 1; v <= MAX_POLYPHONY; v++) send(audio2, playClip(v, 1, { gain: 1.0 }));
+  send(audio2, playClip(300, 1, { loop: true, gain: 0.1 }));
+  assert.deepEqual(audio2.drainEndedVoices(), [1], "looping incoming must evict audible non-looping victim");
+  assert.equal(audio2.voices.has(300), true);
+
+  // Non-looping incoming CANNOT evict audible looping victim when pool is all loops
+  const audio3 = await newAudio();
+  for (let v = 1; v <= MAX_POLYPHONY; v++) send(audio3, playClip(v, 1, { loop: true, gain: 0.6 }));
+  send(audio3, playClip(400, 1, { loop: false, gain: 2.0 }));
+  assert.deepEqual(audio3.drainEndedVoices(), [400], "non-looping incoming must not evict audible looping victim");
+  // Quieter loop cannot evict louder loop
+  send(audio3, playClip(401, 1, { loop: true, gain: 0.4 }));
+  assert.deepEqual(audio3.drainEndedVoices(), [401], "quieter looping incoming must not evict louder looping victim");
+  // Equal-or-louder loop evicts oldest loop
+  send(audio3, playClip(402, 1, { loop: true, gain: 0.6 }));
+  assert.deepEqual(audio3.drainEndedVoices(), [1], "equal-gain looping incoming must evict oldest loop");
+  assert.equal(audio3.voices.has(402), true);
+}
+
+// Browser audio unlock loop retention, stale one-shot discard, and explicit unlockState (F6)
+{
+  const audio = new BloodyWebAudio();
+  assert.equal(audio.unlocked, false);
+  assert.equal(audio.ready, false);
+  assert.equal(audio.unlockState, AUDIO_UNLOCK_STATE.LOCKED);
+
+  send(audio,
+    [AUDIO_OP.DEFINE_CLIP, u(1), u(48000), u(1), f(0.5), f(-0.5)],
+    [AUDIO_OP.DEFINE_CLIP, u(2), u(48000), u(1), f(0.25), f(-0.25)],
+    [AUDIO_OP.SET_BUS_GAIN, u(3), f(0.5)],
+    playClip(10, 1, { loop: true, gain: 0.4 }),
+    playTone(11, { loop: true, gain: 0.3, freq: 220 }),
+    playClip(12, 1, { loop: false, gain: 1.0 }),
+    playTone(13, { loop: false, gain: 0.8 }),
+    playClip(14, 1, { loop: true, gain: 0.5 }),
+    playClip(15, 2, { loop: true, gain: 0.5 }),
+    // Mutate pending loops before unlock: update params, stop 14, unload clip 2 (kills 15)
+    [AUDIO_OP.SET_VOICE_PARAMS, u(10), f(0.75), f(-0.25), f(1.2)],
+    [AUDIO_OP.FADE_VOICE, u(11), f(0.6), u(100)],
+    voiceOp(AUDIO_OP.STOP_VOICE, 14),
+    [AUDIO_OP.UNLOAD_CLIP, u(2)],
+  );
+  // Stale one-shots (12, 13) and unloaded-clip loop (15) ended immediately; stopped loop (14) dropped cleanly; loops 10 & 11 preserved!
+  assert.deepEqual(audio.drainEndedVoices(), [12, 13, 15]);
+  assert.equal(audio.pendingLoopCount, 2);
+  assert.equal(audio.voices.size, 0);
+  assert.equal(audio.ready, false);
+
+  // If browser refuses early resume (stays suspended), loops remain preserved
+  const origResume = audio.ctx.resume.bind(audio.ctx);
+  audio.ctx.resume = async () => {};
+  assert.equal(await audio.unlock(), false);
+  assert.equal(audio.unlocked, false);
+  assert.equal(audio.unlockState, AUDIO_UNLOCK_STATE.LOCKED);
+  assert.equal(audio.pendingLoopCount, 2);
+
+  // Once real gesture succeeds, context runs and preserved ambient loops replay with updated params
+  audio.ctx.resume = origResume;
+  assert.equal(await audio.unlock(), true);
+  assert.equal(audio.unlocked, true);
+  assert.equal(audio.ready, true);
+  assert.equal(audio.unlockState, AUDIO_UNLOCK_STATE.RUNNING);
+  assert.equal(audio.pendingLoopCount, 0);
+  assert.deepEqual([...audio.voices.keys()], [10, 11]);
+  assert.ok(Math.abs(audio.voices.get(10).gain - 0.75) < 1e-5);
+  assert.ok(Math.abs(audio.voices.get(10).pitch - 1.2) < 1e-5);
+  assert.ok(Math.abs(audio.voices.get(11).gain - 0.6) < 1e-5);
+  assert.deepEqual(audio.drainEndedVoices(), []);
+}
+
 {
   globalThis.window = {};
   const audio = new BloodyWebAudio();
+  assert.equal(audio.unlockState, AUDIO_UNLOCK_STATE.UNAVAILABLE);
   send(audio, playTone(1), [AUDIO_OP.SET_MASTER, f(0.5)]);
   assert.deepEqual(audio.drainEndedVoices(), [1]);
-  await audio.unlock();
+  assert.equal(await audio.unlock(), false);
 }
 
-console.log("ok: bloody_webaudio.js sub-regions, ended voices, clip readiness, S8-79..S8-86, R3-S8-11, and R5-S8-4..5 regressions");
+console.log("ok: bloody_webaudio.js sub-regions, ended voices, clip readiness, voice stealing, unlock loop retention, and regressions");

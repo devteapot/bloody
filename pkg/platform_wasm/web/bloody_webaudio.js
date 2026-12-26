@@ -41,6 +41,13 @@ export const CLIP_READINESS = Object.freeze({
   FAILED: 3,
 });
 
+export const AUDIO_UNLOCK_STATE = Object.freeze({
+  UNAVAILABLE: "unavailable",
+  LOCKED: "locked",
+  RUNNING: "running",
+  SUSPENDED: "suspended",
+});
+
 const BUS_SFX = 0;
 const BUS_MUSIC = 1;
 const BUS_VOICE = 2;
@@ -66,6 +73,20 @@ function clampFinite(v, min, max, fallback) {
   return Number.isFinite(v) ? Math.max(min, Math.min(max, v)) : fallback;
 }
 
+/**
+ * Canonical Bloody voice-stealing victim comparator.
+ * Silent before audible -> non-looping before looping -> lower gain before higher gain -> older before newer.
+ */
+export function stealsBefore(a, b) {
+  const aSilent = !(a.gain > 0);
+  const bSilent = !(b.gain > 0);
+  if (aSilent !== bSilent) return aSilent;
+  if (a.looping !== b.looping) return !a.looping;
+  if (a.gain + 0.001 < b.gain) return true;
+  if (b.gain + 0.001 < a.gain) return false;
+  return a.voiceId < b.voiceId;
+}
+
 export class BloodyWebAudio {
   constructor() {
     this.ctx = null;
@@ -78,6 +99,7 @@ export class BloodyWebAudio {
     this.busDelays = [];
     this.busDelayAux = [];
     this.voices = new Map();
+    this.pendingLoops = new Map();
     this.clips = new Map();
     this.tracks = new Map();
     this.busTracks = new Map();
@@ -95,14 +117,38 @@ export class BloodyWebAudio {
     this._cachedDV = null;
   }
 
+  /** True when the AudioContext has been unlocked by a user gesture and is currently running. */
+  get ready() {
+    return Boolean(this.ctx && this.unlocked && this.ctx.state === "running");
+  }
+
+  /** Explicit unlock/readiness state: "unavailable", "locked", "running", or "suspended". */
+  get unlockState() {
+    if (!this.ctx) {
+      const AC = globalThis.window?.AudioContext || globalThis.window?.webkitAudioContext;
+      return AC ? AUDIO_UNLOCK_STATE.LOCKED : AUDIO_UNLOCK_STATE.UNAVAILABLE;
+    }
+    if (this.ctx.state === "running") return AUDIO_UNLOCK_STATE.RUNNING;
+    if (!this.unlocked) return AUDIO_UNLOCK_STATE.LOCKED;
+    return AUDIO_UNLOCK_STATE.SUSPENDED;
+  }
+
+  /** Number of looping voices queued while locked and awaiting unlock(). */
+  get pendingLoopCount() {
+    return this.pendingLoops.size;
+  }
+
   /**
-   * Starts audio output. Call it from the first user gesture. Until then the browser keeps the
-   * AudioContext suspended, and drainEvents reports every played voice as ended.
+   * Starts audio output and replays any looping ambient voices preserved before unlock.
+   * Call it from the first user gesture. Returns true once the AudioContext is running.
    */
   async unlock() {
-    if (!this._ensureContext()) return;
-    this.unlocked = true;
+    if (!this._ensureContext()) return false;
     if (this.ctx.state === "suspended") await this.ctx.resume();
+    if (this.ctx.state !== "running") return false;
+    this.unlocked = true;
+    this._replayPendingLoops();
+    return true;
   }
 
   _ensureContext() {
@@ -292,6 +338,11 @@ export class BloodyWebAudio {
    * Upgrades an active voice's panning stage to a 3D HRTF PannerNode (lazily) and sets its world position.
    */
   setVoicePosition3D(voiceId, x, y, z) {
+    const pending = this.pendingLoops.get(voiceId);
+    if (pending) {
+      pending.pos3d = [finiteOr(x, 0), finiteOr(y, 0), finiteOr(z, 0)];
+      return;
+    }
     const v = this.voices.get(voiceId);
     if (!v || !this.ctx) return;
     const px = finiteOr(x, 0), py = finiteOr(y, 0), pz = finiteOr(z, 0);
@@ -350,23 +401,36 @@ export class BloodyWebAudio {
     return clampFinite(pan, -PAN_CLAMP, PAN_CLAMP, 0);
   }
 
-  _stealOldestVoiceIfFull() {
-    if (this.polyphony < MAX_POLYPHONY) return;
+  _stealVoiceIfFull(voiceId, inLoop, inGain) {
+    if (this.voices.has(voiceId)) {
+      const existing = this.voices.get(voiceId);
+      existing.stop();
+      this._untrackVoice(voiceId);
+      return true;
+    }
+    if (this.polyphony < MAX_POLYPHONY) return true;
+    if (!(inGain > 0)) return false;
+
     let victimId = null;
+    let victim = null;
     for (const [id, v] of this.voices) {
-      if (!v.looping) {
+      if (victim === null || stealsBefore(v, victim)) {
         victimId = id;
-        break;
+        victim = v;
       }
     }
-    if (victimId === null) {
-      victimId = this.voices.keys().next().value ?? null;
-    }
-    if (victimId !== null) {
-      const v = this.voices.get(victimId);
-      if (v) v.stop();
-      this._endVoice(victimId);
-    }
+    if (victim === null) return false;
+
+    const victimSilent = !(victim.gain > 0);
+    const canEvict =
+      victimSilent ||
+      (inLoop && !victim.looping) ||
+      (inLoop === victim.looping && inGain >= victim.gain - 0.001);
+    if (!canEvict) return false;
+
+    victim.stop();
+    this._endVoice(victimId);
+    return true;
   }
 
   _trackVoice(voiceId, rec) {
@@ -462,23 +526,40 @@ export class BloodyWebAudio {
     }
   }
 
-  _playTone(dv, off) {
-    const soundId = dv.getUint32(off, true);
-    const maxFreq = Math.max(20, (this.ctx.sampleRate || 48000) * 0.49);
-    const baseFreq = clampFinite(dv.getFloat32(off + 4, true), 20, maxFreq, 440);
-    const gain = clampFinite(dv.getFloat32(off + 8, true), 0, 4, 0);
-    const clampedPan = this._clampPan(dv.getFloat32(off + 12, true));
-    const durationSec = clampFinite(dv.getFloat32(off + 16, true), 0, 3600, 0);
-    const looping = dv.getUint32(off + 20, true) !== 0;
-    const voiceId = dv.getUint32(off + 24, true);
-    const bus = dv.getUint32(off + 28, true);
+  _parseTone(dv, off) {
+    const maxFreq = Math.max(20, (this.ctx?.sampleRate || 48000) * 0.49);
+    return {
+      kind: "tone",
+      soundId: dv.getUint32(off, true),
+      baseFreq: clampFinite(dv.getFloat32(off + 4, true), 20, maxFreq, 440),
+      gain: clampFinite(dv.getFloat32(off + 8, true), 0, 4, 0),
+      pan: this._clampPan(dv.getFloat32(off + 12, true)),
+      durationSec: clampFinite(dv.getFloat32(off + 16, true), 0, 3600, 0),
+      looping: dv.getUint32(off + 20, true) !== 0,
+      voiceId: dv.getUint32(off + 24, true),
+      bus: dv.getUint32(off + 28, true),
+      pitch: 1,
+      paused: false,
+      seekFramePos: null,
+      pos3d: null,
+    };
+  }
 
+  _playTone(dv, off) {
+    this._startToneParams(this._parseTone(dv, off));
+  }
+
+  _startToneParams(p) {
+    const { soundId, baseFreq, gain, pan: clampedPan, durationSec, looping, voiceId, bus } = p;
     if (!looping && durationSec <= 0) {
       this._queueEndedVoice(voiceId);
       return;
     }
 
-    this._stealOldestVoiceIfFull();
+    if (!this._stealVoiceIfFull(voiceId, looping, gain)) {
+      this._queueEndedVoice(voiceId);
+      return;
+    }
 
     const ctx = this.ctx;
     const envNode = ctx.createGain();
@@ -493,13 +574,17 @@ export class BloodyWebAudio {
     gainNode.connect(panner);
     panner.connect(this.busInputs[busIdx]);
 
+    const pitch = clampFinite(p.pitch ?? 1, 0.05, 8, 1);
+    const startElapsed = p.seekFramePos != null
+      ? Math.max(0, finiteOr(p.seekFramePos / (ctx.sampleRate || 48000), 0))
+      : 0;
     const rec = {
       kind: "tone",
       voiceId,
       osc: null,
       oscType: TONE_WAVEFORMS[soundId % 4],
       baseFreq,
-      pitch: 1,
+      pitch,
       durationSec,
       envNode,
       gainNode,
@@ -509,9 +594,9 @@ export class BloodyWebAudio {
       looping,
       gain,
       gainTrack: { mode: "set", startTime: ctx.currentTime, startValue: initGain, endTime: ctx.currentTime, endValue: initGain },
-      paused: false,
+      paused: Boolean(p.paused),
       startTime: ctx.currentTime,
-      elapsedSec: 0,
+      elapsedSec: startElapsed,
       stop: () => {
         if (rec.osc) {
           const o = rec.osc;
@@ -522,8 +607,15 @@ export class BloodyWebAudio {
         }
       },
     };
-    this._startToneOscillator(rec, 0);
     this._trackVoice(voiceId, rec);
+    if (!rec.paused) {
+      this._startToneOscillator(rec, startElapsed);
+    } else {
+      envNode.gain.setValueAtTime(0, ctx.currentTime);
+    }
+    if (p.pos3d) {
+      this.setVoicePosition3D(voiceId, p.pos3d[0], p.pos3d[1], p.pos3d[2]);
+    }
   }
 
   _startClipSource(rec, offsetSec) {
@@ -557,17 +649,30 @@ export class BloodyWebAudio {
     }
   }
 
-  _playClip(dv, off) {
-    const clipId = dv.getUint32(off, true);
-    const gain = clampFinite(dv.getFloat32(off + 4, true), 0, 4, 0);
-    const pan = this._clampPan(dv.getFloat32(off + 8, true));
-    const pitch = clampFinite(dv.getFloat32(off + 12, true), 0.05, 8, 1);
-    const bus = dv.getUint32(off + 16, true);
-    const looping = dv.getUint32(off + 20, true) !== 0;
-    const voiceId = dv.getUint32(off + 24, true);
-    const startSec = clampFinite(dv.getFloat32(off + 28, true), 0, 1e9, 0);
-    const durationSec = clampFinite(dv.getFloat32(off + 32, true), 0, 1e9, 0);
+  _parseClip(dv, off) {
+    return {
+      kind: "clip",
+      clipId: dv.getUint32(off, true),
+      gain: clampFinite(dv.getFloat32(off + 4, true), 0, 4, 0),
+      pan: this._clampPan(dv.getFloat32(off + 8, true)),
+      pitch: clampFinite(dv.getFloat32(off + 12, true), 0.05, 8, 1),
+      bus: dv.getUint32(off + 16, true),
+      looping: dv.getUint32(off + 20, true) !== 0,
+      voiceId: dv.getUint32(off + 24, true),
+      startSec: clampFinite(dv.getFloat32(off + 28, true), 0, 1e9, 0),
+      durationSec: clampFinite(dv.getFloat32(off + 32, true), 0, 1e9, 0),
+      paused: false,
+      seekFramePos: null,
+      pos3d: null,
+    };
+  }
 
+  _playClip(dv, off) {
+    this._startClipParams(this._parseClip(dv, off));
+  }
+
+  _startClipParams(p) {
+    const { clipId, gain, pan, pitch, bus, looping, voiceId, startSec, durationSec } = p;
     const buf = this.clips.get(clipId);
     // WebAudio ignores an empty loop region and would loop the whole clip instead.
     if (!buf || (looping && startSec >= buf.duration)) {
@@ -575,7 +680,10 @@ export class BloodyWebAudio {
       return;
     }
 
-    this._stealOldestVoiceIfFull();
+    if (!this._stealVoiceIfFull(voiceId, looping, gain)) {
+      this._queueEndedVoice(voiceId);
+      return;
+    }
 
     const ctx = this.ctx;
     const gainNode = ctx.createGain();
@@ -589,6 +697,9 @@ export class BloodyWebAudio {
     gainNode.connect(panner);
     panner.connect(this.busInputs[busIdx]);
 
+    const seekOffset = p.seekFramePos != null
+      ? Math.max(startSec, finiteOr(p.seekFramePos / (buf.sampleRate || 48000), startSec))
+      : startSec;
     const rec = {
       kind: "clip",
       voiceId,
@@ -605,10 +716,10 @@ export class BloodyWebAudio {
       pitch,
       startSec,
       durationSec,
-      paused: false,
+      paused: Boolean(p.paused),
       startTime: ctx.currentTime,
-      startOffset: 0,
-      pausedOffset: 0,
+      startOffset: seekOffset,
+      pausedOffset: seekOffset,
       stop: () => {
         if (rec.src) {
           const s = rec.src;
@@ -618,12 +729,28 @@ export class BloodyWebAudio {
         }
       },
     };
-    this._startClipSource(rec, startSec);
     this._trackVoice(voiceId, rec);
+    if (!rec.paused) {
+      this._startClipSource(rec, seekOffset);
+    }
+    if (p.pos3d) {
+      this.setVoicePosition3D(voiceId, p.pos3d[0], p.pos3d[1], p.pos3d[2]);
+    }
+  }
+
+  _replayPendingLoops() {
+    if (this.pendingLoops.size === 0) return;
+    const pending = Array.from(this.pendingLoops.values());
+    this.pendingLoops.clear();
+    for (const p of pending) {
+      if (p.kind === "tone") this._startToneParams(p);
+      else if (p.kind === "clip") this._startClipParams(p);
+    }
   }
 
   _stopVoice(dv, off) {
     const voiceId = dv.getUint32(off, true);
+    this.pendingLoops.delete(voiceId);
     const v = this.voices.get(voiceId);
     if (v) {
       v.stop();
@@ -635,6 +762,12 @@ export class BloodyWebAudio {
     const clipId = dv.getUint32(off, true);
     this.clips.delete(clipId);
     this.decodes.delete(clipId);
+    for (const [vid, p] of Array.from(this.pendingLoops.entries())) {
+      if (p.kind === "clip" && p.clipId === clipId) {
+        this.pendingLoops.delete(vid);
+        this._queueEndedVoice(vid);
+      }
+    }
     for (const [vid, v] of Array.from(this.voices.entries())) {
       if (v.kind === "clip" && v.clipId === clipId) {
         v.stop();
@@ -652,6 +785,11 @@ export class BloodyWebAudio {
 
   _pauseVoice(dv, off) {
     const voiceId = dv.getUint32(off, true);
+    const pending = this.pendingLoops.get(voiceId);
+    if (pending) {
+      pending.paused = true;
+      return;
+    }
     const v = this.voices.get(voiceId);
     if (!v || v.paused) return;
     v.paused = true;
@@ -683,6 +821,11 @@ export class BloodyWebAudio {
 
   _resumeVoice(dv, off) {
     const voiceId = dv.getUint32(off, true);
+    const pending = this.pendingLoops.get(voiceId);
+    if (pending) {
+      pending.paused = false;
+      return;
+    }
     const v = this.voices.get(voiceId);
     if (!v || !v.paused) return;
     v.paused = false;
@@ -702,6 +845,13 @@ export class BloodyWebAudio {
 
   _setVoiceParams(dv, off) {
     const voiceId = dv.getUint32(off, true);
+    const pending = this.pendingLoops.get(voiceId);
+    if (pending) {
+      pending.gain = clampFinite(dv.getFloat32(off + 4, true), 0, 4, pending.gain);
+      pending.pan = this._clampPan(dv.getFloat32(off + 8, true));
+      pending.pitch = clampFinite(dv.getFloat32(off + 12, true), 0.05, 8, pending.pitch ?? 1);
+      return;
+    }
     const v = this.voices.get(voiceId);
     if (!v) return;
     const gain = clampFinite(dv.getFloat32(off + 4, true), 0, 4, v.gain);
@@ -741,6 +891,11 @@ export class BloodyWebAudio {
     const lo = dv.getUint32(off + 4, true);
     const hi = dv.getUint32(off + 8, true);
     const framePos = hi * 4294967296 + lo;
+    const pending = this.pendingLoops.get(voiceId);
+    if (pending) {
+      pending.seekFramePos = framePos;
+      return;
+    }
     const v = this.voices.get(voiceId);
     if (!v) return;
     if (v.kind === "clip") {
@@ -776,6 +931,11 @@ export class BloodyWebAudio {
 
   _fadeVoice(dv, off) {
     const voiceId = dv.getUint32(off, true);
+    const pending = this.pendingLoops.get(voiceId);
+    if (pending) {
+      pending.gain = clampFinite(dv.getFloat32(off + 4, true), 0, 4, pending.gain);
+      return;
+    }
     const v = this.voices.get(voiceId);
     if (!v || !v.gainNode) return;
     const targetGain = clampFinite(dv.getFloat32(off + 4, true), 0, 4, v.gain);
@@ -1007,8 +1167,10 @@ export class BloodyWebAudio {
   }
 
   /**
-   * Drain and execute all pending audio events from Wasm memory. A voice played while the context
-   * waits for unlock() is reported as ended, so it does not stay live in Audio.Wasm.
+   * Drain and execute all pending audio events from Wasm memory.
+   * While the AudioContext waits for unlock():
+   * - looping voices are preserved and replayed when unlock() succeeds,
+   * - non-looping one-shots are discarded and reported as ended immediately.
    * @param {WebAssembly.Memory} memory
    * @param {number} ptr - Byte offset of event ring
    * @param {number} len - Byte length of event ring
@@ -1032,12 +1194,35 @@ export class BloodyWebAudio {
         off += plen;
         continue;
       }
-      if (!canPlay && (op === AUDIO_OP.PLAY_TONE || op === AUDIO_OP.PLAY_CLIP)) {
-        this._queueEndedVoice(dv.getUint32(off + 24, true));
+      if (!hasCtx) {
+        if (op === AUDIO_OP.PLAY_TONE || op === AUDIO_OP.PLAY_CLIP) {
+          this._queueEndedVoice(dv.getUint32(off + 24, true));
+        }
         off += plen;
         continue;
       }
-      if (!hasCtx) {
+      if (!canPlay && op === AUDIO_OP.PLAY_TONE) {
+        const parsed = this._parseTone(dv, off);
+        if (parsed.looping) {
+          this.pendingLoops.set(parsed.voiceId, parsed);
+        } else {
+          this._queueEndedVoice(parsed.voiceId);
+        }
+        off += plen;
+        continue;
+      }
+      if (!canPlay && op === AUDIO_OP.PLAY_CLIP) {
+        const parsed = this._parseClip(dv, off);
+        if (parsed.looping) {
+          const buf = this.clips.get(parsed.clipId);
+          if (buf && parsed.startSec >= buf.duration) {
+            this._queueEndedVoice(parsed.voiceId);
+          } else {
+            this.pendingLoops.set(parsed.voiceId, parsed);
+          }
+        } else {
+          this._queueEndedVoice(parsed.voiceId);
+        }
         off += plen;
         continue;
       }
@@ -1062,7 +1247,7 @@ export class BloodyWebAudio {
       } catch (_) {
         if ((op === AUDIO_OP.PLAY_TONE || op === AUDIO_OP.PLAY_CLIP) && plen >= 28) {
           const vid = dv.getUint32(off + 24, true);
-          if (!this.voices.has(vid)) this._queueEndedVoice(vid);
+          if (!this.voices.has(vid) && !this.pendingLoops.has(vid)) this._queueEndedVoice(vid);
         }
       }
       off += plen;

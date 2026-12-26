@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 
 class FakeTarget {
   constructor() { this.listeners = new Map(); }
@@ -82,12 +84,12 @@ function setHidden(hidden) {
 }
 
 const { attachWebInput, clampFrameDt, createIndexedDbStorage, createStorageDriver } = await import("./bloody_webinput.js");
-const { BloodyWebHost, createBloodyWebHost } = await import("./bloody_webhost.js");
+const { BloodyWebHost, REQUIRED_WASM_EXPORTS, createBloodyWebHost } = await import("./bloody_webhost.js");
 const { AUDIO_OP, BloodyWebAudio, CLIP_READINESS } = await import("./bloody_webaudio.js");
 const { BloodyWebAssets } = await import("./bloody_webassets.js");
-const { attachBloodyInput } = await import("./bloody_web3d.js");
 const { buildWebFontAtlas } = await import("./bloody_webfont.js");
-const { mountBloodyWebGpu } = await import("./bloody_webgpu.js");
+
+const wasmSmokePath = process.argv[2] ?? path.resolve(import.meta.dirname, "../../../target/wasm/wasm_smoke.wasm");
 
 function fakeWasm({ maxBytes = 1 << 20, ...extra } = {}) {
   const memory = new WebAssembly.Memory({ initial: 4 });
@@ -399,18 +401,20 @@ async function startHost(exports, options) {
 }
 
 function hostWasm(log, extra = {}) {
+  const requiredStubs = Object.fromEntries(REQUIRED_WASM_EXPORTS.map((name) => [name, () => 0]));
   return fakeWasm({
+    ...requiredStubs,
     init() { log.push("init"); },
     step_frame(dt) { log.push(["step", Math.round(dt * 1000)]); },
     bloody_wasm_canvas_set(w, h, dpr) { log.push(["canvas", w, h, dpr]); },
-    audio_mark_voice_ended(id) { log.push(["ended", id]); },
+    bloody_wasm_audio_push_ended_voice(id) { log.push(["ended", id]); },
     audio_event_ptr: () => 64,
     audio_event_len: () => 8,
     ...extra,
   });
 }
 
-check("the host runs load, init, ended voices, step, audio events, and flush in order", async () => {
+check("the host runs load, init, post-init drain, ended voices, step, audio events, and flush in order", async () => {
   const log = [];
   const store = memoryStorage();
   store.setItem("slot", btoa("saved"));
@@ -435,7 +439,7 @@ check("the host runs load, init, ended voices, step, audio events, and flush in 
     onResume: (reason) => log.push(["resume", reason]),
     onError: (err, phase) => errors.push(phase),
   });
-  assert.deepEqual(log.splice(0), [["canvas", 640, 360, 2], ["init", 5]]);
+  assert.deepEqual(log.splice(0), [["canvas", 640, 360, 2], ["init", 5], ["events", 64, 8]]);
   assert.equal(host.preloaded.get("a.bin").length, 3);
 
   tick();
@@ -551,24 +555,27 @@ check("a failing step stops the loop until resume('error')", async () => {
   host.destroy();
 });
 
-check("streaming falls back to buffered instantiation, and a failed start leaves no listeners", async () => {
+check("streaming falls back to buffered instantiation, validates exports, and a failed start leaves no listeners", async () => {
   const canvas = new FakeElement("canvas");
   const audio = { async unlock() {} };
+  const realWasmBytes = fs.readFileSync(wasmSmokePath);
   const originalStreaming = WebAssembly.instantiateStreaming;
   const originalFetch = globalThis.fetch;
   let streamed = 0;
   WebAssembly.instantiateStreaming = async () => { streamed++; throw new TypeError("Incorrect response MIME type"); };
-  globalThis.fetch = async () => new Response(EMPTY_WASM);
+  globalThis.fetch = async () => new Response(realWasmBytes);
   try {
-    const host = await createBloodyWebHost({ canvas, wasm: "game.wasm", step() {} });
+    const host = await createBloodyWebHost({ canvas, wasm: "game.wasm", gpu: false, step() {} });
     assert.equal(streamed, 1);
     assert.ok(host.instance instanceof WebAssembly.Instance);
     host.destroy();
-    await assert.rejects(createBloodyWebHost({ canvas, wasm: "game.wasm", audio }), /export "step_frame"/);
-    globalThis.fetch = async () => new Response("", { status: 404 });
-    await assert.rejects(createBloodyWebHost({ canvas, wasm: "game.wasm", audio }), /HTTP 404/);
+    await assert.rejects(createBloodyWebHost({ canvas, wasm: "game.wasm", gpu: false, audio }), /export "step_frame"/);
     globalThis.fetch = async () => new Response(EMPTY_WASM);
-    const early = new BloodyWebHost({ canvas, wasm: "game.wasm", audio, step() {} });
+    await assert.rejects(createBloodyWebHost({ canvas, wasm: "empty.wasm", gpu: false, step() {} }), /missing required platform_wasm exports/);
+    globalThis.fetch = async () => new Response("", { status: 404 });
+    await assert.rejects(createBloodyWebHost({ canvas, wasm: "game.wasm", gpu: false, audio }), /HTTP 404/);
+    globalThis.fetch = async () => new Response(realWasmBytes);
+    const early = new BloodyWebHost({ canvas, wasm: "game.wasm", gpu: false, audio, step() {} });
     const starting = early.start();
     early.destroy();
     await assert.rejects(starting, /destroyed while starting/);
@@ -583,9 +590,10 @@ check("streaming falls back to buffered instantiation, and a failed start leaves
 check("the host integrates end-to-end with BloodyWebAudio drainEvents, ended voices, and readiness", async () => {
   const endedIds = [];
   const readinessEvents = [];
-  let eventLen = 44;
+  let eventLen = 0;
   const wasm = hostWasm([], {
-    audio_mark_voice_ended(id) { endedIds.push(id); },
+    step_frame() { if (eventLen === 0) eventLen = 44; },
+    bloody_wasm_audio_push_ended_voice(id) { endedIds.push(id); },
     audio_set_clip_readiness(clipId, status) { readinessEvents.push([clipId, status]); },
     audio_event_ptr() { return 64; },
     audio_event_len() { const n = eventLen; eventLen = 0; return n; },
@@ -650,7 +658,7 @@ check("S8-79: host reports audio drain errors without stopping the frame loop", 
   tick();
   assert.equal(steps, 2, "frame loop must keep running after audio drain error");
   assert.equal(host.running, true);
-  assert.deepEqual(errors, ["audio", "audio"]);
+  assert.deepEqual(errors, ["audio", "audio", "audio"]);
   host.destroy();
 });
 
@@ -891,35 +899,6 @@ check("R2-S8-16: buildWebFontAtlas exports zero bearing for left-overhanging gly
   }
 });
 
-check("R2-S8-37: attachBloodyInput ignores keys typed into page text fields", () => {
-  const before = win.listenerCount + doc.listenerCount;
-  const canvas = new FakeElement("canvas");
-  const input = attachBloodyInput(canvas);
-  const fields = [
-    new FakeElement("input"),
-    new FakeElement("textarea"),
-    new FakeElement("select"),
-    new FakeElement("div", { contenteditable: "true" }),
-  ];
-  for (const field of fields) {
-    assert.equal(win.fire("keydown", { code: "KeyW", target: field }).defaultPrevented, false);
-    assert.equal(win.fire("keydown", { code: "Space", target: field }).defaultPrevented, false);
-    doc.activeElement = field;
-    assert.equal(win.fire("keydown", { code: "KeyW", target: body }).defaultPrevented, false);
-    doc.activeElement = body;
-  }
-  assert.equal(input.keys.size, 0, "keys typed in text fields must not enter input.keys");
-  assert.equal(win.fire("keydown", { code: "KeyW", target: body }).defaultPrevented, false);
-  assert.equal(win.fire("keydown", { code: "Space", target: body }).defaultPrevented, true);
-  assert.deepEqual([...input.keys], ["KeyW", "Space"]);
-  setHidden(true);
-  assert.equal(input.keys.size, 0, "hiding page clears held keys");
-  setHidden(false);
-  input.destroy();
-  assert.equal(win.listenerCount + doc.listenerCount, before);
-  assert.equal(canvas.listenerCount, 0);
-});
-
 check("R2-S8-38: attachWebInput blur with held pointer button invokes onPointerUp once", () => {
   const canvas = new FakeElement("canvas");
   const events = [];
@@ -935,77 +914,60 @@ check("R2-S8-38: attachWebInput blur with held pointer button invokes onPointerU
   input.detach();
 });
 
-check("R2-S8-39: mountBloodyWebGpu clears held keys on blur and visibility hide", async () => {
-  const before = win.listenerCount + doc.listenerCount;
-  const prevNav = globalThis.navigator;
-  const prevFetch = globalThis.fetch;
-  const prevInst = WebAssembly.instantiate;
-  const steps = [];
-  Object.defineProperty(globalThis, "navigator", {
-    value: {
-      gpu: {
-        requestAdapter: async () => ({
-          features: new Set(),
-          requestDevice: async () => ({
-            queue: { writeBuffer() {}, writeTexture() {}, submit() {} },
-            createBuffer: () => ({ destroy() {} }),
-            createTexture: () => ({ createView: () => ({}), destroy() {} }),
-            createSampler: () => ({}),
-            createShaderModule: () => ({}),
-            createBindGroupLayout: () => ({}),
-            createPipelineLayout: () => ({}),
-            createRenderPipeline: () => ({}),
-            createBindGroup: () => ({}),
-            createCommandEncoder: () => ({
-              beginRenderPass: () => ({ end() {} }),
-              finish: () => ({}),
-            }),
-          }),
-        }),
-        getPreferredCanvasFormat: () => "bgra8unorm",
-      },
-    },
-    configurable: true,
-  });
-  globalThis.fetch = async () => new Response(EMPTY_WASM);
-  WebAssembly.instantiate = async () => ({
-    instance: {
-      exports: {
-        memory: new WebAssembly.Memory({ initial: 1 }),
-        init() {},
-        step_frame(ax, ay, btns) { steps.push([ax, ay, btns]); },
-        cmd_ptr: () => 0,
-        cmd_len: () => 0,
-      },
-    },
-  });
-  try {
-    const canvas = Object.assign(new FakeElement("canvas"), {
-      getContext: () => ({ configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }),
-    });
-    const mounted = await mountBloodyWebGpu(canvas, "game.wasm");
-    win.fire("keydown", { code: "KeyD", target: body });
-    tick();
-    assert.deepEqual(steps.at(-1), [1, 0, 0]);
-    win.fire("blur");
-    tick();
-    assert.deepEqual(steps.at(-1), [0, 0, 0], "blur must clear held keys");
-
-    win.fire("keydown", { code: "KeyW", target: body });
-    tick();
-    assert.deepEqual(steps.at(-1), [0, 1, 0]);
-    setHidden(true);
-    tick();
-    assert.deepEqual(steps.at(-1), [0, 0, 0], "page hide must clear held keys");
-    setHidden(false);
-
-    mounted.destroy();
-    assert.equal(win.listenerCount + doc.listenerCount, before);
-  } finally {
-    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
-    globalThis.fetch = prevFetch;
-    WebAssembly.instantiate = prevInst;
+check("F1+F5+F6: real compiled wasm_smoke.wasm exports all bloody_wasm_* bridges and runs end-to-end under BloodyWebHost", async () => {
+  const wasmBytes = fs.readFileSync(wasmSmokePath);
+  const mod = new WebAssembly.Module(wasmBytes);
+  const exportedNames = new Set(WebAssembly.Module.exports(mod).map((e) => e.name));
+  for (const name of REQUIRED_WASM_EXPORTS) {
+    assert.ok(exportedNames.has(name), `compiled ${wasmSmokePath} must export ${name} without JS monkey-patching`);
   }
+
+  let gpuDrainCount = 0;
+  const gpuExec = {
+    execute(memory, ptr, len) {
+      assert.ok(memory instanceof WebAssembly.Memory);
+      assert.ok(ptr > 0 && len > 0, `expected non-empty unified GPU command buffer, got ptr=${ptr} len=${len}`);
+      gpuDrainCount++;
+    },
+    destroy() {},
+  };
+
+  let endedQueue = [41, 42];
+  const audio = {
+    async unlock() { return true; },
+    drainEndedVoices() { const out = endedQueue; endedQueue = []; return out; },
+    drainEvents() {},
+  };
+
+  const canvas = new FakeElement("canvas");
+  const host = await createBloodyWebHost({
+    canvas,
+    wasm: mod,
+    gpu: gpuExec,
+    audio,
+    init: (h) => assert.equal(h.exports.host_smoke_init() >>> 0, 1),
+    step: (dt, h) => assert.equal(h.exports.host_smoke_step(dt) >>> 0, 1),
+  });
+
+  // Post-init drain must have executed the real unified GPU stream emitted during init()
+  assert.equal(gpuDrainCount, 1, "BloodyWebHost must drain GPU commands immediately after init()");
+  assert.equal(host.exports.host_smoke_canvas_w() >>> 0, 640, "bloody_wasm_canvas_set must reach real Wasm");
+  assert.equal(host.exports.host_smoke_canvas_h() >>> 0, 360, "bloody_wasm_canvas_set must reach real Wasm");
+
+  // Deliver real keyboard + pointer + ended audio voices across a frame tick
+  win.fire("keydown", { code: "KeyW", target: body });
+  canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 50, clientY: 60 });
+  tick();
+
+  assert.equal(gpuDrainCount, 2, "BloodyWebHost must drain GPU commands after every step()");
+  assert.equal(host.exports.host_smoke_hid_key_down(26) >>> 0, 1, "HID KeyW (26) must reach real Wasm");
+  assert.equal(host.exports.host_smoke_pointer_buttons() >>> 0, 1, "pointer buttons must reach real Wasm");
+  assert.equal(host.exports.host_smoke_ended_voice_len() >>> 0, 2, "ended audio voices must reach real Wasm queue");
+  assert.equal(host.exports.host_smoke_pop_ended_voice() >>> 0, 41);
+  assert.equal(host.exports.host_smoke_pop_ended_voice() >>> 0, 42);
+  assert.equal(host.exports.host_smoke_ended_voice_len() >>> 0, 0);
+
+  host.destroy();
 });
 
 check("R3-S8-10: async storage clear() preserves a save written while removeItem is pending", async () => {
@@ -1174,30 +1136,6 @@ check("R3-S8-14: lifting one of three fingers resets two-finger gesture baseline
     "R3-S8-14: lifting second tracked finger must also produce zero pinch and rotation");
 
   input.detach();
-});
-
-check("R2-S4-4: attachBloodyInput.pollGamepads handles missing, null, or throwing navigator.getGamepads", () => {
-  const prevNav = globalThis.navigator;
-  const canvas = new FakeElement("canvas");
-  const input = attachBloodyInput(canvas);
-  try {
-    Object.defineProperty(globalThis, "navigator", { value: undefined, configurable: true });
-    assert.equal(input.pollGamepads().every((s) => s.connected === 0), true);
-
-    Object.defineProperty(globalThis, "navigator", { value: { getGamepads: () => null }, configurable: true });
-    assert.equal(input.pollGamepads().every((s) => s.connected === 0), true);
-
-    Object.defineProperty(globalThis, "navigator", {
-      value: { getGamepads: () => { throw new Error("SecurityError: Permissions-Policy"); } },
-      configurable: true,
-    });
-    const pads = input.pollGamepads();
-    assert.equal(pads.length, 4);
-    assert.equal(pads.every((s) => s.connected === 0), true);
-  } finally {
-    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
-    input.destroy();
-  }
 });
 
 for (const [name, fn] of checks) {
