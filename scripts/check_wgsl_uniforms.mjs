@@ -1052,6 +1052,44 @@ const UNIFORM_SPECS = {
     ],
   },
 
+  "pkg/render/pixel_art.blood::PixelBlitUniforms": {
+    packers: [
+      {
+        label: "PixelBlitUniforms (render.pack_pixel_blit_uniforms)",
+        file: "pkg/render/pixel_art.blood",
+        fnName: "render.pack_pixel_blit_uniforms",
+        bufVar: "u",
+        fieldExpectations: {
+          uv_rect: [/^u_scale$/, /^v_scale$/, /^u_off$/, /^v_off$/],
+        },
+      },
+    ],
+    bufferChecks: [
+      { file: "pkg/render/pixel_art.blood", fnName: "render.PixelArtUpscaler.init", varName: "u_blit_buf", kind: "create" },
+      { file: "pkg/render/pixel_art.blood", fnName: "pixel_submit_blit_pass", varName: "u_blit_buf", kind: "bind" },
+    ],
+  },
+
+  "pkg/render/dof.blood::DofUniforms": {
+    packers: [
+      {
+        label: "DofUniforms (render.pack_dof_uniforms)",
+        file: "pkg/render/dof.blood",
+        fnName: "render.pack_dof_uniforms",
+        bufVar: "u",
+        fieldExpectations: {
+          params: [/^inv_w$/, /^inv_h$/, /^cam\.z_near$/, /^cam\.z_far$/],
+          focus: [/^config\.focus_dist$/, /^config\.focus_range$/, /^config\.max_blur_px$/, /^is_ortho$/],
+          tilt: [/^config\.tilt_shift_band$/, /^config\.tilt_shift_center$/, /^0\.0f32$/, /^0\.0f32$/],
+        },
+      },
+    ],
+    bufferChecks: [
+      { file: "pkg/render/dof.blood", fnName: "render.DofGpuCache.init", varName: "u_dof_buf", kind: "create" },
+      { file: "pkg/render/dof.blood", fnName: "dof_submit_pass", varName: "u_dof_buf", kind: "bind" },
+    ],
+  },
+
   "pkg/render_sky/sky_composite.blood::SkyUniforms": {
     packers: [
       {

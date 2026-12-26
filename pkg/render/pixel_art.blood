@@ -1,0 +1,330 @@
+namespace render
+
+/// Fullscreen nearest-neighbor integer-scale blit WGSL shader with black letterbox outside `[0, 1]^2`.
+pub const render.SHADER_PIXEL_BLIT_WGSL: str = r#"
+struct PixelBlitUniforms {
+	uv_rect: vec4<f32>, // (u_scale, v_scale, u_off, v_off)
+}
+
+@group(0) @binding(0) var<uniform> blit: PixelBlitUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+
+struct PixelBlitOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_pixel_blit(@builtin(vertex_index) vid: u32) -> PixelBlitOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: PixelBlitOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+@fragment
+fn fs_pixel_blit(in: PixelBlitOut) -> @location(0) vec4<f32> {
+	let src_uv = vec2<f32>(
+		in.uv.x * blit.uv_rect.x + blit.uv_rect.z,
+		in.uv.y * blit.uv_rect.y + blit.uv_rect.w,
+	);
+	if (src_uv.x < 0.0 || src_uv.x > 1.0 || src_uv.y < 0.0 || src_uv.y > 1.0) {
+		return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+	}
+	return textureSampleLevel(src_tex, src_samp, src_uv, 0.0);
+}
+"#
+
+priv fn pixel_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn pixel_normalize_f64(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+	let len_sq = x * x + y * y + z * z
+	if len_sq <= 1.0e-24 {
+		return (0.0, 0.0, 0.0)
+	}
+	let inv = 1.0 / std.f64.sqrt(len_sq)
+	(x * inv, y * inv, z * inv)
+}
+
+/// Snaps an orthographic `Camera3D.origin` in `f64` onto the low-res pixel grid along the camera's
+/// `right` and `up` axes while preserving the `forward` component.
+///
+/// Perspective cameras (`ortho_height <= 0.0`) and `low_res_h == 0` return `cam` unchanged.
+pub fn render.snap_camera_3d_pixel_grid(cam: render.Camera3D, low_res_h: u32) -> render.Camera3D {
+	if cam.ortho_height <= 0.0f32 || !std.f32.is_finite(cam.ortho_height) || low_res_h == 0u32 {
+		return cam
+	}
+	let texel_world = cam.ortho_height.to_f64() / low_res_h.to_f64()
+	if !(texel_world > 0.0) || !std.f64.is_finite(texel_world) {
+		return cam
+	}
+
+	let (fwd_f32, right_f32, _) = cam.basis()
+	let (fx, fy, fz) = pixel_normalize_f64(fwd_f32.x.to_f64(), fwd_f32.y.to_f64(), fwd_f32.z.to_f64())
+	let rx_raw = right_f32.x.to_f64()
+	let ry_raw = right_f32.y.to_f64()
+	let rz_raw = right_f32.z.to_f64()
+	let rf_dot = rx_raw * fx + ry_raw * fy + rz_raw * fz
+	let (rx, ry, rz) = pixel_normalize_f64(rx_raw - rf_dot * fx, ry_raw - rf_dot * fy, rz_raw - rf_dot * fz)
+	// Right-handed camera basis satisfies `up = right x forward`.
+	let ux = ry * fz - rz * fy
+	let uy = rz * fx - rx * fz
+	let uz = rx * fy - ry * fx
+
+	let ox = cam.origin.x
+	let oy = cam.origin.y
+	let oz = cam.origin.z
+	let u = ox * rx + oy * ry + oz * rz
+	let v = ox * ux + oy * uy + oz * uz
+	let w = ox * fx + oy * fy + oz * fz
+
+	let u_snap = std.f64.round(u / texel_world) * texel_world
+	let v_snap = std.f64.round(v / texel_world) * texel_world
+
+	let snapped_origin = spatial.WorldPos.new(
+		rx * u_snap + ux * v_snap + fx * w,
+		ry * u_snap + uy * v_snap + fy * w,
+		rz * u_snap + uz * v_snap + fz * w,
+	)
+
+	render.Camera3D {
+		origin: snapped_origin,
+		eye: cam.eye,
+		target: cam.target,
+		up: cam.up,
+		fov_y_rad: cam.fov_y_rad,
+		z_near: cam.z_near,
+		z_far: cam.z_far,
+		ortho_height: cam.ortho_height,
+	}
+}
+
+/// Computes the largest integer scale `k >= 1` such that `low_w * k <= dst_w` and
+/// `low_h * k <= dst_h`, returning the centered letterbox rect `(x, y, scaled_w, scaled_h, k)`.
+pub fn render.pixel_art_integer_scale(
+	low_w: u32,
+	low_h: u32,
+	dst_w: u32,
+	dst_h: u32,
+) -> (u32, u32, u32, u32, u32) {
+	if low_w == 0u32 || low_h == 0u32 {
+		return (0u32, 0u32, 0u32, 0u32, 1u32)
+	}
+	let kx = dst_w / low_w
+	let ky = dst_h / low_h
+	let min_k = if kx < ky { kx } else { ky }
+	let k = if min_k >= 1u32 { min_k } else { 1u32 }
+
+	let sw64 = low_w.to_u64() * k.to_u64()
+	let sh64 = low_h.to_u64() * k.to_u64()
+	let scaled_w = if sw64 <= dst_w.to_u64() { sw64.to_u32() } else { dst_w }
+	let scaled_h = if sh64 <= dst_h.to_u64() { sh64.to_u32() } else { dst_h }
+	let x = (dst_w - scaled_w) / 2u32
+	let y = (dst_h - scaled_h) / 2u32
+	(x, y, scaled_w, scaled_h, k)
+}
+
+/// Packs the 16-byte `PixelBlitUniforms` payload `(u_scale, v_scale, u_off, v_off)` for
+/// integer-scaled nearest-neighbor blitting from `low_w x low_h` into `dst_w x dst_h`.
+pub fn render.pack_pixel_blit_uniforms(low_w: u32, low_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+	let (rx, ry, rw, rh, _) = render.pixel_art_integer_scale(low_w, low_h, dst_w, dst_h)
+	let dw = if dst_w > 0u32 { dst_w.to_f32() } else { 1.0f32 }
+	let dh = if dst_h > 0u32 { dst_h.to_f32() } else { 1.0f32 }
+	let rwf = if rw > 0u32 { rw.to_f32() } else { 1.0f32 }
+	let rhf = if rh > 0u32 { rh.to_f32() } else { 1.0f32 }
+	let u_scale = dw / rwf
+	let v_scale = dh / rhf
+	let u_off = -(rx.to_f32()) / rwf
+	let v_off = -(ry.to_f32()) / rhf
+
+	let u = std.bytes.Bytes.with_capacity(16u64)
+	pixel_push_f32_le(mut u, u_scale)
+	pixel_push_f32_le(mut u, v_scale)
+	pixel_push_f32_le(mut u, u_off)
+	pixel_push_f32_le(mut u, v_off)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+/// Persistent GPU cache for low-res pixel-art rendering and integer-scaled nearest-neighbor blitting.
+pub linear struct render.PixelArtUpscaler {
+	pub shader: gpu_api.Shader
+	pub pipe_offscreen: gpu_api.Pipeline
+	pub pipe_surface: gpu_api.Pipeline
+	pub surface_format: gpu_api.TextureFormat
+	pub u_blit_buf: gpu_api.Buffer
+	pub low_tex: Vec<gpu_api.Texture>
+	pub low_w: u32
+	pub low_h: u32
+	pub low_tex_allocations: u64
+}
+
+/// Compiles `SHADER_PIXEL_BLIT_WGSL`, creates offscreen and swapchain blit pipelines, and
+/// allocates the 16-byte uniform buffer.
+pub fn render.PixelArtUpscaler.init() -> render.PixelArtUpscaler needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let caps = gpu_api.Gpu.capabilities()
+	let sc_fmt = caps.swapchain_format
+
+	let shader = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_PIXEL_BLIT_WGSL)?
+	errdefer gpu_api.Gpu.destroy_shader(move shader)
+
+	let pipe_offscreen = gpu_api.Gpu.create_render_pipeline_ex(
+		shader,
+		"vs_pixel_blit",
+		"fs_pixel_blit",
+		gpu_api.RenderPipelineDescEx { color_format: .Rgba8Unorm, blend_mode: .Opaque },
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_offscreen)
+
+	let pipe_surface = gpu_api.Gpu.create_render_pipeline_ex(
+		shader,
+		"vs_pixel_blit",
+		"fs_pixel_blit",
+		gpu_api.RenderPipelineDescEx { color_format: sc_fmt, blend_mode: .Opaque },
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_surface)
+
+	let u_blit_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 16u64,
+		usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	})?
+
+	render.PixelArtUpscaler {
+		shader: move shader,
+		pipe_offscreen: move pipe_offscreen,
+		pipe_surface: move pipe_surface,
+		surface_format: sc_fmt,
+		u_blit_buf: move u_blit_buf,
+		low_tex: Vec.new_linear<gpu_api.Texture>(),
+		low_w: 0u32,
+		low_h: 0u32,
+		low_tex_allocations: 0u64,
+	}
+}
+
+/// Destroys all GPU resources owned by `u`.
+pub fn render.PixelArtUpscaler.destroy(move u: render.PixelArtUpscaler) needs { gpu_api.Gpu } {
+	let render.PixelArtUpscaler {
+		shader,
+		pipe_offscreen,
+		pipe_surface,
+		u_blit_buf,
+		low_tex,
+		..
+	} = u
+	low_tex.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	gpu_api.Gpu.destroy_buffer(move u_blit_buf)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_surface)
+	gpu_api.Gpu.destroy_render_pipeline(move pipe_offscreen)
+	gpu_api.Gpu.destroy_shader(move shader)
+}
+
+priv fn pixel_ensure_low_texture(
+	mut upscaler: render.PixelArtUpscaler,
+	low_w: u32,
+	low_h: u32,
+) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !upscaler.low_tex.is_empty_linear() && upscaler.low_w == low_w && upscaler.low_h == low_h {
+		return ()
+	}
+	let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: low_w,
+		height: low_h,
+		format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+	})?
+	let old = std.mem.replace(mut upscaler.low_tex, Vec.new_linear<gpu_api.Texture>())
+	old.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	upscaler.low_tex.push_linear(move tex)
+	upscaler.low_w = low_w
+	upscaler.low_h = low_h
+	upscaler.low_tex_allocations += 1u64
+}
+
+priv fn pixel_submit_blit_pass(
+	pipe: gpu_api.Pipeline,
+	u_blit_buf: gpu_api.Buffer,
+	src_tex: gpu_api.Texture,
+	dst_target: gpu_api.TargetRef,
+) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bgb = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u_blit_buf, 0u64, 16u64)
+	gpu_api.Gpu.bind_texture(mut bgb, 1u32, src_tex)
+	gpu_api.Gpu.bind_sampler_mode(mut bgb, 2u32, .NearestClamp)
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)
+	defer gpu_api.Gpu.destroy_bind_group(move bg)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color: dst_target,
+			clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass, pipe)
+	gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg)
+	gpu_api.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)
+	let enc_done = gpu_api.Gpu.end_render(move pass)
+	let cmd = gpu_api.Gpu.finish(move enc_done)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}
+
+/// Renders `scene` at low resolution `low_w x low_h` with `f64` orthographic pixel-grid camera
+/// snapping, then blits the result into `dst_target` (`dst_w x dst_h`) using `.NearestClamp`
+/// integer scaling with centered black letterboxing.
+pub fn render.render_pbr_pixel_art_to_target(
+	mut pbr_cache: render.GpuCache,
+	mut upscaler: render.PixelArtUpscaler,
+	scene: render.PbrScene,
+	low_w: u32,
+	low_h: u32,
+	dst_target: gpu_api.TargetRef,
+	dst_format: gpu_api.TextureFormat,
+	dst_w: u32,
+	dst_h: u32,
+) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if low_w == 0u32 || low_h == 0u32 || dst_w == 0u32 || dst_h == 0u32 {
+		fail gpu_api.Error.BadState
+	}
+
+	let snapped_scene = scene
+	snapped_scene.camera = render.snap_camera_3d_pixel_grid(scene.camera, low_h)
+
+	pixel_ensure_low_texture(mut upscaler, low_w, low_h)?
+	render.render_pbr_to_target(
+		mut pbr_cache,
+		snapped_scene,
+		upscaler.low_tex[0].target(),
+		.Rgba8Unorm,
+		low_w,
+		low_h,
+	)?
+
+	let u_bytes = render.pack_pixel_blit_uniforms(low_w, low_h, dst_w, dst_h)
+	gpu_api.Gpu.write_buffer(mut upscaler.u_blit_buf, 0u64, u_bytes.view_of())
+
+	if dst_format == .Rgba8Unorm {
+		pixel_submit_blit_pass(upscaler.pipe_offscreen, upscaler.u_blit_buf, upscaler.low_tex[0], dst_target)?
+	} else if dst_format == upscaler.surface_format {
+		pixel_submit_blit_pass(upscaler.pipe_surface, upscaler.u_blit_buf, upscaler.low_tex[0], dst_target)?
+	} else {
+		let custom_pipe = gpu_api.Gpu.create_render_pipeline_ex(
+			upscaler.shader,
+			"vs_pixel_blit",
+			"fs_pixel_blit",
+			gpu_api.RenderPipelineDescEx { color_format: dst_format, blend_mode: .Opaque },
+		)?
+		defer gpu_api.Gpu.destroy_render_pipeline(move custom_pipe)
+		pixel_submit_blit_pass(custom_pipe, upscaler.u_blit_buf, upscaler.low_tex[0], dst_target)?
+	}
+}
