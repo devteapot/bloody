@@ -97,13 +97,18 @@ priv fn pixel_shift_pair_with_off(target_a: f32, off_a: f32, delta: f64) -> (f32
 	}
 }
 
-priv fn snap_camera_3d_pixel_grid_with_off(
-	cam: render.Camera3D,
-	off: spatial.Vec3,
-	texel_world: f64,
-	allow_early_exit: bool,
-) -> (render.Camera3D, bool) {
-	let (right_f32, _, fwd_f32) = spatial.camera_basis_rh(off, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), cam.up)
+@derive(Copy)
+priv struct PixelBasis64 {
+	rx: f64
+	ry: f64
+	rz: f64
+	ux: f64
+	uy: f64
+	uz: f64
+}
+
+priv fn pixel_basis_f64(off: spatial.Vec3, up: spatial.Vec3) -> PixelBasis64 {
+	let (right_f32, _, fwd_f32) = spatial.camera_basis_rh(off, spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), up)
 	let (fx, fy, fz) = pixel_normalize_f64(fwd_f32.x.to_f64(), fwd_f32.y.to_f64(), fwd_f32.z.to_f64())
 	let rx_raw = right_f32.x.to_f64()
 	let ry_raw = right_f32.y.to_f64()
@@ -114,40 +119,37 @@ priv fn snap_camera_3d_pixel_grid_with_off(
 	let ux = ry * fz - rz * fy
 	let uy = rz * fx - rx * fz
 	let uz = rx * fy - ry * fx
+	PixelBasis64 { rx: rx, ry: ry, rz: rz, ux: ux, uy: uy, uz: uz }
+}
 
+priv fn pixel_grid_residual(cam: render.Camera3D, b: PixelBasis64, texel_world: f64) -> (f64, f64, f64) {
 	let wx = cam.origin.x + cam.target.x.to_f64()
 	let wy = cam.origin.y + cam.target.y.to_f64()
 	let wz = cam.origin.z + cam.target.z.to_f64()
-	let u = wx * rx + wy * ry + wz * rz
-	let v = wx * ux + wy * uy + wz * uz
-
+	let u = wx * b.rx + wy * b.ry + wz * b.rz
+	let v = wx * b.ux + wy * b.uy + wz * b.uz
 	let du = std.f64.round(u / texel_world) * texel_world - u
 	let dv = std.f64.round(v / texel_world) * texel_world - v
+	(du, dv, du * du + dv * dv)
+}
 
-	if allow_early_exit {
-		// If the camera already sits within the f32 representation floor of the snapped grid
-		// (1 ULP per axis projected onto right/up), return it unchanged to avoid discrete f32 2-cycles.
-		let hx = std.f64.max(pixel_ulp_f32(cam.eye.x.to_f64()), pixel_ulp_f32(cam.target.x.to_f64()))
-		let hy = std.f64.max(pixel_ulp_f32(cam.eye.y.to_f64()), pixel_ulp_f32(cam.target.y.to_f64()))
-		let hz = std.f64.max(pixel_ulp_f32(cam.eye.z.to_f64()), pixel_ulp_f32(cam.target.z.to_f64()))
-		let cap = texel_world * 0.25
-		let eps_u = std.f64.min(cap, std.f64.abs(rx) * hx + std.f64.abs(ry) * hy + std.f64.abs(rz) * hz + 1.0e-9)
-		let eps_v = std.f64.min(cap, std.f64.abs(ux) * hx + std.f64.abs(uy) * hy + std.f64.abs(uz) * hz + 1.0e-9)
-		if std.f64.abs(du) <= eps_u && std.f64.abs(dv) <= eps_v {
-			return (cam, false)
-		}
-	}
-
-	let dx = rx * du + ux * dv
-	let dy = ry * du + uy * dv
-	let dz = rz * du + uz * dv
+priv fn snap_camera_3d_pixel_step(
+	cam: render.Camera3D,
+	off: spatial.Vec3,
+	b: PixelBasis64,
+	texel_world: f64,
+) -> (render.Camera3D, bool, f64, f64) {
+	let (du, dv, e0) = pixel_grid_residual(cam, b, texel_world)
+	let dx = b.rx * du + b.ux * dv
+	let dy = b.ry * du + b.uy * dv
+	let dz = b.rz * du + b.uz * dv
 
 	let (ex, tx) = pixel_shift_pair_with_off(cam.target.x, off.x, dx)
 	let (ey, ty) = pixel_shift_pair_with_off(cam.target.y, off.y, dy)
 	let (ez, tz) = pixel_shift_pair_with_off(cam.target.z, off.z, dz)
 	let off_changed = (ex - tx) != off.x || (ey - ty) != off.y || (ez - tz) != off.z
 
-	let next = render.Camera3D {
+	let cand = render.Camera3D {
 		origin: cam.origin,
 		eye: spatial.Vec3.new(ex, ey, ez),
 		target: spatial.Vec3.new(tx, ty, tz),
@@ -157,18 +159,39 @@ priv fn snap_camera_3d_pixel_grid_with_off(
 		z_far: cam.z_far,
 		ortho_height: cam.ortho_height,
 	}
-	(next, off_changed)
+	let (_, _, e1) = pixel_grid_residual(cand, b, texel_world)
+	(cand, off_changed, e0, e1)
+}
+
+priv fn pixel_polish_strict(
+	start: render.Camera3D,
+	off: spatial.Vec3,
+	b: PixelBasis64,
+	texel_world: f64,
+) -> (render.Camera3D, bool) {
+	let cur = start
+	for _ in 0u32..16u32 {
+		let (cand, off_changed, e0, e1) = snap_camera_3d_pixel_step(cur, off, b, texel_world)
+		if off_changed {
+			return (cur, true)
+		}
+		if !(e1 < e0 * 0.25) || cand == cur {
+			return (cur, false)
+		}
+		cur = cand
+	}
+	(cur, false)
 }
 
 /// Snaps an orthographic `Camera3D` in `f64` world space onto the low-res pixel grid along the
 /// camera's `right` and `up` axes while preserving `cam.origin` and the `forward` component.
 ///
-/// Computing the correction from `cam.origin + cam.target` and shifting `eye` and `target` while
-/// preserving their `f32` difference keeps rotated large-origin cameras idempotent. If any axis
-/// crosses a power-of-two exponent boundary upward and cannot preserve the original `f32` offset,
-/// all three offset axes are quantized once to the reachable ULP and the snap is recomputed directly
-/// from the original camera so total displacement stays within `sqrt(2)/2 * texel_world` and
-/// repeated snaps stay idempotent.
+/// Computing the correction from `cam.origin + cam.target`, shifting `eye` and `target` while
+/// preserving their `f32` difference, and requiring strict residual descent (`e1 < 0.25 * e0`)
+/// eliminates discrete `f32`/`f64` 2-cycles without skipping representable grid snaps. If any axis
+/// crosses a power-of-two exponent boundary upward and alters the `f32` offset, all three offset
+/// axes are quantized once to the reachable ULP and snapped directly from the original camera so
+/// total displacement stays within `sqrt(2)/2 * texel_world` and repeated snaps stay idempotent.
 /// Perspective cameras (`ortho_height <= 0.0`) and `low_res_h == 0` return `cam` unchanged.
 pub fn render.snap_camera_3d_pixel_grid(cam: render.Camera3D, low_res_h: u32) -> render.Camera3D {
 	if cam.ortho_height <= 0.0f32 || !std.f32.is_finite(cam.ortho_height) || low_res_h == 0u32 {
@@ -180,18 +203,26 @@ pub fn render.snap_camera_3d_pixel_grid(cam: render.Camera3D, low_res_h: u32) ->
 	}
 
 	let off0 = cam.eye.sub(cam.target)
-	let (snapped, off_changed) = snap_camera_3d_pixel_grid_with_off(cam, off0, texel_world, true)
-	if !off_changed {
-		return snapped
+	let b0 = pixel_basis_f64(off0, cam.up)
+	let (cand0, off_changed0, e0, e1) = snap_camera_3d_pixel_step(cam, off0, b0, texel_world)
+	if !off_changed0 {
+		if !(e1 < e0 * 0.25) || cand0 == cam {
+			return cam
+		}
+		let (polished, hit_off) = pixel_polish_strict(cand0, off0, b0, texel_world)
+		if !hit_off {
+			return polished
+		}
 	}
 
-	let pad = texel_world * 0.75
 	let off_q = spatial.Vec3.new(
-		pixel_quantize_off_axis(cam.eye.x, cam.target.x, off0.x, pad),
-		pixel_quantize_off_axis(cam.eye.y, cam.target.y, off0.y, pad),
-		pixel_quantize_off_axis(cam.eye.z, cam.target.z, off0.z, pad),
+		pixel_quantize_off_axis(cam.eye.x, cam.target.x, off0.x, texel_world),
+		pixel_quantize_off_axis(cam.eye.y, cam.target.y, off0.y, texel_world),
+		pixel_quantize_off_axis(cam.eye.z, cam.target.z, off0.z, texel_world),
 	)
-	let (stable, _) = snap_camera_3d_pixel_grid_with_off(cam, off_q, texel_world, false)
+	let b_q = pixel_basis_f64(off_q, cam.up)
+	let (cand_q, _, _, _) = snap_camera_3d_pixel_step(cam, off_q, b_q, texel_world)
+	let (stable, _) = pixel_polish_strict(cand_q, off_q, b_q, texel_world)
 	stable
 }
 
