@@ -136,6 +136,7 @@ static BpnDynSlot *get_slot(uint64_t handle) {
 
 uint64_t bpn_dyn_load(const uint8_t *path_ptr, uint64_t path_len) {
     if (!path_ptr || path_len == 0u || path_len >= 1024u) return 0u;
+    if (memchr(path_ptr, 0, (size_t)path_len)) return 0u;
     char path[1024];
     memcpy(path, path_ptr, (size_t)path_len);
     path[path_len] = '\0';
@@ -226,7 +227,7 @@ void bpn_dyn_step(uint64_t handle, uint32_t stage, uint64_t tick, float dt) {
 
 uint32_t bpn_dyn_event(uint64_t handle, const uint8_t *json_ptr, uint64_t json_len) {
     BpnDynSlot *s = get_slot(handle);
-    if (!s || !s->fn_event || !json_ptr) return 0u;
+    if (!s || !s->fn_event || !json_ptr || json_len > UINT32_MAX) return 0u;
     if (s->fn_init && s->init_state != 1) return 0u;
     uint32_t ok = s->fn_event(s->user_ctx, (const char *)json_ptr, (uint32_t)json_len);
     if (ok) s->event_count += 1u;
@@ -246,19 +247,17 @@ uint64_t bpn_dyn_event_count(uint64_t handle) {
 void bpn_dyn_unload(uint64_t handle) {
     BpnDynSlot *s = get_slot(handle);
     if (!s) return;
-    if (s->fn_shutdown && s->init_state == 1) {
-        s->fn_shutdown(s->user_ctx);
-        s->user_ctx = NULL;
-    }
-    s->init_state = 0;
-    free(s->meta_buf);
-    s->meta_buf = NULL;
-    s->meta_len = 0;
-    if (s->lib) {
-        bpn_os_close(s->lib);
-        s->lib = NULL;
-    }
+    BpnDynSlot dead = *s;
+    uint32_t next_gen = s->generation + 1u;
+    if (next_gen == 0u) next_gen = 1u;
+    memset(s, 0, sizeof(BpnDynSlot));
     s->active = 0;
-    s->generation += 1u;
-    if (s->generation == 0u) s->generation = 1u;
+    s->generation = next_gen;
+    if (dead.fn_shutdown && dead.init_state == 1) {
+        dead.fn_shutdown(dead.user_ctx);
+    }
+    free(dead.meta_buf);
+    if (dead.lib) {
+        bpn_os_close(dead.lib);
+    }
 }
