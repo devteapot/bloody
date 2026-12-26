@@ -1052,30 +1052,6 @@ const UNIFORM_SPECS = {
     ],
   },
 
-  "pkg/render/render.blood::FrameUniforms": {
-    packers: [
-      {
-        label: "FrameUniforms (pack_3d_frame_uniforms)",
-        file: "pkg/render/render.blood",
-        fnName: "pack_3d_frame_uniforms",
-        bufVar: "ubytes",
-        fieldExpectations: {
-          view_proj: /^vp$/,
-          light_dir_amb: [/^rw\.light_dir\.x$/, /^rw\.light_dir\.y$/, /^rw\.light_dir\.z$/, /^rw\.ambient$/],
-          camera_eye_fog: [/^rw\.camera_3d\.eye\.x$/, /^rw\.camera_3d\.eye\.y$/, /^rw\.camera_3d\.eye\.z$/, /^1\.0f32$/],
-          fog_color: [/^rw\.clear_color\.r$/, /^rw\.clear_color\.g$/, /^rw\.clear_color\.b$/, /^1\.0f32$/],
-          cam_ortho_dir: [/^ortho_dir\.x$/, /^ortho_dir\.y$/, /^ortho_dir\.z$/, /^is_ortho$/],
-        },
-      },
-    ],
-    bufferChecks: [
-      { file: "pkg/render/render.blood", fnName: "render.render_3d_offscreen", varName: "ubuf", kind: "create" },
-      { file: "pkg/render/render.blood", fnName: "render.render_3d_offscreen", varName: "ubuf", kind: "bind" },
-      { file: "pkg/render/pbr_cache.blood", varName: "u_3d_buf", kind: "create" },
-      { file: "pkg/render/pbr_cache.blood", varName: "u_3d_buf", kind: "bind" },
-    ],
-  },
-
   "pkg/render_sky/sky_composite.blood::SkyUniforms": {
     packers: [
       {
