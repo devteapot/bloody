@@ -1,0 +1,746 @@
+namespace render
+
+/// Generational handle to a GPU-resident static mesh uploaded via `render.GpuCache.upload_mesh`.
+@derive(Copy, bloody_core.CanonicalEq, std.Hash, std.Show, std.Json)
+pub struct render.MeshHandle {
+	pub id: u32 = 0u32
+	pub gen: u32 = 0u32
+}
+
+/// Sentinel invalid mesh handle (`gen == 0`).
+pub const render.MESH_HANDLE_INVALID: render.MeshHandle = render.MeshHandle { id: 0u32, gen: 0u32 }
+
+pub fn render.MeshHandle.is_valid(h: render.MeshHandle) -> bool {
+	h.gen != 0u32
+}
+
+/// Measured resource and culling statistics reported by `render.GpuCache.stats`.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct render.GpuCacheStats {
+	pub mesh_uploads: u64 = 0u64
+	pub mesh_rehashes: u64 = 0u64
+	pub buffer_allocations: u64 = 0u64
+	pub buffer_reuses: u64 = 0u64
+	pub mesh_evictions: u64 = 0u64
+	pub instances_culled: u64 = 0u64
+	pub lights_dropped: u32 = 0u32
+}
+
+/// Dense GPU buffer store backed by a generational handle table with cached local bounds and revisions.
+pub linear struct render.MeshRegistry {
+	pub gens: Vec<u32>
+	pub alive: Vec<bool>
+	pub revisions: Vec<u64>
+	pub bounds: Vec<spatial.Aabb3D>
+	pub bounding_radii: Vec<f32>
+	pub buf_idx: Vec<u64>
+	pub free_ids: Vec<u32>
+	pub vbufs: Vec<gpu_api.Buffer>
+	pub ibufs: Vec<gpu_api.Buffer>
+	pub vb_caps: Vec<u64>
+	pub ib_caps: Vec<u64>
+	pub vb_sizes: Vec<u64>
+	pub ib_sizes: Vec<u64>
+	pub idx_counts: Vec<u32>
+	pub buf_owners: Vec<u32>
+}
+
+pub fn render.MeshRegistry.new() -> render.MeshRegistry {
+	render.MeshRegistry {
+		gens: [],
+		alive: [],
+		revisions: [],
+		bounds: [],
+		bounding_radii: [],
+		buf_idx: [],
+		free_ids: [],
+		vbufs: Vec.new_linear<gpu_api.Buffer>(),
+		ibufs: Vec.new_linear<gpu_api.Buffer>(),
+		vb_caps: [],
+		ib_caps: [],
+		vb_sizes: [],
+		ib_sizes: [],
+		idx_counts: [],
+		buf_owners: [],
+	}
+}
+
+pub fn render.MeshRegistry.destroy(move reg: render.MeshRegistry) needs { gpu_api.Gpu } {
+	let render.MeshRegistry { vbufs, ibufs, .. } = reg
+	ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	vbufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+}
+
+pub fn render.MeshRegistry.live_count(reg: render.MeshRegistry) -> u64 {
+	reg.vbufs.len_linear()
+}
+
+pub fn render.MeshRegistry.resolve_slot(reg: render.MeshRegistry, handle: render.MeshHandle) -> Option<u64> {
+	if !handle.is_valid() {
+		return .None
+	}
+	let idx = handle.id.to_u64()
+	if idx >= reg.gens.len() || !reg.alive[idx] || reg.gens[idx] != handle.gen {
+		return .None
+	}
+	.Some(reg.buf_idx[idx])
+}
+
+pub fn render.MeshRegistry.bounds_of(reg: render.MeshRegistry, handle: render.MeshHandle) -> Option<spatial.Aabb3D> {
+	if !handle.is_valid() {
+		return .None
+	}
+	let idx = handle.id.to_u64()
+	if idx >= reg.gens.len() || !reg.alive[idx] || reg.gens[idx] != handle.gen {
+		return .None
+	}
+	.Some(reg.bounds[idx])
+}
+
+pub fn render.MeshRegistry.bounding_radius_of(reg: render.MeshRegistry, handle: render.MeshHandle) -> Option<f32> {
+	if !handle.is_valid() {
+		return .None
+	}
+	let idx = handle.id.to_u64()
+	if idx >= reg.gens.len() || !reg.alive[idx] || reg.gens[idx] != handle.gen {
+		return .None
+	}
+	.Some(reg.bounding_radii[idx])
+}
+
+pub fn render.MeshRegistry.revision_of(reg: render.MeshRegistry, handle: render.MeshHandle) -> u64 {
+	if !handle.is_valid() {
+		return 0u64
+	}
+	let idx = handle.id.to_u64()
+	if idx >= reg.gens.len() || !reg.alive[idx] || reg.gens[idx] != handle.gen {
+		return 0u64
+	}
+	reg.revisions[idx]
+}
+
+@overflow(wrap)
+priv fn mesh_next_gen(cur: u32) -> u32 {
+	let next = cur + 1u32
+	if next == 0u32 { 1u32 } else { next }
+}
+
+priv fn mesh_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Computes local-space `spatial.Aabb3D` and origin-centered bounding radius in a single vertex pass.
+pub fn render.compute_mesh_bounds(mesh: assets.MeshData) -> (spatial.Aabb3D, f32) {
+	if mesh.vertices.is_empty() {
+		let zero = spatial.Aabb3D { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 0.0, max_y: 0.0, max_z: 0.0 }
+		return (zero, 0.0f32)
+	}
+	let has_any = false
+	let min_x: f64 = 0.0
+	let min_y: f64 = 0.0
+	let min_z: f64 = 0.0
+	let max_x: f64 = 0.0
+	let max_y: f64 = 0.0
+	let max_z: f64 = 0.0
+	let max_r2: f32 = 0.0f32
+	for i in 0..mesh.vertices.len() {
+		let v = mesh.vertices[i]
+		if !std.f32.is_finite(v.px) || !std.f32.is_finite(v.py) || !std.f32.is_finite(v.pz) {
+			continue
+		}
+		let x = v.px.to_f64()
+		let y = v.py.to_f64()
+		let z = v.pz.to_f64()
+		if !has_any {
+			min_x = x; max_x = x
+			min_y = y; max_y = y
+			min_z = z; max_z = z
+			has_any = true
+		} else {
+			if x < min_x { min_x = x }
+			if x > max_x { max_x = x }
+			if y < min_y { min_y = y }
+			if y > max_y { max_y = y }
+			if z < min_z { min_z = z }
+			if z > max_z { max_z = z }
+		}
+		let r2 = v.px * v.px + v.py * v.py + v.pz * v.pz
+		if std.f32.is_finite(r2) && r2 > max_r2 {
+			max_r2 = r2
+		}
+	}
+	let aabb = spatial.Aabb3D {
+		min_x: min_x,
+		min_y: min_y,
+		min_z: min_z,
+		max_x: max_x,
+		max_y: max_y,
+		max_z: max_z,
+	}
+	let rad = if max_r2 > 0.0f32 { std.f32.sqrt(max_r2) } else { 1.7320508f32 }
+	(aabb, rad)
+}
+
+/// Packs static `assets.MeshData` into little-endian vertex (32-byte stride) and u32 index byte buffers.
+pub fn render.pack_static_mesh_bytes(mesh: assets.MeshData) -> (Vec<u8>, Vec<u8>) {
+	let vb = std.bytes.Bytes.with_capacity(mesh.vertices.len() * 32u64)
+	for i in 0..mesh.vertices.len() {
+		let v = mesh.vertices[i]
+		mesh_push_f32_le(mut vb, v.px); mesh_push_f32_le(mut vb, v.py); mesh_push_f32_le(mut vb, v.pz)
+		mesh_push_f32_le(mut vb, v.nx); mesh_push_f32_le(mut vb, v.ny); mesh_push_f32_le(mut vb, v.nz)
+		mesh_push_f32_le(mut vb, v.u); mesh_push_f32_le(mut vb, v.v)
+	}
+	let ib = std.bytes.Bytes.with_capacity(mesh.indices.len() * 4u64)
+	for i in 0..mesh.indices.len() {
+		ib.push_u32_le(mesh.indices[i])
+	}
+	(std.bytes.Bytes.into_vec(move vb), std.bytes.Bytes.into_vec(move ib))
+}
+
+/// Uploads `mesh` into `cache`, computing local bounds once and returning a generational `render.MeshHandle`.
+pub fn render.GpuCache.upload_mesh(
+	mut cache: render.GpuCache,
+	mesh: assets.MeshData,
+) -> render.MeshHandle needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+		fail gpu_api.Error.BadState
+	}
+	let (aabb, radius) = render.compute_mesh_bounds(mesh)
+	let (vbytes, ibytes) = render.pack_static_mesh_bytes(mesh)
+	let vb_len = vbytes.len()
+	let ib_len = ibytes.len()
+	let idx_count = mesh.indices.len().to_u32()
+
+	let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: vb_len,
+		usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+	})?
+	errdefer gpu_api.Gpu.destroy_buffer(move vb)
+	gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
+
+	let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: ib_len,
+		usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST,
+	})?
+	gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
+
+	let b = cache.owned_meshes.vbufs.len_linear()
+	cache.owned_meshes.vbufs.push_linear(move vb)
+	cache.owned_meshes.ibufs.push_linear(move ib)
+	cache.owned_meshes.vb_caps.push(vb_len)
+	cache.owned_meshes.ib_caps.push(ib_len)
+	cache.owned_meshes.vb_sizes.push(vb_len)
+	cache.owned_meshes.ib_sizes.push(ib_len)
+	cache.owned_meshes.idx_counts.push(idx_count)
+
+	let id: u32 = match cache.owned_meshes.free_ids.try_pop() {
+		.Some(reused_id) => {
+			let idx = reused_id.to_u64()
+			cache.owned_meshes.alive[idx] = true
+			cache.owned_meshes.revisions[idx] = 1u64
+			cache.owned_meshes.bounds[idx] = aabb
+			cache.owned_meshes.bounding_radii[idx] = radius
+			cache.owned_meshes.buf_idx[idx] = b
+			reused_id
+		}
+		.None => {
+			let new_id = cache.owned_meshes.gens.len().to_u32()
+			cache.owned_meshes.gens.push(1u32)
+			cache.owned_meshes.alive.push(true)
+			cache.owned_meshes.revisions.push(1u64)
+			cache.owned_meshes.bounds.push(aabb)
+			cache.owned_meshes.bounding_radii.push(radius)
+			cache.owned_meshes.buf_idx.push(b)
+			new_id
+		}
+	}
+	cache.owned_meshes.buf_owners.push(id)
+	cache.buffer_allocations += 2u64
+	cache.mesh_uploads += 1u64
+	render.MeshHandle { id: id, gen: cache.owned_meshes.gens[id.to_u64()] }
+}
+
+/// Replaces geometry for an existing `handle`, reusing existing GPU VB/IB capacity via `write_buffer`
+/// whenever the new data fits. Returns `false` if `handle` is stale/invalid or `mesh` is empty.
+pub fn render.GpuCache.update_mesh(
+	mut cache: render.GpuCache,
+	handle: render.MeshHandle,
+	mesh: assets.MeshData,
+) -> bool needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let .Some(b) = cache.owned_meshes.resolve_slot(handle) else {
+		return false
+	}
+	if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+		return false
+	}
+	let (aabb, radius) = render.compute_mesh_bounds(mesh)
+	let (vbytes, ibytes) = render.pack_static_mesh_bytes(mesh)
+	let vb_len = vbytes.len()
+	let ib_len = ibytes.len()
+	let idx_count = mesh.indices.len().to_u32()
+
+	if vb_len <= cache.owned_meshes.vb_caps[b] {
+		gpu_api.Gpu.write_buffer(mut cache.owned_meshes.vbufs[b], 0u64, vbytes.view_of())
+		cache.owned_meshes.vb_sizes[b] = vb_len
+		cache.buffer_reuses += 1u64
+	} else {
+		let vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+			size: vb_len,
+			usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
+		})?
+		gpu_api.Gpu.write_buffer(mut vb, 0u64, vbytes.view_of())
+		cache.owned_meshes.vbufs.push_linear(move vb)
+		let last_v = cache.owned_meshes.vbufs.len_linear() - 1u64
+		cache.owned_meshes.vbufs.swap(b, last_v)
+		if cache.owned_meshes.vbufs.try_pop() is .Some(old_vb) {
+			gpu_api.Gpu.destroy_buffer(move old_vb)
+		}
+		cache.owned_meshes.vb_caps[b] = vb_len
+		cache.owned_meshes.vb_sizes[b] = vb_len
+		cache.buffer_allocations += 1u64
+	}
+
+	if ib_len <= cache.owned_meshes.ib_caps[b] {
+		gpu_api.Gpu.write_buffer(mut cache.owned_meshes.ibufs[b], 0u64, ibytes.view_of())
+		cache.owned_meshes.ib_sizes[b] = ib_len
+		cache.buffer_reuses += 1u64
+	} else {
+		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+			size: ib_len,
+			usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST,
+		})?
+		gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
+		cache.owned_meshes.ibufs.push_linear(move ib)
+		let last_i = cache.owned_meshes.ibufs.len_linear() - 1u64
+		cache.owned_meshes.ibufs.swap(b, last_i)
+		if cache.owned_meshes.ibufs.try_pop() is .Some(old_ib) {
+			gpu_api.Gpu.destroy_buffer(move old_ib)
+		}
+		cache.owned_meshes.ib_caps[b] = ib_len
+		cache.owned_meshes.ib_sizes[b] = ib_len
+		cache.buffer_allocations += 1u64
+	}
+
+	let idx = handle.id.to_u64()
+	cache.owned_meshes.idx_counts[b] = idx_count
+	cache.owned_meshes.bounds[idx] = aabb
+	cache.owned_meshes.bounding_radii[idx] = radius
+	cache.owned_meshes.revisions[idx] = cache.owned_meshes.revisions[idx] + 1u64
+	cache.mesh_uploads += 1u64
+	true
+}
+
+/// Destroys GPU buffers for `handle`, bumps its slot generation, and recycles the slot ID.
+pub fn render.GpuCache.evict_mesh(
+	mut cache: render.GpuCache,
+	handle: render.MeshHandle,
+) -> bool needs { gpu_api.Gpu } {
+	let .Some(b) = cache.owned_meshes.resolve_slot(handle) else {
+		return false
+	}
+	let last = cache.owned_meshes.vbufs.len_linear() - 1u64
+	if b != last {
+		cache.owned_meshes.vbufs.swap(b, last)
+		cache.owned_meshes.ibufs.swap(b, last)
+		cache.owned_meshes.vb_caps[b] = cache.owned_meshes.vb_caps[last]
+		cache.owned_meshes.ib_caps[b] = cache.owned_meshes.ib_caps[last]
+		cache.owned_meshes.vb_sizes[b] = cache.owned_meshes.vb_sizes[last]
+		cache.owned_meshes.ib_sizes[b] = cache.owned_meshes.ib_sizes[last]
+		cache.owned_meshes.idx_counts[b] = cache.owned_meshes.idx_counts[last]
+		let moved_owner = cache.owned_meshes.buf_owners[last]
+		cache.owned_meshes.buf_owners[b] = moved_owner
+		cache.owned_meshes.buf_idx[moved_owner.to_u64()] = b
+	}
+	let _ = cache.owned_meshes.vb_caps.try_pop()
+	let _ = cache.owned_meshes.ib_caps.try_pop()
+	let _ = cache.owned_meshes.vb_sizes.try_pop()
+	let _ = cache.owned_meshes.ib_sizes.try_pop()
+	let _ = cache.owned_meshes.idx_counts.try_pop()
+	let _ = cache.owned_meshes.buf_owners.try_pop()
+	if cache.owned_meshes.vbufs.try_pop() is .Some(old_vb) {
+		gpu_api.Gpu.destroy_buffer(move old_vb)
+	}
+	if cache.owned_meshes.ibufs.try_pop() is .Some(old_ib) {
+		gpu_api.Gpu.destroy_buffer(move old_ib)
+	}
+
+	let idx = handle.id.to_u64()
+	cache.owned_meshes.alive[idx] = false
+	cache.owned_meshes.revisions[idx] = 0u64
+	cache.owned_meshes.gens[idx] = mesh_next_gen(cache.owned_meshes.gens[idx])
+	cache.owned_meshes.free_ids.push(handle.id)
+	cache.mesh_evictions += 1u64
+	true
+}
+
+pub fn render.GpuCache.mesh_bounds(cache: render.GpuCache, handle: render.MeshHandle) -> Option<spatial.Aabb3D> {
+	cache.owned_meshes.bounds_of(handle)
+}
+
+pub fn render.GpuCache.mesh_revision(cache: render.GpuCache, handle: render.MeshHandle) -> u64 {
+	cache.owned_meshes.revision_of(handle)
+}
+
+pub fn render.GpuCache.stats(cache: render.GpuCache) -> render.GpuCacheStats {
+	render.GpuCacheStats {
+		mesh_uploads: cache.mesh_uploads,
+		mesh_rehashes: cache.mesh_rehashes,
+		buffer_allocations: cache.buffer_allocations,
+		buffer_reuses: cache.buffer_reuses,
+		mesh_evictions: cache.mesh_evictions,
+		instances_culled: cache.last_instances_culled,
+		lights_dropped: cache.last_dropped_lights,
+	}
+}
+
+/// Releases transient bind groups and custom pipelines retained for the last encoded frame.
+pub fn render.GpuCache.release_frame_resources(mut cache: render.GpuCache) needs { gpu_api.Gpu } {
+	let old_bgs = std.mem.replace(mut cache.frame_bgs, Vec.new_linear<gpu_api.BindGroup>())
+	old_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	let old_pipes = std.mem.replace(mut cache.frame_pipes, Vec.new_linear<gpu_api.Pipeline>())
+	old_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+}
+
+/// Byte size of `GpuClusterMeta` in `SHADER_PBR_WGSL` (mat4 + vec4 + vec4<u32> = 96 bytes).
+pub const render.GPU_PBR_CLUSTER_META_STRIDE: u64 = 96u64
+
+priv fn mesh_grow_storage(mut buf: gpu_api.Buffer, capacity: u64, needed: u64) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let size = if capacity == 0u64 { 64u64 } else { capacity }
+	while size < needed { size *= 2u64 }
+	let next = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: size,
+		usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST,
+	})?
+	let old = std.mem.replace(mut buf, move next)
+	gpu_api.Gpu.destroy_buffer(move old)
+	size
+}
+
+priv fn pbr_count_valid_lights(scene: render.PbrScene) -> u64 {
+	let origin = scene.camera.origin
+	let n: u64 = 0u64
+	for i in 0..scene.lights.len() {
+		let pl = scene.lights[i]
+		let pos = pl.resolved_pos(origin)
+		if std.f32.is_finite(pos.x) && std.f32.is_finite(pos.y) && std.f32.is_finite(pos.z)
+			&& std.f32.is_finite(pl.color.r) && std.f32.is_finite(pl.color.g) && std.f32.is_finite(pl.color.b)
+			&& std.f32.is_finite(pl.intensity) && std.f32.is_finite(pl.radius)
+			&& pl.intensity > 0.0f32 && pl.radius > 0.0f32
+			&& pl.color.r >= 0.0f32 && pl.color.g >= 0.0f32 && pl.color.b >= 0.0f32
+		{
+			n += 1u64
+		}
+	}
+	for i in 0..scene.spot_lights.len() {
+		let sl = scene.spot_lights[i]
+		let pos = sl.resolved_pos(origin)
+		if std.f32.is_finite(pos.x) && std.f32.is_finite(pos.y) && std.f32.is_finite(pos.z)
+			&& std.f32.is_finite(sl.dir.x) && std.f32.is_finite(sl.dir.y) && std.f32.is_finite(sl.dir.z)
+			&& std.f32.is_finite(sl.color.r) && std.f32.is_finite(sl.color.g) && std.f32.is_finite(sl.color.b)
+			&& std.f32.is_finite(sl.intensity) && std.f32.is_finite(sl.radius)
+			&& std.f32.is_finite(sl.inner_cone_cos) && std.f32.is_finite(sl.outer_cone_cos)
+			&& sl.intensity > 0.0f32 && sl.radius > 0.0f32
+			&& sl.color.r >= 0.0f32 && sl.color.g >= 0.0f32 && sl.color.b >= 0.0f32
+			&& sl.dir.dot(sl.dir) > 1e-8f32
+		{
+			n += 1u64
+		}
+	}
+	n
+}
+
+/// Uploads dynamic lights into `cache` for the current frame. Uses `render.ClusteredLightGrid` when
+/// `scene.clustered_lights` is enabled and valid lights exceed `MAX_DYNAMIC_LIGHTS` (32), falling
+/// back to the 32-light ranked path otherwise. Returns `(packed_light_count, clustered_active)`.
+pub fn render.pbr_prepare_lights_for_frame(
+	mut cache: render.GpuCache,
+	scene: render.PbrScene,
+	width: u32,
+	height: u32,
+) -> (u64, bool) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let use_clustered = scene.clustered_lights && pbr_count_valid_lights(scene) > render.MAX_DYNAMIC_LIGHTS
+	if use_clustered {
+		let aspect = width.to_f32() / height.to_f32()
+		let view_mat = scene.camera.view_matrix()
+		let proj_mat = if scene.camera.is_orthographic() {
+			let half_h = scene.camera.ortho_height * 0.5f32
+			let half_w = half_h * aspect
+			spatial.Mat4.orthographic_rh_zo(-half_w, half_w, -half_h, half_h, scene.camera.z_near, scene.camera.z_far)
+		} else {
+			spatial.Mat4.perspective_rh_zo(scene.camera.fov_y_rad, aspect, scene.camera.z_near, scene.camera.z_far)
+		}
+		let inv_proj = proj_mat.inverse() ?? spatial.Mat4.identity()
+		let grid = if scene.camera.is_orthographic() {
+			render.ClusteredLightGrid.new_ortho(scene.camera.z_near, scene.camera.z_far)
+		} else {
+			render.ClusteredLightGrid.new(scene.camera.z_near, scene.camera.z_far)
+		}
+		render.build_cluster_aabbs(mut grid, inv_proj)
+
+		let rel_lights: Vec<render.PointLight> = Vec.with_capacity<render.PointLight>(scene.lights.len())
+		for li in 0..scene.lights.len() {
+			let l = scene.lights[li]
+			rel_lights.push(render.PointLight {
+				pos: l.resolved_pos(scene.camera.origin),
+				color: l.color,
+				intensity: l.intensity,
+				radius: l.radius,
+			})
+		}
+		let rel_spots: Vec<render.SpotLight> = Vec.with_capacity<render.SpotLight>(scene.spot_lights.len())
+		for si in 0..scene.spot_lights.len() {
+			let s = scene.spot_lights[si]
+			rel_spots.push(render.SpotLight {
+				pos: s.resolved_pos(scene.camera.origin),
+				dir: s.dir,
+				color: s.color,
+				intensity: s.intensity,
+				radius: s.radius,
+				inner_cone_cos: s.inner_cone_cos,
+				outer_cone_cos: s.outer_cone_cos,
+			})
+		}
+		render.assign_lights_to_clusters(mut grid, view_mat, rel_lights, rel_spots)
+		let (entries_bytes, idx_bytes, lights_bytes) = render.pack_cluster_buffers(grid)
+
+		if lights_bytes.len() > cache.u_lights_capacity {
+			cache.u_lights_capacity = mesh_grow_storage(mut cache.u_lights_buf, cache.u_lights_capacity, lights_bytes.len())?
+			cache.buffer_allocations += 1u64
+		}
+		gpu_api.Gpu.write_buffer(mut cache.u_lights_buf, 0u64, lights_bytes.view_of())
+
+		if entries_bytes.len() > cache.cluster_entries_capacity {
+			cache.cluster_entries_capacity = mesh_grow_storage(mut cache.cluster_entries_buf, cache.cluster_entries_capacity, entries_bytes.len())?
+			cache.buffer_allocations += 1u64
+		}
+		gpu_api.Gpu.write_buffer(mut cache.cluster_entries_buf, 0u64, entries_bytes.view_of())
+
+		if idx_bytes.len() > cache.cluster_indices_capacity {
+			cache.cluster_indices_capacity = mesh_grow_storage(mut cache.cluster_indices_buf, cache.cluster_indices_capacity, idx_bytes.len())?
+			cache.buffer_allocations += 1u64
+		}
+		gpu_api.Gpu.write_buffer(mut cache.cluster_indices_buf, 0u64, idx_bytes.view_of())
+
+		let meta = std.bytes.Bytes.with_capacity(render.GPU_PBR_CLUSTER_META_STRIDE)
+		view_mat.push_bytes_le(mut meta)
+		mesh_push_f32_le(mut meta, width.to_f32())
+		mesh_push_f32_le(mut meta, height.to_f32())
+		mesh_push_f32_le(mut meta, grid.z_near)
+		mesh_push_f32_le(mut meta, grid.z_far)
+		meta.push_u32_le(grid.clusters_x)
+		meta.push_u32_le(grid.clusters_y)
+		meta.push_u32_le(grid.clusters_z)
+		meta.push_u32_le(1u32)
+		gpu_api.Gpu.write_buffer(mut cache.cluster_meta_buf, 0u64, meta.view_of())
+
+		cache.last_dropped_lights = grid.dropped_lights
+		cache.last_clustered_active = true
+		return (grid.lights.len(), true)
+	}
+
+	let (lights_bytes, light_count, dropped_lights) = render.pack_pbr_lights_ranked(scene)
+	gpu_api.Gpu.write_buffer(mut cache.u_lights_buf, 0u64, lights_bytes.view_of())
+	let meta = std.bytes.Bytes.with_capacity(render.GPU_PBR_CLUSTER_META_STRIDE)
+	spatial.Mat4.identity().push_bytes_le(mut meta)
+	mesh_push_f32_le(mut meta, width.to_f32())
+	mesh_push_f32_le(mut meta, height.to_f32())
+	mesh_push_f32_le(mut meta, 0.1f32)
+	mesh_push_f32_le(mut meta, 250.0f32)
+	meta.push_u32_le(render.CLUSTER_GRID_X)
+	meta.push_u32_le(render.CLUSTER_GRID_Y)
+	meta.push_u32_le(render.CLUSTER_GRID_Z)
+	meta.push_u32_le(0u32)
+	gpu_api.Gpu.write_buffer(mut cache.cluster_meta_buf, 0u64, meta.view_of())
+
+	cache.last_dropped_lights = dropped_lights
+	cache.last_clustered_active = false
+	(light_count, false)
+}
+
+/// Ensures `lut_cache.post_tex` matches `(width, height)` for single-encoder LUT composition.
+/// Returns `(pipe_kind, custom_pipe_idx, bg_idx)` where `pipe_kind` is `0` for `pipe_offscreen[0]`,
+/// `1` for `pipe_surface[0]`, and `2` for `cache.frame_pipes[custom_pipe_idx]`.
+pub fn render.pbr_ensure_lut_post_resources(
+	mut cache: render.GpuCache,
+	lut: render.Lut3D,
+	intensity: f32,
+	dst_format: gpu_api.TextureFormat,
+	width: u32,
+	height: u32,
+) -> (u8, u64, u64) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.lut_cache.post_tex.is_empty_linear() || cache.lut_cache.post_w != width || cache.lut_cache.post_h != height {
+		let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: width,
+			height: height,
+			format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		let old = std.mem.replace(mut cache.lut_cache.post_tex, Vec.new_linear<gpu_api.Texture>())
+		old.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+		cache.lut_cache.post_tex.push_linear(move tex)
+		cache.lut_cache.post_w = width
+		cache.lut_cache.post_h = height
+	}
+	render.LutGpuCache.ensure_pipelines(mut cache.lut_cache)?
+	render.LutGpuCache.ensure_lut_texture(mut cache.lut_cache, lut, false)?
+	let u_bytes = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut(lut, intensity))
+	gpu_api.Gpu.write_buffer(mut cache.lut_cache.u_lut_bufs[0], 0u64, u_bytes.view_of())
+
+	let bgb = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, cache.lut_cache.u_lut_bufs[0], 0u64, 32u64)
+	gpu_api.Gpu.bind_texture(mut bgb, 1u32, cache.lut_cache.post_tex[0])
+	gpu_api.Gpu.bind_sampler(mut bgb, 2u32, true)
+	gpu_api.Gpu.bind_texture(mut bgb, 3u32, cache.lut_cache.lut_tex[0])
+	gpu_api.Gpu.bind_sampler(mut bgb, 4u32, true)
+	let bg_idx = cache.frame_bgs.len_linear()
+	cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
+
+	if dst_format == .Rgba8Unorm {
+		(0u8, 0u64, bg_idx)
+	} else if dst_format == cache.lut_cache.surface_format {
+		(1u8, 0u64, bg_idx)
+	} else {
+		let custom = gpu_api.Gpu.create_render_pipeline(
+			cache.lut_cache.shaders[0],
+			"vs_lut_grade",
+			"fs_lut_grade",
+			gpu_api.RenderPipelineDesc { color_targets: [gpu_api.ColorTargetDesc { format: dst_format, blend: .Opaque }] },
+		)?
+		let pidx = cache.frame_pipes.len_linear()
+		cache.frame_pipes.push_linear(move custom)
+		(2u8, pidx, bg_idx)
+	}
+}
+
+@overflow(wrap)
+pub fn render.hash_mesh_data(mesh: assets.MeshData) -> u64 {
+	let h: u64 = 14695981039346656037u64
+	let prime: u64 = 1099511628211u64
+	h = (h ^ mesh.vertices.len()) * prime
+	h = (h ^ mesh.indices.len()) * prime
+	for i in 0..mesh.vertices.len() {
+		let v = mesh.vertices[i]
+		h = (h ^ std.f32.to_bits(v.px).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.py).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.pz).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.nx).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.ny).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.nz).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.u).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.v).to_u64()) * prime
+	}
+	for i in 0..mesh.indices.len() {
+		h = (h ^ mesh.indices[i].to_u64()) * prime
+	}
+	h
+}
+
+@overflow(wrap)
+pub fn render.hash_skinned_mesh_data(mesh: render.SkinnedMeshData) -> u64 {
+	let h: u64 = 14695981039346656037u64
+	let prime: u64 = 1099511628211u64
+	h = (h ^ mesh.vertices.len()) * prime
+	h = (h ^ mesh.indices.len()) * prime
+	for i in 0..mesh.vertices.len() {
+		let v = mesh.vertices[i]
+		h = (h ^ std.f32.to_bits(v.px).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.py).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.pz).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.nx).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.ny).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.nz).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.u).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.v).to_u64()) * prime
+		h = (h ^ v.j0.to_u64()) * prime
+		h = (h ^ v.j1.to_u64()) * prime
+		h = (h ^ v.j2.to_u64()) * prime
+		h = (h ^ v.j3.to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.w0).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.w1).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.w2).to_u64()) * prime
+		h = (h ^ std.f32.to_bits(v.w3).to_u64()) * prime
+	}
+	for i in 0..mesh.indices.len() {
+		h = (h ^ mesh.indices[i].to_u64()) * prime
+	}
+	h
+}
+
+@overflow(wrap)
+pub fn render.hash_texture_data(td: assets.TextureData) -> u64 {
+	let h: u64 = 14695981039346656037u64
+	let prime: u64 = 1099511628211u64
+	h = (h ^ td.width.to_u64()) * prime
+	h = (h ^ td.height.to_u64()) * prime
+	h = (h ^ td.rgba.len()) * prime
+	for i in 0..td.rgba.len() {
+		h = (h ^ td.rgba[i].to_u64()) * prime
+	}
+	h
+}
+
+pub fn render.skinned_mesh_from_gltf_primitive(prim: assets.GltfPrimitive) -> render.SkinnedMeshData {
+	let n = prim.mesh.vertices.len()
+	let verts: Vec<render.SkinnedVertex3D> = Vec.with_capacity<render.SkinnedVertex3D>(n)
+	for i in 0..n {
+		let v = prim.mesh.vertices[i]
+		let j0: u32 = 0u32
+		let j1: u32 = 0u32
+		let j2: u32 = 0u32
+		let j3: u32 = 0u32
+		if i < prim.joints.len() {
+			let j = prim.joints[i]
+			j0 = j.j0.to_u32()
+			j1 = j.j1.to_u32()
+			j2 = j.j2.to_u32()
+			j3 = j.j3.to_u32()
+		}
+		let w0: f32 = 1.0f32
+		let w1: f32 = 0.0f32
+		let w2: f32 = 0.0f32
+		let w3: f32 = 0.0f32
+		if i < prim.weights.len() {
+			let w = prim.weights[i]
+			w0 = w.x
+			w1 = w.y
+			w2 = w.z
+			w3 = w.w
+		}
+		verts.push(render.SkinnedVertex3D {
+			px: v.px,
+			py: v.py,
+			pz: v.pz,
+			nx: v.nx,
+			ny: v.ny,
+			nz: v.nz,
+			u: v.u,
+			v: v.v,
+			j0: j0,
+			j1: j1,
+			j2: j2,
+			j3: j3,
+			w0: w0,
+			w1: w1,
+			w2: w2,
+			w3: w3,
+		})
+	}
+	render.SkinnedMeshData { vertices: verts, indices: prim.mesh.indices.clone() }
+}
+
+pub fn render.pack_skinned_mesh(mesh: render.SkinnedMeshData) -> (Vec<u8>, Vec<u8>) {
+	let vb = std.bytes.Bytes.with_capacity(mesh.vertices.len() * 64u64)
+	for i in 0..mesh.vertices.len() {
+		let v = mesh.vertices[i]
+		mesh_push_f32_le(mut vb, v.px); mesh_push_f32_le(mut vb, v.py); mesh_push_f32_le(mut vb, v.pz)
+		mesh_push_f32_le(mut vb, v.nx); mesh_push_f32_le(mut vb, v.ny); mesh_push_f32_le(mut vb, v.nz)
+		mesh_push_f32_le(mut vb, v.u); mesh_push_f32_le(mut vb, v.v)
+		vb.push_u32_le(v.j0); vb.push_u32_le(v.j1); vb.push_u32_le(v.j2); vb.push_u32_le(v.j3)
+		mesh_push_f32_le(mut vb, v.w0); mesh_push_f32_le(mut vb, v.w1); mesh_push_f32_le(mut vb, v.w2); mesh_push_f32_le(mut vb, v.w3)
+	}
+	let ib = std.bytes.Bytes.with_capacity(mesh.indices.len() * 4u64)
+	for i in 0..mesh.indices.len() {
+		ib.push_u32_le(mesh.indices[i])
+	}
+	(std.bytes.Bytes.into_vec(move vb), std.bytes.Bytes.into_vec(move ib))
+}

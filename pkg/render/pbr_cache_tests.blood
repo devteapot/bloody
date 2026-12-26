@@ -1372,3 +1372,280 @@ test "compute_3d_stats counts skinned draws and distinguishes material, blend, c
 	assert(s_unculled.draw_batches == 2u32 && s_unculled.total_instances == 3u32)
 	assert(s_culled.draw_batches == 2u32 && s_culled.total_instances == 2u32)
 }
+
+test "GpuCache generational MeshHandle lifecycle: zero rehashes, buffer capacity reuse, eviction, and exact stats" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let cube = assets.gen_cube_mesh()
+		let quad = assets.gen_quad_mesh()
+		let sphere = render.resolve_mesh_by_id([], render.MESH_SPHERE)
+
+		assert(!render.MESH_HANDLE_INVALID.is_valid())
+		assert(cache.mesh_bounds(render.MESH_HANDLE_INVALID).is_none())
+		assert(cache.mesh_revision(render.MESH_HANDLE_INVALID) == 0u64)
+
+		// 1. Upload mesh -> cached bounds, revision 1, 2 buffer allocations (VB + IB), 1 upload, 0 rehashes.
+		let h1 = cache.upload_mesh(cube)?
+		assert(h1.is_valid() && h1.gen == 1u32)
+		assert(cache.mesh_revision(h1) == 1u64)
+		let .Some(b1) = cache.mesh_bounds(h1) else { assert(false); return () }
+		assert(b1.min_x < 0.0 && b1.max_x > 0.0 && b1.min_y < 0.0 && b1.max_y > 0.0)
+		let s0 = cache.stats()
+		assert(s0.mesh_uploads == 1u64 && s0.mesh_rehashes == 0u64)
+		assert(s0.buffer_allocations == 2u64 && s0.buffer_reuses == 0u64 && s0.mesh_evictions == 0u64)
+
+		// 2. Repeated PBR renders using MeshHandle incur ZERO rehashes and ZERO buffer allocations.
+		let scene = render.PbrScene.new()
+		scene.cull_frustum = true
+		scene.shadow_bounds_radius = 4.0f32
+		scene.add_handle_draw(h1, spatial.Mat4.identity(), render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.4f32, 0.2f32) })
+		// Off-frustum non-shadow-casting instance must be counted in stats().instances_culled.
+		scene.add_draw(render.PbrMeshDraw {
+			mesh_handle: h1,
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.2f32, 0.8f32, 0.4f32) },
+			model: spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 0.0f32, 40.0f32)),
+			cast_shadows: false,
+		})
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 32u32, 32u32)?
+		let allocs_after_f1 = cache.stats().buffer_allocations
+		for _ in 0..4 {
+			let _ = render.render_pbr_offscreen_cached(mut cache, scene, 32u32, 32u32)?
+		}
+		let s1 = cache.stats()
+		assert(s1.mesh_rehashes == 0u64)
+		assert(s1.mesh_uploads == 1u64)
+		assert(s1.buffer_allocations == allocs_after_f1)
+		assert(s1.instances_culled == 1u64)
+
+		// 3. update_mesh with smaller geometry (quad <= cube) reuses BOTH VB and IB capacity (0 allocs, +2 reuses).
+		assert(cache.update_mesh(h1, quad)?)
+		assert(cache.mesh_revision(h1) == 2u64)
+		let .Some(b_quad) = cache.mesh_bounds(h1) else { assert(false); return () }
+		assert(std.f64.abs(b_quad.max_z - b_quad.min_z) < 0.001)
+		let s2 = cache.stats()
+		assert(s2.mesh_uploads == 2u64)
+		assert(s2.buffer_allocations == allocs_after_f1)
+		assert(s2.buffer_reuses == 2u64)
+
+		// 4. update_mesh with larger geometry (sphere > cube) reallocates VB + IB (+2 allocs, 0 extra reuses).
+		assert(cache.update_mesh(h1, sphere)? )
+		assert(cache.mesh_revision(h1) == 3u64)
+		let s3 = cache.stats()
+		assert(s3.mesh_uploads == 3u64)
+		assert(s3.buffer_allocations == allocs_after_f1 + 2u64)
+		assert(s3.buffer_reuses == 2u64)
+
+		// 5. evict_mesh invalidates stale handle, increments evictions, rejects stale updates/draws, and bumps gen on reuse.
+		let h2 = cache.upload_mesh(quad)?
+		assert(cache.evict_mesh(h1))
+		assert(!cache.evict_mesh(h1))
+		assert(cache.mesh_bounds(h1).is_none())
+		assert(cache.mesh_revision(h1) == 0u64)
+		assert(!cache.update_mesh(h1, quad)?)
+		assert(cache.mesh_bounds(h2).is_some())
+		assert(cache.stats().mesh_evictions == 1u64)
+
+		// Stale handle in PbrScene fails cleanly with InvalidHandle.
+		let stale_rejected = try {
+			let _ = render.render_pbr_offscreen_cached(mut cache, scene, 32u32, 32u32)?
+			false
+		} catch {
+			gpu_api.Error.InvalidHandle => true
+			gpu_api.Error.BadState | gpu_api.Error.SwapchainOutdated | gpu_api.Error.DeviceError(_) => false
+		}
+		assert(stale_rejected)
+
+		// Re-uploading recycles h1's slot ID with incremented generation.
+		let h3 = cache.upload_mesh(cube)?
+		assert(h3.id == h1.id && h3.gen == h1.gen + 1u32)
+		assert(cache.mesh_bounds(h1).is_none() && cache.mesh_bounds(h3).is_some())
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "PbrScene bloom_max default 8.0, clustered lights in main PBR, and encode_pbr_to_target single-submission composition" {
+	// 1. Sane bloom_max default (8.0) with explicit 0.0 override preserved.
+	let def_scene = render.PbrScene.new()
+	assert(def_scene.bloom_max == 8.0f32)
+	let uncapped_bloom = pbr_pack_bloom_uniforms(64u32, 64u32, 1.0f32, true, 1.0f32, 0.5f32, 0.0f32)
+	assert(std.f32.from_bits(std.bytes.load_u32_le(uncapped_bloom.view_of(), 28u64)) == 0.0f32)
+	let default_bloom = pbr_pack_bloom_uniforms(64u32, 64u32, 1.0f32, true, 1.0f32, 0.5f32, def_scene.bloom_max)
+	assert(std.f32.from_bits(std.bytes.load_u32_le(default_bloom.view_of(), 28u64)) == 8.0f32)
+
+	// 2. Main PBR ClusteredLightGrid wiring: <= 32 lights uses fast path; > 32 with clustered_lights activates grid; > 256 records dropped lights.
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let scene = render.PbrScene.new()
+		scene.clustered_lights = true
+		scene.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) },
+		})
+
+		// <= 32 lights falls back to fast ranked 32-light path.
+		for i in 0u32..16u32 {
+			scene.add_light(render.PointLight {
+				pos: spatial.Vec3.new(i.to_f32() - 8.0f32, 2.0f32, 0.0f32),
+				color: render.Color.rgb(1.0f32, 0.8f32, 0.5f32),
+				intensity: 6.0f32,
+				radius: 8.0f32,
+			})
+		}
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 32u32, 32u32)?
+		assert(!cache.last_clustered_active)
+		assert(cache.stats().lights_dropped == 0u32)
+
+		// 40 lights (> 32) activates ClusteredLightGrid in main PBR with 0 lights dropped.
+		for i in 16u32..40u32 {
+			scene.add_light(render.PointLight {
+				pos: spatial.Vec3.new((i % 10u32).to_f32() - 5.0f32, 2.5f32, -2.0f32),
+				color: render.Color.rgb(0.4f32, 0.8f32, 1.0f32),
+				intensity: 5.0f32,
+				radius: 6.0f32,
+			})
+		}
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 32u32, 32u32)?
+		assert(cache.last_clustered_active)
+		assert(cache.stats().lights_dropped == 0u32)
+
+		// 260 valid lights (> 256 cluster cap) records exactly 4 dropped lights.
+		for i in 40u32..260u32 {
+			scene.add_light(render.PointLight {
+				pos: spatial.Vec3.new((i % 16u32).to_f32() - 8.0f32, 3.0f32, -4.0f32),
+				color: render.Color.rgb(0.6f32, 0.9f32, 0.4f32),
+				intensity: 4.0f32,
+				radius: 5.0f32,
+			})
+		}
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 32u32, 32u32)?
+		assert(cache.last_clustered_active)
+		assert(cache.stats().lights_dropped == 4u32)
+
+		// 3. encode_pbr_to_target composes PBR + custom overlay pass in a single GPU submission.
+		let target_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 32u32, height: 32u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move target_tex)
+
+		let (_, submits_before) = gpu_api.sim_stats(gbox)
+		let enc0 = gpu_api.Gpu.begin_encoder()
+		let enc1 = render.encode_pbr_to_target(mut cache, scene, target_tex.target(), .Rgba8Unorm, 32u32, 32u32, move enc0)?
+		// Append a caller-owned pass onto the same encoder (e.g. HUD overlay pass).
+		let hud_pass = gpu_api.Gpu.begin_render(
+			move enc1,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: target_tex.target(), load_op: .Load }],
+			},
+		)
+		let enc2 = gpu_api.Gpu.end_render(move hud_pass)
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+		cache.release_frame_resources()
+
+		let (_, submits_after) = gpu_api.sim_stats(gbox)
+		assert(submits_after == submits_before + 1u64)
+
+		// encode_pbr_to_target with active 3D LUT also stays in a single submission.
+		scene.lut_3d = .Some(render.Lut3D.identity(4u32)?)
+		scene.lut_intensity = 0.75f32
+		let enc_l0 = gpu_api.Gpu.begin_encoder()
+		let enc_l1 = render.encode_pbr_to_target(mut cache, scene, target_tex.target(), .Rgba8Unorm, 32u32, 32u32, move enc_l0)?
+		let cmd_l = gpu_api.Gpu.finish(move enc_l1)
+		let fence_l = gpu_api.Gpu.submit(move cmd_l)?
+		gpu_api.Gpu.release_fence(move fence_l)
+		cache.release_frame_resources()
+		let (_, submits_after_lut) = gpu_api.sim_stats(gbox)
+		assert(submits_after_lut == submits_after + 1u64)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "Camera3D.world_to_screen and screen_to_ray round-trip for perspective, orthographic, and parallel-up cameras" {
+	let vp_w = 1280.0f32
+	let vp_h = 720.0f32
+
+	// 1. Perspective camera round-trip across multiple 3D points.
+	let persp = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(2.0f32, 3.0f32, 10.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.9f32,
+		z_near: 0.1f32,
+		z_far: 200.0f32,
+	}
+	let pts: Vec<spatial.Vec3> = [
+		spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32),
+		spatial.Vec3.new(-2.5f32, 1.75f32, -3.0f32),
+		spatial.Vec3.new(3.25f32, -1.0f32, 1.5f32),
+	]
+	for i in 0..pts.len() {
+		let p = pts[i]
+		let .Some(scr) = persp.world_to_screen(p, vp_w, vp_h) else { assert(false); return () }
+		assert(scr.z >= 0.0f32 && scr.z <= 1.0f32)
+		let (ro, rd) = persp.screen_to_ray(scr.x, scr.y, vp_w, vp_h)
+		assert(std.f32.abs(rd.len() - 1.0f32) < 0.001f32)
+		let dist = p.sub(ro).len()
+		let recon = ro.add(rd.scale(dist))
+		assert(recon.sub(p).len() < 0.002f32)
+	}
+	// Camera target projects to exact viewport center.
+	let .Some(ctr_p) = persp.world_to_screen(persp.target, vp_w, vp_h) else { assert(false); return () }
+	assert(std.f32.abs(ctr_p.x - vp_w * 0.5f32) < 0.05f32 && std.f32.abs(ctr_p.y - vp_h * 0.5f32) < 0.05f32)
+	// Point behind camera returns None.
+	assert(persp.world_to_screen(spatial.Vec3.new(4.0f32, 6.0f32, 25.0f32), vp_w, vp_h).is_none())
+	// Zero/negative viewport returns None.
+	assert(persp.world_to_screen(persp.target, 0.0f32, vp_h).is_none())
+
+	// 2. Orthographic camera round-trip.
+	let ortho = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 4.0f32, 12.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.9f32,
+		z_near: 0.1f32,
+		z_far: 100.0f32,
+		ortho_height: 10.0f32,
+	}
+	for i in 0..pts.len() {
+		let p = pts[i]
+		let .Some(scr) = ortho.world_to_screen(p, vp_w, vp_h) else { assert(false); return () }
+		assert(scr.z >= 0.0f32 && scr.z <= 1.0f32)
+		let (ro, rd) = ortho.screen_to_ray(scr.x, scr.y, vp_w, vp_h)
+		assert(std.f32.abs(rd.len() - 1.0f32) < 0.001f32)
+		let t = p.sub(ro).dot(rd)
+		let recon = ro.add(rd.scale(t))
+		assert(recon.sub(p).len() < 0.002f32)
+	}
+	// Point behind orthographic near plane returns None.
+	assert(ortho.world_to_screen(spatial.Vec3.new(0.0f32, 10.0f32, 30.0f32), vp_w, vp_h).is_none())
+
+	// 3. Degenerate parallel-up straight-down camera falls back cleanly and round-trips.
+	let top_down = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 12.0f32, 0.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 1.0f32,
+		z_near: 0.1f32,
+		z_far: 100.0f32,
+	}
+	let gp = spatial.Vec3.new(2.0f32, 0.0f32, -1.5f32)
+	let .Some(td_scr) = top_down.world_to_screen(gp, 800.0f32, 600.0f32) else { assert(false); return () }
+	let (td_ro, td_rd) = top_down.screen_to_ray(td_scr.x, td_scr.y, 800.0f32, 600.0f32)
+	assert(std.f32.abs(td_rd.len() - 1.0f32) < 0.001f32)
+	let td_recon = td_ro.add(td_rd.scale(gp.sub(td_ro).len()))
+	assert(td_recon.sub(gp).len() < 0.002f32)
+}
