@@ -80,15 +80,29 @@ pub struct modeler.EvaluatedMesh {
 	pub source_vertex_t: Vec<f32> = []
 }
 
-priv fn evaluate_mesh(label: str, em: modeler.EditableMesh, smooth_deg: f32, mut issues: Vec<modeler.AuditCheck>) -> modeler.EvaluatedMesh {
-	if !check_vertex_budget(label, em, mut issues) {
-		return modeler.EvaluatedMesh {}
+priv fn evaluate_mesh(
+	label: str,
+	em: modeler.EditableMesh,
+	smooth_deg: f32,
+	mut total_units: u64,
+	mut budget_exceeded: bool,
+	stop_on_single: bool,
+	mut issues: Vec<modeler.AuditCheck>,
+) -> (modeler.EvaluatedMesh, u64, bool) {
+	let units = mesh_budget_units(em.positions.len(), em.faces.view_of())
+	let counts = "${em.positions.len()} vertices, ${em.faces.len()} faces, "
+	if !charge_budget_units(label, units, counts, mut total_units, mut budget_exceeded, stop_on_single, mut issues) {
+		return (modeler.EvaluatedMesh {}, 0u64, true)
 	}
-	modeler.EvaluatedMesh {
-		parts: modeler.evaluate_to_mesh_parts(em, smooth_deg),
-		source_positions: em.positions.clone(),
-		source_vertex_t: em.vertex_t.clone(),
-	}
+	(
+		modeler.EvaluatedMesh {
+			parts: modeler.evaluate_to_mesh_parts(em, smooth_deg),
+			source_positions: em.positions.clone(),
+			source_vertex_t: em.vertex_t.clone(),
+		},
+		units,
+		false,
+	)
 }
 
 pub fn modeler.EvaluatedMesh.is_empty(emesh: modeler.EvaluatedMesh) -> bool {
@@ -267,16 +281,59 @@ priv fn apply_smooth_flag(mut em: modeler.EditableMesh, smooth: bool) {
 	}
 }
 
-priv fn check_vertex_budget(label: str, em: modeler.EditableMesh, mut issues: Vec<modeler.AuditCheck>) -> bool {
-	let charge = mesh_budget_units(em.positions.len(), em.faces.view_of())
-	if charge > modeler.MAX_MODIFIER_VERTS {
+priv fn charge_budget_units(
+	label: str,
+	units: u64,
+	detail_counts: str,
+	mut total_units: u64,
+	mut budget_exceeded: bool,
+	stop_on_single: bool,
+	mut issues: Vec<modeler.AuditCheck>,
+) -> bool {
+	if units > modeler.MAX_MODIFIER_VERTS {
 		issues.push(modeler.rig_error(
 			"vertex_budget",
-			"${label} exceeded MAX_MODIFIER_VERTS (${em.positions.len()} vertices, ${em.faces.len()} faces, budget units ${charge}, limit ${modeler.MAX_MODIFIER_VERTS})",
+			"${label} exceeded MAX_MODIFIER_VERTS (${detail_counts}budget units ${units}, limit ${modeler.MAX_MODIFIER_VERTS})",
 		))
+		if stop_on_single {
+			budget_exceeded = true
+		}
 		return false
 	}
+	if units > modeler.MAX_DOCUMENT_VERTS - total_units {
+		issues.push(modeler.rig_error(
+			"vertex_budget",
+			"${label} exceeded MAX_DOCUMENT_VERTS (${detail_counts}cumulative budget units ${total_units} + ${units}, limit ${modeler.MAX_DOCUMENT_VERTS})",
+		))
+		budget_exceeded = true
+		return false
+	}
+	total_units += units
 	true
+}
+
+priv fn node_has_effective_span(nodes: [modeler.NodeSpec], chain: [u64], i: u64) -> bool {
+	let spec = nodes[i]
+	if spec.has_span {
+		return true
+	}
+	if chain.is_empty() {
+		return false
+	}
+	let cur_span = nodes[chain[chain.len() - 1u64]].has_span
+	let k = chain.len()
+	while k > 1u64 {
+		k -= 1u64
+		let link = nodes[chain[k - 1u64]]
+		let link_zero = link.pos.x == 0.0f32 && link.pos.y == 0.0f32 && link.pos.z == 0.0f32
+		if link.has_span {
+			cur_span = true
+		} else if !link_zero {
+			cur_span = false
+		}
+	}
+	let pos_is_zero = spec.pos.x == 0.0f32 && spec.pos.y == 0.0f32 && spec.pos.z == 0.0f32
+	cur_span && pos_is_zero
 }
 
 priv fn propagate_world(mut eval_nodes: Vec<modeler.EvaluatedNode>, mut issues: Vec<modeler.AuditCheck>) {
@@ -354,36 +411,10 @@ priv fn evaluate_scene(doc: modeler.ModelDocument, geometry: bool) -> modeler.Ev
 	let proto_ids = Set.new<str>()
 	let proto_mesh_idx = Map.new<str, u32>()
 	let proto_mat_idx = Map.new<str, u32>()
-	let span_prototypes = Set.new<str>()
-	if !geometry {
-		for node in doc.nodes {
-			if node.has_span { let _ = span_prototypes.insert(node.prototype.clone()) }
-		}
-	}
-	for i in 0u64..doc.prototypes.len() {
-		let pr = doc.prototypes[i]
-		if !pr.id.is_empty() { let _ = proto_ids.insert(pr.id.clone()) }
-		if !geometry && !span_prototypes.contains(pr.id) { continue }
-		let pid = if !pr.id.is_empty() { pr.id.clone() } else { "proto_${i}" }
-		let em = modeler.build_geometry(pr.geometry, unit_scale)
-		apply_smooth_flag(mut em, pr.smooth)
-		let base_deg = if pr.geometry.kind == "sdf" { 180.0f32 } else { pr.auto_smooth_deg }
-		let (mod_em, smooth_deg) = modeler.apply_modifiers(em, pr.modifiers, unit_scale, base_deg)
-		let emesh = evaluate_mesh("Prototype '${pid}'", mod_em, smooth_deg, mut issues)
-		if !emesh.is_empty() {
-			let mid = meshes.len().to_u32()
-			meshes.push(move emesh)
-			mesh_names.push(pid)
-			if !pr.id.is_empty() {
-				let _ = proto_mesh_idx.insert(pr.id.clone(), mid)
-			}
-		}
-		if !pr.id.is_empty() && !pr.material.is_empty() {
-			if mat_by_name.lookup(pr.material) is .Some(mi) {
-				let _ = proto_mat_idx.insert(pr.id.clone(), mi)
-			}
-		}
-	}
+	let proto_mesh_units: Vec<u64> = []
+	let proto_budget_rejected = Set.new<str>()
+	let proto_units: u64 = 0u64
+	let proto_budget_exceeded = false
 
 	let node_count = doc.nodes.len()
 	let node_by_id = Map.new<str, u64>()
@@ -392,6 +423,55 @@ priv fn evaluate_scene(doc: modeler.ModelDocument, geometry: bool) -> modeler.Ev
 		let _ = node_by_id.insert(nid, i)
 	}
 
+	let span_prototypes = Set.new<str>()
+	if !geometry {
+		for i in 0u64..node_count {
+			let chain_idxs = mirror_chain(doc.nodes.view_of(), node_by_id, i)
+			if node_has_effective_span(doc.nodes.view_of(), chain_idxs.view_of(), i) {
+				let src_idx = geometry_source(doc.nodes.view_of(), chain_idxs.view_of(), i)
+				let proto_id = doc.nodes[src_idx].prototype
+				if !proto_id.is_empty() {
+					let _ = span_prototypes.insert(proto_id.clone())
+				}
+			}
+		}
+	}
+	for i in 0u64..doc.prototypes.len() {
+		let pr = doc.prototypes[i]
+		if !pr.id.is_empty() { let _ = proto_ids.insert(pr.id.clone()) }
+		if !pr.id.is_empty() && !pr.material.is_empty() {
+			if mat_by_name.lookup(pr.material) is .Some(mi) {
+				let _ = proto_mat_idx.insert(pr.id.clone(), mi)
+			}
+		}
+		if !geometry && !span_prototypes.contains(pr.id) { continue }
+		if proto_budget_exceeded {
+			if !pr.id.is_empty() { let _ = proto_budget_rejected.insert(pr.id.clone()) }
+			continue
+		}
+		let pid = if !pr.id.is_empty() { pr.id.clone() } else { "proto_${i}" }
+		let em = modeler.build_geometry(pr.geometry, unit_scale)
+		apply_smooth_flag(mut em, pr.smooth)
+		let base_deg = if pr.geometry.kind == "sdf" { 180.0f32 } else { pr.auto_smooth_deg }
+		let (mod_em, smooth_deg) = modeler.apply_modifiers(em, pr.modifiers, unit_scale, base_deg)
+		let (emesh, units, rejected) = evaluate_mesh("Prototype '${pid}'", mod_em, smooth_deg, mut proto_units, mut proto_budget_exceeded, false, mut issues)
+		if rejected {
+			if !pr.id.is_empty() { let _ = proto_budget_rejected.insert(pr.id.clone()) }
+			continue
+		}
+		if !emesh.is_empty() {
+			let mid = meshes.len().to_u32()
+			meshes.push(move emesh)
+			mesh_names.push(pid)
+			proto_mesh_units.push(units)
+			if !pr.id.is_empty() {
+				let _ = proto_mesh_idx.insert(pr.id.clone(), mid)
+			}
+		}
+	}
+
+	let node_units: u64 = 0u64
+	let node_budget_exceeded = false
 	let eval_nodes: Vec<modeler.EvaluatedNode> = Vec.with_capacity<modeler.EvaluatedNode>(node_count)
 	for i in 0u64..node_count {
 		let spec = doc.nodes[i]
@@ -504,9 +584,22 @@ priv fn evaluate_scene(doc: modeler.ModelDocument, geometry: bool) -> modeler.Ev
 		let mat_idx: u32 = 0u32
 		let need_mesh = geometry || (eff_has_span && !inline_span_sized)
 		if need_mesh && !eff_proto.is_empty() {
-			if proto_mesh_idx.lookup(eff_proto) is .Some(pm) {
+			if proto_mat_idx.lookup(eff_proto) is .Some(pm_i) {
+				mat_idx = pm_i
+			}
+			let skipped_for_budget = proto_budget_rejected.contains(eff_proto)
+			if node_budget_exceeded {
+				if proto_ids.contains(eff_proto) {
+					skipped_for_budget = true
+				}
+			} else if proto_mesh_idx.lookup(eff_proto) is .Some(pm) {
 				if eff_mods.is_empty() {
-					mesh_idx = .Some(pm)
+					let units = proto_mesh_units[pm.to_u64()]
+					if charge_budget_units("Node '${nid}'", units, "", mut node_units, mut node_budget_exceeded, true, mut issues) {
+						mesh_idx = .Some(pm)
+					} else {
+						skipped_for_budget = true
+					}
 				} else {
 					for pi in 0u64..doc.prototypes.len() {
 						if doc.prototypes[pi].id == eff_proto {
@@ -522,8 +615,10 @@ priv fn evaluate_scene(doc: modeler.ModelDocument, geometry: bool) -> modeler.Ev
 								combined_mods.push(eff_mods[mi].clone())
 							}
 							let (em2, sd2) = modeler.apply_modifiers(em, combined_mods, unit_scale, base_deg)
-							let emesh = evaluate_mesh("Node '${nid}'", em2, sd2, mut issues)
-							if !emesh.is_empty() {
+							let (emesh, _, rejected) = evaluate_mesh("Node '${nid}'", em2, sd2, mut node_units, mut node_budget_exceeded, true, mut issues)
+							if rejected {
+								skipped_for_budget = true
+							} else if !emesh.is_empty() {
 								let mid = meshes.len().to_u32()
 								meshes.push(move emesh)
 								mesh_names.push(nname.clone())
@@ -534,13 +629,10 @@ priv fn evaluate_scene(doc: modeler.ModelDocument, geometry: bool) -> modeler.Ev
 					}
 				}
 			}
-			if proto_mat_idx.lookup(eff_proto) is .Some(pm_i) {
-				mat_idx = pm_i
-			}
-			if mesh_idx.is_none() {
+			if mesh_idx.is_none() && !skipped_for_budget {
 				issues.push(modeler.rig_error("missing_prototype", "Node ${nid} references missing or empty prototype '${eff_proto}'"))
 			}
-		} else if need_mesh && !eff_geom.kind.is_empty() {
+		} else if need_mesh && !node_budget_exceeded && !eff_geom.kind.is_empty() {
 			let em = modeler.build_geometry(eff_geom, unit_scale)
 			let use_smooth = eff_smooth && eff_geom.smooth
 			apply_smooth_flag(mut em, use_smooth)
@@ -552,8 +644,8 @@ priv fn evaluate_scene(doc: modeler.ModelDocument, geometry: bool) -> modeler.Ev
 				eff_auto_smooth
 			}
 			let (mod_em, smooth_deg) = modeler.apply_modifiers(em, eff_mods, unit_scale, deg)
-			let emesh = evaluate_mesh("Node '${nid}'", mod_em, smooth_deg, mut issues)
-			if !emesh.is_empty() {
+			let (emesh, _, rejected) = evaluate_mesh("Node '${nid}'", mod_em, smooth_deg, mut node_units, mut node_budget_exceeded, true, mut issues)
+			if !rejected && !emesh.is_empty() {
 				let mid = meshes.len().to_u32()
 				meshes.push(move emesh)
 				mesh_names.push(nname.clone())
