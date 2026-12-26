@@ -2,6 +2,7 @@
 // All events stay inside this process.
 #import "../pkg/platform_native/csrc/window_mac.m"
 #include <assert.h>
+#include <string.h>
 #include <unistd.h>
 
 uint64_t bgn_init(uint32_t);
@@ -11,7 +12,7 @@ uint32_t bgn_surface_format(uint64_t);
 uint32_t bgn_configure_surface(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t);
 uint64_t bgn_acquire_swapchain(uint64_t);
 uint64_t bgn_begin_encoder(uint64_t);
-uint64_t bgn_begin_render(uint64_t, uint64_t, uint32_t, uint32_t, double, double, double, double,
+uint64_t bgn_begin_render(uint64_t, const uint8_t *, size_t,
                           uint32_t, uint64_t, uint32_t, uint32_t, float);
 uint64_t bgn_end_render(uint64_t);
 uint64_t bgn_finish_encoder(uint64_t);
@@ -27,8 +28,15 @@ void ban_shutdown(uint64_t);
 static void present(uint64_t dev) {
     uint64_t texture = bgn_acquire_swapchain(dev);
     assert(texture);
-    uint64_t pass = bgn_begin_render(bgn_begin_encoder(dev), texture, 0, 0,
-                                     0.06, 0.18, 0.25, 1, 0, 0, 0, 0, 1);
+    uint8_t att[44];
+    memset(att, 0, sizeof(att));
+    float cr = 0.06f, cg = 0.18f, cb = 0.25f, ca = 1.0f;
+    memcpy(att + 0, &texture, 8);
+    memcpy(att + 28, &cr, 4);
+    memcpy(att + 32, &cg, 4);
+    memcpy(att + 36, &cb, 4);
+    memcpy(att + 40, &ca, 4);
+    uint64_t pass = bgn_begin_render(bgn_begin_encoder(dev), att, sizeof(att), 0, 0, 0, 0, 1.0f);
     assert(pass);
     assert(bgn_submit(dev, bgn_finish_encoder(bgn_end_render(pass))));
     assert(bgn_present_swapchain(dev));

@@ -1442,91 +1442,6 @@ static uint64_t bgn_wrap_render_pipeline(BgnDevice *d, WGPURenderPipeline wpipe,
     return (uint64_t)(uintptr_t)rp;
 }
 
-uint64_t bgn_create_render_pipeline(
-    uint64_t dev_h,
-    uint64_t sh_h,
-    const uint8_t *vs_ptr, size_t vs_len,
-    const uint8_t *fs_ptr, size_t fs_len,
-    uint32_t color_fmt,
-    uint32_t has_depth,
-    uint32_t depth_fmt,
-    uint32_t flags,
-    uint32_t blend_mode,
-    uint32_t vertex_stride,
-    const uint8_t *attr_bytes, size_t attr_len)
-{
-    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !sh_h) return 0;
-
-    WGPUBlendState blend;
-    int use_blend = bgn_blend_state(blend_mode, &blend);
-
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = map_tex_format(color_fmt);
-    color_target.blend = use_blend ? &blend : NULL;
-    color_target.writeMask = WGPUColorWriteMask_All;
-
-    WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = (WGPUShaderModule)(uintptr_t)sh_h;
-    frag.entryPoint = bgn_sv(fs_ptr, fs_len);
-    frag.targetCount = 1;
-    frag.targets = &color_target;
-
-    WGPUVertexAttribute attrs[16];
-    WGPUVertexBufferLayout vbuf_layout = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-    uint32_t attr_count = (uint32_t)(attr_len / 12);
-    if (attr_count > 16) attr_count = 16;
-    for (uint32_t i = 0; i < attr_count; ++i) {
-        uint32_t loc = 0, off = 0, vfmt = 0;
-        memcpy(&loc, attr_bytes + i * 12 + 0, 4);
-        memcpy(&off, attr_bytes + i * 12 + 4, 4);
-        memcpy(&vfmt, attr_bytes + i * 12 + 8, 4);
-        attrs[i].format = map_vert_format(vfmt);
-        attrs[i].offset = (uint64_t)off;
-        attrs[i].shaderLocation = loc;
-    }
-
-    WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    desc.layout = NULL;
-    desc.vertex.module = (WGPUShaderModule)(uintptr_t)sh_h;
-    desc.vertex.entryPoint = bgn_sv(vs_ptr, vs_len);
-    if (vertex_stride > 0 && attr_count > 0) {
-        vbuf_layout.arrayStride = (uint64_t)vertex_stride;
-        vbuf_layout.stepMode = WGPUVertexStepMode_Vertex;
-        vbuf_layout.attributeCount = attr_count;
-        vbuf_layout.attributes = attrs;
-        desc.vertex.bufferCount = 1;
-        desc.vertex.buffers = &vbuf_layout;
-    }
-
-    desc.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-    desc.primitive.frontFace = WGPUFrontFace_CCW;
-    desc.primitive.cullMode = (flags & 1u) ? WGPUCullMode_Back : WGPUCullMode_None;
-    desc.multisample.count = 1;
-    desc.multisample.mask = 0xFFFFFFFFu;
-    uint32_t depth_only = (flags & 8u) != 0u;
-    uint32_t depth_write = (flags & 4u) == 0u;
-    desc.fragment = depth_only ? NULL : &frag;
-
-    WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
-    if (has_depth || depth_only) {
-        ds.format = map_tex_format(depth_fmt);
-        ds.depthWriteEnabled = (depth_write || depth_only) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
-        ds.depthCompare = depth_only ? WGPUCompareFunction_LessEqual : WGPUCompareFunction_Less;
-        if (depth_only) {
-            ds.depthBias = 2;
-            ds.depthBiasSlopeScale = 2.0f;
-            ds.depthBiasClamp = 0.0f;
-        }
-        desc.depthStencil = &ds;
-    }
-
-    bgn_push_validation_scope(d);
-    WGPURenderPipeline wpipe = wgpuDeviceCreateRenderPipeline(d->device, &desc);
-    int err = bgn_pop_validation_scope(d);
-    return bgn_wrap_render_pipeline(d, wpipe, err);
-}
-
 static WGPUCompareFunction map_compare_func(uint32_t code) {
     switch (code) {
         case 1u: return WGPUCompareFunction_LessEqual;
@@ -1540,67 +1455,94 @@ static WGPUCompareFunction map_compare_func(uint32_t code) {
     }
 }
 
-uint64_t bgn_create_render_pipeline_ex(
+uint64_t bgn_create_render_pipeline(
     uint64_t dev_h,
     uint64_t sh_h,
     const uint8_t *vs_ptr, size_t vs_len,
     const uint8_t *fs_ptr, size_t fs_len,
-    uint32_t color_fmt,
+    const uint8_t *color_targets_bytes, size_t color_targets_len,
     uint32_t has_depth,
     uint32_t depth_fmt,
-    uint32_t blend_mode,
+    uint32_t depth_write,
+    uint32_t depth_compare,
+    int32_t depth_bias_constant,
+    float depth_bias_slope_scale,
+    float depth_bias_clamp,
     uint32_t topology,
     uint32_t polygon_mode,
     uint32_t cull_mode,
     uint32_t sample_count,
-    uint32_t depth_write,
-    uint32_t depth_only,
-    uint32_t depth_compare,
-    uint32_t vertex_stride,
-    const uint8_t *attr_bytes, size_t attr_len)
+    const uint8_t *vbufs_bytes, size_t vbufs_len)
 {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !sh_h) return 0;
+    uint32_t color_count = (uint32_t)(color_targets_len / 8u);
+    if (!d || !sh_h || sample_count == 0u || color_count > 8u || (color_count == 0u && !has_depth)) {
+        return 0;
+    }
 
-    WGPUBlendState blend;
-    int use_blend = bgn_blend_state(blend_mode, &blend);
-
-    WGPUColorTargetState color_target = WGPU_COLOR_TARGET_STATE_INIT;
-    color_target.format = map_tex_format(color_fmt);
-    color_target.blend = use_blend ? &blend : NULL;
-    color_target.writeMask = WGPUColorWriteMask_All;
+    WGPUBlendState blends[8];
+    WGPUColorTargetState color_targets[8];
+    for (uint32_t i = 0u; i < color_count; ++i) {
+        uint32_t cf = 0u, bm = 0u;
+        memcpy(&cf, color_targets_bytes + (size_t)i * 8u + 0u, 4u);
+        memcpy(&bm, color_targets_bytes + (size_t)i * 8u + 4u, 4u);
+        int use_blend = bgn_blend_state(bm, &blends[i]);
+        color_targets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
+        color_targets[i].format = map_tex_format(cf);
+        color_targets[i].blend = use_blend ? &blends[i] : NULL;
+        color_targets[i].writeMask = WGPUColorWriteMask_All;
+    }
 
     WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
     frag.module = (WGPUShaderModule)(uintptr_t)sh_h;
     frag.entryPoint = bgn_sv(fs_ptr, fs_len);
-    frag.targetCount = 1;
-    frag.targets = &color_target;
+    frag.targetCount = color_count;
+    frag.targets = color_targets;
 
-    WGPUVertexAttribute attrs[16];
-    WGPUVertexBufferLayout vbuf_layout = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-    uint32_t attr_count = (uint32_t)(attr_len / 12);
-    if (attr_count > 16) attr_count = 16;
-    for (uint32_t i = 0; i < attr_count; ++i) {
-        uint32_t loc = 0, off = 0, vfmt = 0;
-        memcpy(&loc, attr_bytes + i * 12 + 0, 4);
-        memcpy(&off, attr_bytes + i * 12 + 4, 4);
-        memcpy(&vfmt, attr_bytes + i * 12 + 8, 4);
-        attrs[i].format = map_vert_format(vfmt);
-        attrs[i].offset = (uint64_t)off;
-        attrs[i].shaderLocation = loc;
+    WGPUVertexBufferLayout vbuf_layouts[8];
+    WGPUVertexAttribute attrs[32];
+    uint32_t vbuf_count = 0u;
+    uint32_t attr_total = 0u;
+    if (vbufs_bytes && vbufs_len >= 4u) {
+        memcpy(&vbuf_count, vbufs_bytes, 4u);
+        if (vbuf_count > 8u) return 0;
+        size_t cur = 4u;
+        for (uint32_t vi = 0u; vi < vbuf_count; ++vi) {
+            if (cur + 12u > vbufs_len) return 0;
+            uint32_t stride = 0u, step_mode = 0u, attr_count = 0u;
+            memcpy(&stride, vbufs_bytes + cur + 0u, 4u);
+            memcpy(&step_mode, vbufs_bytes + cur + 4u, 4u);
+            memcpy(&attr_count, vbufs_bytes + cur + 8u, 4u);
+            cur += 12u;
+            if ((size_t)attr_count > (vbufs_len - cur) / 12u) return 0;
+            if (attr_count > 32u - attr_total) return 0;
+            uint32_t attr_start = attr_total;
+            for (uint32_t ai = 0u; ai < attr_count; ++ai) {
+                uint32_t loc = 0u, off = 0u, vfmt = 0u;
+                memcpy(&loc, vbufs_bytes + cur + 0u, 4u);
+                memcpy(&off, vbufs_bytes + cur + 4u, 4u);
+                memcpy(&vfmt, vbufs_bytes + cur + 8u, 4u);
+                cur += 12u;
+                attrs[attr_total].format = map_vert_format(vfmt);
+                attrs[attr_total].offset = (uint64_t)off;
+                attrs[attr_total].shaderLocation = loc;
+                attr_total += 1u;
+            }
+            vbuf_layouts[vi] = (WGPUVertexBufferLayout)WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+            vbuf_layouts[vi].arrayStride = (uint64_t)stride;
+            vbuf_layouts[vi].stepMode = (step_mode == 1u) ? WGPUVertexStepMode_Instance : WGPUVertexStepMode_Vertex;
+            vbuf_layouts[vi].attributeCount = attr_count;
+            vbuf_layouts[vi].attributes = attr_count > 0u ? &attrs[attr_start] : NULL;
+        }
     }
 
     WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
     desc.layout = NULL;
     desc.vertex.module = (WGPUShaderModule)(uintptr_t)sh_h;
     desc.vertex.entryPoint = bgn_sv(vs_ptr, vs_len);
-    if (vertex_stride > 0 && attr_count > 0) {
-        vbuf_layout.arrayStride = (uint64_t)vertex_stride;
-        vbuf_layout.stepMode = WGPUVertexStepMode_Vertex;
-        vbuf_layout.attributeCount = attr_count;
-        vbuf_layout.attributes = attrs;
-        desc.vertex.bufferCount = 1;
-        desc.vertex.buffers = &vbuf_layout;
+    if (vbuf_count > 0u) {
+        desc.vertex.bufferCount = vbuf_count;
+        desc.vertex.buffers = vbuf_layouts;
     }
 
     desc.primitive.topology = (topology == 1u) ? WGPUPrimitiveTopology_LineList : WGPUPrimitiveTopology_TriangleList;
@@ -1622,109 +1564,18 @@ uint64_t bgn_create_render_pipeline_ex(
         desc.primitive.nextInChain = &prim_extras.chain;
     }
 
-    desc.multisample.count = sample_count > 0u ? sample_count : 1u;
+    desc.multisample.count = sample_count;
     desc.multisample.mask = 0xFFFFFFFFu;
-    desc.fragment = depth_only ? NULL : &frag;
-
-    WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
-    if (has_depth || depth_only) {
-        ds.format = map_tex_format(depth_fmt);
-        ds.depthWriteEnabled = (depth_write || depth_only) ? WGPUOptionalBool_True : WGPUOptionalBool_False;
-        ds.depthCompare = map_compare_func(depth_compare);
-        desc.depthStencil = &ds;
-    }
-
-    bgn_push_validation_scope(d);
-    WGPURenderPipeline wpipe = wgpuDeviceCreateRenderPipeline(d->device, &desc);
-    int err = bgn_pop_validation_scope(d);
-    return bgn_wrap_render_pipeline(d, wpipe, err);
-}
-
-uint64_t bgn_create_render_pipeline_mrt(
-    uint64_t dev_h,
-    uint64_t sh_h,
-    const uint8_t *vs_ptr, size_t vs_len,
-    const uint8_t *fs_ptr, size_t fs_len,
-    const uint8_t *color_fmts_bytes, size_t color_fmts_len,
-    uint32_t has_depth,
-    uint32_t depth_fmt,
-    uint32_t blend_mode,
-    uint32_t topology,
-    uint32_t cull_mode,
-    uint32_t sample_count,
-    uint32_t depth_write,
-    uint32_t vertex_stride,
-    const uint8_t *attr_bytes, size_t attr_len)
-{
-    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    uint32_t color_count = (uint32_t)(color_fmts_len / 4);
-    if (!d || !sh_h || color_count == 0u || color_count > 4u) return 0;
-
-    WGPUBlendState blend;
-    int use_blend = bgn_blend_state(blend_mode, &blend);
-
-    WGPUColorTargetState color_targets[4];
-    for (uint32_t i = 0; i < color_count; ++i) {
-        uint32_t cf = 0;
-        memcpy(&cf, color_fmts_bytes + i * 4, 4);
-        color_targets[i] = (WGPUColorTargetState)WGPU_COLOR_TARGET_STATE_INIT;
-        color_targets[i].format = map_tex_format(cf);
-        color_targets[i].blend = use_blend ? &blend : NULL;
-        color_targets[i].writeMask = WGPUColorWriteMask_All;
-    }
-
-    WGPUFragmentState frag = WGPU_FRAGMENT_STATE_INIT;
-    frag.module = (WGPUShaderModule)(uintptr_t)sh_h;
-    frag.entryPoint = bgn_sv(fs_ptr, fs_len);
-    frag.targetCount = color_count;
-    frag.targets = color_targets;
-
-    WGPUVertexAttribute attrs[16];
-    WGPUVertexBufferLayout vbuf_layout = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-    uint32_t attr_count = (uint32_t)(attr_len / 12);
-    if (attr_count > 16) attr_count = 16;
-    for (uint32_t i = 0; i < attr_count; ++i) {
-        uint32_t loc = 0, off = 0, vfmt = 0;
-        memcpy(&loc, attr_bytes + i * 12 + 0, 4);
-        memcpy(&off, attr_bytes + i * 12 + 4, 4);
-        memcpy(&vfmt, attr_bytes + i * 12 + 8, 4);
-        attrs[i].format = map_vert_format(vfmt);
-        attrs[i].offset = (uint64_t)off;
-        attrs[i].shaderLocation = loc;
-    }
-
-    WGPURenderPipelineDescriptor desc = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-    desc.layout = NULL;
-    desc.vertex.module = (WGPUShaderModule)(uintptr_t)sh_h;
-    desc.vertex.entryPoint = bgn_sv(vs_ptr, vs_len);
-    if (vertex_stride > 0 && attr_count > 0) {
-        vbuf_layout.arrayStride = (uint64_t)vertex_stride;
-        vbuf_layout.stepMode = WGPUVertexStepMode_Vertex;
-        vbuf_layout.attributeCount = attr_count;
-        vbuf_layout.attributes = attrs;
-        desc.vertex.bufferCount = 1;
-        desc.vertex.buffers = &vbuf_layout;
-    }
-
-    desc.primitive.topology = (topology == 1u) ? WGPUPrimitiveTopology_LineList : WGPUPrimitiveTopology_TriangleList;
-    desc.primitive.frontFace = WGPUFrontFace_CCW;
-    if (cull_mode == 1u) {
-        desc.primitive.cullMode = WGPUCullMode_Back;
-    } else if (cull_mode == 2u) {
-        desc.primitive.cullMode = WGPUCullMode_Front;
-    } else {
-        desc.primitive.cullMode = WGPUCullMode_None;
-    }
-
-    desc.multisample.count = sample_count > 0u ? sample_count : 1u;
-    desc.multisample.mask = 0xFFFFFFFFu;
-    desc.fragment = &frag;
+    desc.fragment = (color_count > 0u) ? &frag : NULL;
 
     WGPUDepthStencilState ds = WGPU_DEPTH_STENCIL_STATE_INIT;
     if (has_depth) {
         ds.format = map_tex_format(depth_fmt);
         ds.depthWriteEnabled = depth_write ? WGPUOptionalBool_True : WGPUOptionalBool_False;
-        ds.depthCompare = WGPUCompareFunction_Less;
+        ds.depthCompare = map_compare_func(depth_compare);
+        ds.depthBias = depth_bias_constant;
+        ds.depthBiasSlopeScale = depth_bias_slope_scale;
+        ds.depthBiasClamp = depth_bias_clamp;
         desc.depthStencil = &ds;
     }
 
@@ -2012,10 +1863,7 @@ void bgn_copy_tex_to_buf(uint64_t enc_h, uint64_t src_tex_h, uint64_t dst_buf_h,
 
 uint64_t bgn_begin_render(
     uint64_t enc_h,
-    uint64_t color_tex_h,
-    uint32_t load_op,
-    uint32_t store_op,
-    double cr, double cg, double cb, double ca,
+    const uint8_t *atts_bytes, size_t atts_len,
     uint32_t has_depth,
     uint64_t depth_tex_h,
     uint32_t depth_load_op,
@@ -2027,156 +1875,47 @@ uint64_t bgn_begin_render(
     BgnRenderPass *rp = (BgnRenderPass *)calloc(1, sizeof(BgnRenderPass));
     if (!rp) return 0;
     rp->enc = e;
-    if (color_tex_h == 0 && !(has_depth && depth_tex_h)) {
+
+    uint32_t count = (atts_bytes != NULL) ? (uint32_t)(atts_len / 44u) : 0u;
+    if (count > 8u || (count == 0u && !(has_depth && depth_tex_h))) {
         e->had_error = 1u;
         return (uint64_t)(uintptr_t)rp;
     }
 
-    WGPURenderPassColorAttachment color_att = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    WGPURenderPassDepthStencilAttachment depth_att = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-    WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    WGPURenderPassColorAttachment color_atts[8];
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint8_t *rec = atts_bytes + (size_t)i * 44u;
+        uint64_t target_h = 0u, resolve_h = 0u;
+        uint32_t has_resolve = 0u, load_op = 0u, store_op = 0u;
+        float cr = 0.0f, cg = 0.0f, cb = 0.0f, ca = 1.0f;
+        memcpy(&target_h, rec + 0u, 8u);
+        memcpy(&resolve_h, rec + 8u, 8u);
+        memcpy(&has_resolve, rec + 16u, 4u);
+        memcpy(&load_op, rec + 20u, 4u);
+        memcpy(&store_op, rec + 24u, 4u);
+        memcpy(&cr, rec + 28u, 4u);
+        memcpy(&cg, rec + 32u, 4u);
+        memcpy(&cb, rec + 36u, 4u);
+        memcpy(&ca, rec + 40u, 4u);
 
-    if (color_tex_h != 0) {
-        BgnTexture *ct = (BgnTexture *)(uintptr_t)color_tex_h;
-        color_att.view = bgn_attachment_view(ct);
-        color_att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-        color_att.loadOp = (load_op == 0) ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        color_att.storeOp = (store_op == 0) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
-        color_att.clearValue.r = cr;
-        color_att.clearValue.g = cg;
-        color_att.clearValue.b = cb;
-        color_att.clearValue.a = ca;
-        pass_desc.colorAttachmentCount = 1;
-        pass_desc.colorAttachments = &color_att;
-    } else {
-        pass_desc.colorAttachmentCount = 0;
-        pass_desc.colorAttachments = NULL;
-    }
-
-    if (has_depth && depth_tex_h) {
-        BgnTexture *dt = (BgnTexture *)(uintptr_t)depth_tex_h;
-        depth_att.view = bgn_attachment_view(dt);
-        depth_att.depthLoadOp = (depth_load_op == 0) ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        depth_att.depthStoreOp = (depth_store_op == 0) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
-        depth_att.depthClearValue = depth_clear;
-        if (dt->format == 10u) {
-            depth_att.stencilLoadOp = WGPULoadOp_Clear;
-            depth_att.stencilStoreOp = WGPUStoreOp_Discard;
-            depth_att.stencilClearValue = 0u;
-        }
-        pass_desc.depthStencilAttachment = &depth_att;
-    }
-
-    rp->pass = wgpuCommandEncoderBeginRenderPass(e->encoder, &pass_desc);
-    return (uint64_t)(uintptr_t)rp;
-}
-
-uint64_t bgn_begin_render_msaa(
-    uint64_t enc_h,
-    uint64_t msaa_color_tex_h,
-    uint64_t resolve_tex_h,
-    uint32_t load_op,
-    uint32_t store_op,
-    double cr, double cg, double cb, double ca,
-    uint32_t has_depth,
-    uint64_t depth_tex_h,
-    uint32_t depth_load_op,
-    uint32_t depth_store_op,
-    float depth_clear)
-{
-    BgnEncoder *e = (BgnEncoder *)(uintptr_t)enc_h;
-    if (!e || !e->encoder) return 0;
-    BgnRenderPass *rp = (BgnRenderPass *)calloc(1, sizeof(BgnRenderPass));
-    if (!rp) return 0;
-    rp->enc = e;
-    if (!msaa_color_tex_h || !resolve_tex_h) {
-        e->had_error = 1u;
-        return (uint64_t)(uintptr_t)rp;
-    }
-
-    BgnTexture *mt = (BgnTexture *)(uintptr_t)msaa_color_tex_h;
-    BgnTexture *rt = (BgnTexture *)(uintptr_t)resolve_tex_h;
-
-    WGPURenderPassColorAttachment color_att = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
-    color_att.view = bgn_attachment_view(mt);
-    color_att.resolveTarget = bgn_attachment_view(rt);
-    color_att.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-    color_att.loadOp = (load_op == 0) ? WGPULoadOp_Clear : WGPULoadOp_Load;
-    color_att.storeOp = (store_op == 0) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
-    color_att.clearValue.r = cr;
-    color_att.clearValue.g = cg;
-    color_att.clearValue.b = cb;
-    color_att.clearValue.a = ca;
-
-    WGPURenderPassDepthStencilAttachment depth_att = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-    WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    pass_desc.colorAttachmentCount = 1;
-    pass_desc.colorAttachments = &color_att;
-
-    if (has_depth && depth_tex_h) {
-        BgnTexture *dt = (BgnTexture *)(uintptr_t)depth_tex_h;
-        depth_att.view = bgn_attachment_view(dt);
-        depth_att.depthLoadOp = (depth_load_op == 0) ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        depth_att.depthStoreOp = (depth_store_op == 0) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
-        depth_att.depthClearValue = depth_clear;
-        if (dt->format == 10u) {
-            depth_att.stencilLoadOp = WGPULoadOp_Clear;
-            depth_att.stencilStoreOp = WGPUStoreOp_Discard;
-            depth_att.stencilClearValue = 0u;
-        }
-        pass_desc.depthStencilAttachment = &depth_att;
-    }
-
-    rp->pass = wgpuCommandEncoderBeginRenderPass(e->encoder, &pass_desc);
-    return (uint64_t)(uintptr_t)rp;
-}
-
-uint64_t bgn_begin_render_mrt(
-    uint64_t enc_h,
-    const uint8_t *targets_bytes, size_t targets_len,
-    const uint8_t *clears_bytes, size_t clears_len,
-    uint32_t load_op,
-    uint32_t store_op,
-    uint32_t has_depth,
-    uint64_t depth_tex_h,
-    uint32_t depth_load_op,
-    uint32_t depth_store_op,
-    float depth_clear)
-{
-    BgnEncoder *e = (BgnEncoder *)(uintptr_t)enc_h;
-    uint32_t count = (uint32_t)(targets_len / 8);
-    if (!e || !e->encoder) return 0;
-    BgnRenderPass *rp = (BgnRenderPass *)calloc(1, sizeof(BgnRenderPass));
-    if (!rp) return 0;
-    rp->enc = e;
-    if (count == 0u || count > 4u) {
-        e->had_error = 1u;
-        return (uint64_t)(uintptr_t)rp;
-    }
-
-    WGPURenderPassColorAttachment color_atts[4];
-    for (uint32_t i = 0; i < count; ++i) {
-        uint64_t th = 0;
-        memcpy(&th, targets_bytes + i * 8, 8);
-        BgnTexture *ct = (BgnTexture *)(uintptr_t)th;
+        BgnTexture *ct = (BgnTexture *)(uintptr_t)target_h;
         if (!ct) {
             e->had_error = 1u;
             return (uint64_t)(uintptr_t)rp;
         }
-
-        float cr = 0.0f, cg = 0.0f, cb = 0.0f, ca = 1.0f;
-        if ((size_t)(i + 1u) * 16u <= clears_len) {
-            memcpy(&cr, clears_bytes + i * 16 + 0, 4);
-            memcpy(&cg, clears_bytes + i * 16 + 4, 4);
-            memcpy(&cb, clears_bytes + i * 16 + 8, 4);
-            memcpy(&ca, clears_bytes + i * 16 + 12, 4);
-        }
-
         color_atts[i] = (WGPURenderPassColorAttachment)WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
         color_atts[i].view = bgn_attachment_view(ct);
+        if (has_resolve != 0u) {
+            BgnTexture *rt = (BgnTexture *)(uintptr_t)resolve_h;
+            if (!rt) {
+                e->had_error = 1u;
+                return (uint64_t)(uintptr_t)rp;
+            }
+            color_atts[i].resolveTarget = bgn_attachment_view(rt);
+        }
         color_atts[i].depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
-        color_atts[i].loadOp = (load_op == 0) ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        color_atts[i].storeOp = (store_op == 0) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
+        color_atts[i].loadOp = (load_op == 0u) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        color_atts[i].storeOp = (store_op == 0u) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
         color_atts[i].clearValue.r = (double)cr;
         color_atts[i].clearValue.g = (double)cg;
         color_atts[i].clearValue.b = (double)cb;
@@ -2186,13 +1925,13 @@ uint64_t bgn_begin_render_mrt(
     WGPURenderPassDepthStencilAttachment depth_att = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
     WGPURenderPassDescriptor pass_desc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
     pass_desc.colorAttachmentCount = count;
-    pass_desc.colorAttachments = color_atts;
+    pass_desc.colorAttachments = count > 0u ? color_atts : NULL;
 
     if (has_depth && depth_tex_h) {
         BgnTexture *dt = (BgnTexture *)(uintptr_t)depth_tex_h;
         depth_att.view = bgn_attachment_view(dt);
-        depth_att.depthLoadOp = (depth_load_op == 0) ? WGPULoadOp_Clear : WGPULoadOp_Load;
-        depth_att.depthStoreOp = (depth_store_op == 0) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
+        depth_att.depthLoadOp = (depth_load_op == 0u) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        depth_att.depthStoreOp = (depth_store_op == 0u) ? WGPUStoreOp_Store : WGPUStoreOp_Discard;
         depth_att.depthClearValue = depth_clear;
         if (dt->format == 10u) {
             depth_att.stencilLoadOp = WGPULoadOp_Clear;
@@ -2495,6 +2234,27 @@ uint32_t bgn_poll_fence(uint64_t dev_h, uint64_t seq) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
     if (!d) return 0u;
     (void)(wgpuDevicePoll(d->device, WGPU_FALSE, NULL) & 1u);
+    return (d->completed_seq >= seq) ? 1u : 0u;
+}
+
+void bgn_wait_idle(uint64_t dev_h) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (!d || !d->device) return;
+    for (uint32_t tries = 0u; tries < 64u; ++tries) {
+        WGPUBool empty = wgpuDevicePoll(d->device, WGPU_TRUE, NULL);
+        if (d->completed_seq >= d->submit_seq || empty) break;
+    }
+}
+
+uint32_t bgn_wait_fence(uint64_t dev_h, uint64_t seq) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (!d || !d->device) return 0u;
+    if (seq == 0u || d->completed_seq >= seq) return 1u;
+    if (seq > d->submit_seq) return 0u;
+    for (uint32_t tries = 0u; tries < 64u && d->completed_seq < seq; ++tries) {
+        WGPUBool empty = wgpuDevicePoll(d->device, WGPU_TRUE, NULL);
+        if (d->completed_seq >= seq || empty) break;
+    }
     return (d->completed_seq >= seq) ? 1u : 0u;
 }
 

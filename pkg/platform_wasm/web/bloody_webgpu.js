@@ -62,11 +62,7 @@ export const WASM_OP = Object.freeze({
   DRAW_INDIRECT: 38,
   DRAW_INDEXED_INDIRECT: 39,
   CREATE_TEXTURE_ARRAY: 40,
-  CREATE_RENDER_PIPELINE_EX: 41,
-  BEGIN_RENDER_PASS_MSAA: 42,
   WRITE_TEX_MIP: 43,
-  CREATE_RENDER_PIPELINE_MRT: 44,
-  BEGIN_RENDER_PASS_MRT: 45,
   CREATE_TIMESTAMP_QUERY_SET: 46,
   WRITE_TIMESTAMP: 47,
   RESOLVE_TIMESTAMPS: 48,
@@ -77,7 +73,7 @@ const WASM_OP_MIN_PAYLOAD = Object.freeze({
   [WASM_OP.WRITE_BUF]: 12,
   [WASM_OP.DRAW]: 16,
   [WASM_OP.DRAW_INDEXED]: 20,
-  [WASM_OP.SUBMIT]: 0,
+  [WASM_OP.SUBMIT]: 8,
   [WASM_OP.SET_SCISSOR]: 16,
   [WASM_OP.WRITE_TEX]: 12,
   [WASM_OP.CREATE_BUFFER]: 20,
@@ -86,13 +82,13 @@ const WASM_OP_MIN_PAYLOAD = Object.freeze({
   [WASM_OP.DESTROY_TEXTURE]: 4,
   [WASM_OP.COMPILE_SHADER]: 12,
   [WASM_OP.DESTROY_SHADER]: 4,
-  [WASM_OP.CREATE_RENDER_PIPELINE]: 44,
+  [WASM_OP.CREATE_RENDER_PIPELINE]: 68,
   [WASM_OP.DESTROY_RENDER_PIPELINE]: 4,
   [WASM_OP.CREATE_COMPUTE_PIPELINE]: 12,
   [WASM_OP.DESTROY_COMPUTE_PIPELINE]: 4,
   [WASM_OP.CREATE_BIND_GROUP]: 8,
   [WASM_OP.DESTROY_BIND_GROUP]: 4,
-  [WASM_OP.BEGIN_RENDER_PASS_FULL]: 52,
+  [WASM_OP.BEGIN_RENDER_PASS_FULL]: 24,
   [WASM_OP.SET_RENDER_PIPELINE]: 4,
   [WASM_OP.SET_RENDER_BIND_GROUP]: 8,
   [WASM_OP.SET_VERTEX_BUFFER]: 24,
@@ -108,22 +104,12 @@ const WASM_OP_MIN_PAYLOAD = Object.freeze({
   [WASM_OP.DRAW_INDIRECT]: 12,
   [WASM_OP.DRAW_INDEXED_INDIRECT]: 12,
   [WASM_OP.CREATE_TEXTURE_ARRAY]: 40,
-  [WASM_OP.CREATE_RENDER_PIPELINE_EX]: 68,
-  [WASM_OP.BEGIN_RENDER_PASS_MSAA]: 52,
   [WASM_OP.WRITE_TEX_MIP]: 28,
-  [WASM_OP.CREATE_RENDER_PIPELINE_MRT]: 56,
-  [WASM_OP.BEGIN_RENDER_PASS_MRT]: 32,
   [WASM_OP.CREATE_TIMESTAMP_QUERY_SET]: 8,
   [WASM_OP.WRITE_TIMESTAMP]: 8,
   [WASM_OP.RESOLVE_TIMESTAMPS]: 24,
   [WASM_OP.DESTROY_TIMESTAMP_QUERY_SET]: 4,
 });
-
-const PIPE_FLAG_CULL_BACK = 1;
-const PIPE_FLAG_DEPTH_WRITE = 4;
-const PIPE_FLAG_DEPTH_ONLY = 8;
-
-const PASS_FLAG_DEPTH_ONLY = 1;
 
 const BG_KIND_BUFFER = 1;
 const BG_KIND_TEXTURE = 2;
@@ -304,7 +290,8 @@ function storeOpFromCode(code) {
   return code === 1 ? "discard" : "store";
 }
 
-export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
+export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", options = {}) {
+  const onFenceCompleted = typeof options?.onFenceCompleted === "function" ? options.onFenceCompleted : null;
   const buffers = new Map();
   const bufferMeta = new Map();
   const textures = new Map();
@@ -417,6 +404,8 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
     draws: 0,
     dispatches: 0,
     bufferCopies: 0,
+    lastSubmittedFenceId: 0,
+    lastCompletedFenceId: 0,
   };
 
   function deleteSwapVariants(pipeId) {
@@ -746,6 +735,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           break;
         }
         case WASM_OP.SUBMIT: {
+          const fenceId = readU64Le(dv, off);
           if (activeRenderPass) {
             flushRenderBindGroups();
             activeRenderPass.end();
@@ -771,6 +761,20 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
             encoder = null;
             stats.submits++;
             flushPendingDestroys();
+          }
+          if (fenceId > 0) {
+            if (fenceId > stats.lastSubmittedFenceId) {
+              stats.lastSubmittedFenceId = fenceId;
+            }
+            if (typeof device.queue.onSubmittedWorkDone === "function") {
+              const submittedFenceId = fenceId;
+              Promise.resolve(device.queue.onSubmittedWorkDone()).then(() => {
+                if (submittedFenceId > stats.lastCompletedFenceId) {
+                  stats.lastCompletedFenceId = submittedFenceId;
+                  if (onFenceCompleted) onFenceCompleted(submittedFenceId);
+                }
+              });
+            }
           }
           break;
         }
@@ -904,32 +908,67 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
         case WASM_OP.CREATE_RENDER_PIPELINE: {
           const id = dv.getUint32(off, true);
           const shaderId = dv.getUint32(off + 4, true);
-          const colorFmt = textureFormatFromCode(dv.getUint32(off + 8, true));
+          const colorCount = dv.getUint32(off + 8, true);
           const hasDepth = dv.getUint32(off + 12, true) !== 0;
           const depthFmt = textureFormatFromCode(dv.getUint32(off + 16, true));
-          const flags = dv.getUint32(off + 20, true);
-          const blendCode = dv.getUint32(off + 24, true);
-          const vertexStride = dv.getUint32(off + 28, true);
-          const attrCount = dv.getUint32(off + 32, true);
+          const depthWrite = dv.getUint32(off + 20, true) !== 0;
+          const depthCompare = compareFunctionFromCode(dv.getUint32(off + 24, true));
+          const depthBiasConstant = dv.getInt32(off + 28, true);
+          const depthBiasSlopeScale = dv.getFloat32(off + 32, true);
+          const depthBiasClamp = dv.getFloat32(off + 36, true);
+          const topoCode = dv.getUint32(off + 40, true);
+          const _polyCode = dv.getUint32(off + 44, true);
+          const cullCode = dv.getUint32(off + 48, true);
+          const sampleCount = Math.max(1, dv.getUint32(off + 52, true));
+          const vbufCount = dv.getUint32(off + 56, true);
 
           const shader = shaders.get(shaderId);
           if (!shader) {
             throw new Error(`Bloody WebGPU: render pipeline ${id} references unknown shader ${shaderId}`);
           }
 
-          let cur = off + 36;
-          if (cur + attrCount * 12 + 8 > cmdEnd) {
-            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE attrCount (${attrCount}) exceeds payload (${plen})`);
+          let cur = off + 60;
+          if (cur + colorCount * 8 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE colorCount (${colorCount}) exceeds payload (${plen})`);
           }
-          const attributes = [];
-          for (let i = 0; i < attrCount; i++) {
-            const shaderLocation = dv.getUint32(cur, true);
-            const attrOffset = dv.getUint32(cur + 4, true);
-            const attrFormat = vertexFormatFromCode(dv.getUint32(cur + 8, true));
-            attributes.push({ shaderLocation, offset: attrOffset, format: attrFormat });
-            cur += 12;
+          const targets = [];
+          for (let i = 0; i < colorCount; i++) {
+            const fmt = textureFormatFromCode(dv.getUint32(cur, true));
+            const blendCode = dv.getUint32(cur + 4, true);
+            targets.push({ format: fmt, blend: blendStateFromCode(blendCode) });
+            cur += 8;
           }
 
+          const vertexBuffers = [];
+          for (let vi = 0; vi < vbufCount; vi++) {
+            if (cur + 12 > cmdEnd) {
+              throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE vbufCount (${vbufCount}) exceeds payload (${plen})`);
+            }
+            const arrayStride = dv.getUint32(cur, true);
+            const stepModeCode = dv.getUint32(cur + 4, true);
+            const attrCount = dv.getUint32(cur + 8, true);
+            cur += 12;
+            if (cur + attrCount * 12 > cmdEnd) {
+              throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE attrCount (${attrCount}) exceeds payload (${plen})`);
+            }
+            const attributes = [];
+            for (let ai = 0; ai < attrCount; ai++) {
+              const shaderLocation = dv.getUint32(cur, true);
+              const attrOffset = dv.getUint32(cur + 4, true);
+              const attrFormat = vertexFormatFromCode(dv.getUint32(cur + 8, true));
+              attributes.push({ shaderLocation, offset: attrOffset, format: attrFormat });
+              cur += 12;
+            }
+            vertexBuffers.push({
+              arrayStride,
+              stepMode: stepModeCode === 1 ? "instance" : "vertex",
+              attributes,
+            });
+          }
+
+          if (cur + 4 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE vsLen exceeds payload (${plen})`);
+          }
           const vsLen = dv.getUint32(cur, true);
           cur += 4;
           if (cur + vsLen + 4 > cmdEnd) {
@@ -945,47 +984,32 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           }
           const fsEntry = textDecoder.decode(u8.subarray(cur, cur + fsLen));
 
-          const cullBack = (flags & PIPE_FLAG_CULL_BACK) !== 0;
-          const depthWrite = (flags & PIPE_FLAG_DEPTH_WRITE) !== 0;
-          const depthOnly = (flags & PIPE_FLAG_DEPTH_ONLY) !== 0;
-
-          const vertex = {
-            module: shader,
-            entryPoint: vsEntry,
-            buffers: vertexStride > 0 && attributes.length > 0
-              ? [{ arrayStride: vertexStride, stepMode: "vertex", attributes }]
-              : [],
-          };
-
+          const cullMode = cullCode === 1 ? "back" : cullCode === 2 ? "front" : "none";
+          const topology = topoCode === 1 ? "line-list" : "triangle-list";
           const pipeDesc = {
             layout: "auto",
-            vertex,
-            primitive: {
-              topology: "triangle-list",
-              frontFace: "ccw",
-              cullMode: cullBack ? "back" : "none",
-            },
+            vertex: { module: shader, entryPoint: vsEntry, buffers: vertexBuffers },
+            primitive: { topology, frontFace: "ccw", cullMode },
+            multisample: { count: sampleCount },
           };
 
-          if (!depthOnly) {
+          if (targets.length > 0) {
             pipeDesc.fragment = {
               module: shader,
               entryPoint: fsEntry,
-              targets: [{ format: colorFmt, blend: blendStateFromCode(blendCode) }],
+              targets,
             };
           }
 
-          if (hasDepth || depthOnly) {
+          if (hasDepth) {
             pipeDesc.depthStencil = {
               format: depthFmt,
-              depthWriteEnabled: depthWrite || depthOnly,
-              depthCompare: depthOnly ? "less-equal" : "less",
+              depthWriteEnabled: depthWrite,
+              depthCompare,
+              depthBias: depthBiasConstant,
+              depthBiasSlopeScale,
+              depthBiasClamp,
             };
-            if (depthOnly) {
-              pipeDesc.depthStencil.depthBias = 2;
-              pipeDesc.depthStencil.depthBiasSlopeScale = 2.0;
-              pipeDesc.depthStencil.depthBiasClamp = 0.0;
-            }
           }
 
           const pipe = device.createRenderPipeline(pipeDesc);
@@ -1060,52 +1084,107 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           break;
         }
         case WASM_OP.BEGIN_RENDER_PASS_FULL: {
-          const colorTexId = dv.getUint32(off, true);
-          const loadOp = loadOpFromCode(dv.getUint32(off + 4, true));
-          const storeOp = storeOpFromCode(dv.getUint32(off + 8, true));
-          const clearValue = {
-            r: dv.getFloat32(off + 12, true),
-            g: dv.getFloat32(off + 16, true),
-            b: dv.getFloat32(off + 20, true),
-            a: dv.getFloat32(off + 24, true),
-          };
-          const hasDepth = dv.getUint32(off + 28, true) !== 0;
-          const depthTexId = dv.getUint32(off + 32, true);
-          const depthLoadOp = loadOpFromCode(dv.getUint32(off + 36, true));
-          const depthStoreOp = storeOpFromCode(dv.getUint32(off + 40, true));
-          const depthClearValue = dv.getFloat32(off + 44, true);
-          const flags = dv.getUint32(off + 48, true);
-          const depthOnly = (flags & PASS_FLAG_DEPTH_ONLY) !== 0;
-
-          const enc = ensureEncoder();
-          const passDesc = { colorAttachments: [] };
+          const count = dv.getUint32(off, true);
+          let cur = off + 4;
+          if (cur + count * 36 + 20 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: BEGIN_RENDER_PASS_FULL count (${count}) exceeds payload (${plen})`);
+          }
+          const colorAttachments = [];
           activePassWidth = 0;
           activePassHeight = 0;
           activePassSwapSlots = [];
-          if (!depthOnly) {
-            let colorView;
-            if (colorTexId === 0) {
-              const scTex = ctx.getCurrentTexture();
-              colorView = scTex.createView();
-              activePassWidth = scTex.width || 0;
-              activePassHeight = scTex.height || 0;
-              activePassSwapSlots = [0];
-            } else {
-              const rec = textures.get(colorTexId);
-              if (!rec) {
-                throw new Error(`Bloody WebGPU: render pass references unknown color texture ${colorTexId}`);
+          activePassCanvasBlit = null;
+
+          for (let i = 0; i < count; i++) {
+            const targetTexId = dv.getUint32(cur, true);
+            const hasResolve = dv.getUint32(cur + 4, true) !== 0;
+            const resolveTexId = dv.getUint32(cur + 8, true);
+            const loadOp = loadOpFromCode(dv.getUint32(cur + 12, true));
+            const storeOp = storeOpFromCode(dv.getUint32(cur + 16, true));
+            const clearValue = {
+              r: dv.getFloat32(cur + 20, true),
+              g: dv.getFloat32(cur + 24, true),
+              b: dv.getFloat32(cur + 28, true),
+              a: dv.getFloat32(cur + 32, true),
+            };
+            cur += 36;
+
+            if (hasResolve) {
+              const msaaRec = textures.get(targetTexId);
+              if (!msaaRec) {
+                throw new Error(`Bloody WebGPU: MSAA render pass references unknown color texture ${targetTexId}`);
               }
-              colorView = createAttachmentView(rec.texture);
-              activePassWidth = rec.width || 0;
-              activePassHeight = rec.height || 0;
+              let resolveView;
+              if (resolveTexId === 0) {
+                const canvasView = ctx.getCurrentTexture().createView();
+                if (msaaRec.format !== format) {
+                  if (!msaaRec.canvasResolveTexture) {
+                    msaaRec.canvasResolveTexture = device.createTexture({
+                      size: [msaaRec.width, msaaRec.height, 1],
+                      format: msaaRec.format,
+                      usage: TEX_USAGE_RENDER_ATTACHMENT | TEX_USAGE_TEXTURE_BINDING,
+                      mipLevelCount: 1,
+                      sampleCount: 1,
+                    });
+                    msaaRec.canvasResolveBindGroup = null;
+                  }
+                  resolveView = createAttachmentView(msaaRec.canvasResolveTexture);
+                  activePassCanvasBlit = { rec: msaaRec, dstView: canvasView };
+                } else {
+                  resolveView = canvasView;
+                  activePassSwapSlots.push(i);
+                }
+              } else {
+                const resRec = textures.get(resolveTexId);
+                if (!resRec) {
+                  throw new Error(`Bloody WebGPU: MSAA render pass references unknown resolve texture ${resolveTexId}`);
+                }
+                resolveView = createAttachmentView(resRec.texture);
+              }
+              if (activePassWidth === 0) {
+                activePassWidth = msaaRec.width || 0;
+                activePassHeight = msaaRec.height || 0;
+              }
+              colorAttachments.push({
+                view: createAttachmentView(msaaRec.texture),
+                resolveTarget: resolveView,
+                loadOp,
+                storeOp,
+                clearValue,
+              });
+            } else {
+              let view;
+              if (targetTexId === 0) {
+                const scTex = ctx.getCurrentTexture();
+                view = scTex.createView();
+                activePassSwapSlots.push(i);
+                if (activePassWidth === 0) {
+                  activePassWidth = scTex.width || 0;
+                  activePassHeight = scTex.height || 0;
+                }
+              } else {
+                const rec = textures.get(targetTexId);
+                if (!rec) {
+                  throw new Error(`Bloody WebGPU: render pass references unknown color texture ${targetTexId}`);
+                }
+                view = createAttachmentView(rec.texture);
+                if (activePassWidth === 0) {
+                  activePassWidth = rec.width || 0;
+                  activePassHeight = rec.height || 0;
+                }
+              }
+              colorAttachments.push({ view, loadOp, storeOp, clearValue });
             }
-            passDesc.colorAttachments.push({
-              view: colorView,
-              loadOp,
-              storeOp,
-              clearValue,
-            });
           }
+
+          const hasDepth = dv.getUint32(cur, true) !== 0;
+          const depthTexId = dv.getUint32(cur + 4, true);
+          const depthLoadOp = loadOpFromCode(dv.getUint32(cur + 8, true));
+          const depthStoreOp = storeOpFromCode(dv.getUint32(cur + 12, true));
+          const depthClearValue = dv.getFloat32(cur + 16, true);
+
+          const enc = ensureEncoder();
+          const passDesc = { colorAttachments };
           if (hasDepth) {
             const drec = textures.get(depthTexId);
             if (!drec) {
@@ -1126,7 +1205,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           activeRenderPass = enc.beginRenderPass(passDesc);
           activeRenderPipe = null;
           activeRenderPipeId = 0;
-          activePassCanvasBlit = null;
           pendingRenderBindGroups.clear();
           stats.renderPasses++;
           break;
@@ -1366,161 +1444,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
           });
           break;
         }
-        case WASM_OP.CREATE_RENDER_PIPELINE_EX: {
-          const id = dv.getUint32(off, true);
-          const shaderId = dv.getUint32(off + 4, true);
-          const colorFmt = textureFormatFromCode(dv.getUint32(off + 8, true));
-          const hasDepth = dv.getUint32(off + 12, true) !== 0;
-          const depthFmt = textureFormatFromCode(dv.getUint32(off + 16, true));
-          const blendCode = dv.getUint32(off + 20, true);
-          const topoCode = dv.getUint32(off + 24, true);
-          const _polyCode = dv.getUint32(off + 28, true);
-          const cullCode = dv.getUint32(off + 32, true);
-          const sampleCount = Math.max(1, dv.getUint32(off + 36, true));
-          const depthWrite = dv.getUint32(off + 40, true) !== 0;
-          const depthOnly = dv.getUint32(off + 44, true) !== 0;
-          const depthCompare = compareFunctionFromCode(dv.getUint32(off + 48, true));
-          const stride = dv.getUint32(off + 52, true);
-          const attrCount = dv.getUint32(off + 56, true);
-          let cur = off + 60;
-          if (cur + attrCount * 12 + 8 > cmdEnd) {
-            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_EX attrCount (${attrCount}) exceeds payload (${plen})`);
-          }
-          const attrs = [];
-          for (let i = 0; i < attrCount; i++) {
-            attrs.push({
-              shaderLocation: dv.getUint32(cur, true),
-              offset: dv.getUint32(cur + 4, true),
-              format: vertexFormatFromCode(dv.getUint32(cur + 8, true)),
-            });
-            cur += 12;
-          }
-          const vsLen = dv.getUint32(cur, true); cur += 4;
-          if (cur + vsLen + 4 > cmdEnd) {
-            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_EX vsLen (${vsLen}) exceeds payload (${plen})`);
-          }
-          const vsEntry = textDecoder.decode(u8.subarray(cur, cur + vsLen)); cur += vsLen;
-          const fsLen = dv.getUint32(cur, true); cur += 4;
-          if (cur + fsLen > cmdEnd) {
-            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_EX fsLen (${fsLen}) exceeds payload (${plen})`);
-          }
-          const fsEntry = textDecoder.decode(u8.subarray(cur, cur + fsLen));
-
-          const module = shaders.get(shaderId);
-          if (!module) {
-            throw new Error(`Bloody WebGPU: render pipeline ex ${id} references unknown shader ${shaderId}`);
-          }
-          const vertexBuffers = stride > 0 && attrs.length > 0
-            ? [{ arrayStride: stride, attributes: attrs }]
-            : [];
-          const cullMode = cullCode === 1 ? "back" : cullCode === 2 ? "front" : "none";
-          const topology = topoCode === 1 ? "line-list" : "triangle-list";
-          const desc = {
-            layout: "auto",
-            vertex: { module, entryPoint: vsEntry, buffers: vertexBuffers },
-            primitive: { topology, frontFace: "ccw", cullMode },
-            multisample: { count: sampleCount },
-          };
-          if (!depthOnly) {
-            const target = { format: colorFmt, blend: blendStateFromCode(blendCode) };
-            desc.fragment = { module, entryPoint: fsEntry, targets: [target] };
-          }
-          if (hasDepth || depthOnly) {
-            desc.depthStencil = {
-              format: depthFmt,
-              depthWriteEnabled: depthWrite,
-              depthCompare,
-            };
-          }
-          if (renderPipelines.has(id)) {
-            invalidateBindGroupsForPipeline("r", id);
-          }
-          renderPipelines.set(id, device.createRenderPipeline(desc));
-          renderPipelineDescs.set(id, desc);
-          deleteSwapVariants(id);
-          break;
-        }
-        case WASM_OP.BEGIN_RENDER_PASS_MSAA: {
-          const msaaTexId = dv.getUint32(off, true);
-          const resolveTexId = dv.getUint32(off + 4, true);
-          const loadOp = loadOpFromCode(dv.getUint32(off + 8, true));
-          const storeOp = storeOpFromCode(dv.getUint32(off + 12, true));
-          const clearValue = {
-            r: dv.getFloat32(off + 16, true),
-            g: dv.getFloat32(off + 20, true),
-            b: dv.getFloat32(off + 24, true),
-            a: dv.getFloat32(off + 28, true),
-          };
-          const hasDepth = dv.getUint32(off + 32, true) !== 0;
-          const depthTexId = dv.getUint32(off + 36, true);
-          const depthLoadOp = loadOpFromCode(dv.getUint32(off + 40, true));
-          const depthStoreOp = storeOpFromCode(dv.getUint32(off + 44, true));
-          const depthClearValue = dv.getFloat32(off + 48, true);
-
-          const msaaRec = textures.get(msaaTexId);
-          if (!msaaRec) {
-            throw new Error(`Bloody WebGPU: MSAA pass references unknown MSAA texture ${msaaTexId}`);
-          }
-          let resolveView;
-          activePassSwapSlots = [];
-          activePassCanvasBlit = null;
-          if (resolveTexId === 0) {
-            const canvasView = ctx.getCurrentTexture().createView();
-            if (msaaRec.format !== format) {
-              if (!msaaRec.canvasResolveTexture) {
-                msaaRec.canvasResolveTexture = device.createTexture({
-                  size: [msaaRec.width, msaaRec.height, 1],
-                  format: msaaRec.format,
-                  usage: TEX_USAGE_RENDER_ATTACHMENT | TEX_USAGE_TEXTURE_BINDING,
-                  mipLevelCount: 1,
-                  sampleCount: 1,
-                });
-                msaaRec.canvasResolveBindGroup = null;
-              }
-              resolveView = createAttachmentView(msaaRec.canvasResolveTexture);
-              activePassCanvasBlit = { rec: msaaRec, dstView: canvasView };
-            } else {
-              resolveView = canvasView;
-              activePassSwapSlots = [0];
-            }
-          } else {
-            const resRec = textures.get(resolveTexId);
-            if (!resRec) {
-              throw new Error(`Bloody WebGPU: MSAA pass references unknown resolve texture ${resolveTexId}`);
-            }
-            resolveView = createAttachmentView(resRec.texture);
-          }
-          const enc = ensureEncoder();
-          activePassWidth = msaaRec.width || 0;
-          activePassHeight = msaaRec.height || 0;
-          const passDesc = {
-            colorAttachments: [{
-              view: createAttachmentView(msaaRec.texture),
-              resolveTarget: resolveView,
-              loadOp,
-              storeOp,
-              clearValue,
-            }],
-          };
-          if (hasDepth) {
-            const drec = textures.get(depthTexId);
-            if (!drec) {
-              throw new Error(`Bloody WebGPU: MSAA pass references unknown depth texture ${depthTexId}`);
-            }
-            passDesc.depthStencilAttachment = buildDepthStencilAttachment(
-              drec,
-              depthLoadOp,
-              depthStoreOp,
-              depthClearValue,
-            );
-          }
-          activeRenderPass = enc.beginRenderPass(passDesc);
-          activeRenderPipe = null;
-          activeRenderPipeId = 0;
-          pendingRenderBindGroups.clear();
-          stats.renderPasses++;
-          break;
-        }
         case WASM_OP.WRITE_TEX_MIP: {
           const texId = dv.getUint32(off, true);
           const mipLevel = dv.getUint32(off + 4, true);
@@ -1546,151 +1469,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm") {
               [copyW, copyH, 1],
             );
           }
-          break;
-        }
-        case WASM_OP.CREATE_RENDER_PIPELINE_MRT: {
-          const id = dv.getUint32(off, true);
-          const shaderId = dv.getUint32(off + 4, true);
-          const colorCount = dv.getUint32(off + 8, true);
-          let cur = off + 12;
-          if (cur + colorCount * 4 + 36 + 8 > cmdEnd) {
-            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_MRT colorCount (${colorCount}) exceeds payload (${plen})`);
-          }
-          const colorFmts = [];
-          for (let i = 0; i < colorCount; i++) {
-            colorFmts.push(textureFormatFromCode(dv.getUint32(cur, true)));
-            cur += 4;
-          }
-          const hasDepth = dv.getUint32(cur, true) !== 0; cur += 4;
-          const depthFmt = textureFormatFromCode(dv.getUint32(cur, true)); cur += 4;
-          const blendCode = dv.getUint32(cur, true); cur += 4;
-          const topoCode = dv.getUint32(cur, true); cur += 4;
-          const cullCode = dv.getUint32(cur, true); cur += 4;
-          const sampleCount = Math.max(1, dv.getUint32(cur, true)); cur += 4;
-          const depthWrite = dv.getUint32(cur, true) !== 0; cur += 4;
-          const stride = dv.getUint32(cur, true); cur += 4;
-          const attrCount = dv.getUint32(cur, true); cur += 4;
-          if (cur + attrCount * 12 + 8 > cmdEnd) {
-            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_MRT attrCount (${attrCount}) exceeds payload (${plen})`);
-          }
-          const attrs = [];
-          for (let i = 0; i < attrCount; i++) {
-            attrs.push({
-              shaderLocation: dv.getUint32(cur, true),
-              offset: dv.getUint32(cur + 4, true),
-              format: vertexFormatFromCode(dv.getUint32(cur + 8, true)),
-            });
-            cur += 12;
-          }
-          const vsLen = dv.getUint32(cur, true); cur += 4;
-          if (cur + vsLen + 4 > cmdEnd) {
-            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_MRT vsLen (${vsLen}) exceeds payload (${plen})`);
-          }
-          const vsEntry = textDecoder.decode(u8.subarray(cur, cur + vsLen)); cur += vsLen;
-          const fsLen = dv.getUint32(cur, true); cur += 4;
-          if (cur + fsLen > cmdEnd) {
-            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE_MRT fsLen (${fsLen}) exceeds payload (${plen})`);
-          }
-          const fsEntry = textDecoder.decode(u8.subarray(cur, cur + fsLen));
-
-          const module = shaders.get(shaderId);
-          if (!module) {
-            throw new Error(`Bloody WebGPU: MRT pipeline ${id} references unknown shader ${shaderId}`);
-          }
-          const targets = colorFmts.map((fmt) => ({ format: fmt, blend: blendStateFromCode(blendCode) }));
-          const vertexBuffers = stride > 0 && attrs.length > 0
-            ? [{ arrayStride: stride, attributes: attrs }]
-            : [];
-          const desc = {
-            layout: "auto",
-            vertex: { module, entryPoint: vsEntry, buffers: vertexBuffers },
-            fragment: { module, entryPoint: fsEntry, targets },
-            primitive: {
-              topology: topoCode === 1 ? "line-list" : "triangle-list",
-              frontFace: "ccw",
-              cullMode: cullCode === 1 ? "back" : cullCode === 2 ? "front" : "none",
-            },
-            multisample: { count: sampleCount },
-          };
-          if (hasDepth) {
-            desc.depthStencil = { format: depthFmt, depthWriteEnabled: depthWrite, depthCompare: "less" };
-          }
-          if (renderPipelines.has(id)) {
-            invalidateBindGroupsForPipeline("r", id);
-          }
-          renderPipelines.set(id, device.createRenderPipeline(desc));
-          renderPipelineDescs.set(id, desc);
-          deleteSwapVariants(id);
-          break;
-        }
-        case WASM_OP.BEGIN_RENDER_PASS_MRT: {
-          const count = dv.getUint32(off, true);
-          const loadOp = loadOpFromCode(dv.getUint32(off + 4, true));
-          const storeOp = storeOpFromCode(dv.getUint32(off + 8, true));
-          let cur = off + 12;
-          if (cur + count * 20 + 20 > cmdEnd) {
-            throw new Error(`Bloody WebGPU: BEGIN_RENDER_PASS_MRT count (${count}) exceeds payload (${plen})`);
-          }
-          const colorAttachments = [];
-          activePassWidth = 0;
-          activePassHeight = 0;
-          activePassSwapSlots = [];
-          for (let i = 0; i < count; i++) {
-            const texId = dv.getUint32(cur, true);
-            const clearValue = {
-              r: dv.getFloat32(cur + 4, true),
-              g: dv.getFloat32(cur + 8, true),
-              b: dv.getFloat32(cur + 12, true),
-              a: dv.getFloat32(cur + 16, true),
-            };
-            cur += 20;
-            let view;
-            if (texId === 0) {
-              const scTex = ctx.getCurrentTexture();
-              view = scTex.createView();
-              activePassSwapSlots.push(i);
-              if (activePassWidth === 0) {
-                activePassWidth = scTex.width || 0;
-                activePassHeight = scTex.height || 0;
-              }
-            } else {
-              const rec = textures.get(texId);
-              if (!rec) throw new Error(`Bloody WebGPU: MRT pass references unknown color texture ${texId}`);
-              view = createAttachmentView(rec.texture);
-              if (activePassWidth === 0) {
-                activePassWidth = rec.width || 0;
-                activePassHeight = rec.height || 0;
-              }
-            }
-            colorAttachments.push({ view, loadOp, storeOp, clearValue });
-          }
-          const hasDepth = dv.getUint32(cur, true) !== 0;
-          const depthTexId = dv.getUint32(cur + 4, true);
-          const depthLoadOp = loadOpFromCode(dv.getUint32(cur + 8, true));
-          const depthStoreOp = storeOpFromCode(dv.getUint32(cur + 12, true));
-          const depthClearValue = dv.getFloat32(cur + 16, true);
-          const enc = ensureEncoder();
-          const passDesc = { colorAttachments };
-          if (hasDepth) {
-            const drec = textures.get(depthTexId);
-            if (!drec) throw new Error(`Bloody WebGPU: MRT pass references unknown depth texture ${depthTexId}`);
-            if (activePassWidth === 0) {
-              activePassWidth = drec.width || 0;
-              activePassHeight = drec.height || 0;
-            }
-            passDesc.depthStencilAttachment = buildDepthStencilAttachment(
-              drec,
-              depthLoadOp,
-              depthStoreOp,
-              depthClearValue,
-            );
-          }
-          activeRenderPass = enc.beginRenderPass(passDesc);
-          activeRenderPipe = null;
-          activeRenderPipeId = 0;
-          activePassCanvasBlit = null;
-          pendingRenderBindGroups.clear();
-          stats.renderPasses++;
           break;
         }
         case WASM_OP.CREATE_TIMESTAMP_QUERY_SET: {

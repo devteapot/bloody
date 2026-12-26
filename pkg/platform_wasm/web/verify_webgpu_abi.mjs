@@ -192,6 +192,9 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
       }
       log.submits++;
     },
+    onSubmittedWorkDone() {
+      return Promise.resolve();
+    },
   };
 
   const device = {
@@ -708,29 +711,79 @@ assert.equal(log.destroyedTextures, 4, "all 4 textures must be destroyed cleanly
 
 executor.destroy();
 
+class CmdBuilder {
+  constructor() { this.chunks = []; }
+  op(code, buildFn) {
+    const p = [];
+    const w = {
+      u: (v) => { const b = new ArrayBuffer(4); new DataView(b).setUint32(0, v >>> 0, true); p.push(new Uint8Array(b)); return w; },
+      q: (v) => { const b = new ArrayBuffer(8); const dv = new DataView(b); dv.setUint32(0, v >>> 0, true); dv.setUint32(4, Math.floor(v / 4294967296) >>> 0, true); p.push(new Uint8Array(b)); return w; },
+      f: (v) => { const b = new ArrayBuffer(4); new DataView(b).setFloat32(0, v, true); p.push(new Uint8Array(b)); return w; },
+      s: (str) => { const u = new TextEncoder().encode(str); w.u(u.length); p.push(u); return w; },
+      raw: (arr) => { p.push(arr instanceof Uint8Array ? arr : new Uint8Array(arr)); return w; },
+    };
+    if (buildFn) buildFn(w);
+    const plen = p.reduce((acc, c) => acc + c.byteLength, 0);
+    const hdr = new Uint8Array(8);
+    const dv = new DataView(hdr.buffer);
+    dv.setUint32(0, code, true);
+    dv.setUint32(4, plen, true);
+    this.chunks.push(hdr, ...p);
+    return this;
+  }
+  bytes() {
+    const total = this.chunks.reduce((acc, c) => acc + c.byteLength, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of this.chunks) { out.set(c, off); off += c.byteLength; }
+    return out;
+  }
+}
+
 const pipeMock = createStrictMockGpuDevice("bgra8unorm");
 const pipeExec = createBloodyWebGpuExecutor(pipeMock.device, pipeMock.ctx, "bgra8unorm");
 {
-  const words = [];
-  const cmd = (op, payload) => words.push(op, payload.length * 4, ...payload);
-  const entry = [4, 0x6e69616d];
-  const attr = [0, 0, 1];
-  cmd(WASM_OP.COMPILE_SHADER, [1, 0, 4, 0x6e69616d]);
+  const b = new CmdBuilder();
+  b.op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s("main"));
   let id = 10;
   for (const code of BLEND_CODES) {
-    cmd(WASM_OP.CREATE_RENDER_PIPELINE, [id++, 1, 0, 0, 2, 0, code, 12, 1, ...attr, ...entry, ...entry]);
-    cmd(WASM_OP.CREATE_RENDER_PIPELINE_EX, [id++, 1, 0, 1, 2, code, 0, 0, 0, 1, 1, 0, 4, 12, 1, ...attr, ...entry, ...entry]);
-    cmd(WASM_OP.CREATE_RENDER_PIPELINE_MRT, [id++, 1, 2, 0, 3, 0, 2, code, 0, 0, 1, 0, 12, 1, ...attr, ...entry, ...entry]);
+    // Single target with instance + vertex buffer layouts and depth bias
+    b.op(WASM_OP.CREATE_RENDER_PIPELINE, (p) =>
+      p.u(id++).u(1).u(1).u(1).u(2).u(1).u(4).u(2).f(1.5).f(0.0).u(0).u(0).u(0).u(1).u(2)
+        .u(0).u(code)
+        .u(12).u(0).u(1).u(0).u(0).u(1)
+        .u(16).u(1).u(1).u(1).u(0).u(2)
+        .s("main").s("main"),
+    );
+    // 2-target MRT with per-target blend modes
+    b.op(WASM_OP.CREATE_RENDER_PIPELINE, (p) =>
+      p.u(id++).u(1).u(2).u(1).u(2).u(1).u(0).u(0).f(0.0).f(0.0).u(0).u(0).u(0).u(1).u(1)
+        .u(0).u(code).u(3).u(BLEND_OPAQUE)
+        .u(12).u(0).u(1).u(0).u(0).u(1)
+        .s("main").s("main"),
+    );
   }
-  pipeExec.executeBytes(new Uint8Array(new Uint32Array(words).buffer));
+  pipeExec.executeBytes(b.bytes());
 }
-assert.equal(pipeMock.log.renderPipelines.length, BLEND_CODES.length * 3);
+assert.equal(pipeMock.log.renderPipelines.length, BLEND_CODES.length * 2);
 pipeMock.log.renderPipelines.forEach((p, i) => {
-  const want = blendStateFromCode(BLEND_CODES[Math.floor(i / 3)]);
-  assert.equal(p.desc.fragment.targets.length, i % 3 === 2 ? 2 : 1);
-  for (const t of p.desc.fragment.targets) assert.deepEqual(t.blend, want, `pipeline ${i} has the wrong blend state`);
-  assert.equal(p.desc.vertex.buffers[0].arrayStride, 12, `pipeline ${i} has the wrong vertex stride`);
-  if (i % 3 === 1) assert.equal(p.desc.depthStencil.depthCompare, "greater-equal", "EX pipelines must decode depth_compare");
+  const want = blendStateFromCode(BLEND_CODES[Math.floor(i / 2)]);
+  if (i % 2 === 0) {
+    assert.equal(p.desc.fragment.targets.length, 1);
+    assert.deepEqual(p.desc.fragment.targets[0].blend, want, `pipeline ${i} has the wrong blend state`);
+    assert.equal(p.desc.vertex.buffers.length, 2);
+    assert.equal(p.desc.vertex.buffers[0].arrayStride, 12);
+    assert.equal(p.desc.vertex.buffers[0].stepMode, "vertex");
+    assert.equal(p.desc.vertex.buffers[1].arrayStride, 16);
+    assert.equal(p.desc.vertex.buffers[1].stepMode, "instance");
+    assert.equal(p.desc.depthStencil.depthCompare, "greater-equal");
+    assert.equal(p.desc.depthStencil.depthBias, 2);
+    assert.equal(p.desc.depthStencil.depthBiasSlopeScale, 1.5);
+  } else {
+    assert.equal(p.desc.fragment.targets.length, 2);
+    assert.deepEqual(p.desc.fragment.targets[0].blend, want, `MRT pipeline ${i} target 0 has wrong blend`);
+    assert.equal(p.desc.fragment.targets[1].blend, undefined, `MRT pipeline ${i} target 1 must be opaque`);
+  }
 });
 pipeExec.destroy();
 
@@ -743,13 +796,17 @@ const section = (src, start, end) => {
 };
 
 // Full GPU opcode parity check: every unified WASM_OP_* constant in pkg/gpu_api/ vs bloody_webgpu.js.
-const DEPRECATED_LEGACY_OPS = new Set([
+const DELETED_OPCODES = new Set([
   "CLEAR_PASS",
   "SET_BLEND",
   "DEFINE_TEX",
   "BEGIN_RT",
   "END_RT",
   "SET_TEX_SAMPLER",
+  "CREATE_RENDER_PIPELINE_EX",
+  "BEGIN_RENDER_PASS_MSAA",
+  "CREATE_RENDER_PIPELINE_MRT",
+  "BEGIN_RENDER_PASS_MRT",
 ]);
 
 function verifyWasmOpcodeParity() {
@@ -767,14 +824,14 @@ function verifyWasmOpcodeParity() {
       if (!m) continue;
       const name = m[1];
       const val = Number(m[2]);
-      if (DEPRECATED_LEGACY_OPS.has(name)) continue;
+      assert.ok(!DELETED_OPCODES.has(name), `Deleted legacy/duplicate opcode gpu_api.WASM_OP_${name} must not exist in ${file}`);
       assert.ok(!bloodOps.has(name), `Duplicate Blood opcode constant gpu_api.WASM_OP_${name} in ${file}`);
       assert.ok(!bloodByVal.has(val), `Duplicate Blood opcode value ${val} (${bloodByVal.get(val)} vs ${name}) in ${file}`);
       bloodOps.set(name, val);
       bloodByVal.set(val, name);
     }
   }
-  assert.ok(bloodOps.size >= 43, `Expected at least 43 unified GPU opcodes in pkg/gpu_api/, found ${bloodOps.size}`);
+  assert.ok(bloodOps.size >= 39, `Expected at least 39 unified GPU opcodes in pkg/gpu_api/, found ${bloodOps.size}`);
 
   const webgpuSrc = readSource("pkg/platform_wasm/web/bloody_webgpu.js");
   const jsBlock = section(webgpuSrc, "export const WASM_OP = Object.freeze({", "});");
@@ -787,7 +844,7 @@ function verifyWasmOpcodeParity() {
     assert.ok(m, `Unexpected entry in bloody_webgpu.js WASM_OP table: "${line}"`);
     const name = m[1];
     const val = Number(m[2]);
-    assert.ok(!DEPRECATED_LEGACY_OPS.has(name), `Legacy opcode WASM_OP.${name} must not exist in bloody_webgpu.js`);
+    assert.ok(!DELETED_OPCODES.has(name), `Deleted opcode WASM_OP.${name} must not exist in bloody_webgpu.js`);
     assert.ok(!jsOps.has(name), `Duplicate JS opcode key WASM_OP.${name} in bloody_webgpu.js`);
     assert.ok(!jsByVal.has(val), `Duplicate JS opcode value ${val} (${jsByVal.get(val)} vs ${name}) in bloody_webgpu.js`);
     jsOps.set(name, val);
@@ -856,52 +913,51 @@ for (const [file, fn] of [
 assert.deepEqual(blendStateFromCode(BLEND_MULTIPLY).color, { srcFactor: "dst", dstFactor: "one-minus-src-alpha", operation: "add" });
 
 // 8. Regression tests for S8-67..S8-78 (WebGPU & Web2D)
-class CmdBuilder {
-  constructor() { this.chunks = []; }
-  op(code, buildFn) {
-    const p = [];
-    const w = {
-      u: (v) => { const b = new ArrayBuffer(4); new DataView(b).setUint32(0, v >>> 0, true); p.push(new Uint8Array(b)); return w; },
-      q: (v) => { const b = new ArrayBuffer(8); const dv = new DataView(b); dv.setUint32(0, v >>> 0, true); dv.setUint32(4, Math.floor(v / 4294967296) >>> 0, true); p.push(new Uint8Array(b)); return w; },
-      f: (v) => { const b = new ArrayBuffer(4); new DataView(b).setFloat32(0, v, true); p.push(new Uint8Array(b)); return w; },
-      s: (str) => { const u = new TextEncoder().encode(str); w.u(u.length); p.push(u); return w; },
-      raw: (arr) => { p.push(arr instanceof Uint8Array ? arr : new Uint8Array(arr)); return w; },
-    };
-    if (buildFn) buildFn(w);
-    const plen = p.reduce((acc, c) => acc + c.byteLength, 0);
-    const hdr = new Uint8Array(8);
-    const dv = new DataView(hdr.buffer);
-    dv.setUint32(0, code, true);
-    dv.setUint32(4, plen, true);
-    this.chunks.push(hdr, ...p);
-    return this;
+// Helpers for unified CREATE_RENDER_PIPELINE and BEGIN_RENDER_PASS_FULL payloads in CmdBuilder
+function encSimplePipe(p, id, shaderId, colorFmts = [1], { sampleCount = 1, blend = 0, vs = "vs", fs = "fs" } = {}) {
+  p.u(id).u(shaderId).u(colorFmts.length).u(0).u(2).u(0).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(sampleCount).u(0);
+  for (const fmt of colorFmts) p.u(fmt).u(blend);
+  p.s(vs).s(fs);
+}
+function encPass(p, colors, depth = null) {
+  p.u(colors.length);
+  for (const c of colors) {
+    const hasRes = c.resolve !== undefined ? 1 : 0;
+    const cl = c.clear ?? [0, 0, 0, 1];
+    p.u(c.target).u(hasRes).u(c.resolve ?? 0).u(c.load ?? 0).u(c.store ?? 0).f(cl[0]).f(cl[1]).f(cl[2]).f(cl[3]);
   }
-  bytes() {
-    const total = this.chunks.reduce((acc, c) => acc + c.byteLength, 0);
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const c of this.chunks) { out.set(c, off); off += c.byteLength; }
-    return out;
+  if (depth) {
+    p.u(1).u(depth.target).u(depth.load ?? 0).u(depth.store ?? 0).f(depth.clear ?? 1);
+  } else {
+    p.u(0).u(0).u(0).u(0).f(1);
   }
 }
 
 // S8-67: DRAW_INDIRECT and DRAW_INDEXED_INDIRECT (with pending bind group flushed)
 {
   const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
-  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
+  const completedFences = [];
+  const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm", {
+    onFenceCompleted: (fid) => completedFences.push(fid),
+  });
   const b = new CmdBuilder()
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s("vs/fs"))
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(9).q(20).q(0x108))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.DRAW_INDIRECT, (p) => p.u(9).q(0))
     .op(WASM_OP.DRAW_INDEXED_INDIRECT, (p) => p.u(9).q(0))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(7));
   ex.executeBytes(b.bytes());
   assert.equal(m.log.renderPasses[0].indirectDraws.length, 1, "S8-67: drawIndirect must execute");
   assert.equal(m.log.renderPasses[0].indexedIndirectDraws.length, 1, "S8-67: drawIndexedIndirect must execute");
+  assert.equal(ex.stats.lastSubmittedFenceId, 7, "SUBMIT must record submitted fence_id");
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(ex.stats.lastCompletedFenceId, 7, "onSubmittedWorkDone must advance lastCompletedFenceId");
+  assert.deepEqual(completedFences, [7], "onFenceCompleted callback must fire with decoded fence_id");
   ex.destroy();
 }
 
@@ -911,16 +967,16 @@ class CmdBuilder {
   const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
   const b = new CmdBuilder()
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s("wgsl"))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(6).u(4).u(4).u(6).u(2).u(0).q(6).u(1).u(1)) // cube
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(7).u(4).u(4).u(1).u(1).u(0).q(6).u(1).u(1)) // 1-layer 2d-array
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(2).u(0).u(2).u(6).q(0).q(0).u(1).u(2).u(7).q(0).q(0))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   ex.executeBytes(b.bytes());
   const bgEntries = m.log.bindGroups[0].entries;
   assert.equal(bgEntries[0].resource.dimension, "cube", "S8-68: cube texture view must pass dimension='cube'");
@@ -928,7 +984,7 @@ class CmdBuilder {
   ex.destroy();
 }
 
-// S8-69: depth24plus-stencil8 sets stencilLoadOp/stencilStoreOp across FULL, MSAA, and MRT passes
+// S8-69: depth24plus-stencil8 sets stencilLoadOp/stencilStoreOp across single, MSAA, and MRT passes
 {
   const m = createStrictMockGpuDevice("bgra8unorm");
   const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
@@ -937,13 +993,13 @@ class CmdBuilder {
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(6).u(16).u(16).u(10).q(0x10).u(1).u(1)) // depth24plus-stencil8
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(7).u(16).u(16).u(0).q(0x10).u(1).u(4)) // MSAA color
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(8).u(16).u(16).u(10).q(0x10).u(1).u(4)) // MSAA depth24plus-stencil8
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(5).u(0).u(0).f(0).f(0).f(0).f(1).u(1).u(6).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 5 }], { target: 6, load: 0, store: 0 }))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(7).u(5).u(0).u(0).f(0).f(0).f(0).f(1).u(1).u(8).u(1).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 7, resolve: 5 }], { target: 8, load: 1, store: 0 }))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(1).u(0).u(0).u(5).f(0).f(0).f(0).f(1).u(1).u(6).u(0).u(1).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 5 }], { target: 6, load: 0, store: 1 }))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   ex.executeBytes(b.bytes());
   assert.equal(m.log.renderPasses.length, 3);
   assert.equal(m.log.renderPasses[0].desc.depthStencilAttachment.stencilLoadOp, "clear");
@@ -977,14 +1033,14 @@ class CmdBuilder {
   const b = new CmdBuilder()
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s("wgsl"))
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(9).q(64).q(0x28))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.SET_VERTEX_BUFFER, (p) => p.u(0).u(9).q(0).q(0))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
     .op(WASM_OP.DESTROY_BUFFER, (p) => p.u(9))
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   ex.executeBytes(b.bytes());
   assert.equal(m.log.submits, 1);
   assert.equal(m.log.destroyedBuffers, 1, "S8-71: buffer must be destroyed after submit");
@@ -1036,14 +1092,14 @@ class CmdBuilder {
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(unusedBindingWgsl))
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(2).q(16).q(0x48))
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(3).u(2).u(2).u(0).q(0x06).u(1).u(1))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(2).u(0).u(1).u(2).q(0).q(16).u(1).u(2).u(3).q(0).q(0))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   assert.throws(() => ex.executeBytes(bad.bytes()), /binding index 1 not present in the bind group layout/,
     "R2-S8-7: strict mock must reject bind group entries dropped by layout:'auto'");
   ex.destroy();
@@ -1061,15 +1117,15 @@ class CmdBuilder {
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(12).u(64).u(64).u(4).u(1).u(0).q(0x14).u(1).u(1)) // 4-layer color
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(13).u(64).u(64).u(4).u(1).u(2).q(0x14).u(1).u(1)) // 4-layer depth
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(14).u(64).u(64).u(0).q(0x10).u(1).u(4))      // MSAA color
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(10).u(0).u(0).f(0).f(0).f(0).f(1).u(1).u(11).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 10 }], { target: 11 }))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(12).u(0).u(0).f(0).f(0).f(0).f(1).u(1).u(13).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 12 }], { target: 13 }))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(14).u(10).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 14, resolve: 10 }]))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(2).u(0).u(0).u(10).f(0).f(0).f(0).f(1).u(12).f(0).f(0).f(0).f(1).u(1).u(13).u(0).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 10 }, { target: 12 }], { target: 13 }))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   ex.executeBytes(b.bytes());
   assert.equal(m.log.renderPasses.length, 4, "R3-S8-3: mipmapped and layered render passes must all succeed");
   ex.destroy();
@@ -1089,7 +1145,7 @@ class CmdBuilder {
     .op(WASM_OP.WRITE_BUF, (p) => p.u(2).u(2).u(4).raw([9, 9, 9, 9]))
     .op(WASM_OP.WRITE_BUF, (p) => p.u(2).u(5).u(1).raw([42]))
     .op(WASM_OP.COPY_BUFFER, (p) => p.u(1).q(0).u(3).q(0).q(8))
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   ex.executeBytes(b.bytes());
   assert.deepEqual([...ex.resources.buffers.get(1).bytes], [9, 9, 9, 9, 9, 6, 7, 8],
     "R3-S8-4: 5-byte write at offset 0 must preserve trailing bytes");
@@ -1141,29 +1197,27 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     // Offscreen MRT attachment (rgba16float)
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(12).u(64).u(64).u(3).q(0x10).u(1).u(1))
     // MSAA pipeline compiled for bgra8unorm (code 1), sampleCount=4
-    .op(WASM_OP.CREATE_RENDER_PIPELINE_EX, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).u(4).u(0).u(0).u(0).u(0).u(0).s("vs").s("fs1"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1], { sampleCount: 4, fs: "fs1" }))
     // MRT pipeline compiled for [rgba16float (3), bgra8unorm (1)]
-    .op(WASM_OP.CREATE_RENDER_PIPELINE_MRT, (p) => p.u(2).u(1).u(2).u(3).u(1).u(0).u(2).u(0).u(0).u(0).u(1).u(0).u(0).u(0).s("vs").s("fs2"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 2, 1, [3, 1], { fs: "fs2" }))
     // MSAA pass resolving bgra8unorm MSAA tex to rgba8unorm canvas (0)
-    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 10, resolve: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
     // MSAA pass resolving rgba8unorm MSAA tex to rgba8unorm canvas (0)
-    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(11).u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 11, resolve: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
     // MRT pass targeting [offscreen rgba16float (12), canvas rgba8unorm (0)]
-    .op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(2).u(0).u(0).u(12).f(0).f(0).f(0).f(1).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 12 }, { target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(2))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   ex.executeBytes(b.bytes());
   assert.equal(m.log.renderPasses.length, 4, "R4-S8-2/R5-S8-3: MSAA (plus canvas blit) and MRT passes to rgba8unorm canvas must all validate");
-  // Pass 0 renders into tex 10 (bgra8unorm) with pipeline 1 (bgra8unorm) and resolves to internal bgra8unorm target,
-  // followed by Pass 1 blitting to the rgba8unorm canvas so tex 10 remains the single MSAA backing texture.
   assert.equal(m.log.renderPasses[0].pipelines[0].desc.fragment.targets[0].format, "bgra8unorm");
   assert.equal(m.log.renderPasses[1].desc.colorAttachments[0].view.isSwapchain, true);
   assert.equal(m.log.renderPasses[1].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
@@ -1174,19 +1228,18 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
   // R5-S8-3: offscreen MSAA resolve and canvas MSAA resolve share the same MSAA backing texture in both orders
   const bMsaaShare = new CmdBuilder()
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(15).u(64).u(64).u(1).q(0x10).u(1).u(1))
-    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(15).u(0).u(0).f(1).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 10, resolve: 15, clear: [1, 0, 0, 1] }]))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(0).u(1).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 10, resolve: 0, load: 1 }]))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(0).u(0).u(0).f(0).f(1).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 10, resolve: 0, clear: [0, 1, 0, 1] }]))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(10).u(15).u(1).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 10, resolve: 15, load: 1 }]))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(2));
   const beforeMsaa = m.log.renderPasses.length;
   ex.executeBytes(bMsaaShare.bytes());
   const msaaTexId = ex.resources.textures.get(10).texture.id;
-  // Pass indices: +0 (offscreen), +1 (canvas MSAA), +2 (canvas blit), +3 (canvas MSAA), +4 (canvas blit), +5 (offscreen)
   assert.equal(m.log.renderPasses[beforeMsaa + 0].desc.colorAttachments[0].view.textureId, msaaTexId);
   assert.equal(m.log.renderPasses[beforeMsaa + 1].desc.colorAttachments[0].view.textureId, msaaTexId);
   assert.equal(m.log.renderPasses[beforeMsaa + 2].desc.colorAttachments[0].view.isSwapchain, true);
@@ -1234,11 +1287,11 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     .op(WASM_OP.END_COMPUTE)
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(52).u(0).s(swRenderA))
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(53).u(0).s(swRenderB))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(52).u(52).u(0).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(53).u(53).u(0).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 52, 52, [0]))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 53, 53, [0]))
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(52).u(1).u(0).u(1).u(51).q(0).q(16))
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(53).u(2).u(0).u(1).u(51).q(0).q(16).u(1).u(1).u(51).q(0).q(16))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(52))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(52))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
@@ -1246,7 +1299,7 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(53))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(3));
   ex.executeBytes(bSw.bytes());
 
   // R4-S8-7: small WRITE_TEX into an existing 8x8 texture updates in place without replacing it
@@ -1281,16 +1334,16 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(wgsl))
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(20).u(16).u(16).u(10).q(0x14).u(1).u(1)) // depth24plus-stencil8
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(21).u(16).u(16).u(2).u(1).u(10).q(0x14).u(1).u(1)) // 2d-array depth24plus-stencil8
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(2).u(0).u(2).u(20).q(0).q(0).u(1).u(2).u(21).q(0).q(0))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(1).u(20).u(0).u(0).f(1).u(1))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [], { target: 20 }))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   ex.executeBytes(b.bytes());
   assert.equal(m.log.renderPasses[0].desc.depthStencilAttachment.view.aspect, "all");
   assert.equal(m.log.bindGroups[0].entries[0].resource.aspect, "depth-only",
@@ -1507,23 +1560,22 @@ pbrHudRgbaExec.destroy();
   const m = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 64, swapchainHeight: 64 });
   const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
 
-  // S4-1: short payloads throw on WebGPU, and deleted legacy opcodes are rejected as unknown opcodes
-  for (const legacyCode of [1, 6, 9, 11, 12, 50]) {
+  // S4-1: short payloads throw on WebGPU, and deleted legacy/duplicate opcodes are rejected as unknown opcodes
+  for (const legacyCode of [1, 6, 9, 11, 12, 41, 42, 44, 45, 50]) {
     assert.throws(
       () => ex.executeBytes(new CmdBuilder().op(legacyCode, (p) => p.u(0).u(0).u(0).u(0).u(0).u(0).u(0).u(0)).bytes()),
       /unknown opcode/,
-      `Legacy opcode ${legacyCode} must be rejected`,
+      `Deleted opcode ${legacyCode} must be rejected`,
     );
   }
   const shortCases = [
+    ["SUBMIT", new CmdBuilder().op(WASM_OP.SUBMIT, (p) => p.u(1))],
     ["SET_SCISSOR", new CmdBuilder().op(WASM_OP.SET_SCISSOR, (p) => p.u(0).u(0))],
     ["CREATE_BUFFER", new CmdBuilder().op(WASM_OP.CREATE_BUFFER, (p) => p.u(1).q(16))],
     ["CREATE_BIND_GROUP", new CmdBuilder().op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1))],
     ["CREATE_RENDER_PIPELINE", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1))],
     ["CREATE_COMPUTE_PIPELINE", new CmdBuilder().op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(1).u(1))],
     ["BEGIN_RENDER_PASS_FULL", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0))],
-    ["BEGIN_RENDER_PASS_MSAA", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_MSAA, (p) => p.u(1).u(0))],
-    ["BEGIN_RENDER_PASS_MRT", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(0).u(0).u(0))],
   ];
   for (const [label, builder] of shortCases) {
     assert.throws(() => ex.executeBytes(builder.bytes()), /short payload/, `S4-1: ${label} short payload must throw`);
@@ -1538,11 +1590,10 @@ pbrHudRgbaExec.destroy();
     ["COMPILE_SHADER codeLen", new CmdBuilder().op(WASM_OP.COMPILE_SHADER, (p) => p.u(2).u(0).u(999).raw([65, 66, 67, 68]))],
     ["CREATE_COMPUTE_PIPELINE entryLen", new CmdBuilder().op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(2).u(1).u(64).raw([109, 97, 105, 110]))],
     ["CREATE_BIND_GROUP entryCount", new CmdBuilder().op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(2).u(5))],
-    ["CREATE_RENDER_PIPELINE attrCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(1).u(0).u(2).u(0).u(0).u(12).u(4).u(0).u(0))],
-    ["CREATE_RENDER_PIPELINE vsLen", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).u(100).u(0))],
-    ["CREATE_RENDER_PIPELINE_EX attrCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE_EX, (p) => p.u(2).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).u(1).u(0).u(0).u(0).u(12).u(3).u(0).u(0))],
-    ["CREATE_RENDER_PIPELINE_MRT colorCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE_MRT, (p) => p.u(2).u(1).u(10).u(0).u(0).u(0).u(0).u(0).u(1).u(0).u(0).u(0).u(0).u(0))],
-    ["BEGIN_RENDER_PASS_MRT count", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_MRT, (p) => p.u(4).u(0).u(0).u(0).u(0).u(0).u(0).f(1))],
+    ["CREATE_RENDER_PIPELINE colorCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(10).u(0).u(2).u(0).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(1).u(0).u(0).u(0))],
+    ["CREATE_RENDER_PIPELINE vbufCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(0).u(1).u(2).u(1).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(1).u(5).u(0).u(0))],
+    ["CREATE_RENDER_PIPELINE vsLen", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(0).u(1).u(2).u(1).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(1).u(0).u(100).u(0))],
+    ["BEGIN_RENDER_PASS_FULL count", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(4).u(0).u(0).u(0).u(0).f(1))],
     ["WRITE_TEX dims", new CmdBuilder().op(WASM_OP.WRITE_TEX, (p) => p.u(5).u(16).u(16).raw([1, 2, 3, 4]))],
   ];
   for (const [label, builder] of overrunCases) {
@@ -1556,11 +1607,11 @@ pbrHudRgbaExec.destroy();
 
   // S4-7: unsigned scissor width/height >= 0x80000000 clamps to target size instead of wrapping negative to 0
   const bScissor = new CmdBuilder()
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_SCISSOR, (p) => p.u(0).u(0).u(0x80000000).u(0xFFFFFFFF))
     .op(WASM_OP.SET_SCISSOR, (p) => p.u(0x80000000).u(0).u(32).u(32))
     .op(WASM_OP.END_RENDER_PASS)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   ex.executeBytes(bScissor.bytes());
   assert.deepEqual(m.log.renderPasses.at(-1).scissors, [
     { x: 0, y: 0, w: 64, h: 64 },
@@ -1593,11 +1644,11 @@ pbrHudRgbaExec.destroy();
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(201).u(0).s(rWgsl2))
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(202).u(0).s(cWgsl1))
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(203).u(0).s(cWgsl2))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(300).u(200).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 300, 200, [1]))
     .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(301).u(202).s("main"))
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(300).u(1).u(0).u(1).u(200).q(0).q(16))
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(301).u(1).u(0).u(1).u(201).q(0).q(16))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(300))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(300))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
@@ -1608,9 +1659,9 @@ pbrHudRgbaExec.destroy();
     .op(WASM_OP.DISPATCH, (p) => p.u(1).u(1).u(1))
     .op(WASM_OP.END_COMPUTE)
     // Replace pipeline IDs 300 and 301 in place and draw/dispatch with the same bind groups
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(300).u(201).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 300, 201, [1]))
     .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(301).u(203).s("main"))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(300))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(300))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
@@ -1620,7 +1671,7 @@ pbrHudRgbaExec.destroy();
     .op(WASM_OP.SET_COMPUTE_BIND_GROUP, (p) => p.u(0).u(301))
     .op(WASM_OP.DISPATCH, (p) => p.u(1).u(1).u(1))
     .op(WASM_OP.END_COMPUTE)
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(2));
   const rpBefore = m.log.renderPasses.length;
   const cpBefore = m.log.computePasses.length;
   ex.executeBytes(bReplace.bytes());
@@ -1647,7 +1698,7 @@ pbrHudRgbaExec.destroy();
     .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(8).raw([10, 11, 12, 13, 14, 15, 16, 17]))
     .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(1).u(1).raw([99]))
     .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(3).u(2).raw([77, 88]))
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   ex.executeBytes(b.bytes());
   assert.deepEqual([...ex.resources.buffers.get(1).bytes], [10, 99, 12, 77, 88, 15, 16, 17],
     "R2-S4-2: MAP_READ | COPY_DST buffer must merge unaligned writes against prior aligned bytes");
@@ -1662,7 +1713,7 @@ pbrHudRgbaExec.destroy();
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(1).q(8).q(0x0c)) // COPY_SRC | COPY_DST
     .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(0).u(8).raw([1, 2, 3, 4, 5, 6, 7, 8]))
     .op(WASM_OP.WRITE_BUF, (p) => p.u(1).u(2).u(3).raw([55, 66, 77]))
-    .op(WASM_OP.SUBMIT);
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
   exNoComp.executeBytes(bNoComp.bytes());
   assert.deepEqual([...exNoComp.resources.buffers.get(1).bytes], [1, 2, 55, 66, 77, 6, 7, 8],
     "R2-S4-2: device without createComputePipeline must merge unaligned writes against prior aligned bytes");
