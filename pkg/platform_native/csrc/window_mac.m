@@ -1041,7 +1041,7 @@ void bpn_window_set_title(uint64_t h, const uint8_t *title, size_t len) {
 
 uint64_t bpn_window_keys_mask(uint64_t h) {
     BpnWindow *win = (BpnWindow *)h;
-    return win ? win->keys | win->pressed : 0;
+    return win ? win->keys : 0;
 }
 
 uint64_t bpn_window_keys_pressed_mask(uint64_t h) {
@@ -1057,7 +1057,7 @@ uint64_t bpn_window_keys_released_mask(uint64_t h) {
 uint64_t bpn_window_hid_word(uint64_t h, uint32_t word_idx) {
     BpnWindow *win = (BpnWindow *)h;
     if (!win || word_idx >= 4u) return 0;
-    return win->hidKeys[word_idx] | win->hidPressed[word_idx];
+    return win->hidKeys[word_idx];
 }
 
 uint64_t bpn_window_hid_pressed_word(uint64_t h, uint32_t word_idx) {
@@ -1182,7 +1182,7 @@ float bpn_window_mouse_x(uint64_t h) { return h ? ((BpnWindow *)h)->mouseX : 0; 
 float bpn_window_mouse_y(uint64_t h) { return h ? ((BpnWindow *)h)->mouseY : 0; }
 uint32_t bpn_window_mouse_buttons(uint64_t h) {
     BpnWindow *win = (BpnWindow *)h;
-    return win ? win->buttons | win->clicks : 0;
+    return win ? win->buttons : 0;
 }
 uint32_t bpn_window_mouse_pressed(uint64_t h) {
     BpnWindow *win = (BpnWindow *)h;
@@ -1191,6 +1191,42 @@ uint32_t bpn_window_mouse_pressed(uint64_t h) {
 uint32_t bpn_window_mouse_released(uint64_t h) {
     BpnWindow *win = (BpnWindow *)h;
     return win ? win->mouseReleased : 0;
+}
+
+uint64_t bpn_window_open_headless(uint32_t w, uint32_t h) {
+    return bpn_window_open((const uint8_t *)"Headless", 8u, w, h);
+}
+
+void bpn_window_inject_key(uint64_t h, uint64_t action_bit, uint32_t hid, uint32_t down) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win) return;
+    uint8_t hcode = (hid <= 255u) ? (uint8_t)hid : 0u;
+    if (down != 0u) {
+        if (action_bit && (win->keys & action_bit) == 0ull) win->pendingPressed |= action_bit;
+        win->keys |= action_bit;
+        if (hcode && !hidIsSet(win->hidKeys, hcode)) hidSetBit(win->pendingHidPressed, hcode);
+        hidSetBit(win->hidKeys, hcode);
+    } else {
+        if (action_bit && (win->keys & action_bit) != 0ull) win->pendingReleased |= action_bit;
+        win->keys &= ~action_bit;
+        if (hcode && hidIsSet(win->hidKeys, hcode)) hidSetBit(win->pendingHidReleased, hcode);
+        hidClearBit(win->hidKeys, hcode);
+    }
+}
+
+void bpn_window_inject_mouse_button(uint64_t h, uint32_t btn_bit, uint32_t down, float x, float y) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win) return;
+    win->mouseX = x;
+    win->mouseY = y;
+    if (btn_bit == 0u) return;
+    if (down != 0u) {
+        if ((win->buttons & btn_bit) == 0u) win->pendingClicks |= btn_bit;
+        win->buttons |= btn_bit;
+    } else {
+        if ((win->buttons & btn_bit) != 0u) win->pendingMouseReleased |= btn_bit;
+        win->buttons &= ~btn_bit;
+    }
 }
 
 static uint8_t *g_mac_clip_buf = NULL;

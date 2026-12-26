@@ -8,6 +8,7 @@
 #include <webgpu/wgpu.h>
 
 #define BGN_MAX_SURFACES 8u
+#define BGN_DEFAULT_MAX_TEXTURE_DIM_2D 8192u
 
 typedef struct BgnTexture {
     WGPUTexture texture;
@@ -415,6 +416,24 @@ static WGPUPresentMode bgn_pick_present_mode(
     return caps->presentModes[0];
 }
 
+static uint32_t bgn_device_max_texture_dim_2d(const BgnDevice *d) {
+    if (!d || !d->device) {
+        return BGN_DEFAULT_MAX_TEXTURE_DIM_2D;
+    }
+    WGPULimits limits = WGPU_LIMITS_INIT;
+    if (wgpuDeviceGetLimits(d->device, &limits) != WGPUStatus_Success ||
+        limits.maxTextureDimension2D == 0u ||
+        limits.maxTextureDimension2D == WGPU_LIMIT_U32_UNDEFINED) {
+        return BGN_DEFAULT_MAX_TEXTURE_DIM_2D;
+    }
+    return limits.maxTextureDimension2D;
+}
+
+static int bgn_surface_dims_valid(const BgnDevice *d, uint32_t width, uint32_t height) {
+    uint32_t max_dim = bgn_device_max_texture_dim_2d(d);
+    return (width > 0u && height > 0u && width <= max_dim && height <= max_dim) ? 1 : 0;
+}
+
 static uint32_t bgn_configure_surface_slot(
     BgnDevice *d,
     BgnSurfaceSlot *slot,
@@ -424,7 +443,8 @@ static uint32_t bgn_configure_surface_slot(
     uint32_t requested_fmt,
     uint32_t vsync)
 {
-    if (!d || !d->adapter || !d->device || !slot || !slot->surface || width == 0u || height == 0u) {
+    if (!d || !d->adapter || !d->device || !slot || !slot->surface ||
+        !bgn_surface_dims_valid(d, width, height)) {
         return 0u;
     }
 
@@ -744,7 +764,9 @@ uint64_t bgn_device_init_for_surface(
     uint32_t height,
     uint32_t force_fallback)
 {
-    if (width == 0u || height == 0u || !bgn_surface_handles_valid(kind, handle_a, handle_b)) {
+    if (width == 0u || height == 0u ||
+        width > BGN_DEFAULT_MAX_TEXTURE_DIM_2D || height > BGN_DEFAULT_MAX_TEXTURE_DIM_2D ||
+        !bgn_surface_handles_valid(kind, handle_a, handle_b)) {
         return 0;
     }
 
@@ -773,7 +795,8 @@ uint64_t bgn_device_init_for_surface(
         return 0;
     }
 
-    if (!bgn_configure_surface_slot(d, &d->surfaces[0], width, height, 0, 0u, 1u)) {
+    if (!bgn_surface_dims_valid(d, width, height) ||
+        !bgn_configure_surface_slot(d, &d->surfaces[0], width, height, 0, 0u, 1u)) {
         bgn_shutdown((uint64_t)(uintptr_t)d);
         return 0;
     }
@@ -791,7 +814,7 @@ static uint32_t bgn_attach_surface_slot(
     uint32_t height)
 {
     if (!d || !d->instance || !d->adapter || !d->device ||
-        surface_id >= BGN_MAX_SURFACES || width == 0u || height == 0u) {
+        surface_id >= BGN_MAX_SURFACES || !bgn_surface_dims_valid(d, width, height)) {
         return 0u;
     }
 
@@ -848,7 +871,7 @@ uint32_t bgn_active_surface(uint64_t dev_h) {
 
 uint32_t bgn_configure_surface(uint64_t dev_h, uint32_t width, uint32_t height, uint32_t fmt, uint32_t vsync) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || d->active_surface >= BGN_MAX_SURFACES || width == 0u || height == 0u) return 0u;
+    if (!d || d->active_surface >= BGN_MAX_SURFACES || !bgn_surface_dims_valid(d, width, height)) return 0u;
     BgnSurfaceSlot *slot = &d->surfaces[d->active_surface];
     if (!slot->surface) return 0u;
     return bgn_configure_surface_slot(d, slot, width, height, 1, fmt, vsync);

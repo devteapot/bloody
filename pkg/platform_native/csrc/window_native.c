@@ -791,7 +791,26 @@ typedef struct BpnWindow {
     BpnTouchPoint touches[BPN_MAX_TOUCHES];
     BpnTouchEvent touch_events[BPN_MAX_TOUCH_EVENTS];
     uint32_t touch_event_count;
+    struct {
+        uint32_t kind;
+        uint64_t bit;
+        uint8_t hid;
+        float x;
+        float y;
+    } synth_events[32];
+    uint32_t synth_count;
 } BpnWindow;
+
+static void bpn_update_pointer_from_button(BpnWindow *w, float rx, float ry) {
+    if (!w) return;
+    w->mouse_x = rx;
+    w->mouse_y = ry;
+    if (!w->cursor_grabbed || !w->has_last_raw) {
+        w->last_raw_x = rx;
+        w->last_raw_y = ry;
+        w->has_last_raw = 1u;
+    }
+}
 
 static void bpn_record_key_down(BpnWindow *w, uint64_t bit, uint8_t hid) {
     if (!w) return;
@@ -3589,31 +3608,38 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
         case WM_LBUTTONDOWN:
+            bpn_update_pointer_from_button(w, (float)(int)(short)(lp & 0xFFFFu), (float)(int)(short)((lp >> 16) & 0xFFFFu));
             if (w->mouse_buttons == 0u) SetCapture(hwnd);
             bpn_record_mouse_down(w, 1u);
             return 0;
         case WM_LBUTTONUP:
+            bpn_update_pointer_from_button(w, (float)(int)(short)(lp & 0xFFFFu), (float)(int)(short)((lp >> 16) & 0xFFFFu));
             bpn_record_mouse_up(w, 1u);
             if (w->mouse_buttons == 0u && GetCapture() == hwnd) ReleaseCapture();
             return 0;
         case WM_RBUTTONDOWN:
+            bpn_update_pointer_from_button(w, (float)(int)(short)(lp & 0xFFFFu), (float)(int)(short)((lp >> 16) & 0xFFFFu));
             if (w->mouse_buttons == 0u) SetCapture(hwnd);
             bpn_record_mouse_down(w, 2u);
             return 0;
         case WM_RBUTTONUP:
+            bpn_update_pointer_from_button(w, (float)(int)(short)(lp & 0xFFFFu), (float)(int)(short)((lp >> 16) & 0xFFFFu));
             bpn_record_mouse_up(w, 2u);
             if (w->mouse_buttons == 0u && GetCapture() == hwnd) ReleaseCapture();
             return 0;
         case WM_MBUTTONDOWN:
+            bpn_update_pointer_from_button(w, (float)(int)(short)(lp & 0xFFFFu), (float)(int)(short)((lp >> 16) & 0xFFFFu));
             if (w->mouse_buttons == 0u) SetCapture(hwnd);
             bpn_record_mouse_down(w, 4u);
             return 0;
         case WM_MBUTTONUP:
+            bpn_update_pointer_from_button(w, (float)(int)(short)(lp & 0xFFFFu), (float)(int)(short)((lp >> 16) & 0xFFFFu));
             bpn_record_mouse_up(w, 4u);
             if (w->mouse_buttons == 0u && GetCapture() == hwnd) ReleaseCapture();
             return 0;
         case WM_XBUTTONDOWN: {
             WORD xb = HIWORD(wp);
+            bpn_update_pointer_from_button(w, (float)(int)(short)(lp & 0xFFFFu), (float)(int)(short)((lp >> 16) & 0xFFFFu));
             if (w->mouse_buttons == 0u) SetCapture(hwnd);
             if (xb == XBUTTON1) bpn_record_mouse_down(w, 8u);
             else if (xb == XBUTTON2) bpn_record_mouse_down(w, 16u);
@@ -3621,6 +3647,7 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
         }
         case WM_XBUTTONUP: {
             WORD xb = HIWORD(wp);
+            bpn_update_pointer_from_button(w, (float)(int)(short)(lp & 0xFFFFu), (float)(int)(short)((lp >> 16) & 0xFFFFu));
             if (xb == XBUTTON1) bpn_record_mouse_up(w, 8u);
             else if (xb == XBUTTON2) bpn_record_mouse_up(w, 16u);
             if (w->mouse_buttons == 0u && GetCapture() == hwnd) ReleaseCapture();
@@ -4130,6 +4157,7 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                     w->has_last_raw = 1u;
                 }
             } else if (ev.type == ButtonPress) {
+                bpn_update_pointer_from_button(w, (float)ev.xbutton.x, (float)ev.xbutton.y);
                 if (ev.xbutton.button == 1) bpn_record_mouse_down(w, 1u);
                 if (ev.xbutton.button == 2) bpn_record_mouse_down(w, 4u);
                 if (ev.xbutton.button == 3) bpn_record_mouse_down(w, 2u);
@@ -4140,6 +4168,7 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 if (ev.xbutton.button == 8) bpn_record_mouse_down(w, 8u);
                 if (ev.xbutton.button == 9) bpn_record_mouse_down(w, 16u);
             } else if (ev.type == ButtonRelease) {
+                bpn_update_pointer_from_button(w, (float)ev.xbutton.x, (float)ev.xbutton.y);
                 if (ev.xbutton.button == 1) bpn_record_mouse_up(w, 1u);
                 if (ev.xbutton.button == 2) bpn_record_mouse_up(w, 4u);
                 if (ev.xbutton.button == 3) bpn_record_mouse_up(w, 2u);
@@ -4187,14 +4216,15 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 else bpn_record_key_up(w, BPN_BIT_LSHIFT, 225u);
                 if (flags & (1UL << 18)) bpn_record_key_down(w, BPN_BIT_LCTRL, 224u);
                 else bpn_record_key_up(w, BPN_BIT_LCTRL, 224u);
-            } else if (etype == 1UL) {
-                bpn_record_mouse_down(w, 1u);
-            } else if (etype == 2UL) {
-                bpn_record_mouse_up(w, 1u);
-            } else if (etype == 3UL) {
-                bpn_record_mouse_down(w, 2u);
-            } else if (etype == 4UL) {
-                bpn_record_mouse_up(w, 2u);
+            } else if (etype == 1UL || etype == 2UL || etype == 3UL || etype == 4UL) {
+                BpnNSPoint pt = bpn_msg_point(ev, "locationInWindow");
+                if (w->width > 0u && w->height > 0u) {
+                    bpn_update_pointer_from_button(w, (float)pt.x, (float)w->height - (float)pt.y);
+                }
+                if (etype == 1UL) bpn_record_mouse_down(w, 1u);
+                else if (etype == 2UL) bpn_record_mouse_up(w, 1u);
+                else if (etype == 3UL) bpn_record_mouse_down(w, 2u);
+                else if (etype == 4UL) bpn_record_mouse_up(w, 2u);
             } else if (etype == 5UL || etype == 6UL || etype == 7UL) {
                 BpnNSPoint pt = bpn_msg_point(ev, "locationInWindow");
                 if (w->width > 0u && w->height > 0u) {
@@ -4240,7 +4270,56 @@ uint32_t bpn_window_poll(uint64_t win_h) {
         }
     }
 #endif
+    for (uint32_t si = 0u; si < w->synth_count; ++si) {
+        if (w->synth_events[si].kind == 1u) {
+            bpn_record_key_down(w, w->synth_events[si].bit, w->synth_events[si].hid);
+        } else if (w->synth_events[si].kind == 2u) {
+            bpn_record_key_up(w, w->synth_events[si].bit, w->synth_events[si].hid);
+        } else if (w->synth_events[si].kind == 3u) {
+            bpn_update_pointer_from_button(w, w->synth_events[si].x, w->synth_events[si].y);
+            bpn_record_mouse_down(w, (uint32_t)w->synth_events[si].bit);
+        } else if (w->synth_events[si].kind == 4u) {
+            bpn_update_pointer_from_button(w, w->synth_events[si].x, w->synth_events[si].y);
+            bpn_record_mouse_up(w, (uint32_t)w->synth_events[si].bit);
+        }
+    }
+    w->synth_count = 0u;
     return w->should_close;
+}
+
+uint64_t bpn_window_open_headless(uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u) return 0u;
+    BpnWindow *w = (BpnWindow *)calloc(1, sizeof(BpnWindow));
+    if (!w) return 0u;
+    w->window_id = g_bpn_next_window_id++;
+    w->backend_kind = BPN_BACKEND_HEADLESS;
+    w->width = width;
+    w->height = height;
+    w->scale_factor = 1.0f;
+    w->cursor_visible = 1u;
+    return (uint64_t)(uintptr_t)w;
+}
+
+void bpn_window_inject_key(uint64_t win_h, uint64_t action_bit, uint32_t hid, uint32_t down) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w || w->synth_count >= 32u) return;
+    uint32_t idx = w->synth_count++;
+    w->synth_events[idx].kind = down ? 1u : 2u;
+    w->synth_events[idx].bit = action_bit;
+    w->synth_events[idx].hid = (hid <= 255u) ? (uint8_t)hid : 0u;
+    w->synth_events[idx].x = 0.0f;
+    w->synth_events[idx].y = 0.0f;
+}
+
+void bpn_window_inject_mouse_button(uint64_t win_h, uint32_t btn_bit, uint32_t down, float x, float y) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w || w->synth_count >= 32u) return;
+    uint32_t idx = w->synth_count++;
+    w->synth_events[idx].kind = down ? 3u : 4u;
+    w->synth_events[idx].bit = (uint64_t)btn_bit;
+    w->synth_events[idx].hid = 0u;
+    w->synth_events[idx].x = x;
+    w->synth_events[idx].y = y;
 }
 
 uint64_t bpn_window_id(uint64_t win_h) {
@@ -4422,7 +4501,7 @@ uint32_t bpn_window_height(uint64_t win_h) {
 
 uint64_t bpn_window_keys_mask(uint64_t win_h) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
-    return w ? (w->keys_mask | w->keys_pressed_mask) : 0u;
+    return w ? w->keys_mask : 0u;
 }
 
 uint64_t bpn_window_keys_pressed_mask(uint64_t win_h) {
@@ -4438,7 +4517,7 @@ uint64_t bpn_window_keys_released_mask(uint64_t win_h) {
 uint64_t bpn_window_hid_word(uint64_t win_h, uint32_t word_idx) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
     if (!w || word_idx >= 4u) return 0u;
-    return w->hid_words[word_idx] | w->hid_pressed_words[word_idx];
+    return w->hid_words[word_idx];
 }
 
 uint64_t bpn_window_hid_pressed_word(uint64_t win_h, uint32_t word_idx) {
@@ -4465,7 +4544,7 @@ float bpn_window_mouse_y(uint64_t win_h) {
 
 uint32_t bpn_window_mouse_buttons(uint64_t win_h) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
-    return w ? (w->mouse_buttons | w->mouse_pressed) : 0u;
+    return w ? w->mouse_buttons : 0u;
 }
 
 uint32_t bpn_window_mouse_pressed(uint64_t win_h) {
