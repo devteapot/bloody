@@ -154,15 +154,31 @@ Reversible `SetRow` example for `games/arena3d/scenes/station/satellite-75121b53
 
 ### Live-world methods and error codes
 
-Read methods (`world.schema`, `world.entities`, `world.snapshot`, `world.get`, `world.get_by_name`, `studio.inspect_entity`, `studio.hierarchy`, `studio.pick_entity`, `studio.contributions`, `studio.media_catalog`, `studio.viewport_frame`, `studio.plugin_preview`) inspect the shown world whether the game is stopped or playing.
+Read methods (`world.schema`, `world.entities`, `world.expect`, `world.snapshot`, `world.get`, `world.get_by_name`, `studio.inspect_entity`, `studio.hierarchy`, `studio.pick_entity`, `studio.contributions`, `studio.media_catalog`, `studio.viewport_frame`, `studio.plugin_preview`) inspect the shown world whether the game is stopped or playing.
 
 Mutating methods (`world.spawn`, `world.despawn`, `world.set`, `world.set_by_name`, `studio.remove_component`, `studio.apply_transform`, `studio.pause`, `studio.resume`, `sim.step`, `sim.input`) operate on the Play app while playing and fail with `not_playing` while stopped.
+
+World query and simulation methods use these parameter and result shapes:
+
+| Method | Parameters (`params_json`) | Result (`result_json`) |
+| :--- | :--- | :--- |
+| `world.entities` | `{"has":[...],"limit":N}` | `{"entities":[...],"total_count":N}` with matching entity handles up to `limit` and the total matching count before truncation. |
+| `world.expect` | Typed `agent.Predicate` | `{"matched":bool,"actual":...}` with the match flag and the observed row or field value. |
+| `sim.step` | `{"ticks":N,"until":<Predicate\|null>}` | Post-step `{"ticks_run":N,"matched":bool}` sent after the requested ticks complete. |
+| `sim.input` | `{"frame":<InputFrame>,"hold_ticks":N}` | Confirmation after queuing `frame` for the next scheduled tick and holding it for `hold_ticks` ticks. |
+
+- **`agent.Predicate` format.** `world.expect` and `sim.step`'s optional `until` field accept an `agent.Predicate` object with `table` and `entity`. Specify `exists` to check whether the row is present or absent, or specify `field`, `op`, and `value` to compare a field value in that row.
+- **Post-step `sim.step` execution.** `sim.step` runs up to `ticks` fixed simulation steps before replying. When `until` is non-null, the host evaluates the predicate before the first tick and after each tick, stopping early with `ticks_run: 0` if already matched, and `matched` reports whether `until` matched.
+- **Scheduled `sim.input` holds.** `sim.input` schedules `frame` for the next tick and keeps it active for `hold_ticks` ticks. The first tick consumes single-tick edges such as pressed, released, pointer delta, scroll, and text fields, while held keys, buttons, actions, and axes stay active across the remaining held ticks.
+- **Strict parameter validation.** Every RPC method rejects unknown fields on RPC parameter objects with `bad_params`. When JSON decoding or schema validation fails, `bad_params` returns JSON byte-position details and typo hints in `result_json`.
 
 Common error codes returned in `RpcResponse.error`:
 
 | Error code | Meaning |
 | :--- | :--- |
-| `bad_params` | `params_json` failed to decode or omitted required values (such as empty `keys` in `events.next`). |
+| `bad_params` | `params_json` failed JSON decoding, contained an unknown field, or omitted required values such as empty `keys` in `events.next`. `result_json` includes JSON byte-position details and typo hints when available. |
+| `unknown_table` | A `world.*` or `studio.*` request named a table absent from the world schema. `result_json` may include a typo hint for the closest table name. |
+| `not_found` | A `world.*` or `studio.*` request targeted an entity or component row that does not exist in the shown world. |
 | `unknown_key` | An `events.next` key does not exist (`result_json` contains `{"key":"..."}`). |
 | `unknown_entity` | `scene.get` named a scene or entity ID that is not loaded. |
 | `refused` | A scene edit, undo, redo, or `play.start` failed validation or optimistic concurrency checks (`result_json` contains `scene.Refused`). |
@@ -268,7 +284,16 @@ The server generates `instance` as an 8-byte random lowercase hex string at star
 | `--raw` | none | Print the full `RpcResponse` JSON envelope instead of unwrapped `result_json`. |
 | `--format-only` | none | Print the formatted JSON-RPC request line without connecting. |
 
-Any JSON payload argument (`scene-edit`, `set`, `input`, `plugin-event`, `call`) accepts `@<path>` to read the payload from a file.
+Any JSON payload argument (`scene-edit`, `set`, `input`, `expect`, `plugin-event`, `call`, and `--until`) accepts `@<path>` to read the payload from a file.
+
+### World and simulation commands
+
+| Command | RPC method | Description |
+| :--- | :--- | :--- |
+| `entities [--has <t1,t2>] [--limit <N>]` | `world.entities` | List live entities filtered by required component tables and capped at `limit`. Returns `entities` and `total_count`. |
+| `expect <predicate_json\|@path>` | `world.expect` | Evaluate an `agent.Predicate` against the shown world and exit with `0` if matched or `1` if unmet. |
+| `step [N] [--until <predicate_json\|@path>]` | `sim.step` | Run up to `N` fixed ticks, stop early when `--until` matches, and print `{"ticks_run":N,"matched":bool}`. |
+| `input <input_frame_json\|@path> [--hold <N>]` | `sim.input` | Queue an `InputFrame` for the next scheduled tick and hold it for `N` ticks. |
 
 ### Scene, event, and plugin commands
 
@@ -285,12 +310,20 @@ Any JSON payload argument (`scene-edit`, `set`, `input`, `plugin-event`, `call`)
 | `contributions` | `studio.contributions` | List declarative `StudioContribution` entries from active plugins. |
 | `plugin-event <plugin_id> <json\|@path>` | `studio.plugin_event` | Send a `StudioEvent` JSON payload to a plugin. |
 
-Run `inspect_cli --help` for the full list of world, simulation, transform, picking, and preview subcommands.
+Run `inspect_cli --help` for the full list of world, simulation, transform, picking, diff, and preview subcommands.
+
+### Exit codes
+
+| Exit code | Meaning |
+| :--- | :--- |
+| `0` | The command succeeded, a predicate check matched, or a state diff found no differences. |
+| `1` | A check or diff did not match, such as an unmatched `expect` predicate, an unmet `step --until` predicate, a non-empty `state-diff` or `state-diff-live`, or scene reload problems after `hold`. |
+| `2` | Bad CLI arguments, an RPC error response, or a transport failure. |
 
 ### Command notes
 
-- **`hold`.** If `inspect_cli` cannot connect to the server or `scene.hold` fails, it does not run `<cmd>` and exits with status `1`. Otherwise it runs `<cmd>` with inherited stdio, calls `scene.release`, and exits with `<cmd>`'s exit status. If scene reload produces problems after `<cmd>` exits with `0`, `hold` prints each problem to stderr and exits with `1`.
-- **`wait`.** Without `--since` and `--instance`, `wait` fetches the server's current sequence number first and blocks for the next change. To miss no changes between invocations, pass both `--since <seq>` (the sequence number from the previous result) and `--instance <id>` (the hex instance ID from the previous result). `wait` exits with `0` on a change and `1` if the connection closes first.
+- **`hold`.** If `inspect_cli` cannot connect to the server or `scene.hold` fails, it does not run `<cmd>` and exits with status `2`. Otherwise it runs `<cmd>` with inherited stdio, calls `scene.release`, and exits with `<cmd>`'s exit status. If scene reload produces problems after `<cmd>` exits with `0`, `hold` prints each problem to stderr and exits with `1`.
+- **`wait`.** Without `--since` and `--instance`, `wait` fetches the server's current sequence number first and blocks for the next change. To miss no changes between invocations, pass both `--since <seq>` and `--instance <id>` from the previous result. `wait` exits with `0` on a change and `2` if the connection closes first or returns an RPC error.
 - **`batch` and undo.** Every standalone `inspect_cli` invocation opens a new TCP connection, so a second invocation cannot undo an edit from an earlier invocation. To edit and undo in one session, send `scene.edit` and `scene.undo` as lines of one `batch` invocation.
 
 ### Host integration
