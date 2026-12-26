@@ -745,14 +745,9 @@ test "sprite SpriteRef round-trips across SheetLibrary registration orders and r
 
 	let unnamed_sheet = sample_sheet()
 	unnamed_sheet.name = ""
-	let unnamed_clip_sheet = sample_sheet()
-	unnamed_clip_sheet.name = "nameless_clip_sheet"
-	unnamed_clip_sheet.clips[0].name = ""
 	let lib_bad = sprite.SheetLibrary.new()
 	let sid_unnamed = lib_bad.register(530u32, move unnamed_sheet)?
-	let sid_unnamed_clip = lib_bad.register(531u32, move unnamed_clip_sheet)?
 	assert_ref_from_player_invalid(sprite.SpritePlayer.new(sid_unnamed, 0u32), lib_bad, "empty sheet name")
-	assert_ref_from_player_invalid(sprite.SpritePlayer.new(sid_unnamed_clip, 0u32), lib_bad, "empty clip name")
 
 	// Batch resolution is atomic: a failing entry leaves the target players table untouched.
 	let e_bad = ents.spawn()
@@ -889,4 +884,97 @@ test "sprite foot_y_sort_z, extract_sprites_y_sorted, and SpriteFlash effects or
 	assert(rw_nosort.quads_2d[0].z_order == -99.0f32)
 	assert(std.f32.abs(rw_nosort.quads_2d[0].color.r - 0.6f32) < 0.0001f32 && rw_nosort.quads_2d[0].color.a == 0.75f32)
 	assert(rw_nosort.quads_2d[3].z_order == 99.0f32 && rw_nosort.quads_2d[3].color.r == 0.5f32)
+}
+
+test "S6B sprite fuzz guards bound looping steps, validate registered sheets and atlas extents, and skip non-finite transforms" {
+	let lib = sprite.SheetLibrary.new()
+	let sid = lib.register(512u32, sample_sheet())?
+
+	// S6B-1: looping step crossing > 65,536 frames (or huge dt) is skipped before emitting any event
+	// and leaves player state untouched.
+	let ents = ecs.Entities.new()
+	let e_loop = ents.spawn()
+	let players = ecs.Dense.new<sprite.SpritePlayer>()
+	players.insert(e_loop, sprite.SpritePlayer.new(sid, 0u32), 0u64)
+
+	// 3 frames x 80ms = 240ms/cycle; 65,537 * 80ms = 5,242,960ms crosses 65,537 frames (> 65,536).
+	let ev_over = sprite.step_players(ents, mut players, lib, 5242960.0f32, 1u64)
+	assert(ev_over.is_empty())
+	let p_after_over = players.get_cloned(e_loop).get()?
+	assert(!p_after_over.entered_frame && p_after_over.frame_cursor == 0u32 && p_after_over.elapsed_ms == 0.0f32)
+	assert(!players.changed_since(0u64).contains(e_loop))
+
+	let ev_huge = sprite.step_players(ents, mut players, lib, 1.0e30f32, 2u64)
+	assert(ev_huge.is_empty())
+	assert(!players.changed_since(0u64).contains(e_loop))
+
+	// A normal step right after still delivers frame-0 entry and advances cleanly.
+	let ev_ok = sprite.step_players(ents, mut players, lib, 90.0f32, 3u64)
+	assert(ev_ok.len() == 2u64 && ev_ok[0].frame_idx == 0u32 && ev_ok[1].frame_idx == 1u32)
+
+	// S6B-2: import_aseprite_json infers atlas bounds in i64 and rejects endpoints > i32::MAX.
+	let ase_overflow = r#"{
+		"frames": {
+			"f0": { "frame": {"x": 2000000000, "y": 0, "w": 2000000000, "h": 16}, "duration": 100 }
+		},
+		"meta": { "image": "big.png" }
+	}"#
+	let ase_overflow_rejected = try {
+		let _ = sprite.import_aseprite_json(ase_overflow, "overflow", .Nearest)?
+		false
+	} catch {
+		sprite.ManifestError.InvalidValue(msg) => msg.contains("i32::MAX"),
+		sprite.ManifestError.UnknownField(_) => false,
+		sprite.ManifestError.Parse(_) => false,
+	}
+	assert(ase_overflow_rejected)
+
+	// S6B-3: validate_sheet rejects width/height > i32::MAX and SheetLibrary.register validates sheets.
+	let huge_atlas = sample_sheet()
+	huge_atlas.name = "huge_atlas"
+	huge_atlas.width = 2147483648u32
+	let huge_rejected = try {
+		let _ = lib.register(520u32, move huge_atlas)?
+		false
+	} catch {
+		sprite.ManifestError.InvalidValue(msg) => msg.contains("2147483647"),
+		sprite.ManifestError.UnknownField(_) => false,
+		sprite.ManifestError.Parse(_) => false,
+	}
+	assert(huge_rejected)
+
+	let bad_clip_sheet = sample_sheet()
+	bad_clip_sheet.name = "bad_clip"
+	bad_clip_sheet.clips[0].name = ""
+	let bad_clip_rejected = try {
+		let _ = lib.register(521u32, move bad_clip_sheet)?
+		false
+	} catch {
+		sprite.ManifestError.InvalidValue(msg) => msg.contains("non-empty name"),
+		sprite.ManifestError.UnknownField(_) => false,
+		sprite.ManifestError.Parse(_) => false,
+	}
+	assert(bad_clip_rejected)
+	assert(lib.entries.len() == 1u64)
+
+	// S6B-11: extract_sprite returns early when any xform field is non-finite.
+	let cam = render.Camera2D.new(0.0f32, 0.0f32, 1.0f32, 0.0f32, 320.0f32, 240.0f32)
+	let p_draw = sprite.SpritePlayer.new(sid, 0u32)
+	let nan = std.f32.INFINITY - std.f32.INFINITY
+	let bad_xforms: Vec<sprite.SpriteTransform2D> = [
+		sprite.SpriteTransform2D { x: nan },
+		sprite.SpriteTransform2D { y: std.f32.INFINITY },
+		sprite.SpriteTransform2D { scale_x: -std.f32.INFINITY },
+		sprite.SpriteTransform2D { scale_y: nan },
+		sprite.SpriteTransform2D { rot_rad: std.f32.INFINITY },
+		sprite.SpriteTransform2D { z_order: nan },
+	]
+	let rw = render.RenderWorld.new()
+	for i in 0..bad_xforms.len() {
+		sprite.extract_sprite(bad_xforms[i], p_draw, lib, cam, mut rw)
+	}
+	assert(rw.quads_2d.is_empty())
+
+	sprite.extract_sprite(sprite.SpriteTransform2D {}, p_draw, lib, cam, mut rw)
+	assert(rw.quads_2d.len() == 1u64)
 }
