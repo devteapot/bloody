@@ -25,8 +25,66 @@ const SLOT_STORAGE_EXPORTS = [
   "storage_slot_ptr",
   "storage_slot_len",
   "storage_slot_dirty_gen",
-  "storage_slot_ack_flush",
 ];
+
+function hasSlotStorageExports(exp) {
+  if (!hasExports(exp, SLOT_STORAGE_EXPORTS)) return false;
+  return typeof exp.storage_slot_ack_flush === "function" || typeof exp.storage_slot_ack_gen === "function";
+}
+
+/**
+ * IndexedDB backend for `createStorageDriver` / `createStorageSlotDriver`. Stores raw bytes so it
+ * avoids base64 overhead and localStorage quotas. A write resolves after its transaction completes.
+ */
+export function createIndexedDbStorage({ dbName = "bloody_saves_v1", storeName = "saves", idb = null } = {}) {
+  let dbPromise = null;
+
+  function open() {
+    if (dbPromise) return dbPromise;
+    const opening = new Promise((resolve, reject) => {
+      const factory = idb || (typeof indexedDB !== "undefined" ? indexedDB : null);
+      if (!factory) throw new Error("Bloody storage: IndexedDB is unavailable");
+      const req = factory.open(dbName, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore(storeName);
+      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        const forget = () => { if (dbPromise === opening) dbPromise = null; };
+        db.onclose = forget;
+        db.onversionchange = () => { forget(); db.close(); };
+        resolve(db);
+      };
+    });
+    dbPromise = opening;
+    opening.catch(() => { if (dbPromise === opening) dbPromise = null; });
+    return opening;
+  }
+
+  async function transact(mode, run) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, mode);
+      const req = run(tx.objectStore(storeName));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror = () => reject(tx.error || req.error);
+      tx.onabort = () => reject(tx.error || new Error("Bloody storage: IndexedDB transaction aborted"));
+    });
+  }
+
+  return {
+    binary: true,
+    async getItem(key) {
+      const value = await transact("readonly", (store) => store.get(key));
+      return value === undefined ? null : value;
+    },
+    async setItem(key, bytes) {
+      await transact("readwrite", (store) => store.put(bytes, key));
+    },
+    async removeItem(key) {
+      await transact("readwrite", (store) => store.delete(key));
+    },
+  };
+}
 
 function isThenable(v) {
   return !!v && typeof v.then === "function";
@@ -92,11 +150,32 @@ function createWasmSingleAdapter(exp, storageKey) {
       return new Uint8Array(exp.memory.buffer, ptr, len).slice();
     },
     write(bytes) {
-      if (typeof exp.write === "function") {
-        exp.write(bytes);
+      if (typeof exp.storage_write === "function") {
+        const ptr = exp.storage_prepare_load(bytes.length) >>> 0;
+        if (ptr === 0) {
+          throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte write "${storageKey}"`);
+        }
+        new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
+        if ((exp.storage_write(bytes.length) >>> 0) !== 1) {
+          throw new Error(`Bloody storage: the Wasm module did not finish writing "${storageKey}"`);
+        }
         return;
       }
-      this.put(bytes);
+      if (typeof exp.storage_mark_dirty === "function") {
+        const ptr = exp.storage_prepare_load(bytes.length) >>> 0;
+        if (ptr === 0) {
+          throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte write "${storageKey}"`);
+        }
+        new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
+        if ((exp.storage_finish_load(bytes.length) >>> 0) !== 1) {
+          throw new Error(`Bloody storage: the Wasm module did not finish writing "${storageKey}"`);
+        }
+        exp.storage_mark_dirty();
+        return;
+      }
+      throw new Error(
+        `Bloody storage: the Wasm module does not export "storage_write" or "storage_mark_dirty" for "${storageKey}"`,
+      );
     },
     dirtyGen: () => exp.storage_dirty_gen() >>> 0,
     ackFlush: (gen) => exp.storage_ack_flush(gen),
@@ -104,7 +183,15 @@ function createWasmSingleAdapter(exp, storageKey) {
 }
 
 function createWasmSlotAdapter(exp, slotIndex, storageKey) {
-  let localDirtyGen = 0;
+  if (typeof exp.storage_slot_count === "function") {
+    const maxSlots = exp.storage_slot_count() >>> 0;
+    if (slotIndex < 0 || slotIndex >= maxSlots) {
+      throw new RangeError(`Bloody storage: slotIndex ${slotIndex} out of range (max ${maxSlots}) for "${storageKey}"`);
+    }
+  }
+  const ackFn = typeof exp.storage_slot_ack_flush === "function"
+    ? exp.storage_slot_ack_flush
+    : exp.storage_slot_ack_gen;
   return {
     put(bytes) {
       const ptr = exp.storage_slot_prepare_load(slotIndex, bytes.length) >>> 0;
@@ -115,7 +202,6 @@ function createWasmSlotAdapter(exp, slotIndex, storageKey) {
       if ((exp.storage_slot_finish_load(slotIndex, bytes.length) >>> 0) !== 1) {
         throw new Error(`Bloody storage: the Wasm module did not finish loading "${storageKey}"`);
       }
-      localDirtyGen = exp.storage_slot_dirty_gen(slotIndex) >>> 0;
     },
     read() {
       const ptr = exp.storage_slot_ptr(slotIndex) >>> 0;
@@ -124,26 +210,35 @@ function createWasmSlotAdapter(exp, slotIndex, storageKey) {
     },
     write(bytes) {
       if (typeof exp.storage_slot_write === "function") {
-        exp.storage_slot_write(slotIndex, bytes);
+        const ptr = exp.storage_slot_prepare_load(slotIndex, bytes.length) >>> 0;
+        if (ptr === 0) {
+          throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte write "${storageKey}"`);
+        }
+        new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
+        if ((exp.storage_slot_write(slotIndex, bytes.length) >>> 0) !== 1) {
+          throw new Error(`Bloody storage: the Wasm module did not finish writing "${storageKey}"`);
+        }
         return;
       }
-      const ptr = exp.storage_slot_prepare_load(slotIndex, bytes.length) >>> 0;
-      if (ptr === 0) {
-        throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte write "${storageKey}"`);
-      }
-      new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
-      if ((exp.storage_slot_finish_load(slotIndex, bytes.length) >>> 0) !== 1) {
-        throw new Error(`Bloody storage: the Wasm module did not finish writing "${storageKey}"`);
-      }
       if (typeof exp.storage_slot_mark_dirty === "function") {
+        const ptr = exp.storage_slot_prepare_load(slotIndex, bytes.length) >>> 0;
+        if (ptr === 0) {
+          throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte write "${storageKey}"`);
+        }
+        new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
+        if ((exp.storage_slot_finish_load(slotIndex, bytes.length) >>> 0) !== 1) {
+          throw new Error(`Bloody storage: the Wasm module did not finish writing "${storageKey}"`);
+        }
         exp.storage_slot_mark_dirty(slotIndex);
-      } else {
-        localDirtyGen = Math.max(localDirtyGen, exp.storage_slot_dirty_gen(slotIndex) >>> 0) + 1;
+        return;
       }
+      throw new Error(
+        `Bloody storage: the Wasm module does not export "storage_slot_write" or "storage_slot_mark_dirty" for "${storageKey}"`,
+      );
     },
-    dirtyGen: () => Math.max(exp.storage_slot_dirty_gen(slotIndex) >>> 0, localDirtyGen),
+    dirtyGen: () => exp.storage_slot_dirty_gen(slotIndex) >>> 0,
     ackFlush: (gen) => {
-      exp.storage_slot_ack_flush(slotIndex, gen);
+      ackFn(slotIndex, gen);
     },
   };
 }
@@ -190,7 +285,7 @@ export function createStorageSlotDriver({
   let adapter;
   if (requireWasmSingle) {
     adapter = createWasmSingleAdapter(wasmExports, key);
-  } else if (hasExports(wasmExports, SLOT_STORAGE_EXPORTS)) {
+  } else if (hasSlotStorageExports(wasmExports)) {
     adapter = createWasmSlotAdapter(wasmExports, slotIndex, key);
   } else if (hasExports(wasmExports, SINGLE_STORAGE_EXPORTS) && slotIndex === 0 && name === "default") {
     adapter = createWasmSingleAdapter(wasmExports, key);
@@ -367,12 +462,28 @@ export function createStorageSlotDriver({
   };
 }
 
+/** Single-slot convenience wrapper over `createStorageSlotDriver`. */
+export function createStorageDriver(wasmExports, storageKey = "bloody_save_v1", storageBackend = null) {
+  return createStorageSlotDriver({
+    name: "default",
+    key: storageKey,
+    backend: storageBackend,
+    wasmExports,
+    slotIndex: 0,
+    requireWasmSingle: true,
+  });
+}
+
 /**
  * Required C-bridge exports from `pkg/platform_wasm/c/bridge.c`.
  * Validated at startup so missing exports fail loudly instead of silently dropping input or audio events.
  */
 export const REQUIRED_WASM_EXPORTS = Object.freeze([
   "bloody_wasm_canvas_set",
+  "bloody_wasm_storage_slot_count",
+  "bloody_wasm_storage_slot_get_at",
+  "bloody_wasm_storage_slot_set_at",
+  "bloody_wasm_gpu_mark_fence_completed",
   "bloody_wasm_hid_set_u32",
   "bloody_wasm_hid_set_edges_u32",
   "bloody_wasm_pointer_set",
@@ -395,7 +506,10 @@ export const REQUIRED_WASM_EXPORTS = Object.freeze([
   "bloody_wasm_ime_preedit_cap",
   "bloody_wasm_ime_set_preedit_len",
   "bloody_wasm_ime_commit_push_byte",
+  "bloody_wasm_audio_set_clock",
   "bloody_wasm_audio_push_ended_voice",
+  "bloody_wasm_audio_ended_voice_len",
+  "bloody_wasm_audio_ended_voice_cap",
 ]);
 
 /** Validates that a Wasm instance exports every required `platform_wasm` bridge function. */
@@ -553,6 +667,7 @@ export class BloodyWebHost {
     this._ready = false;
     this._pauseReasons = new Set();
     this._cleanups = [];
+    this._pendingEndedVoices = [];
   }
 
   get running() {
@@ -731,7 +846,17 @@ export class BloodyWebHost {
     this.device = device;
     this.gpuContext = ctx;
     this.gpuFormat = format;
-    this.gpu = createBloodyWebGpuExecutor(device, ctx, format);
+    this.gpu = createBloodyWebGpuExecutor(device, ctx, format, {
+      onFenceCompleted: (fenceId) => {
+        if (this.destroyed || !this.exports) return;
+        const id = typeof fenceId === "bigint"
+          ? fenceId
+          : BigInt(Math.max(0, Math.trunc(Number(fenceId) || 0)));
+        const lo = Number(id & 0xffffffffn) >>> 0;
+        const hi = Number((id >> 32n) & 0xffffffffn) >>> 0;
+        this.exports.bloody_wasm_gpu_mark_fence_completed(lo, hi);
+      },
+    });
     this._cleanups.push(() => {
       if (this.gpu) {
         this.gpu.destroy();
@@ -748,6 +873,42 @@ export class BloodyWebHost {
     if (len > 0) gpu.execute(exports.memory, ptr, len);
   }
 
+  _syncAudioClock() {
+    const { exports, audio } = this;
+    if (!audio || !exports || typeof exports.bloody_wasm_audio_set_clock !== "function") return;
+    const sec = audio.clockSec;
+    if (typeof sec === "number" && Number.isFinite(sec) && sec >= 0) {
+      exports.bloody_wasm_audio_set_clock(sec);
+    }
+  }
+
+  _pushEndedAudioVoices() {
+    const { exports, audio } = this;
+    if (!audio || !exports) return;
+    const newlyEnded = audio.drainEndedVoices();
+    if (newlyEnded && newlyEnded.length > 0) {
+      for (let i = 0; i < newlyEnded.length; i++) {
+        this._pendingEndedVoices.push(newlyEnded[i] >>> 0);
+      }
+    }
+    if (this._pendingEndedVoices.length === 0) return;
+    const cap = typeof exports.bloody_wasm_audio_ended_voice_cap === "function"
+      ? (exports.bloody_wasm_audio_ended_voice_cap() >>> 0)
+      : 0;
+    let budget = this._pendingEndedVoices.length;
+    if (cap > 0) {
+      const curLen = typeof exports.bloody_wasm_audio_ended_voice_len === "function"
+        ? (exports.bloody_wasm_audio_ended_voice_len() >>> 0)
+        : 0;
+      budget = Math.max(0, Math.min(budget, cap - curLen));
+    }
+    if (budget === 0) return;
+    const batch = this._pendingEndedVoices.splice(0, budget);
+    for (let i = 0; i < batch.length; i++) {
+      exports.bloody_wasm_audio_push_ended_voice(batch[i]);
+    }
+  }
+
   _drainAudioEvents() {
     const { exports, audio } = this;
     if (!audio || typeof exports.audio_event_ptr !== "function" || typeof exports.audio_event_len !== "function") return;
@@ -755,6 +916,7 @@ export class BloodyWebHost {
       const ptr = exports.audio_event_ptr() >>> 0;
       const len = exports.audio_event_len() >>> 0;
       if (len > 0) audio.drainEvents(exports.memory, ptr, len);
+      this._syncAudioClock();
     } catch (err) {
       this._report(err, "audio");
     }
@@ -823,9 +985,8 @@ export class BloodyWebHost {
       this.input.syncToWasm(exports);
       if (audio) {
         try {
-          for (const voiceId of audio.drainEndedVoices()) {
-            exports.bloody_wasm_audio_push_ended_voice(voiceId >>> 0);
-          }
+          this._syncAudioClock();
+          this._pushEndedAudioVoices();
         } catch (err) {
           this._report(err, "audio");
         }

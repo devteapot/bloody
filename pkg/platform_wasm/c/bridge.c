@@ -30,16 +30,55 @@ void bloody_wasm_slot_set(uint64_t v) {
     g_bloody_wasm_slot = v;
 }
 
-static uint64_t g_bloody_wasm_storage_slot = 0;
+#define BLOODY_WASM_MAX_STORAGE_SLOTS 16u
+
+static uint64_t g_bloody_wasm_storage_slots[BLOODY_WASM_MAX_STORAGE_SLOTS];
+
+BLOODY_WASM_EXPORT(bloody_wasm_storage_slot_count)
+uint32_t bloody_wasm_storage_slot_count(void) {
+    return BLOODY_WASM_MAX_STORAGE_SLOTS;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_storage_slot_get_at)
+uint64_t bloody_wasm_storage_slot_get_at(uint32_t slot) {
+    return slot < BLOODY_WASM_MAX_STORAGE_SLOTS ? g_bloody_wasm_storage_slots[slot] : 0u;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_storage_slot_set_at)
+void bloody_wasm_storage_slot_set_at(uint32_t slot, uint64_t v) {
+    if (slot < BLOODY_WASM_MAX_STORAGE_SLOTS) {
+        g_bloody_wasm_storage_slots[slot] = v;
+    }
+}
 
 BLOODY_WASM_EXPORT(bloody_wasm_storage_slot_get)
 uint64_t bloody_wasm_storage_slot_get(void) {
-    return g_bloody_wasm_storage_slot;
+    return g_bloody_wasm_storage_slots[0];
 }
 
 BLOODY_WASM_EXPORT(bloody_wasm_storage_slot_set)
 void bloody_wasm_storage_slot_set(uint64_t v) {
-    g_bloody_wasm_storage_slot = v;
+    g_bloody_wasm_storage_slots[0] = v;
+}
+
+static uint64_t g_gpu_completed_fence = 0u;
+
+BLOODY_WASM_EXPORT(bloody_wasm_gpu_mark_fence_completed)
+void bloody_wasm_gpu_mark_fence_completed(uint32_t lo, uint32_t hi) {
+    uint64_t id = ((uint64_t)hi << 32) | (uint64_t)lo;
+    if (id > g_gpu_completed_fence) {
+        g_gpu_completed_fence = id;
+    }
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_gpu_completed_fence_lo)
+uint32_t bloody_wasm_gpu_completed_fence_lo(void) {
+    return (uint32_t)(g_gpu_completed_fence & 0xFFFFFFFFULL);
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_gpu_completed_fence_hi)
+uint32_t bloody_wasm_gpu_completed_fence_hi(void) {
+    return (uint32_t)(g_gpu_completed_fence >> 32);
 }
 
 uint32_t bloody_wasm_slice_ptr(const uint8_t *ptr, size_t len) {
@@ -173,7 +212,7 @@ float bloody_wasm_pointer_dy(void) {
 }
 
 uint32_t bloody_wasm_pointer_buttons(void) {
-    return g_pointer_buttons | g_pointer_down_edges;
+    return g_pointer_buttons;
 }
 
 uint32_t bloody_wasm_pointer_down_edges(void) {
@@ -243,7 +282,7 @@ void bloody_wasm_hid_set_word(uint32_t word_idx, uint64_t bits) {
 }
 
 uint64_t bloody_wasm_hid_get_word(uint32_t word_idx) {
-    return word_idx < 4u ? (g_hid_words[word_idx] | g_hid_pressed[word_idx]) : 0u;
+    return word_idx < 4u ? g_hid_words[word_idx] : 0u;
 }
 
 uint64_t bloody_wasm_hid_take_pressed_word(uint32_t word_idx) {
@@ -602,11 +641,24 @@ void bloody_wasm_ime_clear(void) {
     g_ime_commit_count = 0u;
 }
 
-#define BLOODY_WASM_ENDED_VOICE_CAP 1024u
+#define BLOODY_WASM_ENDED_VOICE_CAP 4096u
 
 static uint32_t g_audio_ended_voices[BLOODY_WASM_ENDED_VOICE_CAP];
 static uint32_t g_audio_ended_head = 0u;
 static uint32_t g_audio_ended_count = 0u;
+static double g_audio_clock_sec = 0.0;
+
+BLOODY_WASM_EXPORT(bloody_wasm_audio_set_clock)
+void bloody_wasm_audio_set_clock(double sec) {
+    if (sec >= 0.0 && (sec - sec) == 0.0) {
+        g_audio_clock_sec = sec;
+    }
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_audio_get_clock)
+double bloody_wasm_audio_get_clock(void) {
+    return g_audio_clock_sec;
+}
 
 BLOODY_WASM_EXPORT(bloody_wasm_audio_push_ended_voice)
 void bloody_wasm_audio_push_ended_voice(uint32_t voice_id) {
@@ -621,8 +673,14 @@ void bloody_wasm_audio_push_ended_voice(uint32_t voice_id) {
     }
 }
 
+BLOODY_WASM_EXPORT(bloody_wasm_audio_ended_voice_len)
 uint32_t bloody_wasm_audio_ended_voice_len(void) {
     return g_audio_ended_count;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_audio_ended_voice_cap)
+uint32_t bloody_wasm_audio_ended_voice_cap(void) {
+    return BLOODY_WASM_ENDED_VOICE_CAP;
 }
 
 uint32_t bloody_wasm_audio_pop_ended_voice(void) {

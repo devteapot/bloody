@@ -365,6 +365,8 @@ priv fn run_frame_inner() needs { gpu_api.Gpu } fails { gpu_api.Error } {
 
 priv struct SmokeState {
 	pub gpu_box: u64
+	pub audio_box: u64
+	pub tracked_fence_box: u64
 	pub last_frame: input.InputFrame
 }
 
@@ -373,6 +375,8 @@ priv fn ensure_smoke_box() -> u64 needs { platform_wasm.WasmBridgeC } {
 	if sbox != 0u64 { return sbox }
 	let st = SmokeState {
 		gpu_box: gpu_api.wasm_state_new(),
+		audio_box: 0u64,
+		tracked_fence_box: 0u64,
 		last_frame: input.InputFrame.empty(0u64),
 	}
 	let created = std.hot.box_new<SmokeState>(move st)
@@ -584,6 +588,8 @@ pub fn wasm_smoke.host_smoke_init() -> u32 {
 pub fn wasm_smoke.host_smoke_step(_dt: f32) -> u32 {
 	provide { platform_wasm.WasmBridgeC } {
 		let sbox = ensure_smoke_box()
+		let (gbox, abox) = std.hot.with_box<SmokeState, (u64, u64)>(sbox) { st => (st.gpu_box, st.audio_box) }
+		platform_wasm.sync_host_state(gbox, abox)
 		let frame = platform_wasm.poll_input_frame()
 		let _ = std.hot.with_box_mut<SmokeState, u32>(sbox) { mut st =>
 			st.last_frame = move frame
@@ -728,4 +734,269 @@ pub fn wasm_smoke.host_smoke_ended_voice_len() -> u32 {
 @export("host_smoke_pop_ended_voice")
 pub fn wasm_smoke.host_smoke_pop_ended_voice() -> u32 {
 	provide { platform_wasm.WasmBridgeC } { platform_wasm.audio_pop_ended_voice() }
+}
+
+@export("host_smoke_submit_tracked_fence")
+pub fn wasm_smoke.host_smoke_submit_tracked_fence() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let sbox = ensure_smoke_box()
+		let (gbox, old_fbox) = std.hot.with_box_mut<SmokeState, (u64, u64)>(sbox) { mut st =>
+			let prev = st.tracked_fence_box
+			st.tracked_fence_box = 0u64
+			(st.gpu_box, prev)
+		}
+		if old_fbox != 0u64 {
+			let prev = std.hot.box_take<gpu_api.Fence>(old_fbox)
+			provide { gpu_api.Gpu.Wasm(gbox) } { gpu_api.Gpu.release_fence(move prev) }
+		}
+		gpu_api.wasm_state_begin_frame(gbox)
+		let fbox = provide { gpu_api.Gpu.Wasm(gbox) } {
+			try {
+				let enc = gpu_api.Gpu.begin_encoder()
+				let cmd = gpu_api.Gpu.finish(move enc)
+				let f = gpu_api.Gpu.submit(move cmd)?
+				match std.hot.try_box_new<gpu_api.Fence>(move f) {
+					.Ok(id) => id,
+					.Err(dropped) => {
+						gpu_api.Gpu.release_fence(move dropped)
+						0u64
+					}
+				}
+			} catch {
+				gpu_api.Error.InvalidHandle => 0u64,
+				gpu_api.Error.BadState => 0u64,
+				gpu_api.Error.SwapchainOutdated => 0u64,
+				gpu_api.Error.DeviceError(_) => 0u64,
+			}
+		}
+		if fbox == 0u64 { return 0u32 }
+		let _ = std.hot.with_box_mut<SmokeState, u32>(sbox) { mut st =>
+			st.tracked_fence_box = fbox
+			0u32
+		}
+		1u32
+	}
+}
+
+@export("host_smoke_poll_tracked_fence")
+pub fn wasm_smoke.host_smoke_poll_tracked_fence() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let sbox = ensure_smoke_box()
+		let (gbox, fbox) = std.hot.with_box<SmokeState, (u64, u64)>(sbox) { st => (st.gpu_box, st.tracked_fence_box) }
+		platform_wasm.sync_gpu_fences(gbox)
+		if fbox == 0u64 { return 2u32 }
+		let state = provide { gpu_api.Gpu.Wasm(gbox) } {
+			std.hot.with_box<gpu_api.Fence, gpu_api.FenceState>(fbox) { f =>
+				gpu_api.Gpu.poll_fence(f)
+			}
+		}
+		match state {
+			.Pending => 0u32,
+			.Signaled => 1u32,
+		}
+	}
+}
+
+priv fn ensure_smoke_audio_box() -> u64 needs { platform_wasm.WasmBridgeC } {
+	let sbox = ensure_smoke_box()
+	std.hot.with_box_mut<SmokeState, u64>(sbox) { mut st =>
+		if st.audio_box == 0u64 {
+			st.audio_box = audio_api.wasm_audio_state_new()
+		}
+		st.audio_box
+	}
+}
+
+@export("host_smoke_audio_init")
+pub fn wasm_smoke.host_smoke_audio_init() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let abox = ensure_smoke_audio_box()
+		audio_api.wasm_audio_state_begin_frame(abox)
+		if abox != 0u64 { 1u32 } else { 0u32 }
+	}
+}
+
+@export("host_smoke_audio_play_tone")
+pub fn wasm_smoke.host_smoke_audio_play_tone(freq_hz: f32, gain: f32, duration_sec: f32, looping: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let abox = ensure_smoke_audio_box()
+		audio_api.wasm_audio_state_begin_frame(abox)
+		let _ = platform_wasm.drain_ended_audio_voices(abox)
+		provide { audio_api.Audio.Wasm(abox) } {
+			audio_api.Audio.play(audio_api.PlayDesc {
+				sound: audio_api.SoundId { id: 1u32 },
+				freq_hz: freq_hz,
+				gain: gain,
+				duration_sec: duration_sec,
+				looping: looping != 0u32,
+			}).id
+		}
+	}
+}
+
+@export("host_smoke_audio_play_burst")
+pub fn wasm_smoke.host_smoke_audio_play_burst(count: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let abox = ensure_smoke_audio_box()
+		audio_api.wasm_audio_state_begin_frame(abox)
+		let _ = platform_wasm.drain_ended_audio_voices(abox)
+		let admitted: u32 = 0u32
+		provide { audio_api.Audio.Wasm(abox) } {
+			for _ in 0u32..count {
+				let v = audio_api.Audio.play(audio_api.PlayDesc {
+					sound: audio_api.SoundId { id: 1u32 },
+					freq_hz: 440.0f32,
+					gain: 0.5f32,
+					duration_sec: 0.25f32,
+					looping: false,
+				})
+				if v.id != 0u32 {
+					admitted += 1u32
+				}
+			}
+		}
+		admitted
+	}
+}
+
+@export("host_smoke_audio_active_voices")
+pub fn wasm_smoke.host_smoke_audio_active_voices() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let abox = ensure_smoke_audio_box()
+		provide { audio_api.Audio.Wasm(abox) } {
+			audio_api.Audio.active_voices().to_u32()
+		}
+	}
+}
+
+@export("host_smoke_audio_clock_sec")
+pub fn wasm_smoke.host_smoke_audio_clock_sec() -> f64 {
+	provide { platform_wasm.WasmBridgeC } {
+		let abox = ensure_smoke_audio_box()
+		provide { audio_api.Audio.Wasm(abox) } {
+			audio_api.Audio.clock_sec()
+		}
+	}
+}
+
+@export("host_smoke_audio_voice_position")
+pub fn wasm_smoke.host_smoke_audio_voice_position(voice_id: u32) -> f64 {
+	provide { platform_wasm.WasmBridgeC } {
+		let abox = ensure_smoke_audio_box()
+		provide { audio_api.Audio.Wasm(abox) } {
+			audio_api.Audio.voice_position(voice_id)
+		}
+	}
+}
+
+@export("audio_event_ptr")
+pub fn wasm_smoke.audio_event_ptr() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let sbox = platform_wasm.slot_get()
+		if sbox == 0u64 { return 0u32 }
+		let abox = std.hot.with_box<SmokeState, u64>(sbox) { st => st.audio_box }
+		if abox == 0u64 { return 0u32 }
+		platform_wasm.audio_event_ptr(abox)
+	}
+}
+
+@export("audio_event_len")
+pub fn wasm_smoke.audio_event_len() -> u32 {
+	provide { platform_wasm.WasmBridgeC } {
+		let sbox = platform_wasm.slot_get()
+		if sbox == 0u64 { return 0u32 }
+		let abox = std.hot.with_box<SmokeState, u64>(sbox) { st => st.audio_box }
+		if abox == 0u64 { return 0u32 }
+		platform_wasm.audio_event_len(abox)
+	}
+}
+
+@export("storage_prepare_load")
+pub fn wasm_smoke.storage_prepare_load(byte_len: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_prepare_load(byte_len) }
+}
+
+@export("storage_finish_load")
+pub fn wasm_smoke.storage_finish_load(byte_len: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_finish_load(byte_len) }
+}
+
+@export("storage_write")
+pub fn wasm_smoke.storage_write(byte_len: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_finish_write(byte_len) }
+}
+
+@export("storage_ptr")
+pub fn wasm_smoke.storage_ptr() -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_ptr() }
+}
+
+@export("storage_len")
+pub fn wasm_smoke.storage_len() -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_len() }
+}
+
+@export("storage_dirty_gen")
+pub fn wasm_smoke.storage_dirty_gen() -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_dirty_gen() }
+}
+
+@export("storage_ack_flush")
+pub fn wasm_smoke.storage_ack_flush(gen: u32) {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_ack_flush(gen) }
+}
+
+@export("storage_mark_dirty")
+pub fn wasm_smoke.storage_mark_dirty() {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_mark_dirty() }
+}
+
+@export("storage_slot_count")
+pub fn wasm_smoke.storage_slot_count() -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_count() }
+}
+
+@export("storage_slot_prepare_load")
+pub fn wasm_smoke.storage_slot_prepare_load(slot: u32, byte_len: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_prepare_load(slot, byte_len) }
+}
+
+@export("storage_slot_finish_load")
+pub fn wasm_smoke.storage_slot_finish_load(slot: u32, byte_len: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_finish_load(slot, byte_len) }
+}
+
+@export("storage_slot_write")
+pub fn wasm_smoke.storage_slot_write(slot: u32, byte_len: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_finish_write(slot, byte_len) }
+}
+
+@export("storage_slot_ptr")
+pub fn wasm_smoke.storage_slot_ptr(slot: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_ptr(slot) }
+}
+
+@export("storage_slot_len")
+pub fn wasm_smoke.storage_slot_len(slot: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_len(slot) }
+}
+
+@export("storage_slot_dirty_gen")
+pub fn wasm_smoke.storage_slot_dirty_gen(slot: u32) -> u32 {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_dirty_gen(slot) }
+}
+
+@export("storage_slot_ack_flush")
+pub fn wasm_smoke.storage_slot_ack_flush(slot: u32, gen: u32) {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_ack_gen(slot, gen) }
+}
+
+@export("storage_slot_ack_gen")
+pub fn wasm_smoke.storage_slot_ack_gen(slot: u32, gen: u32) {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_ack_gen(slot, gen) }
+}
+
+@export("storage_slot_mark_dirty")
+pub fn wasm_smoke.storage_slot_mark_dirty(slot: u32) {
+	provide { platform_wasm.WasmBridgeC } { platform_wasm.storage_slot_mark_dirty(slot) }
 }

@@ -83,8 +83,14 @@ function setHidden(hidden) {
   doc.fire("visibilitychange");
 }
 
-const { attachWebInput, clampFrameDt, createIndexedDbStorage, createStorageDriver } = await import("./bloody_webinput.js");
-const { BloodyWebHost, REQUIRED_WASM_EXPORTS, createBloodyWebHost } = await import("./bloody_webhost.js");
+const { attachWebInput, clampFrameDt } = await import("./bloody_webinput.js");
+const {
+  BloodyWebHost,
+  REQUIRED_WASM_EXPORTS,
+  createBloodyWebHost,
+  createIndexedDbStorage,
+  createStorageDriver,
+} = await import("./bloody_webhost.js");
 const { AUDIO_OP, BloodyWebAudio, CLIP_READINESS } = await import("./bloody_webaudio.js");
 const { BloodyWebAssets } = await import("./bloody_webassets.js");
 
@@ -1006,6 +1012,7 @@ check("F4: InputFrame parity on real wasm_smoke.wasm (pixel coords, wheel modes,
   });
   try {
     // 1. Sub-frame latched key tap + mouse click at framebuffer pixel coordinates (dpr=2 -> 640x360).
+    // Held state reflects end-of-frame state (false), separate from pressed/released edges (both true).
     canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 320, clientY: 180 });
     canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 1, clientX: 320, clientY: 180 });
     win.fire("keydown", { code: "KeyE", target: body });
@@ -1013,10 +1020,10 @@ check("F4: InputFrame parity on real wasm_smoke.wasm (pixel coords, wheel modes,
     tick();
     assert.equal(host.exports.host_smoke_pointer_x(), 640);
     assert.equal(host.exports.host_smoke_pointer_y(), 360);
-    assert.equal(host.exports.host_smoke_pointer_buttons() >>> 0, 1);
+    assert.equal(host.exports.host_smoke_pointer_buttons() >>> 0, 0);
     assert.equal(host.exports.host_smoke_pointer_pressed() >>> 0, 1);
     assert.equal(host.exports.host_smoke_pointer_released() >>> 0, 1);
-    assert.equal(host.exports.host_smoke_hid_key_down(8) >>> 0, 1);
+    assert.equal(host.exports.host_smoke_hid_key_down(8) >>> 0, 0);
     assert.equal(host.exports.host_smoke_hid_key_pressed(8) >>> 0, 1);
     assert.equal(host.exports.host_smoke_hid_key_released(8) >>> 0, 1);
 
@@ -1258,6 +1265,211 @@ check("R3-S8-14: lifting one of three fingers resets two-finger gesture baseline
     "R3-S8-14: lifting second tracked finger must also produce zero pinch and rotation");
 
   input.detach();
+});
+
+check("P1.1: BloodyWebHost wires WebGPU onFenceCompleted to real wasm_smoke.wasm Pending -> Signaled transition", async () => {
+  const wasmBytes = fs.readFileSync(wasmSmokePath);
+  const mod = new WebAssembly.Module(wasmBytes);
+  const canvas = new FakeElement("canvas");
+  const pendingDone = [];
+  const mockDevice = {
+    queue: {
+      writeBuffer() {},
+      writeTexture() {},
+      submit() {},
+      onSubmittedWorkDone() {
+        return new Promise((resolve) => pendingDone.push(resolve));
+      },
+    },
+    createCommandEncoder: () => ({ finish: () => ({}) }),
+  };
+  canvas.getContext = (kind) => kind === "webgpu" ? { configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) } : null;
+  const prevNav = globalThis.navigator;
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      gpu: {
+        requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice: async () => mockDevice }),
+        getPreferredCanvasFormat: () => "bgra8unorm",
+      },
+    },
+    configurable: true,
+  });
+  let host = null;
+  try {
+    host = await createBloodyWebHost({
+      canvas,
+      wasm: mod,
+      gpu: true,
+      init: (h) => assert.equal(h.exports.host_smoke_submit_tracked_fence() >>> 0, 1),
+      step: (dt, h) => assert.equal(h.exports.host_smoke_step(dt) >>> 0, 1),
+    });
+    // Before WebGPU queue work completes, fence is Pending (0).
+    assert.equal(pendingDone.length, 1, "init submit must register onSubmittedWorkDone");
+    assert.equal(host.exports.host_smoke_poll_tracked_fence() >>> 0, 0, "fence must be Pending before GPU completion");
+    // Complete WebGPU work -> onFenceCompleted -> bloody_wasm_gpu_mark_fence_completed -> Signaled (1).
+    pendingDone.shift()();
+    await settle();
+    assert.equal(host.exports.host_smoke_poll_tracked_fence() >>> 0, 1, "fence must transition Pending -> Signaled");
+  } finally {
+    if (host) host.destroy();
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
+  }
+});
+
+check("P1.2: BloodyWebHost syncs BloodyWebAudio clockSec to real wasm_smoke.wasm Audio.Wasm clock and voice_position", async () => {
+  const wasmBytes = fs.readFileSync(wasmSmokePath);
+  const mod = new WebAssembly.Module(wasmBytes);
+  const canvas = new FakeElement("canvas");
+  let fakeCtx = null;
+  const param = () => ({ value: 0, setValueAtTime() {}, setTargetAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} });
+  const node = (extra) => ({ connect() {}, disconnect() {}, gain: param(), ...extra });
+  const prevAC = win.AudioContext;
+  win.AudioContext = class {
+    constructor() {
+      this.state = "running";
+      this.currentTime = 1.0;
+      this.sampleRate = 48000;
+      this.destination = {};
+      fakeCtx = this;
+    }
+    async resume() { this.state = "running"; }
+    createGain() { return node(); }
+    createStereoPanner() { return node({ pan: param() }); }
+    createOscillator() { return node({ type: "sine", frequency: param(), start() {}, stop() {} }); }
+    createDynamicsCompressor() { return node({ threshold: param(), knee: param(), ratio: param(), attack: param(), release: param() }); }
+    createBiquadFilter() { return node({ type: "allpass", frequency: param() }); }
+    createDelay() { return node({ delayTime: param() }); }
+  };
+  const audio = new BloodyWebAudio();
+  let host = null;
+  try {
+    let voiceId = 0;
+    host = await createBloodyWebHost({
+      canvas,
+      wasm: mod,
+      gpu: false,
+      audio,
+      init: (h) => {
+        assert.equal(h.exports.host_smoke_audio_init() >>> 0, 1);
+      },
+      step: (dt, h) => {
+        assert.equal(h.exports.host_smoke_step(dt) >>> 0, 1);
+      },
+    });
+    await audio.unlock();
+    // Tick once at t=1.0 so Audio.Wasm observes clock_sec = 1.0 before starting a looping tone.
+    tick();
+    assert.ok(Math.abs(host.exports.host_smoke_audio_clock_sec() - 1.0) < 1e-6);
+    voiceId = host.exports.host_smoke_audio_play_tone(440, 0.5, 5.0, 1) >>> 0;
+    assert.ok(voiceId > 0);
+    // Advance AudioContext clock to 2.75s and tick -> Audio.Wasm clock_sec == 2.75 and voice_position == 1.75.
+    fakeCtx.currentTime = 2.75;
+    tick();
+    assert.ok(Math.abs(host.exports.host_smoke_audio_clock_sec() - 2.75) < 1e-6, "clock_sec must sync from AudioContext.currentTime");
+    assert.ok(Math.abs(host.exports.host_smoke_audio_voice_position(voiceId) - 1.75) < 1e-6, "voice_position must track synced audio clock");
+  } finally {
+    if (host) host.destroy();
+    win.AudioContext = prevAC;
+  }
+});
+
+check("P1.5: 1,100 one-shot burst on real wasm_smoke.wasm with unavailable WebAudio drains to active_voices === 0", async () => {
+  const wasmBytes = fs.readFileSync(wasmSmokePath);
+  const mod = new WebAssembly.Module(wasmBytes);
+  const canvas = new FakeElement("canvas");
+  const prevAC = win.AudioContext;
+  const prevWebkitAC = win.webkitAudioContext;
+  delete win.AudioContext;
+  delete win.webkitAudioContext;
+  const audio = new BloodyWebAudio();
+  let host = null;
+  try {
+    let didBurst = false;
+    host = await createBloodyWebHost({
+      canvas,
+      wasm: mod,
+      gpu: false,
+      audio,
+      init: (h) => {
+        assert.equal(h.exports.host_smoke_audio_init() >>> 0, 1);
+      },
+      step: (dt, h) => {
+        if (!didBurst) {
+          didBurst = true;
+          const admitted = h.exports.host_smoke_audio_play_burst(1100) >>> 0;
+          assert.equal(admitted, 1100);
+          assert.equal(h.exports.host_smoke_audio_active_voices() >>> 0, 64, "Audio.Wasm must cap live voices at MAX_VOICES (64)");
+        } else {
+          assert.equal(h.exports.host_smoke_step(dt) >>> 0, 1);
+        }
+      },
+    });
+    // Frame 1: submits 1,100 one-shots -> Blood caps at 64, BloodyWebAudio (unavailable) queues all ended IDs without 1,024 truncation.
+    tick();
+    // Frame 2: BloodyWebHost delivers ended IDs to Wasm -> sync_host_state drains them -> active_voices === 0.
+    tick();
+    assert.equal(host.exports.host_smoke_audio_active_voices() >>> 0, 0, "active_voices must be 0 after draining unavailable-WebAudio burst");
+  } finally {
+    if (host) host.destroy();
+    if (prevAC !== undefined) win.AudioContext = prevAC;
+    if (prevWebkitAC !== undefined) win.webkitAudioContext = prevWebkitAC;
+  }
+});
+
+check("P1.6: real compiled wasm_smoke.wasm indexed multi-slot storage marks dirty on write and flushes slot 0 and slot 1", async () => {
+  const wasmBytes = fs.readFileSync(wasmSmokePath);
+  const mod = new WebAssembly.Module(wasmBytes);
+  const canvas = new FakeElement("canvas");
+  const store = memoryStorage();
+  const writes = [];
+  const trackedStore = {
+    binary: true,
+    getItem: (k) => store.getItem(k),
+    setItem: (k, v) => { writes.push({ key: k, bytes: v.slice() }); store.setItem(k, v.slice()); },
+    removeItem: (k) => store.removeItem(k),
+  };
+
+  const host = await createBloodyWebHost({
+    canvas,
+    wasm: mod,
+    gpu: false,
+    storage: { backend: trackedStore, flushIntervalMs: 0 },
+    storageSlots: {
+      profile: { key: "wasm_slot_0", slotIndex: 0 },
+      world: { key: "wasm_slot_1", slotIndex: 1 },
+    },
+    init: (h) => assert.equal(h.exports.host_smoke_init() >>> 0, 1),
+    step: (dt, h) => assert.equal(h.exports.host_smoke_step(dt) >>> 0, 1),
+  });
+  try {
+    assert.equal(host.isStorageSlotDirty("profile"), false);
+    assert.equal(host.isStorageSlotDirty("world"), false);
+
+    // Slot 0: write -> isDirty === true -> flush -> backend writes === 1
+    host.writeStorageSlot("profile", pattern(32, 3));
+    assert.equal(host.isStorageSlotDirty("profile"), true);
+    assert.equal(host.isStorageSlotDirty("world"), false);
+    assert.equal(host.flushStorageSlot("profile", true), true);
+    assert.equal(host.isStorageSlotDirty("profile"), false);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].key, "wasm_slot_0");
+    assert.deepEqual(writes[0].bytes, pattern(32, 3));
+
+    // Slot 1: write -> isDirty === true -> flush -> backend writes === 1 (total 2)
+    writes.length = 0;
+    host.writeStorageSlot("world", pattern(48, 9));
+    assert.equal(host.isStorageSlotDirty("world"), true);
+    assert.equal(host.isStorageSlotDirty("profile"), false);
+    assert.equal(host.flushStorageSlot("world", true), true);
+    assert.equal(host.isStorageSlotDirty("world"), false);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].key, "wasm_slot_1");
+    assert.deepEqual(writes[0].bytes, pattern(48, 9));
+    assert.deepEqual(host.readStorageSlot("profile"), pattern(32, 3));
+    assert.deepEqual(host.readStorageSlot("world"), pattern(48, 9));
+  } finally {
+    host.destroy();
+  }
 });
 
 for (const [name, fn] of checks) {

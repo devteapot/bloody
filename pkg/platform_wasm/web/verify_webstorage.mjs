@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 
 class FakeTarget {
   constructor() { this.listeners = new Map(); }
@@ -74,6 +76,8 @@ const {
   createStorageSlotDriver,
 } = await import("./bloody_webhost.js");
 
+const wasmSmokePath = process.argv[2] ?? path.resolve(import.meta.dirname, "../../../target/wasm/wasm_smoke.wasm");
+
 const EMPTY_WASM = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0);
 
 function baseWasmExports(extra = {}) {
@@ -106,6 +110,7 @@ function singleSlotWasm(extra = {}) {
     read: () => new Uint8Array(exp.memory.buffer, st.ptr, st.len).slice(),
     storage_prepare_load(len) { place(len); return st.ptr; },
     storage_finish_load(len) { if (len !== st.len) return 0; st.flushed = st.dirty; return 1; },
+    storage_write(len) { if (len !== st.len) return 0; st.dirty++; return 1; },
     storage_ptr: () => st.ptr,
     storage_len: () => st.len,
     storage_dirty_gen: () => st.dirty,
@@ -130,10 +135,16 @@ function multiSlotWasm(slotCount = 3) {
     readSlot(idx) {
       return new Uint8Array(exp.memory.buffer, slots[idx].ptr, slots[idx].len).slice();
     },
+    storage_slot_count: () => slotCount,
     storage_slot_prepare_load(idx, len) { place(idx, len); return slots[idx].ptr; },
     storage_slot_finish_load(idx, len) {
       if (len !== slots[idx].len) return 0;
       slots[idx].flushed = slots[idx].dirty;
+      return 1;
+    },
+    storage_slot_write(idx, len) {
+      if (len !== slots[idx].len) return 0;
+      slots[idx].dirty++;
       return 1;
     },
     storage_slot_ptr: (idx) => slots[idx].ptr,
@@ -510,6 +521,68 @@ check("single-slot storage config supports onBeforeFlush cleanly and stays backw
 
   host.destroy();
   assert.equal(timers.size, 0);
+});
+
+check("P1.6: real compiled wasm_smoke.wasm storage write -> isDirty === true -> flush -> backend writes === 1 on slot 0 and slot 1", async () => {
+  const wasmBytes = fs.readFileSync(wasmSmokePath);
+  const mod = new WebAssembly.Module(wasmBytes);
+  const store = memoryBackend({ binary: true });
+  store.items.set("real_slot_0", pattern(8, 1));
+
+  const host = await createBloodyWebHost({
+    canvas: new FakeElement("canvas"),
+    wasm: mod,
+    gpu: false,
+    storage: { backend: store, flushIntervalMs: 0 },
+    storageSlots: {
+      slot0: { key: "real_slot_0", slotIndex: 0 },
+      slot1: { key: "real_slot_1", slotIndex: 1 },
+    },
+    init: (h) => assert.equal(h.exports.host_smoke_init() >>> 0, 1),
+    step: (dt, h) => assert.equal(h.exports.host_smoke_step(dt) >>> 0, 1),
+  });
+  try {
+    // Loaded slot 0 must start clean (storage_slot_finish_load does NOT bump dirty gen).
+    assert.deepEqual(host.readStorageSlot("slot0"), pattern(8, 1));
+    assert.equal(host.isStorageSlotDirty("slot0"), false);
+    assert.equal(host.isStorageSlotDirty("slot1"), false);
+    assert.equal(store.setCalls.length, 0);
+
+    // Slot 0 write -> isDirty === true -> flush -> backend writes === 1.
+    host.writeStorageSlot("slot0", pattern(20, 5));
+    assert.equal(host.isStorageSlotDirty("slot0"), true);
+    assert.equal(host.isStorageSlotDirty("slot1"), false);
+    assert.equal(host.flushStorageSlot("slot0", true), true);
+    assert.equal(host.isStorageSlotDirty("slot0"), false);
+    assert.equal(store.setCalls.length, 1);
+    assert.equal(store.setCalls[0].key, "real_slot_0");
+    assert.deepEqual(store.items.get("real_slot_0"), pattern(20, 5));
+
+    // Slot 1 write -> isDirty === true -> flush -> backend writes === 1.
+    store.setCalls.length = 0;
+    host.writeStorageSlot("slot1", pattern(28, 13));
+    assert.equal(host.isStorageSlotDirty("slot1"), true);
+    assert.equal(host.isStorageSlotDirty("slot0"), false);
+    assert.equal(host.flushStorageSlot("slot1", true), true);
+    assert.equal(host.isStorageSlotDirty("slot1"), false);
+    assert.equal(store.setCalls.length, 1);
+    assert.equal(store.setCalls[0].key, "real_slot_1");
+    assert.deepEqual(store.items.get("real_slot_1"), pattern(28, 13));
+
+    // Single-slot adapter refuses to silently fall back to storage_finish_load when write export is absent.
+    const noWriteWasm = singleSlotWasm();
+    delete noWriteWasm.storage_write;
+    const strictDriver = createStorageSlotDriver({
+      name: "default",
+      key: "strict_key",
+      backend: store,
+      wasmExports: noWriteWasm,
+      requireWasmSingle: true,
+    });
+    assert.throws(() => strictDriver.write(pattern(4, 2)), /does not export "storage_write"/);
+  } finally {
+    host.destroy();
+  }
 });
 
 let failed = 0;

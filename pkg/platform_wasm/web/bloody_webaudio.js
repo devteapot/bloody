@@ -58,7 +58,6 @@ const BUS_COUNT = 4;
 
 export const MAX_POLYPHONY = 64;
 const PAN_CLAMP = 0.8;
-const MAX_ENDED_VOICES = 1024;
 const MAX_STREAM_SOURCES = 16;
 const MIN_SAMPLE_RATE = 3000;
 const MAX_SAMPLE_RATE = 768000;
@@ -487,8 +486,7 @@ export class BloodyWebAudio {
   }
 
   _queueEndedVoice(voiceId) {
-    if (this.endedVoices.length >= MAX_ENDED_VOICES) this.endedVoices.shift();
-    this.endedVoices.push(voiceId);
+    if (voiceId > 0) this.endedVoices.push(voiceId);
   }
 
   _endVoice(voiceId) {
