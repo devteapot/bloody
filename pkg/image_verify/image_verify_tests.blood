@@ -173,3 +173,69 @@ test "FrameFingerprint JSON round-trips with adapter metadata and rejects malfor
 	d2.blake3_hex = "0000000000000000000000000000000000000000000000000000000000000000"
 	assert(image_verify.check_fresh_capture_digests([d1], [d2]).is_some())
 }
+
+test "s3_image_verify: overflow-safe lengths, repeatability dim check, gain clamp, and grid validation" {
+	let empty: Vec<u8> = []
+	let one_px: Vec<u8> = [10u8, 20u8, 30u8, 255u8]
+	let one_px_b: Vec<u8> = [11u8, 20u8, 30u8, 255u8]
+
+	// S3-18: overflowing dimensions fail cleanly without allocating or wrapping to 0.
+	let ovf_fp = try {
+		let _ = image_verify.compute_fingerprint("ovf", "cpu", empty.view_of(), 0x8000_0000u32, 0x8000_0000u32, 30u32, 30u32)?
+		false
+	} catch {
+		image_verify.VerifyError.InvalidDimensions => true,
+		image_verify.VerifyError.BufferLengthMismatch { .. } => false,
+		image_verify.VerifyError.InvalidJson(_) => false,
+	}
+	assert(ovf_fp)
+	assert(image_verify.render_pixel_diff_rgba8(empty.view_of(), empty.view_of(), 0x8000_0000u32, 0x8000_0000u32, 4u32).is_empty())
+	assert(image_verify.render_pixel_diff_rgba8(one_px.view_of(), one_px.view_of(), 4000u32, 4000u32, 4u32).is_empty())
+	let pop_ovf = image_verify.check_pops_rgba8(empty.view_of(), empty.view_of(), empty.view_of(), 0x8000_0000u32, 0x8000_0000u32, 0u32, 0u32)
+	assert(pop_ovf.grid_x == 0u32 && pop_ovf.grid_y == 0u32 && pop_ovf.pop_count == 0u64)
+
+	// S3-18: check_exact_repeatability fails when buffer lengths do not match stated dimensions.
+	let rep_mismatch = image_verify.check_exact_repeatability(one_px.view_of(), one_px.view_of(), 2u32, 2u32)
+	assert(!rep_mismatch.passed && rep_mismatch.first_diff_byte.is_none())
+	let rep_zero = image_verify.check_exact_repeatability(empty.view_of(), empty.view_of(), 0u32, 0u32)
+	assert(!rep_zero.passed)
+	let rep_ovf_diff = image_verify.check_exact_repeatability(one_px.view_of(), one_px_b.view_of(), 0x8000_0000u32, 0x8000_0000u32)
+	assert(!rep_ovf_diff.passed && rep_ovf_diff.first_diff_x == .Some(0u32) && rep_ovf_diff.first_diff_y == .Some(0u32) && rep_ovf_diff.first_diff_channel == .Some(0u8))
+
+	// S3-19: render_pixel_diff_rgba8 clamps gain to [1, 255] without u32 overflow.
+	let diff_max = image_verify.render_pixel_diff_rgba8(one_px.view_of(), one_px_b.view_of(), 1u32, 1u32, 0xFFFF_FFFFu32)
+	assert(diff_max.len() == 4u64 && diff_max[0] == 255u8 && diff_max[3] == 255u8)
+	let diff_zero = image_verify.render_pixel_diff_rgba8(one_px.view_of(), one_px_b.view_of(), 1u32, 1u32, 0u32)
+	assert(diff_zero.len() == 4u64 && diff_zero[0] == 65u8 && diff_zero[3] == 255u8)
+
+	// S3-20 + S3-21: grid validation rejects inconsistent cols/rows across JSON decode, compare, and tile diff.
+	let px2 = solid_rgba(2u32, 2u32, 100u8, 100u8, 100u8, 255u8)
+	let good_fp = image_verify.compute_fingerprint("s", "cpu", px2.view_of(), 2u32, 2u32, 1u32, 1u32)?
+	assert(good_fp.cols == 2u32 && good_fp.rows == 2u32 && good_fp.tiles.len() == 4u64)
+
+	let bad_grid_fp = image_verify.FrameFingerprint {
+		scene: "s",
+		adapter: "cpu",
+		width: 2u32,
+		height: 2u32,
+		tile_w: 1u32,
+		tile_h: 1u32,
+		cols: 0u32,
+		rows: 0u32,
+		blake3_hex: good_fp.blake3_hex.clone(),
+		tiles: [],
+	}
+	let bad_json_err = try {
+		let _ = image_verify.decode_fingerprint_json(image_verify.encode_fingerprint_json(bad_grid_fp))?
+		false
+	} catch {
+		image_verify.VerifyError.InvalidJson(_) => true,
+		image_verify.VerifyError.InvalidDimensions => false,
+		image_verify.VerifyError.BufferLengthMismatch { .. } => false,
+	}
+	assert(bad_json_err)
+
+	let bad_cmp = image_verify.compare_fingerprints(bad_grid_fp, bad_grid_fp, 1.5f32)
+	assert(!bad_cmp.passed && bad_cmp.dimension_mismatch)
+	assert(image_verify.render_tile_diff_rgba8(good_fp, bad_grid_fp, px2.view_of(), 1.5f32).is_empty())
+}
