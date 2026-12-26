@@ -23,11 +23,10 @@ pub fn agent_native.process_rpc_lines<W: ecs.Reflect>(
 
 priv fn dispatch_stdio_line<W: ecs.Reflect>(
 	mut w: W,
-	line_bytes: std.bytes.Bytes,
+	line_opt: Option<str>,
 	mut tick: u64,
 	on_control: (mut W, move agent.ControlAction, mut u64) -> (),
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
-	let line_opt: Option<str> = try { Option.Some(line_bytes.to_str()?) } catch { std.Malformed { .. } => Option.None }
 	match line_opt {
 		.None => {
 			std.sys.Stdio.write_out("${agent.error_response(0u64, "invalid_rpc_json", "")}\n")?
@@ -45,6 +44,14 @@ priv fn dispatch_stdio_line<W: ecs.Reflect>(
 	}
 }
 
+priv fn decode_utf8_range(buf: std.bytes.Bytes, end: u64) -> Option<str> {
+	try {
+		Option.Some(std.bytes.to_str(buf.view_range(0u64, end))?)
+	} catch {
+		std.Malformed { .. } => Option.None,
+	}
+}
+
 /// Processes newline-delimited JSON-RPC interactively over stdin/stdout, flushing each response
 /// as soon as a complete request line arrives without waiting for EOF.
 pub fn agent_native.serve_stdio<W: ecs.Reflect>(
@@ -53,33 +60,28 @@ pub fn agent_native.serve_stdio<W: ecs.Reflect>(
 	on_control: (mut W, move agent.ControlAction, mut u64) -> (),
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
 	let buf = std.bytes.Bytes.with_capacity(1024u64)
+	let scan_from: u64 = 0u64
 	while true {
 		let got = std.sys.Stdio.read_in(mut buf)?
 		while true {
-			let v = buf.view_of()
-			let nl_pos: i64 = -1i64
-			for k in 0u64..v.len() {
-				if v[k] == 10u8 {
-					nl_pos = k.to_i64()
-					break
-				}
+			let len = buf.len()
+			let nl = std.bytes.find_byte(buf, scan_from, len, '\n')
+			if nl == len {
+				scan_from = len
+				break
 			}
-			if nl_pos < 0i64 { break }
-			let nl = nl_pos.to_u64()
-			let line_bytes = std.bytes.Bytes.with_capacity(nl)
-			for k in 0u64..nl {
-				if v[k] != 13u8 { line_bytes.push_byte(v[k]) }
-			}
-			let rem = std.bytes.Bytes.with_capacity(v.len() - nl - 1u64)
-			for k in (nl + 1u64)..v.len() { rem.push_byte(v[k]) }
-			buf = rem
+			let end = if nl > 0u64 && buf.view_of()[nl - 1u64] == '\r' { nl - 1u64 } else { nl }
+			let line_opt = decode_utf8_range(buf, end)
+			buf.consume(nl + 1u64)
+			scan_from = 0u64
 
-			dispatch_stdio_line(mut w, line_bytes, mut tick, on_control)?
+			dispatch_stdio_line(mut w, line_opt, mut tick, on_control)?
 		}
 		if got == 0u64 { break }
 	}
 	if buf.len() > 0u64 {
-		dispatch_stdio_line(mut w, buf, mut tick, on_control)?
+		let line_opt = decode_utf8_range(buf, buf.len())
+		dispatch_stdio_line(mut w, line_opt, mut tick, on_control)?
 	}
 }
 
@@ -155,5 +157,35 @@ test "serve_stdio answers invalid_rpc_json for non-UTF-8 lines" {
 		assert(!r0.ok && r0.error == "invalid_rpc_json")
 		assert(r1.ok && r1.id == 7u64)
 		assert(w.entities.live_count == 1u64)
+	}
+}
+
+test "serve_stdio strips only CRLF before newline, keeps interior CR invalid, and handles final unterminated line" {
+	provide { std.sys.Stdio.Capture } {
+		let w = PingWorld { entities: ecs.Entities.new(), pings: ecs.Dense.new<PingComp>() }
+		let tick: u64 = 0u64
+		let req1 = std.json.encode(agent.RpcRequest { id: 1u64, method: "world.spawn" })
+		let req3 = std.json.encode(agent.RpcRequest { id: 3u64, method: "sim.step", params_json: "{\"ticks\":2}" })
+		let raw = std.bytes.Bytes.new()
+		raw.push_str("${req1}\r\n")
+		raw.push_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"world.sp\rawn\"}\n")
+		raw.push_str(req3)
+		std.sys.Stdio.Capture.feed(raw.view_of())
+		agent_native.serve_stdio(mut w, mut tick) { mut _w, move ctrl, mut t =>
+			match ctrl {
+				agent.ControlAction.Step { ticks } => { t = t + ticks }
+				agent.ControlAction.InjectInput { .. } => {}
+			}
+		}?
+		let out = std.sys.Stdio.Capture.stdout_text()?
+		let lines = out.trim().lines()
+		assert(lines.len() == 3u64)
+		let r0 = std.json.decode<agent.RpcResponse>(lines[0])?
+		let r1 = std.json.decode<agent.RpcResponse>(lines[1])?
+		let r2 = std.json.decode<agent.RpcResponse>(lines[2])?
+		assert(r0.ok && r0.id == 1u64)
+		assert(!r1.ok && r1.error == "invalid_rpc_json")
+		assert(r2.ok && r2.id == 3u64)
+		assert(w.entities.live_count == 1u64 && tick == 2u64)
 	}
 }

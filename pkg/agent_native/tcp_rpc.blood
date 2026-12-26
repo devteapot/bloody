@@ -590,55 +590,6 @@ pub fn agent_native.RpcServer.sync_app_studio<A: plugin.AppRunner>(
 	note_media_changed(mut srv)
 }
 
-priv fn poll_app_prefix<A: plugin.AppRunner + ecs.Reflect>(
-	mut srv: agent_native.RpcServer,
-	mut lp: plugin.AppLoop,
-	mut app: A,
-	frame_us: u64,
-) -> (u64, u64, u64, bool) needs { std.sys.Net } {
-	let query = agent.StudioQuery { tick: lp.ctx.tick, paused: srv.paused }
-	srv.sync_app_studio(app, lp, query)
-
-	let before_tick = lp.ctx.tick
-	let tick_counter = before_tick
-	srv.start_poll()
-	let served = srv.requests_served
-	loop {
-		while srv.next_request() is .Some((at, req)) {
-			if req.method == "events.next" {
-				srv.start_wait(at, req, app, false)
-				continue
-			}
-			let out = srv.dispatch_studio_or_agent(mut app, req, tick_counter, frame_us)
-			if out.control is .Some(ctrl) {
-				match move ctrl {
-					agent.ControlAction.Step { ticks } => {
-						let room = std.u64.MAX - tick_counter
-						tick_counter = if ticks > room { std.u64.MAX } else { tick_counter + ticks }
-					}
-					agent.ControlAction.InjectInput { frame } => {
-						lp.ctx.input = frame
-					}
-				}
-			}
-			srv.reply(at, out.response_json)
-		}
-		note_host_events(mut srv, app)
-		if !srv.answer_events() { break }
-	}
-	let pending_out_bytes = srv.finish_poll()
-	let handled = srv.requests_served - served
-	let pending_steps = if tick_counter > before_tick { tick_counter - before_tick } else { 0u64 }
-	lp.ctx.paused = srv.paused
-
-	let evs = srv.drain_plugin_events()
-	let had_evs = !evs.is_empty()
-	if had_evs {
-		let _ = plugin.AppRunner.dispatch_events_all(mut app, evs.view_of(), mut lp.ctx)
-	}
-	(handled, pending_out_bytes, pending_steps, had_evs)
-}
-
 /// Unified bridge connecting a live TCP `RpcServer` directly to a `@derive(plugin.App)` `AppLoop`,
 /// forwarding `on_fixed_step` into `AppLoop.step_fixed_n_with` so Studio `sim.step` executes
 /// per-fixed-step `Pool` kernels and hardware service bridges in lockstep with `lp.clock.tick`.
@@ -649,11 +600,60 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 	frame_us: u64,
 	on_fixed_step: (mut A, u64, f32) -> (),
 ) -> (u64, u64) needs { std.sys.Net } {
-	let (handled, pending_out_bytes, pending_steps, had_evs) = poll_app_prefix(mut srv, mut lp, mut app, frame_us)
-	if pending_steps > 0u64 {
-		lp.step_fixed_n_with(mut app, pending_steps, on_fixed_step)
+	let query = agent.StudioQuery { tick: lp.ctx.tick, paused: srv.paused }
+	srv.sync_app_studio(app, lp, query)
+
+	srv.start_poll()
+	let served = srv.requests_served
+	let had_evs = false
+	let panels_dirty = false
+	loop {
+		while srv.next_request() is .Some((at, req)) {
+			if req.method == "events.next" {
+				srv.start_wait(at, req, app, false)
+				continue
+			}
+			if panels_dirty && (req.method == "studio.contributions" || req.method == "studio.media_catalog") {
+				srv.sync_app_studio(app, lp, agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused })
+				panels_dirty = false
+			}
+			let out = srv.dispatch_studio_or_agent(mut app, req, lp.ctx.tick, frame_us)
+			lp.ctx.paused = srv.paused
+			if out.control is .Some(ctrl) {
+				match move ctrl {
+					agent.ControlAction.Step { ticks } => {
+						let pre_evs = srv.drain_plugin_events()
+						if !pre_evs.is_empty() {
+							had_evs = true
+							let _ = plugin.AppRunner.dispatch_events_all(mut app, pre_evs.view_of(), mut lp.ctx)
+						}
+						lp.step_fixed_n_with(mut app, ticks, on_fixed_step)
+						panels_dirty = true
+					}
+					agent.ControlAction.InjectInput { frame } => {
+						lp.ctx.input = frame
+					}
+				}
+			}
+			srv.reply(at, out.response_json)
+		}
+		if panels_dirty {
+			srv.sync_app_studio(app, lp, agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused })
+			panels_dirty = false
+		}
+		note_host_events(mut srv, app)
+		if !srv.answer_events() { break }
 	}
-	if handled > 0u64 || had_evs || pending_steps > 0u64 {
+	let pending_out_bytes = srv.finish_poll()
+	let handled = srv.requests_served - served
+	lp.ctx.paused = srv.paused
+
+	let evs = srv.drain_plugin_events()
+	if !evs.is_empty() {
+		had_evs = true
+		let _ = plugin.AppRunner.dispatch_events_all(mut app, evs.view_of(), mut lp.ctx)
+	}
+	if handled > 0u64 || had_evs {
 		let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
 		srv.sync_app_studio(app, lp, post_q)
 		let post_served = srv.requests_served
@@ -881,14 +881,12 @@ pub fn agent_native.RpcClient.call_for_world(
 	world_seq: Option<u64>,
 ) -> Option<agent.RpcResponse> needs { std.sys.Net } {
 	let id = cli.send_for_world(method, params_json, world_seq)
-	loop {
-		let .Some(resp) = cli.take_response() else { return .None }
-		if resp.id == id || (resp.id == 0u64 && !resp.ok) { return .Some(resp) }
-		if resp.id > id {
-			break_connection(mut cli)
-			return .None
-		}
+	let .Some(resp) = cli.take_response() else { return .None }
+	if resp.id == id || (resp.id == 0u64 && !resp.ok) {
+		return .Some(resp)
 	}
+	break_connection(mut cli)
+	.None
 }
 
 @derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
@@ -1713,5 +1711,159 @@ test "studio.inspect_entity skips singleton resource tables for live, empty, dea
 				assert(rows.is_empty())
 			}
 		}
+	}
+}
+
+test "RpcClient.call_for_world breaks connection on id=0 ok=true or mismatched/stale response id" {
+	provide { std.sys.Net.Live } {
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+		defer std.sys.Net.close_quiet(move listener)
+		std.sys.Net.set_nonblocking(listener, true)?
+		let port = std.sys.Net.local_port(listener)?
+
+		// id == 0 && ok == true must break connection and return None.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":0,\"ok\":true,\"result_json\":\"{}\",\"error\":\"\"}\n")?
+			assert(cli.call("studio.status", "{}").is_none())
+			assert(cli.broken)
+		}
+
+		// Stale resp.id < id must break connection immediately instead of retrying.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			std.sys.Net.send(peer, "${agent.ok_response(1u64, "{}")}\n")?
+			let .Some(r1) = cli.call("studio.status", "{}") else { assert(false); return () }
+			assert(r1.ok && r1.id == 1u64 && !cli.broken)
+			std.sys.Net.send(peer, "${agent.ok_response(1u64, "{}")}\n${agent.ok_response(2u64, "{}")}\n")?
+			assert(cli.call("studio.status", "{}").is_none())
+			assert(cli.broken)
+		}
+
+		// Future resp.id > id must break connection and return None.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			std.sys.Net.send(peer, "${agent.ok_response(99u64, "{}")}\n")?
+			assert(cli.call("studio.status", "{}").is_none())
+			assert(cli.broken)
+		}
+	}
+}
+
+@derive(Copy)
+priv struct PipelineOrderPlugin {
+	pub armed: bool = false
+	pub armed_before_step: bool = false
+	pub paused_during_step: bool = false
+	pub axis_sum: f32 = 0.0f32
+	pub steps: u64 = 0u64
+}
+
+impl plugin.Plugin for PipelineOrderPlugin {
+	fn meta(_p: PipelineOrderPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "pipe.order", name: "Pipeline Order", version: "1.0" }
+	}
+	fn init(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut p: PipelineOrderPlugin, mut ctx: plugin.PluginCtx) {
+		if p.steps == 0u64 {
+			p.armed_before_step = p.armed
+			p.paused_during_step = ctx.paused
+		}
+		p.steps += 1u64
+		p.axis_sum += ctx.input.axis_y
+		let _ = ctx.world_spawn()
+	}
+	fn update(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: PipelineOrderPlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(_p: PipelineOrderPlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution { id: "pipe.order", name: "Pipeline Order" })
+	}
+	fn on_studio_event(mut p: PipelineOrderPlugin, ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool {
+		if ev is agent.StudioEvent.Command { command_id, .. } && command_id == "arm" {
+			p.armed = true
+			return true
+		}
+		false
+	}
+	fn shutdown(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct PipelineOrderApp {
+	@plugin.App(kind: "world")
+	pub world: StudioTestWorld
+
+	@plugin.App(order: "10")
+	pub pipe: PipelineOrderPlugin
+}
+
+test "poll_app_with executes pipelined sim.step, sim.input, studio.status, and world.entities in order" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "PipelineGame")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = PipelineOrderApp {
+			world: StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() },
+			pipe: PipelineOrderPlugin {},
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let arm_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "pipe.order",
+			event: agent.StudioEvent.Command { command_id: "arm", params_json: "{}" },
+		})
+		let reqs: Vec<str> = [
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.pause" }),
+			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.plugin_event", params_json: arm_ev }),
+			std.json.encode(agent.RpcRequest { id: 3u64, method: "sim.input", params_json: "{\"axis_y\":2.0}" }),
+			std.json.encode(agent.RpcRequest { id: 4u64, method: "sim.step", params_json: "{\"ticks\":2}" }),
+			std.json.encode(agent.RpcRequest { id: 5u64, method: "studio.status" }),
+			std.json.encode(agent.RpcRequest { id: 6u64, method: "world.entities" }),
+			std.json.encode(agent.RpcRequest { id: 7u64, method: "sim.input", params_json: "{\"axis_y\":5.0}" }),
+			std.json.encode(agent.RpcRequest { id: 8u64, method: "sim.step", params_json: "{\"ticks\":1}" }),
+			std.json.encode(agent.RpcRequest { id: 9u64, method: "studio.status" }),
+			std.json.encode(agent.RpcRequest { id: 10u64, method: "world.entities" }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+
+		let cb_steps: u64 = 0u64
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv.poll_app_with(mut lp, mut app, 16000u64) { mut _a, _t, _dt =>
+				cb_steps += 1u64
+			}
+			if srv.requests_served >= 10u64 && pend == 0u64 { break }
+		}
+		assert(srv.requests_served == 10u64 && cb_steps == 3u64)
+		assert(app.pipe.armed_before_step && app.pipe.paused_during_step)
+		assert(app.pipe.steps == 3u64 && std.f32.abs(app.pipe.axis_sum - 9.0f32) < 0.001f32)
+
+		let rx = std.bytes.Bytes.with_capacity(2048u64)
+		let resps: Vec<agent.RpcResponse> = []
+		for _ in 0u64..10u64 {
+			let r = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+			assert(r.ok)
+			resps.push(r)
+		}
+		let st1 = std.json.decode<agent_native.StudioStatus>(resps[4].result_json)?
+		let ents1 = std.json.decode<Vec<ecs.Entity>>(resps[5].result_json)?
+		assert(st1.tick == 2u64 && st1.paused && st1.entity_count == 2u64 && ents1.len() == 2u64)
+
+		let st2 = std.json.decode<agent_native.StudioStatus>(resps[8].result_json)?
+		let ents2 = std.json.decode<Vec<ecs.Entity>>(resps[9].result_json)?
+		assert(st2.tick == 3u64 && st2.paused && st2.entity_count == 3u64 && ents2.len() == 3u64)
 	}
 }
