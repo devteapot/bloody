@@ -1047,8 +1047,8 @@ const UNIFORM_SPECS = {
       },
     ],
     bufferChecks: [
-      { file: "pkg/render/lut_grade.blood", fnName: "render.execute_lut_grade_pass", varName: "u_lut", kind: "create" },
-      { file: "pkg/render/lut_grade.blood", fnName: "render.execute_lut_grade_pass", varName: "u_lut", kind: "bind" },
+      { file: "pkg/render/lut_grade.blood", fnName: "render.execute_lut_grade_to_target", varName: "u_lut", kind: "create" },
+      { file: "pkg/render/lut_grade.blood", fnName: "render.execute_lut_grade_to_target", varName: "u_lut", kind: "bind" },
     ],
   },
 
