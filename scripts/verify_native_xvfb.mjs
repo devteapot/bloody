@@ -462,14 +462,24 @@ function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs, targetW = 700
     });
     let resizerOut = "";
     let resizerStatus = null;
+    let resizerSignal = null;
+    const resizerDone = new Promise((resDone) => {
+      resizerProc.once("close", (code, sig) => {
+        resizerStatus = code;
+        resizerSignal = sig;
+        resDone();
+      });
+      resizerProc.once("error", (err) => {
+        resizerOut += `\nRESIZER_SPAWN_ERROR: ${err.message}`;
+        resizerStatus = -1;
+        resDone();
+      });
+    });
     resizerProc.stdout.on("data", (d) => {
       resizerOut += d.toString("utf8");
     });
     resizerProc.stderr.on("data", (d) => {
       resizerOut += d.toString("utf8");
-    });
-    resizerProc.once("close", (code) => {
-      resizerStatus = code;
     });
 
     appProc.once("error", (err) => {
@@ -484,14 +494,24 @@ function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs, targetW = 700
       reject(new Error(`Resize test (${targetW}x${targetH}) failed to launch binary: ${err.message}`));
     });
 
-    appProc.once("close", (code, signal) => {
+    appProc.once("close", async (code, signal) => {
       clearTimeout(timer);
+      if (resizerStatus === null) {
+        await Promise.race([
+          resizerDone,
+          new Promise((r) => setTimeout(r, 1000)),
+        ]);
+      }
       if (resizerStatus === null) {
         try {
           resizerProc.kill("SIGTERM");
         } catch {
           // Ignore cleanup errors.
         }
+        await Promise.race([
+          resizerDone,
+          new Promise((r) => setTimeout(r, 500)),
+        ]);
       }
       if (timedOut) {
         reject(new Error(`Resize test (${targetW}x${targetH}) timed out after ${timeoutMs}ms:\n${stdout}\n${stderr}`));
@@ -512,10 +532,10 @@ function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs, targetW = 700
       }
       const expectedToken = `RESIZED ${targetW}x${targetH}`;
       const x11Resized = resizerOut.includes(expectedToken);
-      if (!x11Resized) {
+      if (resizerStatus !== 0 || resizerSignal !== null || !x11Resized) {
         reject(
           new Error(
-            `Resize test (${targetW}x${targetH}) failed: X11 resize helper did not emit '${expectedToken}' (status=${resizerStatus}, out='${resizerOut.trim()}'); app output:\n${trimmedOut}`,
+            `Resize test (${targetW}x${targetH}) failed: X11 resize helper exited with status=${resizerStatus}, signal=${resizerSignal}, out='${resizerOut.trim()}'; app output:\n${trimmedOut}`,
           ),
         );
         return;
@@ -529,15 +549,25 @@ function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs, targetW = 700
         );
         return;
       }
-      if (!expectOversized) {
-        if (!trimmedOut.includes(`size=${targetW}x${targetH}`)) {
+      if (!trimmedOut.includes(`size=${targetW}x${targetH}`)) {
+        reject(
+          new Error(
+            `Resize test issued X11 resize to ${targetW}x${targetH}, but app reported:\n${trimmedOut}`,
+          ),
+        );
+        return;
+      }
+      if (expectOversized) {
+        const mf = /resize_failures=(\d+)/.exec(trimmedOut);
+        if (!mf || Number.parseInt(mf[1], 10) < 1) {
           reject(
             new Error(
-              `Resize test issued X11 resize to ${targetW}x${targetH}, but app reported:\n${trimmedOut}`,
+              `Oversized resize test expected resize_failures>=1 after X11 resize to ${targetW}x${targetH}, got:\n${trimmedOut}`,
             ),
           );
           return;
         }
+      } else {
         const m = /resizes=(\d+)/.exec(trimmedOut);
         if (!m || Number.parseInt(m[1], 10) < 1) {
           reject(new Error(`Resize test expected resizes>=1 after X11 resize, got:\n${trimmedOut}`));
@@ -548,6 +578,7 @@ function runStarterResizeInCurrentDisplay(binPath, cwd, timeoutMs, targetW = 700
         stdout: trimmedOut,
         x11Resized: true,
         target: `${targetW}x${targetH}`,
+        resizerStatus,
         resizerNote: resizerOut.trim(),
       });
     });
