@@ -1,0 +1,212 @@
+namespace anime_pilot
+
+// Turns poses into clips. A pose is a `Stance`: where the hips, chest, head, feet and hands are, in her own space (metres, Y up, she faces +Z, her left is +X).
+// `Poser` bends the skeleton to it. Turns are in degrees: lean forward, turn to her left, lift her left side.
+
+/// A wrist's place, the ways its fingers and its palm point, which way the elbow hangs and how curled the fingers are.
+/// With `hung` the place is measured from her shoulder, and `lift` raises that shoulder by so many degrees.
+@derive(Copy)
+pub struct Hand { pub p: V3, pub fingers: V3, pub palm: V3, pub elbow: V3, pub curl: f64, pub hung: bool = false, pub lift: f64 = 0.0 }
+/// Ankle place, and turns: heel up, toes outward, toes up from the ground.
+@derive(Copy)
+pub struct Foot { pub p: V3, pub heel: f64, pub out: f64, pub toes: f64 }
+/// `hands` and `feet` are left, then right. `waist` turns the two joints between hips and chest.
+@derive(Copy)
+pub struct Stance { pub hips: V3, pub pelvis: V3, pub chest: V3, pub head: V3, pub waist: [Q4; 2], pub hands: [Hand; 2], pub feet: [Foot; 2] }
+
+/// Her hip joints above the ground and ahead of her middle, and from the middle to either side.
+pub const HIP: f64 = 0.905
+pub const HIP_AHEAD: f64 = 0.024
+pub const HIP_SIDE: f64 = 0.085
+/// Her pelvis bone: height and distance ahead.
+pub const PELVIS_HIGH: f64 = 0.900
+pub const PELVIS_AHEAD: f64 = 0.014
+/// Her ankle and ball joints above the ground when she stands.
+pub const ANKLE: f64 = 0.122
+pub const BALL: f64 = 0.028
+/// From the ball joint back to the ankle, and back to the end of the heel.
+const TO_ANKLE: f64 = 0.110
+const TO_HEEL: f64 = 0.150
+/// Under her toes: how far ahead of the ball joint, and how high above the ground when she stands. The boot turns up toward its tip, and there she rolls over it.
+const TREAD: [f64; 8] = [0.0, 0.0, 0.024, 0.0006, 0.042, 0.0042, 0.0655, 0.0130]
+
+/// The turn whose Y axis is `a` and whose X axis is as near to `b` as it can be.
+priv fn aligned(a: V3, b: V3) -> Q4 {
+	let y = a.unit()
+	let x = b.across(y).unit()
+	Q4.from_basis(x, y, x.cross(y))
+}
+/// The turn that carries one pair of directions onto another.
+priv fn carry(a: V3, b: V3, to_a: V3, to_b: V3) -> Q4 { aligned(to_a, to_b).mul(aligned(a, b).inv()) }
+
+/// Her bones while clips are made, in the numbering of the rig.
+pub struct Poser {
+	priv names: Vec<str> = []
+	priv above: Vec<i64> = []
+	/// Rest turn and place, with the arms straight out.
+	priv rest: Vec<Q4> = []
+	priv at: Vec<V3> = []
+	/// How far this pose has turned each bone from rest, in world axes, and where that puts it.
+	pub turn: Vec<Q4> = []
+	pub place: Vec<V3> = []
+	/// The most any arm or leg fell short of its target.
+	pub short: f64 = 0.0
+}
+pub fn poser_of(rig: Rig) -> Poser {
+	let out = Poser {}
+	for i in 0..rig.joints.len() {
+		let j = rig.joints[i]
+		// Hair, cloth and the inside of the knees follow later, and no clip moves them.
+		if j.name.ends_with("_0") { break }
+		let up = j.above
+		let rest = flat_turn(rig, i)
+		let at = if up < 0 { j.at } else { out.rest[up.to_u64()].turn(j.at).add(out.at[up.to_u64()]) }
+		out.names.push(j.name.clone())
+		out.above.push(up)
+		out.rest.push(rest)
+		out.at.push(at)
+		out.turn.push(Q4 {})
+		out.place.push(at)
+	}
+	out
+}
+pub fn Poser.id(poser: Poser, name: str) -> u64 {
+	let i: u64 = 0
+	while poser.names[i] != name { i += 1 }
+	i
+}
+priv fn Poser.sided(poser: Poser, name: str, side: u64) -> u64 { poser.id("${name}${tag(side)}") }
+/// Puts a bone at the end of the one above it.
+priv fn Poser.follow(mut poser: Poser, i: u64) {
+	let up = poser.above[i].to_u64()
+	poser.place[i] = poser.turn[up].turn(poser.at[i].sub(poser.at[up])).add(poser.place[up])
+}
+
+pub fn Poser.pose(mut poser: Poser, stance: Stance) {
+	let chest = Q4.from_degrees(stance.chest)
+	let head = Q4.from_degrees(stance.head)
+	let pelvis = poser.id("pelvis")
+	poser.turn[pelvis] = Q4.from_degrees(stance.pelvis)
+	poser.place[pelvis] = poser.at[pelvis].add(stance.hips)
+	for (name, turn) in [("spine_01", stance.waist[0]), ("spine_02", stance.waist[1]), ("spine_03", chest), ("neck_01", chest.slerp(head, 0.5)), ("Head", head)] {
+		let i = poser.id(name)
+		poser.follow(i)
+		poser.turn[i] = turn
+	}
+	for side in 0..2u64 {
+		poser.leg(side, stance.feet[side])
+		poser.arm(side, stance.hands[side])
+	}
+}
+
+/// Bends a limb of two bones so that its end reaches `goal`, with the middle joint toward `pole`. `hinge` is the rest axis it folds about. Returns the way of the lower bone.
+priv fn Poser.stretch(mut poser: Poser, upper: u64, lower: u64, end: u64, goal: V3, pole: V3, hinge: V3, a: f64, b: f64) -> V3 {
+	let from = poser.place[upper]
+	let long = goal.sub(from).len()
+	let span = clamp(long, 0.06, (a + b) * 0.9985)
+	poser.short = max(poser.short, long - span)
+	let way = goal.sub(from).mul(1.0 / long)
+	let out = pole.across(way).unit()
+	let c = clamp((a * a + span * span - b * b) / (2.0 * a * span), -1.0, 1.0)
+	let thigh = way.mul(c * a).plus(out, sqrt(1.0 - c * c) * a)
+	let low = way.mul(span).sub(thigh).unit()
+	let axis = out.cross(way)
+	poser.turn[upper] = carry(poser.at[lower].sub(poser.at[upper]), hinge, thigh, axis)
+	poser.turn[lower] = carry(poser.at[end].sub(poser.at[lower]), hinge, low, axis)
+	poser.follow(lower)
+	poser.follow(end)
+	low
+}
+
+priv fn Poser.leg(mut poser: Poser, side: u64, foot: Foot) {
+	let s = if side == 0 { 1.0 } else { -1.0 }
+	let thigh = poser.sided("thigh", side)
+	let ankle = poser.sided("foot", side)
+	let ball = poser.sided("ball", side)
+	poser.follow(thigh)
+	let out = Q4.about(Y_AXIS, foot.out * s * DEG)
+	let _ = poser.stretch(thigh, poser.sided("calf", side), ankle, foot.p, Q4.about(Y_AXIS, foot.out * 0.7 * s * DEG).turn(Z_AXIS), X_AXIS, THIGH, SHIN)
+	poser.turn[ankle] = out.mul(Q4.about(X_AXIS, foot.heel * DEG))
+	poser.follow(ball)
+	poser.turn[ball] = out.mul(Q4.about(X_AXIS, foot.toes * DEG))
+}
+
+priv fn Poser.arm(mut poser: Poser, side: u64, hand: Hand) {
+	let s = if side == 0 { 1.0 } else { -1.0 }
+	let collar = poser.sided("clavicle", side)
+	let upper = poser.sided("upperarm", side)
+	let lower = poser.sided("lowerarm", side)
+	let wrist = poser.sided("hand", side)
+	let chest = poser.turn[poser.id("spine_03")]
+	// The collarbone lifts and swings a little toward the hand before the arm bends.
+	poser.follow(collar)
+	poser.turn[collar] = chest
+	poser.follow(upper)
+	let to = chest.inv().turn(if hand.hung { hand.p } else { hand.p.sub(poser.place[upper]) })
+	let lift = clamp(to.y * 0.55 + 0.10, -0.13, 0.36) + hand.lift * DEG
+	let swing = clamp((to.z - 0.12) * 0.9, -0.12, 0.38)
+	poser.turn[collar] = chest.mul(Q4.about(Z_AXIS, lift * s)).mul(Q4.about(Y_AXIS, -swing * s))
+	poser.follow(upper)
+	let goal = if hand.hung { hand.p.add(poser.place[upper]) } else { hand.p }
+	let way = poser.stretch(upper, lower, wrist, goal, hand.elbow, v3(0.0, -s, 0.0), UPPER_ARM, FOREARM)
+	poser.turn[wrist] = carry(v3(s, 0.0, 0.0), v3(0.0, -1.0, 0.0), hand.fingers.unit(), hand.palm.unit())
+	// Half of the wrist's twist goes into the forearm, as it does in a real arm.
+	let r = poser.turn[wrist].mul(poser.turn[lower].inv())
+	let angle = 2.0 * atan2(v3(r.x, r.y, r.z).dot(way), r.w)
+	if angle > PI { angle -= TAU }
+	if angle < -PI { angle += TAU }
+	poser.turn[lower] = Q4.about(way, angle * 0.5).mul(poser.turn[lower])
+	let grip = open_pose(s, hand.curl)
+	for f in 0..5u64 { for k in 0..3u64 { let i = poser.id(finger_name(f, k, side)); poser.turn[i] = poser.turn[wrist].mul(grip[f * 3 + k]) } }
+}
+
+/// A looping clip of `frames` steps. It ends exactly as it starts.
+pub fn Poser.clip(mut poser: Poser, name: str, duration: f64, frames: u64, at: f64 -> Stance) -> anim.AnimClip {
+	let tracks: Vec<anim.BoneTrack> = []
+	for i in 1..poser.names.len() { tracks.push(anim.BoneTrack { bone_index: i.to_u32() }) }
+	let pelvis = poser.id("pelvis")
+	let last = Vec.filled<Q4>(tracks.len(), Q4 {})
+	for f in 0..frames + 1 {
+		let t = duration * part(f, frames)
+		poser.pose(at(if f == frames { 0.0 } else { t }))
+		for i in 0..tracks.len() {
+			let up = poser.above[i + 1].to_u64()
+			let own = poser.turn[up].mul(poser.rest[up]).inv().mul(poser.turn[i + 1].mul(poser.rest[i + 1])).unit()
+			// The short way from one key to the next.
+			if f > 0 && own.dot(last[i]) < 0.0 { own = q4(-own.x, -own.y, -own.z, -own.w) }
+			last[i] = own
+			tracks[i].rotation.times.push(t.to_f32())
+			tracks[i].rotation.values.push(own.single())
+		}
+		tracks[pelvis - 1].translation.times.push(t.to_f32())
+		tracks[pelvis - 1].translation.values.push(poser.rest[0].inv().turn(poser.place[pelvis].sub(poser.at[0])).single())
+	}
+	anim.AnimClip { name: name.clone(), duration: duration.to_f32(), tracks }
+}
+
+// ---------- feet ----------
+
+/// Height of a foot's lowest point above its ball joint, for a foot and toes at these angles. It is below, so the number is negative.
+pub fn lowest(heel: f64, toes: f64) -> f64 { min(-BALL * cos(heel * DEG) + TO_HEEL * sin(heel * DEG), tread(toes).x) }
+
+/// The lowest point under toes tilted by `toes` degrees: `x` is its height above the ball joint, `y` how far that joint has come forward since they lay flat if she rolled over them without sliding.
+pub fn tread(toes: f64) -> V2 {
+	let c = cos(toes * DEG)
+	let s = sin(toes * DEG)
+	let out = v2(9.0, 0.0)
+	let way: f64 = 0.0
+	for i in 0..4u64 {
+		let z = TREAD[i * 2]
+		let y = TREAD[i * 2 + 1]
+		if i > 0 { way += hypot2(z - TREAD[i * 2 - 2], y - TREAD[i * 2 - 1]) }
+		let under = (y - BALL) * c - z * s
+		if under < out.x { out = v2(under, way - (y - BALL) * s - z * c) }
+	}
+	out
+}
+
+/// The ankle behind a ball joint, for a foot pitched by `heel` degrees: `x` is its height, `y` the distance ahead.
+pub fn ankle_of(high: f64, ahead: f64, heel: f64) -> V2 {
+	let h = heel * DEG
+	v2(high + (ANKLE - BALL) * cos(h) + TO_ANKLE * sin(h), ahead + (ANKLE - BALL) * sin(h) - TO_ANKLE * cos(h))
+}

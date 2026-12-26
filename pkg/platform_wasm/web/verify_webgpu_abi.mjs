@@ -683,6 +683,14 @@ assert.equal(log.renderPipelines.length, 3, "expected 3 render pipelines (depth-
 assert.equal(log.renderPipelines.filter((p) => p.isDepthOnly).length, 1, "expected 1 depth-only shadow render pipeline");
 assert.equal(log.computePipelines.length, 1, "expected 1 compute pipeline");
 assert.equal(log.samplers.length, 2, "expected 2 samplers (linear + nearest)");
+assert.ok(
+  log.samplers.some((s) => s.desc.magFilter === "linear" && s.desc.minFilter === "linear" && s.desc.mipmapFilter === "linear"),
+  "linear sampler must set mipmapFilter: 'linear'",
+);
+assert.ok(
+  log.samplers.some((s) => s.desc.magFilter === "nearest" && s.desc.minFilter === "nearest" && s.desc.mipmapFilter === "nearest"),
+  "nearest sampler must set mipmapFilter: 'nearest'",
+);
 assert.ok(log.bindGroups.length >= 4, `expected at least 4 materialized bind groups, got ${log.bindGroups.length}`);
 
 assert.equal(log.renderPasses.length, 3, "expected 3 render passes (shadow, HDR lit, swapchain)");
@@ -2313,12 +2321,73 @@ assert.equal(samplerBgs.length, 2, "SET_TEX_SAMPLER must bind both sampler bind 
 assert.deepEqual(
   samplerBgs.map((b) => b.bg.entries[1].resource.desc),
   [
-    { magFilter: "nearest", minFilter: "nearest", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
-    { magFilter: "linear", minFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
+    { magFilter: "nearest", minFilter: "nearest", mipmapFilter: "nearest", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
+    { magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
   ],
   "SET_TEX_SAMPLER must bind nearest clamp-to-edge first and then linear clamp-to-edge",
 );
 samplerLegacyExec.destroy();
+
+// Verify all getSamplerByMode(mode) descriptors match native gpu_native_shim.c mipmapFilter parity
+{
+  const samplerAllMock = createStrictMockGpuDevice("bgra8unorm");
+  const samplerAllExec = createBloodyWebGpuExecutor(samplerAllMock.device, samplerAllMock.ctx, "bgra8unorm");
+  const allSamplersWgsl = `
+@group(0) @binding(0) var s_nr: sampler;
+@group(0) @binding(1) var s_lr: sampler;
+@group(0) @binding(2) var s_lc: sampler;
+@group(0) @binding(3) var s_nc: sampler;
+@group(0) @binding(4) var s_cmp: sampler_comparison;
+@group(0) @binding(5) var s_fb: sampler;
+@group(0) @binding(6) var t_col: texture_2d<f32>;
+@group(0) @binding(7) var t_dep: texture_depth_2d;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs() -> @location(0) vec4<f32> {
+  let c = textureSample(t_col, s_nr, vec2<f32>(0.5))
+    + textureSample(t_col, s_lr, vec2<f32>(0.5))
+    + textureSample(t_col, s_lc, vec2<f32>(0.5))
+    + textureSample(t_col, s_nc, vec2<f32>(0.5))
+    + textureSample(t_col, s_fb, vec2<f32>(0.5));
+  let d = textureSampleCompare(t_dep, s_cmp, vec2<f32>(0.5), 0.5);
+  return vec4<f32>(c.rgb, d);
+}
+`;
+  const samplerAllCmds = new CmdBuilder()
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(allSamplersWgsl))
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(10).u(2).u(2).u(0).q(0x06).u(1).u(1))
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(11).u(2).u(2).u(3).q(0x14).u(1).u(1))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(1).u(1).u(1).u(0).u(2).u(0).u(0).u(0).u(0).s("vs").s("fs"))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p
+      .u(1).u(8)
+      .u(0).u(3).u(0).q(0).q(0)
+      .u(1).u(3).u(1).q(0).q(0)
+      .u(2).u(3).u(2).q(0).q(0)
+      .u(3).u(3).u(3).q(0).q(0)
+      .u(4).u(3).u(4).q(0).q(0)
+      .u(5).u(3).u(99).q(0).q(0)
+      .u(6).u(2).u(10).q(0).q(0)
+      .u(7).u(2).u(11).q(0).q(0))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(0).u(0).u(0).f(0).f(0).f(0).f(1).u(0).u(0).u(0).u(0).f(1).u(0))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
+    .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.SUBMIT);
+  samplerAllExec.executeBytes(samplerAllCmds.bytes());
+  assert.deepEqual(
+    samplerAllMock.log.samplers.map((s) => s.desc),
+    [
+      { magFilter: "nearest", minFilter: "nearest", mipmapFilter: "nearest", addressModeU: "repeat", addressModeV: "repeat" },
+      { magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "repeat", addressModeV: "repeat" },
+      { magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
+      { magFilter: "nearest", minFilter: "nearest", mipmapFilter: "nearest", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
+      { magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge", compare: "less-equal" },
+      { magFilter: "linear", minFilter: "linear", mipmapFilter: "linear", addressModeU: "clamp-to-edge", addressModeV: "clamp-to-edge" },
+    ],
+    "getSamplerByMode must set mipmapFilter matching native samplers for all modes (0..4 and fallback)",
+  );
+  samplerAllExec.destroy();
+}
 
 // 12. Wave 2E: real PBR + LoadOp.Load 2D HUD overlay frame on WASM unified WebGPU ABI
 const pbrHudOk = exp.run_unified_pbr_hud_frame(320, 180) >>> 0;
@@ -2338,13 +2407,14 @@ assert.ok(pbrLog.textures.some((t) => t.format === "rgba16float"), "PBR frame mu
 assert.ok(
   pbrLog.samplers.some(
     (s) => s.desc.magFilter === "nearest" && s.desc.minFilter === "nearest"
+      && s.desc.mipmapFilter === "nearest"
       && s.desc.addressModeU === "clamp-to-edge" && s.desc.addressModeV === "clamp-to-edge",
   ),
   "PBR frame must create NearestClamp sampler",
 );
 assert.ok(
-  pbrLog.samplers.some((s) => s.desc.compare === "less-equal"),
-  "PBR frame must create ComparisonLessEqual shadow sampler",
+  pbrLog.samplers.some((s) => s.desc.compare === "less-equal" && s.desc.mipmapFilter === "linear"),
+  "PBR frame must create ComparisonLessEqual shadow sampler with linear mipmapFilter",
 );
 
 const pbrMainBindGroup = pbrLog.bindGroups.find((bg) => {
@@ -2355,11 +2425,14 @@ const pbrMainBindGroup = pbrLog.bindGroups.find((bg) => {
   return (
     b3?.resource?.__kind === "sampler" &&
     b3.resource.desc.magFilter === "nearest" &&
+    b3.resource.desc.mipmapFilter === "nearest" &&
     b3.resource.desc.addressModeU === "clamp-to-edge" &&
     b13?.resource?.__kind === "sampler" &&
     b13.resource.desc.compare === "less-equal" &&
+    b13.resource.desc.mipmapFilter === "linear" &&
     b16?.resource?.__kind === "sampler" &&
     b16.resource.desc.magFilter === "linear" &&
+    b16.resource.desc.mipmapFilter === "linear" &&
     b17?.resource?.buffer?.__kind === "buffer" &&
     (b17.resource.size === undefined || b17.resource.size >= 32)
   );

@@ -1,0 +1,157 @@
+namespace anime_pilot
+
+// How she is painted: flat colour, one tone of shade with a clear edge, and a dark outline, as in the drawings.
+//
+// Her model carries it in its vertex colours. RGB is the paint, in linear light. Alpha is `tone(kind, open)`: what the thing is made of, and how open to the light it lies.
+// Finer drawing (seams, prints, highlights) comes from the part's own file, `paint_*.blood`, which supplies these WGSL functions:
+//   decorate(base, kind) -> vec3f         lays seams and prints over the vertex colours before they are lit, and sets `g_drawn`, how much of the spot is print
+//   finish(c, base, kind, lit, n, v)      adds highlights afterwards
+//   bend(at, v) -> vec3f                  may still move a vertex after it was skinned
+//   shown(v) -> f32                       how much of its outline a vertex has
+// They may read `g_art` (the uv; u below -0.5 means a plain spot), `g_world`, `g_paint` and the scene, and set `g_bright` (how far a spot may shine past white).
+
+/// What every shader of hers starts with. Numbers of the bindings are those in `Stage`.
+const SHARED_WGSL: str = r#"
+diagnostic(off, derivative_uniformity);
+struct Scene {
+	clip: mat4x4f,
+	/// From the world to the shadow map.
+	lamp: mat4x4f,
+	/// The eye, and metres that one unit of outline covers at one metre from it.
+	eye: vec4f,
+	/// One millimetre straight ahead of her, and how far she is seen from the side: 0 up to 18 degrees, then slowly up to 1 in profile, or -1 from her right.
+	ahead: vec4f,
+	/// Her head bone, and 1 when she is seen well from the side: only then do nose and lips get an outline.
+	middle: vec4f,
+	/// Way to the viewer across her face, right and up; how far her lids are closed; 1 when she is seen from behind, where nothing of her face may peep past her temples.
+	slant: vec4f,
+	/// Shadow map: how much nearer the light a spot is taken to be, metres along its normal, and the blur in texels. Last: 1 if the target stores sRGB by itself.
+	shadow: vec4f,
+}
+@group(0) @binding(0) var<uniform> scene: Scene;
+@group(0) @binding(1) var<storage, read> bones: array<mat4x4f>;
+@group(0) @binding(2) var<storage, read> curve: array<vec2f>;
+@group(0) @binding(3) var shadow_map: texture_depth_2d;
+@group(0) @binding(4) var shadow_test: sampler_comparison;
+@group(0) @binding(5) var sheet: texture_2d<f32>;
+@group(0) @binding(6) var sheet_look: sampler;
+
+/// Toward the key light: the ceiling panels, a little behind the player's first view. The same as `KEY`.
+const KEY = vec3f(0.329183, 0.832639, 0.445365);
+const KEY_TINT = vec3f(1.0, 0.985, 0.97);
+const LUMA = vec3f(0.2126, 0.7152, 0.0722);
+
+struct Vertex { @location(0) pos: vec3f, @location(1) nor: vec3f, @location(2) uv: vec2f, @location(3) paint: vec4f, @location(4) joints: vec4u, @location(5) weights: vec4f }
+
+/// Like GLSL's, it also takes its edges in falling order.
+fn ease(a: f32, b: f32, x: f32) -> f32 { let t = clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3.0 - 2.0 * t); }
+fn wrap(x: f32, y: f32) -> f32 { return x - y * floor(x / y); }
+/// `on` where the spot is lit or `off` where it is not.
+fn screen(c: vec3f) -> vec4f {
+	let k = clamp(c, vec3f(0.0), vec3f(1.0));
+	return vec4f(select(select(1.055 * pow(k, vec3f(0.41666)) - 0.055, k * 12.92, k <= vec3f(0.0031308)), k, scene.shadow.w > 0.5), 1.0);
+}
+fn skin(v: Vertex) -> mat4x4f { return bones[v.joints.x] * v.weights.x + bones[v.joints.y] * v.weights.y + bones[v.joints.z] * v.weights.z + bones[v.joints.w] * v.weights.w; }
+/// 1 where the key light reaches.
+fn sunlit(world: vec3f, n: vec3f) -> f32 {
+	let p = scene.lamp * vec4f(world + n * scene.shadow.y, 1.0);
+	let at = p.xy * vec2f(0.5, -0.5) + 0.5;
+	if (any(at < vec2f(0.0)) || any(at > vec2f(1.0)) || p.z > 1.0) { return 1.0; }
+	let step_ = scene.shadow.z / vec2f(textureDimensions(shadow_map));
+	var sum = 0.0;
+	for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) { sum += textureSampleCompareLevel(shadow_map, shadow_test, at + vec2f(f32(x), f32(y)) * 0.5 * step_, p.z - scene.shadow.x); } }
+	return sum / 25.0;
+}
+@vertex fn vs_shadow(v: Vertex) -> @builtin(position) vec4f { return scene.lamp * (skin(v) * vec4f(v.pos, 1.0)); }
+"#
+
+const TOON_WGSL: str = r#"
+var<private> g_paint: vec4f;
+var<private> g_art: vec2f;
+var<private> g_world: vec3f;
+var<private> g_sun: f32;
+var<private> g_drawn: f32;
+var<private> g_bright: f32;
+
+struct Spot { @builtin(position) pos: vec4f, @location(0) paint: vec4f, @location(1) art: vec2f, @location(2) n: vec3f, @location(3) world: vec3f }
+@vertex fn vs(v: Vertex) -> Spot {
+	let m = skin(v);
+	let at = bend((m * vec4f(v.pos, 1.0)).xyz, v);
+	return Spot(scene.clip * vec4f(at, 1.0), vec4f(v.paint.rgb, v.paint.a - floor(v.paint.a)), v.uv, normalize((m * vec4f(v.nor, 0.0)).xyz), at);
+}
+@fragment fn fs(s: Spot, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+	g_paint = s.paint; g_art = s.art; g_world = s.world; g_drawn = 0.0; g_bright = 0.0;
+	let code = clamp(s.paint.a, 0.0, 0.999) * 4.0; let kind = floor(code); let open = code - kind;
+	let skin = step(kind, 0.5); let gear = step(1.5, kind) * step(kind, 2.5); let hair = step(2.5, kind); let cloth = 1.0 - skin - gear - hair;
+	let paint = decorate(s.paint.rgb, kind); let n = normalize(s.n); let v = normalize(scene.eye.xyz - s.world);
+	g_sun = ease(0.15, 0.85, sunlit(s.world, n));
+	// One tone of shade. The world's shadows join it instead of darkening it twice.
+	let turned = dot(n, KEY) * 0.5 + 0.5 + (open - 0.5) * mix(0.9, 0.45, cloth);
+	// Where things lie close together the model is painted less open (`shade.blood`): that shade stays, whichever way the light falls.
+	let deep = ease(0.50, 0.08, open);
+	var lit = ease(mix(0.47, 0.495, cloth), mix(0.57, 0.525, cloth), turned) * mix(1.0, g_sun, mix(0.75, 0.90, cloth));
+	lit *= 1.0 - 0.75 * deep * cloth;
+	// White cloth is shaded in lavender, black things in deep blue.
+	let dark = ease(0.30, 0.10, dot(paint, LUMA));
+	// Her face, painted with the most open tone, is lit from wherever it is seen.
+	lit = mix(lit, max(lit, 0.92), skin * step(0.76, open));
+	var shade = skin * vec3f(0.93, 0.76, 0.73) + cloth * mix(vec3f(0.640, 0.620, 0.780), vec3f(0.50, 0.50, 0.62), dark) + gear * vec3f(0.52, 0.52, 0.64) + hair * vec3f(0.60, 0.60, 0.74);
+	// Painted eyes and lips stay clear when her face turns from the light.
+	shade = mix(shade, vec3f(0.97, 0.93, 0.94), skin * g_drawn * 0.8);
+	// Shaded cloth is lighter where it faces the viewer and darker round the sides, so that it never goes flat.
+	let facing = max(0.0, dot(n, v)); let edge = ease(0.60, 0.80, 1.0 - facing);
+	shade *= mix(1.0, mix(0.90, 1.12, ease(0.45, 0.90, dot(n, v))), cloth);
+	shade *= 0.92 + 0.12 * n.y;
+	var c = paint * mix(shade, KEY_TINT, lit) * mix(vec3f(1.0), mix(vec3f(1.14, 1.17, 1.19), vec3f(1.24, 1.22, 1.24), step(0.76, open)), skin * (1.0 - 0.7 * g_drawn));
+	// Shade between things that touch: warm and faint on skin.
+	c *= mix(vec3f(1.0), cloth * vec3f(0.66, 0.64, 0.74) + skin * vec3f(0.90, 0.80, 0.77) + gear * vec3f(0.66, 0.66, 0.72) + hair * vec3f(0.80, 0.80, 0.86), deep);
+	// A thin rim of light keeps black things clear of a dark room.
+	c += (paint * (0.10 + 0.30 * lit) + vec3f(0.020, 0.024, 0.036) * dark) * edge * (1.0 - 0.80 * skin);
+	// Hard things catch a crisp band of light.
+	c += gear * (paint * 0.9 + 0.035) * ease(0.90, 0.95, dot(n, normalize(v + KEY))) * (0.35 + 0.65 * lit);
+	c = finish(c, paint, kind, lit, n, v);
+	// Her skin stays warm.
+	c *= mix(vec3f(1.0), vec3f(1.03, 1.0, 0.97), skin);
+	// Paint stays below white.
+	let most = mix(0.87, 0.88, skin);
+	c *= most / max(most, dot(c, LUMA));
+	// The inside of her hair is seen when it blows about. It lies in shade.
+	return screen(select(paint * vec3f(0.48, 0.48, 0.63), c * (1.0 + g_bright), front));
+}
+
+struct Line { @builtin(position) pos: vec4f, @location(0) paint: vec4f, @location(1) shown: f32 }
+/// The outline: the model's back, swollen a little and painted nearly black, warmer round skin.
+@vertex fn vs_ink(v: Vertex) -> Line {
+	let m = skin(v);
+	let at = bend((m * vec4f(v.pos, 1.0)).xyz, v);
+	let some = shown(v);
+	let wide = clamp(distance(scene.eye.xyz, at) * scene.eye.w * 1.6, 0.0004, 0.006) * some;
+	let swollen = at + (normalize((m * vec4f(v.nor, 0.0)).xyz) - normalize(scene.eye.xyz - at) * SET_BACK) * wide;
+	return Line(scene.clip * vec4f(swollen, 1.0), vec4f(v.paint.rgb, v.paint.a - floor(v.paint.a)), some);
+}
+@fragment fn fs_ink(s: Line) -> @location(0) vec4f {
+	// The crease by her ear has none (skin open 0.845 to 0.90).
+	if (s.shown < 0.30 || (s.paint.a > 0.845 / 4.0 && s.paint.a < 0.90 / 4.0)) { discard; }
+	return screen(mix(s.paint.rgb * 0.06 + vec3f(0.0040, 0.0045, 0.0085), s.paint.rgb * vec3f(0.16, 0.07, 0.06) + vec3f(0.030, 0.012, 0.012), step(s.paint.a, 0.2499)));
+}
+"#
+
+/// For parts whose shape and outline stay as they were skinned.
+const PLAIN_WGSL: str = r#"
+fn bend(at: vec3f, v: Vertex) -> vec3f { return at; }
+fn shown(v: Vertex) -> f32 { return 1.0; }
+const SET_BACK = 0.0;
+"#
+
+/// The floor of the viewer: flat grey with her shadow on it, fading into the distance.
+const FLOOR_WGSL: str = r#"
+struct Ground { @builtin(position) pos: vec4f, @location(0) world: vec3f }
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Ground {
+	let at = vec3f(select(-100.0, 100.0, i == 1u || i == 2u || i == 4u), 0.0, select(100.0, -100.0, i == 2u || i >= 4u));
+	return Ground(scene.clip * vec4f(at, 1.0), at);
+}
+@fragment fn fs(s: Ground) -> @location(0) vec4f {
+	let far = clamp((distance(s.world, scene.eye.xyz) - 6.0) / 20.0, 0.0, 1.0);
+	return screen(mix(vec3f(0.456, 0.474, 0.521) * mix(0.62, 1.0, sunlit(s.world, vec3f(0.0, 1.0, 0.0))), vec3f(0.564712, 0.584078, 0.630757), far));
+}
+"#

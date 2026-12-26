@@ -1,0 +1,309 @@
+namespace anime_pilot
+
+// Draws her straight on `gpu_api.Gpu`: a shadow map from the key light, then every part twice in one multisampled pass, once painted and once as its outline.
+
+/// Toward the key light: the ceiling panels, a little behind the player's first view.
+const KEY: V3 = V3 { x: 0.329183, y: 0.832639, z: 0.445365 }
+const SHADOW_SIZE: u32 = 2048
+const SAMPLES: u32 = 4
+const SCENE_BYTES: u64 = 208
+const VERTEX_BYTES: u32 = 80
+/// The grey of the drawings.
+const BACKDROP: u32 = 0xc6c9d0
+
+/// Where she is seen from. `fov` is the whole height of the picture in degrees.
+@derive(Copy)
+pub struct View { pub eye: V3, pub at: V3, pub fov: f64, pub width: u32, pub height: u32 }
+
+/// Shadows: how many metres nearer the light a spot is taken to be, metres it is moved along its normal, and the blur in texels.
+@derive(Copy)
+pub struct Shade { pub bias: f64, pub lift: f64, pub blur: f64 }
+
+/// The multisampled picture and its depth, which a frame is drawn into before it is resolved.
+pub linear struct Canvas { priv many: gpu_api.Texture, priv depth: gpu_api.Texture }
+pub fn new_canvas(width: u32, height: u32, format: gpu_api.TextureFormat) -> Canvas needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let many = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width, height, format, usage: gpu_api.TEX_RENDER_ATTACHMENT, sample_count: SAMPLES })?
+	errdefer gpu_api.Gpu.destroy_texture(move many)
+	let depth = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width, height, format: .Depth32Float, usage: gpu_api.TEX_RENDER_ATTACHMENT, sample_count: SAMPLES })?
+	Canvas { many: move many, depth: move depth }
+}
+pub fn Canvas.drop(move canvas: Canvas) needs { gpu_api.Gpu } {
+	let Canvas { many, depth } = move canvas
+	gpu_api.Gpu.destroy_texture(move many)
+	gpu_api.Gpu.destroy_texture(move depth)
+}
+
+/// Everything on the GPU that outlives a frame.
+pub linear struct Stage {
+	priv scene: gpu_api.Buffer
+	priv bones: gpu_api.Buffer
+	priv curve: gpu_api.Buffer
+	priv shadow_map: gpu_api.Texture
+	/// The coat's sheet, then the one of her legs.
+	priv sheets: Vec<gpu_api.Texture>
+	priv shaders: Vec<gpu_api.Shader>
+	/// Of the shadow, of the floor, then paint and ink of every part.
+	priv pipelines: Vec<gpu_api.Pipeline>
+	priv groups: Vec<gpu_api.BindGroup>
+	/// Of every part.
+	priv vertices: Vec<gpu_api.Buffer>
+	priv indices: Vec<gpu_api.Buffer>
+	priv counts: Vec<u32>
+	priv format: gpu_api.TextureFormat
+}
+pub fn Stage.drop(move stage: Stage) needs { gpu_api.Gpu } {
+	let Stage { scene, bones, curve, shadow_map, sheets, shaders, pipelines, groups, vertices, indices, counts: _, format: _ } = move stage
+	groups.drain_with { move g => gpu_api.Gpu.destroy_bind_group(move g) }
+	pipelines.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+	sheets.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	vertices.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	indices.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	gpu_api.Gpu.destroy_texture(move shadow_map)
+	gpu_api.Gpu.destroy_buffer(move scene)
+	gpu_api.Gpu.destroy_buffer(move bones)
+	gpu_api.Gpu.destroy_buffer(move curve)
+}
+
+priv fn filled(bytes: [u8], usage: u64) -> gpu_api.Buffer needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let b = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: bytes.len(), usage: usage | gpu_api.BUF_COPY_DST })?
+	gpu_api.Gpu.write_buffer(mut b, 0, bytes)
+	b
+}
+@inline priv fn put(mut out: std.bytes.Bytes, v: f64) { out.push_u32_le(v.to_f32().to_bits()) }
+
+/// The numbers of one part as `Vertex` in `toon.blood` reads them.
+priv fn packed(s: Sculpt) -> std.bytes.Bytes {
+	let out = std.bytes.Bytes.with_capacity(s.pos.len() * VERTEX_BYTES.to_u64())
+	for i in 0..s.pos.len() {
+		for v in [s.pos[i].x, s.pos[i].y, s.pos[i].z, s.nor[i].x, s.nor[i].y, s.nor[i].z, s.uv[i].x, s.uv[i].y, s.color[i].x, s.color[i].y, s.color[i].z, s.alpha[i]] { put(mut out, v) }
+		for j in s.joint[i] { out.push_u32_le(j) }
+		for w in s.weight[i] { put(mut out, w) }
+	}
+	out
+}
+priv fn vertex_layout() -> gpu_api.VertexLayoutDesc {
+	gpu_api.VertexLayoutDesc { stride: VERTEX_BYTES, attrs: [
+		gpu_api.VertexAttrDesc { location: 0, offset: 0, format: .Float32x3 }, gpu_api.VertexAttrDesc { location: 1, offset: 12, format: .Float32x3 },
+		gpu_api.VertexAttrDesc { location: 2, offset: 24, format: .Float32x2 }, gpu_api.VertexAttrDesc { location: 3, offset: 32, format: .Float32x4 },
+		gpu_api.VertexAttrDesc { location: 4, offset: 48, format: .Uint32x4 }, gpu_api.VertexAttrDesc { location: 5, offset: 64, format: .Float32x4 },
+	] }
+}
+
+/// A picture with all its smaller copies, each spot the mean of four, in linear light.
+priv fn sheet_of(name: str) -> gpu_api.Texture needs { gpu_api.Gpu, assets.AssetSource } fails { gpu_api.Error, assets.AssetError } {
+	let file = assets.AssetSource.load_bytes(name)?
+	let .Some(image) = assets.decode_png_rgba8(file.view_of()) else { fail assets.AssetError.InvalidFormat("${name} is no PNG picture") }
+	let levels: u32 = 1
+	while (std.num.max(image.width, image.height) >> levels) > 0 { levels += 1 }
+	let out = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: image.width, height: image.height, format: .Rgba8UnormSrgb, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST, mip_levels: levels })?
+	let light: Vec<f32> = []
+	for v in 0..256u32 { light.push(srgb_to_linear(v).to_f32()) }
+	let screen: Vec<u8> = []
+	for v in 0..4096u32 { screen.push((linear_to_srgb(v.to_f64() / 4095.0) * 255.0 + 0.5).to_u8()) }
+	let w = image.width.to_u64()
+	let h = image.height.to_u64()
+	let now = image.rgba
+	gpu_api.Gpu.write_texture_mip(mut out, 0, 0, image.width, image.height, image.width * 4, now.view_of())
+	for level in 1..levels {
+		let half_w = std.num.max(w / 2, 1)
+		let half_h = std.num.max(h / 2, 1)
+		let next: Vec<u8> = Vec.with_capacity<u8>(half_w * half_h * 4)
+		for y in 0..half_h {
+			for x in 0..half_w {
+				let x1 = std.num.min(x * 2 + 1, w - 1)
+				let y1 = std.num.min(y * 2 + 1, h - 1)
+				let (a, b, c, d) = ((y * 2 * w + x * 2) * 4, (y * 2 * w + x1) * 4, (y1 * w + x * 2) * 4, (y1 * w + x1) * 4)
+				for k in 0..3u64 {
+					let sum = light[now[a + k].to_u64()] + light[now[b + k].to_u64()] + light[now[c + k].to_u64()] + light[now[d + k].to_u64()]
+					next.push(screen[(sum * 1023.75f32 + 0.5f32).to_u64()])
+				}
+				next.push(((now[a + 3].to_u32() + now[b + 3].to_u32() + now[c + 3].to_u32() + now[d + 3].to_u32() + 2) / 4).to_u8())
+			}
+		}
+		gpu_api.Gpu.write_texture_mip(mut out, level, 0, half_w.to_u32(), half_h.to_u32(), half_w.to_u32() * 4, next.view_of())
+		now = next
+		w = half_w
+		h = half_h
+	}
+	out
+}
+
+/// The shader of a part: what all share, its drawing, and which sheet it reads.
+priv fn wgsl_of(paint: Paint) -> str {
+	let out = "${SHARED_WGSL}${TOON_WGSL}".clone()
+	match paint {
+		.Torso => { out.push(TORSO_WGSL); out.push(PLAIN_WGSL) }
+		.Legs => { out.push(LEGS_WGSL); out.push(PLAIN_WGSL) }
+		.Coat => { out.push(COAT_WGSL); out.push(PLAIN_WGSL) }
+		.Hair => out.push(hair_wgsl())
+		.Face => out.push(face_wgsl())
+	}
+	out
+}
+
+/// Loads the pilot and the shaders for pictures of `format`.
+pub fn new_stage(pilot: Pilot, format: gpu_api.TextureFormat) -> Stage needs { gpu_api.Gpu, assets.AssetSource } fails { gpu_api.Error, assets.AssetError } {
+	let scene = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: SCENE_BYTES, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	errdefer gpu_api.Gpu.destroy_buffer(move scene)
+	let bones_size = pilot.rig.joints.len() * 64
+	let bones = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: bones_size, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+	errdefer gpu_api.Gpu.destroy_buffer(move bones)
+	let curve = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: CURVE_POINTS * 8, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+	errdefer gpu_api.Gpu.destroy_buffer(move curve)
+	let shadow_map = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: SHADOW_SIZE, height: SHADOW_SIZE, format: .Depth32Float, usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED })?
+	errdefer gpu_api.Gpu.destroy_texture(move shadow_map)
+	let sheets = Vec.new_linear<gpu_api.Texture>()
+	errdefer sheets.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	let shaders = Vec.new_linear<gpu_api.Shader>()
+	errdefer shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+	let pipelines = Vec.new_linear<gpu_api.Pipeline>()
+	errdefer pipelines.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	let groups = Vec.new_linear<gpu_api.BindGroup>()
+	errdefer groups.drain_with { move g => gpu_api.Gpu.destroy_bind_group(move g) }
+	let vertices = Vec.new_linear<gpu_api.Buffer>()
+	errdefer vertices.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	let indices = Vec.new_linear<gpu_api.Buffer>()
+	errdefer indices.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	let counts: Vec<u32> = []
+
+	sheets.push_linear(sheet_of("coat.png")?)
+	sheets.push_linear(sheet_of("legs.png")?)
+
+	// Shadows are cast by the sides turned from the light, so that no lit side can shade itself.
+	shaders.push_linear(gpu_api.Gpu.compile_shader(.Wgsl, SHARED_WGSL)?)
+	pipelines.push_linear(gpu_api.Gpu.create_render_pipeline_ex(shaders[0], "vs_shadow", "", gpu_api.RenderPipelineDescEx {
+		depth_format: .Some(.Depth32Float), cull_mode: .Front, vertex_layout: .Some(vertex_layout()), depth_only: true, depth_compare: .LessEqual,
+	})?)
+	let group = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut group, 0, scene, 0, SCENE_BYTES)
+	gpu_api.Gpu.bind_buffer(mut group, 1, bones, 0, bones_size)
+	groups.push_linear(gpu_api.Gpu.build_bind_group(move group))
+
+	shaders.push_linear(gpu_api.Gpu.compile_shader(.Wgsl, "${SHARED_WGSL}${FLOOR_WGSL}")?)
+	pipelines.push_linear(gpu_api.Gpu.create_render_pipeline_ex(shaders[1], "vs", "fs", gpu_api.RenderPipelineDescEx { color_format: format, depth_format: .Some(.Depth32Float), blend_mode: .Opaque, sample_count: SAMPLES })?)
+	let ground = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut ground, 0, scene, 0, SCENE_BYTES)
+	gpu_api.Gpu.bind_texture(mut ground, 3, shadow_map)
+	gpu_api.Gpu.bind_sampler_mode(mut ground, 4, .ComparisonLessEqual)
+	groups.push_linear(gpu_api.Gpu.build_bind_group(move ground))
+
+	for part in pilot.parts {
+		let bytes = packed(part.sculpt)
+		vertices.push_linear(filled(bytes.view_of(), gpu_api.BUF_VERTEX)?)
+		let order = std.bytes.Bytes.with_capacity(part.sculpt.idx.len() * 4)
+		for i in part.sculpt.idx { order.push_u32_le(i) }
+		indices.push_linear(filled(order.view_of(), gpu_api.BUF_INDEX)?)
+		counts.push(part.sculpt.idx.len().to_u32())
+
+		let shader = shaders.len()
+		shaders.push_linear(gpu_api.Gpu.compile_shader(.Wgsl, wgsl_of(part.paint))?)
+		for (vs, fs, cull) in [("vs", "fs", if part.paint == .Hair { gpu_api.CullMode.None } else { gpu_api.CullMode.Back }), ("vs_ink", "fs_ink", gpu_api.CullMode.Front)] {
+			pipelines.push_linear(gpu_api.Gpu.create_render_pipeline_ex(shaders[shader], vs, fs, gpu_api.RenderPipelineDescEx {
+				color_format: format, depth_format: .Some(.Depth32Float), blend_mode: .Opaque, cull_mode: cull, sample_count: SAMPLES, vertex_layout: .Some(vertex_layout()),
+			})?)
+		}
+		let paint = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut paint, 0, scene, 0, SCENE_BYTES)
+		gpu_api.Gpu.bind_buffer(mut paint, 1, bones, 0, bones_size)
+		if part.paint == .Face { gpu_api.Gpu.bind_buffer(mut paint, 2, curve, 0, CURVE_POINTS * 8) }
+		gpu_api.Gpu.bind_texture(mut paint, 3, shadow_map)
+		gpu_api.Gpu.bind_sampler_mode(mut paint, 4, .ComparisonLessEqual)
+		if part.paint == .Coat || part.paint == .Legs {
+			gpu_api.Gpu.bind_texture(mut paint, 5, sheets[if part.paint == .Coat { 0u64 } else { 1 }])
+			gpu_api.Gpu.bind_sampler_mode(mut paint, 6, .LinearRepeat)
+		}
+		groups.push_linear(gpu_api.Gpu.build_bind_group(move paint))
+		let ink = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut ink, 0, scene, 0, SCENE_BYTES)
+		gpu_api.Gpu.bind_buffer(mut ink, 1, bones, 0, bones_size)
+		groups.push_linear(gpu_api.Gpu.build_bind_group(move ink))
+	}
+	Stage {
+		scene: move scene, bones: move bones, curve: move curve, shadow_map: move shadow_map, sheets: move sheets, shaders: move shaders, pipelines: move pipelines, groups: move groups,
+		vertices: move vertices, indices: move indices, counts, format,
+	}
+}
+
+/// How her face is seen from `eye`, which the shaders of her face and hair go by.
+pub struct Look {
+	/// One millimetre straight ahead of her, and where her head bone is.
+	pub ahead: V3, pub middle: V3
+	/// Which side she is seen from, 0 to 1 either way: 0 up to 18 degrees, then slowly up to 1 in profile, or -1 from her right.
+	pub side: f64
+	/// 1 when she is seen well from the side, and 1 when she is seen from behind.
+	pub turned: f64, pub behind: f64
+	/// Way to the viewer across her face, right and up.
+	pub slant: V2
+}
+pub fn look_at_face(body: Body, eye: V3) -> Look {
+	let head = body.id("Head")
+	let middle = body.world[head].at
+	// From the axes of her head bone to those of her face, which looked straight ahead before she moved.
+	let turn = body.facing[head].mul(body.rest_facing(head).inv())
+	let way = turn.inv().turn(eye.sub(middle).unit())
+	let angle = abs(atan2(way.x, way.z)) / DEG
+	let out = max(0.45, way.z)
+	Look {
+		ahead: turn.turn(v3(0.0, 0.0, 0.001 * HEAD)), middle,
+		side: (if way.x > 0.0 { 1.0 } else if way.x < 0.0 { -1.0 } else { 0.0 }) * smoothstep(18.0, 90.0, angle) * (1.0 - smoothstep(116.0, 168.0, angle)),
+		turned: smoothstep(36.0, 76.0, angle), behind: smoothstep(122.0, 132.0, angle),
+		slant: v2(clamp(way.x / out, -1.2, 1.2), clamp(way.y / out, -1.0, 1.0)),
+	}
+}
+
+/// Records one frame. `target` gets the finished picture; with `ground` she stands on a floor that fades into the distance.
+pub fn Stage.draw(mut stage: Stage, canvas: Canvas, target: gpu_api.TargetRef, view: View, shade: Shade, body: Body, face: Face, ground: bool) -> gpu_api.Encoder needs { gpu_api.Gpu } {
+	let own_srgb = stage.format == .Rgba8UnormSrgb || stage.format == .Bgra8UnormSrgb
+	let up = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	// The studio looks from 20 m away. Its near plane goes with the eye, or outlines would sink into what they surround for want of depth.
+	let near = max(0.05, view.eye.far(view.at) - 3.0)
+	let lens = spatial.Mat4.perspective_rh_zo((view.fov * DEG).to_f32(), view.width.to_f32() / view.height.to_f32(), near.to_f32(), near.to_f32() + 100.0f32)
+	let sun = spatial.Mat4.look_at_rh(KEY.mul(10.0).single(), spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), up)
+	let look = look_at_face(body, view.eye)
+	let out = std.bytes.Bytes.with_capacity(SCENE_BYTES)
+	lens.mul(spatial.Mat4.look_at_rh(view.eye.single(), view.at.single(), up)).push_bytes_le(mut out)
+	spatial.Mat4.orthographic_rh_zo(-2.0f32, 2.0f32, -2.0f32, 2.0f32, 4.0f32, 14.0f32).mul(sun).push_bytes_le(mut out)
+	for v in [
+		view.eye.x, view.eye.y, view.eye.z, 2.0 * std.f64.tan(view.fov * DEG / 2.0) / 1080.0, look.ahead.x, look.ahead.y, look.ahead.z, look.side,
+		look.middle.x, look.middle.y, look.middle.z, look.turned, look.slant.x, look.slant.y, face.closed, look.behind,
+		shade.bias / 10.0, shade.lift, shade.blur, if own_srgb { 1.0 } else { 0.0 },
+	] { put(mut out, v) }
+	gpu_api.Gpu.write_buffer(mut stage.scene, 0, out.view_of())
+	provide { anim.SkinningKern.Serial } {
+		gpu_api.Gpu.write_buffer(mut stage.bones, 0, anim.pack_skin_matrices_bytes(anim.skin_skeleton(body.skeleton, body.pose.view_of()).view_of()).view_of())
+	}
+	let points = std.bytes.Bytes.with_capacity(CURVE_POINTS * 8)
+	for p in face.curve { put(mut points, p.x); put(mut points, p.y) }
+	gpu_api.Gpu.write_buffer(mut stage.curve, 0, points.view_of())
+
+	let shadow = gpu_api.Gpu.begin_render(gpu_api.Gpu.begin_encoder(), gpu_api.RenderPassDesc {
+		color: stage.shadow_map.target(), depth: .Some(gpu_api.DepthAttachment { target: stage.shadow_map.target(), load: .Clear, store: .Store, clear: 1.0f32 }),
+		clear: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }, depth_only: true,
+	})
+	gpu_api.Gpu.set_render_pipeline(mut shadow, stage.pipelines[0])
+	gpu_api.Gpu.set_render_bind_group(mut shadow, 0, stage.groups[0])
+	for i in 0..stage.counts.len() { stage.part(mut shadow, i) }
+
+	let back = if own_srgb { hex(BACKDROP) } else { v3(198.0, 201.0, 208.0).mul(1.0 / 255.0) }
+	let pass = gpu_api.Gpu.begin_render_msaa(gpu_api.Gpu.end_render(move shadow), gpu_api.RenderPassMsaaDesc {
+		msaa_color: canvas.many.target(), resolve_target: target, depth: .Some(gpu_api.DepthAttachment { target: canvas.depth.target(), load: .Clear, store: .Discard, clear: 1.0f32 }),
+		clear: gpu_api.ClearColor { r: back.x.to_f32(), g: back.y.to_f32(), b: back.z.to_f32(), a: 1.0f32 },
+	})
+	for i in 0..stage.counts.len() * 2 {
+		gpu_api.Gpu.set_render_pipeline(mut pass, stage.pipelines[2 + i])
+		gpu_api.Gpu.set_render_bind_group(mut pass, 0, stage.groups[2 + i])
+		stage.part(mut pass, i / 2)
+	}
+	if ground {
+		gpu_api.Gpu.set_render_pipeline(mut pass, stage.pipelines[1])
+		gpu_api.Gpu.set_render_bind_group(mut pass, 0, stage.groups[1])
+		gpu_api.Gpu.draw(mut pass, 6, 1, 0, 0)
+	}
+	gpu_api.Gpu.end_render(move pass)
+}
+priv fn Stage.part(stage: Stage, mut pass: gpu_api.RenderPass, i: u64) needs { gpu_api.Gpu } {
+	gpu_api.Gpu.set_vertex_buffer(mut pass, 0, stage.vertices[i], 0, 0xFFFF_FFFF_FFFF_FFFF)
+	gpu_api.Gpu.set_index_buffer(mut pass, stage.indices[i], .Uint32, 0, stage.counts[i].to_u64() * 4)
+	gpu_api.Gpu.draw_indexed(mut pass, stage.counts[i], 1, 0, 0, 0)
+}

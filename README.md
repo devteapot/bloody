@@ -64,11 +64,13 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 
 ## Example games
 
-Seven game packages under `games/` exercise every engine layer without placing game logic in `pkg/*`:
+The example packages under `games/` exercise the engine layers and keep game logic out of `pkg/`. Run `ls -1 games` for the directory list.
 
 - **Plugin-based apps.** `games/arena3d` (3D physics, navigation, scripting, diagnostics, and live TCP attach) and `games/dungeon_crawl` (combat and loot plugins) compose plugins with `@derive(plugin.App)` and `plugin.AppLoop`.
 - **Pong.** `games/pong_sim`, `games/pong_native`, and `games/pong_wasm` share one simulation rendered in 2D, 3D, TUI, and WebAssembly.
-- **Additional stress tests.** `games/solar_colony` and `games/swarm2d`.
+- **2D sprites.** `games/sprite_demo_sim`, `games/sprite_demo`, and `games/sprite_demo_wasm` share one simulation over `pkg/sprite` for native and WebAssembly builds.
+- **3D toon character.** `games/anime_pilot` builds a 3D anime character in Blood code with custom WGSL toon and curve-drawn face shaders over `gpu_api.Gpu`. It runs skeletal animation through `pkg/anim`, simulates spring-bone hair and coat motion, and renders headless PNG frames with the `studio` subcommand.
+- **Stress tests.** `games/solar_colony` and `games/swarm2d`.
 
 ## Quick start
 
