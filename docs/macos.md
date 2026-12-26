@@ -29,6 +29,14 @@ target/studio demo target/studio_pbr.png
 
 The native macOS window (`pkg/platform_native/csrc/window_mac.m`) uses AppKit, Metal (`CAMetalLayer`), and Audio Queue Services (`pkg/audio_native/csrc/audio_native_shim.c`) with Retina resizing, mouse capture, and window occlusion handling. The gamepad backend currently reads physical controllers only on Linux and Windows.
 
+## Studio titlebar reservation
+
+Live macOS Studio windows reserve a 32 pt strip above the top bar controls (`studio.MAC_TITLEBAR_H` in `pkg/studio/studio_ui.blood`, applied in `pkg/studio/main.blood`). Headless PNG captures, Linux, and Windows reserve 0 pt.
+
+This fixed strip is a workaround for [Blood issue 208](https://github.com/anomalyco/blood/issues/208). The pinned `pkg/ui` macOS host always creates `SurfaceMode.Standard` windows with `NSWindowStyleMaskFullSizeContentView` and does not report `NSWindow.contentLayoutRect` insets or fullscreen state. Its `UiMetalView` also leaves `mouseDownCanMoveWindow` at AppKit's default, so placing interactive tabs and playback buttons inside the titlebar region risks window drags and zoom gestures on clicks. Using `unified_toolbar: true` at the pinned revision also hits [Blood issue 4258](https://github.com/anomalyco/blood/issues/4258) in fullscreen until [Blood PR 4888](https://github.com/anomalyco/blood/pull/4888) is included.
+
+When Blood issue 208 lands, delete `studio.MAC_TITLEBAR_H` and replace the fixed reservation with the host titlebar inset or a standard non-overlapping titlebar. That refactor will recover the 32 pt strip in fullscreen and match each macOS SDK's exact titlebar height.
+
 ## Verify the port
 
 ```sh
