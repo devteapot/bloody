@@ -1,0 +1,266 @@
+namespace spatial
+
+priv const DENSE_GRID_EMPTY: u32 = 0xFFFF_FFFFu32
+priv const DENSE_GRID_LARGE_THRESHOLD: u64 = 4096u64
+
+@derive(Copy)
+priv struct spatial.DenseOverflowEntry2D {
+	pub id: u32
+	pub min_x: f32
+	pub min_y: f32
+	pub max_x: f32
+	pub max_y: f32
+}
+
+/// Flat-bucketed dense 2D spatial grid keyed by `u32` IDs.
+/// `clear()` resets only touched cells and preserves backing `Vec` capacities across frames.
+/// `query_into()` writes deduplicated hits directly into a caller-owned buffer with zero per-query heap allocations.
+pub struct spatial.DenseGrid2D {
+	pub origin_x: f32
+	pub origin_y: f32
+	pub cell_size: f32
+	pub cols: u32
+	pub rows: u32
+	priv cell_heads: Vec<u32>
+	priv touched_cells: Vec<u32>
+	priv node_ids: Vec<u32>
+	priv node_next: Vec<u32>
+	priv overflow: Vec<spatial.DenseOverflowEntry2D>
+}
+
+pub fn spatial.DenseGrid2D.new(
+	origin_x: f32,
+	origin_y: f32,
+	cell_size: f32,
+	cols: u32,
+	rows: u32,
+) -> spatial.DenseGrid2D {
+	let ox = if std.f32.is_finite(origin_x) { origin_x } else { 0.0f32 }
+	let oy = if std.f32.is_finite(origin_y) { origin_y } else { 0.0f32 }
+	let cs = if std.f32.is_finite(cell_size) && cell_size > 0.001f32 { cell_size } else { 1.0f32 }
+	let c = if cols > 0u32 { cols } else { 1u32 }
+	let r = if rows > 0u32 { rows } else { 1u32 }
+	let total = c.to_u64() * r.to_u64()
+	let heads = Vec.with_capacity<u32>(total)
+	for _ in 0..total {
+		heads.push(DENSE_GRID_EMPTY)
+	}
+	spatial.DenseGrid2D {
+		origin_x: ox,
+		origin_y: oy,
+		cell_size: cs,
+		cols: c,
+		rows: r,
+		cell_heads: heads,
+		touched_cells: [],
+		node_ids: [],
+		node_next: [],
+		overflow: [],
+	}
+}
+
+pub fn spatial.DenseGrid2D.is_empty(g: spatial.DenseGrid2D) -> bool {
+	g.node_ids.is_empty() && g.overflow.is_empty()
+}
+
+pub fn spatial.DenseGrid2D.node_count(g: spatial.DenseGrid2D) -> u64 {
+	g.node_ids.len()
+}
+
+pub fn spatial.DenseGrid2D.overflow_count(g: spatial.DenseGrid2D) -> u64 {
+	g.overflow.len()
+}
+
+pub fn spatial.DenseGrid2D.clear(mut g: spatial.DenseGrid2D) {
+	for i in 0..g.touched_cells.len() {
+		g.cell_heads[g.touched_cells[i].to_u64()] = DENSE_GRID_EMPTY
+	}
+	g.touched_cells.clear()
+	g.node_ids.clear()
+	g.node_next.clear()
+	g.overflow.clear()
+}
+
+priv fn dense_floor_cell(v: f32, origin: f32, cs: f32) -> i64 {
+	let q = std.f64.floor((v.to_f64() - origin.to_f64()) / cs.to_f64())
+	let clamped = std.f64.clamp(q, -GRID_CELL_LIMIT, GRID_CELL_LIMIT)
+	clamped.to_i64()
+}
+
+pub fn spatial.DenseGrid2D.insert(
+	mut g: spatial.DenseGrid2D,
+	id: u32,
+	min_x: f32,
+	min_y: f32,
+	max_x: f32,
+	max_y: f32,
+) {
+	if !std.f32.is_finite(min_x) || !std.f32.is_finite(min_y)
+		|| !std.f32.is_finite(max_x) || !std.f32.is_finite(max_y)
+		|| min_x > max_x || min_y > max_y
+	{
+		return ()
+	}
+	let min_cx = dense_floor_cell(min_x, g.origin_x, g.cell_size)
+	let max_cx = dense_floor_cell(max_x, g.origin_x, g.cell_size)
+	let min_cy = dense_floor_cell(min_y, g.origin_y, g.cell_size)
+	let max_cy = dense_floor_cell(max_y, g.origin_y, g.cell_size)
+	let cols_i = g.cols.to_i64()
+	let rows_i = g.rows.to_i64()
+
+	if min_cx < 0i64 || max_cx >= cols_i || min_cy < 0i64 || max_cy >= rows_i {
+		g.overflow.push(spatial.DenseOverflowEntry2D {
+			id: id,
+			min_x: min_x,
+			min_y: min_y,
+			max_x: max_x,
+			max_y: max_y,
+		})
+		return ()
+	}
+
+	let span_x = (max_cx - min_cx + 1i64).to_u64()
+	let span_y = (max_cy - min_cy + 1i64).to_u64()
+	if std.u64.saturating_mul(span_x, span_y) > DENSE_GRID_LARGE_THRESHOLD {
+		g.overflow.push(spatial.DenseOverflowEntry2D {
+			id: id,
+			min_x: min_x,
+			min_y: min_y,
+			max_x: max_x,
+			max_y: max_y,
+		})
+		return ()
+	}
+
+	let cols_u = g.cols.to_u64()
+	let cy = min_cy
+	while cy <= max_cy {
+		let row_off = cy.to_u64() * cols_u
+		let cx = min_cx
+		while cx <= max_cx {
+			let cell_idx = row_off + cx.to_u64()
+			let prev_head = g.cell_heads[cell_idx]
+			if prev_head == DENSE_GRID_EMPTY {
+				g.touched_cells.push(cell_idx.to_u32())
+			}
+			let node_idx = g.node_ids.len().to_u32()
+			g.node_ids.push(id)
+			g.node_next.push(prev_head)
+			g.cell_heads[cell_idx] = node_idx
+			cx += 1i64
+		}
+		cy += 1i64
+	}
+}
+
+priv fn u32_heap_sift_down(mut data: Vec<u32>, start: u64, end: u64) {
+	let root = start
+	while root * 2u64 + 1u64 < end {
+		let child = root * 2u64 + 1u64
+		let swap_idx = root
+		if data[swap_idx] < data[child] {
+			swap_idx = child
+		}
+		if child + 1u64 < end && data[swap_idx] < data[child + 1u64] {
+			swap_idx = child + 1u64
+		}
+		if swap_idx == root {
+			return ()
+		}
+		let tmp = data[root]
+		data[root] = data[swap_idx]
+		data[swap_idx] = tmp
+		root = swap_idx
+	}
+}
+
+priv fn dedup_u32_in_place(mut out: Vec<u32>) {
+	let n = out.len()
+	if n <= 1u64 {
+		return ()
+	}
+	let start = n / 2u64
+	while start > 0u64 {
+		start -= 1u64
+		u32_heap_sift_down(mut out, start, n)
+	}
+	let end = n
+	while end > 1u64 {
+		end -= 1u64
+		let tmp = out[end]
+		out[end] = out[0]
+		out[0] = tmp
+		u32_heap_sift_down(mut out, 0u64, end)
+	}
+	let write: u64 = 1u64
+	for read in 1u64..n {
+		if out[read] != out[write - 1u64] {
+			out[write] = out[read]
+			write += 1u64
+		}
+	}
+	while out.len() > write {
+		let _ = out.pop() catch { std.NotFound { .. } => 0u32 }
+	}
+}
+
+pub fn spatial.DenseGrid2D.query_into(
+	g: spatial.DenseGrid2D,
+	min_x: f32,
+	min_y: f32,
+	max_x: f32,
+	max_y: f32,
+	mut out: Vec<u32>,
+) {
+	out.clear()
+	if !std.f32.is_finite(min_x) || !std.f32.is_finite(min_y)
+		|| !std.f32.is_finite(max_x) || !std.f32.is_finite(max_y)
+		|| min_x > max_x || min_y > max_y
+	{
+		return ()
+	}
+	if g.node_ids.is_empty() && g.overflow.is_empty() {
+		return ()
+	}
+
+	if !g.node_ids.is_empty() {
+		let cols_i = g.cols.to_i64()
+		let rows_i = g.rows.to_i64()
+		let q_min_cx = dense_floor_cell(min_x, g.origin_x, g.cell_size)
+		let q_max_cx = dense_floor_cell(max_x, g.origin_x, g.cell_size)
+		let q_min_cy = dense_floor_cell(min_y, g.origin_y, g.cell_size)
+		let q_max_cy = dense_floor_cell(max_y, g.origin_y, g.cell_size)
+		let c_min_x = if q_min_cx < 0i64 { 0i64 } else { q_min_cx }
+		let c_max_x = if q_max_cx >= cols_i { cols_i - 1i64 } else { q_max_cx }
+		let c_min_y = if q_min_cy < 0i64 { 0i64 } else { q_min_cy }
+		let c_max_y = if q_max_cy >= rows_i { rows_i - 1i64 } else { q_max_cy }
+
+		if c_min_x <= c_max_x && c_min_y <= c_max_y {
+			let cols_u = g.cols.to_u64()
+			let cy = c_min_y
+			while cy <= c_max_y {
+				let row_off = cy.to_u64() * cols_u
+				let cx = c_min_x
+				while cx <= c_max_x {
+					let cur = g.cell_heads[row_off + cx.to_u64()]
+					while cur != DENSE_GRID_EMPTY {
+						let ni = cur.to_u64()
+						out.push(g.node_ids[ni])
+						cur = g.node_next[ni]
+					}
+					cx += 1i64
+				}
+				cy += 1i64
+			}
+		}
+	}
+
+	for i in 0..g.overflow.len() {
+		let e = g.overflow[i]
+		if !(max_x < e.min_x || min_x > e.max_x || max_y < e.min_y || min_y > e.max_y) {
+			out.push(e.id)
+		}
+	}
+
+	dedup_u32_in_place(mut out)
+}
