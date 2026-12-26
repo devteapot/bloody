@@ -1,0 +1,1170 @@
+namespace net
+
+@derive(Copy, std.Eq, std.Hash, std.Show)
+priv enum PredAction {
+	RecordNext(u64)
+	Ack(u64, u64)
+}
+
+@derive(Copy)
+priv struct PredModel {
+	pub max_tick: u64
+}
+
+impl verify.Model<net.PredictionBuffer, PredAction> for PredModel {
+	fn init(_m: PredModel, mut out: Vec<net.PredictionBuffer>) {
+		out.push(net.PredictionBuffer.new(4u64))
+	}
+	fn actions(m: PredModel, s: net.PredictionBuffer, mut out: Vec<PredAction>) {
+		let next_t = if s.entries.is_empty() { s.last_acked_tick + 1u64 } else { s.entries[s.entries.len() - 1u64].tick + 1u64 }
+		if next_t <= m.max_tick && s.entries.len() < s.max_window {
+			out.push(PredAction.RecordNext(11u64))
+			out.push(PredAction.RecordNext(22u64))
+		}
+		for i in 0..s.entries.len() {
+			let t = s.entries[i].tick
+			out.push(PredAction.Ack(t, 11u64))
+			out.push(PredAction.Ack(t, 22u64))
+		}
+	}
+	fn step(_m: PredModel, s: net.PredictionBuffer, a: PredAction) -> Option<net.PredictionBuffer> {
+		let next = s.clone()
+		match a {
+			PredAction.RecordNext(h) => {
+				let next_t = if next.entries.is_empty() { next.last_acked_tick + 1u64 } else { next.entries[next.entries.len() - 1u64].tick + 1u64 }
+				if next.record(next_t, h) { .Some(next) } else { .None }
+			}
+			PredAction.Ack(t, h) => {
+				let _ = next.reconcile(t, h)
+				.Some(next)
+			}
+		}
+	}
+	fn check(_m: PredModel, s: net.PredictionBuffer, mut broken: Vec<verify.FailureId>) {
+		let prev = s.last_acked_tick
+		for i in 0..s.entries.len() {
+			if s.entries[i].tick <= prev {
+				broken.push(verify.FailureId.invariant("prediction_buffer", verify.FailureKind.Custom("non_monotonic_or_stale_tick")))
+				return ()
+			}
+			prev = s.entries[i].tick
+		}
+	}
+}
+
+test "net policy parser, NetEntityMap, WebSocket framing, Transport.Sim, and verify.spec prediction model" {
+	assert(net.parse_replicate_policy("replicate=owner") == .Owner)
+	assert(net.parse_replicate_policy("replicate=interest") == .Interest)
+	assert(net.parse_replicate_policy("") == .None)
+
+	let nm = net.NetEntityMap.new()
+	let e = ecs.Entity { index: 3u32, gen: 1u32 }
+	let nid = nm.register(e)
+	assert(nm.local_of(nid) == .Some(e))
+	assert(nm.net_of(e) == .Some(nid))
+
+	assert(nm.bind_remote(net.NetId { id: 2u64 }, e))
+	assert(nm.local_of(nid).is_none())
+	assert(nm.net_of(e) == .Some(net.NetId { id: 2u64 }))
+	let e2 = ecs.Entity { index: 4u32, gen: 1u32 }
+	assert(nm.register(e2) == net.NetId { id: 3u64 })
+	assert(nm.len() == 2u64)
+	assert(nm.keys.sorted_by_key()[0].entity == e)
+	assert(nm.register(ecs.ENTITY_INVALID) == net.NetId { id: 0u64 })
+	assert(!nm.bind_remote(net.NetId { id: 9u64 }, ecs.ENTITY_INVALID))
+	assert(nm.remove_entity(e2) == .Some(net.NetId { id: 3u64 }))
+	assert(nm.local_of(net.NetId { id: 3u64 }).is_none() && nm.len() == 1u64)
+
+	let payload: Vec<u8> = Vec.with_capacity<u8>(300u64)
+	for i in 0..300u64 {
+		payload.push((i & 255u64).to_u8())
+	}
+	let framed = net.ws_encode_binary_frame(payload.view_of())
+	let .Some(decoded) = net.ws_decode_binary_frame(framed.view_of()) else { assert(false); return () }
+	assert(decoded == payload)
+
+	let tbox = net.sim_transport_new()
+	provide { net.Transport.Sim(tbox) } {
+		net.Transport.send(7u64, framed.view_of())
+		let .Some(pkt) = net.Transport.recv() else { assert(false); return () }
+		assert(pkt.peer == 7u64 && pkt.payload == framed)
+	}
+	net.sim_transport_drop(tbox)
+
+	let _ = verify.spec<PredModel, net.PredictionBuffer, PredAction>(PredModel { max_tick: 4u64 }).explore(verify.ExploreOptions {
+		name: "prediction_rollback",
+		max_states: .Some(5000u64),
+		max_depth: .None,
+		deadlock: false,
+	})
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+priv struct net.InterestPos {
+	pub x: f32
+	pub y: f32
+}
+
+@derive(ecs.World)
+priv struct net.InterestWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub pos: net.InterestPos.Columns
+}
+
+test "net build_interest_delta and apply_interest_delta replicate only relevant entities" {
+	let srv = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let e_near = srv.entities.spawn()
+	let e_far = srv.entities.spawn()
+	srv.pos.insert(e_near, net.InterestPos { x: 2.0f32, y: 3.0f32 }, 1u64)
+	srv.pos.insert(e_far, net.InterestPos { x: 500.0f32, y: 500.0f32 }, 1u64)
+
+	let delta = net.build_interest_delta(srv, 1u32, 5u64, [e_near])
+	assert(delta.rows.len() == 1u64 && delta.rows[0].entity == e_near)
+
+	let cli = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let cli_near = cli.entities.spawn()
+	let cli_far = cli.entities.spawn()
+	assert(cli_near == e_near && cli_far == e_far)
+	let applied = net.apply_interest_delta(mut cli, delta)
+	assert(applied == 1u64)
+	assert(cli.pos.get(e_near) == .Some(net.InterestPos { x: 2.0f32, y: 3.0f32 }))
+	assert(cli.pos.get(e_far) == .None)
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+priv struct net.OwnerSecret {
+	pub gold: u32
+}
+
+@derive(ecs.World)
+priv struct net.OwnerRepWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub pos: net.InterestPos.Columns
+	@ecs.World(policy: "replicate=owner")
+	pub secrets: net.OwnerSecret.Columns
+}
+
+test "net OwnerMap enforces ReplicateMode.Owner and InterestDeltaBin handles remapping, baselines, and tombstones" {
+	let srv = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let p1 = srv.entities.spawn()
+	let p2 = srv.entities.spawn()
+	srv.pos.insert(p1, net.InterestPos { x: 1.0f32, y: 2.0f32 }, 1u64)
+	srv.pos.insert(p2, net.InterestPos { x: 5.0f32, y: 6.0f32 }, 1u64)
+	srv.secrets.insert(p1, net.OwnerSecret { gold: 500u32 }, 1u64)
+	srv.secrets.insert(p2, net.OwnerSecret { gold: 9999u32 }, 1u64)
+
+	let owners = net.OwnerMap.new()
+	owners.set_owner(p1, 10u64)
+	owners.set_owner(p2, 20u64)
+
+	let epochs1: Vec<u64> = []
+	let wd1 = net.build_world_delta_for_client(srv, 1u32, 1u64, 10u64, owners, mut epochs1)
+	let cli1 = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	assert(net.apply_world_delta(mut cli1, wd1))
+	assert(cli1.secrets.get(p1) == .Some(net.OwnerSecret { gold: 500u32 }))
+	assert(cli1.secrets.get(p2) == .None)
+
+	let id1 = net.build_interest_delta_for_client(srv, 1u32, 1u64, 10u64, owners, [p1, p2])
+	assert(id1.rows.len() == 3u64)
+
+	let srv_map = net.NetEntityMap.new()
+	let cli_map = net.NetEntityMap.new()
+	let baseline = net.ClientBaseline.new()
+	let cli_bin = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let _dummy = cli_bin.entities.spawn()
+
+	let b1 = net.build_interest_delta_bin(srv, 1u32, 1u64, 10u64, owners, mut srv_map, [p1, p2], mut baseline)
+	assert(b1.rows.len() == 3u64 && b1.despawned.is_empty())
+	let app1 = net.apply_interest_delta_bin(mut cli_bin, b1, mut cli_map)
+	assert(app1 == 3u64)
+	let .Some(nid_p1) = srv_map.net_of(p1) else { assert(false); return () }
+	let .Some(nid_p2) = srv_map.net_of(p2) else { assert(false); return () }
+	let .Some(cli_p1) = cli_map.local_of(nid_p1) else { assert(false); return () }
+	let .Some(cli_p2) = cli_map.local_of(nid_p2) else { assert(false); return () }
+	assert(cli_bin.secrets.get(cli_p1) == .Some(net.OwnerSecret { gold: 500u32 }))
+	assert(cli_bin.secrets.get(cli_p2) == .None)
+
+	assert(baseline.ack(b1.tick))
+	let b2 = net.build_interest_delta_bin(srv, 1u32, 2u64, 10u64, owners, mut srv_map, [p1, p2], mut baseline)
+	assert(b2.rows.is_empty() && b2.removed_rows.is_empty() && b2.despawned.is_empty() && b2.baseline_tick == 1u64)
+	assert(baseline.ack(b2.tick))
+
+	assert(ecs.Reflect.despawn_entity(mut srv, p2, 3u64))
+	let b3 = net.build_interest_delta_bin(srv, 1u32, 3u64, 10u64, owners, mut srv_map, [p1], mut baseline)
+	assert(b3.despawned.len() == 1u64 && b3.despawned[0] == nid_p2.id)
+	let _ = net.apply_interest_delta_bin(mut cli_bin, b3, mut cli_map)
+	assert(!cli_bin.entities.is_alive(cli_p2))
+	assert(cli_map.local_of(nid_p2).is_none())
+}
+
+test "net RFC 6455 handshake accept key, upgrade response, and control frames" {
+	// Official RFC 6455 Section 4.2.2 test vector
+	let accept = net.ws_compute_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+	assert(accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+	let req = "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	let .Some(resp) = net.ws_build_upgrade_response(req) else { assert(false); return () }
+	assert(resp.contains("101 Switching Protocols"))
+	assert(resp.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+
+	let ping = net.ws_encode_ping([1u8, 2u8, 3u8])
+	let .Some((pf, _)) = net.ws_decode_frame(ping.view_of()) else { assert(false); return () }
+	assert(pf.fin && pf.opcode == 0x09u8 && pf.payload == [1u8, 2u8, 3u8])
+
+	let pong = net.ws_encode_pong([1u8, 2u8, 3u8])
+	let .Some((pof, _)) = net.ws_decode_frame(pong.view_of()) else { assert(false); return () }
+	assert(pof.opcode == 0x0Au8 && pof.payload == [1u8, 2u8, 3u8])
+
+	let close = net.ws_encode_close(1000u16, "bye")
+	let .Some((cf, _)) = net.ws_decode_frame(close.view_of()) else { assert(false); return () }
+	assert(cf.opcode == 0x08u8 && cf.payload.len() == 5u64 && cf.payload[0] == 3u8 && cf.payload[1] == 232u8)
+}
+
+test "net SnapshotInterpolator and LagCompensationHistory rewind queries" {
+	let interp = net.SnapshotInterpolator.new(16u64, 0.1)
+	let m0 = Map.new<u64, net.EntityPose>()
+	m0.insert(7u64, net.EntityPose { pos: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), rot: spatial.Quat.identity() })
+	let m1 = Map.new<u64, net.EntityPose>()
+	m1.insert(7u64, net.EntityPose { pos: spatial.Vec3.new(10.0f32, 4.0f32, 0.0f32), rot: spatial.Quat.identity() })
+	interp.push_snapshot(1u64, 1.0, move m0)
+	interp.push_snapshot(2u64, 2.0, move m1)
+
+	let .Some(mid) = interp.sample(1.6, 7u64) else { assert(false); return () }
+	assert(std.f32.abs(mid.pos.x - 5.0f32) < 0.01f32 && std.f32.abs(mid.pos.y - 2.0f32) < 0.01f32)
+
+	let hist = net.LagCompensationHistory.new(8u64)
+	let e = ecs.Entity { index: 2u32, gen: 1u32 }
+	hist.record_tick(10u64, [net.HistoricalHitbox {
+		entity: e,
+		pos: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0),
+	}])
+	hist.record_tick(11u64, [net.HistoricalHitbox {
+		entity: e,
+		pos: spatial.WorldPos.new(20.0, 0.0, 0.0),
+		bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(20.0, 0.0, 0.0), 1.0, 1.0, 1.0),
+	}])
+
+	let hits_10 = hist.query_box_at_tick(10u64, spatial.Aabb3D.from_center(spatial.WorldPos.new(0.5, 0.0, 0.0), 0.5, 0.5, 0.5))
+	assert(hits_10.len() == 1u64 && hits_10[0] == e)
+	let hits_11 = hist.query_box_at_tick(11u64, spatial.Aabb3D.from_center(spatial.WorldPos.new(0.5, 0.0, 0.0), 0.5, 0.5, 0.5))
+	assert(hits_11.is_empty())
+}
+
+// ---- Regression tests for S6-12 through S6-21 ----
+
+@derive(ecs.World)
+priv struct net.RelRepWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub pos: net.InterestPos.Columns
+	@ecs.World(policy: "replicate=interest")
+	pub parents: ecs.Relation<ecs.ChildOf>
+}
+
+test "regression S6-12 ws_decode_frame rejects overflow 64-bit length and huge payload without abort" {
+	let poison: Vec<u8> = [0x82u8, 0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+	assert(net.ws_decode_frame(poison.view_of()).is_none())
+	assert(net.ws_decode_binary_frame(poison.view_of()).is_none())
+
+	// Also test 64-bit length with MSB=0 that exceeds WS_MAX_PAYLOAD_BYTES
+	let huge: Vec<u8> = [0x82u8, 0x7Fu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8]
+	assert(net.ws_decode_frame(huge.view_of()).is_none())
+
+	// NetPlugin.flush_transport survives receiving the 10-byte poison frame over Transport.Sim
+	let tbox = net.sim_transport_new()
+	defer net.sim_transport_drop(tbox)
+	let plug = net.NetPlugin.new()
+	let w = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	provide { net.Transport.Sim(tbox) } {
+		net.Transport.send(1u64, poison.view_of())
+		let (_sent, applied) = plug.flush_transport(mut w, 1u64, 1u32, 1u64)
+		assert(applied == 0u64)
+	}
+}
+
+test "regression S6-13 untrusted remote entity indices are capped without massive sparse allocation" {
+	let cli = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let bad_ent = ecs.Entity { index: 300000000u32, gen: 1u32 }
+	let bad_delta = net.InterestDelta {
+		zone_id: 1u32,
+		tick: 1u64,
+		rows: [net.EntityRowDelta { table_idx: 0u64, entity: bad_ent, json: "{\"x\":1.0,\"y\":2.0}" }],
+	}
+	assert(net.apply_interest_delta(mut cli, bad_delta) == 0u64)
+	assert(cli.pos.len() == 0u64)
+
+	// WorldDelta packed table with huge entity index is also rejected before unpack_table
+	let packed = ecs.packed_table_encode(
+		1u64,
+		[bad_ent],
+		[ecs.pack_value(net.InterestPos { x: 1.0f32, y: 2.0f32 })],
+	)
+	let bad_wd = net.WorldDelta {
+		zone_id: 1u32,
+		tick: 1u64,
+		tables: [net.TableDelta { table_idx: 0u64, epoch: 1u64, packed_bytes: packed }],
+	}
+	assert(!net.apply_world_delta(mut cli, bad_wd))
+	assert(cli.pos.len() == 0u64)
+}
+
+test "regression S6-14 implausible u64 MAX tick is rejected cleanly without overflow" {
+	let cli = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let cli_map = net.NetEntityMap.new()
+	let row_bytes = std.bytes.of_str(std.json.encode(net.InterestPos { x: 3.0f32, y: 4.0f32 }))
+	let bad_bin = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: std.u64.MAX,
+		baseline_tick: 0u64,
+		rows: [net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 1u64 }, row_bytes: row_bytes }],
+		removed_rows: [],
+		despawned: [],
+	}
+	assert(net.apply_interest_delta_bin(mut cli, bad_bin.clone(), mut cli_map) == 0u64)
+	assert(net.apply_interest_delta_bin(mut cli, bad_bin, mut cli_map) == 0u64)
+	assert(cli.pos.len() == 0u64)
+}
+
+test "regression S6-15 interest deltas converge across dropped packets, component removals, and stale ticks" {
+	let srv = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let e1 = srv.entities.spawn()
+	srv.pos.insert(e1, net.InterestPos { x: 1.0f32, y: 2.0f32 }, 1u64)
+	srv.secrets.insert(e1, net.OwnerSecret { gold: 50u32 }, 1u64)
+
+	let owners = net.OwnerMap.new()
+	owners.set_owner(e1, 10u64)
+	let srv_map = net.NetEntityMap.new()
+	let baseline = net.ClientBaseline.new()
+
+	// 1. Drop first packet (never ack tick 1): next delta at tick 2 still carries both rows!
+	let d1 = net.build_interest_delta_bin(srv, 1u32, 1u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(d1.rows.len() == 2u64)
+	let d2 = net.build_interest_delta_bin(srv, 1u32, 2u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(d2.rows.len() == 2u64 && d2.baseline_tick == 0u64)
+
+	// Apply tick 2 on client and ack tick 2
+	let cli = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let cli_map = net.NetEntityMap.new()
+	assert(net.apply_interest_delta_bin(mut cli, d2, mut cli_map) == 2u64)
+	assert(baseline.ack(2u64))
+
+	// 2. Remove a component on the server while entity stays alive -> client receives removed_rows tombstone
+	assert(srv.secrets.remove(e1, 3u64))
+	let d3 = net.build_interest_delta_bin(srv, 1u32, 3u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(d3.removed_rows.len() == 1u64 && d3.despawned.is_empty())
+	let _ = net.apply_interest_delta_bin(mut cli, d3, mut cli_map)
+	assert(baseline.ack(3u64))
+	assert(cli.pos.len() == 1u64 && cli.secrets.len() == 0u64)
+
+	// 3. Out-of-order ticks: apply tick 5 (x=100.0) then stale tick 4 (x=1.0) -> x stays 100.0
+	srv.pos.insert(e1, net.InterestPos { x: 1.0f32, y: 2.0f32 }, 4u64)
+	let d4 = net.build_interest_delta_bin(srv, 1u32, 4u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	srv.pos.insert(e1, net.InterestPos { x: 100.0f32, y: 2.0f32 }, 5u64)
+	let d5 = net.build_interest_delta_bin(srv, 1u32, 5u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+
+	assert(net.apply_interest_delta_bin(mut cli, d5, mut cli_map) == 1u64)
+	assert(net.apply_interest_delta_bin(mut cli, d4, mut cli_map) == 0u64)
+	let .Some(nid1) = srv_map.net_of(e1) else { assert(false); return () }
+	let .Some(cli_e1) = cli_map.local_of(nid1) else { assert(false); return () }
+	assert(cli.pos.get(cli_e1) == .Some(net.InterestPos { x: 100.0f32, y: 2.0f32 }))
+}
+
+test "regression S6-16 malformed row and relation table in InterestDeltaBin do not spawn or count as applied" {
+	let cli = net.RelRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		parents: ecs.Relation.new<ecs.ChildOf>(),
+	}
+	let cli_map = net.NetEntityMap.new()
+	let bad_delta = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 1u64,
+		baseline_tick: 0u64,
+		rows: [
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 7u64 }, row_bytes: [1u8, 2u8] },
+			net.BinRowDelta { table_idx: 1u64, net_id: net.NetId { id: 8u64 }, row_bytes: [1u8, 2u8] },
+		],
+		removed_rows: [],
+		despawned: [],
+	}
+	let applied = net.apply_interest_delta_bin(mut cli, bad_delta, mut cli_map)
+	assert(applied == 0u64)
+	assert(cli.pos.len() == 0u64)
+	assert(cli.entities.live_count == 0u64)
+	assert(cli_map.len() == 0u64)
+}
+
+test "regression S6-17 ownership transfer delivers existing owner-only rows to new owner" {
+	let srv = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let e = srv.entities.spawn()
+	srv.pos.insert(e, net.InterestPos { x: 1.0f32, y: 2.0f32 }, 1u64)
+	srv.secrets.insert(e, net.OwnerSecret { gold: 777u32 }, 1u64)
+
+	let owners = net.OwnerMap.new()
+	owners.set_owner(e, 1u64)
+
+	// Build initial delta for client 2 (not owner yet -> gets 0 secret rows)
+	let epochs2: Vec<u64> = []
+	let wd_before = net.build_world_delta_for_client(srv, 1u32, 1u64, 2u64, owners, mut epochs2)
+	let cli2 = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	assert(net.apply_world_delta(mut cli2, wd_before))
+	assert(cli2.secrets.get(e).is_none())
+
+	// Transfer ownership to client 2 without mutating the secrets table itself
+	owners.set_owner(e, 2u64)
+	let wd_after = net.build_world_delta_for_client(srv, 1u32, 2u64, 2u64, owners, mut epochs2)
+	assert(!wd_after.tables.is_empty())
+	assert(net.apply_world_delta(mut cli2, wd_after))
+	assert(cli2.secrets.get(e) == .Some(net.OwnerSecret { gold: 777u32 }))
+}
+
+test "regression S6-18 SnapshotInterpolator rejects Inf and NaN timestamps" {
+	let interp = net.SnapshotInterpolator.new(64u64, 0.0)
+	let m_inf = Map.new<u64, net.EntityPose>()
+	m_inf.insert(1u64, net.EntityPose { pos: spatial.Vec3.new(99.0f32, 0.0f32, 0.0f32), rot: spatial.Quat.identity() })
+	interp.push_snapshot(1u64, std.f64.INFINITY, move m_inf)
+	assert(interp.buffer.is_empty())
+
+	for i in 1u64..48u64 {
+		let m = Map.new<u64, net.EntityPose>()
+		m.insert(1u64, net.EntityPose { pos: spatial.Vec3.new(i.to_f32(), 0.0f32, 0.0f32), rot: spatial.Quat.identity() })
+		interp.push_snapshot(i, i.to_f64(), move m)
+	}
+	assert(interp.buffer.len() == 47u64)
+
+	// NaN snapshot between times 1.0 and 3.0 must not break sampling at 2.0
+	let interp2 = net.SnapshotInterpolator.new(16u64, 0.0)
+	let m1 = Map.new<u64, net.EntityPose>()
+	m1.insert(5u64, net.EntityPose { pos: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), rot: spatial.Quat.identity() })
+	let m_nan = Map.new<u64, net.EntityPose>()
+	m_nan.insert(5u64, net.EntityPose { pos: spatial.Vec3.new(50.0f32, 0.0f32, 0.0f32), rot: spatial.Quat.identity() })
+	let m3 = Map.new<u64, net.EntityPose>()
+	m3.insert(5u64, net.EntityPose { pos: spatial.Vec3.new(10.0f32, 0.0f32, 0.0f32), rot: spatial.Quat.identity() })
+	interp2.push_snapshot(1u64, 1.0, move m1)
+	interp2.push_snapshot(2u64, std.f64.NAN, move m_nan)
+	interp2.push_snapshot(3u64, 3.0, move m3)
+	let .Some(mid) = interp2.sample(2.0, 5u64) else { assert(false); return () }
+	assert(std.f32.abs(mid.pos.x - 5.0f32) < 0.01f32)
+	assert(interp2.sample(std.f64.NAN, 5u64).is_none())
+}
+
+test "regression S6-19 PredictionBuffer reconcile returns UnknownTick when prediction window was full" {
+	let pb = net.PredictionBuffer.new(4u64)
+	for t in 1u64..10u64 {
+		let ok = pb.record(t, t * 100u64)
+		if t <= 4u64 {
+			assert(ok)
+		} else {
+			assert(!ok)
+		}
+	}
+	assert(pb.reconcile(2u64, 200u64) == net.ReconcileOutcome.Matched)
+	assert(pb.reconcile(1u64, 100u64) == net.ReconcileOutcome.Stale)
+	assert(pb.reconcile(3u64, 999u64) == net.ReconcileOutcome.Mismatch)
+	// Tick 8 was never stored because the window was full -> must report UnknownTick, not Matched
+	assert(pb.reconcile(8u64, 999999u64) == net.ReconcileOutcome.UnknownTick)
+}
+
+test "regression S6-20 WebSocket codec enforces RFC 6455 FIN, RSV, opcode, control size, and reassembles fragments" {
+	// Incomplete FIN=0 binary frame must not decode as a complete message
+	let frag_only: Vec<u8> = [0x02u8, 3u8, 1u8, 2u8, 3u8]
+	assert(net.ws_decode_binary_frame(frag_only.view_of()).is_none())
+
+	// Fragmented binary message + interleaved ping + final continuation reassembles cleanly
+	let frag_stream: Vec<u8> = [
+		0x02u8, 2u8, 1u8, 2u8, // FIN=0 binary [1, 2]
+		0x89u8, 1u8, 99u8,     // FIN=1 ping [99]
+		0x80u8, 2u8, 3u8, 4u8, // FIN=1 continuation [3, 4]
+	]
+	let .Some(reassembled) = net.ws_decode_binary_frame(frag_stream.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(reassembled == [1u8, 2u8, 3u8, 4u8])
+
+	// Non-zero RSV bits rejected
+	assert(net.ws_decode_frame([0xF2u8, 1u8, 9u8]).is_none())
+	// Reserved opcode 3 rejected
+	assert(net.ws_decode_frame([0x83u8, 1u8, 9u8]).is_none())
+	// Fragmented control frame rejected
+	assert(net.ws_decode_frame([0x09u8, 1u8, 9u8]).is_none())
+	// Control frame > 125 bytes (200-byte ping) rejected
+	let bad_ping: Vec<u8> = Vec.with_capacity<u8>(204u64)
+	bad_ping.push(0x89u8)
+	bad_ping.push(126u8)
+	bad_ping.push(0u8)
+	bad_ping.push(200u8)
+	for _ in 0u64..200u64 { bad_ping.push(0x41u8) }
+	assert(net.ws_decode_frame(bad_ping.view_of()).is_none())
+
+	// ws_encode_close with 200-byte reason stays within 125-byte RFC 6455 limit and decodes cleanly
+	let long_reason = ""
+	for _ in 0u64..200u64 { long_reason.push("a") }
+	let close_frame = net.ws_encode_close(1000u16, long_reason)
+	let .Some((cf, _)) = net.ws_decode_frame(close_frame.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(cf.fin && cf.opcode == 0x08u8 && cf.payload.len() == 125u64)
+}
+
+test "regression S6-21 LagCompensationHistory replaces duplicate tick frame" {
+	let hist = net.LagCompensationHistory.new(8u64)
+	let e = ecs.Entity { index: 4u32, gen: 1u32 }
+	hist.record_tick(5u64, [])
+	hist.record_tick(5u64, [net.HistoricalHitbox {
+		entity: e,
+		pos: spatial.WorldPos.new(1.0, 2.0, 3.0),
+		bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(1.0, 2.0, 3.0), 1.0, 1.0, 1.0),
+	}])
+	assert(hist.frames.len() == 1u64)
+	let .Some(boxes) = hist.query_rewind(5u64) else { assert(false); return () }
+	assert(boxes.len() == 1u64 && boxes[0].entity == e)
+}
+
+// ---- Regression tests for R2-S6-1 through R2-S6-8 ----
+
+@derive(ecs.World)
+priv struct net.PolicyAndResWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub pos: net.InterestPos.Columns
+	@ecs.World(policy: "replicate=none")
+	pub hidden: net.OwnerSecret.Columns
+	@ecs.World(policy: "replicate=owner")
+	pub res_secret: ecs.Resource<net.OwnerSecret>
+}
+
+test "regression R2-S6-1 R2-S6-8 InterestDeltaBin converges across unacked despawns, removals, and reverts and preserves untouched row ticks" {
+	let srv = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let e1 = srv.entities.spawn()
+	let e2 = srv.entities.spawn()
+	srv.pos.insert(e1, net.InterestPos { x: 1.0f32, y: 0.0f32 }, 1u64)
+	srv.pos.insert(e2, net.InterestPos { x: 2.0f32, y: 0.0f32 }, 1u64)
+
+	let owners = net.OwnerMap.new()
+	owners.set_owner(e1, 10u64)
+	owners.set_owner(e2, 10u64)
+	let srv_map = net.NetEntityMap.new()
+	let cli_map = net.NetEntityMap.new()
+	let baseline = net.ClientBaseline.new()
+	let cli = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+
+	// Case 1: unacked entity spawn followed by departure/despawn before ack 1 arrives.
+	let d1 = net.build_interest_delta_bin(srv, 1u32, 1u64, 10u64, owners, mut srv_map, [e1, e2], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d1, mut cli_map) == 2u64)
+	let d2 = net.build_interest_delta_bin(srv, 1u32, 2u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(d2.despawned.len() == 1u64)
+	let _ = net.apply_interest_delta_bin(mut cli, d2, mut cli_map)
+	assert(baseline.ack(1u64))
+	assert(baseline.ack(2u64))
+	assert(cli.pos.len() == 1u64)
+
+	// Case 2: component added in unacked tick 3 then removed in tick 4 before ack 3 arrives.
+	srv.secrets.insert(e1, net.OwnerSecret { gold: 42u32 }, 3u64)
+	let d3 = net.build_interest_delta_bin(srv, 1u32, 3u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d3, mut cli_map) == 1u64)
+	assert(cli.secrets.len() == 1u64)
+	assert(srv.secrets.remove(e1, 4u64))
+	let d4 = net.build_interest_delta_bin(srv, 1u32, 4u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(d4.removed_rows.len() == 1u64)
+	let _ = net.apply_interest_delta_bin(mut cli, d4, mut cli_map)
+	assert(baseline.ack(3u64))
+	assert(baseline.ack(4u64))
+	assert(cli.secrets.len() == 0u64)
+
+	// Case 3: acked x=1.0, unacked x=2.0, then revert to x=1.0 before ack arrives.
+	srv.pos.insert(e1, net.InterestPos { x: 2.0f32, y: 0.0f32 }, 5u64)
+	let d5 = net.build_interest_delta_bin(srv, 1u32, 5u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d5, mut cli_map) == 1u64)
+	srv.pos.insert(e1, net.InterestPos { x: 1.0f32, y: 0.0f32 }, 6u64)
+	let d6 = net.build_interest_delta_bin(srv, 1u32, 6u64, 10u64, owners, mut srv_map, [e1], mut baseline)
+	assert(d6.rows.len() == 1u64)
+	assert(net.apply_interest_delta_bin(mut cli, d6, mut cli_map) == 1u64)
+	let .Some(nid1) = srv_map.net_of(e1) else { assert(false); return () }
+	let .Some(cli_e1) = cli_map.local_of(nid1) else { assert(false); return () }
+	assert(cli.pos.get(cli_e1) == .Some(net.InterestPos { x: 1.0f32, y: 0.0f32 }))
+
+	// R2-S6-8: 5 rows on client, delta changes 1 row -> untouched 4 rows keep original added_ticks/changed_ticks.
+	let srv8 = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let ents8: Vec<ecs.Entity> = []
+	for i in 0u64..5u64 {
+		let e = srv8.entities.spawn()
+		srv8.pos.insert(e, net.InterestPos { x: i.to_f32(), y: 0.0f32 }, 1u64)
+		ents8.push(e)
+	}
+	let cli8 = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let sm8 = net.NetEntityMap.new()
+	let cm8 = net.NetEntityMap.new()
+	let bl8 = net.ClientBaseline.new()
+	let o8 = net.OwnerMap.new()
+	let b8_1 = net.build_interest_delta_bin(srv8, 1u32, 1u64, 1u64, o8, mut sm8, ents8.clone(), mut bl8)
+	assert(net.apply_interest_delta_bin(mut cli8, b8_1, mut cm8) == 5u64)
+	assert(bl8.ack(1u64))
+
+	srv8.pos.insert(ents8[2], net.InterestPos { x: 99.0f32, y: 0.0f32 }, 5u64)
+	let b8_2 = net.build_interest_delta_bin(srv8, 1u32, 5u64, 1u64, o8, mut sm8, ents8.clone(), mut bl8)
+	assert(b8_2.rows.len() == 1u64)
+	assert(net.apply_interest_delta_bin(mut cli8, b8_2, mut cm8) == 1u64)
+
+	let changed_after_1 = cli8.pos.changed_since(1u64)
+	let added_after_1 = cli8.pos.added_since(1u64)
+	assert(changed_after_1.len() == 1u64)
+	assert(added_after_1.is_empty())
+	let .Some(nid_2) = sm8.net_of(ents8[2]) else { assert(false); return () }
+	let .Some(cli_e2) = cm8.local_of(nid_2) else { assert(false); return () }
+	assert(changed_after_1[0] == cli_e2)
+}
+
+test "regression R2-S6-2 R2-S6-3 NetPlugin flush_transport enforces owner isolation and per-peer epochs" {
+	let srv = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let a = srv.entities.spawn()
+	let b = srv.entities.spawn()
+	srv.pos.insert(a, net.InterestPos { x: 1.0f32, y: 0.0f32 }, 1u64)
+	srv.pos.insert(b, net.InterestPos { x: 2.0f32, y: 0.0f32 }, 1u64)
+	srv.secrets.insert(a, net.OwnerSecret { gold: 111u32 }, 1u64)
+	srv.secrets.insert(b, net.OwnerSecret { gold: 9999u32 }, 1u64)
+
+	// R2-S6-3: flushing peer 10 then peer 20 on the same tick sends data to both peers.
+	let plug = net.NetPlugin.new()
+	plug.owners.set_owner(a, 10u64)
+	plug.owners.set_owner(b, 20u64)
+	let box10 = net.sim_transport_new()
+	defer net.sim_transport_drop(box10)
+	let box20 = net.sim_transport_new()
+	defer net.sim_transport_drop(box20)
+
+	let srv_a = srv.clone()
+	let srv_b = srv.clone()
+	let bytes10: u64 = 0u64
+	let bytes20: u64 = 0u64
+	provide { net.Transport.Sim(box10) } {
+		let (s, app) = plug.flush_transport(mut srv_a, 10u64, 1u32, 1u64)
+		bytes10 = s
+		assert(app == 1u64)
+	}
+	provide { net.Transport.Sim(box20) } {
+		let (s, app) = plug.flush_transport(mut srv_b, 20u64, 1u32, 1u64)
+		bytes20 = s
+		assert(app == 1u64)
+	}
+	assert(bytes10 > 0u64 && bytes20 > 0u64)
+
+	// R2-S6-2: peer 10 receives only its own secret (a=111) and not peer 20's secret (b=9999);
+	// peer 20 receives only its own secret (b=9999) and not peer 10's secret (a=111).
+	assert(srv_a.secrets.get(a) == .Some(net.OwnerSecret { gold: 111u32 }))
+	assert(srv_a.secrets.get(b) == .None)
+	assert(srv_b.secrets.get(b) == .Some(net.OwnerSecret { gold: 9999u32 }))
+	assert(srv_b.secrets.get(a) == .None)
+}
+
+test "regression R2-S6-4 R2-S6-5 R2-S6-6 R2-S6-7 replicate policy, stale ticks, owner resource fail-closed, and write_seq tracking" {
+	// R2-S6-4: replicate=none table rejected by apply_world_delta, apply_interest_delta, and apply_interest_delta_bin.
+	let cli = net.PolicyAndResWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		hidden: net.OwnerSecret.Columns.new(),
+		res_secret: ecs.Resource.new<net.OwnerSecret>(net.OwnerSecret { gold: 0u32 }, 0u64),
+	}
+	let e = cli.entities.spawn()
+	let packed_hidden = ecs.packed_table_encode(1u64, [e], [ecs.pack_value(net.OwnerSecret { gold: 666u32 })])
+	let wd_hidden = net.WorldDelta {
+		zone_id: 1u32,
+		tick: 1u64,
+		tables: [net.TableDelta { table_idx: 1u64, epoch: 1u64, packed_bytes: packed_hidden }],
+	}
+	assert(!net.apply_world_delta(mut cli, wd_hidden))
+	assert(cli.hidden.len() == 0u64)
+
+	let id_hidden = net.InterestDelta {
+		zone_id: 1u32,
+		tick: 1u64,
+		rows: [net.EntityRowDelta { table_idx: 1u64, entity: e, json: "{\"gold\":666}" }],
+	}
+	assert(net.apply_interest_delta(mut cli, id_hidden) == 0u64)
+	assert(cli.hidden.len() == 0u64)
+
+	let cli_map = net.NetEntityMap.new()
+	let bin_hidden = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 1u64,
+		baseline_tick: 0u64,
+		rows: [net.BinRowDelta {
+			table_idx: 1u64,
+			net_id: net.NetId { id: 1u64 },
+			row_bytes: std.bytes.of_str("{\"gold\":666}"),
+		}],
+		removed_rows: [],
+		despawned: [],
+	}
+	assert(net.apply_interest_delta_bin(mut cli, bin_hidden, mut cli_map) == 0u64)
+	assert(cli.hidden.len() == 0u64)
+
+	// R2-S6-5: apply_world_delta rejects stale tick (apply tick 5 then tick 4 -> stays at 5.0).
+	let srv5 = net.PolicyAndResWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		hidden: net.OwnerSecret.Columns.new(),
+		res_secret: ecs.Resource.new<net.OwnerSecret>(net.OwnerSecret { gold: 0u32 }, 0u64),
+	}
+	let ep = srv5.entities.spawn()
+	srv5.pos.insert(ep, net.InterestPos { x: 4.0f32, y: 0.0f32 }, 4u64)
+	let ep4: Vec<u64> = []
+	let wd4 = net.build_world_delta(srv5, 1u32, 4u64, mut ep4)
+	srv5.pos.insert(ep, net.InterestPos { x: 5.0f32, y: 0.0f32 }, 5u64)
+	let ep5: Vec<u64> = []
+	let wd5 = net.build_world_delta(srv5, 1u32, 5u64, mut ep5)
+	assert(net.apply_world_delta(mut cli, wd5))
+	assert(!net.apply_world_delta(mut cli, wd4))
+	assert(cli.pos.get(ep) == .Some(net.InterestPos { x: 5.0f32, y: 0.0f32 }))
+
+	// R2-S6-6: replicate=owner on ecs.Resource never leaks to clients (fail closed).
+	srv5.res_secret.set(net.OwnerSecret { gold: 77u32 }, 6u64)
+	let empty_owners = net.OwnerMap.new()
+	let ep_res: Vec<u64> = []
+	let wd_res = net.build_world_delta_for_client(srv5, 1u32, 6u64, 10u64, empty_owners, mut ep_res)
+	for ti in 0u64..wd_res.tables.len() {
+		assert(wd_res.tables[ti].table_idx != 2u64)
+	}
+	let id_res = net.build_interest_delta_for_client(srv5, 1u32, 6u64, 10u64, empty_owners, [ep])
+	for ri in 0u64..id_res.rows.len() {
+		assert(id_res.rows[ri].table_idx != 2u64)
+	}
+	let forged_res = net.WorldDelta {
+		zone_id: 1u32,
+		tick: 7u64,
+		tables: [net.TableDelta { table_idx: 2u64, epoch: 7u64, packed_bytes: ecs.Reflect.pack_table(srv5, 2u64) }],
+	}
+	assert(!net.apply_world_delta(mut cli, forged_res))
+	assert(cli.res_secret.value.gold == 0u32)
+
+	// R2-S6-7: table_write_seq catches tick-0 inserts and same-tick second writes.
+	let srv7 = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let e7 = srv7.entities.spawn()
+	srv7.pos.insert(e7, net.InterestPos { x: 1.0f32, y: 0.0f32 }, 0u64)
+	let seq_a: Vec<u64> = []
+	let seq_b: Vec<u64> = []
+	let d_t0 = net.build_world_delta(srv7, 1u32, 0u64, mut seq_a)
+	let d_t0_cli = net.build_world_delta_for_client(srv7, 1u32, 0u64, 1u64, empty_owners, mut seq_b)
+	assert(d_t0.tables.len() == 1u64 && d_t0_cli.tables.len() == 1u64)
+
+	srv7.pos.insert(e7, net.InterestPos { x: 2.0f32, y: 0.0f32 }, 1u64)
+	assert(net.build_world_delta(srv7, 1u32, 1u64, mut seq_a).tables.len() == 1u64)
+	assert(net.build_world_delta_for_client(srv7, 1u32, 1u64, 1u64, empty_owners, mut seq_b).tables.len() == 1u64)
+	// Second write at the same tick 1 after the tick 1 flush must still be emitted on next delta.
+	srv7.pos.insert(e7, net.InterestPos { x: 3.0f32, y: 0.0f32 }, 1u64)
+	assert(net.build_world_delta(srv7, 1u32, 2u64, mut seq_a).tables.len() == 1u64)
+	assert(net.build_world_delta_for_client(srv7, 1u32, 2u64, 1u64, empty_owners, mut seq_b).tables.len() == 1u64)
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct net.RefLink {
+	pub target: ecs.Entity
+	pub label: u32 = 0u32
+	pub peers: Vec<ecs.Entity> = []
+}
+
+@derive(ecs.World)
+priv struct net.EntityRefRepWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub links: ecs.Sparse<net.RefLink>
+}
+
+test "regression R4-S6-10 embedded ecs.Entity references remap through NetId across InterestDeltaBin" {
+	let srv = net.EntityRefRepWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Sparse.new<net.RefLink>(),
+	}
+	let srv_a = srv.entities.spawn()
+	let srv_b = srv.entities.spawn()
+	// Mutual references (A -> B and B -> A) plus self-reference in Vec<ecs.Entity>.
+	srv.links.insert(srv_a, net.RefLink { target: srv_b, label: 42u32, peers: [srv_b] }, 1u64)
+	srv.links.insert(srv_b, net.RefLink { target: srv_a, label: 77u32, peers: [srv_a, srv_b] }, 1u64)
+
+	// Give client a pre-existing local entity at index 0 with distinct data.
+	let cli = net.EntityRefRepWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Sparse.new<net.RefLink>(),
+	}
+	let cli_local = cli.entities.spawn()
+	cli.links.insert(cli_local, net.RefLink { target: ecs.ENTITY_INVALID, label: 999u32, peers: [] }, 0u64)
+
+	let owners = net.OwnerMap.new()
+	let srv_map = net.NetEntityMap.new()
+	let cli_map = net.NetEntityMap.new()
+	let baseline = net.ClientBaseline.new()
+
+	// Replicate B before A to verify forward references resolve within the same delta.
+	let d1 = net.build_interest_delta_bin(srv, 1u32, 1u64, 1u64, owners, mut srv_map, [srv_b, srv_a], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d1, mut cli_map) == 2u64)
+	assert(baseline.ack(1u64))
+
+	let .Some(nid_a) = srv_map.net_of(srv_a) else { assert(false); return () }
+	let .Some(nid_b) = srv_map.net_of(srv_b) else { assert(false); return () }
+	let .Some(cli_a) = cli_map.local_of(nid_a) else { assert(false); return () }
+	let .Some(cli_b) = cli_map.local_of(nid_b) else { assert(false); return () }
+	assert(cli_a != cli_local && cli_b != cli_local)
+
+	let .Some(link_b) = cli.links.get_cloned(cli_b) else { assert(false); return () }
+	assert(link_b.target == cli_a)
+	assert((cli.links.get_cloned(link_b.target) ?? net.RefLink { target: ecs.ENTITY_INVALID }).label == 42u32)
+	assert(link_b.peers.len() == 2u64 && link_b.peers[0] == cli_a && link_b.peers[1] == cli_b)
+
+	let .Some(link_a) = cli.links.get_cloned(cli_a) else { assert(false); return () }
+	assert(link_a.target == cli_b)
+	assert(link_a.peers.len() == 1u64 && link_a.peers[0] == cli_b)
+
+	// When A leaves interest, B's reference updates to ENTITY_INVALID instead of keeping a stale handle.
+	let d2 = net.build_interest_delta_bin(srv, 1u32, 2u64, 1u64, owners, mut srv_map, [srv_b], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d2, mut cli_map) == 1u64)
+	assert(baseline.ack(2u64))
+	let .Some(link_b2) = cli.links.get_cloned(cli_b) else { assert(false); return () }
+	assert(link_b2.target == ecs.ENTITY_INVALID)
+
+	// Untrusted packet smuggling raw local {"$index":0,"$gen":1} cannot bind to cli_local.
+	let forged_json = std.json.encode(net.RefLink { target: cli_local, label: 88u32, peers: [] })
+	let forged = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 3u64,
+		baseline_tick: 2u64,
+		rows: [net.BinRowDelta { table_idx: 0u64, net_id: nid_b, row_bytes: std.bytes.of_str(forged_json) }],
+		removed_rows: [],
+		despawned: [],
+	}
+	assert(net.apply_interest_delta_bin(mut cli, forged, mut cli_map) == 1u64)
+	let .Some(link_b3) = cli.links.get_cloned(cli_b) else { assert(false); return () }
+	assert(link_b3.target == ecs.ENTITY_INVALID)
+}
+
+@derive(ecs.World)
+priv struct net.LateRowRefWorld {
+	pub entities: ecs.Entities
+	@ecs.World(policy: "replicate=interest")
+	pub links: ecs.Sparse<net.RefLink>
+	@ecs.World(policy: "replicate=interest")
+	pub pos: net.InterestPos.Columns
+	@ecs.World(policy: "replicate=owner")
+	pub secrets: net.OwnerSecret.Columns
+}
+
+test "regression R5-S6-2 entity references converge when rowless target gains a row, loses a row, transfers ownership, or despawns" {
+	let srv = net.LateRowRefWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Sparse.new<net.RefLink>(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let cli = net.LateRowRefWorld {
+		entities: ecs.Entities.new(),
+		links: ecs.Sparse.new<net.RefLink>(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let srv_a = srv.entities.spawn()
+	let srv_b = srv.entities.spawn()
+	let srv_c = srv.entities.spawn()
+	let srv_d = srv.entities.spawn()
+
+	// A references B (rowless), C (stays rowless), and D (owner-only owned by another client).
+	srv.links.insert(srv_a, net.RefLink { target: srv_b, label: 1u32, peers: [srv_c, srv_d] }, 1u64)
+	srv.secrets.insert(srv_d, net.OwnerSecret { gold: 55u32 }, 1u64)
+
+	let owners = net.OwnerMap.new()
+	owners.set_owner(srv_d, 2u64)
+	let srv_map = net.NetEntityMap.new()
+	let cli_map = net.NetEntityMap.new()
+	let baseline = net.ClientBaseline.new()
+
+	// Tick 1: B, C, and D have no replicated rows visible to client 1.
+	let d1 = net.build_interest_delta_bin(srv, 1u32, 1u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d1.rows.len() == 1u64)
+	assert(net.apply_interest_delta_bin(mut cli, d1, mut cli_map) == 1u64)
+	assert(baseline.ack(1u64))
+	let .Some(nid_a) = srv_map.net_of(srv_a) else { assert(false); return () }
+	let .Some(cli_a) = cli_map.local_of(nid_a) else { assert(false); return () }
+	assert(cli.entities.live_count == 1u64)
+	let .Some(la1) = cli.links.get_cloned(cli_a) else { assert(false); return () }
+	assert(la1.target == ecs.ENTITY_INVALID && la1.peers.len() == 2u64)
+	assert(la1.peers[0] == ecs.ENTITY_INVALID && la1.peers[1] == ecs.ENTITY_INVALID)
+
+	// Tick 2: B gains its first replicated row (pos). A's row must re-hash and resend so A.target converges to cli_b.
+	srv.pos.insert(srv_b, net.InterestPos { x: 12.0f32, y: 34.0f32 }, 2u64)
+	let d2 = net.build_interest_delta_bin(srv, 1u32, 2u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d2.rows.len() == 2u64)
+	assert(net.apply_interest_delta_bin(mut cli, d2, mut cli_map) == 2u64)
+	assert(baseline.ack(2u64))
+
+	// Steady ticks 3..5: no redundant resends; A.target points to cli_b and C stays invalid/unspawned.
+	for t in 3u64..6u64 {
+		let dt = net.build_interest_delta_bin(srv, 1u32, t, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+		assert(dt.rows.is_empty() && dt.removed_rows.is_empty() && dt.despawned.is_empty())
+		assert(net.apply_interest_delta_bin(mut cli, dt, mut cli_map) == 0u64)
+		assert(baseline.ack(t))
+	}
+	let .Some(nid_b) = srv_map.net_of(srv_b) else { assert(false); return () }
+	let .Some(cli_b) = cli_map.local_of(nid_b) else { assert(false); return () }
+	assert(cli.pos.get(cli_b) == .Some(net.InterestPos { x: 12.0f32, y: 34.0f32 }))
+	let .Some(la5) = cli.links.get_cloned(cli_a) else { assert(false); return () }
+	assert(la5.target == cli_b && la5.peers[0] == ecs.ENTITY_INVALID && la5.peers[1] == ecs.ENTITY_INVALID)
+
+	// Tick 6: transfer ownership of D to client 1 -> D materializes and A.peers[1] converges to cli_d.
+	owners.set_owner(srv_d, 1u64)
+	let d6 = net.build_interest_delta_bin(srv, 1u32, 6u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d6.rows.len() == 2u64)
+	assert(net.apply_interest_delta_bin(mut cli, d6, mut cli_map) == 2u64)
+	assert(baseline.ack(6u64))
+	let .Some(nid_d) = srv_map.net_of(srv_d) else { assert(false); return () }
+	let .Some(cli_d) = cli_map.local_of(nid_d) else { assert(false); return () }
+	assert(cli.secrets.get(cli_d) == .Some(net.OwnerSecret { gold: 55u32 }))
+	let .Some(la6) = cli.links.get_cloned(cli_a) else { assert(false); return () }
+	assert(la6.target == cli_b && la6.peers[1] == cli_d)
+
+	// Tick 7: remove B's only replicated row while B stays alive and relevant -> B despawns on client and A.target clears.
+	assert(srv.pos.remove(srv_b, 7u64))
+	let d7 = net.build_interest_delta_bin(srv, 1u32, 7u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d7.despawned.len() == 1u64 && d7.despawned[0] == nid_b.id)
+	assert(net.apply_interest_delta_bin(mut cli, d7, mut cli_map) == 1u64)
+	assert(cli_map.local_of(nid_b).is_none())
+	assert((cli.links.get_cloned(cli_a) ?? net.RefLink { target: ecs.ENTITY_INVALID }).target == ecs.ENTITY_INVALID)
+
+	// Tick 8 (with tick 7 unacked!): B regains its pos row -> resends both B and A so A.target points to new cli_b2.
+	srv.pos.insert(srv_b, net.InterestPos { x: 12.0f32, y: 34.0f32 }, 8u64)
+	let d8 = net.build_interest_delta_bin(srv, 1u32, 8u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(net.apply_interest_delta_bin(mut cli, d8, mut cli_map) == 2u64)
+	assert(baseline.ack(8u64))
+	let .Some(cli_b2) = cli_map.local_of(nid_b) else { assert(false); return () }
+	assert((cli.links.get_cloned(cli_a) ?? net.RefLink { target: ecs.ENTITY_INVALID }).target == cli_b2)
+
+	// Tick 9: despawn both B (with row) and C (rowless) on server -> B despawns cleanly, A.target becomes invalid.
+	assert(srv.entities.despawn(srv_b))
+	assert(srv.entities.despawn(srv_c))
+	let d9 = net.build_interest_delta_bin(srv, 1u32, 9u64, 1u64, owners, mut srv_map, [srv_a, srv_b, srv_c, srv_d], mut baseline)
+	assert(d9.despawned.len() == 1u64 && d9.despawned[0] == nid_b.id)
+	assert(net.apply_interest_delta_bin(mut cli, d9, mut cli_map) == 1u64)
+	assert(baseline.ack(9u64))
+	assert(cli_map.local_of(nid_b).is_none())
+	assert((cli.links.get_cloned(cli_a) ?? net.RefLink { target: ecs.ENTITY_INVALID }).target == ecs.ENTITY_INVALID)
+}
+
+test "regression S6A-1 S6A-2 S6A-3 S6A-6 S6A-8 S6A-14 S6A-16 net consensus fixes" {
+	// S6A-1: packet with internal epoch u64::MAX at delta.tick = 1 must not lock out delta.tick = 2.
+	let cli1 = net.RelRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		parents: ecs.Relation.new<ecs.ChildOf>(),
+	}
+	let e_a = cli1.entities.spawn()
+	let e_b = cli1.entities.spawn()
+	let poison_pos = ecs.packed_table_encode(
+		std.u64.MAX,
+		[e_a],
+		[ecs.pack_value(net.InterestPos { x: 1.0f32, y: 2.0f32 })],
+	)
+	let poison_rel = ecs.pack_value(ecs.RelationSnapshot {
+		epoch: std.u64.MAX,
+		pairs: [ecs.RelationPair { subject: e_a, object: e_b }],
+	})
+	let wd_poison = net.WorldDelta {
+		zone_id: 1u32,
+		tick: 1u64,
+		tables: [
+			net.TableDelta { table_idx: 0u64, epoch: std.u64.MAX, packed_bytes: poison_pos },
+			net.TableDelta { table_idx: 1u64, epoch: std.u64.MAX, packed_bytes: poison_rel },
+		],
+	}
+	assert(net.apply_world_delta(mut cli1, wd_poison))
+	let .Some(ti0) = ecs.Reflect.table_info(cli1, 0u64) else { assert(false); return () }
+	let .Some(ti1) = ecs.Reflect.table_info(cli1, 1u64) else { assert(false); return () }
+	assert(ti0.epoch == 1u64 && ti1.epoch == 1u64)
+	let next_pos = ecs.packed_table_encode(
+		2u64,
+		[e_a],
+		[ecs.pack_value(net.InterestPos { x: 9.0f32, y: 8.0f32 })],
+	)
+	let wd_next = net.WorldDelta {
+		zone_id: 1u32,
+		tick: 2u64,
+		tables: [net.TableDelta { table_idx: 0u64, epoch: 2u64, packed_bytes: next_pos }],
+	}
+	assert(net.apply_world_delta(mut cli1, wd_next))
+	assert(cli1.pos.get(e_a) == .Some(net.InterestPos { x: 9.0f32, y: 8.0f32 }))
+
+	// S6A-2: ClientBaseline evicted_rows deduplicates by baseline_row_key across >64 unacked ticks.
+	let srv2 = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let e2 = srv2.entities.spawn()
+	srv2.pos.insert(e2, net.InterestPos { x: 1.0f32, y: 2.0f32 }, 1u64)
+	srv2.secrets.insert(e2, net.OwnerSecret { gold: 42u32 }, 1u64)
+	let owners2 = net.OwnerMap.new()
+	owners2.set_owner(e2, 10u64)
+	let smap2 = net.NetEntityMap.new()
+	let base2 = net.ClientBaseline.new()
+	for t in 1u64..101u64 {
+		let _ = net.build_interest_delta_bin(srv2, 1u32, t, 10u64, owners2, mut smap2, [e2], mut base2)
+	}
+	assert(base2.pending_overflowed)
+	assert(base2.evicted_rows.len() == 2u64)
+
+	// S6A-3: build_world_delta skips every ReplicateMode.Owner table (columns as well as resources).
+	let ep3: Vec<u64> = []
+	let wd_bcast = net.build_world_delta(srv2, 1u32, 1u64, mut ep3)
+	assert(wd_bcast.tables.len() == 1u64 && wd_bcast.tables[0].table_idx == 0u64)
+	let ep3_cli: Vec<u64> = []
+	let wd_owner = net.build_world_delta_for_client(srv2, 1u32, 1u64, 10u64, owners2, mut ep3_cli)
+	assert(wd_owner.tables.len() == 2u64)
+
+	// S6A-6: NetEntityMap.bind_remote rejects net_id == 0.
+	let nm6 = net.NetEntityMap.new()
+	let valid_e = ecs.Entity { index: 1u32, gen: 1u32 }
+	assert(!nm6.bind_remote(net.NetId { id: 0u64 }, valid_e))
+	assert(nm6.local_of(net.NetId { id: 0u64 }).is_none())
+	assert(nm6.bind_remote(net.NetId { id: 5u64 }, valid_e))
+
+	// S6A-8: apply_interest_delta_bin preflights all rows before mutating, and skips removals/despawns on invalid rows.
+	let cli8 = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let cmap8 = net.NetEntityMap.new()
+	let init_d = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 1u64,
+		baseline_tick: 0u64,
+		rows: [
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 1u64 }, row_bytes: std.bytes.of_str("{\"x\":1.0,\"y\":2.0}") },
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 2u64 }, row_bytes: std.bytes.of_str("{\"x\":3.0,\"y\":4.0}") },
+		],
+		removed_rows: [],
+		despawned: [],
+	}
+	assert(net.apply_interest_delta_bin(mut cli8, init_d, mut cmap8) == 2u64)
+	let .Some(c8_1) = cmap8.local_of(net.NetId { id: 1u64 }) else { assert(false); return () }
+	let .Some(c8_2) = cmap8.local_of(net.NetId { id: 2u64 }) else { assert(false); return () }
+
+	// Structural error (invalid UTF-8 on row 2) returns 0 with zero mutations, removals, or despawns.
+	let bad_struct = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 2u64,
+		baseline_tick: 1u64,
+		rows: [
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 1u64 }, row_bytes: std.bytes.of_str("{\"x\":99.0,\"y\":99.0}") },
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 3u64 }, row_bytes: [0xFFu8, 0xFEu8] },
+		],
+		removed_rows: [net.RowTombstone { table_idx: 0u64, net_id: net.NetId { id: 1u64 } }],
+		despawned: [2u64],
+	}
+	assert(net.apply_interest_delta_bin(mut cli8, bad_struct, mut cmap8) == 0u64)
+	assert(cli8.pos.get(c8_1) == .Some(net.InterestPos { x: 1.0f32, y: 2.0f32 }))
+	assert(cli8.entities.is_alive(c8_2))
+	assert(cmap8.local_of(net.NetId { id: 3u64 }).is_none())
+
+	// Ill-typed JSON row fails Pass 2 and skips Pass 3 removals/despawns.
+	let bad_typed = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 2u64,
+		baseline_tick: 1u64,
+		rows: [
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 3u64 }, row_bytes: std.bytes.of_str("{\"x\":\"oops\",\"y\":1.0}") },
+		],
+		removed_rows: [net.RowTombstone { table_idx: 0u64, net_id: net.NetId { id: 1u64 } }],
+		despawned: [2u64],
+	}
+	assert(net.apply_interest_delta_bin(mut cli8, bad_typed, mut cmap8) == 0u64)
+	assert(cli8.pos.get(c8_1) == .Some(net.InterestPos { x: 1.0f32, y: 2.0f32 }))
+	assert(cli8.entities.is_alive(c8_2))
+	assert(cmap8.local_of(net.NetId { id: 3u64 }).is_none())
+
+	// S6A-14: parse_replicate_policy exact whole tokens and conflict fail-closed.
+	assert(net.parse_replicate_policy("foo=1; replicate=all, bar=2") == .All)
+	assert(net.parse_replicate_policy("  replicate=owner\treplicate=owner ") == .Owner)
+	assert(net.parse_replicate_policy("replicate=interest") == .Interest)
+	assert(net.parse_replicate_policy("replicate=none") == .None)
+	assert(net.parse_replicate_policy("not_replicate=all") == .None)
+	assert(net.parse_replicate_policy("replicate=all_extra") == .None)
+	assert(net.parse_replicate_policy("replicate=owner; replicate=all") == .None)
+	assert(net.parse_replicate_policy("replicate=all, replicate=none") == .None)
+	assert(net.parse_replicate_policy("replicate=all; replicate=unknown") == .None)
+
+	// S6A-14: ws_build_upgrade_response validates request line, header boundary, and required RFC 6455 headers.
+	let ok_multi_conn = "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(ok_multi_conn).is_some())
+	let bad_method = "POST /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(bad_method).is_none())
+	let bad_http = "GET /ws HTTP/1.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(bad_http).is_none())
+	let missing_upgrade = "GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(missing_upgrade).is_none())
+	let bad_conn = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(bad_conn).is_none())
+	let bad_ver = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n"
+	assert(net.ws_build_upgrade_response(bad_ver).is_none())
+	let body_smuggle = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+	assert(net.ws_build_upgrade_response(body_smuggle).is_none())
+	let no_end = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13"
+	assert(net.ws_build_upgrade_response(no_end).is_none())
+
+	// S6A-16: LagCompensationHistory keeps frames sorted, ignores out-of-order older ticks, and allows in-buffer replacement.
+	let hist = net.LagCompensationHistory.new(3u64)
+	let he = ecs.Entity { index: 9u32, gen: 1u32 }
+	hist.record_tick(10u64, [])
+	hist.record_tick(20u64, [])
+	hist.record_tick(30u64, [])
+	hist.record_tick(15u64, [net.HistoricalHitbox {
+		entity: he,
+		pos: spatial.WorldPos.new(5.0, 0.0, 0.0),
+		bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(5.0, 0.0, 0.0), 1.0, 1.0, 1.0),
+	}])
+	assert(hist.frames.len() == 3u64 && hist.frames[0].tick == 10u64 && hist.frames[1].tick == 20u64 && hist.frames[2].tick == 30u64)
+	hist.record_tick(20u64, [net.HistoricalHitbox {
+		entity: he,
+		pos: spatial.WorldPos.new(2.0, 0.0, 0.0),
+		bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(2.0, 0.0, 0.0), 1.0, 1.0, 1.0),
+	}])
+	assert(hist.frames[1].hitboxes.len() == 1u64 && hist.frames[1].hitboxes[0].entity == he)
+	hist.record_tick(40u64, [])
+	assert(hist.frames.len() == 3u64 && hist.frames[0].tick == 20u64 && hist.frames[1].tick == 30u64 && hist.frames[2].tick == 40u64)
+}
