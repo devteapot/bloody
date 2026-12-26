@@ -11,6 +11,10 @@ const telemetry = {
   frames: 0,
   width: 0,
   height: 0,
+  draws: 0,
+  submits: 0,
+  renderPasses: 0,
+  cmdBytes: 0,
   errors: [],
 };
 window.__bloodyStarter = telemetry;
@@ -28,6 +32,15 @@ try {
       telemetry.frames += 1;
       telemetry.width = activeHost.canvas.width;
       telemetry.height = activeHost.canvas.height;
+      const gpuStats = activeHost.gpu && activeHost.gpu.stats ? activeHost.gpu.stats : null;
+      if (gpuStats) {
+        telemetry.draws = Number(gpuStats.draws || 0);
+        telemetry.submits = Number(gpuStats.submits || 0);
+        telemetry.renderPasses = Number(gpuStats.renderPasses || 0);
+      }
+      if (activeHost.exports && typeof activeHost.exports.cmd_len === "function") {
+        telemetry.cmdBytes += activeHost.exports.cmd_len() >>> 0;
+      }
       if (telemetry.frames === 1 || telemetry.frames % 30 === 0) {
         const tick = activeHost.exports.tick_count ? activeHost.exports.tick_count() >>> 0 : telemetry.frames;
         const pulses = activeHost.exports.pulse_count ? activeHost.exports.pulse_count() >>> 0 : 0;

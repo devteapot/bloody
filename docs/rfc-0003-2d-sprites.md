@@ -21,8 +21,7 @@ This RFC specifies Bloody's 2D sprite runtime (`pkg/sprite`), CPU-only 2D sprite
 - Each 2D texture registered in `render.RenderWorld` or `render.Batch2DCache` carries a `gpu_api.SamplerMode`, defaulting to `gpu_api.SamplerMode.LinearClamp`. `TEX_FONT` defaults to `NearestClamp`.
 - `Batch2DCache.register_texture` and `Batch2DCache.bind_texture_slot` accept `SamplerMode` via `register_texture_with_sampler` and `bind_texture_slot_with_sampler` (with the short forms defaulting to `LinearClamp`), binding through `Gpu.bind_sampler_mode`.
 - `Batch2DCache.register_texture` fixes the unified WebAssembly re-upload bug: it destroys the old slot and owned texture before creating the replacement so `bloody_webgpu.js` never deletes the newly created slot.
-- The legacy 2D WebAssembly pull ABI adds `WASM_OP_SET_TEX_SAMPLER` (opcode `50`, payload `(tex_id: u32, sampler_mode: u32)`), handled in both WebGL2 and WebGPU paths of `bloody_web2d.js` and the legacy 2D path of `bloody_webgpu.js`.
-- WebGL2 sets `TEXTURE_MIN_FILTER`, `TEXTURE_MAG_FILTER`, `TEXTURE_WRAP_S`, and `TEXTURE_WRAP_T` from `SamplerMode` and disables mipmap generation for 2D textures.
+- WebAssembly uses the unified WebGPU pull ABI in `bloody_webgpu.js`. `Gpu.Wasm` encodes `SamplerMode` values (`0` through `4`) as `BG_KIND_SAMPLER` entries in `WASM_OP_CREATE_BIND_GROUP` (opcode `23`), and `bloody_webgpu.js` binds cached `GPUSampler` objects per mode.
 
 ### Shared `render.Camera2D` with `pixel_snap`
 

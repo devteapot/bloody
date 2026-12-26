@@ -6,6 +6,7 @@
 //   - zero console errors
 //   - canvas dimensions > 0
 //   - frame counter advancement
+//   - real WebGPU draw and submission progress (draws > 0 || submits > 0 || cmdBytes > 0)
 // Exits 0 with a clear SKIP message when Playwright is not installed unless `--require` is passed.
 
 import { spawnSync } from "node:child_process";
@@ -171,7 +172,17 @@ function defaultSmokeHtml() {
     import { createBloodyWebHost } from "/pkg/platform_wasm/web/bloody_webhost.js";
     import { BloodyWebAudio } from "/pkg/platform_wasm/web/bloody_webaudio.js";
 
-    const state = { ready: false, frames: 0, width: 0, height: 0, errors: [] };
+    const state = {
+      ready: false,
+      frames: 0,
+      width: 0,
+      height: 0,
+      draws: 0,
+      submits: 0,
+      renderPasses: 0,
+      cmdBytes: 0,
+      errors: [],
+    };
     window.__bloodySmoke = state;
     const canvas = document.getElementById("gpu");
 
@@ -185,6 +196,15 @@ function defaultSmokeHtml() {
           state.frames += 1;
           state.width = activeHost.canvas.width;
           state.height = activeHost.canvas.height;
+          const gpuStats = activeHost.gpu && activeHost.gpu.stats ? activeHost.gpu.stats : null;
+          if (gpuStats) {
+            state.draws = Number(gpuStats.draws || 0);
+            state.submits = Number(gpuStats.submits || 0);
+            state.renderPasses = Number(gpuStats.renderPasses || 0);
+          }
+          if (activeHost.exports && typeof activeHost.exports.cmd_len === "function") {
+            state.cmdBytes += activeHost.exports.cmd_len() >>> 0;
+          }
         },
         onError(err, phase) {
           state.errors.push(phase + ": " + (err?.message || String(err)));
@@ -216,6 +236,12 @@ function startStaticServer({ wasmPath, pagePath }) {
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const pathname = decodeURIComponent(url.pathname);
+
+    if (pathname === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
 
     if (pathname === "/" || pathname === "/index.html") {
       const html = pagePath ? fs.readFileSync(pagePath, "utf8") : defaultSmokeHtml();
@@ -305,11 +331,19 @@ async function runSelfTest() {
     if (rIndex.status !== 200 || !rIndex.headers.get("content-type")?.includes("text/html")) {
       throw new Error(`Unexpected /index.html response: ${rIndex.status}`);
     }
+    const indexBody = await rIndex.text();
+    if (!indexBody.includes("state.draws") || !indexBody.includes("state.submits") || !indexBody.includes("state.cmdBytes")) {
+      throw new Error("Default smoke page is missing GPU draw/submission instrumentation");
+    }
+    const rFavicon = await fetch(`${srv.baseUrl}/favicon.ico`);
+    if (rFavicon.status !== 204) {
+      throw new Error(`Expected 204 No Content for /favicon.ico, got ${rFavicon.status}`);
+    }
     const rHost = await fetch(`${srv.baseUrl}/pkg/platform_wasm/web/bloody_webhost.js`);
     if (rHost.status !== 200 || !rHost.headers.get("content-type")?.includes("javascript")) {
       throw new Error(`Unexpected bloody_webhost.js response: ${rHost.status}`);
     }
-    console.log("verify_browser_webgpu: self-test OK (static server + MIME headers)");
+    console.log("verify_browser_webgpu: self-test OK (static server, /favicon.ico 204, GPU instrumentation, MIME headers)");
   } finally {
     await srv.close();
   }
@@ -396,6 +430,10 @@ async function main() {
       return {
         ready: Boolean(s.ready),
         frames: Number(s.frames || 0),
+        draws: Number(s.draws || 0),
+        submits: Number(s.submits || 0),
+        renderPasses: Number(s.renderPasses || 0),
+        cmdBytes: Number(s.cmdBytes || 0),
         errors: Array.isArray(s.errors) ? s.errors : [],
         canvasWidth: canvas ? canvas.width : 0,
         canvasHeight: canvas ? canvas.height : 0,
@@ -417,6 +455,11 @@ async function main() {
     if (report.frames < minFrames) {
       throw new Error(`Expected at least ${minFrames} rendered frames, got ${report.frames}`);
     }
+    if (!(report.draws > 0 || report.submits > 0 || report.cmdBytes > 0)) {
+      throw new Error(
+        `Expected real WebGPU draw or submission progress, got draws=${report.draws}, submits=${report.submits}, cmdBytes=${report.cmdBytes}`,
+      );
+    }
 
     console.log(
       JSON.stringify(
@@ -426,6 +469,10 @@ async function main() {
           wasmPath,
           canvas: `${report.canvasWidth}x${report.canvasHeight}`,
           frames: report.frames,
+          draws: report.draws,
+          submits: report.submits,
+          renderPasses: report.renderPasses,
+          cmdBytes: report.cmdBytes,
           pageErrors: 0,
           consoleErrors: 0,
         },

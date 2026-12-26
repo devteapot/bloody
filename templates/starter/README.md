@@ -8,7 +8,7 @@ This directory is a standalone Blood workspace that consumes Bloody packages thr
 | :--- | :--- |
 | `workspace.blood` | Pins Blood `0.0.23` and declares `pkg/game_sim`, `pkg/game_native`, and `pkg/game_wasm`. |
 | `pkg/game_sim/` | Pure `caps: []` simulation depending on Bloody `input`, `spatial`, `render`, `gpu_api`, and `audio_api`. It reads unified `input.InputFrame` coordinates in framebuffer pixels with a top-left Y-down origin and latched key or pointer presses. |
-| `pkg/game_native/` | Native desktop executable with Blood FFI allowlists (`bgn_*`, `bpn_*`, `ban_*`), windowed `gpu_native.device_init_windowed` and `platform_native.open_window` startup, and a `headless` verification command. |
+| `pkg/game_native/` | Native desktop executable with Blood FFI allowlists (`bgn_*`, `bpn_*`, `ban_*`), `app_runner.open_session` and `app_runner.run_session_steps` windowed startup, and a `headless` verification command using `app_runner.run_session_headless`. |
 | `pkg/game_wasm/` | `wasm32-unknown-unknown` `cdylib` module using `gpu_api.wasm_state_new()`, `audio_api.wasm_audio_state_new()`, `platform_wasm.poll_input_frame()`, and `platform_wasm.drain_ended_audio_voices()`. It requires zero JavaScript export patches. |
 | `web/` | Minimal HTML page and `main.mjs` module that pass the canvas, `starter.wasm`, and `BloodyWebAudio` to `createBloodyWebHost`. |
 

@@ -127,6 +127,10 @@ async function verifyBuiltWasm(wasmPath, bloodyRoot) {
 
   exp.bloody_wasm_canvas_set(800, 600, 1.0);
   assert.equal(exp.init() >>> 0, 1, "init() must return 1");
+  assert.equal(typeof exp.swapchain_width, "function", "starter.wasm must export swapchain_width");
+  assert.equal(typeof exp.swapchain_height, "function", "starter.wasm must export swapchain_height");
+  assert.equal(exp.swapchain_width() >>> 0, 800, "initial swapchain_width must match 800 (not 1280)");
+  assert.equal(exp.swapchain_height() >>> 0, 600, "initial swapchain_height must match 600 (not 720)");
 
   const startX = exp.player_x_milli() | 0;
   // Trigger a latched HID_SPACE (0x2C = 44 -> u32 half 1, bit 12) press on frame 1
@@ -135,9 +139,11 @@ async function verifyBuiltWasm(wasmPath, bloodyRoot) {
 
   let sawAudioEvents = false;
   let lastCmdLen = 0;
-  for (let i = 1; i <= 15; i++) {
+  for (let i = 1; i <= 10; i++) {
     const tick = exp.step_frame(1.0 / 60.0) >>> 0;
     assert.equal(tick, i, `expected tick ${i}, got ${tick}`);
+    assert.equal(exp.swapchain_width() >>> 0, 800, `frame ${i}: expected swapchain_width 800`);
+    assert.equal(exp.swapchain_height() >>> 0, 600, `frame ${i}: expected swapchain_height 600`);
     lastCmdLen = exp.cmd_len() >>> 0;
     assert.ok(lastCmdLen > 0, `expected non-empty WebGPU command buffer on frame ${i}`);
     if ((exp.audio_event_len() >>> 0) > 0) sawAudioEvents = true;
@@ -146,6 +152,17 @@ async function verifyBuiltWasm(wasmPath, bloodyRoot) {
       exp.bloody_wasm_hid_set_edges_u32(1, 0, 0);
       exp.bloody_wasm_audio_push_ended_voice(1);
     }
+  }
+
+  // Resize canvas to 500x500 and assert Gpu.Wasm swapchain updates immediately.
+  exp.bloody_wasm_canvas_set(500, 500, 1.0);
+  for (let i = 11; i <= 15; i++) {
+    const tick = exp.step_frame(1.0 / 60.0) >>> 0;
+    assert.equal(tick, i, `expected tick ${i}, got ${tick}`);
+    assert.equal(exp.swapchain_width() >>> 0, 500, `frame ${i}: expected resized swapchain_width 500`);
+    assert.equal(exp.swapchain_height() >>> 0, 500, `frame ${i}: expected resized swapchain_height 500`);
+    lastCmdLen = exp.cmd_len() >>> 0;
+    assert.ok(lastCmdLen > 0, `expected non-empty WebGPU command buffer on resized frame ${i}`);
   }
 
   assert.ok(sawAudioEvents, "expected non-empty WebAudio events after latched Space press");
@@ -158,6 +175,8 @@ async function verifyBuiltWasm(wasmPath, bloodyRoot) {
     wasmBytes: bytes.length,
     imports: imports.length,
     requiredExports: REQUIRED_WASM_EXPORTS.length,
+    swapchainInitial: "800x600",
+    swapchainResized: `${exp.swapchain_width() >>> 0}x${exp.swapchain_height() >>> 0}`,
     lastCmdLen,
     pulses: exp.pulse_count() >>> 0,
     endedVoices: exp.ended_voice_count() >>> 0,
