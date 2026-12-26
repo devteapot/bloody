@@ -41,6 +41,67 @@ pub fn agent.remove_component_row<W: ecs.Reflect>(
 	ecs.Reflect.remove_row(mut w, table_idx, entity, tick)
 }
 
+priv fn json_field_raw(raw: str, key: str) -> Option<str> {
+	try {
+		let cur = std.json.Cursor.new(raw)
+		let .Some(val) = cur.get_field(key)? else { return .None }
+		.Some(std.text.from_utf8_slice(val.raw()?)?)
+	} catch {
+		std.json.Bad { .. } | std.Malformed => .None,
+	}
+}
+
+priv fn find_unknown_field_in(input: std.json.Cursor, saved: std.json.Cursor, prefix: str) -> Option<str> fails { std.json.Bad } {
+	let kind = input.kind()?
+	if kind == std.json.Kind.Object {
+		let fields = input
+		let saved_is_obj = saved.kind()? == std.json.Kind.Object
+		while fields.next_field()? is .Some(f) {
+			let key = f.key_str()?
+			let path = if prefix.is_empty() { key.clone() } else { "${prefix}.${key}" }
+			if !saved_is_obj {
+				return .Some(path)
+			}
+			if saved.get_field(key)? is .Some(kept) {
+				if find_unknown_field_in(f.value, kept, path)? is .Some(bad) {
+					return .Some(bad)
+				}
+			} else {
+				return .Some(path)
+			}
+		}
+	} else if kind == std.json.Kind.Array {
+		if saved.kind()? != std.json.Kind.Array {
+			return .None
+		}
+		let in_items = input
+		let saved_items = saved
+		let i: u64 = 0u64
+		while in_items.next_elem()? is .Some(in_item) {
+			let .Some(saved_item) = saved_items.next_elem()? else { break }
+			let path = if prefix.is_empty() { "[${i}]" } else { "${prefix}[${i}]" }
+			if find_unknown_field_in(in_item, saved_item, path)? is .Some(bad) {
+				return .Some(bad)
+			}
+			i += 1u64
+		}
+	}
+	.None
+}
+
+priv fn find_unknown_field(input_json: str, saved_json: str) -> Option<str> {
+	try {
+		find_unknown_field_in(std.json.Cursor.new(input_json), std.json.Cursor.new(saved_json), "")?
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+priv fn get_row_value_json<W: ecs.Reflect>(w: W, table_idx: u64, entity: ecs.Entity, is_resource: bool) -> Option<str> {
+	let .Some(raw) = ecs.Reflect.get_json(w, table_idx, entity) else { return .None }
+	if is_resource { json_field_raw(raw, "value") } else { .Some(raw) }
+}
+
 /// Applies one change to `w`. A change that is refused leaves `w` as it was.
 pub fn agent.apply_transaction<W: ecs.Reflect>(mut w: W, tx: agent.Transaction, tick: u64) -> agent.TxResult {
 	match tx {
@@ -50,13 +111,39 @@ pub fn agent.apply_transaction<W: ecs.Reflect>(mut w: W, tx: agent.Transaction, 
 			agent.TxResult { ok: ok, message: if ok { "despawned" } else { "not_found" } }
 		}
 		agent.Transaction.SetComponent { table_idx, entity, json } => {
+			let is_resource = false
+			let is_relation = false
 			if ecs.Reflect.table_info(w, table_idx) is .Some(info) {
-				if info.storage != "resource" && !ecs.Reflect.is_entity_alive(w, entity) {
+				is_resource = info.storage == "resource"
+				is_relation = info.storage == "relation"
+				if !is_resource && !ecs.Reflect.is_entity_alive(w, entity) {
 					return agent.TxResult { ok: false, message: "dead_entity" }
 				}
 			}
-			let ok = ecs.Reflect.set_json(mut w, table_idx, entity, json, tick)
-			agent.TxResult { ok: ok, message: if ok { "updated" } else { "invalid_table_or_json" } }
+			let prev: Option<str> = if is_relation {
+				.None
+			} else {
+				get_row_value_json(w, table_idx, entity, is_resource)
+			}
+			if !ecs.Reflect.set_json(mut w, table_idx, entity, json, tick) {
+				return agent.TxResult { ok: false, message: "invalid_table_or_json" }
+			}
+			if !is_relation {
+				if get_row_value_json(w, table_idx, entity, is_resource) is .Some(saved_json) {
+					if find_unknown_field(json, saved_json) is .Some(bad_field) {
+						match prev {
+							.Some(prev_json) => {
+								let _ = ecs.Reflect.set_json(mut w, table_idx, entity, prev_json, tick)
+							}
+							.None => {
+								let _ = agent.remove_component_row(mut w, table_idx, entity, tick)
+							}
+						}
+						return agent.TxResult { ok: false, message: "unknown_field:${bad_field}" }
+					}
+				}
+			}
+			agent.TxResult { ok: true, message: "updated" }
 		}
 		agent.Transaction.SetComponentByName { table_name, entity, json } => {
 			let .Some(table_idx) = ecs.find_table_by_name(w, table_name) else {
@@ -645,7 +732,24 @@ pub fn agent.changes_world(method: str) -> bool {
 	match method {
 		"world.spawn" | "world.despawn" | "world.set" | "world.set_by_name" => true,
 		"studio.remove_component" | "studio.apply_transform" | "studio.pause" | "studio.resume" => true,
-		_ => method.starts_with("sim."),
+		"sim.step" | "sim.input" => true,
+		_ => false,
+	}
+}
+
+priv fn tx_dispatch_out(id: u64, res: agent.TxResult) -> agent.RpcDispatchOut {
+	if res.ok {
+		agent.RpcDispatchOut {
+			response_json: agent.ok_response(id, std.json.encode(res)),
+			control: .None,
+			is_write: true,
+		}
+	} else {
+		agent.RpcDispatchOut {
+			response_json: agent.error_response(id, res.message, ""),
+			control: .None,
+			is_write: false,
+		}
 	}
 }
 
@@ -688,14 +792,14 @@ pub fn agent.dispatch_request<W: ecs.Reflect>(
 	}
 	if req.method == "world.spawn" {
 		let res = agent.apply_transaction(mut w, agent.Transaction.Spawn, tick)
-		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
+		return tx_dispatch_out(req.id, res)
 	}
 	if req.method == "world.despawn" {
 		let p = try { std.json.decode<agent.EntityParam>(req.params_json)? } catch {
 			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
 		let res = agent.apply_transaction(mut w, agent.Transaction.Despawn { entity: p.entity }, tick)
-		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
+		return tx_dispatch_out(req.id, res)
 	}
 	if req.method == "world.get" {
 		let p = try { std.json.decode<agent.GetParams>(req.params_json)? } catch {
@@ -715,7 +819,7 @@ pub fn agent.dispatch_request<W: ecs.Reflect>(
 			agent.Transaction.SetComponent { table_idx: p.table_idx, entity: p.entity, json: p.json },
 			tick,
 		)
-		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
+		return tx_dispatch_out(req.id, res)
 	}
 	if req.method == "world.get_by_name" {
 		let p = try { std.json.decode<agent.GetByNameParams>(req.params_json)? } catch {
@@ -738,7 +842,7 @@ pub fn agent.dispatch_request<W: ecs.Reflect>(
 			agent.Transaction.SetComponentByName { table_name: p.table_name, entity: p.entity, json: p.json },
 			tick,
 		)
-		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
+		return tx_dispatch_out(req.id, res)
 	}
 	if req.method == "sim.step" {
 		let p = try { std.json.decode<agent.StepParams>(req.params_json)? } catch {
@@ -774,14 +878,14 @@ pub fn agent.dispatch_request<W: ecs.Reflect>(
 			agent.Transaction.RemoveComponentByName { table_name: p.table_name, entity: p.entity },
 			tick,
 		)
-		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
+		return tx_dispatch_out(req.id, res)
 	}
 	if req.method == "studio.apply_transform" {
 		let p = try { std.json.decode<agent.ApplyTransformParams>(req.params_json)? } catch {
 			std.json.Bad { .. } => return agent.RpcDispatchOut { response_json: agent.error_response(req.id, "bad_params", ""), control: .None },
 		}
 		let res = agent.apply_transform_delta(mut w, p, tick)
-		return agent.RpcDispatchOut { response_json: agent.ok_response(req.id, std.json.encode(res)), control: .None, is_write: res.ok }
+		return tx_dispatch_out(req.id, res)
 	}
 	if req.method == "studio.pick_entity" {
 		let p = try { std.json.decode<agent.PickEntityParams>(req.params_json)? } catch {
@@ -1196,4 +1300,103 @@ test "moved_row rejects unknown modes, does not fall through from quaternion rot
 	assert(agent.moved_row("{\"px\":1.0,\"py\":1.0e308,\"x\":0.0,\"y\":0.0}", "translate", 1.0, 1.0e308, 0.0).is_none())
 	assert(agent.moved_row("{\"px\":1.0e308,\"x\":5.0}", "translate", 1.0e308, 0.0, 0.0).is_none())
 	assert(agent.moved_row("{\"sx\":1.0,\"sy\":1.0e308,\"scale\":1.0}", "scale", 0.5, 1.0e308, 0.0).is_none())
+}
+
+@derive(ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct ArmorStats {
+	pub hp: i32
+	pub armor: i32 = 0i32
+	pub extra: Option<AgentTag> = .None
+	pub bag: Vec<AgentTag> = []
+}
+
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct WriteConfig {
+	pub speed: i32
+	pub gravity: i32 = 9i32
+}
+
+@derive(ecs.World)
+priv struct StrictWriteWorld {
+	pub entities: ecs.Entities
+	pub stats: ecs.Sparse<ArmorStats>
+	pub child_of: ecs.Relation<ecs.ChildOf>
+	pub config: ecs.Resource<WriteConfig>
+}
+
+test "live writes reject unknown JSON fields, restore prior state, return RPC errors, and guard changes_world" {
+	let w = StrictWriteWorld {
+		entities: ecs.Entities.new(),
+		stats: ecs.Sparse.new<ArmorStats>(),
+		child_of: ecs.Relation.new<ecs.ChildOf>(),
+		config: ecs.Resource.new(WriteConfig { speed: 5i32, gravity: 9i32 }, 0u64),
+	}
+	let e = ecs.Reflect.spawn_entity(mut w)
+	let parent = ecs.Reflect.spawn_entity(mut w)
+	let initial = ArmorStats { hp: 10i32, armor: 9i32, extra: .Some(AgentTag { hp: 3i32 }), bag: [AgentTag { hp: 1i32 }] }
+	w.stats.insert(e, initial.clone(), 1u64)
+
+	// Top-level unknown field on existing row returns unknown_field and restores prior value.
+	let bad_top = std.json.encode(agent.SetByNameParams { table_name: "stats", entity: e, json: "{\"hp\":2,\"armr\":7}" })
+	let out_top = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 1u64, method: "world.set_by_name", params_json: bad_top }), 2u64)
+	let resp_top = std.json.decode<agent.RpcResponse>(out_top.response_json)?
+	assert(!out_top.is_write && !resp_top.ok && resp_top.error == "unknown_field:armr")
+	assert(w.stats.get_cloned(e) == .Some(initial.clone()))
+
+	// Unknown field on a component the entity lacked removes the newly inserted row.
+	let bad_new = std.json.encode(agent.SetByNameParams { table_name: "stats", entity: parent, json: "{\"hp\":2,\"armr\":7}" })
+	let out_new = agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 2u64, method: "world.set_by_name", params_json: bad_new }), 3u64)
+	let resp_new = std.json.decode<agent.RpcResponse>(out_new.response_json)?
+	assert(!out_new.is_write && !resp_new.ok && resp_new.error == "unknown_field:armr")
+	assert(w.stats.get_cloned(parent).is_none() && w.stats.len() == 1u64)
+
+	// Nested object and array element unknown fields are rejected and leave prior row intact.
+	let bad_nested = std.json.encode(agent.SetByNameParams { table_name: "stats", entity: e, json: "{\"hp\":2,\"extra\":{\"hp\":5,\"typo\":1}}" })
+	let resp_nested = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 3u64, method: "world.set_by_name", params_json: bad_nested }), 4u64).response_json)?
+	assert(!resp_nested.ok && resp_nested.error == "unknown_field:extra.typo")
+	assert(w.stats.get_cloned(e) == .Some(initial.clone()))
+
+	let bad_arr = std.json.encode(agent.SetByNameParams { table_name: "stats", entity: e, json: "{\"hp\":2,\"bag\":[{\"hp\":1},{\"hp\":2,\"oops\":4}]}" })
+	let resp_arr = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 4u64, method: "world.set_by_name", params_json: bad_arr }), 5u64).response_json)?
+	assert(!resp_arr.ok && resp_arr.error == "unknown_field:bag[1].oops")
+	assert(w.stats.get_cloned(e) == .Some(initial.clone()))
+
+	// Valid writes with omitted defaulted fields, null optionals, resources, and relations succeed.
+	let ok_partial = std.json.encode(agent.SetByNameParams { table_name: "stats", entity: e, json: "{\"hp\":4,\"extra\":null}" })
+	let resp_ok = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 5u64, method: "world.set_by_name", params_json: ok_partial }), 6u64).response_json)?
+	assert(resp_ok.ok && w.stats.get_cloned(e) == .Some(ArmorStats { hp: 4i32, armor: 0i32, extra: .None, bag: [] }))
+
+	let bad_res = std.json.encode(agent.SetByNameParams { table_name: "config", entity: ecs.ENTITY_INVALID, json: "{\"speed\":8,\"gravty\":3}" })
+	let resp_bad_res = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 6u64, method: "world.set_by_name", params_json: bad_res }), 7u64).response_json)?
+	assert(!resp_bad_res.ok && resp_bad_res.error == "unknown_field:gravty")
+	assert(w.config.value == WriteConfig { speed: 5i32, gravity: 9i32 })
+
+	let ok_res = std.json.encode(agent.SetByNameParams { table_name: "config", entity: ecs.ENTITY_INVALID, json: "{\"speed\":12}" })
+	assert(std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 7u64, method: "world.set_by_name", params_json: ok_res }), 8u64).response_json)?.ok)
+	assert(w.config.value == WriteConfig { speed: 12i32, gravity: 9i32 })
+
+	let rel_single = std.json.encode(agent.SetByNameParams { table_name: "child_of", entity: e, json: std.json.encode(parent) })
+	assert(std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 8u64, method: "world.set_by_name", params_json: rel_single }), 9u64).response_json)?.ok)
+	let rel_empty = std.json.encode(agent.SetByNameParams { table_name: "child_of", entity: e, json: "[]" })
+	assert(std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 9u64, method: "world.set_by_name", params_json: rel_empty }), 10u64).response_json)?.ok)
+
+	// Refused world.set, world.despawn, studio.remove_component, and studio.apply_transform return ok=false with refusal reason.
+	let ghost = ecs.Entity { index: 99u32, gen: 1u32 }
+	let bad_set = std.json.encode(agent.SetParams { table_idx: 0u64, entity: e, json: "{\"hp\":\"bad\"}" })
+	let r_set = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 10u64, method: "world.set", params_json: bad_set }), 11u64).response_json)?
+	assert(!r_set.ok && r_set.error == "invalid_table_or_json")
+
+	let r_despawn = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 11u64, method: "world.despawn", params_json: std.json.encode(agent.EntityParam { entity: ghost }) }), 12u64).response_json)?
+	assert(!r_despawn.ok && r_despawn.error == "not_found")
+
+	let r_rm = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 12u64, method: "studio.remove_component", params_json: std.json.encode(agent.RemoveComponentParams { table_name: "stats", entity: parent }) }), 13u64).response_json)?
+	assert(!r_rm.ok && r_rm.error == "not_found")
+
+	let r_xform = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(mut w, std.json.encode(agent.RpcRequest { id: 13u64, method: "studio.apply_transform", params_json: std.json.encode(agent.ApplyTransformParams { entity: e, mode: "translate", dx: 1.0 }) }), 14u64).response_json)?
+	assert(!r_xform.ok && r_xform.error == "no_transform_component")
+
+	// changes_world accepts only sim.step and sim.input under sim.*.
+	assert(agent.changes_world("sim.step"))
+	assert(agent.changes_world("sim.input"))
+	assert(!agent.changes_world("sim.bogus"))
 }
