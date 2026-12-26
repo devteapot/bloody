@@ -1274,3 +1274,145 @@ test "regression S7-3,4,6,11,12: consolidated validate_document limits, non-fini
 	for iss in bm_sc.issues { if iss.name == "non_finite_bounds" && !iss.passed { saw_bnd_err = true } }
 	assert(saw_bnd_err && !bm_sc.has_bounds)
 }
+
+test "regression R2-S7-1,2: face-count mesh estimates, prototype budgets, modifier/slice caps, and vertex_budget issues" {
+	// 1) estimate_geom_verts accounts for faces.len() on mesh geometry (few vertices, many faces).
+	let tri_pos: Vec<spatial.Vec3> = [
+		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32),
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+	]
+	let many_faces: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(2500u64)
+	for _ in 0u64..2500u64 {
+		many_faces.push([0u32, 1u32, 2u32])
+	}
+	let face_heavy_doc = modeler.ModelDocument {
+		nodes: [modeler.NodeSpec {
+			id: "heavy_mesh",
+			geometry: modeler.GeometrySpec { kind: "mesh", positions: tri_pos.clone(), faces: many_faces.clone() },
+			modifiers: [modeler.ModifierSpec { kind: "array_linear", count: 256u32, offset: spatial.Vec3.new(0.1f32, 0.0f32, 0.0f32) }],
+		}],
+	}
+	let (fh_errs, _) = modeler.validate_document(face_heavy_doc)
+	let saw_node_budget = false
+	for e in fh_errs { if e.contains("per-node budget") { saw_node_budget = true } }
+	assert(saw_node_budget)
+
+	// 2) Over-budget prototype fails before build_geometry (so degenerate geometry does not also run build_geometry).
+	let over_proto_doc = modeler.ModelDocument {
+		prototypes: [modeler.PrototypeSpec {
+			id: "huge_proto",
+			geometry: modeler.GeometrySpec { kind: "cylinder", radius: 0.0f32, radius_top: 0.0f32, length: 0.0f32, segs: 256u32 },
+			modifiers: [
+				modeler.ModifierSpec { kind: "array_linear", count: 256u32, offset: spatial.Vec3.new(0.1f32, 0.0f32, 0.0f32) },
+				modeler.ModifierSpec { kind: "subdiv", levels: 2u32 },
+			],
+		}],
+	}
+	let (op_errs, _) = modeler.validate_document(over_proto_doc)
+	let saw_proto_budget = false
+	let saw_empty_mesh = false
+	for e in op_errs {
+		if e.contains("per-prototype budget") { saw_proto_budget = true }
+		if e.contains("produced an empty mesh") { saw_empty_mesh = true }
+	}
+	assert(saw_proto_budget && !saw_empty_mesh)
+
+	// 3) Prototype total budget catches unreferenced prototypes exceeding max_total_verts without double-counting referenced ones.
+	let big_proto_geom = modeler.GeometrySpec { kind: "sphere", radius: 0.5f32, lat_segs: 100u32, lon_segs: 100u32 }
+	let big_proto_mods: Vec<modeler.ModifierSpec> = [modeler.ModifierSpec { kind: "array_linear", count: 40u32, offset: spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32) }]
+	let many_protos_doc = modeler.ModelDocument {
+		prototypes: [
+			modeler.PrototypeSpec { id: "p0", geometry: big_proto_geom.clone(), modifiers: big_proto_mods.clone() },
+			modeler.PrototypeSpec { id: "p1", geometry: big_proto_geom.clone(), modifiers: big_proto_mods.clone() },
+			modeler.PrototypeSpec { id: "p2", geometry: big_proto_geom.clone(), modifiers: big_proto_mods.clone() },
+		],
+	}
+	let (mp_errs, _) = modeler.validate_document(many_protos_doc)
+	let saw_proto_total = false
+	for e in mp_errs { if e.contains("total prototype vertex count") { saw_proto_total = true } }
+	assert(saw_proto_total)
+
+	let shared_proto_doc = modeler.ModelDocument {
+		prototypes: [modeler.PrototypeSpec { id: "p0", geometry: big_proto_geom, modifiers: big_proto_mods }],
+		nodes: [
+			modeler.NodeSpec { id: "n0", prototype: "p0" },
+			modeler.NodeSpec { id: "n1", prototype: "p0", pos: spatial.Vec3.new(5.0f32, 0.0f32, 0.0f32) },
+		],
+	}
+	assert(!has_val_errs(shared_proto_doc))
+
+	// 4) apply_catmull_clark stops when face growth exceeds MAX_MODIFIER_VERTS even with few positions.
+	let cc_mesh = modeler.EditableMesh.new()
+	let _ = cc_mesh.add_vertex(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+	let _ = cc_mesh.add_vertex(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+	let _ = cc_mesh.add_vertex(spatial.Vec3.new(1.0f32, 1.0f32, 0.0f32))
+	let _ = cc_mesh.add_vertex(spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32))
+	for _ in 0u64..130_000u64 {
+		cc_mesh.add_face([0u32, 1u32, 2u32, 3u32], true, 0u32)
+	}
+	let cc_out = modeler.apply_catmull_clark(cc_mesh, 1u32)
+	assert(cc_out.faces.len() == 130_000u64)
+
+	// 5) apply_modifiers stops once faces exceed MAX_MODIFIER_VERTS, and ensure_axial_slices breaks before exceeding budget.
+	let mod_mesh = modeler.EditableMesh.new()
+	let _ = mod_mesh.add_vertex(spatial.Vec3.new(0.5f32, 0.0f32, 0.0f32))
+	let _ = mod_mesh.add_vertex(spatial.Vec3.new(1.5f32, 0.0f32, 0.0f32))
+	let _ = mod_mesh.add_vertex(spatial.Vec3.new(0.5f32, 1.0f32, 0.0f32))
+	for _ in 0u64..260_000u64 {
+		mod_mesh.add_face([0u32, 1u32, 2u32], true, 0u32)
+	}
+	let (mod_out, _) = modeler.apply_modifiers(
+		mod_mesh,
+		[
+			modeler.ModifierSpec { kind: "mirror", axis: "x", weld: false },
+			modeler.ModifierSpec { kind: "mirror", axis: "z", weld: false },
+		],
+		1.0f32,
+		45.0f32,
+	)
+	assert(mod_out.faces.len() == 520_000u64)
+
+	let bend_out = modeler.apply_bend(mod_out, "y", "x", 3600.0f32)
+	assert(bend_out.faces.len() == 520_000u64)
+
+	// 6) evaluate_document emits vertex_budget error issues for both prototype (positions) and node (faces) exceeding MAX_MODIFIER_VERTS.
+	let over_pos: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(500_001u64)
+	for _ in 0u64..500_001u64 {
+		over_pos.push(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32))
+	}
+	over_pos[1u64] = spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	over_pos[2u64] = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	let over_faces: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(260_000u64)
+	for _ in 0u64..260_000u64 {
+		over_faces.push([0u32, 1u32, 2u32])
+	}
+	let eval_pos: Vec<spatial.Vec3> = [
+		spatial.Vec3.new(0.5f32, 0.0f32, 0.0f32),
+		spatial.Vec3.new(1.5f32, 0.0f32, 0.0f32),
+		spatial.Vec3.new(0.5f32, 1.0f32, 0.0f32),
+	]
+	let eval_budget_doc = modeler.ModelDocument {
+		prototypes: [modeler.PrototypeSpec {
+			id: "over_proto",
+			smooth: false,
+			geometry: modeler.GeometrySpec { kind: "mesh", smooth: false, positions: over_pos, faces: [[0u32, 1u32, 2u32]] },
+		}],
+		nodes: [modeler.NodeSpec {
+			id: "over_node",
+			smooth: false,
+			geometry: modeler.GeometrySpec { kind: "mesh", smooth: false, positions: eval_pos, faces: over_faces },
+			modifiers: [modeler.ModifierSpec { kind: "mirror", axis: "x", weld: false }],
+		}],
+	}
+	let eb_sc = modeler.evaluate_document(eval_budget_doc)
+	let saw_proto_vb = false
+	let saw_node_vb = false
+	for iss in eb_sc.issues {
+		if iss.name == "vertex_budget" && iss.severity == "error" && !iss.passed {
+			if iss.detail.contains("over_proto") { saw_proto_vb = true }
+			if iss.detail.contains("over_node") { saw_node_vb = true }
+		}
+	}
+	assert(saw_proto_vb && saw_node_vb)
+}

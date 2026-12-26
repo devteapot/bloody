@@ -687,6 +687,9 @@ def periodic_spring_chain(
     n_frames_i = int(n_frames)
     if n_frames_i <= 0:
         raise ValueError(f"n_frames must be a positive int, got {n_frames}")
+    dt_f = float(dt)
+    if not math.isfinite(dt_f) or dt_f <= 0.0:
+        raise ValueError(f"dt must be finite and > 0, got {dt}")
     tol_f = float(tol)
     if not math.isfinite(tol_f) or tol_f < 0.0:
         raise ValueError(f"tol must be finite and >= 0, got {tol}")
@@ -725,7 +728,7 @@ def periodic_spring_chain(
         pos.append((nx, ny))
         vel.append((0.0, 0.0))
 
-    h = float(dt) / float(substeps_i)
+    h = dt_f / float(substeps_i)
 
     def _run_period(record: bool) -> tuple[list[list[tuple[float, float]]], list[list[tuple[float, float]]]]:
         rec_pos: list[list[tuple[float, float]]] = []
@@ -838,9 +841,21 @@ def damped_spring_chain(
     max_bend_rad, floor_y_f = _validate_spring_clamps(max_bend_deg, floor_y)
     if isinstance(dt, (str, bytes)):
         raise TypeError("dt must be a float or a sequence of floats, not str or bytes")
+    if isinstance(wind, (str, bytes)):
+        raise TypeError("wind must be a vector, sequence of vectors, or callable, not str or bytes")
     dt_is_seq = isinstance(dt, Sequence)
-    if dt_is_seq and len(dt) == 0:
-        raise ValueError("dt sequence must not be empty")
+    dt_seq: list[float] = []
+    dt_scalar = 0.0
+    if dt_is_seq:
+        if len(dt) == 0:
+            raise ValueError("dt sequence must not be empty")
+        dt_seq = [float(d) for d in dt]
+        if any(not math.isfinite(d) or d <= 0.0 for d in dt_seq):
+            raise ValueError("dt sequence values must be finite and > 0")
+    else:
+        dt_scalar = float(dt)
+        if not math.isfinite(dt_scalar) or dt_scalar <= 0.0:
+            raise ValueError(f"dt must be finite and > 0, got {dt}")
     if wind is not None and not callable(wind) and len(wind) == 0:
         raise ValueError("wind sequence must not be empty")
     n_frames = len(anchors)
@@ -901,7 +916,7 @@ def damped_spring_chain(
     recorded_vel: list[list[tuple[float, float]]] = [list(vel)] if return_vel else []
 
     for fi in range(1, n_frames):
-        frame_dt = float(dt[min(fi - 1, len(dt) - 1)]) if dt_is_seq else float(dt)
+        frame_dt = dt_seq[min(fi - 1, len(dt_seq) - 1)] if dt_is_seq else dt_scalar
         h = frame_dt / float(substeps_i)
         prev_ax, prev_ay = float(anchors[fi - 1][0]), float(anchors[fi - 1][1])
         next_ax, next_ay = float(anchors[fi][0]), float(anchors[fi][1])

@@ -415,7 +415,19 @@ class TestSpriteSdkHelpers(unittest.TestCase):
             ("damped_spring_chain str dt", TypeError, lambda: bs.damped_spring_chain(anchors, [10.0], dt="0.08")),  # type: ignore[arg-type]
             ("damped_spring_chain bytes dt", TypeError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=b"0.08")),  # type: ignore[arg-type]
             ("damped_spring_chain empty dt", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=[])),
+            ("damped_spring_chain zero dt", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=0.0)),
+            ("damped_spring_chain negative dt", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=-0.05)),
+            ("damped_spring_chain nan dt", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=float("nan"))),
+            ("damped_spring_chain inf dt", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=float("inf"))),
+            ("damped_spring_chain non-positive dt seq", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=[0.08, 0.0])),
+            ("damped_spring_chain non-finite dt seq", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=[0.08, float("nan")])),
+            ("damped_spring_chain str wind", TypeError, lambda: bs.damped_spring_chain(anchors, [10.0], wind="10")),  # type: ignore[arg-type]
+            ("damped_spring_chain bytes wind", TypeError, lambda: bs.damped_spring_chain(anchors, [10.0], wind=b"10")),  # type: ignore[arg-type]
             ("damped_spring_chain empty wind", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], wind=[])),
+            ("periodic_spring_chain zero dt", ValueError, lambda: bs.periodic_spring_chain(lambda p: (0.0, 0.0), [10.0], 4, dt=0.0)),
+            ("periodic_spring_chain negative dt", ValueError, lambda: bs.periodic_spring_chain(lambda p: (0.0, 0.0), [10.0], 4, dt=-0.1)),
+            ("periodic_spring_chain nan dt", ValueError, lambda: bs.periodic_spring_chain(lambda p: (0.0, 0.0), [10.0], 4, dt=float("nan"))),
+            ("periodic_spring_chain inf dt", ValueError, lambda: bs.periodic_spring_chain(lambda p: (0.0, 0.0), [10.0], 4, dt=float("inf"))),
             ("ribbon_polygon empty half_widths", ValueError, lambda: bs.ribbon_polygon(anchors, [])),
             ("scalar_spring negative n_frames", ValueError, lambda: bs.scalar_spring([0.0, 1.0], n_frames=-1)),
             ("crescent_arc zero steps", ValueError, lambda: bs.crescent_arc(0.0, 0.0, 20.0, 10.0, 0.0, 90.0, steps=0)),
