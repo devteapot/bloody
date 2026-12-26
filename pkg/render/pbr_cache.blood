@@ -3838,7 +3838,14 @@ priv fn pbr_insert_item(
 	}
 }
 
-priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.CsmCascades, bases: Vec<u32>) -> Vec<PbrBatch> fails { gpu_api.Error } {
+priv fn pbr_batches_core(
+	scene: render.PbrScene,
+	cull_frustum: bool,
+	cam_vp: spatial.Mat4,
+	csm: render.CsmCascades,
+	bases: Vec<u32>,
+	check_palettes: bool,
+) -> Vec<PbrBatch> fails { gpu_api.Error } {
 	let frustum = render.extract_frustum_planes(cam_vp)
 	let near = render.extract_frustum_planes(csm.near_vp)
 	let far = render.extract_frustum_planes(csm.far_vp)
@@ -3857,18 +3864,33 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 			si += 1u64
 			if (scene.layer_mask & d.layer_mask) == 0u32 { continue }
 			let pid = d.palette_id.to_u64()
-			if pid >= bases.len() || d.mesh_id.to_u64() >= scene.custom_skinned_meshes.len() { fail gpu_api.Error.InvalidHandle }
+			if check_palettes && (pid >= bases.len() || d.mesh_id.to_u64() >= scene.custom_skinned_meshes.len()) {
+				fail gpu_api.Error.InvalidHandle
+			}
+			if d.mesh_id.to_u64() >= scene.custom_skinned_meshes.len() { continue }
 			let smesh = scene.custom_skinned_meshes[d.mesh_id.to_u64()]
 			if smesh.vertices.is_empty() || smesh.indices.is_empty() { continue }
 			center = d.posed_center
 			radius = if d.bounding_radius > 0.0f32 { d.bounding_radius } else { pbr_skinned_mesh_bounding_radius(smesh, d.posed_center) }
-			let pal_mats = scene.skin_palettes[pid].mats
 			let resolved = d.resolved_model(origin)
+			let has_pal = pid < scene.skin_palettes.len()
+			let j_base = if pid < bases.len() { bases[pid] } else { 0u32 }
+			let j_count = if has_pal {
+				let n = scene.skin_palettes[pid].mats.len().to_u32()
+				if n > 0u32 || check_palettes { n } else { 1u32 }
+			} else {
+				1u32
+			}
+			let mirrored = if has_pal {
+				skinned_draw_is_mirrored(resolved, scene.skin_palettes[pid].mats.view_of(), smesh)
+			} else {
+				mat4_det3(resolved) < 0.0f32
+			}
 			PbrItem {
 				mesh_id: d.mesh_id, model: resolved, material: d.material,
 				debug_mode: d.debug_mode, debug_bone: d.debug_bone,
-				joint_base: bases[pid], joint_count: pal_mats.len().to_u32(),
-				mirrored: skinned_draw_is_mirrored(resolved, pal_mats.view_of(), smesh),
+				joint_base: j_base, joint_count: j_count,
+				mirrored: mirrored,
 				cast_shadows: d.cast_shadows,
 				sort_anchor: d.sort_anchor,
 			}
@@ -3889,7 +3911,7 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 		}
 		pbr_insert_item(
 			mut batches, mut batch_index, mut alpha, mut item,
-			center, radius, scene.cull_frustum, frustum, near, far, scene.camera.eye, forward,
+			center, radius, cull_frustum, frustum, near, far, scene.camera.eye, forward,
 		)
 	}
 	for bi in 0..scene.billboards.len() {
@@ -3908,7 +3930,7 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 		}
 		pbr_insert_item(
 			mut batches, mut batch_index, mut alpha, mut item,
-			spatial.Vec3 {}, d.bounding_radius, scene.cull_frustum, frustum, near, far, scene.camera.eye, forward,
+			spatial.Vec3 {}, d.bounding_radius, cull_frustum, frustum, near, far, scene.camera.eye, forward,
 		)
 	}
 	for i in 0..alpha.len() {
@@ -3923,6 +3945,10 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 	batches
 }
 
+priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.CsmCascades, bases: Vec<u32>) -> Vec<PbrBatch> fails { gpu_api.Error } {
+	pbr_batches_core(scene, scene.cull_frustum, cam_vp, csm, bases, true)?
+}
+
 priv fn stats_mesh_tri_count(custom_meshes: Vec<assets.MeshData>, mesh_id: u32) -> u64 {
 	if mesh_id >= 100u32 {
 		let idx = (mesh_id - 100u32).to_u64()
@@ -3933,125 +3959,66 @@ priv fn stats_mesh_tri_count(custom_meshes: Vec<assets.MeshData>, mesh_id: u32) 
 	render.resolve_mesh_by_id([], mesh_id).indices.len() / 3u64
 }
 
-priv fn stats_insert_item(
-	mut opaque_keys: Set<PbrBatchKey>,
-	mut alpha: Vec<PbrItem>,
-	mut item: PbrItem,
-	center: spatial.Vec3,
-	radius: f32,
-	cam_eye: spatial.Vec3,
-	forward: spatial.Vec3,
-) {
-	let key = pbr_key(item, false)
-	if is_blend_pipe_kind(key.pipe_kind) {
-		let (c, _) = pbr_bounds(item.model, center, radius)
-		let sort_pt = match item.sort_anchor {
-			.Some(a) => a,
-			.None => c,
-		}
-		item.depth = sort_pt.sub(cam_eye).dot(forward)
-		let at = alpha.len()
-		alpha.push(item)
-		while at > 0u64 && alpha[at - 1u64].depth < item.depth {
-			alpha[at] = alpha[at - 1u64]
-			at -= 1u64
-		}
-		alpha[at] = item
-	} else {
-		let _ = opaque_keys.insert(key)
-	}
-}
-
-/// Computes draw batch, instance, and triangle counts for `rw` using the exact batch key,
-/// mirrored-winding split, and depth-sorted transparent run splitting used by `pbr_batches`.
-pub fn render.compute_3d_stats(rw: render.RenderWorld) -> render.RenderStats {
-	let (forward, _, _) = rw.camera_3d.basis()
-	let origin = rw.camera_3d.origin
-	let cam_eye = rw.camera_3d.eye
-	let opaque_keys = Set.new<PbrBatchKey>()
-	let alpha: Vec<PbrItem> = []
+priv fn compute_3d_stats_from_batches(scene: render.PbrScene, batches: Vec<PbrBatch>) -> render.RenderStats {
 	let instances: u32 = 0u32
 	let tris: u64 = 0u64
-
-	for i in 0..rw.pbr_draws.len() {
-		let d = rw.pbr_draws[i]
-		if (rw.layer_mask & d.layer_mask) == 0u32 { continue }
-		let .Some(rad) = pbr_static_mesh_radius(rw.custom_meshes, d.mesh_id, d.bounding_radius) else { continue }
-		let resolved = d.resolved_model(origin)
-		let item = PbrItem {
-			mesh_id: d.mesh_id, model: resolved, material: d.material,
-			debug_mode: d.debug_mode, debug_bone: d.debug_bone,
-			mirrored: mat4_det3(resolved) < 0.0f32,
-			cast_shadows: d.cast_shadows,
-			sort_anchor: d.sort_anchor,
-		}
-		stats_insert_item(mut opaque_keys, mut alpha, mut item, spatial.Vec3 {}, rad, cam_eye, forward)
-		instances += 1u32
-		tris += stats_mesh_tri_count(rw.custom_meshes, d.mesh_id)
-	}
-
-	for i in 0..rw.skinned_draws.len() {
-		let d = rw.skinned_draws[i]
-		if (rw.layer_mask & d.layer_mask) == 0u32 { continue }
-		let mid = d.mesh_id.to_u64()
-		if mid >= rw.custom_skinned_meshes.len() { continue }
-		let smesh = rw.custom_skinned_meshes[mid]
-		if smesh.vertices.is_empty() || smesh.indices.is_empty() { continue }
-		let rad = if d.bounding_radius > 0.0f32 { d.bounding_radius } else { pbr_skinned_mesh_bounding_radius(smesh, d.posed_center) }
-		let resolved = d.resolved_model(origin)
-		let pid = d.palette_id.to_u64()
-		let mirrored = if pid < rw.skin_palettes.len() {
-			skinned_draw_is_mirrored(resolved, rw.skin_palettes[pid].mats.view_of(), smesh)
+	for bi in 0..batches.len() {
+		let b = batches[bi]
+		let n = b.items.len()
+		instances += n.to_u32()
+		let per_inst: u64 = if b.key.skinned {
+			let mid = b.key.mesh_id.to_u64()
+			if mid < scene.custom_skinned_meshes.len() {
+				scene.custom_skinned_meshes[mid].indices.len() / 3u64
+			} else {
+				0u64
+			}
 		} else {
-			mat4_det3(resolved) < 0.0f32
+			stats_mesh_tri_count(scene.custom_meshes, b.key.mesh_id)
 		}
-		let item = PbrItem {
-			mesh_id: d.mesh_id, model: resolved, material: d.material,
-			debug_mode: d.debug_mode, debug_bone: d.debug_bone,
-			joint_count: 1u32,
-			mirrored: mirrored,
-			cast_shadows: d.cast_shadows,
-			sort_anchor: d.sort_anchor,
-		}
-		stats_insert_item(mut opaque_keys, mut alpha, mut item, d.posed_center, rad, cam_eye, forward)
-		instances += 1u32
-		tris += smesh.indices.len() / 3u64
-	}
-
-	for bi in 0..rw.billboards_3d.len() {
-		let b = rw.billboards_3d[bi]
-		if (rw.layer_mask & b.layer_mask) == 0u32 { continue }
-		let d = render.resolve_billboard_draw(b, rw.camera_3d)
-		let item = PbrItem {
-			mesh_id: d.mesh_id, model: d.model, material: d.material,
-			debug_mode: d.debug_mode, debug_bone: d.debug_bone,
-			mirrored: mat4_det3(d.model) < 0.0f32,
-			cast_shadows: d.cast_shadows,
-			sort_anchor: d.sort_anchor,
-		}
-		stats_insert_item(mut opaque_keys, mut alpha, mut item, spatial.Vec3 {}, d.bounding_radius, cam_eye, forward)
-		instances += 1u32
-		tris += 2u64
-	}
-
-	let batches = opaque_keys.len().to_u32()
-	let prev_key: Option<PbrBatchKey> = .None
-	for i in 0..alpha.len() {
-		let key = pbr_key(alpha[i], false)
-		let same = match prev_key {
-			.Some(pk) => pk == key,
-			.None => false,
-		}
-		if !same {
-			batches += 1u32
-			prev_key = .Some(key)
-		}
+		tris += per_inst * n
 	}
 	render.RenderStats {
-		draw_batches: batches,
+		draw_batches: batches.len().to_u32(),
 		total_instances: instances,
 		total_triangles: tris,
 	}
+}
+
+/// Computes draw batch, instance, and triangle counts for `rw` at viewport `(width, height)`
+/// using the exact submission-order traversal, frustum culling, `shadow_only` split, mirrored
+/// winding key, and depth-sorted transparent run splitting of `pbr_batches`.
+pub fn render.compute_3d_stats_for_viewport(rw: render.RenderWorld, width: u32, height: u32) -> render.RenderStats {
+	let scene = rw.to_pbr_scene()
+	let w = if width > 0u32 { width.to_f32() } else { 1.0f32 }
+	let h = if height > 0u32 { height.to_f32() } else { 1.0f32 }
+	let cam_vp = scene.camera.view_proj(w / h)
+	let csm = render.compute_csm_cascades(scene)
+	let batches = try {
+		pbr_batches_core(scene, scene.cull_frustum, cam_vp, csm, [], false)?
+	} catch {
+		gpu_api.Error.InvalidHandle | gpu_api.Error.BadState | gpu_api.Error.SwapchainOutdated | gpu_api.Error.DeviceError(_) => []
+	}
+	compute_3d_stats_from_batches(scene, batches)
+}
+
+/// Computes unculled (`cull_frustum = false`) draw batch, instance, and triangle counts for `rw`
+/// using the shared `pbr_batches_core` submission-order traversal, mirrored-winding key, and
+/// depth-sorted transparent run splitting. Use `compute_3d_stats_for_viewport` when frustum culling
+/// and `shadow_only` visibility splits must match a specific viewport aspect ratio.
+pub fn render.compute_3d_stats(rw: render.RenderWorld) -> render.RenderStats {
+	let scene = rw.to_pbr_scene()
+	let empty_csm = render.CsmCascades {
+		near_vp: spatial.Mat4.identity(),
+		far_vp: spatial.Mat4.identity(),
+		split_dist: 0.0f32,
+	}
+	let batches = try {
+		pbr_batches_core(scene, false, spatial.Mat4.identity(), empty_csm, [], false)?
+	} catch {
+		gpu_api.Error.InvalidHandle | gpu_api.Error.BadState | gpu_api.Error.SwapchainOutdated | gpu_api.Error.DeviceError(_) => []
+	}
+	compute_3d_stats_from_batches(scene, batches)
 }
 
 priv fn pbr_pack_instance(mut pbr_bytes: std.bytes.Bytes, d: PbrItem) {
