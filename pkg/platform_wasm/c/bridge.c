@@ -116,6 +116,10 @@ static uint32_t g_pointer_buttons = 0u;
 static uint32_t g_pointer_down_edges = 0u;
 static uint32_t g_pointer_up_edges = 0u;
 static float g_pointer_wheel = 0.0f;
+static float g_pointer_wheel_x = 0.0f;
+static uint32_t g_pointer_scroll_unit = 0u;
+static int32_t g_pointer_lock_req = -1;
+static uint32_t g_pointer_locked = 0u;
 
 BLOODY_WASM_EXPORT(bloody_wasm_pointer_set)
 void bloody_wasm_pointer_set(float x, float y, uint32_t buttons, float wheel) {
@@ -127,6 +131,19 @@ void bloody_wasm_pointer_set(float x, float y, uint32_t buttons, float wheel) {
     g_pointer_y = y;
     g_pointer_buttons = buttons;
     g_pointer_wheel += wheel;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_pointer_set_edges)
+void bloody_wasm_pointer_set_edges(uint32_t down_edges, uint32_t up_edges) {
+    g_pointer_down_edges |= down_edges;
+    g_pointer_up_edges |= up_edges;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_pointer_add_wheel)
+void bloody_wasm_pointer_add_wheel(float wheel_x, float wheel_y, uint32_t scroll_unit) {
+    g_pointer_wheel_x += wheel_x;
+    g_pointer_wheel += wheel_y;
+    g_pointer_scroll_unit = scroll_unit <= 2u ? scroll_unit : 0u;
 }
 
 BLOODY_WASM_EXPORT(bloody_wasm_pointer_add_delta)
@@ -156,7 +173,7 @@ float bloody_wasm_pointer_dy(void) {
 }
 
 uint32_t bloody_wasm_pointer_buttons(void) {
-    return g_pointer_buttons;
+    return g_pointer_buttons | g_pointer_down_edges;
 }
 
 uint32_t bloody_wasm_pointer_down_edges(void) {
@@ -177,27 +194,102 @@ float bloody_wasm_pointer_wheel(void) {
     return w;
 }
 
+float bloody_wasm_pointer_wheel_x(void) {
+    float w = g_pointer_wheel_x;
+    g_pointer_wheel_x = 0.0f;
+    return w;
+}
+
+uint32_t bloody_wasm_pointer_scroll_unit(void) {
+    uint32_t u = g_pointer_scroll_unit;
+    g_pointer_scroll_unit = 0u;
+    return u;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_pointer_lock_request)
+void bloody_wasm_pointer_lock_request(uint32_t locked) {
+    g_pointer_lock_req = locked ? 1 : 0;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_pointer_lock_take_request)
+int32_t bloody_wasm_pointer_lock_take_request(void) {
+    int32_t req = g_pointer_lock_req;
+    g_pointer_lock_req = -1;
+    return req;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_pointer_lock_set_state)
+void bloody_wasm_pointer_lock_set_state(uint32_t locked) {
+    g_pointer_locked = locked ? 1u : 0u;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_pointer_lock_is_locked)
+uint32_t bloody_wasm_pointer_lock_is_locked(void) {
+    return g_pointer_locked;
+}
+
 static uint64_t g_hid_words[4];
+static uint64_t g_hid_pressed[4];
+static uint64_t g_hid_released[4];
 
 BLOODY_WASM_EXPORT(bloody_wasm_hid_set_word)
 void bloody_wasm_hid_set_word(uint32_t word_idx, uint64_t bits) {
     if (word_idx < 4u) {
+        uint64_t prev = g_hid_words[word_idx];
+        g_hid_pressed[word_idx] |= bits & ~prev;
+        g_hid_released[word_idx] |= prev & ~bits;
         g_hid_words[word_idx] = bits;
     }
 }
 
 uint64_t bloody_wasm_hid_get_word(uint32_t word_idx) {
-    return word_idx < 4u ? g_hid_words[word_idx] : 0u;
+    return word_idx < 4u ? (g_hid_words[word_idx] | g_hid_pressed[word_idx]) : 0u;
+}
+
+uint64_t bloody_wasm_hid_take_pressed_word(uint32_t word_idx) {
+    if (word_idx >= 4u) return 0u;
+    uint64_t v = g_hid_pressed[word_idx];
+    g_hid_pressed[word_idx] = 0u;
+    return v;
+}
+
+uint64_t bloody_wasm_hid_take_released_word(uint32_t word_idx) {
+    if (word_idx >= 4u) return 0u;
+    uint64_t v = g_hid_released[word_idx];
+    g_hid_released[word_idx] = 0u;
+    return v;
 }
 
 BLOODY_WASM_EXPORT(bloody_wasm_hid_set_u32)
 void bloody_wasm_hid_set_u32(uint32_t half_idx, uint32_t bits) {
     if (half_idx >= 8u) return;
     uint32_t w = half_idx >> 1;
+    uint32_t prev_half = (half_idx & 1u) == 0u
+        ? (uint32_t)(g_hid_words[w] & 0xFFFFFFFFULL)
+        : (uint32_t)(g_hid_words[w] >> 32);
+    uint32_t down = bits & ~prev_half;
+    uint32_t up = prev_half & ~bits;
     if ((half_idx & 1u) == 0u) {
         g_hid_words[w] = (g_hid_words[w] & 0xFFFFFFFF00000000ULL) | (uint64_t)bits;
+        g_hid_pressed[w] |= (uint64_t)down;
+        g_hid_released[w] |= (uint64_t)up;
     } else {
         g_hid_words[w] = (g_hid_words[w] & 0x00000000FFFFFFFFULL) | ((uint64_t)bits << 32);
+        g_hid_pressed[w] |= ((uint64_t)down << 32);
+        g_hid_released[w] |= ((uint64_t)up << 32);
+    }
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_hid_set_edges_u32)
+void bloody_wasm_hid_set_edges_u32(uint32_t half_idx, uint32_t pressed_bits, uint32_t released_bits) {
+    if (half_idx >= 8u) return;
+    uint32_t w = half_idx >> 1;
+    if ((half_idx & 1u) == 0u) {
+        g_hid_pressed[w] |= (uint64_t)pressed_bits;
+        g_hid_released[w] |= (uint64_t)released_bits;
+    } else {
+        g_hid_pressed[w] |= ((uint64_t)pressed_bits << 32);
+        g_hid_released[w] |= ((uint64_t)released_bits << 32);
     }
 }
 
@@ -206,16 +298,22 @@ void bloody_wasm_hid_set_key(uint32_t hid_code, uint32_t down) {
     if (hid_code == 0u || hid_code >= 256u) return;
     uint32_t w = hid_code >> 6;
     uint64_t mask = 1ULL << (hid_code & 63u);
-    if (down) g_hid_words[w] |= mask;
-    else g_hid_words[w] &= ~mask;
+    if (down) {
+        if ((g_hid_words[w] & mask) == 0u) g_hid_pressed[w] |= mask;
+        g_hid_words[w] |= mask;
+    } else {
+        if ((g_hid_words[w] & mask) != 0u) g_hid_released[w] |= mask;
+        g_hid_words[w] &= ~mask;
+    }
 }
 
 BLOODY_WASM_EXPORT(bloody_wasm_hid_clear)
 void bloody_wasm_hid_clear(void) {
-    g_hid_words[0] = 0u;
-    g_hid_words[1] = 0u;
-    g_hid_words[2] = 0u;
-    g_hid_words[3] = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        g_hid_words[i] = 0u;
+        g_hid_pressed[i] = 0u;
+        g_hid_released[i] = 0u;
+    }
 }
 
 static uint32_t g_canvas_width = 1280u;

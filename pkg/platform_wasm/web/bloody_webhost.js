@@ -18,8 +18,15 @@ const MAX_RETRY_MS = 60000;
 export const REQUIRED_WASM_EXPORTS = Object.freeze([
   "bloody_wasm_canvas_set",
   "bloody_wasm_hid_set_u32",
+  "bloody_wasm_hid_set_edges_u32",
   "bloody_wasm_pointer_set",
+  "bloody_wasm_pointer_set_edges",
+  "bloody_wasm_pointer_add_wheel",
   "bloody_wasm_pointer_add_delta",
+  "bloody_wasm_pointer_lock_request",
+  "bloody_wasm_pointer_lock_take_request",
+  "bloody_wasm_pointer_lock_set_state",
+  "bloody_wasm_pointer_lock_is_locked",
   "bloody_wasm_pad_set",
   "bloody_wasm_rumble_pop_ms",
   "bloody_wasm_rumble_low",
@@ -359,6 +366,7 @@ export class BloodyWebHost {
       if (options.step) options.step(dtSec, this);
       else exports.step_frame(dtSec);
       if (this.destroyed) return;
+      this.input.syncPointerLock(exports);
       if (typeof exports.bloody_wasm_cursor_get === "function" && this.canvas?.style) {
         setCursorStyle(this.canvas, exports.bloody_wasm_cursor_get() >>> 0);
       }

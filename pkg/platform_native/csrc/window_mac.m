@@ -1008,6 +1008,10 @@ void bpn_window_set_cursor_grab(uint64_t h, uint32_t enabled) {
     [win grab:win->wantsGrab];
 }
 
+uint32_t bpn_window_is_cursor_grabbed(uint64_t h) {
+    return h ? (((BpnWindow *)h)->grabbed ? 1u : 0u) : 0u;
+}
+
 void bpn_window_set_cursor_visible(uint64_t h, uint32_t visible) {
     BpnWindow *win = (BpnWindow *)h;
     if (!win || win->closed) return;

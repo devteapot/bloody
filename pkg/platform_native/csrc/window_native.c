@@ -4709,6 +4709,11 @@ void bpn_window_set_cursor_grab(uint64_t win_h, uint32_t grabbed) {
 #endif
 }
 
+uint32_t bpn_window_is_cursor_grabbed(uint64_t win_h) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    return w ? w->cursor_grabbed : 0u;
+}
+
 static void bpn_clipboard_refresh_read_buf(void) {
     g_clip_read_len = 0u;
 #ifdef _WIN32

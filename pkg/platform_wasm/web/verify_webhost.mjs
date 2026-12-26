@@ -214,7 +214,7 @@ check("pointer, wheel, and touch events on DOM controls are not captured", () =>
     assert.equal(canvas.fire("touchstart", touch).defaultPrevented, false);
   }
   assert.deepEqual(canvas.captured, []);
-  assert.deepEqual(input.getPointer(), { x: 0, y: 0, dx: 0, dy: 0, buttons: 0, wheel: 0, wheelX: 0 });
+  assert.deepEqual(input.getPointer(), { x: 0, y: 0, dx: 0, dy: 0, buttons: 0, wheel: 0, wheelX: 0, scrollUnit: 0 });
   assert.equal(input.getTouches().length, 0);
 
   doc.activeElement = new FakeElement("button");
@@ -404,6 +404,7 @@ function hostWasm(log, extra = {}) {
   const requiredStubs = Object.fromEntries(REQUIRED_WASM_EXPORTS.map((name) => [name, () => 0]));
   return fakeWasm({
     ...requiredStubs,
+    bloody_wasm_pointer_lock_take_request: () => -1,
     init() { log.push("init"); },
     step_frame(dt) { log.push(["step", Math.round(dt * 1000)]); },
     bloody_wasm_canvas_set(w, h, dpr) { log.push(["canvas", w, h, dpr]); },
@@ -724,22 +725,36 @@ check("S8-89: touch phases queue within a frame and emit Moved while stationary"
 check("S8-90: click and key press between two frames reach syncToWasm", () => {
   const canvas = new FakeElement("canvas");
   const input = attachWebInput(canvas);
-  const sent = { buttons: 0, hid: [] };
+  const sent = { buttons: 0, pressed: 0, released: 0, hid: [], hidPressed: new Uint32Array(8), hidReleased: new Uint32Array(8) };
+  const reset = () => {
+    sent.buttons = 0; sent.pressed = 0; sent.released = 0;
+    sent.hid = []; sent.hidPressed.fill(0); sent.hidReleased.fill(0);
+  };
   const exp = {
     bloody_wasm_pointer_set: (_x, _y, b) => { sent.buttons = b; },
+    bloody_wasm_pointer_set_edges: (p, r) => { sent.pressed = p; sent.released = r; },
     bloody_wasm_hid_set_u32: (i, v) => { sent.hid[i] = v; },
+    bloody_wasm_hid_set_edges_u32: (i, p, r) => { sent.hidPressed[i] = p; sent.hidReleased[i] = r; },
   };
   canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 10, clientY: 10 });
   canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 1, clientX: 10, clientY: 10 });
   win.fire("keydown", { code: "KeyE", target: body });
   win.fire("keyup", { code: "KeyE", target: body });
 
+  reset();
   input.syncToWasm(exp);
-  assert.equal(sent.buttons, 1, "between-frame click must reach Wasm on frame 1");
-  assert.equal(sent.hid[0], 1 << 8, "between-frame KeyE press must reach Wasm on frame 1");
+  assert.equal(sent.buttons, 0, "live held buttons must be 0 after up");
+  assert.equal(sent.pressed, 1, "between-frame click press edge must reach Wasm on frame 1");
+  assert.equal(sent.released, 1, "between-frame click release edge must reach Wasm on frame 1");
+  assert.equal(sent.hid[0], 0, "live held KeyE must be 0 after keyup");
+  assert.equal(sent.hidPressed[0], 1 << 8, "between-frame KeyE press edge must reach Wasm on frame 1");
+  assert.equal(sent.hidReleased[0], 1 << 8, "between-frame KeyE release edge must reach Wasm on frame 1");
+  reset();
   input.syncToWasm(exp);
-  assert.equal(sent.buttons, 0, "latched click must clear on frame 2");
-  assert.equal(sent.hid[0], 0, "latched key press must clear on frame 2");
+  assert.equal(sent.pressed, 0, "latched click press must clear on frame 2");
+  assert.equal(sent.released, 0, "latched click release must clear on frame 2");
+  assert.equal(sent.hidPressed[0], 0, "latched key press must clear on frame 2");
+  assert.equal(sent.hidReleased[0], 0, "latched key release must clear on frame 2");
   input.detach();
 });
 
@@ -954,20 +969,166 @@ check("F1+F5+F6: real compiled wasm_smoke.wasm exports all bloody_wasm_* bridges
   assert.equal(host.exports.host_smoke_canvas_w() >>> 0, 640, "bloody_wasm_canvas_set must reach real Wasm");
   assert.equal(host.exports.host_smoke_canvas_h() >>> 0, 360, "bloody_wasm_canvas_set must reach real Wasm");
 
-  // Deliver real keyboard + pointer + ended audio voices across a frame tick
+  // Deliver real keyboard + pointer + wheel + ended audio voices across a frame tick
   win.fire("keydown", { code: "KeyW", target: body });
   canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 50, clientY: 60 });
+  canvas.fire("wheel", { deltaX: 12.5, deltaY: -120, deltaMode: 0 });
   tick();
 
   assert.equal(gpuDrainCount, 2, "BloodyWebHost must drain GPU commands after every step()");
   assert.equal(host.exports.host_smoke_hid_key_down(26) >>> 0, 1, "HID KeyW (26) must reach real Wasm");
+  assert.equal(host.exports.host_smoke_hid_key_pressed(26) >>> 0, 1, "HID KeyW pressed edge must reach real Wasm");
+  assert.equal(host.exports.host_smoke_hid_key_released(26) >>> 0, 0);
+  assert.equal(host.exports.host_smoke_axis_y(), 1, "KeyW must drive InputFrame.axis_y = +1");
+  assert.equal(host.exports.host_smoke_pointer_x(), 100, "pointer_x must be in framebuffer pixels (50 * dpr=2)");
+  assert.equal(host.exports.host_smoke_pointer_y(), 120, "pointer_y must be in framebuffer pixels (60 * dpr=2)");
   assert.equal(host.exports.host_smoke_pointer_buttons() >>> 0, 1, "pointer buttons must reach real Wasm");
+  assert.equal(host.exports.host_smoke_pointer_pressed() >>> 0, 1, "pointer pressed edge must reach real Wasm");
+  assert.equal(host.exports.host_smoke_pointer_released() >>> 0, 0);
+  assert.equal(host.exports.host_smoke_scroll_x(), 12.5, "scroll_x must forward DOM deltaX");
+  assert.equal(host.exports.host_smoke_scroll_y(), 120, "scroll_delta must negate DOM deltaY so up is positive");
+  assert.equal(host.exports.host_smoke_scroll_unit() >>> 0, 0, "scroll_unit must forward DOM deltaMode 0 (pixel)");
   assert.equal(host.exports.host_smoke_ended_voice_len() >>> 0, 2, "ended audio voices must reach real Wasm queue");
   assert.equal(host.exports.host_smoke_pop_ended_voice() >>> 0, 41);
   assert.equal(host.exports.host_smoke_pop_ended_voice() >>> 0, 42);
   assert.equal(host.exports.host_smoke_ended_voice_len() >>> 0, 0);
 
+  // Clean up held inputs before destroy
+  win.fire("keyup", { code: "KeyW", target: body });
+  canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 1, clientX: 50, clientY: 60 });
+  tick();
+  assert.equal(host.exports.host_smoke_hid_key_down(26) >>> 0, 0);
+  assert.equal(host.exports.host_smoke_hid_key_released(26) >>> 0, 1);
+  assert.equal(host.exports.host_smoke_pointer_buttons() >>> 0, 0);
+  assert.equal(host.exports.host_smoke_pointer_released() >>> 0, 1);
+
   host.destroy();
+});
+
+check("F4: InputFrame parity on real wasm_smoke.wasm (pixel coords, wheel modes, latched taps, gesture pointer-lock & rejection)", async () => {
+  const wasmBytes = fs.readFileSync(wasmSmokePath);
+  const mod = new WebAssembly.Module(wasmBytes);
+  const canvas = new FakeElement("canvas");
+  let lockRequests = 0;
+  let exitRequests = 0;
+  let lockMode = "grant"; // "grant" | "reject-promise" | "error-event"
+  const lockErrors = [];
+
+  canvas.requestPointerLock = () => {
+    lockRequests++;
+    if (lockMode === "grant") {
+      doc.pointerLockElement = canvas;
+      doc.fire("pointerlockchange");
+      return Promise.resolve();
+    }
+    if (lockMode === "reject-promise") {
+      return Promise.reject(new Error("User denied pointer lock"));
+    }
+    doc.pointerLockElement = null;
+    doc.fire("pointerlockerror");
+    return undefined;
+  };
+  const prevExit = doc.exitPointerLock;
+  doc.exitPointerLock = () => {
+    exitRequests++;
+    doc.pointerLockElement = null;
+    doc.fire("pointerlockchange");
+  };
+
+  const host = await createBloodyWebHost({
+    canvas,
+    wasm: mod,
+    gpu: false,
+    input: { onPointerLockError: (err) => lockErrors.push(err) },
+    init: (h) => assert.equal(h.exports.host_smoke_init() >>> 0, 1),
+    step: (dt, h) => assert.equal(h.exports.host_smoke_step(dt) >>> 0, 1),
+  });
+  try {
+    // 1. Sub-frame latched key tap + mouse click at framebuffer pixel coordinates (dpr=2 -> 640x360).
+    canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 320, clientY: 180 });
+    canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 1, clientX: 320, clientY: 180 });
+    win.fire("keydown", { code: "KeyE", target: body });
+    win.fire("keyup", { code: "KeyE", target: body });
+    tick();
+    assert.equal(host.exports.host_smoke_pointer_x(), 640);
+    assert.equal(host.exports.host_smoke_pointer_y(), 360);
+    assert.equal(host.exports.host_smoke_pointer_buttons() >>> 0, 1);
+    assert.equal(host.exports.host_smoke_pointer_pressed() >>> 0, 1);
+    assert.equal(host.exports.host_smoke_pointer_released() >>> 0, 1);
+    assert.equal(host.exports.host_smoke_hid_key_down(8) >>> 0, 1);
+    assert.equal(host.exports.host_smoke_hid_key_pressed(8) >>> 0, 1);
+    assert.equal(host.exports.host_smoke_hid_key_released(8) >>> 0, 1);
+
+    // Frame 2 clears latched tap completely.
+    tick();
+    assert.equal(host.exports.host_smoke_pointer_buttons() >>> 0, 0);
+    assert.equal(host.exports.host_smoke_pointer_pressed() >>> 0, 0);
+    assert.equal(host.exports.host_smoke_pointer_released() >>> 0, 0);
+    assert.equal(host.exports.host_smoke_hid_key_down(8) >>> 0, 0);
+    assert.equal(host.exports.host_smoke_hid_key_pressed(8) >>> 0, 0);
+    assert.equal(host.exports.host_smoke_hid_key_released(8) >>> 0, 0);
+
+    // 2. Normalized wheel direction + deltaMode 1 (line) and 2 (page).
+    canvas.fire("wheel", { deltaX: -2, deltaY: 3, deltaMode: 1 });
+    tick();
+    assert.equal(host.exports.host_smoke_scroll_x(), -2);
+    assert.equal(host.exports.host_smoke_scroll_y(), -3, "DOM positive deltaY (down) must map to negative scroll_delta");
+    assert.equal(host.exports.host_smoke_scroll_unit() >>> 0, 1, "deltaMode 1 must map to SCROLL_UNIT_LINE");
+
+    canvas.fire("wheel", { deltaX: 0, deltaY: -1, deltaMode: 2 });
+    tick();
+    assert.equal(host.exports.host_smoke_scroll_y(), 1);
+    assert.equal(host.exports.host_smoke_scroll_unit() >>> 0, 2, "deltaMode 2 must map to SCROLL_UNIT_PAGE");
+
+    tick();
+    assert.equal(host.exports.host_smoke_scroll_y(), 0);
+    assert.equal(host.exports.host_smoke_scroll_unit() >>> 0, 0);
+
+    // 3. Gesture-aware pointer lock from Blood: wait for user gesture, lock on click, unlock immediately.
+    host.exports.host_smoke_request_pointer_lock(1);
+    tick();
+    assert.equal(lockRequests, 0, "pointer lock must not be called outside a user gesture");
+    assert.equal(host.exports.host_smoke_pointer_locked() >>> 0, 0);
+
+    canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 2, clientX: 20, clientY: 20 });
+    canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 2, clientX: 20, clientY: 20 });
+    assert.equal(lockRequests, 1, "pending pointer lock must execute inside the user gesture");
+    tick();
+    assert.equal(host.exports.host_smoke_pointer_locked() >>> 0, 1);
+
+    host.exports.host_smoke_request_pointer_lock(0);
+    tick();
+    assert.equal(exitRequests, 1, "unlock must run immediately without waiting for a gesture");
+    tick();
+    assert.equal(host.exports.host_smoke_pointer_locked() >>> 0, 0);
+
+    // 4. Promise rejection handling on pointer lock request.
+    lockMode = "reject-promise";
+    host.exports.host_smoke_request_pointer_lock(1);
+    tick();
+    canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 3, clientX: 20, clientY: 20 });
+    canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 3, clientX: 20, clientY: 20 });
+    await settle();
+    tick();
+    assert.equal(lockRequests, 2);
+    assert.equal(lockErrors.length, 1);
+    assert.equal(host.exports.host_smoke_pointer_locked() >>> 0, 0);
+
+    // 5. DOM pointerlockerror event handling.
+    lockMode = "error-event";
+    host.exports.host_smoke_request_pointer_lock(1);
+    tick();
+    win.fire("keydown", { code: "Space", target: body });
+    win.fire("keyup", { code: "Space", target: body });
+    tick();
+    assert.equal(lockRequests, 3);
+    assert.equal(lockErrors.length, 2);
+    assert.equal(host.exports.host_smoke_pointer_locked() >>> 0, 0);
+  } finally {
+    doc.pointerLockElement = null;
+    doc.exitPointerLock = prevExit;
+    host.destroy();
+  }
 });
 
 check("R3-S8-10: async storage clear() preserves a save written while removeItem is pending", async () => {
@@ -1098,12 +1259,12 @@ check("R4-S8-4: secondary touch pointer does not release or re-press the primary
 
   canvas.fire("pointermove", { buttons: 1, pointerId: 10, isPrimary: true, clientX: 60, clientY: 50 });
   const mid = input.getPointer();
-  assert.equal(mid.x, 60);
-  assert.equal(mid.y, 50);
+  assert.equal(mid.x, 120);
+  assert.equal(mid.y, 100);
   assert.equal(mid.buttons, 1);
 
   canvas.fire("pointerup", { button: 0, buttons: 0, pointerId: 10, isPrimary: true, clientX: 60, clientY: 50 });
-  assert.deepEqual(events, [["down", 50, 50, 1], ["up", 60, 50, 1]],
+  assert.deepEqual(events, [["down", 100, 100, 1], ["up", 120, 100, 1]],
     "R4-S8-4: primary pointer must report exactly one press and one release");
   assert.equal(input.getPointer().buttons, 0);
   input.detach();

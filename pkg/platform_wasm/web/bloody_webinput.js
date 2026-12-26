@@ -131,17 +131,22 @@ export function attachWebInput(canvas, handlers = {}) {
   const keysDown = new Set();
   const hidU32 = new Uint32Array(8);
   const hidPressedLatch = new Uint32Array(8);
+  const hidReleasedLatch = new Uint32Array(8);
   let pointerX = 0;
   let pointerY = 0;
   let mouseDx = 0;
   let mouseDy = 0;
   let pointerButtons = 0;
   let pointerPressedLatch = 0;
+  let pointerReleasedLatch = 0;
   let activePointerId = null;
   let wheelDelta = 0;
   let wheelXDelta = 0;
+  let wheelUnit = 0;
   let gamepadsSeen = false;
   let pointerLocked = false;
+  let pendingPointerLockRequest = null;
+  let lastWasmExports = null;
 
   const activeTouches = new Map();
   let prevTwoFingerId0 = null;
@@ -208,10 +213,12 @@ export function attachWebInput(canvas, handlers = {}) {
     if (hid <= 0 || hid >= 256) return;
     const idx = hid >>> 5;
     const bit = 1 << (hid & 31);
+    const wasDown = (hidU32[idx] & bit) !== 0;
     if (down) {
+      if (!wasDown) hidPressedLatch[idx] = (hidPressedLatch[idx] | bit) >>> 0;
       hidU32[idx] = (hidU32[idx] | bit) >>> 0;
-      hidPressedLatch[idx] = (hidPressedLatch[idx] | bit) >>> 0;
     } else {
+      if (wasDown) hidReleasedLatch[idx] = (hidReleasedLatch[idx] | bit) >>> 0;
       hidU32[idx] = (hidU32[idx] & ~bit) >>> 0;
     }
   }
@@ -231,10 +238,13 @@ export function attachWebInput(canvas, handlers = {}) {
         }
       }
     }
-    if (released && handlers.onPointerUp) {
-      for (let i = 0; i < MOUSE_BUTTON_BITS.length; i++) {
-        const bit = MOUSE_BUTTON_BITS[i];
-        if (released & bit) handlers.onPointerUp(x, y, bit);
+    if (released) {
+      pointerReleasedLatch |= released;
+      if (handlers.onPointerUp) {
+        for (let i = 0; i < MOUSE_BUTTON_BITS.length; i++) {
+          const bit = MOUSE_BUTTON_BITS[i];
+          if (released & bit) handlers.onPointerUp(x, y, bit);
+        }
       }
     }
   }
@@ -246,8 +256,11 @@ export function attachWebInput(canvas, handlers = {}) {
         if (handlers.onKeyUp) handlers.onKeyUp(code);
       }
     }
-    hidU32.fill(0);
-    hidPressedLatch.fill(0);
+    for (let i = 0; i < 8; i++) {
+      hidReleasedLatch[i] = (hidReleasedLatch[i] | hidU32[i]) >>> 0;
+      hidU32[i] = 0;
+      hidPressedLatch[i] = 0;
+    }
     pointerPressedLatch = 0;
     activePointerId = null;
     updatePointerButtons(pointerX, pointerY, 0);
@@ -268,12 +281,85 @@ export function attachWebInput(canvas, handlers = {}) {
     imePreedit = "";
   }
 
-  function toCanvasCoords(e) {
+  function getPointerScale() {
     const rect = canvas.getBoundingClientRect();
+    const fallbackDpr = (typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0)
+      ? window.devicePixelRatio
+      : 1;
+    const scaleX = (rect.width > 0 && canvas.width > 0) ? (canvas.width / rect.width) : fallbackDpr;
+    const scaleY = (rect.height > 0 && canvas.height > 0) ? (canvas.height / rect.height) : fallbackDpr;
+    return { rect, scaleX, scaleY };
+  }
+
+  function toCanvasCoords(e) {
+    const { rect, scaleX, scaleY } = getPointerScale();
     return {
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
     };
+  }
+
+  function pushPointerLockState(exp) {
+    if (exp && typeof exp.bloody_wasm_pointer_lock_set_state === "function") {
+      exp.bloody_wasm_pointer_lock_set_state(pointerLocked ? 1 : 0);
+    }
+  }
+
+  function pollPointerLockRequest(exp) {
+    if (!exp || typeof exp.bloody_wasm_pointer_lock_take_request !== "function") return;
+    const req = exp.bloody_wasm_pointer_lock_take_request() | 0;
+    if (req === 1) pendingPointerLockRequest = true;
+    else if (req === 0) pendingPointerLockRequest = false;
+  }
+
+  function onPointerLockError(err) {
+    pointerLocked = typeof document !== "undefined" && document.pointerLockElement === canvas;
+    pendingPointerLockRequest = null;
+    pushPointerLockState(lastWasmExports);
+    if (handlers.onPointerLockError) handlers.onPointerLockError(err);
+  }
+
+  function tryRequestPointerLock() {
+    if (typeof canvas.requestPointerLock !== "function") {
+      onPointerLockError(new Error("requestPointerLock is not supported"));
+      return;
+    }
+    try {
+      const res = canvas.requestPointerLock();
+      if (res && typeof res.catch === "function") {
+        res.catch((err) => onPointerLockError(err));
+      }
+    } catch (err) {
+      onPointerLockError(err);
+    }
+  }
+
+  function applyPointerLockRequest(fromUserGesture) {
+    if (pendingPointerLockRequest === false) {
+      pendingPointerLockRequest = null;
+      if (typeof document !== "undefined" && typeof document.exitPointerLock === "function") {
+        document.exitPointerLock();
+      }
+      return;
+    }
+    if (pendingPointerLockRequest === true) {
+      if (pointerLocked) {
+        pendingPointerLockRequest = null;
+        return;
+      }
+      if (fromUserGesture) {
+        pendingPointerLockRequest = null;
+        tryRequestPointerLock();
+      }
+    }
+  }
+
+  function syncPointerLock(exp) {
+    if (!exp) return;
+    lastWasmExports = exp;
+    pushPointerLockState(exp);
+    pollPointerLockRequest(exp);
+    applyPointerLockRequest(false);
   }
 
   function isDomKey(e) {
@@ -288,6 +374,8 @@ export function attachWebInput(canvas, handlers = {}) {
 
   function onKeyDown(e) {
     if (isDomKey(e)) return;
+    pollPointerLockRequest(lastWasmExports);
+    if (pendingPointerLockRequest === true) applyPointerLockRequest(true);
     keysDown.add(e.code);
     setHidBit(domCodeToHid(e.code), true);
     if (handlers.onKeyDown) handlers.onKeyDown(e.code, e);
@@ -315,6 +403,10 @@ export function attachWebInput(canvas, handlers = {}) {
 
   function onPointerLockChange() {
     pointerLocked = typeof document !== "undefined" && document.pointerLockElement === canvas;
+    if (pointerLocked && pendingPointerLockRequest === true) {
+      pendingPointerLockRequest = null;
+    }
+    pushPointerLockState(lastWasmExports);
     if (handlers.onPointerLockChange) handlers.onPointerLockChange(pointerLocked);
   }
 
@@ -328,14 +420,16 @@ export function attachWebInput(canvas, handlers = {}) {
     if (isIgnoredPointer(e)) return;
     const dom = isDomPointer(e);
     if (!pointerLocked && pointerButtons === 0 && dom) return;
+    const { rect, scaleX, scaleY } = getPointerScale();
     if (pointerLocked) {
-      mouseDx += e.movementX || 0;
-      mouseDy += e.movementY || 0;
+      mouseDx += (e.movementX || 0) * scaleX;
+      mouseDy += (e.movementY || 0) * scaleY;
     } else {
-      const { x, y } = toCanvasCoords(e);
+      const x = (e.clientX - rect.left) * scaleX;
+      const y = (e.clientY - rect.top) * scaleY;
       if (typeof e.movementX === "number" && typeof e.movementY === "number") {
-        mouseDx += e.movementX;
-        mouseDy += e.movementY;
+        mouseDx += e.movementX * scaleX;
+        mouseDy += e.movementY * scaleY;
       } else {
         mouseDx += x - pointerX;
         mouseDy += y - pointerY;
@@ -355,6 +449,8 @@ export function attachWebInput(canvas, handlers = {}) {
 
   function onPointerDown(e) {
     if (isIgnoredPointer(e) || isDomPointer(e)) return;
+    pollPointerLockRequest(lastWasmExports);
+    if (pendingPointerLockRequest === true) applyPointerLockRequest(true);
     const { x, y } = toCanvasCoords(e);
     pointerX = x;
     pointerY = y;
@@ -397,9 +493,13 @@ export function attachWebInput(canvas, handlers = {}) {
   function onWheel(e) {
     if (isDomPointer(e)) return;
     e.preventDefault();
-    wheelDelta += e.deltaY;
-    wheelXDelta += e.deltaX || 0;
-    if (handlers.onWheel) handlers.onWheel(e.deltaY, e.deltaX || 0);
+    const dy = -(e.deltaY || 0) || 0;
+    const dx = e.deltaX || 0;
+    const mode = (typeof e.deltaMode === "number" && e.deltaMode >= 0 && e.deltaMode <= 2) ? (e.deltaMode | 0) : 0;
+    wheelDelta += dy;
+    wheelXDelta += dx;
+    wheelUnit = mode;
+    if (handlers.onWheel) handlers.onWheel(dy, dx, mode);
   }
 
   function onContextMenu(e) {
@@ -491,6 +591,7 @@ export function attachWebInput(canvas, handlers = {}) {
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibilityChange);
     document.addEventListener("pointerlockchange", onPointerLockChange);
+    document.addEventListener("pointerlockerror", onPointerLockError);
   }
   canvas.addEventListener("pointermove", onPointerMove);
   canvas.addEventListener("pointerdown", onPointerDown);
@@ -543,13 +644,15 @@ export function attachWebInput(canvas, handlers = {}) {
     getPointer() {
       const wheel = wheelDelta;
       const wheelX = wheelXDelta;
+      const scrollUnit = wheelUnit;
       const dx = mouseDx;
       const dy = mouseDy;
       wheelDelta = 0;
       wheelXDelta = 0;
+      wheelUnit = 0;
       mouseDx = 0;
       mouseDy = 0;
-      return { x: pointerX, y: pointerY, dx, dy, buttons: pointerButtons, wheel, wheelX };
+      return { x: pointerX, y: pointerY, dx, dy, buttons: pointerButtons, wheel, wheelX, scrollUnit };
     },
     getTouches() {
       const list = [];
@@ -580,9 +683,7 @@ export function attachWebInput(canvas, handlers = {}) {
       return { active: imeActive, preedit: imePreedit, commits };
     },
     requestPointerLock() {
-      if (typeof canvas.requestPointerLock === "function") {
-        canvas.requestPointerLock();
-      }
+      tryRequestPointerLock();
     },
     exitPointerLock() {
       if (typeof document !== "undefined" && typeof document.exitPointerLock === "function") {
@@ -591,6 +692,9 @@ export function attachWebInput(canvas, handlers = {}) {
     },
     isPointerLocked() {
       return pointerLocked;
+    },
+    syncPointerLock(exp) {
+      syncPointerLock(exp);
     },
     /**
      * Poll gamepads. Returns null when no gamepads have ever been seen (zero cost).
@@ -620,19 +724,36 @@ export function attachWebInput(canvas, handlers = {}) {
       if (!exp) return;
       if (typeof exp.bloody_wasm_hid_set_u32 === "function") {
         for (let i = 0; i < 8; i++) {
-          exp.bloody_wasm_hid_set_u32(i, (hidU32[i] | hidPressedLatch[i]) >>> 0);
+          exp.bloody_wasm_hid_set_u32(i, hidU32[i] >>> 0);
+        }
+      }
+      if (typeof exp.bloody_wasm_hid_set_edges_u32 === "function") {
+        for (let i = 0; i < 8; i++) {
+          if (hidPressedLatch[i] !== 0 || hidReleasedLatch[i] !== 0) {
+            exp.bloody_wasm_hid_set_edges_u32(i, hidPressedLatch[i] >>> 0, hidReleasedLatch[i] >>> 0);
+          }
         }
       }
       hidPressedLatch.fill(0);
+      hidReleasedLatch.fill(0);
       const ptr = this.getPointer();
-      const buttonsForFrame = (ptr.buttons | pointerPressedLatch) >>> 0;
+      const pressedButtons = pointerPressedLatch >>> 0;
+      const releasedButtons = pointerReleasedLatch >>> 0;
       pointerPressedLatch = 0;
+      pointerReleasedLatch = 0;
       if (typeof exp.bloody_wasm_pointer_set === "function") {
-        exp.bloody_wasm_pointer_set(ptr.x, ptr.y, buttonsForFrame, ptr.wheel);
+        exp.bloody_wasm_pointer_set(ptr.x, ptr.y, ptr.buttons >>> 0, 0);
+      }
+      if (typeof exp.bloody_wasm_pointer_set_edges === "function" && (pressedButtons !== 0 || releasedButtons !== 0)) {
+        exp.bloody_wasm_pointer_set_edges(pressedButtons, releasedButtons);
+      }
+      if (typeof exp.bloody_wasm_pointer_add_wheel === "function" && (ptr.wheel !== 0 || ptr.wheelX !== 0)) {
+        exp.bloody_wasm_pointer_add_wheel(ptr.wheelX, ptr.wheel, ptr.scrollUnit >>> 0);
       }
       if (typeof exp.bloody_wasm_pointer_add_delta === "function" && (ptr.dx !== 0 || ptr.dy !== 0)) {
         exp.bloody_wasm_pointer_add_delta(ptr.dx, ptr.dy);
       }
+      syncPointerLock(exp);
       if (typeof exp.bloody_wasm_touch_set === "function") {
         if (typeof exp.bloody_wasm_touch_clear_ended === "function") {
           exp.bloody_wasm_touch_clear_ended();
@@ -710,6 +831,7 @@ export function attachWebInput(canvas, handlers = {}) {
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibilityChange);
         document.removeEventListener("pointerlockchange", onPointerLockChange);
+        document.removeEventListener("pointerlockerror", onPointerLockError);
       }
       canvas.removeEventListener("pointermove", onPointerMove);
       canvas.removeEventListener("pointerdown", onPointerDown);
