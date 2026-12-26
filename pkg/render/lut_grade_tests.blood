@@ -412,3 +412,108 @@ test "PbrScene lut_3d skips extra pass when None or zero intensity and runs clea
 		assert(delta_active == delta_none + 1u64)
 	}
 }
+
+test "LutGpuCache caches shader, pipelines, and LUT texture across repeated frames and updates on change" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		assert(cache.lut_cache.shader_compiles == 0u64)
+		assert(cache.lut_cache.lut_uploads == 0u64)
+
+		let scene = render.PbrScene.new()
+		scene.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_SPHERE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.7f32, 0.4f32, 0.2f32) },
+		})
+
+		// Frame without LUT leaves LutGpuCache untouched.
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 16u32, 16u32)?
+		assert(cache.lut_cache.shader_compiles == 0u64)
+		assert(cache.lut_cache.lut_uploads == 0u64)
+
+		// First active LUT frame compiles shader once and uploads LUT once.
+		let id4 = render.Lut3D.identity(4u32)?
+		scene.lut_3d = .Some(id4)
+		scene.lut_intensity = 1.0f32
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 16u32, 16u32)?
+		assert(cache.lut_cache.shader_compiles == 1u64)
+		assert(cache.lut_cache.lut_uploads == 1u64)
+
+		// Repeated frames with the same LUT (even with different intensity or resize) do zero compiles and zero uploads.
+		scene.lut_intensity = 0.5f32
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 16u32, 16u32)?
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 32u32, 24u32)?
+		assert(cache.lut_cache.shader_compiles == 1u64)
+		assert(cache.lut_cache.lut_uploads == 1u64)
+
+		// Switching LUT content or size re-uploads the texture without recompiling the shader.
+		let id8 = render.Lut3D.identity(8u32)?
+		scene.lut_3d = .Some(id8.clone())
+		let _ = render.render_pbr_offscreen_cached(mut cache, scene, 32u32, 24u32)?
+		assert(cache.lut_cache.shader_compiles == 1u64)
+		assert(cache.lut_cache.lut_uploads == 2u64)
+
+		// Switching format (Rgba8Unorm -> Rgba16Float) on execute_lut_grade_cached re-uploads once and then hits cache.
+		let src_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 8u32, height: 8u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move src_tex)
+		let dst_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 8u32, height: 8u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move dst_tex)
+
+		render.execute_lut_grade_cached(mut cache.lut_cache, src_tex, dst_tex.target(), .Rgba8Unorm, id8, 0.75f32, true)?
+		assert(cache.lut_cache.shader_compiles == 1u64)
+		assert(cache.lut_cache.lut_uploads == 3u64)
+		render.execute_lut_grade_cached(mut cache.lut_cache, src_tex, dst_tex.target(), .Rgba8Unorm, id8, 0.25f32, true)?
+		assert(cache.lut_cache.shader_compiles == 1u64)
+		assert(cache.lut_cache.lut_uploads == 3u64)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+
+	// Verify on Gpu.Wasm command stream that a repeated LUT frame emits zero shader compiles and zero texture creates.
+	let ubox = gpu_api.wasm_state_new_unified()
+	defer gpu_api.wasm_state_drop(ubox)
+	provide { gpu_api.Gpu.Wasm(ubox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let scene = render.PbrScene.new()
+		scene.lut_3d = .Some(render.Lut3D.identity(4u32)?)
+		scene.lut_intensity = 0.9f32
+		scene.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.6f32, 0.6f32, 0.6f32) },
+		})
+
+		gpu_api.wasm_state_begin_frame(ubox)
+		render.render_pbr_to_surface_cached(mut cache, scene)?
+
+		gpu_api.wasm_state_begin_frame(ubox)
+		render.render_pbr_to_surface_cached(mut cache, scene)?
+
+		let (compiles, tex_creates) = std.hot.with_box<gpu_api.WasmGpuState, (u32, u32)>(ubox) { st =>
+			let bytes = st.cmd_buf.view_of()
+			let off: u64 = 0u64
+			let cs: u32 = 0u32
+			let tc: u32 = 0u32
+			while off + 8u64 <= bytes.len() {
+				let op = std.bytes.load_u32_le(bytes, off)
+				let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+				if op == gpu_api.WASM_OP_COMPILE_SHADER { cs += 1u32 }
+				if op == gpu_api.WASM_OP_CREATE_TEXTURE_FULL { tc += 1u32 }
+				off += 8u64 + plen
+			}
+			(cs, tc)
+		}
+		assert(compiles == 0u32)
+		assert(tex_creates == 0u32)
+	}
+}

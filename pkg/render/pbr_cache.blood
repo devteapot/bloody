@@ -19,6 +19,7 @@ struct ShadowDraw {
 	mat_params: vec4<f32>, // x=metallic, y=roughness, z=alpha_cutoff, w=map_flags
 	coat_params: vec4<f32>, // x=clearcoat, y=clearcoat_roughness, z=joint_base, w=joint_count
 	debug_params: vec4<f32>, // x=mode, y=skin joint for weights or skeleton bone for rigid IDs
+	uv_rect: vec4<f32>, // xy=uv_offset (u0, v0), zw=uv_scale (du, dv)
 }
 
 @group(0) @binding(0) var<uniform> u_shadow: ShadowUniforms;
@@ -68,7 +69,7 @@ fn vs_shadow_pbr_masked(v: VsIn, @builtin(instance_index) inst_id: u32) -> Shado
 	let wp = inst.model * vec4<f32>(v.pos, 1.0);
 	var out: ShadowMaskOut;
 	out.clip = u_shadow.light_vp * wp;
-	out.uv = v.uv;
+	out.uv = inst.uv_rect.xy + v.uv * inst.uv_rect.zw;
 	out.alpha_cutoff = vec2<f32>(inst.albedo.a, inst.mat_params.z);
 	return out;
 }
@@ -102,7 +103,7 @@ fn vs_shadow_skinned_masked(v: VsInSkinned, @builtin(instance_index) inst_id: u3
 	let wp = m * vec4<f32>(v.pos, 1.0);
 	var out: ShadowMaskOut;
 	out.clip = u_shadow.light_vp * wp;
-	out.uv = v.uv;
+	out.uv = inst.uv_rect.xy + v.uv * inst.uv_rect.zw;
 	out.alpha_cutoff = vec2<f32>(inst.albedo.a, inst.mat_params.z);
 	return out;
 }
@@ -476,6 +477,12 @@ struct PbrInstanceData {
 	mat_params: vec4<f32>, // x=metallic, y=roughness, z=alpha_cutoff, w=map_flags
 	coat_params: vec4<f32>, // x=clearcoat, y=clearcoat_roughness, z=joint_base, w=joint_count
 	debug_params: vec4<f32>, // x=mode, y=skin joint for weights or skeleton bone for rigid IDs
+	uv_rect: vec4<f32>, // xy=uv_offset (u0, v0), zw=uv_scale (du, dv)
+}
+
+struct GpuPbrFog {
+	color_near: vec4<f32>, // xyz=linear fog_color, w=fog_near
+	far_pad: vec4<f32>,    // x=fog_far, yzw=0
 }
 
 @group(0) @binding(0) var<uniform> frame: PbrFrameUniforms;
@@ -494,6 +501,8 @@ struct PbrInstanceData {
 @group(0) @binding(13) var shadow_cmp: sampler_comparison;
 @group(0) @binding(14) var<storage, read> joint_palette: array<mat4x4<f32>>;
 @group(0) @binding(15) var<storage, read> skin_joint_to_bone: array<u32>;
+@group(0) @binding(16) var mat_env_samp: sampler;
+@group(0) @binding(17) var<storage, read> pbr_fog: GpuPbrFog;
 
 struct VsInSkinned {
 	@location(0) pos: vec3<f32>,
@@ -546,7 +555,7 @@ fn pbr_vertex(inst: PbrInstanceData, wp: vec4<f32>, m: mat4x4<f32>, normal: vec3
 	out.clip = frame.view_proj * wp;
 	out.world_pos = wp.xyz;
 	out.normal = normalize(wn);
-	out.uv = uv;
+	out.uv = inst.uv_rect.xy + uv * inst.uv_rect.zw;
 	out.albedo = inst.albedo;
 	out.emissive = inst.emissive;
 	out.mat_params = inst.mat_params;
@@ -814,16 +823,17 @@ fn sample_shadow_csm(world_pos: vec3<f32>, n: vec3<f32>, l: vec3<f32>, dp1: vec3
 	let near_bias = select(0.035, frame.shadow_params.x, frame.shadow_params.x > 0.0);
 	let far_bias = select(0.08, frame.shadow_params.z, frame.shadow_params.z > 0.0);
 	let in_near = cascade_in_bounds(frame.light_vp_near, world_pos, n, near_bias);
-	if (frame.shadow_params.y > 0.5) {
+	let fitted = frame.shadow_params.y > 0.5;
+	if (fitted || frame.cam_ortho_dir.w > 0.5) {
 		if (in_near) {
 			return sample_cascade_pcss(
 				shadow_map_near, frame.light_vp_near, world_pos, n, l, dp1, dp2, frag_xy,
-				near_bias, frame.shadow_extent.x, frame.shadow_extent.y, true,
+				near_bias, frame.shadow_extent.x, frame.shadow_extent.y, fitted,
 			);
 		}
 		return sample_cascade_pcss(
 			shadow_map_far, frame.light_vp_far, world_pos, n, l, dp1, dp2, frag_xy,
-			far_bias, frame.shadow_extent.z, frame.shadow_extent.w, true,
+			far_bias, frame.shadow_extent.z, frame.shadow_extent.w, fitted,
 		);
 	}
 	let cam_dist = length(frame.cam_eye_exposure.xyz - world_pos);
@@ -877,7 +887,7 @@ fn dir_to_equirect_uv(d: vec3<f32>) -> vec2<f32> {
 
 fn sample_env_tex_linear(uv: vec2<f32>) -> vec3<f32> {
 	let wrapped = vec2<f32>(fract(uv.x + 1.0), clamp(uv.y, 0.004, 0.996));
-	let s = textureSampleLevel(env_prefilter_tex, albedo_samp, wrapped, 0.0).rgb;
+	let s = textureSampleLevel(env_prefilter_tex, mat_env_samp, wrapped, 0.0).rgb;
 	return pow(max(s, vec3<f32>(0.0)), vec3<f32>(2.2));
 }
 
@@ -922,14 +932,29 @@ fn sample_env_specular(refl: vec3<f32>, l_sun: vec3<f32>, rough: f32) -> vec3<f3
 	return env_col;
 }
 
+fn apply_pbr_fog(hdr: vec3<f32>, world_pos: vec3<f32>) -> vec3<f32> {
+	let fog_near = pbr_fog.color_near.w;
+	let fog_far = pbr_fog.far_pad.x;
+	if (fog_far <= fog_near) {
+		return hdr;
+	}
+	let fog_dist = select(
+		length(frame.cam_eye_exposure.xyz - world_pos),
+		abs(dot(world_pos - frame.cam_eye_exposure.xyz, frame.cam_ortho_dir.xyz)),
+		frame.cam_ortho_dir.w > 0.5,
+	);
+	let fog_t = clamp((fog_dist - fog_near) / max(fog_far - fog_near, 1e-5), 0.0, 1.0);
+	return mix(hdr, pbr_fog.color_near.rgb, fog_t);
+}
+
 @fragment
 fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
 	// Sample all textures and screen-space derivatives in uniform control flow before any discard.
 	let texel = textureSample(albedo_tex, albedo_samp, in.uv);
-	let n_sample = textureSample(normal_tex, albedo_samp, in.uv).xyz;
-	let mr_sample = textureSample(mr_tex, albedo_samp, in.uv);
-	let ao_sample = textureSample(ao_tex, albedo_samp, in.uv).r;
-	let em_sample = textureSample(emissive_tex, albedo_samp, in.uv).rgb;
+	let n_sample = textureSample(normal_tex, mat_env_samp, in.uv).xyz;
+	let mr_sample = textureSample(mr_tex, mat_env_samp, in.uv);
+	let ao_sample = textureSample(ao_tex, mat_env_samp, in.uv).r;
+	let em_sample = textureSample(emissive_tex, mat_env_samp, in.uv).rgb;
 
 	let dp1 = dpdx(in.world_pos);
 	let dp2 = dpdy(in.world_pos);
@@ -943,6 +968,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 	let has_emissive = (flags & 8u) != 0u;
 	let is_double_sided = (flags & 16u) != 0u;
 	let is_blend = (flags & 32u) != 0u;
+	let is_unlit = (flags & 64u) != 0u;
+	let is_ground_normal = (flags & 128u) != 0u;
 
 	var n = in.normal;
 	if (dot(n, n) < 1e-12) { n = vec3<f32>(0.0, 0.0, 1.0); }
@@ -967,6 +994,9 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 			n = normalize(t_n * map_n.x + b_n * map_n.y + n * map_n.z);
 		}
 	}
+	if (is_ground_normal) {
+		n = vec3<f32>(0.0, 1.0, 0.0);
+	}
 
 	let dndu = dpdx(n);
 	let dndv = dpdy(n);
@@ -984,6 +1014,10 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 
 	let tex_linear = pow(max(texel.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
 	let albedo = max(in.albedo.rgb, vec3<f32>(0.0)) * tex_linear;
+	let emissive_out = select(in.emissive.rgb, in.emissive.rgb * pow(max(em_sample, vec3<f32>(0.0)), vec3<f32>(2.2)), has_emissive);
+	if (is_unlit && in.debug_info.x <= 0.5) {
+		return vec4<f32>(apply_pbr_fog(albedo + emissive_out, in.world_pos), out_alpha);
+	}
 	var metallic = clamp(in.mat_params.x, 0.0, 1.0);
 	var roughness = clamp(in.mat_params.y, 0.045, 1.0);
 	if (has_mr) {
@@ -1074,9 +1108,8 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 		coat_amb_spec = f_coat_env * coat_env_col * (0.92 - coat_rough * 0.62) * coat * coat_spec_occ;
 	}
 	let ibl_total = (amb_diff + amb_spec) * coat_atten_env + coat_amb_spec;
-	let emissive_out = select(in.emissive.rgb, in.emissive.rgb * pow(max(em_sample, vec3<f32>(0.0)), vec3<f32>(2.2)), has_emissive);
 
-	let hdr = lo_sun * shadow + lo_pts * ao_ss + ibl_total + emissive_out;
+	let hdr = apply_pbr_fog(lo_sun * shadow + lo_pts * ao_ss + ibl_total + emissive_out, in.world_pos);
 	return vec4<f32>(hdr, out_alpha);
 }
 "#
@@ -1391,8 +1424,10 @@ pub linear struct render.GpuCache {
 	pub u_ao_buf: gpu_api.Buffer
 	pub u_bloom_buf: gpu_api.Buffer
 	pub u_pbr_buf: gpu_api.Buffer
+	pub u_fog_buf: gpu_api.Buffer
 	pub u_lights_buf: gpu_api.Buffer
 	pub u_post_buf: gpu_api.Buffer
+	pub lut_cache: render.LutGpuCache
 	pub instance_buf: gpu_api.Buffer
 	pub instance_capacity: u64
 	pub joint_palette_buf: gpu_api.Buffer
@@ -1737,13 +1772,16 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 	let u_pbr_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 480u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move u_pbr_buf)
 
+	let u_fog_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: render.GPU_PBR_FOG_STRIDE, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+	errdefer gpu_api.Gpu.destroy_buffer(move u_fog_buf)
+
 	let u_lights_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: render.MAX_DYNAMIC_LIGHTS * 64u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move u_lights_buf)
 
 	let u_post_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 48u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move u_post_buf)
 
-	let instance_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 144u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+	let instance_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: render.GPU_PBR_INSTANCE_STRIDE, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
 	errdefer gpu_api.Gpu.destroy_buffer(move instance_buf)
 
 	let joint_palette_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
@@ -1821,10 +1859,12 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 		u_ao_buf: move u_ao_buf,
 		u_bloom_buf: move u_bloom_buf,
 		u_pbr_buf: move u_pbr_buf,
+		u_fog_buf: move u_fog_buf,
 		u_lights_buf: move u_lights_buf,
 		u_post_buf: move u_post_buf,
+		lut_cache: render.LutGpuCache.new(),
 		instance_buf: move instance_buf,
-		instance_capacity: 144u64,
+		instance_capacity: render.GPU_PBR_INSTANCE_STRIDE,
 		joint_palette_buf: move joint_palette_buf,
 		joint_palette_capacity: 64u64,
 		joint_bones_buf: move joint_bones_buf,
@@ -1922,8 +1962,10 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 		u_ao_buf,
 		u_bloom_buf,
 		u_pbr_buf,
+		u_fog_buf,
 		u_lights_buf,
 		u_post_buf,
+		lut_cache,
 		instance_buf,
 		joint_palette_buf,
 		joint_bones_buf,
@@ -1945,6 +1987,7 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 	shadow_mask_color.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
 	surface_depth_tex.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
 	pbr_pool.drain_with { move p => render.TransientPool.destroy(move p) }
+	render.LutGpuCache.destroy(move lut_cache)
 	gpu_api.Gpu.destroy_texture(move default_black_tex)
 	gpu_api.Gpu.destroy_texture(move default_normal_tex)
 	gpu_api.Gpu.destroy_texture(move default_white_tex)
@@ -1954,6 +1997,7 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 	gpu_api.Gpu.destroy_buffer(move readback_buf)
 	gpu_api.Gpu.destroy_buffer(move u_post_buf)
 	gpu_api.Gpu.destroy_buffer(move u_lights_buf)
+	gpu_api.Gpu.destroy_buffer(move u_fog_buf)
 	gpu_api.Gpu.destroy_buffer(move u_pbr_buf)
 	gpu_api.Gpu.destroy_buffer(move u_bloom_buf)
 	gpu_api.Gpu.destroy_buffer(move u_ao_buf)
@@ -2931,6 +2975,9 @@ pub struct render.PbrMaterial {
 	pub double_sided: bool = false
 	pub clearcoat: f32 = 0.0f32
 	pub clearcoat_roughness: f32 = 0.2f32
+	pub uv_rect: render.UvRect = render.UvRect {}
+	pub unlit: bool = false
+	pub ground_normal: bool = false
 }
 
 pub fn render.PbrMaterial.with_maps(
@@ -3168,6 +3215,9 @@ pub struct render.PbrScene {
 	pub sun_intensity: f32 = 3.2f32
 	pub ambient: render.Color
 	pub clear_color: render.Color = render.Color { r: 0.032f32, g: 0.045f32, b: 0.075f32, a: 1.0f32 }
+	pub fog_color: render.Color = render.Color { r: 0.032f32, g: 0.045f32, b: 0.075f32, a: 1.0f32 }
+	pub fog_near: f32 = 0.0f32
+	pub fog_far: f32 = 0.0f32
 	pub exposure: f32 = 1.15f32
 	pub bloom_strength: f32 = 0.55f32
 	pub bloom_threshold: f32 = 1.0f32
@@ -3199,6 +3249,8 @@ pub struct render.PbrScene {
 	pub custom_textures: Vec<assets.TextureData>
 	/// Content hash per custom texture. Zero makes the cache hash the pixels on every frame.
 	pub custom_hashes: Vec<u64> = []
+	/// Per-custom-texture albedo sampler mode (defaults to `.LinearRepeat` when omitted).
+	pub custom_texture_samplers: Vec<gpu_api.SamplerMode> = []
 	pub reflection_probe: Option<render.ReflectionProbe> = .None
 	pub lut_3d: Option<render.Lut3D> = .None
 	pub lut_intensity: f32 = 1.0f32
@@ -3271,10 +3323,7 @@ pub fn render.PbrScene.register_texture(mut scene: render.PbrScene, move tex: as
 
 /// Registers a texture whose `render.hash_texture_data` value is already known, so the cache can skip hashing it.
 pub fn render.PbrScene.register_hashed_texture(mut scene: render.PbrScene, move tex: assets.TextureData, hash: u64) -> u32 {
-	let id = render.custom_texture_id_for_index(scene.custom_textures.len())
-	scene.custom_textures.push(move tex)
-	scene.custom_hashes.push(hash)
-	id
+	scene.register_hashed_texture_with_sampler(move tex, hash, .LinearRepeat)
 }
 
 priv fn pbr_axis_extent(model: spatial.Mat4, radius: f32, axis: spatial.Vec3) -> f32 {
@@ -3730,6 +3779,8 @@ priv fn mat_map_flags(mat: render.PbrMaterial) -> f32 {
 		| (if mat.emissive_tex_id > 0u32 { 8u32 } else { 0u32 })
 		| (if mat.double_sided { 16u32 } else { 0u32 })
 		| (if is_blend_pipe_kind(mat_pipe_kind(mat)) { 32u32 } else { 0u32 })
+		| (if mat.unlit { 64u32 } else { 0u32 })
+		| (if mat.ground_normal { 128u32 } else { 0u32 })
 	f.to_f32()
 }
 
@@ -3891,6 +3942,7 @@ priv struct PbrBatch {
 	pub first_instance: u32 = 0u32
 	pub slot: u64 = 0u64
 	pub albedo_tex_slot: u64 = 0u64
+	pub albedo_sampler: gpu_api.SamplerMode = .LinearRepeat
 }
 
 priv fn pbr_key(d: PbrItem, shadow_only: bool) -> PbrBatchKey {
@@ -3991,27 +4043,17 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 }
 
 priv fn pbr_pack_instance(mut pbr_bytes: std.bytes.Bytes, d: PbrItem) {
-	d.model.push_bytes_le(mut pbr_bytes)
-	pbr_push_f32_le(mut pbr_bytes, d.material.albedo.r)
-	pbr_push_f32_le(mut pbr_bytes, d.material.albedo.g)
-	pbr_push_f32_le(mut pbr_bytes, d.material.albedo.b)
-	pbr_push_f32_le(mut pbr_bytes, d.material.albedo.a)
-	pbr_push_f32_le(mut pbr_bytes, d.material.emissive.r)
-	pbr_push_f32_le(mut pbr_bytes, d.material.emissive.g)
-	pbr_push_f32_le(mut pbr_bytes, d.material.emissive.b)
-	pbr_push_f32_le(mut pbr_bytes, 0.0f32)
-	pbr_push_f32_le(mut pbr_bytes, d.material.metallic)
-	pbr_push_f32_le(mut pbr_bytes, d.material.roughness)
-	pbr_push_f32_le(mut pbr_bytes, mat_alpha_cutoff(d.material))
-	pbr_push_f32_le(mut pbr_bytes, mat_map_flags(d.material))
-	pbr_push_f32_le(mut pbr_bytes, d.material.clearcoat)
-	pbr_push_f32_le(mut pbr_bytes, d.material.clearcoat_roughness)
-	pbr_push_f32_le(mut pbr_bytes, d.joint_base.to_f32())
-	pbr_push_f32_le(mut pbr_bytes, d.joint_count.to_f32())
-	pbr_push_f32_le(mut pbr_bytes, d.debug_mode.to_f32())
-	pbr_push_f32_le(mut pbr_bytes, d.debug_bone.to_f32())
-	pbr_push_f32_le(mut pbr_bytes, 0.0f32)
-	pbr_push_f32_le(mut pbr_bytes, 0.0f32)
+	let inst = render.GpuPbrInstance.from_parts(
+		d.model,
+		d.material,
+		mat_alpha_cutoff(d.material),
+		mat_map_flags(d.material),
+		d.joint_base,
+		d.joint_count,
+		d.debug_mode,
+		d.debug_bone,
+	)
+	render.GpuPbrInstance.push_bytes_le(inst, mut pbr_bytes)
 }
 
 priv fn pbr_grow(mut buf: gpu_api.Buffer, capacity: u64, needed: u64, usage: u64) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
@@ -4153,7 +4195,7 @@ priv fn pbr_masked_shadow_pass(
 		gpu_api.Gpu.bind_buffer(mut builder, 0u32, uniform, 0u64, 64u64)
 		gpu_api.Gpu.bind_buffer(mut builder, 2u32, cache.instance_buf, 0u64, cache.instance_capacity)
 		gpu_api.Gpu.bind_texture(mut builder, 3u32, cache.tex_handles[batches[i].albedo_tex_slot])
-		gpu_api.Gpu.bind_sampler(mut builder, 4u32, cache.sampler_linear)
+		gpu_api.Gpu.bind_sampler_mode(mut builder, 4u32, batches[i].albedo_sampler)
 		if key.skinned {
 			if key.pipe_kind == 1u32 {
 				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_skinned_masked_double_sided)
@@ -4212,6 +4254,8 @@ priv fn pbr_execute_3pass_cached(
 
 	let u_pbr_bytes = pbr_pack_frame_uniforms(scene, aspect, csm, light_count, shadow_dim)
 	gpu_api.Gpu.write_buffer(mut cache.u_pbr_buf, 0u64, u_pbr_bytes.view_of())
+	let u_fog_bytes = render.pack_pbr_fog(scene)
+	gpu_api.Gpu.write_buffer(mut cache.u_fog_buf, 0u64, u_fog_bytes.view_of())
 	gpu_api.Gpu.write_buffer(mut cache.u_lights_buf, 0u64, lights_bytes.view_of())
 
 	let use_ao = scene.ao_radius > 0.0f32
@@ -4327,7 +4371,7 @@ priv fn pbr_execute_3pass_cached(
 			let _ = pbr_cache_ensure_mesh(mut cache, scene.custom_meshes, key.mesh_id)?
 		}
 	}
-	let instances = std.bytes.Bytes.with_capacity((scene.draws.len() + scene.skinned_draws.len()) * 144u64)
+	let instances = std.bytes.Bytes.with_capacity((scene.draws.len() + scene.skinned_draws.len()) * render.GPU_PBR_INSTANCE_STRIDE)
 	for bi in 0..batches.len() {
 		let key = batches[bi].key
 		batches[bi].slot = if key.skinned {
@@ -4341,7 +4385,7 @@ priv fn pbr_execute_3pass_cached(
 				.None => fail gpu_api.Error.BadState,
 			}
 		}
-		batches[bi].first_instance = (instances.len() / 144u64).to_u32()
+		batches[bi].first_instance = (instances.len() / render.GPU_PBR_INSTANCE_STRIDE).to_u32()
 		for ii in 0..batches[bi].items.len() {
 			pbr_pack_instance(mut instances, batches[bi].items[ii])
 		}
@@ -4368,6 +4412,9 @@ priv fn pbr_execute_3pass_cached(
 		}
 		let tslot = pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.tex_id)?
 		batches[bi].albedo_tex_slot = tslot
+		let albedo_samp = scene.sampler_for_texture(key.tex_id)
+		batches[bi].albedo_sampler = albedo_samp
+		let mat_env_samp: gpu_api.SamplerMode = if cache.sampler_linear { .LinearRepeat } else { .NearestRepeat }
 		let nslot: Option<u64> = if key.normal_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.normal_tex_id)?) } else { .None }
 		let mrslot: Option<u64> = if key.mr_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.mr_tex_id)?) } else { .None }
 		let aoslot: Option<u64> = if key.ao_tex_id > 0u32 { .Some(pbr_cache_ensure_texture(mut cache, scene.custom_textures, scene.custom_hashes, key.ao_tex_id)?) } else { .None }
@@ -4381,7 +4428,7 @@ priv fn pbr_execute_3pass_cached(
 		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 0u32, cache.u_pbr_buf, 0u64, 480u64)
 		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 1u32, cache.instance_buf, 0u64, cache.instance_capacity)
 		gpu_api.Gpu.bind_texture(mut pbr_bgb, 2u32, cache.tex_handles[tslot])
-		gpu_api.Gpu.bind_sampler(mut pbr_bgb, 3u32, cache.sampler_linear)
+		gpu_api.Gpu.bind_sampler_mode(mut pbr_bgb, 3u32, albedo_samp)
 		gpu_api.Gpu.bind_texture(mut pbr_bgb, 4u32, cache.pbr_pool[0].textures[sh_near_slot])
 		gpu_api.Gpu.bind_texture(mut pbr_bgb, 5u32, cache.pbr_pool[0].textures[sh_far_slot])
 		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 6u32, cache.u_lights_buf, 0u64, render.MAX_DYNAMIC_LIGHTS * 64u64)
@@ -4415,6 +4462,8 @@ priv fn pbr_execute_3pass_cached(
 			gpu_api.Gpu.bind_buffer(mut pbr_bgb, 14u32, cache.joint_palette_buf, 0u64, cache.joint_palette_capacity)
 			gpu_api.Gpu.bind_buffer(mut pbr_bgb, 15u32, cache.joint_bones_buf, 0u64, cache.joint_bones_capacity)
 		}
+		gpu_api.Gpu.bind_sampler_mode(mut pbr_bgb, 16u32, mat_env_samp)
+		gpu_api.Gpu.bind_buffer(mut pbr_bgb, 17u32, cache.u_fog_buf, 0u64, render.GPU_PBR_FOG_STRIDE)
 		pbr_bgs.push_linear(gpu_api.Gpu.build_bind_group(move pbr_bgb))
 	}
 
@@ -4745,6 +4794,7 @@ priv fn pbr_execute_3pass_cached(
 	}
 
 	render.pbr_finish_post_pass(
+		mut cache.lut_cache,
 		move enc_bloom,
 		post_pipe,
 		cache.pipe_post,
@@ -4756,6 +4806,35 @@ priv fn pbr_execute_3pass_cached(
 		scene.lut_3d,
 		scene.lut_intensity,
 	)?
+}
+
+/// Renders `scene` into an arbitrary `target` texture or swapchain view of format `target_format`.
+pub fn render.render_pbr_to_target(
+	mut cache: render.GpuCache,
+	scene: render.PbrScene,
+	target: gpu_api.TargetRef,
+	target_format: gpu_api.TextureFormat,
+	width: u32,
+	height: u32,
+) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let caps = gpu_api.Gpu.capabilities()
+	if target_format == .Rgba8Unorm {
+		pbr_execute_3pass_cached(mut cache, scene, target, target_format, cache.pipe_post, width, height)?
+	} else if target_format == caps.swapchain_format {
+		pbr_execute_3pass_cached(mut cache, scene, target, target_format, cache.pipe_post_surface, width, height)?
+	} else {
+		let custom_pipe = gpu_api.Gpu.create_render_pipeline(
+			cache.shader_post, "vs_post", "fs_post",
+			gpu_api.RenderPipelineDesc {
+				color_format: target_format,
+				depth_format: .None,
+				cull_back: false,
+				vertex_layout: .None,
+			},
+		)?
+		defer gpu_api.Gpu.destroy_render_pipeline(move custom_pipe)
+		pbr_execute_3pass_cached(mut cache, scene, target, target_format, custom_pipe, width, height)?
+	}
 }
 
 pub fn render.render_pbr_offscreen_cached(
@@ -4780,7 +4859,7 @@ pub fn render.render_pbr_offscreen_cached(
 		cache.buffer_allocations += 1u64
 	}
 
-	pbr_execute_3pass_cached(mut cache, scene, ldr_tex.target(), .Rgba8Unorm, cache.pipe_post, width, height)?
+	render.render_pbr_to_target(mut cache, scene, ldr_tex.target(), .Rgba8Unorm, width, height)?
 
 	let enc = gpu_api.Gpu.begin_encoder()
 	gpu_api.Gpu.copy_tex_to_buf(mut enc, ldr_tex, cache.readback_buf, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: height })
@@ -4906,153 +4985,5 @@ pub fn render.render_pbr_to_surface_cached(
 	let height = if caps.swapchain_height > 0u32 { caps.swapchain_height } else { 720u32 }
 	let sc = gpu_api.Gpu.acquire_swapchain_texture()?
 	defer gpu_api.Gpu.present_swapchain_texture(move sc)
-	pbr_execute_3pass_cached(mut cache, scene, sc.target(), caps.swapchain_format, cache.pipe_post_surface, width, height)?
-}
-
-priv fn pbr_model(tx: f32, ty: f32, tz: f32, yaw: f32, pitch: f32, sx: f32, sy: f32, sz: f32) -> spatial.Mat4 {
-	let tr = spatial.Mat4.translation(spatial.Vec3.new(tx, ty, tz))
-	let ry = spatial.Mat4.rotate_y(yaw)
-	let rx = spatial.Mat4.rotate_x(pitch)
-	let sc = spatial.Mat4.scale(spatial.Vec3.new(sx, sy, sz))
-	tr.mul(ry).mul(rx).mul(sc)
-}
-
-pub fn render.build_pbr_showcase_scene() -> render.PbrScene {
-	let scene = render.PbrScene.new()
-	scene.camera = render.Camera3D {
-		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
-		eye: spatial.Vec3.new(0.15f32, 3.25f32, 6.95f32),
-		target: spatial.Vec3.new(0.10f32, 0.90f32, -0.30f32),
-		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
-		fov_y_rad: 0.78f32,
-		z_near: 0.1f32,
-		z_far: 120.0f32,
-	}
-	scene.sun_dir = spatial.Vec3.new(-0.68f32, 0.58f32, 0.34f32).normalize()
-	scene.sun_color = render.Color.rgb(1.0f32, 0.93f32, 0.80f32)
-	scene.sun_intensity = 3.5f32
-	scene.ambient = render.Color.rgb(0.14f32, 0.18f32, 0.26f32)
-	scene.exposure = 1.15f32
-	scene.bloom_strength = 0.85f32
-
-	scene.add_light(render.PointLight {
-		pos: spatial.Vec3.new(-3.0f32, 1.55f32, 1.9f32),
-		color: render.Color.rgb(1.0f32, 0.44f32, 0.10f32),
-		intensity: 24.0f32,
-		radius: 12.0f32,
-	})
-	scene.add_light(render.PointLight {
-		pos: spatial.Vec3.new(2.25f32, 1.45f32, 0.55f32),
-		color: render.Color.rgb(0.12f32, 0.88f32, 1.0f32),
-		intensity: 18.0f32,
-		radius: 10.0f32,
-	})
-	scene.add_light(render.PointLight {
-		pos: spatial.Vec3.new(0.2f32, 2.3f32, -3.4f32),
-		color: render.Color.rgb(0.92f32, 0.24f32, 0.76f32),
-		intensity: 11.0f32,
-		radius: 10.0f32,
-	})
-
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_CUBE,
-		material: render.PbrMaterial {
-			albedo: render.Color.rgb(0.58f32, 0.60f32, 0.66f32),
-			metallic: 0.06f32,
-			roughness: 0.56f32,
-			tex_id: render.TEX_CHECKER,
-		},
-		model: pbr_model(0.0f32, -0.25f32, 0.0f32, 0.0f32, 0.0f32, 18.0f32, 0.5f32, 18.0f32),
-	})
-
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_SPHERE,
-		material: render.PbrMaterial {
-			albedo: render.Color.rgb(0.95f32, 0.96f32, 0.99f32),
-			metallic: 1.0f32,
-			roughness: 0.08f32,
-			tex_id: render.TEX_WHITE,
-		},
-		model: pbr_model(-2.15f32, 1.05f32, 0.35f32, 0.0f32, 0.0f32, 1.05f32, 1.05f32, 1.05f32),
-	})
-
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_SPHERE,
-		material: render.PbrMaterial {
-			albedo: render.Color.rgb(0.84f32, 0.34f32, 0.20f32),
-			metallic: 0.0f32,
-			roughness: 0.86f32,
-			tex_id: render.TEX_WHITE,
-		},
-		model: pbr_model(0.15f32, 1.05f32, -0.95f32, 0.0f32, 0.0f32, 1.05f32, 1.05f32, 1.05f32),
-	})
-
-	let crystal_mat = render.PbrMaterial {
-		albedo: render.Color.rgb(0.24f32, 0.94f32, 1.0f32),
-		metallic: 0.20f32,
-		roughness: 0.14f32,
-		emissive: render.Color.rgb(0.35f32, 3.4f32, 4.4f32),
-		tex_id: render.TEX_WHITE,
-	}
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_CONE,
-		material: crystal_mat,
-		model: pbr_model(2.25f32, 1.85f32, 0.55f32, 0.4f32, 0.0f32, 0.62f32, 1.10f32, 0.62f32),
-	})
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_CONE,
-		material: crystal_mat,
-		model: pbr_model(2.25f32, 0.75f32, 0.55f32, 0.4f32, 3.14159265f32, 0.62f32, 1.10f32, 0.62f32),
-	})
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_CYLINDER,
-		material: render.PbrMaterial {
-			albedo: render.Color.rgb(0.18f32, 0.20f32, 0.26f32),
-			metallic: 0.65f32,
-			roughness: 0.34f32,
-			tex_id: render.TEX_WHITE,
-		},
-		model: pbr_model(2.25f32, 0.14f32, 0.55f32, 0.0f32, 0.0f32, 0.72f32, 0.28f32, 0.72f32),
-	})
-
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_TORUS,
-		material: render.PbrMaterial {
-			albedo: render.Color.rgb(1.0f32, 0.78f32, 0.26f32),
-			metallic: 0.96f32,
-			roughness: 0.22f32,
-			tex_id: render.TEX_WHITE,
-		},
-		model: pbr_model(-0.55f32, 0.72f32, 1.35f32, 0.55f32, 1.05f32, 0.78f32, 0.78f32, 0.78f32),
-	})
-
-	let pillar_mat = render.PbrMaterial {
-		albedo: render.Color.rgb(0.46f32, 0.48f32, 0.54f32),
-		metallic: 0.12f32,
-		roughness: 0.68f32,
-		tex_id: render.TEX_BRICK,
-	}
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_CUBE,
-		material: pillar_mat,
-		model: pbr_model(-4.1f32, 1.55f32, -2.0f32, 0.25f32, 0.0f32, 0.85f32, 3.1f32, 0.85f32),
-	})
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_CUBE,
-		material: pillar_mat,
-		model: pbr_model(3.9f32, 1.35f32, -2.3f32, -0.35f32, 0.0f32, 0.85f32, 2.7f32, 0.85f32),
-	})
-	scene.add_draw(render.PbrMeshDraw {
-		mesh_id: render.MESH_SPHERE,
-		material: render.PbrMaterial {
-			albedo: render.Color.rgb(1.0f32, 0.62f32, 0.20f32),
-			metallic: 0.0f32,
-			roughness: 0.2f32,
-			emissive: render.Color.rgb(4.0f32, 1.55f32, 0.22f32),
-			tex_id: render.TEX_WHITE,
-		},
-		model: pbr_model(-3.0f32, 1.55f32, 1.9f32, 0.0f32, 0.0f32, 0.22f32, 0.22f32, 0.22f32),
-	})
-
-	scene
+	render.render_pbr_to_target(mut cache, scene, sc.target(), caps.swapchain_format, width, height)?
 }

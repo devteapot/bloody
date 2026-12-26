@@ -1,0 +1,299 @@
+namespace render
+
+/// Normalized sub-rectangle inside a 2D texture or sprite atlas (`u0, v0` origin and `du, dv` extent).
+@derive(Copy, ecs.CanonicalEq, std.Show, std.Json)
+pub struct render.UvRect {
+	pub u0: f32 = 0.0f32
+	pub v0: f32 = 0.0f32
+	pub du: f32 = 1.0f32
+	pub dv: f32 = 1.0f32
+}
+
+/// Returns the full `[0, 1] x [0, 1]` UV rectangle.
+pub fn render.UvRect.full() -> render.UvRect {
+	render.UvRect { u0: 0.0f32, v0: 0.0f32, du: 1.0f32, dv: 1.0f32 }
+}
+
+/// Builds a normalized `render.UvRect` from pixel coordinates inside an atlas of size `atlas_w x atlas_h`.
+pub fn render.UvRect.from_pixels(x: u32, y: u32, w: u32, h: u32, atlas_w: u32, atlas_h: u32) -> render.UvRect {
+	let aw = if atlas_w > 0u32 { atlas_w.to_f32() } else { 1.0f32 }
+	let ah = if atlas_h > 0u32 { atlas_h.to_f32() } else { 1.0f32 }
+	render.UvRect {
+		u0: x.to_f32() / aw,
+		v0: y.to_f32() / ah,
+		du: w.to_f32() / aw,
+		dv: h.to_f32() / ah,
+	}
+}
+
+/// Byte size of one `render.GpuPbrFog` record in GPU storage buffers.
+pub const render.GPU_PBR_FOG_STRIDE: u64 = 32u64
+
+/// GPU storage record matching `struct GpuPbrFog` in `SHADER_PBR_WGSL`.
+///
+/// Layout (32 bytes, 16-byte aligned, zero implicit padding):
+/// - `color_near` (offset 0): `(fog_color.r, fog_color.g, fog_color.b, fog_near)`
+/// - `far_pad` (offset 16): `(fog_far, 0.0, 0.0, 0.0)`
+@repr(C, nopad)
+@derive(abi.Wgsl, Copy)
+pub struct render.GpuPbrFog {
+	pub color_near: simd<f32, 4>
+	pub far_pad: simd<f32, 4>
+}
+
+/// Returns the `abi.Wgsl`-generated WGSL struct declaration for `render.GpuPbrFog`.
+pub fn render.GpuPbrFog.wgsl_decl() -> str {
+	let probe: Option<render.GpuPbrFog> = Option.None
+	abi.Wgsl.wgsl_decl(probe)
+}
+
+/// Builds a `render.GpuPbrFog` record from `scene`.
+pub fn render.GpuPbrFog.from_scene(scene: render.PbrScene) -> render.GpuPbrFog {
+	render.GpuPbrFog {
+		color_near: std.simd.f32x4.from_array([
+			scene.fog_color.r,
+			scene.fog_color.g,
+			scene.fog_color.b,
+			scene.fog_near,
+		]),
+		far_pad: std.simd.f32x4.from_array([
+			scene.fog_far,
+			0.0f32,
+			0.0f32,
+			0.0f32,
+		]),
+	}
+}
+
+priv fn fog_push_f32x4_le(mut out: std.bytes.Bytes, v: simd<f32, 4>) {
+	let lanes = v.to_array()
+	out.push_u32_le(std.f32.to_bits(lanes[0]))
+	out.push_u32_le(std.f32.to_bits(lanes[1]))
+	out.push_u32_le(std.f32.to_bits(lanes[2]))
+	out.push_u32_le(std.f32.to_bits(lanes[3]))
+}
+
+/// Appends one 32-byte little-endian `render.GpuPbrFog` record.
+pub fn render.GpuPbrFog.push_bytes_le(fog: render.GpuPbrFog, mut out: std.bytes.Bytes) {
+	fog_push_f32x4_le(mut out, fog.color_near)
+	fog_push_f32x4_le(mut out, fog.far_pad)
+}
+
+/// Encodes `scene`'s forward distance fog parameters into a 32-byte little-endian GPU payload.
+pub fn render.pack_pbr_fog(scene: render.PbrScene) -> Vec<u8> {
+	let out = std.bytes.Bytes.with_capacity(render.GPU_PBR_FOG_STRIDE)
+	render.GpuPbrFog.push_bytes_le(render.GpuPbrFog.from_scene(scene), mut out)
+	std.bytes.Bytes.into_vec(move out)
+}
+
+/// Registers a custom texture with an explicit `gpu_api.SamplerMode` for its albedo binding.
+pub fn render.PbrScene.register_texture_with_sampler(
+	mut scene: render.PbrScene,
+	move tex: assets.TextureData,
+	sampler: gpu_api.SamplerMode,
+) -> u32 {
+	scene.register_hashed_texture_with_sampler(move tex, 0u64, sampler)
+}
+
+/// Registers a pre-hashed custom texture with an explicit `gpu_api.SamplerMode` for its albedo binding.
+pub fn render.PbrScene.register_hashed_texture_with_sampler(
+	mut scene: render.PbrScene,
+	move tex: assets.TextureData,
+	hash: u64,
+	sampler: gpu_api.SamplerMode,
+) -> u32 {
+	let idx = scene.custom_textures.len()
+	if scene.custom_hashes.len() < idx {
+		for _ in scene.custom_hashes.len()..idx {
+			scene.custom_hashes.push(0u64)
+		}
+	}
+	if scene.custom_texture_samplers.len() < idx {
+		for _ in scene.custom_texture_samplers.len()..idx {
+			scene.custom_texture_samplers.push(.LinearRepeat)
+		}
+	}
+	let id = render.custom_texture_id_for_index(idx)
+	scene.custom_textures.push(move tex)
+	scene.custom_hashes.push(hash)
+	scene.custom_texture_samplers.push(sampler)
+	id
+}
+
+/// Resolves the `gpu_api.SamplerMode` for `tex_id`, defaulting unspecified textures to `.LinearRepeat`.
+pub fn render.PbrScene.sampler_for_texture(scene: render.PbrScene, tex_id: u32) -> gpu_api.SamplerMode {
+	if render.custom_texture_index_from_id(tex_id) is .Some(idx) {
+		if idx < scene.custom_texture_samplers.len() {
+			return scene.custom_texture_samplers[idx]
+		}
+	}
+	.LinearRepeat
+}
+
+/// Configures `scene` for palette-preserving 2.5D pixel-art rendering with neutral tonemapping and no post FX.
+pub fn render.PbrScene.apply_pixel_art_preset(mut scene: render.PbrScene) {
+	scene.tonemap = render.TONEMAP_NONE
+	scene.exposure = 1.0f32
+	scene.bloom_strength = 0.0f32
+	scene.vignette = 0.0f32
+	scene.fxaa = false
+	scene.ao_radius = 0.0f32
+	scene.lut_3d = .None
+	scene.fog_near = 0.0f32
+	scene.fog_far = 0.0f32
+}
+
+/// Creates a new `render.PbrScene` initialized with the palette-preserving pixel-art preset.
+pub fn render.PbrScene.pixel_art() -> render.PbrScene {
+	let scene = render.PbrScene.new()
+	render.PbrScene.apply_pixel_art_preset(mut scene)
+	scene
+}
+
+priv fn pbr_model(tx: f32, ty: f32, tz: f32, yaw: f32, pitch: f32, sx: f32, sy: f32, sz: f32) -> spatial.Mat4 {
+	let tr = spatial.Mat4.translation(spatial.Vec3.new(tx, ty, tz))
+	let ry = spatial.Mat4.rotate_y(yaw)
+	let rx = spatial.Mat4.rotate_x(pitch)
+	let sc = spatial.Mat4.scale(spatial.Vec3.new(sx, sy, sz))
+	tr.mul(ry).mul(rx).mul(sc)
+}
+
+pub fn render.build_pbr_showcase_scene() -> render.PbrScene {
+	let scene = render.PbrScene.new()
+	scene.camera = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.15f32, 3.25f32, 6.95f32),
+		target: spatial.Vec3.new(0.10f32, 0.90f32, -0.30f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.78f32,
+		z_near: 0.1f32,
+		z_far: 120.0f32,
+	}
+	scene.sun_dir = spatial.Vec3.new(-0.68f32, 0.58f32, 0.34f32).normalize()
+	scene.sun_color = render.Color.rgb(1.0f32, 0.93f32, 0.80f32)
+	scene.sun_intensity = 3.5f32
+	scene.ambient = render.Color.rgb(0.14f32, 0.18f32, 0.26f32)
+	scene.exposure = 1.15f32
+	scene.bloom_strength = 0.85f32
+
+	scene.add_light(render.PointLight {
+		pos: spatial.Vec3.new(-3.0f32, 1.55f32, 1.9f32),
+		color: render.Color.rgb(1.0f32, 0.44f32, 0.10f32),
+		intensity: 24.0f32,
+		radius: 12.0f32,
+	})
+	scene.add_light(render.PointLight {
+		pos: spatial.Vec3.new(2.25f32, 1.45f32, 0.55f32),
+		color: render.Color.rgb(0.12f32, 0.88f32, 1.0f32),
+		intensity: 18.0f32,
+		radius: 10.0f32,
+	})
+	scene.add_light(render.PointLight {
+		pos: spatial.Vec3.new(0.2f32, 2.3f32, -3.4f32),
+		color: render.Color.rgb(0.92f32, 0.24f32, 0.76f32),
+		intensity: 11.0f32,
+		radius: 10.0f32,
+	})
+
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: render.PbrMaterial {
+			albedo: render.Color.rgb(0.58f32, 0.60f32, 0.66f32),
+			metallic: 0.06f32,
+			roughness: 0.56f32,
+			tex_id: render.TEX_CHECKER,
+		},
+		model: pbr_model(0.0f32, -0.25f32, 0.0f32, 0.0f32, 0.0f32, 18.0f32, 0.5f32, 18.0f32),
+	})
+
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_SPHERE,
+		material: render.PbrMaterial {
+			albedo: render.Color.rgb(0.95f32, 0.96f32, 0.99f32),
+			metallic: 1.0f32,
+			roughness: 0.08f32,
+			tex_id: render.TEX_WHITE,
+		},
+		model: pbr_model(-2.15f32, 1.05f32, 0.35f32, 0.0f32, 0.0f32, 1.05f32, 1.05f32, 1.05f32),
+	})
+
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_SPHERE,
+		material: render.PbrMaterial {
+			albedo: render.Color.rgb(0.84f32, 0.34f32, 0.20f32),
+			metallic: 0.0f32,
+			roughness: 0.86f32,
+			tex_id: render.TEX_WHITE,
+		},
+		model: pbr_model(0.15f32, 1.05f32, -0.95f32, 0.0f32, 0.0f32, 1.05f32, 1.05f32, 1.05f32),
+	})
+
+	let crystal_mat = render.PbrMaterial {
+		albedo: render.Color.rgb(0.24f32, 0.94f32, 1.0f32),
+		metallic: 0.20f32,
+		roughness: 0.14f32,
+		emissive: render.Color.rgb(0.35f32, 3.4f32, 4.4f32),
+		tex_id: render.TEX_WHITE,
+	}
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CONE,
+		material: crystal_mat,
+		model: pbr_model(2.25f32, 1.85f32, 0.55f32, 0.4f32, 0.0f32, 0.62f32, 1.10f32, 0.62f32),
+	})
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CONE,
+		material: crystal_mat,
+		model: pbr_model(2.25f32, 0.75f32, 0.55f32, 0.4f32, 3.14159265f32, 0.62f32, 1.10f32, 0.62f32),
+	})
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CYLINDER,
+		material: render.PbrMaterial {
+			albedo: render.Color.rgb(0.18f32, 0.20f32, 0.26f32),
+			metallic: 0.65f32,
+			roughness: 0.34f32,
+			tex_id: render.TEX_WHITE,
+		},
+		model: pbr_model(2.25f32, 0.14f32, 0.55f32, 0.0f32, 0.0f32, 0.72f32, 0.28f32, 0.72f32),
+	})
+
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_TORUS,
+		material: render.PbrMaterial {
+			albedo: render.Color.rgb(1.0f32, 0.78f32, 0.26f32),
+			metallic: 0.96f32,
+			roughness: 0.22f32,
+			tex_id: render.TEX_WHITE,
+		},
+		model: pbr_model(-0.55f32, 0.72f32, 1.35f32, 0.55f32, 1.05f32, 0.78f32, 0.78f32, 0.78f32),
+	})
+
+	let pillar_mat = render.PbrMaterial {
+		albedo: render.Color.rgb(0.46f32, 0.48f32, 0.54f32),
+		metallic: 0.12f32,
+		roughness: 0.68f32,
+		tex_id: render.TEX_BRICK,
+	}
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: pillar_mat,
+		model: pbr_model(-4.1f32, 1.55f32, -2.0f32, 0.25f32, 0.0f32, 0.85f32, 3.1f32, 0.85f32),
+	})
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: pillar_mat,
+		model: pbr_model(3.9f32, 1.35f32, -2.3f32, -0.35f32, 0.0f32, 0.85f32, 2.7f32, 0.85f32),
+	})
+	scene.add_draw(render.PbrMeshDraw {
+		mesh_id: render.MESH_SPHERE,
+		material: render.PbrMaterial {
+			albedo: render.Color.rgb(1.0f32, 0.62f32, 0.20f32),
+			metallic: 0.0f32,
+			roughness: 0.2f32,
+			emissive: render.Color.rgb(4.0f32, 1.55f32, 0.22f32),
+			tex_id: render.TEX_WHITE,
+		},
+		model: pbr_model(-3.0f32, 1.55f32, 1.9f32, 0.0f32, 0.0f32, 0.22f32, 0.22f32, 0.22f32),
+	})
+
+	scene
+}
