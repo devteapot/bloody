@@ -1,0 +1,183 @@
+namespace gpu_native
+
+test "gpu_native contains bad WGSL and allows subsequent valid submit" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let bad_wgsl = "this is not valid wgsl @@@"
+			let bad_failed = try {
+				let sh = gpu_api.Gpu.compile_shader(.Wgsl, bad_wgsl)?
+				gpu_api.Gpu.destroy_shader(move sh)
+				false
+			} catch {
+				gpu_api.Error.DeviceError(_) => true,
+				gpu_api.Error.BadState => true,
+				gpu_api.Error.InvalidHandle => false,
+				gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(bad_failed)
+
+			let good_wgsl = "@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>; @compute @workgroup_size(1) fn main() { out_buf[0] = 77u; }"
+			let sh = gpu_api.Gpu.compile_shader(.Wgsl, good_wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move sh)
+			let pipe = gpu_api.Gpu.create_compute_pipeline(sh, "main")?
+			defer gpu_api.Gpu.destroy_compute_pipeline(move pipe)
+			let buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 4u64,
+				usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move buf)
+			let staging = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 4u64,
+				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move staging)
+			let bgb = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, buf, 0u64, 4u64)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)
+			defer gpu_api.Gpu.destroy_bind_group(move bg)
+
+			let enc = gpu_api.Gpu.begin_encoder()
+			let pass = gpu_api.Gpu.begin_compute(move enc)
+			gpu_api.Gpu.set_compute_pipeline(mut pass, pipe)
+			gpu_api.Gpu.set_compute_bind_group(mut pass, 0u32, bg)
+			gpu_api.Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)
+			let enc2 = gpu_api.Gpu.end_compute(move pass)
+			gpu_api.Gpu.copy_buffer(mut enc2, buf, 0u64, staging, 0u64, 4u64)
+			let cmd = gpu_api.Gpu.finish(move enc2)
+			let fence = gpu_api.Gpu.submit(move cmd)?
+			assert(gpu_native.wait_fence(dev, fence))
+			gpu_api.Gpu.release_fence(move fence)
+
+			let ticket = gpu_api.Gpu.request_readback(staging, 0u64, 4u64)?
+			let out_bytes = Vec.zeroed_u8(4u64)
+			let read_opt = gpu_api.readback_finish(gpu_api.Gpu.poll_readback(move ticket, mut out_bytes.items.slice_mut(0u64, 4u64)))
+			assert(read_opt == .Some(4u64))
+			let val = out_bytes[0].to_u32() | (out_bytes[1].to_u32() << 8u32) | (out_bytes[2].to_u32() << 16u32) | (out_bytes[3].to_u32() << 24u32)
+			assert(val == 77u32)
+		}
+	}
+}
+
+test "gpu_native contains draw without pipeline without aborting" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let target = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 16u32,
+				height: 16u32,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT,
+				mip_levels: 1u32,
+				sample_count: 1u32,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move target)
+			let enc = gpu_api.Gpu.begin_encoder()
+			let pass = gpu_api.Gpu.begin_render(move enc, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment {
+					target: gpu_api.Texture.target(target),
+					resolve_target: .None,
+					load_op: .Clear,
+					store_op: .Store,
+					clear_color: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				}],
+				depth_attachment: .None,
+			})
+			gpu_api.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)
+			let enc2 = gpu_api.Gpu.end_render(move pass)
+			let cmd = gpu_api.Gpu.finish(move enc2)
+			let submit_failed = try {
+				let fence = gpu_api.Gpu.submit(move cmd)?
+				gpu_api.Gpu.release_fence(move fence)
+				false
+			} catch {
+				gpu_api.Error.DeviceError(_) => true,
+				gpu_api.Error.BadState => true,
+				gpu_api.Error.InvalidHandle => false,
+				gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(submit_failed)
+			assert(gpu_api.Gpu.poll_error().is_some())
+
+			// A valid subsequent empty submit must still succeed.
+			let enc3 = gpu_api.Gpu.begin_encoder()
+			let cmd3 = gpu_api.Gpu.finish(move enc3)
+			let f3 = gpu_api.Gpu.submit(move cmd3)?
+			assert(gpu_native.wait_fence(dev, f3))
+			gpu_api.Gpu.release_fence(move f3)
+		}
+	}
+}
+
+test "gpu_native assigns monotonic device_gen and rejects cross-device handles" {
+	provide { gpu_native.NativeShim } {
+		let dev_a = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev_a)
+		let dev_b = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev_b)
+
+		let gen_a = provide { gpu_native.Gpu.Native(dev_a) } { gpu_api.Gpu.device_gen() }
+		let gen_b = provide { gpu_native.Gpu.Native(dev_b) } { gpu_api.Gpu.device_gen() }
+		assert(gen_a > 0u64)
+		assert(gen_b > gen_a)
+
+		provide { gpu_native.Gpu.Native(dev_a) } {
+			let wgsl = "@compute @workgroup_size(1) fn main() {}"
+			let sh_a = gpu_api.Gpu.compile_shader(.Wgsl, wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move sh_a)
+			let buf_a = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64,
+				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move buf_a)
+
+			provide { gpu_native.Gpu.Native(dev_b) } {
+				let pipe_rejected = try {
+					let p = gpu_api.Gpu.create_compute_pipeline(sh_a, "main")?
+					gpu_api.Gpu.destroy_compute_pipeline(move p)
+					false
+				} catch {
+					gpu_api.Error.InvalidHandle => true,
+					gpu_api.Error.BadState => false,
+					gpu_api.Error.SwapchainOutdated => false,
+					gpu_api.Error.DeviceError(_) => false,
+				}
+				assert(pipe_rejected)
+
+				let rb_rejected = try {
+					let t = gpu_api.Gpu.request_readback(buf_a, 0u64, 16u64)?
+					gpu_api.Gpu.discard_readback(move t)
+					false
+				} catch {
+					gpu_api.Error.InvalidHandle => true,
+					gpu_api.Error.BadState => false,
+					gpu_api.Error.SwapchainOutdated => false,
+					gpu_api.Error.DeviceError(_) => false,
+				}
+				assert(rb_rejected)
+			}
+		}
+	}
+}
+
+test "gpu_native reports adapter metadata and supports readback discard" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let caps = gpu_api.Gpu.capabilities()
+			assert(!caps.backend_name.is_empty())
+			assert(!gpu_native.device_lost(dev))
+
+			let buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64,
+				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move buf)
+			let ticket = gpu_api.Gpu.request_readback(buf, 0u64, 16u64)?
+			gpu_api.Gpu.discard_readback(move ticket)
+		}
+	}
+}

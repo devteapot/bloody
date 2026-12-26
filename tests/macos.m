@@ -16,7 +16,7 @@ uint64_t bgn_begin_render(uint64_t, const uint8_t *, size_t,
                           uint32_t, uint64_t, uint32_t, uint32_t, float);
 uint64_t bgn_end_render(uint64_t);
 uint64_t bgn_finish_encoder(uint64_t);
-uint32_t bgn_submit(uint64_t, uint64_t);
+uint64_t bgn_submit(uint64_t, uint64_t);
 uint32_t bgn_present_swapchain(uint64_t);
 uint32_t bgn_error_count(uint64_t);
 uint64_t ban_init(uint32_t);

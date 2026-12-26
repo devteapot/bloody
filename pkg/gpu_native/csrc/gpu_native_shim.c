@@ -3,12 +3,25 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 
 #define BGN_MAX_SURFACES 8u
 #define BGN_DEFAULT_MAX_TEXTURE_DIM_2D 8192u
+
+static _Atomic uint64_t g_next_device_gen = 1;
+
+typedef struct BgnCallbackState {
+    _Atomic uint32_t refcount;
+    _Atomic uint32_t lost_ref_claimed;
+    _Atomic uint32_t error_count;
+    _Atomic uint32_t reported_error_count;
+    _Atomic uint32_t device_lost;
+    _Atomic uint32_t shutting_down;
+    _Atomic uint64_t completed_seq;
+} BgnCallbackState;
 
 typedef struct BgnTexture {
     WGPUTexture texture;
@@ -53,8 +66,13 @@ typedef struct BgnDevice {
     BgnSurfaceSlot surfaces[BGN_MAX_SURFACES];
     uint32_t active_surface;
     uint32_t backend_type;
-    uint32_t error_count;
-    uint32_t reported_error_count;
+    uint32_t adapter_type;
+    uint32_t vendor_id;
+    uint32_t device_id;
+    char adapter_name[128];
+    uint32_t last_acquire_status;
+    uint64_t device_gen;
+    BgnCallbackState *cb;
     uint32_t has_polygon_mode_line;
     uint32_t has_texture_compression_bc;
     uint32_t has_texture_compression_etc2;
@@ -63,11 +81,10 @@ typedef struct BgnDevice {
     uint32_t has_timestamp_inside_encoders;
     uint64_t last_cpu_ts_ns;
     uint64_t submit_seq;
-    volatile uint64_t completed_seq;
     uint64_t next_pipeline_id;
 } BgnDevice;
 
-static uint64_t g_bgn_device_epoch = 0;
+static _Atomic uint64_t g_bgn_device_epoch = 0;
 
 typedef struct BgnRenderPipeline {
     WGPURenderPipeline pipe;
@@ -94,7 +111,7 @@ typedef struct BgnQuerySet {
 } BgnQuerySet;
 
 typedef struct BgnWorkTicket {
-    BgnDevice *dev;
+    BgnCallbackState *cb;
     uint64_t seq;
 } BgnWorkTicket;
 
@@ -145,11 +162,14 @@ typedef struct BgnComputePass {
 
 typedef struct BgnReadback {
     BgnDevice *dev;
+    BgnCallbackState *cb;
     WGPUBuffer buf;
     uint64_t offset;
     uint64_t size;
-    volatile uint32_t done;
-    volatile uint32_t status;
+    _Atomic uint32_t refcount;
+    _Atomic uint32_t done;
+    _Atomic uint32_t status;
+    _Atomic uint32_t unmapped;
 } BgnReadback;
 
 static WGPUStringView bgn_sv(const uint8_t *ptr, size_t len) {
@@ -159,11 +179,105 @@ static WGPUStringView bgn_sv(const uint8_t *ptr, size_t len) {
     return sv;
 }
 
+static BgnCallbackState *bgn_cb_state_new(void) {
+    BgnCallbackState *s = (BgnCallbackState *)calloc(1, sizeof(BgnCallbackState));
+    if (!s) return NULL;
+    atomic_init(&s->refcount, 1u);
+    atomic_init(&s->lost_ref_claimed, 0u);
+    atomic_init(&s->error_count, 0u);
+    atomic_init(&s->reported_error_count, 0u);
+    atomic_init(&s->device_lost, 0u);
+    atomic_init(&s->shutting_down, 0u);
+    atomic_init(&s->completed_seq, 0u);
+    return s;
+}
+
+static void bgn_cb_state_ref(BgnCallbackState *s) {
+    if (s) {
+        atomic_fetch_add_explicit(&s->refcount, 1u, memory_order_relaxed);
+    }
+}
+
+static void bgn_cb_state_unref(BgnCallbackState *s) {
+    if (!s) return;
+    if (atomic_fetch_sub_explicit(&s->refcount, 1u, memory_order_acq_rel) == 1u) {
+        free(s);
+    }
+}
+
+static void bgn_cb_state_retire_lost_ref(BgnCallbackState *s) {
+    if (!s) return;
+    if (atomic_exchange_explicit(&s->lost_ref_claimed, 1u, memory_order_acq_rel) == 0u) {
+        bgn_cb_state_unref(s);
+    }
+}
+
+static void bgn_cb_record_error(BgnCallbackState *s) {
+    if (!s) return;
+    atomic_fetch_add_explicit(&s->error_count, 1u, memory_order_acq_rel);
+}
+
+static void bgn_cb_record_completed_seq(BgnCallbackState *s, uint64_t seq) {
+    if (!s) return;
+    uint64_t cur = atomic_load_explicit(&s->completed_seq, memory_order_acquire);
+    while (seq > cur) {
+        if (atomic_compare_exchange_weak_explicit(
+                &s->completed_seq, &cur, seq, memory_order_release, memory_order_acquire)) {
+            break;
+        }
+    }
+}
+
+static int bgn_device_is_lost(const BgnDevice *d) {
+    if (!d || !d->cb) return 1;
+    return atomic_load_explicit(&d->cb->device_lost, memory_order_acquire) != 0u ? 1 : 0;
+}
+
+static void bgn_readback_unref(BgnReadback *rb) {
+    if (!rb) return;
+    if (atomic_fetch_sub_explicit(&rb->refcount, 1u, memory_order_acq_rel) == 1u) {
+        if (rb->buf) {
+            uint32_t done = atomic_load_explicit(&rb->done, memory_order_acquire);
+            uint32_t status = atomic_load_explicit(&rb->status, memory_order_relaxed);
+            if (done && status == (uint32_t)WGPUMapAsyncStatus_Success &&
+                atomic_exchange_explicit(&rb->unmapped, 1u, memory_order_acq_rel) == 0u) {
+                wgpuBufferUnmap(rb->buf);
+            }
+            wgpuBufferRelease(rb->buf);
+        }
+        bgn_cb_state_unref(rb->cb);
+        free(rb);
+    }
+}
+
+/* Single atomic ownership state for adapter/device request callbacks:
+ * 0 = PENDING, 1 = READY (handle owned by caller), 2 = CANCELLED (callback releases handle).
+ */
 typedef struct BgnHandleWait {
-    volatile uint32_t done;
-    volatile uint32_t status;
+    _Atomic uint32_t refcount;
+    _Atomic uint32_t state;
+    uint32_t status;
     uint64_t handle;
+    BgnCallbackState *cb;
 } BgnHandleWait;
+
+static BgnHandleWait *bgn_wait_new(BgnCallbackState *cb) {
+    BgnHandleWait *w = (BgnHandleWait *)calloc(1, sizeof(BgnHandleWait));
+    if (!w) return NULL;
+    atomic_init(&w->refcount, 2u);
+    atomic_init(&w->state, 0u);
+    w->cb = cb;
+    if (cb) bgn_cb_state_ref(cb);
+    return w;
+}
+
+static void bgn_wait_unref(BgnHandleWait *w) {
+    if (!w) return;
+    if (atomic_fetch_sub_explicit(&w->refcount, 1u, memory_order_acq_rel) == 1u) {
+        bgn_cb_state_unref(w->cb);
+        free(w);
+    }
+}
 
 static void on_adapter_cb(
     WGPURequestAdapterStatus status,
@@ -175,11 +289,19 @@ static void on_adapter_cb(
     (void)message;
     (void)userdata2;
     BgnHandleWait *w = (BgnHandleWait *)userdata1;
-    if (w) {
-        w->status = (uint32_t)status;
-        w->handle = (uint64_t)(uintptr_t)adapter;
-        w->done = 1;
+    if (!w) {
+        if (adapter) wgpuAdapterRelease(adapter);
+        return;
     }
+    w->status = (uint32_t)status;
+    w->handle = (uint64_t)(uintptr_t)adapter;
+    uint32_t expected = 0u;
+    if (!atomic_compare_exchange_strong_explicit(
+            &w->state, &expected, 1u, memory_order_acq_rel, memory_order_acquire)) {
+        if (adapter) wgpuAdapterRelease(adapter);
+        w->handle = 0;
+    }
+    bgn_wait_unref(w);
 }
 
 static void on_device_cb(
@@ -192,10 +314,43 @@ static void on_device_cb(
     (void)message;
     (void)userdata2;
     BgnHandleWait *w = (BgnHandleWait *)userdata1;
-    if (w) {
-        w->status = (uint32_t)status;
-        w->handle = (uint64_t)(uintptr_t)device;
-        w->done = 1;
+    if (!w) {
+        if (device) wgpuDeviceRelease(device);
+        return;
+    }
+    w->status = (uint32_t)status;
+    w->handle = (uint64_t)(uintptr_t)device;
+    uint32_t expected = 0u;
+    if (!atomic_compare_exchange_strong_explicit(
+            &w->state, &expected, 1u, memory_order_acq_rel, memory_order_acquire)) {
+        if (device) {
+            wgpuDeviceRelease(device);
+        }
+        bgn_cb_state_retire_lost_ref(w->cb);
+        w->handle = 0;
+    }
+    bgn_wait_unref(w);
+}
+
+static void on_device_lost(
+    WGPUDevice const *device,
+    WGPUDeviceLostReason reason,
+    WGPUStringView message,
+    void *userdata1,
+    void *userdata2)
+{
+    (void)device;
+    (void)userdata2;
+    BgnCallbackState *s = (BgnCallbackState *)userdata1;
+    if (s) {
+        uint32_t shutting = atomic_load_explicit(&s->shutting_down, memory_order_acquire);
+        atomic_store_explicit(&s->device_lost, 1u, memory_order_release);
+        if (!shutting && reason != WGPUDeviceLostReason_Destroyed) {
+            bgn_cb_record_error(s);
+            fprintf(stderr, "[gpu_native device lost %u] %.*s\n",
+                    (unsigned)reason, (int)message.length, message.data ? message.data : "");
+        }
+        bgn_cb_state_retire_lost_ref(s);
     }
 }
 
@@ -208,9 +363,9 @@ static void on_uncaptured_error(
 {
     (void)device;
     (void)userdata2;
-    BgnDevice *d = (BgnDevice *)userdata1;
-    if (d) {
-        d->error_count += 1;
+    BgnCallbackState *s = (BgnCallbackState *)userdata1;
+    if (s) {
+        bgn_cb_record_error(s);
     }
     fprintf(stderr, "[gpu_native wgpu error %u] %.*s\n",
             (unsigned)type, (int)message.length, message.data ? message.data : "");
@@ -242,13 +397,13 @@ static void on_error_scope_pop(
 }
 
 static void bgn_push_validation_scope(BgnDevice *d) {
-    if (d && d->device) {
+    if (d && d->device && !bgn_device_is_lost(d)) {
         wgpuDevicePushErrorScope(d->device, WGPUErrorFilter_Validation);
     }
 }
 
 static int bgn_pop_validation_scope(BgnDevice *d) {
-    if (!d || !d->device) return 0;
+    if (!d || !d->device || bgn_device_is_lost(d)) return 1;
     BgnErrorScopeWait w = {0u, 0u};
     WGPUPopErrorScopeCallbackInfo cb = WGPU_POP_ERROR_SCOPE_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -271,8 +426,9 @@ static void on_map_cb(
     (void)userdata2;
     BgnReadback *rb = (BgnReadback *)userdata1;
     if (rb) {
-        rb->status = (uint32_t)status;
-        rb->done = 1;
+        atomic_store_explicit(&rb->status, (uint32_t)status, memory_order_relaxed);
+        atomic_store_explicit(&rb->done, 1u, memory_order_release);
+        bgn_readback_unref(rb);
     }
 }
 
@@ -282,13 +438,16 @@ static void on_queue_work_done(
     void *userdata1,
     void *userdata2)
 {
-    (void)status;
     (void)message;
     (void)userdata2;
     BgnWorkTicket *wt = (BgnWorkTicket *)userdata1;
     if (wt) {
-        if (wt->dev && wt->seq > wt->dev->completed_seq) {
-            wt->dev->completed_seq = wt->seq;
+        if (wt->cb) {
+            if (status != WGPUQueueWorkDoneStatus_Success) {
+                bgn_cb_record_error(wt->cb);
+            }
+            bgn_cb_record_completed_seq(wt->cb, wt->seq);
+            bgn_cb_state_unref(wt->cb);
         }
         free(wt);
     }
@@ -443,7 +602,7 @@ static uint32_t bgn_configure_surface_slot(
     uint32_t requested_fmt,
     uint32_t vsync)
 {
-    if (!d || !d->adapter || !d->device || !slot || !slot->surface ||
+    if (!d || bgn_device_is_lost(d) || !d->adapter || !d->device || !slot || !slot->surface ||
         !bgn_surface_dims_valid(d, width, height)) {
         return 0u;
     }
@@ -505,9 +664,6 @@ static uint32_t bgn_configure_surface_slot(
     }
 
     WGPUTextureUsage usage = WGPUTextureUsage_RenderAttachment;
-    if ((caps.usages & WGPUTextureUsage_CopySrc) != 0) {
-        usage |= WGPUTextureUsage_CopySrc;
-    }
 
     WGPUPresentMode preferred_pm = vsync ? WGPUPresentMode_Fifo : WGPUPresentMode_Immediate;
     WGPUPresentMode present_mode = bgn_pick_present_mode(&caps, preferred_pm);
@@ -591,6 +747,9 @@ static void bgn_release_surface_slot(BgnSurfaceSlot *slot) {
 void bgn_shutdown(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
     if (!d) return;
+    if (d->cb) {
+        atomic_store_explicit(&d->cb->shutting_down, 1u, memory_order_release);
+    }
     if (d->device) {
         (void)(wgpuDevicePoll(d->device, WGPU_TRUE, NULL) & 1u);
     }
@@ -606,57 +765,117 @@ void bgn_shutdown(uint64_t dev_h) {
     if (d->device) wgpuDeviceRelease(d->device);
     if (d->adapter) wgpuAdapterRelease(d->adapter);
     if (d->instance) wgpuInstanceRelease(d->instance);
+    if (d->cb) {
+        bgn_cb_state_retire_lost_ref(d->cb);
+        bgn_cb_state_unref(d->cb);
+        d->cb = NULL;
+    }
     free(d);
 }
 
-static int bgn_init_adapter_and_device(
-    BgnDevice *d,
-    WGPUSurface compatible_surface,
-    uint32_t force_fallback)
-{
-    if (!d || !d->instance) return 0;
+static int bgn_is_hardware_adapter(uint32_t adapter_type, uint32_t backend_type) {
+    int type_ok = (adapter_type == (uint32_t)WGPUAdapterType_DiscreteGPU ||
+                   adapter_type == (uint32_t)WGPUAdapterType_IntegratedGPU);
+    int backend_ok = (backend_type == (uint32_t)WGPUBackendType_Vulkan ||
+                      backend_type == (uint32_t)WGPUBackendType_Metal ||
+                      backend_type == (uint32_t)WGPUBackendType_D3D12);
+    return (type_ok && backend_ok) ? 1 : 0;
+}
 
-    BgnHandleWait aw = {0, 0, 0};
+static int bgn_request_adapter_once(
+    WGPUInstance instance,
+    WGPUSurface compatible_surface,
+    uint32_t force_fallback,
+    WGPUAdapter *out_adapter)
+{
+    *out_adapter = NULL;
+    BgnHandleWait *aw = bgn_wait_new(NULL);
+    if (!aw) return 0;
+
     WGPURequestAdapterOptions aopts = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
     aopts.backendType = WGPUBackendType_Undefined;
     aopts.powerPreference = WGPUPowerPreference_HighPerformance;
     aopts.forceFallbackAdapter = force_fallback ? WGPU_TRUE : WGPU_FALSE;
     aopts.compatibleSurface = compatible_surface;
+
     WGPURequestAdapterCallbackInfo acb = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
     acb.mode = WGPUCallbackMode_AllowSpontaneous;
     acb.callback = on_adapter_cb;
-    acb.userdata1 = &aw;
-    wgpuInstanceRequestAdapter(d->instance, &aopts, acb);
+    acb.userdata1 = aw;
+    wgpuInstanceRequestAdapter(instance, &aopts, acb);
 
-    if ((!aw.done || aw.status != (uint32_t)WGPURequestAdapterStatus_Success || aw.handle == 0) && !force_fallback) {
-        if (aw.handle != 0) {
-            wgpuAdapterRelease((WGPUAdapter)(uintptr_t)aw.handle);
-        }
-        aw.done = 0;
-        aw.status = 0;
-        aw.handle = 0;
-        aopts.forceFallbackAdapter = WGPU_TRUE;
-        wgpuInstanceRequestAdapter(d->instance, &aopts, acb);
+    uint32_t expected = 0u;
+    int got_ready = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &aw->state, &expected, 2u, memory_order_acq_rel, memory_order_acquire)) {
+        got_ready = (expected == 1u) ? 1 : 0;
     }
-    if (!aw.done || aw.status != (uint32_t)WGPURequestAdapterStatus_Success || aw.handle == 0) {
-        if (aw.handle != 0) {
-            wgpuAdapterRelease((WGPUAdapter)(uintptr_t)aw.handle);
+    int ok = 0;
+    if (got_ready) {
+        WGPUAdapter ad = (WGPUAdapter)(uintptr_t)aw->handle;
+        if (aw->status == (uint32_t)WGPURequestAdapterStatus_Success && ad != NULL) {
+            *out_adapter = ad;
+            ok = 1;
+        } else if (ad != NULL) {
+            wgpuAdapterRelease(ad);
         }
+    }
+    bgn_wait_unref(aw);
+    return ok;
+}
+
+static int bgn_init_adapter_and_device(
+    BgnDevice *d,
+    WGPUSurface compatible_surface,
+    uint32_t force_fallback,
+    uint32_t require_hardware)
+{
+    if (!d || !d->instance || !d->cb) return 0;
+    if (force_fallback && require_hardware) return 0;
+
+    WGPUAdapter adapter = NULL;
+    if (!bgn_request_adapter_once(d->instance, compatible_surface, force_fallback, &adapter)) {
+        if (!force_fallback && !require_hardware) {
+            (void)bgn_request_adapter_once(d->instance, compatible_surface, 1u, &adapter);
+        }
+    }
+    if (!adapter) {
         return 0;
     }
-    d->adapter = (WGPUAdapter)(uintptr_t)aw.handle;
+    d->adapter = adapter;
 
     WGPUAdapterInfo info = WGPU_ADAPTER_INFO_INIT;
     if (wgpuAdapterGetInfo(d->adapter, &info) == WGPUStatus_Success) {
         d->backend_type = (uint32_t)info.backendType;
+        d->adapter_type = (uint32_t)info.adapterType;
+        d->vendor_id = info.vendorID;
+        d->device_id = info.deviceID;
+        if (info.device.data && info.device.length > 0) {
+            size_t n = info.device.length;
+            if (n >= sizeof(d->adapter_name)) {
+                n = sizeof(d->adapter_name) - 1u;
+            }
+            memcpy(d->adapter_name, info.device.data, n);
+            d->adapter_name[n] = '\0';
+        }
         wgpuAdapterInfoFreeMembers(info);
     }
 
-    BgnHandleWait dw = {0, 0, 0};
+    if (require_hardware && !bgn_is_hardware_adapter(d->adapter_type, d->backend_type)) {
+        return 0;
+    }
+
+    BgnHandleWait *dw = bgn_wait_new(d->cb);
+    if (!dw) return 0;
+
+    bgn_cb_state_ref(d->cb);
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     ddesc.label = bgn_sv((const uint8_t *)"bloody_gpu_native", 17);
+    ddesc.deviceLostCallbackInfo.mode = WGPUCallbackMode_AllowSpontaneous;
+    ddesc.deviceLostCallbackInfo.callback = on_device_lost;
+    ddesc.deviceLostCallbackInfo.userdata1 = d->cb;
     ddesc.uncapturedErrorCallbackInfo.callback = on_uncaptured_error;
-    ddesc.uncapturedErrorCallbackInfo.userdata1 = d;
+    ddesc.uncapturedErrorCallbackInfo.userdata1 = d->cb;
     WGPUFeatureName req_features[8];
     size_t req_count = 0;
     if (wgpuAdapterHasFeature(d->adapter, (WGPUFeatureName)WGPUNativeFeature_PolygonModeLine)) {
@@ -690,16 +909,32 @@ static int bgn_init_adapter_and_device(
     WGPURequestDeviceCallbackInfo dcb = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     dcb.mode = WGPUCallbackMode_AllowSpontaneous;
     dcb.callback = on_device_cb;
-    dcb.userdata1 = &dw;
+    dcb.userdata1 = dw;
     wgpuAdapterRequestDevice(d->adapter, &ddesc, dcb);
 
-    if (!dw.done || dw.status != (uint32_t)WGPURequestDeviceStatus_Success || dw.handle == 0) {
-        if (dw.handle != 0) {
-            wgpuDeviceRelease((WGPUDevice)(uintptr_t)dw.handle);
+    uint32_t expected = 0u;
+    int got_ready = 0;
+    if (!atomic_compare_exchange_strong_explicit(
+            &dw->state, &expected, 2u, memory_order_acq_rel, memory_order_acquire)) {
+        got_ready = (expected == 1u) ? 1 : 0;
+    }
+    WGPUDevice dev = NULL;
+    if (got_ready) {
+        WGPUDevice cand = (WGPUDevice)(uintptr_t)dw->handle;
+        if (dw->status == (uint32_t)WGPURequestDeviceStatus_Success && cand != NULL) {
+            dev = cand;
+        } else {
+            if (cand != NULL) {
+                wgpuDeviceRelease(cand);
+            }
+            bgn_cb_state_retire_lost_ref(d->cb);
         }
+    }
+    bgn_wait_unref(dw);
+    if (!dev) {
         return 0;
     }
-    d->device = (WGPUDevice)(uintptr_t)dw.handle;
+    d->device = dev;
     d->queue = wgpuDeviceGetQueue(d->device);
     if (!d->queue) {
         return 0;
@@ -733,22 +968,94 @@ static int bgn_init_adapter_and_device(
     sd.compare = WGPUCompareFunction_LessEqual;
     d->sampler_comparison = wgpuDeviceCreateSampler(d->device, &sd);
 
-    d->next_pipeline_id = ((uint64_t)(++g_bgn_device_epoch)) << 32;
+    uint64_t epoch = atomic_fetch_add_explicit(&g_bgn_device_epoch, 1u, memory_order_relaxed) + 1u;
+    d->next_pipeline_id = epoch << 32;
     return 1;
 }
 
-uint64_t bgn_init(uint32_t force_fallback) {
+static uint64_t bgn_init_internal(uint32_t force_fallback, uint32_t require_hardware) {
     BgnDevice *d = (BgnDevice *)calloc(1, sizeof(BgnDevice));
     if (!d) return 0;
+    d->cb = bgn_cb_state_new();
+    if (!d->cb) {
+        free(d);
+        return 0;
+    }
+    d->device_gen = atomic_fetch_add_explicit(&g_next_device_gen, 1u, memory_order_relaxed);
 
     WGPUInstanceDescriptor inst_desc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     d->instance = wgpuCreateInstance(&inst_desc);
     if (!d->instance) {
+        bgn_cb_state_unref(d->cb);
         free(d);
         return 0;
     }
 
-    if (!bgn_init_adapter_and_device(d, NULL, force_fallback)) {
+    if (!bgn_init_adapter_and_device(d, NULL, force_fallback, require_hardware)) {
+        bgn_shutdown((uint64_t)(uintptr_t)d);
+        return 0;
+    }
+
+    return (uint64_t)(uintptr_t)d;
+}
+
+uint64_t bgn_init(uint32_t force_fallback) {
+    return bgn_init_internal(force_fallback, 0u);
+}
+
+uint64_t bgn_init_hardware(void) {
+    return bgn_init_internal(0u, 1u);
+}
+
+static uint64_t bgn_device_init_for_surface_internal(
+    uint32_t kind,
+    uint64_t handle_a,
+    uint64_t handle_b,
+    uint32_t width,
+    uint32_t height,
+    uint32_t force_fallback,
+    uint32_t require_hardware)
+{
+    if (width == 0u || height == 0u ||
+        width > BGN_DEFAULT_MAX_TEXTURE_DIM_2D || height > BGN_DEFAULT_MAX_TEXTURE_DIM_2D ||
+        !bgn_surface_handles_valid(kind, handle_a, handle_b)) {
+        return 0;
+    }
+
+    BgnDevice *d = (BgnDevice *)calloc(1, sizeof(BgnDevice));
+    if (!d) return 0;
+    d->cb = bgn_cb_state_new();
+    if (!d->cb) {
+        free(d);
+        return 0;
+    }
+    d->device_gen = atomic_fetch_add_explicit(&g_next_device_gen, 1u, memory_order_relaxed);
+
+    WGPUInstanceDescriptor inst_desc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    d->instance = wgpuCreateInstance(&inst_desc);
+    if (!d->instance) {
+        bgn_cb_state_unref(d->cb);
+        free(d);
+        return 0;
+    }
+
+    WGPUSurface surface = bgn_create_surface_from_handles(d->instance, kind, handle_a, handle_b);
+    if (!surface) {
+        bgn_shutdown((uint64_t)(uintptr_t)d);
+        return 0;
+    }
+
+    d->surfaces[0].surface = surface;
+    d->surfaces[0].configured = 0u;
+    d->active_surface = 0u;
+
+    if (!bgn_init_adapter_and_device(d, surface, force_fallback, require_hardware)) {
+        bgn_shutdown((uint64_t)(uintptr_t)d);
+        return 0;
+    }
+
+    if (!bgn_surface_dims_valid(d, width, height) ||
+        !bgn_configure_surface_slot(d, &d->surfaces[0], width, height, 0, 0u, 1u)) {
         bgn_shutdown((uint64_t)(uintptr_t)d);
         return 0;
     }
@@ -764,44 +1071,59 @@ uint64_t bgn_device_init_for_surface(
     uint32_t height,
     uint32_t force_fallback)
 {
-    if (width == 0u || height == 0u ||
-        width > BGN_DEFAULT_MAX_TEXTURE_DIM_2D || height > BGN_DEFAULT_MAX_TEXTURE_DIM_2D ||
-        !bgn_surface_handles_valid(kind, handle_a, handle_b)) {
-        return 0;
+    return bgn_device_init_for_surface_internal(kind, handle_a, handle_b, width, height, force_fallback, 0u);
+}
+
+uint64_t bgn_device_init_for_surface_hardware(
+    uint32_t kind,
+    uint64_t handle_a,
+    uint64_t handle_b,
+    uint32_t width,
+    uint32_t height)
+{
+    return bgn_device_init_for_surface_internal(kind, handle_a, handle_b, width, height, 0u, 1u);
+}
+
+uint64_t bgn_device_gen(uint64_t dev_h) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    return d ? d->device_gen : 0u;
+}
+
+uint32_t bgn_device_lost(uint64_t dev_h) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    return bgn_device_is_lost(d) ? 1u : 0u;
+}
+
+uint32_t bgn_adapter_type(uint64_t dev_h) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    return d ? d->adapter_type : 0u;
+}
+
+uint32_t bgn_adapter_vendor_id(uint64_t dev_h) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    return d ? d->vendor_id : 0u;
+}
+
+uint32_t bgn_adapter_device_id(uint64_t dev_h) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    return d ? d->device_id : 0u;
+}
+
+uint64_t bgn_adapter_name(uint64_t dev_h, uint8_t *dst, size_t dst_len) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (!d) return 0u;
+    size_t len = strlen(d->adapter_name);
+    if (!dst || dst_len == 0u) return (uint64_t)len;
+    size_t copy_n = len < dst_len ? len : dst_len;
+    if (copy_n > 0u) {
+        memcpy(dst, d->adapter_name, copy_n);
     }
+    return (uint64_t)copy_n;
+}
 
-    BgnDevice *d = (BgnDevice *)calloc(1, sizeof(BgnDevice));
-    if (!d) return 0;
-
-    WGPUInstanceDescriptor inst_desc = WGPU_INSTANCE_DESCRIPTOR_INIT;
-    d->instance = wgpuCreateInstance(&inst_desc);
-    if (!d->instance) {
-        free(d);
-        return 0;
-    }
-
-    WGPUSurface surface = bgn_create_surface_from_handles(d->instance, kind, handle_a, handle_b);
-    if (!surface) {
-        bgn_shutdown((uint64_t)(uintptr_t)d);
-        return 0;
-    }
-
-    d->surfaces[0].surface = surface;
-    d->surfaces[0].configured = 0u;
-    d->active_surface = 0u;
-
-    if (!bgn_init_adapter_and_device(d, surface, force_fallback)) {
-        bgn_shutdown((uint64_t)(uintptr_t)d);
-        return 0;
-    }
-
-    if (!bgn_surface_dims_valid(d, width, height) ||
-        !bgn_configure_surface_slot(d, &d->surfaces[0], width, height, 0, 0u, 1u)) {
-        bgn_shutdown((uint64_t)(uintptr_t)d);
-        return 0;
-    }
-
-    return (uint64_t)(uintptr_t)d;
+uint32_t bgn_last_acquire_status(uint64_t dev_h) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    return d ? d->last_acquire_status : 6u;
 }
 
 static uint32_t bgn_attach_surface_slot(
@@ -813,7 +1135,7 @@ static uint32_t bgn_attach_surface_slot(
     uint32_t width,
     uint32_t height)
 {
-    if (!d || !d->instance || !d->adapter || !d->device ||
+    if (!d || bgn_device_is_lost(d) || !d->instance || !d->adapter || !d->device ||
         surface_id >= BGN_MAX_SURFACES || !bgn_surface_dims_valid(d, width, height)) {
         return 0u;
     }
@@ -900,19 +1222,57 @@ uint32_t bgn_surface_height(uint64_t dev_h) {
 
 uint64_t bgn_acquire_swapchain(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || d->active_surface >= BGN_MAX_SURFACES) return 0;
+    if (!d || bgn_device_is_lost(d) || d->active_surface >= BGN_MAX_SURFACES) {
+        if (d) d->last_acquire_status = 6u;
+        return 0;
+    }
     BgnSurfaceSlot *slot = &d->surfaces[d->active_surface];
-    if (!slot->surface) return 0;
+    if (!slot->surface) {
+        d->last_acquire_status = 6u;
+        return 0;
+    }
+    if (slot->bgn_tex.view) {
+        wgpuTextureViewRelease(slot->bgn_tex.view);
+        slot->bgn_tex.view = NULL;
+    }
+    if (slot->current_tex) {
+        wgpuTextureRelease(slot->current_tex);
+        slot->current_tex = NULL;
+    }
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(slot->surface, &st);
-    if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
-         st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || !st.texture) {
-        if (st.texture) wgpuTextureRelease(st.texture);
+    switch (st.status) {
+        case WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal:
+            d->last_acquire_status = 0u;
+            break;
+        case WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal:
+            d->last_acquire_status = 1u;
+            break;
+        case WGPUSurfaceGetCurrentTextureStatus_Timeout:
+            d->last_acquire_status = 2u;
+            if (st.texture) wgpuTextureRelease(st.texture);
+            return 0;
+        case WGPUSurfaceGetCurrentTextureStatus_Outdated:
+            d->last_acquire_status = 4u;
+            if (st.texture) wgpuTextureRelease(st.texture);
+            return 0;
+        case WGPUSurfaceGetCurrentTextureStatus_Lost:
+            d->last_acquire_status = 5u;
+            if (st.texture) wgpuTextureRelease(st.texture);
+            return 0;
+        default:
+            d->last_acquire_status = 6u;
+            if (st.texture) wgpuTextureRelease(st.texture);
+            return 0;
+    }
+    if (!st.texture) {
+        d->last_acquire_status = 6u;
         return 0;
     }
     WGPUTextureView view = wgpuTextureCreateView(st.texture, NULL);
     if (!view) {
         wgpuTextureRelease(st.texture);
+        d->last_acquire_status = 6u;
         return 0;
     }
     slot->current_tex = st.texture;
@@ -929,8 +1289,11 @@ uint32_t bgn_present_swapchain(uint64_t dev_h) {
     if (!d || d->active_surface >= BGN_MAX_SURFACES) return 0;
     BgnSurfaceSlot *slot = &d->surfaces[d->active_surface];
     if (!slot->surface) return 0;
-    WGPUStatus res = wgpuSurfacePresent(slot->surface);
-    if (res != WGPUStatus_Success) d->error_count++;
+    WGPUStatus res = WGPUStatus_Error;
+    if (!bgn_device_is_lost(d)) {
+        res = wgpuSurfacePresent(slot->surface);
+    }
+    if (res != WGPUStatus_Success) bgn_cb_record_error(d->cb);
     if (slot->bgn_tex.view) {
         wgpuTextureViewRelease(slot->bgn_tex.view);
         slot->bgn_tex.view = NULL;
@@ -944,17 +1307,26 @@ uint32_t bgn_present_swapchain(uint64_t dev_h) {
 
 uint32_t bgn_error_count(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    return d ? d->error_count : 0;
+    return (d && d->cb) ? atomic_load_explicit(&d->cb->error_count, memory_order_acquire) : 0u;
+}
+
+void bgn_record_error(uint64_t dev_h) {
+    BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
+    if (d && d->cb) {
+        bgn_cb_record_error(d->cb);
+    }
 }
 
 uint32_t bgn_poll_error(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d) return 0u;
-    if (d->device) {
+    if (!d || !d->cb) return 0u;
+    if (d->device && !bgn_device_is_lost(d)) {
         (void)(wgpuDevicePoll(d->device, WGPU_FALSE, NULL) & 1u);
     }
-    if (d->error_count != d->reported_error_count) {
-        d->reported_error_count = d->error_count;
+    uint32_t cur = atomic_load_explicit(&d->cb->error_count, memory_order_acquire);
+    uint32_t rep = atomic_load_explicit(&d->cb->reported_error_count, memory_order_relaxed);
+    if (cur != rep) {
+        atomic_store_explicit(&d->cb->reported_error_count, cur, memory_order_release);
         return 1u;
     }
     return 0u;
@@ -967,7 +1339,7 @@ uint32_t bgn_backend_type(uint64_t dev_h) {
 
 uint64_t bgn_create_buffer(uint64_t dev_h, uint64_t size, uint64_t usage) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d) return 0;
+    if (!d || bgn_device_is_lost(d)) return 0;
     WGPUBufferUsage wusage = (WGPUBufferUsage)usage;
     if ((wusage & WGPUBufferUsage_QueryResolve) && !d->has_timestamp_inside_encoders) {
         wusage = (wusage & ~WGPUBufferUsage_QueryResolve) | WGPUBufferUsage_CopyDst;
@@ -1033,35 +1405,50 @@ static int bgn_read_buffer_word(BgnDevice *d, WGPUBuffer buf, uint64_t word_off,
             return 0;
         }
 
-        BgnReadback rb;
-        memset(&rb, 0, sizeof(rb));
-        rb.dev = d;
-        rb.buf = staging;
-        rb.offset = 0u;
-        rb.size = 4u;
+        BgnReadback *rb = (BgnReadback *)calloc(1, sizeof(BgnReadback));
+        if (!rb) {
+            wgpuBufferRelease(staging);
+            return 0;
+        }
+        rb->dev = d;
+        rb->cb = d->cb;
+        bgn_cb_state_ref(rb->cb);
+        rb->buf = staging;
+        wgpuBufferAddRef(staging);
+        rb->offset = 0u;
+        rb->size = 4u;
+        atomic_init(&rb->refcount, 2u);
+        atomic_init(&rb->done, 0u);
+        atomic_init(&rb->status, 0u);
+        atomic_init(&rb->unmapped, 0u);
         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
         cb.mode = WGPUCallbackMode_AllowSpontaneous;
         cb.callback = on_map_cb;
-        cb.userdata1 = &rb;
+        cb.userdata1 = rb;
         bgn_push_validation_scope(d);
         wgpuBufferMapAsync(staging, WGPUMapMode_Read, 0u, 4u, cb);
         int map_err = bgn_pop_validation_scope(d);
         if (map_err) {
+            bgn_readback_unref(rb);
             wgpuBufferRelease(staging);
             return 0;
         }
-        if (!rb.done) {
+        if (atomic_load_explicit(&rb->done, memory_order_acquire) == 0u) {
             (void)(wgpuDevicePoll(d->device, WGPU_TRUE, NULL) & 1u);
         }
         int ok = 0;
-        if (rb.done && rb.status == 1u) {
+        if (atomic_load_explicit(&rb->done, memory_order_acquire) != 0u &&
+            atomic_load_explicit(&rb->status, memory_order_relaxed) == (uint32_t)WGPUMapAsyncStatus_Success) {
             const uint8_t *mapped = (const uint8_t *)wgpuBufferGetConstMappedRange(staging, 0u, 4u);
             if (mapped) {
                 memcpy(out, mapped, 4u);
                 ok = 1;
             }
-            wgpuBufferUnmap(staging);
+            if (atomic_exchange_explicit(&rb->unmapped, 1u, memory_order_acq_rel) == 0u) {
+                wgpuBufferUnmap(staging);
+            }
         }
+        bgn_readback_unref(rb);
         wgpuBufferRelease(staging);
         return ok;
     }
@@ -1071,32 +1458,46 @@ static int bgn_read_buffer_word(BgnDevice *d, WGPUBuffer buf, uint64_t word_off,
         uint64_t map_off = word_off & ~7ULL;
         uint64_t delta = word_off - map_off;
         uint64_t map_size = delta + 4ULL;
-        BgnReadback rb;
-        memset(&rb, 0, sizeof(rb));
-        rb.dev = d;
-        rb.buf = buf;
-        rb.offset = map_off;
-        rb.size = map_size;
+        BgnReadback *rb = (BgnReadback *)calloc(1, sizeof(BgnReadback));
+        if (!rb) return 0;
+        rb->dev = d;
+        rb->cb = d->cb;
+        bgn_cb_state_ref(rb->cb);
+        rb->buf = buf;
+        wgpuBufferAddRef(buf);
+        rb->offset = map_off;
+        rb->size = map_size;
+        atomic_init(&rb->refcount, 2u);
+        atomic_init(&rb->done, 0u);
+        atomic_init(&rb->status, 0u);
+        atomic_init(&rb->unmapped, 0u);
         WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
         cb.mode = WGPUCallbackMode_AllowSpontaneous;
         cb.callback = on_map_cb;
-        cb.userdata1 = &rb;
+        cb.userdata1 = rb;
         bgn_push_validation_scope(d);
         wgpuBufferMapAsync(buf, WGPUMapMode_Read, (size_t)map_off, (size_t)map_size, cb);
         int map_err = bgn_pop_validation_scope(d);
-        if (map_err) return 0;
-        if (!rb.done) {
+        if (map_err) {
+            bgn_readback_unref(rb);
+            return 0;
+        }
+        if (atomic_load_explicit(&rb->done, memory_order_acquire) == 0u) {
             (void)(wgpuDevicePoll(d->device, WGPU_TRUE, NULL) & 1u);
         }
         int ok = 0;
-        if (rb.done && rb.status == 1u) {
+        if (atomic_load_explicit(&rb->done, memory_order_acquire) != 0u &&
+            atomic_load_explicit(&rb->status, memory_order_relaxed) == (uint32_t)WGPUMapAsyncStatus_Success) {
             const uint8_t *mapped = (const uint8_t *)wgpuBufferGetConstMappedRange(buf, (size_t)map_off, (size_t)map_size);
             if (mapped) {
                 memcpy(out, mapped + delta, 4u);
                 ok = 1;
             }
-            wgpuBufferUnmap(buf);
+            if (atomic_exchange_explicit(&rb->unmapped, 1u, memory_order_acq_rel) == 0u) {
+                wgpuBufferUnmap(buf);
+            }
         }
+        bgn_readback_unref(rb);
         return ok;
     }
     return 0;
@@ -1185,7 +1586,7 @@ static WGPUTextureView bgn_create_depth_sample_view(
 
 uint64_t bgn_create_texture(uint64_t dev_h, uint32_t width, uint32_t height, uint32_t fmt, uint64_t usage, uint32_t mip_levels, uint32_t sample_count) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || width == 0 || height == 0) return 0;
+    if (!d || bgn_device_is_lost(d) || width == 0 || height == 0) return 0;
     WGPUTextureDescriptor desc = WGPU_TEXTURE_DESCRIPTOR_INIT;
     desc.usage = (WGPUTextureUsage)usage;
     desc.dimension = WGPUTextureDimension_2D;
@@ -1255,7 +1656,7 @@ uint64_t bgn_create_texture_array(
     uint32_t sample_count)
 {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || width == 0 || height == 0 || array_layers == 0) return 0;
+    if (!d || bgn_device_is_lost(d) || width == 0 || height == 0 || array_layers == 0) return 0;
     uint32_t layers = (dimension == 2u) ? 6u : array_layers;
     if (dimension == 2u && array_layers != 6u) return 0;
 
@@ -1405,7 +1806,7 @@ void bgn_write_texture_mip(
 
 uint64_t bgn_compile_shader(uint64_t dev_h, const uint8_t *wgsl, size_t len) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !wgsl || len == 0) return 0;
+    if (!d || bgn_device_is_lost(d) || !wgsl || len == 0) return 0;
     WGPUShaderSourceWGSL src = WGPU_SHADER_SOURCE_WGSL_INIT;
     src.code = bgn_sv(wgsl, len);
     WGPUShaderModuleDescriptor desc = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
@@ -1499,7 +1900,7 @@ uint64_t bgn_create_render_pipeline(
 {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
     uint32_t color_count = (uint32_t)(color_targets_len / 8u);
-    if (!d || !sh_h || sample_count == 0u || color_count > 8u || (color_count == 0u && !has_depth)) {
+    if (!d || bgn_device_is_lost(d) || !sh_h || sample_count == 0u || color_count > 8u || (color_count == 0u && !has_depth)) {
         return 0;
     }
 
@@ -1546,6 +1947,7 @@ uint64_t bgn_create_render_pipeline(
                 memcpy(&off, vbufs_bytes + cur + 4u, 4u);
                 memcpy(&vfmt, vbufs_bytes + cur + 8u, 4u);
                 cur += 12u;
+                attrs[attr_total] = (WGPUVertexAttribute)WGPU_VERTEX_ATTRIBUTE_INIT;
                 attrs[attr_total].format = map_vert_format(vfmt);
                 attrs[attr_total].offset = (uint64_t)off;
                 attrs[attr_total].shaderLocation = loc;
@@ -1617,7 +2019,7 @@ void bgn_destroy_render_pipeline(uint64_t pipe_h) {
 
 uint64_t bgn_create_compute_pipeline(uint64_t dev_h, uint64_t sh_h, const uint8_t *entry_ptr, size_t entry_len) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !sh_h) return 0;
+    if (!d || bgn_device_is_lost(d) || !sh_h) return 0;
     WGPUComputePipelineDescriptor desc = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
     desc.layout = NULL;
     desc.compute.module = (WGPUShaderModule)(uintptr_t)sh_h;
@@ -1817,7 +2219,7 @@ static WGPUBindGroup ensure_bg(BgnDevice *d, BgnBindGroup *bg, WGPUBindGroupLayo
 
 uint64_t bgn_begin_encoder(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d) return 0;
+    if (!d || bgn_device_is_lost(d)) return 0;
     WGPUCommandEncoderDescriptor desc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(d->device, &desc);
     if (!enc) return 0;
@@ -2053,6 +2455,13 @@ void bgn_set_scissor(uint64_t pass_h, uint32_t x, uint32_t y, uint32_t w, uint32
 void bgn_draw(uint64_t pass_h, uint32_t vertices, uint32_t instances, uint32_t first_v, uint32_t first_i) {
     BgnRenderPass *rp = (BgnRenderPass *)(uintptr_t)pass_h;
     if (!rp || !rp->pass) return;
+    if (!rp->active_pipe) {
+        if (rp->enc) {
+            rp->enc->had_error = 1u;
+            if (rp->enc->dev) bgn_cb_record_error(rp->enc->dev->cb);
+        }
+        return;
+    }
     bgn_flush_render_bind_groups(rp);
     wgpuRenderPassEncoderDraw(rp->pass, vertices, instances, first_v, first_i);
 }
@@ -2060,6 +2469,13 @@ void bgn_draw(uint64_t pass_h, uint32_t vertices, uint32_t instances, uint32_t f
 void bgn_draw_indexed(uint64_t pass_h, uint32_t indices, uint32_t instances, uint32_t first_idx, int32_t base_v, uint32_t first_i) {
     BgnRenderPass *rp = (BgnRenderPass *)(uintptr_t)pass_h;
     if (!rp || !rp->pass) return;
+    if (!rp->active_pipe) {
+        if (rp->enc) {
+            rp->enc->had_error = 1u;
+            if (rp->enc->dev) bgn_cb_record_error(rp->enc->dev->cb);
+        }
+        return;
+    }
     bgn_flush_render_bind_groups(rp);
     wgpuRenderPassEncoderDrawIndexed(rp->pass, indices, instances, first_idx, base_v, first_i);
 }
@@ -2067,6 +2483,13 @@ void bgn_draw_indexed(uint64_t pass_h, uint32_t indices, uint32_t instances, uin
 void bgn_draw_indirect(uint64_t pass_h, uint64_t buf_h, uint64_t offset) {
     BgnRenderPass *rp = (BgnRenderPass *)(uintptr_t)pass_h;
     if (!rp || !rp->pass || !buf_h) return;
+    if (!rp->active_pipe) {
+        if (rp->enc) {
+            rp->enc->had_error = 1u;
+            if (rp->enc->dev) bgn_cb_record_error(rp->enc->dev->cb);
+        }
+        return;
+    }
     bgn_flush_render_bind_groups(rp);
     wgpuRenderPassEncoderDrawIndirect(rp->pass, (WGPUBuffer)(uintptr_t)buf_h, offset);
 }
@@ -2074,6 +2497,13 @@ void bgn_draw_indirect(uint64_t pass_h, uint64_t buf_h, uint64_t offset) {
 void bgn_draw_indexed_indirect(uint64_t pass_h, uint64_t buf_h, uint64_t offset) {
     BgnRenderPass *rp = (BgnRenderPass *)(uintptr_t)pass_h;
     if (!rp || !rp->pass || !buf_h) return;
+    if (!rp->active_pipe) {
+        if (rp->enc) {
+            rp->enc->had_error = 1u;
+            if (rp->enc->dev) bgn_cb_record_error(rp->enc->dev->cb);
+        }
+        return;
+    }
     bgn_flush_render_bind_groups(rp);
     wgpuRenderPassEncoderDrawIndexedIndirect(rp->pass, (WGPUBuffer)(uintptr_t)buf_h, offset);
 }
@@ -2175,6 +2605,13 @@ void bgn_set_compute_bind_group(uint64_t dev_h, uint64_t pass_h, uint32_t index,
 void bgn_dispatch(uint64_t pass_h, uint32_t x, uint32_t y, uint32_t z) {
     BgnComputePass *cp = (BgnComputePass *)(uintptr_t)pass_h;
     if (!cp || !cp->pass) return;
+    if (!cp->active_pipe) {
+        if (cp->enc) {
+            cp->enc->had_error = 1u;
+            if (cp->enc->dev) bgn_cb_record_error(cp->enc->dev->cb);
+        }
+        return;
+    }
     bgn_flush_compute_bind_groups(cp);
     wgpuComputePassEncoderDispatchWorkgroups(cp->pass, x, y, z);
 }
@@ -2231,17 +2668,24 @@ void bgn_discard_commands(uint64_t cmd_h) {
 
 uint64_t bgn_submit(uint64_t dev_h, uint64_t cmd_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !cmd_h) return 0;
+    if (!d || bgn_device_is_lost(d) || !cmd_h) {
+        if (cmd_h) wgpuCommandBufferRelease((WGPUCommandBuffer)(uintptr_t)cmd_h);
+        return 0;
+    }
     WGPUCommandBuffer cmd = (WGPUCommandBuffer)(uintptr_t)cmd_h;
     bgn_push_validation_scope(d);
     wgpuQueueSubmit(d->queue, 1, &cmd);
     int err = bgn_pop_validation_scope(d);
     wgpuCommandBufferRelease(cmd);
-    if (err) return 0u;
+    if (err) {
+        bgn_cb_record_error(d->cb);
+        return 0u;
+    }
     uint64_t seq = ++d->submit_seq;
     BgnWorkTicket *wt = (BgnWorkTicket *)calloc(1, sizeof(BgnWorkTicket));
     if (wt) {
-        wt->dev = d;
+        wt->cb = d->cb;
+        bgn_cb_state_ref(wt->cb);
         wt->seq = seq;
         WGPUQueueWorkDoneCallbackInfo cb = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
         cb.mode = WGPUCallbackMode_AllowSpontaneous;
@@ -2255,43 +2699,54 @@ uint64_t bgn_submit(uint64_t dev_h, uint64_t cmd_h) {
 
 uint32_t bgn_poll_fence(uint64_t dev_h, uint64_t seq) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d) return 0u;
-    (void)(wgpuDevicePoll(d->device, WGPU_FALSE, NULL) & 1u);
-    return (d->completed_seq >= seq) ? 1u : 0u;
+    if (!d || !d->cb) return 0u;
+    if (d->device && !bgn_device_is_lost(d)) {
+        (void)(wgpuDevicePoll(d->device, WGPU_FALSE, NULL) & 1u);
+    }
+    uint64_t done = atomic_load_explicit(&d->cb->completed_seq, memory_order_acquire);
+    return (done >= seq) ? 1u : 0u;
 }
 
 void bgn_wait_idle(uint64_t dev_h) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !d->device) return;
+    if (!d || !d->device || !d->cb || bgn_device_is_lost(d)) return;
     for (uint32_t tries = 0u; tries < 64u; ++tries) {
         WGPUBool empty = wgpuDevicePoll(d->device, WGPU_TRUE, NULL);
-        if (d->completed_seq >= d->submit_seq || empty) break;
+        uint64_t done = atomic_load_explicit(&d->cb->completed_seq, memory_order_acquire);
+        if (done >= d->submit_seq || empty) break;
     }
 }
 
 uint32_t bgn_wait_fence(uint64_t dev_h, uint64_t seq) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !d->device) return 0u;
-    if (seq == 0u || d->completed_seq >= seq) return 1u;
-    if (seq > d->submit_seq) return 0u;
-    for (uint32_t tries = 0u; tries < 64u && d->completed_seq < seq; ++tries) {
+    if (!d || !d->device || !d->cb) return 0u;
+    if (seq == 0u || atomic_load_explicit(&d->cb->completed_seq, memory_order_acquire) >= seq) return 1u;
+    if (seq > d->submit_seq || bgn_device_is_lost(d)) return 0u;
+    for (uint32_t tries = 0u; tries < 64u &&
+         atomic_load_explicit(&d->cb->completed_seq, memory_order_acquire) < seq; ++tries) {
         WGPUBool empty = wgpuDevicePoll(d->device, WGPU_TRUE, NULL);
-        if (d->completed_seq >= seq || empty) break;
+        if (atomic_load_explicit(&d->cb->completed_seq, memory_order_acquire) >= seq || empty) break;
     }
-    return (d->completed_seq >= seq) ? 1u : 0u;
+    return (atomic_load_explicit(&d->cb->completed_seq, memory_order_acquire) >= seq) ? 1u : 0u;
 }
 
 uint64_t bgn_request_readback(uint64_t dev_h, uint64_t buf_h, uint64_t offset, uint64_t size) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || !buf_h || size == 0) return 0;
+    if (!d || bgn_device_is_lost(d) || !buf_h || size == 0) return 0;
     BgnReadback *rb = (BgnReadback *)calloc(1, sizeof(BgnReadback));
     if (!rb) return 0;
     WGPUBuffer buf = (WGPUBuffer)(uintptr_t)buf_h;
     wgpuBufferAddRef(buf);
     rb->dev = d;
+    rb->cb = d->cb;
+    bgn_cb_state_ref(rb->cb);
     rb->buf = buf;
     rb->offset = offset;
     rb->size = size;
+    atomic_init(&rb->refcount, 2u);
+    atomic_init(&rb->done, 0u);
+    atomic_init(&rb->status, 0u);
+    atomic_init(&rb->unmapped, 0u);
     WGPUBufferMapCallbackInfo cb = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     cb.mode = WGPUCallbackMode_AllowSpontaneous;
     cb.callback = on_map_cb;
@@ -2300,8 +2755,8 @@ uint64_t bgn_request_readback(uint64_t dev_h, uint64_t buf_h, uint64_t offset, u
     wgpuBufferMapAsync(rb->buf, WGPUMapMode_Read, (size_t)offset, (size_t)size, cb);
     int err = bgn_pop_validation_scope(d);
     if (err) {
-        wgpuBufferRelease(rb->buf);
-        free(rb);
+        bgn_cb_record_error(d->cb);
+        bgn_readback_unref(rb);
         return 0;
     }
     (void)(wgpuDevicePoll(d->device, WGPU_TRUE, NULL) & 1u);
@@ -2310,41 +2765,51 @@ uint64_t bgn_request_readback(uint64_t dev_h, uint64_t buf_h, uint64_t offset, u
 
 uint64_t bgn_poll_readback(uint64_t rb_h, uint8_t *dst, size_t dst_len) {
     BgnReadback *rb = (BgnReadback *)(uintptr_t)rb_h;
-    if (!rb) return 0;
-    if (!rb->done) {
+    if (!rb) return UINT64_MAX;
+    if (atomic_load_explicit(&rb->done, memory_order_acquire) == 0u &&
+        rb->dev && rb->dev->device && !bgn_device_is_lost(rb->dev)) {
         (void)(wgpuDevicePoll(rb->dev->device, WGPU_TRUE, NULL) & 1u);
     }
-    if (!rb->done || rb->status != 1u) {
-        wgpuBufferRelease(rb->buf);
-        free(rb);
-        return 0;
+    uint32_t done = atomic_load_explicit(&rb->done, memory_order_acquire);
+    uint32_t status = atomic_load_explicit(&rb->status, memory_order_relaxed);
+    if (!done || status != (uint32_t)WGPUMapAsyncStatus_Success) {
+        bgn_cb_record_error(rb->cb);
+        bgn_readback_unref(rb);
+        return UINT64_MAX;
     }
     const uint8_t *mapped = (const uint8_t *)wgpuBufferGetConstMappedRange(rb->buf, (size_t)rb->offset, (size_t)rb->size);
     size_t copy_n = rb->size < dst_len ? (size_t)rb->size : dst_len;
+    uint64_t ret = (uint64_t)copy_n;
     if (mapped && dst && copy_n > 0) {
         memcpy(dst, mapped, copy_n);
+    } else if (!mapped) {
+        bgn_cb_record_error(rb->cb);
+        ret = UINT64_MAX;
     } else {
-        copy_n = 0;
+        ret = 0u;
     }
-    wgpuBufferUnmap(rb->buf);
-    wgpuBufferRelease(rb->buf);
-    free(rb);
-    return (uint64_t)copy_n;
+    if (atomic_exchange_explicit(&rb->unmapped, 1u, memory_order_acq_rel) == 0u) {
+        wgpuBufferUnmap(rb->buf);
+    }
+    bgn_readback_unref(rb);
+    return ret;
 }
 
 void bgn_discard_readback(uint64_t rb_h) {
     BgnReadback *rb = (BgnReadback *)(uintptr_t)rb_h;
     if (!rb) return;
-    if (rb->done && rb->status == 1u) {
+    uint32_t done = atomic_load_explicit(&rb->done, memory_order_acquire);
+    uint32_t status = atomic_load_explicit(&rb->status, memory_order_relaxed);
+    if (done && status == (uint32_t)WGPUMapAsyncStatus_Success &&
+        atomic_exchange_explicit(&rb->unmapped, 1u, memory_order_acq_rel) == 0u) {
         wgpuBufferUnmap(rb->buf);
     }
-    wgpuBufferRelease(rb->buf);
-    free(rb);
+    bgn_readback_unref(rb);
 }
 
 uint64_t bgn_create_timestamp_query_set(uint64_t dev_h, uint32_t count) {
     BgnDevice *d = (BgnDevice *)(uintptr_t)dev_h;
-    if (!d || count == 0u) return 0;
+    if (!d || bgn_device_is_lost(d) || count == 0u) return 0;
     BgnQuerySet *q = (BgnQuerySet *)calloc(1, sizeof(BgnQuerySet));
     if (!q) return 0;
     q->dev = d;
