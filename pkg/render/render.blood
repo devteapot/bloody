@@ -30,6 +30,10 @@ pub const render.SHAPE_PIE: u32 = 6u32
 /// Rounded rectangle whose corner radius is `Quad2D.shape_param` as a fraction of the shorter side.
 /// `0.0` is a sharp rectangle and `0.5` is a full pill.
 pub const render.SHAPE_ROUNDED_RECT: u32 = 7u32
+/// Signed-distance-field textured glyph quad. Reconstructs anti-aliased alpha from `sprite_tex.a`
+/// via `fwidth(dist)`, using `Quad2D.shape_param` as threshold (default `0.5`) and `Quad2D.grad_angle`
+/// (when `grad_mode == GRAD_NONE`) as edge smoothness.
+pub const render.SHAPE_SDF_TEXT: u32 = 8u32
 
 pub const render.GRAD_NONE: u32 = 0u32
 /// `color` to `color2` along `grad_angle` radians: `0` runs left to right and `PI / 2` runs top to bottom.
@@ -1194,7 +1198,7 @@ pub fn render.RenderWorld.push_bar_2d(
 	}
 }
 
-/// Draws crisp GPU bitmap text using the built-in `TEX_FONT` 128x48 atlas (1 quad per character).
+/// Draws crisp GPU bitmap text using the built-in `TEX_FONT` 256x96 atlas (16x6 grid of 16x16 cells, 1 quad per character).
 /// `(x_left, y_top)` is the top-left corner of the first character in NDC `[-1, 1]`.
 pub fn render.RenderWorld.push_text_2d(
 	mut rw: render.RenderWorld,
@@ -1477,10 +1481,26 @@ fn fill_premultiplied(in: VsOut) -> vec4<f32> {
 	return mix(in.color, in.color2, grad_t(in));
 }
 
+fn sdf_text_alpha(dist: f32, fw: f32, shape_param: f32, grad_mode: f32, grad_angle: f32) -> f32 {
+	let threshold = select(shape_param, 0.5, shape_param <= 0.0);
+	let soft_min = select(0.001, grad_angle * 0.125, grad_mode < 0.5 && grad_angle > 0.0);
+	let aa = clamp(max(fw * 0.75, soft_min), 0.001, 0.45);
+	return smoothstep(threshold - aa, threshold + aa, dist);
+}
+
 // Straight-alpha color of the masked quad.
 fn shade_straight(in: VsOut) -> vec4<f32> {
-	let c = textureSample(sprite_tex, sprite_samp, in.uv) * fill_straight(in);
-	return vec4<f32>(c.rgb, c.a * quad_mask(in));
+	// Texture sample and screen-space derivatives must run in uniform control flow before per-shape branches.
+	let tex = textureSample(sprite_tex, sprite_samp, in.uv);
+	let sdf_fw = fwidth(tex.a);
+	let mask = quad_mask(in);
+	let fill = fill_straight(in);
+	if (u32(in.shape_flags.x + 0.5) == 8u) {
+		let alpha = sdf_text_alpha(tex.a, sdf_fw, in.shape_flags.y, in.shape_flags.w, in.grad_angle);
+		return vec4<f32>(fill.rgb, fill.a * alpha);
+	}
+	let c = tex * fill;
+	return vec4<f32>(c.rgb, c.a * mask);
 }
 @fragment
 fn fs_2d(in: VsOut) -> @location(0) vec4<f32> {
@@ -1496,7 +1516,15 @@ fn fs_2d_premultiply(in: VsOut) -> @location(0) vec4<f32> {
 }
 @fragment
 fn fs_2d_premultiplied(in: VsOut) -> @location(0) vec4<f32> {
-	return textureSample(sprite_tex, sprite_samp, in.uv) * fill_premultiplied(in) * quad_mask(in);
+	let tex = textureSample(sprite_tex, sprite_samp, in.uv);
+	let sdf_fw = fwidth(tex.a);
+	let mask = quad_mask(in);
+	let fill = fill_premultiplied(in);
+	if (u32(in.shape_flags.x + 0.5) == 8u) {
+		let alpha = sdf_text_alpha(tex.a, sdf_fw, in.shape_flags.y, in.shape_flags.w, in.grad_angle);
+		return fill * alpha;
+	}
+	return tex * fill * mask;
 }
 "#
 
@@ -1575,7 +1603,7 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 
 		for i in 0..rw.quads_2d.len() {
 			let q = rw.quads_2d[i]
-			let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
+			let tid = if render.quad_uses_texture(q.shape) { q.texture_id } else { render.TEX_WHITE }
 			let existing: Option<u64> = for u in 0..unique_ids.len() {
 				if unique_ids[u] == tid { break .Some(u) }
 			} else {
@@ -1621,7 +1649,7 @@ pub fn render.render_2d_offscreen(rw: render.RenderWorld, width: u32, height: u3
 			}
 		}
 
-		let (vbytes, _) = render.build_2d_vertex_bytes(rw.quads_2d)
+		let (vbytes, _) = render.build_2d_vertex_bytes_for_viewport(rw.quads_2d, width.to_f32(), height.to_f32())
 		let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
 			size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
 		})?
@@ -1718,7 +1746,7 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 
 	for i in 0..rw.quads_2d.len() {
 		let q = rw.quads_2d[i]
-		let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
+		let tid = if render.quad_uses_texture(q.shape) { q.texture_id } else { render.TEX_WHITE }
 		let existing: Option<u64> = for u in 0..unique_ids.len() {
 			if unique_ids[u] == tid { break .Some(u) }
 		} else {
@@ -1764,7 +1792,9 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 		}
 	}
 
-	let (vbytes, _) = render.build_2d_vertex_bytes(rw.quads_2d)
+	let sc_w = if caps.swapchain_width > 0u32 { caps.swapchain_width } else { 1280u32 }
+	let sc_h = if caps.swapchain_height > 0u32 { caps.swapchain_height } else { 720u32 }
+	let (vbytes, _) = render.build_2d_vertex_bytes_for_viewport(rw.quads_2d, sc_w.to_f32(), sc_h.to_f32())
 	let vbuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
 		size: vbytes.len(), usage: gpu_api.BUF_VERTEX | gpu_api.BUF_COPY_DST,
 	})?
@@ -1777,8 +1807,6 @@ pub fn render.render_2d_to_surface(rw: render.RenderWorld) needs { gpu_api.Gpu }
 		gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: sc.target(), load_op: .Clear, store_op: .Store, clear_color: rw.clear_color }] },
 	)
 	gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbuf, 0u64, vbytes.len())
-	let sc_w = if caps.swapchain_width > 0u32 { caps.swapchain_width } else { 1280u32 }
-	let sc_h = if caps.swapchain_height > 0u32 { caps.swapchain_height } else { 720u32 }
 	let cur_sc_on = false
 	let cur_sx: u32 = 0u32
 	let cur_sy: u32 = 0u32

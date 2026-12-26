@@ -350,3 +350,179 @@ test "render overlay: Batch2DCache refreshes reserved slot 512 on late registrat
 		assert(count_wasm_tex_creates(ubox) == 1u32)
 	}
 }
+
+test "render overlay: encoder-owned encode_2d_overlay interleaves passes in one submit and resolves viewport aspect" {
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let red = render.Color.rgb(1.0f32, 0.2f32, 0.2f32)
+	let (def_font, def_tex) = render.default_font(520u32)
+
+	// Verify resolved_aspect_for_viewport prevents silent distortion on 16:9 targets.
+	let ndc_sq = render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 0.25f32, half_h: 0.25f32,
+		color: white, shape: render.SHAPE_ROUNDED_RECT, shape_param: 0.2f32,
+	}
+	assert(approx_eq_f32(ndc_sq.resolved_aspect(), 1.0f32, 0.0001f32))
+	assert(approx_eq_f32(ndc_sq.resolved_aspect_for_viewport(1280.0f32, 720.0f32), 1280.0f32 / 720.0f32, 0.0001f32))
+	let (vbytes_wide, vc_wide) = render.build_2d_vertex_bytes_for_viewport([ndc_sq], 1280.0f32, 720.0f32)
+	assert(vc_wide == 6u32)
+	let packed_aspect = std.f32.from_bits(std.bytes.load_u32_le(vbytes_wide.view_of(), 40u64))
+	assert(approx_eq_f32(packed_aspect, 1280.0f32 / 720.0f32, 0.0001f32))
+
+	// Explicit aspect overrides viewport calculation.
+	let explicit_q = render.Quad2D { aspect: 2.5f32, ..ndc_sq }
+	assert(approx_eq_f32(explicit_q.resolved_aspect_for_viewport(1280.0f32, 720.0f32), 2.5f32, 0.0001f32))
+
+	// Interleave a custom clear pass + offscreen 2D overlay + swapchain 2D overlay inside ONE encoder -> 1 submit.
+	let rw_hud = render.RenderWorld.new()
+	assert(rw_hud.register_reserved_texture(520u32, move def_tex, .LinearClamp))
+	render.push_text_px(mut rw_hud, def_font, 20.0f32, 20.0f32, 24.0f32, render.TEXT_ALIGN_LEFT, "OK", white, 640.0f32, 360.0f32)
+	assert(rw_hud.quads_2d.len() == 2u64 && rw_hud.quads_2d[0].shape == render.SHAPE_SDF_TEXT)
+	let rw_empty = render.RenderWorld.new()
+
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 640u32, height: 360u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+		let sc = gpu_api.Gpu.acquire_swapchain_texture()?
+		defer gpu_api.Gpu.present_swapchain_texture(move sc)
+		let scratch = render.FrameScratch2D.new()
+
+		let enc = gpu_api.Gpu.begin_encoder()
+		// 1. Custom base pass on offscreen RT.
+		let base_pass = gpu_api.Gpu.begin_render(
+			move enc,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: rt.target(), load_op: .Clear, store_op: .Store }],
+			},
+		)
+		let enc1 = gpu_api.Gpu.end_render(move base_pass)
+
+		// 2. Empty .Load overlay skips pass cleanly.
+		let enc2 = render.encode_2d_overlay_offscreen(mut cache, rt.target(), rw_empty, mut scratch, 640u32, 360u32, .Load, move enc1)?
+		assert(scratch.last_runs == 0u32)
+
+		// 3. Offscreen 2D SDF overlay + staged quad (with aspect=0 patched to 640x360) in same encoder.
+		cache.push_quad(ndc_sq)
+		let enc3 = render.encode_2d_overlay_offscreen(mut cache, rt.target(), rw_hud, mut scratch, 640u32, 360u32, .Load, move enc2)?
+		assert(scratch.last_runs == 2u32 && scratch.last_verts == 18u32 && cache.pending_vertex_count() == 0u32)
+
+		// 4. Swapchain 2D overlay in the exact same encoder.
+		cache.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, color: red })
+		let enc4 = render.encode_2d_overlay(mut cache, sc.target(), rw_empty, mut scratch, .Load, move enc3)?
+		assert(scratch.last_runs == 1u32 && scratch.last_verts == 6u32)
+
+		let cmd = gpu_api.Gpu.finish(move enc4)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+		let (draws, submits) = gpu_api.sim_stats(sim_box)
+		assert(draws == 3u64 && submits == 1u64)
+	}
+
+	// Verify under Gpu.Wasm that SHAPE_SDF_TEXT binds slot 520 and encode_2d_overlay emits LoadOp.Load.
+	let ubox = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(ubox)
+	gpu_api.wasm_state_begin_frame(ubox)
+	provide { gpu_api.Gpu.Wasm(ubox) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let sc = gpu_api.Gpu.acquire_swapchain_texture()?
+		defer gpu_api.Gpu.present_swapchain_texture(move sc)
+		let scratch = render.FrameScratch2D.new()
+		let enc = gpu_api.Gpu.begin_encoder()
+		let enc2 = render.encode_2d_overlay(mut cache, sc.target(), rw_hud, mut scratch, .Load, move enc)?
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+	}
+	let saw_load_pass = std.hot.with_box<gpu_api.WasmGpuState, bool>(ubox) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let off: u64 = 0u64
+		let found = false
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if op == gpu_api.WASM_OP_BEGIN_RENDER_PASS_FULL && plen >= 40u64 {
+				if std.bytes.load_u32_le(bytes, off + 24u64) == 1u32 {
+					found = true
+				}
+			}
+			off += 8u64 + plen
+		}
+		found
+	}
+	assert(saw_load_pass)
+}
+
+test "render Draw2D ergonomics: multi-font borrowing, ellipse, rect_stroke, measure_text, text_aligned, and named gradients" {
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let top_c = render.Color.rgb(0.1f32, 0.2f32, 0.8f32)
+	let bot_c = render.Color.rgb(0.9f32, 0.4f32, 0.1f32)
+
+	let (body_font, _) = render.default_font(530u32)
+	let (title_font, _) = render.default_font(531u32)
+
+	let d = render.Draw2D.new_viewport(400.0f32, 200.0f32)
+
+	// Multi-font borrowing via register_font / use_font and direct set_font without moving ownership.
+	let body_id = d.register_font(body_font)
+	let title_id = d.register_font(title_font)
+	assert(d.use_font(body_id))
+	let w_body = d.measure_text(20.0f32, "Hi")
+	assert(w_body > 0.0f32)
+	assert(approx_eq_f32(w_body, render.measure_text_px(body_font, "Hi", 20.0f32), 0.001f32))
+	d.text_aligned(100.0f32, 20.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, "Hi", white)
+	let left_x = if d.quads[0].custom_corners { d.quads[0].px0 } else { d.quads[0].cx - d.quads[0].half_w }
+	assert(d.quads[0].texture_id == 530u32 && d.quads[0].shape == render.SHAPE_SDF_TEXT)
+
+	assert(d.use_font(title_id))
+	d.text_aligned(100.0f32, 50.0f32, 20.0f32, render.TEXT_ALIGN_CENTER, "Hi", white)
+	let center_x = if d.quads[2].custom_corners { d.quads[2].px0 } else { d.quads[2].cx - d.quads[2].half_w }
+	assert(d.quads[2].texture_id == 531u32 && d.quads[2].shape == render.SHAPE_SDF_TEXT)
+
+	d.text_with_font(body_font, 100.0f32, 80.0f32, 20.0f32, render.TEXT_ALIGN_RIGHT, "Hi", white)
+	let right_x = if d.quads[4].custom_corners { d.quads[4].px0 } else { d.quads[4].cx - d.quads[4].half_w }
+	assert(d.quads[4].texture_id == 530u32)
+	// Right-aligned starts left of center-aligned, which starts left of left-aligned.
+	assert(right_x < center_x && center_x < left_x)
+
+	// Caller still owns both body_font and title_font after set_font / register_font / text_with_font.
+	d.set_font(title_font)
+	assert(d.measure_text_with_font(body_font, 20.0f32, "Hi") == w_body)
+	assert(!d.use_font(render.FontId { index: 99u32 }))
+	d.clear()
+
+	// Ellipse: sets SHAPE_CIRCLE with aspect = rx / ry and drops non-positive radii.
+	d.ellipse(200.0f32, 100.0f32, 60.0f32, 30.0f32, white)
+	d.ellipse(200.0f32, 100.0f32, 0.0f32, 30.0f32, white)
+	assert(d.quads.len() == 1u64)
+	assert(d.quads[0].shape == render.SHAPE_CIRCLE && approx_eq_f32(d.quads[0].aspect, 2.0f32, 0.001f32))
+	d.clear()
+
+	// rect_stroke: emits 4 non-overlapping edge quads, or 1 solid quad when 2*thickness >= min(w, h).
+	d.rect_stroke(10.0f32, 20.0f32, 100.0f32, 50.0f32, 4.0f32, white)
+	assert(d.quads.len() == 4u64)
+	d.clear()
+	d.rect_stroke(10.0f32, 20.0f32, 10.0f32, 10.0f32, 6.0f32, white)
+	assert(d.quads.len() == 1u64)
+	d.clear()
+
+	// Named gradient helpers: vertical = PI / 2, horizontal = 0.
+	let gv = render.linear_gradient_vertical(top_c, bot_c)
+	let gh = render.linear_gradient_horizontal(top_c, bot_c)
+	assert(approx_eq_f32(gv.angle_rad, std.f32.PI * 0.5f32, 0.0001f32))
+	assert(approx_eq_f32(gh.angle_rad, 0.0f32, 0.0001f32))
+	d.rect_gradient(0.0f32, 0.0f32, 100.0f32, 50.0f32, gv)
+	d.rounded_rect_gradient(0.0f32, 0.0f32, 100.0f32, 50.0f32, 8.0f32, gh)
+	assert(d.quads.len() == 2u64)
+	assert(d.quads[0].grad_mode == render.GRAD_LINEAR && approx_eq_f32(d.quads[0].grad_angle, std.f32.PI * 0.5f32, 0.0001f32))
+	assert(d.quads[0].color == top_c && d.quads[0].color2 == bot_c)
+	assert(d.quads[1].shape == render.SHAPE_ROUNDED_RECT && d.quads[1].grad_mode == render.GRAD_LINEAR && d.quads[1].grad_angle == 0.0f32)
+	let qg = render.Quad2D { color: white }.with_linear_gradient(gv)
+	assert(qg.grad_mode == render.GRAD_LINEAR && qg.color == top_c && qg.color2 == bot_c)
+}

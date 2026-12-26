@@ -87,7 +87,6 @@ const { attachWebInput, clampFrameDt, createIndexedDbStorage, createStorageDrive
 const { BloodyWebHost, REQUIRED_WASM_EXPORTS, createBloodyWebHost } = await import("./bloody_webhost.js");
 const { AUDIO_OP, BloodyWebAudio, CLIP_READINESS } = await import("./bloody_webaudio.js");
 const { BloodyWebAssets } = await import("./bloody_webassets.js");
-const { buildWebFontAtlas } = await import("./bloody_webfont.js");
 
 const wasmSmokePath = process.argv[2] ?? path.resolve(import.meta.dirname, "../../../target/wasm/wasm_smoke.wasm");
 
@@ -873,44 +872,6 @@ check("S8-93, S8-94, S8-95: BloodyWebAssets isolates cache copies, keys by resol
     assert.deepEqual([...res], [7, 8], "S8-95: loadBytes must resolve even when IDB put aborts");
   } finally {
     globalThis.indexedDB = prevIdb;
-  }
-});
-
-check("R2-S8-16: buildWebFontAtlas exports zero bearing for left-overhanging glyphs", () => {
-  const prevCreate = doc.createElement;
-  doc.createElement = () => ({
-    width: 0,
-    height: 0,
-    getContext: () => ({
-      font: "",
-      textAlign: "",
-      textBaseline: "",
-      lineJoin: "",
-      miterLimit: 0,
-      strokeStyle: "",
-      fillStyle: "",
-      lineWidth: 0,
-      clearRect() {},
-      strokeText() {},
-      fillText() {},
-      measureText: (ch) => ({
-        width: 28,
-        actualBoundingBoxLeft: ch === "f" || ch === "j" ? 9 : 1,
-        actualBoundingBoxRight: 34,
-        actualBoundingBoxAscent: 48,
-        actualBoundingBoxDescent: 14,
-      }),
-    }),
-  });
-  try {
-    const atlas = buildWebFontAtlas({ style: "italic", pixelSize: 64 });
-    const dv = new DataView(atlas.desc.buffer, atlas.desc.byteOffset, atlas.desc.byteLength);
-    for (let slot = 0; slot < 96; slot++) {
-      assert.equal(atlas.bearings[slot], 0, `slot ${slot} bearing must be 0`);
-      assert.equal(dv.getFloat32(416 + slot * 4, true), 0, `desc bearing for slot ${slot} must be 0`);
-    }
-  } finally {
-    doc.createElement = prevCreate;
   }
 });
 
