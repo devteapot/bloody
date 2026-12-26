@@ -409,6 +409,23 @@ class TestSpriteSdkHelpers(unittest.TestCase):
         # During the rightward lunge (frame 2), the trailing tip lags behind the anchor in X
         self.assertLess(chain[2][2][0], anchors[2][0])
 
+    def test_helper_input_validation_errors(self) -> None:
+        anchors = [(0.0, 0.0), (10.0, 0.0)]
+        cases: list[tuple[str, type[Exception], object]] = [
+            ("damped_spring_chain str dt", TypeError, lambda: bs.damped_spring_chain(anchors, [10.0], dt="0.08")),  # type: ignore[arg-type]
+            ("damped_spring_chain bytes dt", TypeError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=b"0.08")),  # type: ignore[arg-type]
+            ("damped_spring_chain empty dt", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], dt=[])),
+            ("damped_spring_chain empty wind", ValueError, lambda: bs.damped_spring_chain(anchors, [10.0], wind=[])),
+            ("ribbon_polygon empty half_widths", ValueError, lambda: bs.ribbon_polygon(anchors, [])),
+            ("scalar_spring negative n_frames", ValueError, lambda: bs.scalar_spring([0.0, 1.0], n_frames=-1)),
+            ("crescent_arc zero steps", ValueError, lambda: bs.crescent_arc(0.0, 0.0, 20.0, 10.0, 0.0, 90.0, steps=0)),
+            ("crescent_arc negative steps", ValueError, lambda: bs.crescent_arc(0.0, 0.0, 20.0, 10.0, 0.0, 90.0, steps=-3)),
+        ]
+        for label, exc_type, fn in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(exc_type):
+                    fn()  # type: ignore[operator]
+
     def test_scalar_spring_non_looping_and_looping(self) -> None:
         step_targets = [0.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0]
         vals = bs.scalar_spring(step_targets, dt=0.1, stiffness=30.0, damping=8.0, loop=False, initial_value=0.0)

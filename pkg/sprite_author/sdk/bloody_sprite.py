@@ -836,6 +836,13 @@ def damped_spring_chain(
     spring chain forward. Pass `return_vel=True` to return `(poses, velocities)`.
     """
     max_bend_rad, floor_y_f = _validate_spring_clamps(max_bend_deg, floor_y)
+    if isinstance(dt, (str, bytes)):
+        raise TypeError("dt must be a float or a sequence of floats, not str or bytes")
+    dt_is_seq = isinstance(dt, Sequence)
+    if dt_is_seq and len(dt) == 0:
+        raise ValueError("dt sequence must not be empty")
+    if wind is not None and not callable(wind) and len(wind) == 0:
+        raise ValueError("wind sequence must not be empty")
     n_frames = len(anchors)
     if n_frames == 0:
         return ([], []) if return_vel else []
@@ -892,7 +899,6 @@ def damped_spring_chain(
     substeps_i = max(1, int(substeps))
     recorded: list[list[tuple[float, float]]] = [list(pos)]
     recorded_vel: list[list[tuple[float, float]]] = [list(vel)] if return_vel else []
-    dt_is_seq = isinstance(dt, Sequence)
 
     for fi in range(1, n_frames):
         frame_dt = float(dt[min(fi - 1, len(dt) - 1)]) if dt_is_seq else float(dt)
@@ -1039,6 +1045,8 @@ def scalar_spring(
     else:
         seq = [float(v) for v in targets]
         count = len(seq) if n_frames is None else int(n_frames)
+        if count < 0:
+            raise ValueError(f"n_frames must be >= 0, got {n_frames}")
         if count > 0 and not seq:
             raise ValueError("targets sequence must not be empty")
 
@@ -1484,6 +1492,8 @@ def ribbon_polygon(
     When `half_widths[0] == 0.0` or `half_widths[-1] == 0.0`, emits a single sharp endpoint
     vertex at `chain[0]` or `chain[-1]` without consecutive duplicate vertices.
     """
+    if len(half_widths) == 0:
+        raise ValueError("half_widths must not be empty")
     n = len(chain)
     if n < 2:
         return list(chain)
@@ -1526,10 +1536,13 @@ def crescent_arc(
     steps: int = 14,
 ) -> list[tuple[float, float]]:
     """Builds a tapered crescent slash arc polygon between `start_deg` and `end_deg`."""
+    steps_i = int(steps)
+    if steps_i < 1:
+        raise ValueError(f"steps must be >= 1, got {steps}")
     outer: list[tuple[float, float]] = []
     inner: list[tuple[float, float]] = []
-    for i in range(steps + 1):
-        t = i / float(steps)
+    for i in range(steps_i + 1):
+        t = i / float(steps_i)
         ang = math.radians(start_deg + (end_deg - start_deg) * t)
         ca, sa = math.cos(ang), math.sin(ang)
         taper = math.sin(math.pi * t)
