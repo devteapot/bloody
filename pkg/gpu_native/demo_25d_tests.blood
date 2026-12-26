@@ -1,0 +1,836 @@
+namespace gpu_native
+
+priv const DEMO_25D_W: u32 = 256u32
+priv const DEMO_25D_H: u32 = 192u32
+
+priv fn demo_25d_readback_rgba8(
+	target_tex: gpu_api.Texture,
+	width: u32,
+	height: u32,
+) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bpr = render.checked_align_bpr(width)?
+	let buf_size = bpr.to_u64() * height.to_u64()
+	let readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: buf_size,
+		usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move readback)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	gpu_api.Gpu.copy_tex_to_buf(mut enc, target_tex, readback, gpu_api.RowLayout {
+		offset: 0u64,
+		bytes_per_row: bpr,
+		rows_per_image: height,
+	})
+	let cmd = gpu_api.Gpu.finish(move enc)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	let ticket = gpu_api.Gpu.request_readback(readback, 0u64, buf_size)?
+	let padded: Vec<u8> = Vec.with_capacity<u8>(buf_size)
+	for _ in 0..buf_size {
+		padded.push(0u8)
+	}
+	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size))
+	let _ = gpu_api.readback_finish(move poll)
+
+	let row_bytes = width.to_u64() * 4u64
+	let out: Vec<u8> = Vec.with_capacity<u8>(row_bytes * height.to_u64())
+	for y in 0..height.to_u64() {
+		let src_base = y * bpr.to_u64()
+		for x in 0..row_bytes {
+			out.push(padded[src_base + x])
+		}
+	}
+	out
+}
+
+priv fn demo_25d_project_pixel(
+	cam: render.Camera3D,
+	wp: spatial.WorldPos,
+	width: u32,
+	height: u32,
+) -> (u32, u32) {
+	let rel = wp.to_camera_relative(cam.origin)
+	let aspect = width.to_f32() / height.to_f32()
+	let vp = cam.view_proj(aspect)
+	let clip = vp.mul_vec4(spatial.Vec4 { x: rel.x, y: rel.y, z: rel.z, w: 1.0f32 })
+	let inv_w = if std.f32.abs(clip.w) > 1e-6f32 { 1.0f32 / clip.w } else { 1.0f32 }
+	let ndc_x = clip.x * inv_w
+	let ndc_y = clip.y * inv_w
+	let fx = (ndc_x * 0.5f32 + 0.5f32) * width.to_f32()
+	let fy = (0.5f32 - ndc_y * 0.5f32) * height.to_f32()
+	let max_x = (width - 1u32).to_f32()
+	let max_y = (height - 1u32).to_f32()
+	(
+		std.f32.clamp(fx, 0.0f32, max_x).to_u32(),
+		std.f32.clamp(fy, 0.0f32, max_y).to_u32(),
+	)
+}
+
+priv fn demo_25d_avg_rgb(
+	rgba: [u8],
+	width: u32,
+	height: u32,
+	cx: u32,
+	cy: u32,
+	radius: u32,
+) -> (f32, f32, f32) {
+	let x0 = if cx > radius { cx - radius } else { 0u32 }
+	let y0 = if cy > radius { cy - radius } else { 0u32 }
+	let x1 = if cx + radius < width { cx + radius } else { width - 1u32 }
+	let y1 = if cy + radius < height { cy + radius } else { height - 1u32 }
+	let sum_r = 0.0f32
+	let sum_g = 0.0f32
+	let sum_b = 0.0f32
+	let count = 0u32
+	let y = y0
+	while y <= y1 {
+		let x = x0
+		while x <= x1 {
+			let off = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+			sum_r += rgba[off].to_f32()
+			sum_g += rgba[off + 1u64].to_f32()
+			sum_b += rgba[off + 2u64].to_f32()
+			count += 1u32
+			x += 1u32
+		}
+		y += 1u32
+	}
+	let inv = if count > 0u32 { 1.0f32 / count.to_f32() } else { 1.0f32 }
+	(sum_r * inv, sum_g * inv, sum_b * inv)
+}
+
+priv fn demo_25d_luma(r: f32, g: f32, b: f32) -> f32 {
+	0.299f32 * r + 0.587f32 * g + 0.114f32 * b
+}
+
+priv fn demo_25d_abs_diff_u8(a: u8, b: u8) -> u32 {
+	let ai = a.to_u32()
+	let bi = b.to_u32()
+	if ai >= bi { ai - bi } else { bi - ai }
+}
+
+/// Builds a 2-frame 32x16 pixel-art sprite atlas:
+/// - Frame 0 (`[0..16) x [0..16)`): bright red `#FF2020` opaque silhouette inside a 3px transparent border.
+/// - Frame 1 (`[16..32) x [0..16)`): bright green `#20FF20` opaque silhouette inside a 3px transparent border.
+priv fn build_two_frame_sprite_atlas() -> assets.TextureData {
+	let w = 32u32
+	let h = 16u32
+	let rgba: Vec<u8> = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+	for y in 0u32..h {
+		for x in 0u32..w {
+			let fx = x % 16u32
+			let inside = fx >= 3u32 && fx < 13u32 && y >= 3u32 && y < 13u32
+			if !inside {
+				rgba.push(0u8)
+				rgba.push(0u8)
+				rgba.push(0u8)
+				rgba.push(0u8)
+			} else if x < 16u32 {
+				rgba.push(255u8)
+				rgba.push(32u8)
+				rgba.push(32u8)
+				rgba.push(255u8)
+			} else {
+				rgba.push(32u8)
+				rgba.push(255u8)
+				rgba.push(32u8)
+				rgba.push(255u8)
+			}
+		}
+	}
+	assets.TextureData { width: w, height: h, rgba: rgba }
+}
+
+/// Builds a 32x8 pixel-art palette atlas with four 8x8 swatches:
+/// `#224488`, `#808080`, `#D4A017`, and `#FFFFFF`.
+priv fn build_four_swatch_atlas() -> assets.TextureData {
+	let w = 32u32
+	let h = 8u32
+	let rgba: Vec<u8> = Vec.with_capacity<u8>((w * h * 4u32).to_u64())
+	for _ in 0u32..h {
+		for x in 0u32..w {
+			if x < 8u32 {
+				rgba.push(0x22u8); rgba.push(0x44u8); rgba.push(0x88u8); rgba.push(255u8)
+			} else if x < 16u32 {
+				rgba.push(0x80u8); rgba.push(0x80u8); rgba.push(0x80u8); rgba.push(255u8)
+			} else if x < 24u32 {
+				rgba.push(0xD4u8); rgba.push(0xA0u8); rgba.push(0x17u8); rgba.push(255u8)
+			} else {
+				rgba.push(0xFFu8); rgba.push(0xFFu8); rgba.push(0xFFu8); rgba.push(255u8)
+			}
+		}
+	}
+	assets.TextureData { width: w, height: h, rgba: rgba }
+}
+
+priv fn push_tri_mesh(
+	mut verts: Vec<assets.Vertex3D>,
+	mut inds: Vec<u32>,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	n: spatial.Vec3,
+) {
+	let base = verts.len().to_u32()
+	verts.push(assets.Vertex3D { px: a.x, py: a.y, pz: a.z, nx: n.x, ny: n.y, nz: n.z, u: 0.0f32, v: 0.0f32 })
+	verts.push(assets.Vertex3D { px: b.x, py: b.y, pz: b.z, nx: n.x, ny: n.y, nz: n.z, u: 1.0f32, v: 0.0f32 })
+	verts.push(assets.Vertex3D { px: c.x, py: c.y, pz: c.z, nx: n.x, ny: n.y, nz: n.z, u: 1.0f32, v: 1.0f32 })
+	inds.push(base)
+	inds.push(base + 1u32)
+	inds.push(base + 2u32)
+}
+
+priv fn push_quad_mesh(
+	mut verts: Vec<assets.Vertex3D>,
+	mut inds: Vec<u32>,
+	a: spatial.Vec3,
+	b: spatial.Vec3,
+	c: spatial.Vec3,
+	d: spatial.Vec3,
+	n: spatial.Vec3,
+) {
+	let base = verts.len().to_u32()
+	verts.push(assets.Vertex3D { px: a.x, py: a.y, pz: a.z, nx: n.x, ny: n.y, nz: n.z, u: 0.0f32, v: 0.0f32 })
+	verts.push(assets.Vertex3D { px: b.x, py: b.y, pz: b.z, nx: n.x, ny: n.y, nz: n.z, u: 1.0f32, v: 0.0f32 })
+	verts.push(assets.Vertex3D { px: c.x, py: c.y, pz: c.z, nx: n.x, ny: n.y, nz: n.z, u: 1.0f32, v: 1.0f32 })
+	verts.push(assets.Vertex3D { px: d.x, py: d.y, pz: d.z, nx: n.x, ny: n.y, nz: n.z, u: 0.0f32, v: 1.0f32 })
+	inds.push(base)
+	inds.push(base + 1u32)
+	inds.push(base + 2u32)
+	inds.push(base)
+	inds.push(base + 2u32)
+	inds.push(base + 3u32)
+}
+
+/// Builds a sloped wedge ramp rising from `(x0, y_low)` to `(x1, y_high)` across `[z0, z1]`.
+priv fn build_sloped_ramp_mesh(
+	x0: f32,
+	x1: f32,
+	z0: f32,
+	z1: f32,
+	y_low: f32,
+	y_high: f32,
+) -> assets.MeshData {
+	let verts: Vec<assets.Vertex3D> = []
+	let inds: Vec<u32> = []
+
+	let p00_lo = spatial.Vec3.new(x0, y_low, z1)
+	let p10_lo = spatial.Vec3.new(x1, y_low, z1)
+	let p10_hi = spatial.Vec3.new(x1, y_high, z1)
+	let p01_lo = spatial.Vec3.new(x0, y_low, z0)
+	let p11_lo = spatial.Vec3.new(x1, y_low, z0)
+	let p11_hi = spatial.Vec3.new(x1, y_high, z0)
+
+	let slope_n = spatial.Vec3.new(-(y_high - y_low), x1 - x0, 0.0f32).normalize()
+	// Top sloped surface (CCW facing up-left).
+	push_quad_mesh(mut verts, mut inds, p00_lo, p10_hi, p11_hi, p01_lo, slope_n)
+	// Back vertical face at x1 (+X).
+	push_quad_mesh(mut verts, mut inds, p10_lo, p11_lo, p11_hi, p10_hi, spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32))
+	// Front triangular side at z1 (+Z).
+	push_tri_mesh(mut verts, mut inds, p00_lo, p10_lo, p10_hi, spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+	// Back triangular side at z0 (-Z).
+	push_tri_mesh(mut verts, mut inds, p01_lo, p11_hi, p11_lo, spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32))
+
+	assets.MeshData { vertices: verts, indices: inds }
+}
+
+priv fn count_red_sprite_pixels(rgba: [u8], width: u32, height: u32) -> u32 {
+	let hits = 0u32
+	for y in 0u32..height {
+		for x in 0u32..width {
+			let off = (y.to_u64() * width.to_u64() + x.to_u64()) * 4u64
+			let r = rgba[off].to_i32()
+			let g = rgba[off + 1u64].to_i32()
+			let b = rgba[off + 2u64].to_i32()
+			if r >= 180i32 && g <= 90i32 && b <= 90i32 {
+				hits += 1u32
+			}
+		}
+	}
+	hits
+}
+
+test "25d native GPU mixed scene occlusion, extruded tilemap wall, ramp, cutout shadow, and Load HUD overlay" {
+	// 1. Build a small 8x8 tilemap room with floor (tile 1) and a solid middle wall (tile 2) at ty=4 (z in [-5, -4]).
+	let tset = tilemap.TileSet.new(1.0f32, 2u32, 1u32, 0u32)
+	tset.solid_flags = [false, false, true]
+	let layer = tilemap.Layer.new()
+	for ty in 0i32..8i32 {
+		for tx in 0i32..8i32 {
+			let is_wall = ty == 4i32 && tx >= 1i32 && tx <= 6i32
+			layer.set_tile(tx, ty, if is_wall { 2u32 } else { 1u32 }, 1u64)
+		}
+	}
+	let extrude_cfg = tilemap.TileExtrudeConfig {
+		tile_world_size: 1.0f32,
+		floor_y: 0.0f32,
+		wall_height: 2.6f32,
+		invert_y_to_z: true,
+		wall_top_only: false,
+		emit_floors: true,
+		uv_inset: 0.0f32,
+	}
+	let room_mesh = tilemap.bake_chunk_mesh_3d(layer, tset, 0i32, 0i32, extrude_cfg)
+	assert(!room_mesh.vertices.is_empty() && !room_mesh.indices.is_empty())
+
+	let ramp_mesh = build_sloped_ramp_mesh(6.1f32, 7.6f32, -3.4f32, -1.6f32, 0.0f32, 1.15f32)
+	assert(!ramp_mesh.vertices.is_empty() && !ramp_mesh.indices.is_empty())
+
+	// 2. Drive an orthographic Camera3D through CameraBrain + VirtualCamera (ortho_scale: 8.0).
+	let cam_ents = ecs.Entities.new()
+	let cam_e = cam_ents.spawn()
+	let vcams = camera.VirtualCamera.Columns.new()
+	let focus_target = spatial.WorldPos.new(4.0, 0.8, -3.5)
+	vcams.insert(cam_e, camera.VirtualCamera {
+		priority: 10i32,
+		active: true,
+		px: focus_target.x,
+		py: focus_target.y,
+		pz: focus_target.z,
+		target_x: focus_target.x,
+		target_y: focus_target.y,
+		target_z: focus_target.z,
+		offset_x: 0.0f32,
+		offset_y: 14.0f32,
+		offset_z: 26.0f32,
+		damping: 0.0f32,
+		near_z: 0.5f32,
+		far_z: 120.0f32,
+		proj_mode: camera.PROJ_ORTHOGRAPHIC,
+		ortho_scale: 8.0f32,
+	}, 1u64)
+	let brain = camera.CameraBrain.new(0.0f32)
+	let cam = camera.step_brain(mut brain, vcams, 0.016f32, 0.016f32)
+	assert(std.f32.abs(cam.ortho_height - 8.0f32) < 0.001f32)
+
+	// 3. Anchor AudioListener3D at gameplay target using camera look basis even with distant ortho pullback.
+	let listener = audio_plugin.listener_for_camera_look(
+		focus_target,
+		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		cam.eye,
+		cam.target,
+		cam.up,
+	)
+	let listener_pos = spatial.WorldPos.new(listener.px, listener.py, listener.pz)
+	let listener_right = spatial.Vec3.new(listener.right_x, listener.right_y, listener.right_z)
+	let (gain_at_target, pan_at_target) = audio_plugin.compute_spatial_3d(
+		listener_pos,
+		listener_right,
+		focus_target,
+		1.0f32,
+		12.0f32,
+	)
+	assert(std.f32.abs(gain_at_target - 1.0f32) < 0.0001f32)
+	assert(std.f32.abs(pan_at_target) < 0.0001f32)
+	// Contrast with naive listener placed at the distant orthographic camera eye (~29.5 units away).
+	let eye_world = spatial.WorldPos.new(
+		cam.origin.x + cam.eye.x.to_f64(),
+		cam.origin.y + cam.eye.y.to_f64(),
+		cam.origin.z + cam.eye.z.to_f64(),
+	)
+	let (gain_at_eye, _) = audio_plugin.compute_spatial_3d(
+		eye_world,
+		listener_right,
+		focus_target,
+		1.0f32,
+		12.0f32,
+	)
+	assert(gain_at_eye == 0.0f32)
+
+	// 4. Sync character 2D body position onto the 3D XZ ground plane via physics2d.GroundPlaneSync3D.
+	let ground_sync = physics2d.GroundPlaneSync3D {
+		origin_x: 0.0,
+		ground_y: 0.0,
+		origin_z: 0.0,
+		scale: 1.0,
+		invert_y_to_z: true,
+	}
+	let phys_ents = ecs.Entities.new()
+	let hero_e = phys_ents.spawn()
+	let bodies = physics2d.Body2D.Columns.new()
+	let xforms = ecs.Dense.new<spatial.Transform3D>()
+	xforms.insert(hero_e, spatial.Transform3D {}, 1u64)
+
+	// Case A position: 2D (4.0, 2.0) -> 3D (4.0, 0.0, -2.0), in front of the wall (z in [-5, -4]).
+	bodies.insert(hero_e, physics2d.Body2D { x: 4.0f32, y: 2.0f32 }, 1u64)
+	let synced_a = physics2d.sync_bodies_xz_to_transforms(phys_ents, bodies, mut xforms, ground_sync, 2u64)
+	assert(synced_a == 1u64)
+	let hero_pos_front = xforms.get_cloned(hero_e).get()?.world_pos()
+	assert(std.f64.abs(hero_pos_front.x - 4.0) < 1e-6 && std.f64.abs(hero_pos_front.z - (-2.0)) < 1e-6)
+
+	// Case B position: 2D (4.0, 5.4) -> 3D (4.0, 0.0, -5.4), behind the 2.6-tall wall.
+	bodies.insert(hero_e, physics2d.Body2D { x: 4.0f32, y: 5.4f32 }, 3u64)
+	let synced_b = physics2d.sync_bodies_xz_to_transforms(phys_ents, bodies, mut xforms, ground_sync, 4u64)
+	assert(synced_b == 1u64)
+	let hero_pos_back = xforms.get_cloned(hero_e).get()?.world_pos()
+	assert(std.f64.abs(hero_pos_back.x - 4.0) < 1e-6 && std.f64.abs(hero_pos_back.z - (-5.4)) < 1e-6)
+
+	// Also verify PlaneSync3D maps XY side-view coordinates deterministically.
+	let side_sync = physics2d.PlaneSync3D { origin_x: 1.0, origin_y: 0.0, plane_z: -2.0, scale: 1.0 }
+	let side_wp = side_sync.point_to_world(3.0f32, 1.5f32, 0.25)
+	assert(std.f64.abs(side_wp.x - 4.0) < 1e-6 && std.f64.abs(side_wp.y - 1.5) < 1e-6 && std.f64.abs(side_wp.z - (-1.75)) < 1e-6)
+
+	let sun_dir = spatial.Vec3.new(0.55f32, 0.65f32, 0.52f32).normalize()
+	let frame0_uv = render.UvRect.from_pixels(0u32, 0u32, 16u32, 16u32, 32u32, 16u32)
+
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let pbr_cache = render.GpuCache.init()?
+			defer render.GpuCache.destroy(move pbr_cache)
+			let batch_cache = render.Batch2DCache.init()?
+			defer render.Batch2DCache.destroy(move batch_cache)
+			let scratch = render.FrameScratch2D.new()
+
+			let target_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: DEMO_25D_W,
+				height: DEMO_25D_H,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move target_tex)
+
+			let rw = render.RenderWorld.new()
+			rw.camera_3d = cam
+			rw.clear_color = gpu_api.ClearColor { r: 0.06f32, g: 0.08f32, b: 0.14f32, a: 1.0f32 }
+			rw.light_dir = sun_dir
+			rw.sun_color = render.Color.rgb(1.0f32, 0.98f32, 0.94f32)
+			rw.sun_intensity = 4.2f32
+			rw.ambient_color = render.Color.rgb(0.08f32, 0.09f32, 0.11f32)
+			rw.tonemap = render.TONEMAP_NONE
+			rw.exposure = 1.0f32
+			rw.bloom_strength = 0.0f32
+			rw.vignette = 0.0f32
+			rw.fxaa = false
+			rw.ao_radius = 0.0f32
+			rw.shadow_bounds_radius = 6.5f32
+			rw.shadow_world_center = focus_target
+			rw.has_shadow_world_center = true
+
+			let room_id = rw.register_mesh(move room_mesh)
+			let ramp_id = rw.register_mesh(move ramp_mesh)
+			let atlas_ok = rw.register_reserved_texture(512u32, build_two_frame_sprite_atlas(), .NearestClamp)
+			assert(atlas_ok)
+
+			let room_mat = render.PbrMaterial {
+				albedo: render.Color.rgb(0.68f32, 0.70f32, 0.72f32),
+				metallic: 0.0f32,
+				roughness: 0.88f32,
+				tex_id: render.TEX_WHITE,
+			}
+			let ramp_mat = render.PbrMaterial {
+				albedo: render.Color.rgb(0.28f32, 0.44f32, 0.78f32),
+				metallic: 0.0f32,
+				roughness: 0.75f32,
+				tex_id: render.TEX_WHITE,
+			}
+			let sprite_mat = render.PbrMaterial {
+				albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+				tex_id: 512u32,
+				alpha_mode: .Mask(0.5f32),
+				double_sided: true,
+				uv_rect: frame0_uv,
+				unlit: true,
+			}
+
+			// --- Case A: Sprite IN FRONT of the extruded 3D wall + LoadOp.Load cyan 2D HUD overlay ---
+			rw.push_mesh_3d_pbr(spatial.Transform3D {}, room_id, room_mat)
+			rw.push_mesh_3d_pbr(spatial.Transform3D {}, ramp_id, ramp_mat)
+			rw.push_billboard_3d(render.Billboard3D {
+				world_pos: hero_pos_front,
+				width: 1.8f32,
+				height: 1.8f32,
+				pivot_x: 0.5f32,
+				pivot_y: 0.0f32,
+				facing: .CylindricalY,
+				material: sprite_mat,
+				cast_shadows: true,
+			})
+
+			render.render_world_pbr_to_target(mut pbr_cache, rw, target_tex.target(), .Rgba8Unorm, DEMO_25D_W, DEMO_25D_H)?
+
+			// Composite a bright cyan 2D HUD bar at top-left using LoadOp.Load (magenta clear_color must NOT overwrite 3D!).
+			let hud_rw = render.RenderWorld.new()
+			hud_rw.clear_color = gpu_api.ClearColor { r: 1.0f32, g: 0.0f32, b: 1.0f32, a: 1.0f32 }
+			let draw = render.Draw2D.new_viewport(DEMO_25D_W.to_f32(), DEMO_25D_H.to_f32())
+			draw.rect(8.0f32, 8.0f32, 80.0f32, 18.0f32, render.Color.rgb(0.0f32, 0.95f32, 1.0f32))
+			draw.flush_into(mut hud_rw)
+			let hud_runs = render.render_2d_overlay_to_target_offscreen(
+				mut batch_cache,
+				target_tex.target(),
+				hud_rw,
+				mut scratch,
+				DEMO_25D_W,
+				DEMO_25D_H,
+			)?
+			assert(hud_runs == 1u32)
+
+			let pixels_front = demo_25d_readback_rgba8(target_tex, DEMO_25D_W, DEMO_25D_H)?
+			let pf = pixels_front.view_of()
+
+			// (a) Red sprite silhouette pixels are clearly visible in front of the wall, while the
+			// transparent border around the silhouette is discarded so the scene behind shows through.
+			let (spr_px, spr_py) = demo_25d_project_pixel(
+				cam,
+				spatial.WorldPos.new(hero_pos_front.x, 0.9, hero_pos_front.z),
+				DEMO_25D_W,
+				DEMO_25D_H,
+			)
+			let (sr, sg, sb) = demo_25d_avg_rgb(pf, DEMO_25D_W, DEMO_25D_H, spr_px, spr_py, 2u32)
+			assert(sr > 200.0f32 && sg < 60.0f32 && sb < 60.0f32)
+			let (border_px, border_py) = demo_25d_project_pixel(
+				cam,
+				spatial.WorldPos.new(hero_pos_front.x - 0.78, 1.68, hero_pos_front.z),
+				DEMO_25D_W,
+				DEMO_25D_H,
+			)
+			let (br, bg, bb) = demo_25d_avg_rgb(pf, DEMO_25D_W, DEMO_25D_H, border_px, border_py, 1u32)
+			assert(br - bg < 30.0f32 && bg > 70.0f32 && bb > 70.0f32)
+			let red_count_front = count_red_sprite_pixels(pf, DEMO_25D_W, DEMO_25D_H)
+			assert(red_count_front > 150u32)
+
+			// (b) Floor behind/left of sprite shows a darker alpha-cutout shadow under the opaque core
+			// compared to both unshadowed sunlit floor and the transparent quad corner projection.
+			let shadow_t = 1.25f32 / sun_dir.y
+			let shadow_wp = spatial.WorldPos.new(
+				hero_pos_front.x - (sun_dir.x * shadow_t).to_f64(),
+				0.0,
+				hero_pos_front.z - (sun_dir.z * shadow_t).to_f64(),
+			)
+			let corner_t = 1.68f32 / sun_dir.y
+			let corner_shadow_wp = spatial.WorldPos.new(
+				hero_pos_front.x - 0.78 - (sun_dir.x * corner_t).to_f64(),
+				0.0,
+				hero_pos_front.z - (sun_dir.z * corner_t).to_f64(),
+			)
+			let sunlit_wp = spatial.WorldPos.new(5.3, 0.0, shadow_wp.z)
+			let (sh_px, sh_py) = demo_25d_project_pixel(cam, shadow_wp, DEMO_25D_W, DEMO_25D_H)
+			let (cs_px, cs_py) = demo_25d_project_pixel(cam, corner_shadow_wp, DEMO_25D_W, DEMO_25D_H)
+			let (lit_px, lit_py) = demo_25d_project_pixel(cam, sunlit_wp, DEMO_25D_W, DEMO_25D_H)
+			let (shr, shg, shb) = demo_25d_avg_rgb(pf, DEMO_25D_W, DEMO_25D_H, sh_px, sh_py, 2u32)
+			let (csr, csg, csb) = demo_25d_avg_rgb(pf, DEMO_25D_W, DEMO_25D_H, cs_px, cs_py, 2u32)
+			let (lr, lg, lb) = demo_25d_avg_rgb(pf, DEMO_25D_W, DEMO_25D_H, lit_px, lit_py, 2u32)
+			let shadow_luma = demo_25d_luma(shr, shg, shb)
+			let corner_luma = demo_25d_luma(csr, csg, csb)
+			let sunlit_luma = demo_25d_luma(lr, lg, lb)
+			assert(sunlit_luma > 130.0f32)
+			assert(shadow_luma + 35.0f32 < sunlit_luma)
+			assert(shadow_luma + 35.0f32 < corner_luma)
+
+			// Verify the blue-tinted sloped ramp is also rendered on the right side of the room.
+			let (ramp_px, ramp_py) = demo_25d_project_pixel(
+				cam,
+				spatial.WorldPos.new(6.85, 0.575, -2.5),
+				DEMO_25D_W,
+				DEMO_25D_H,
+			)
+			let (rr, rg, rb) = demo_25d_avg_rgb(pf, DEMO_25D_W, DEMO_25D_H, ramp_px, ramp_py, 2u32)
+			assert(rb > rr + 35.0f32 && rb > 100.0f32)
+
+			// (c) Bright cyan HUD bar appears at top-left.
+			let (hr, hg, hb) = demo_25d_avg_rgb(pf, DEMO_25D_W, DEMO_25D_H, 40u32, 16u32, 2u32)
+			assert(hr < 20.0f32 && hg > 220.0f32 && hb > 230.0f32)
+
+			// (d) 3D scene pixels outside the HUD rect are NOT cleared to hud_rw's magenta clear_color.
+			// Sunlit floor stays neutral gray (not magenta R~255, G~0, B~255), and wall stays neutral.
+			let (wall_px, wall_py) = demo_25d_project_pixel(
+				cam,
+				spatial.WorldPos.new(2.0, 1.4, -4.0),
+				DEMO_25D_W,
+				DEMO_25D_H,
+			)
+			let (wr, wg, wb) = demo_25d_avg_rgb(pf, DEMO_25D_W, DEMO_25D_H, wall_px, wall_py, 2u32)
+			assert(wg > 80.0f32 && std.f32.abs(wr - wb) < 25.0f32)
+			assert(lg > 110.0f32 && std.f32.abs(lr - lb) < 25.0f32)
+
+			// --- Case B: Move the same sprite BEHIND the extruded 3D wall -> completely occluded ---
+			rw.clear()
+			rw.push_mesh_3d_pbr(spatial.Transform3D {}, room_id, room_mat)
+			rw.push_mesh_3d_pbr(spatial.Transform3D {}, ramp_id, ramp_mat)
+			rw.push_billboard_3d(render.Billboard3D {
+				world_pos: hero_pos_back,
+				width: 1.8f32,
+				height: 1.8f32,
+				pivot_x: 0.5f32,
+				pivot_y: 0.0f32,
+				facing: .CylindricalY,
+				material: sprite_mat,
+				cast_shadows: true,
+			})
+
+			render.render_world_pbr_to_target(mut pbr_cache, rw, target_tex.target(), .Rgba8Unorm, DEMO_25D_W, DEMO_25D_H)?
+			let pixels_back = demo_25d_readback_rgba8(target_tex, DEMO_25D_W, DEMO_25D_H)?
+			let pb = pixels_back.view_of()
+
+			// The extruded 3D wall occludes the sprite completely: zero red sprite pixels remain.
+			let red_count_back = count_red_sprite_pixels(pb, DEMO_25D_W, DEMO_25D_H)
+			assert(red_count_back == 0u32)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}
+
+test "25d native GPU pixel_art preset preserves exact authored RGB palette swatches" {
+	let width = 256u32
+	let height = 128u32
+
+	let scene = render.PbrScene.pixel_art()
+	assert(scene.tonemap == render.TONEMAP_NONE)
+	assert(std.f32.abs(scene.exposure - 1.0f32) < 1e-6f32)
+	assert(scene.bloom_strength == 0.0f32)
+	assert(scene.vignette == 0.0f32)
+	assert(scene.ao_radius == 0.0f32)
+	assert(!scene.fxaa)
+
+	scene.camera = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 0.0f32, 10.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.78f32,
+		z_near: 0.1f32,
+		z_far: 50.0f32,
+		ortho_height: 4.0f32,
+	}
+	scene.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+
+	let ok = scene.register_reserved_texture(512u32, build_four_swatch_atlas(), .NearestClamp)
+	assert(ok)
+
+	let swatch_xs: Vec<f64> = [-3.0, -1.0, 1.0, 3.0]
+	let expected_r: Vec<u8> = [0x22u8, 0x80u8, 0xD4u8, 0xFFu8]
+	let expected_g: Vec<u8> = [0x44u8, 0x80u8, 0xA0u8, 0xFFu8]
+	let expected_b: Vec<u8> = [0x88u8, 0x80u8, 0x17u8, 0xFFu8]
+
+	for i in 0u64..4u64 {
+		let uv = render.UvRect.from_pixels(i.to_u32() * 8u32, 0u32, 8u32, 8u32, 32u32, 8u32)
+		scene.add_billboard(render.Billboard3D {
+			world_pos: spatial.WorldPos.new(swatch_xs[i], 0.0, 0.0),
+			width: 1.4f32,
+			height: 2.4f32,
+			pivot_x: 0.5f32,
+			pivot_y: 0.5f32,
+			facing: .FixedPlane,
+			material: render.PbrMaterial {
+				albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+				tex_id: 512u32,
+				alpha_mode: .Opaque,
+				double_sided: true,
+				uv_rect: uv,
+				unlit: true,
+			},
+			cast_shadows: false,
+		})
+	}
+
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let cache = render.GpuCache.init()?
+			defer render.GpuCache.destroy(move cache)
+
+			let pixels = render.render_pbr_offscreen_cached(mut cache, scene, width, height)?
+			let px = pixels.view_of()
+
+			for i in 0u64..4u64 {
+				let (cx, cy) = demo_25d_project_pixel(
+					scene.camera,
+					spatial.WorldPos.new(swatch_xs[i], 0.0, 0.0),
+					width,
+					height,
+				)
+				// Check both exact center and interior offsets to prove nearest sampling has no bleed.
+				let offsets: Vec<i32> = [-8i32, 0i32, 8i32]
+				for oi in 0u64..offsets.len() {
+					let sx = (cx.to_i32() + offsets[oi]).to_u32()
+					let off = (cy.to_u64() * width.to_u64() + sx.to_u64()) * 4u64
+					assert(demo_25d_abs_diff_u8(px[off], expected_r[i]) <= 2u32)
+					assert(demo_25d_abs_diff_u8(px[off + 1u64], expected_g[i]) <= 2u32)
+					assert(demo_25d_abs_diff_u8(px[off + 2u64], expected_b[i]) <= 2u32)
+					assert(px[off + 3u64] == 255u8)
+				}
+			}
+
+			// Sanity control: enabling ACES tonemapping distorts the white swatch well beyond 2 LSB.
+			scene.tonemap = render.TONEMAP_ACES
+			let aces_pixels = render.render_pbr_offscreen_cached(mut cache, scene, width, height)?
+			let apx = aces_pixels.view_of()
+			let (wx, wy) = demo_25d_project_pixel(
+				scene.camera,
+				spatial.WorldPos.new(swatch_xs[3], 0.0, 0.0),
+				width,
+				height,
+			)
+			let woff = (wy.to_u64() * width.to_u64() + wx.to_u64()) * 4u64
+			assert(demo_25d_abs_diff_u8(apx[woff], 0xFFu8) > 10u32)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}
+
+priv fn build_hero_sheet(reverse_clips: bool) -> sprite.SpriteSheet {
+	let idle_clip = sprite.SpriteClip {
+		name: "idle",
+		frames: [0u32, 1u32],
+		looping: true,
+		facing: "right",
+		travel_px: 0.0f32,
+	}
+	let slash_clip = sprite.SpriteClip {
+		name: "slash",
+		frames: [2u32, 3u32],
+		looping: false,
+		facing: "right",
+		travel_px: 0.0f32,
+	}
+	let clips: Vec<sprite.SpriteClip> = if reverse_clips { [slash_clip, idle_clip] } else { [idle_clip, slash_clip] }
+	sprite.SpriteSheet {
+		schema: sprite.MANIFEST_SCHEMA,
+		name: "hero",
+		image: "hero.png",
+		width: 64u32,
+		height: 16u32,
+		filter: .Nearest,
+		frames: [
+			sprite.SpriteFrame {
+				name: "idle_0",
+				frame: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+				sprite_source_size: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+				source_size: sprite.SizeI { w: 16i32, h: 16i32 },
+				pivot: sprite.Pivot2D { x: 8.0f32, y: 16.0f32 },
+				duration_ms: 100u32,
+			},
+			sprite.SpriteFrame {
+				name: "idle_1",
+				frame: sprite.RectI { x: 16i32, y: 0i32, w: 16i32, h: 16i32 },
+				sprite_source_size: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+				source_size: sprite.SizeI { w: 16i32, h: 16i32 },
+				pivot: sprite.Pivot2D { x: 8.0f32, y: 16.0f32 },
+				duration_ms: 100u32,
+			},
+			sprite.SpriteFrame {
+				name: "slash_0",
+				frame: sprite.RectI { x: 32i32, y: 0i32, w: 16i32, h: 16i32 },
+				sprite_source_size: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+				source_size: sprite.SizeI { w: 16i32, h: 16i32 },
+				pivot: sprite.Pivot2D { x: 8.0f32, y: 16.0f32 },
+				duration_ms: 80u32,
+				events: ["windup"],
+			},
+			sprite.SpriteFrame {
+				name: "slash_1",
+				frame: sprite.RectI { x: 48i32, y: 0i32, w: 16i32, h: 16i32 },
+				sprite_source_size: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+				source_size: sprite.SizeI { w: 16i32, h: 16i32 },
+				pivot: sprite.Pivot2D { x: 8.0f32, y: 16.0f32 },
+				duration_ms: 80u32,
+				events: ["hit_frame"],
+			},
+		],
+		clips: clips,
+	}
+}
+
+priv fn build_slime_sheet() -> sprite.SpriteSheet {
+	sprite.SpriteSheet {
+		schema: sprite.MANIFEST_SCHEMA,
+		name: "slime",
+		image: "slime.png",
+		width: 32u32,
+		height: 16u32,
+		filter: .Nearest,
+		frames: [
+			sprite.SpriteFrame {
+				name: "bounce_0",
+				frame: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+				sprite_source_size: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+				source_size: sprite.SizeI { w: 16i32, h: 16i32 },
+				pivot: sprite.Pivot2D { x: 8.0f32, y: 16.0f32 },
+				duration_ms: 120u32,
+			},
+			sprite.SpriteFrame {
+				name: "bounce_1",
+				frame: sprite.RectI { x: 16i32, y: 0i32, w: 16i32, h: 16i32 },
+				sprite_source_size: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+				source_size: sprite.SizeI { w: 16i32, h: 16i32 },
+				pivot: sprite.Pivot2D { x: 8.0f32, y: 16.0f32 },
+				duration_ms: 120u32,
+			},
+		],
+		clips: [
+			sprite.SpriteClip {
+				name: "bounce",
+				frames: [0u32, 1u32],
+				looping: true,
+				facing: "left",
+				travel_px: 0.0f32,
+			},
+		],
+	}
+}
+
+test "25d SpriteRef JSON round-trip resolves exact clip and frame across SheetLibrary orders" {
+	// Library A registers ("hero" -> 0, "slime" -> 1), with "slash" at clip_idx 1.
+	let lib_a = sprite.SheetLibrary.new()
+	let a_hero = lib_a.register(512u32, build_hero_sheet(false))?
+	let a_slime = lib_a.register(513u32, build_slime_sheet())?
+	assert(a_hero == 0u32 && a_slime == 1u32)
+
+	let authored = sprite.SpriteRef {
+		sheet: "hero",
+		clip: "slash",
+		playing: true,
+		speed: 1.0f32,
+		flip_x: true,
+		tint_r: 0.95f32,
+		tint_g: 0.85f32,
+		tint_b: 0.75f32,
+		tint_a: 1.0f32,
+	}
+
+	let player_a = sprite.resolve_sprite_ref(authored, lib_a)?
+	assert(player_a.sheet_id == 0u32 && player_a.clip_idx == 1u32)
+	let frame_a = player_a.current_frame(lib_a).get()?
+	assert(frame_a.name == "slash_0" && frame_a.frame == sprite.RectI { x: 32i32, y: 0i32, w: 16i32, h: 16i32 })
+
+	// Serialize SpriteRef to scene JSON and deserialize it back.
+	let encoded_ref = sprite.sprite_ref_from_player(player_a, lib_a)?
+	let json_text = std.json.encode(encoded_ref)
+	assert(json_text.contains("\"hero\"") && json_text.contains("\"slash\""))
+	let decoded_ref = std.json.decode<sprite.SpriteRef>(json_text)?
+	assert(decoded_ref == authored)
+
+	// Library B registers sheets in opposite order ("slime" -> 0, "hero" -> 1) and flips clip order ("slash" -> 0).
+	let lib_b = sprite.SheetLibrary.new()
+	let b_slime = lib_b.register(520u32, build_slime_sheet())?
+	let b_hero = lib_b.register(521u32, build_hero_sheet(true))?
+	assert(b_slime == 0u32 && b_hero == 1u32)
+
+	let player_b = sprite.resolve_sprite_ref(decoded_ref, lib_b)?
+	assert(player_b.sheet_id == b_hero && player_b.sheet_id != player_a.sheet_id)
+	assert(player_b.clip_idx == 0u32 && player_b.clip_idx != player_a.clip_idx)
+	assert(player_b.flip_x == authored.flip_x && player_b.speed == authored.speed)
+	assert(player_b.tint_color() == authored.tint_color())
+
+	let frame_b = player_b.current_frame(lib_b).get()?
+	assert(frame_b.name == frame_a.name && frame_b.frame == frame_a.frame)
+
+	// Verify ECS batch resolution and playback stepping into the next frame ("slash_1").
+	let ents = ecs.Entities.new()
+	let e = ents.spawn()
+	let refs = ecs.Dense.new<sprite.SpriteRef>()
+	refs.insert(e, decoded_ref, 1u64)
+	let players = ecs.Dense.new<sprite.SpritePlayer>()
+	sprite.resolve_sprite_refs(ents, refs, mut players, lib_b, 2u64)?
+	let events = sprite.step_players(ents, mut players, lib_b, 90.0f32, 3u64)
+	assert(!events.is_empty())
+	let stepped = players.get_cloned(e).get()?
+	let next_frame = stepped.current_frame(lib_b).get()?
+	assert(next_frame.name == "slash_1" && next_frame.frame == sprite.RectI { x: 48i32, y: 0i32, w: 16i32, h: 16i32 })
+}
