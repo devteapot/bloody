@@ -3923,6 +3923,137 @@ priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.Cs
 	batches
 }
 
+priv fn stats_mesh_tri_count(custom_meshes: Vec<assets.MeshData>, mesh_id: u32) -> u64 {
+	if mesh_id >= 100u32 {
+		let idx = (mesh_id - 100u32).to_u64()
+		if idx < custom_meshes.len() {
+			return custom_meshes[idx].indices.len() / 3u64
+		}
+	}
+	render.resolve_mesh_by_id([], mesh_id).indices.len() / 3u64
+}
+
+priv fn stats_insert_item(
+	mut opaque_keys: Set<PbrBatchKey>,
+	mut alpha: Vec<PbrItem>,
+	mut item: PbrItem,
+	center: spatial.Vec3,
+	radius: f32,
+	cam_eye: spatial.Vec3,
+	forward: spatial.Vec3,
+) {
+	let key = pbr_key(item, false)
+	if is_blend_pipe_kind(key.pipe_kind) {
+		let (c, _) = pbr_bounds(item.model, center, radius)
+		let sort_pt = match item.sort_anchor {
+			.Some(a) => a,
+			.None => c,
+		}
+		item.depth = sort_pt.sub(cam_eye).dot(forward)
+		let at = alpha.len()
+		alpha.push(item)
+		while at > 0u64 && alpha[at - 1u64].depth < item.depth {
+			alpha[at] = alpha[at - 1u64]
+			at -= 1u64
+		}
+		alpha[at] = item
+	} else {
+		let _ = opaque_keys.insert(key)
+	}
+}
+
+/// Computes draw batch, instance, and triangle counts for `rw` using the exact batch key,
+/// mirrored-winding split, and depth-sorted transparent run splitting used by `pbr_batches`.
+pub fn render.compute_3d_stats(rw: render.RenderWorld) -> render.RenderStats {
+	let (forward, _, _) = rw.camera_3d.basis()
+	let origin = rw.camera_3d.origin
+	let cam_eye = rw.camera_3d.eye
+	let opaque_keys = Set.new<PbrBatchKey>()
+	let alpha: Vec<PbrItem> = []
+	let instances: u32 = 0u32
+	let tris: u64 = 0u64
+
+	for i in 0..rw.pbr_draws.len() {
+		let d = rw.pbr_draws[i]
+		if (rw.layer_mask & d.layer_mask) == 0u32 { continue }
+		let .Some(rad) = pbr_static_mesh_radius(rw.custom_meshes, d.mesh_id, d.bounding_radius) else { continue }
+		let resolved = d.resolved_model(origin)
+		let item = PbrItem {
+			mesh_id: d.mesh_id, model: resolved, material: d.material,
+			debug_mode: d.debug_mode, debug_bone: d.debug_bone,
+			mirrored: mat4_det3(resolved) < 0.0f32,
+			cast_shadows: d.cast_shadows,
+			sort_anchor: d.sort_anchor,
+		}
+		stats_insert_item(mut opaque_keys, mut alpha, mut item, spatial.Vec3 {}, rad, cam_eye, forward)
+		instances += 1u32
+		tris += stats_mesh_tri_count(rw.custom_meshes, d.mesh_id)
+	}
+
+	for i in 0..rw.skinned_draws.len() {
+		let d = rw.skinned_draws[i]
+		if (rw.layer_mask & d.layer_mask) == 0u32 { continue }
+		let mid = d.mesh_id.to_u64()
+		if mid >= rw.custom_skinned_meshes.len() { continue }
+		let smesh = rw.custom_skinned_meshes[mid]
+		if smesh.vertices.is_empty() || smesh.indices.is_empty() { continue }
+		let rad = if d.bounding_radius > 0.0f32 { d.bounding_radius } else { pbr_skinned_mesh_bounding_radius(smesh, d.posed_center) }
+		let resolved = d.resolved_model(origin)
+		let pid = d.palette_id.to_u64()
+		let mirrored = if pid < rw.skin_palettes.len() {
+			skinned_draw_is_mirrored(resolved, rw.skin_palettes[pid].mats.view_of(), smesh)
+		} else {
+			mat4_det3(resolved) < 0.0f32
+		}
+		let item = PbrItem {
+			mesh_id: d.mesh_id, model: resolved, material: d.material,
+			debug_mode: d.debug_mode, debug_bone: d.debug_bone,
+			joint_count: 1u32,
+			mirrored: mirrored,
+			cast_shadows: d.cast_shadows,
+			sort_anchor: d.sort_anchor,
+		}
+		stats_insert_item(mut opaque_keys, mut alpha, mut item, d.posed_center, rad, cam_eye, forward)
+		instances += 1u32
+		tris += smesh.indices.len() / 3u64
+	}
+
+	for bi in 0..rw.billboards_3d.len() {
+		let b = rw.billboards_3d[bi]
+		if (rw.layer_mask & b.layer_mask) == 0u32 { continue }
+		let d = render.resolve_billboard_draw(b, rw.camera_3d)
+		let item = PbrItem {
+			mesh_id: d.mesh_id, model: d.model, material: d.material,
+			debug_mode: d.debug_mode, debug_bone: d.debug_bone,
+			mirrored: mat4_det3(d.model) < 0.0f32,
+			cast_shadows: d.cast_shadows,
+			sort_anchor: d.sort_anchor,
+		}
+		stats_insert_item(mut opaque_keys, mut alpha, mut item, spatial.Vec3 {}, d.bounding_radius, cam_eye, forward)
+		instances += 1u32
+		tris += 2u64
+	}
+
+	let batches = opaque_keys.len().to_u32()
+	let prev_key: Option<PbrBatchKey> = .None
+	for i in 0..alpha.len() {
+		let key = pbr_key(alpha[i], false)
+		let same = match prev_key {
+			.Some(pk) => pk == key,
+			.None => false,
+		}
+		if !same {
+			batches += 1u32
+			prev_key = .Some(key)
+		}
+	}
+	render.RenderStats {
+		draw_batches: batches,
+		total_instances: instances,
+		total_triangles: tris,
+	}
+}
+
 priv fn pbr_pack_instance(mut pbr_bytes: std.bytes.Bytes, d: PbrItem) {
 	let inst = render.GpuPbrInstance.from_parts(
 		d.model,

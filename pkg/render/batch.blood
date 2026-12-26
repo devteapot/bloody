@@ -577,17 +577,14 @@ priv fn batch_cache_drop_slot(
 	batch_cache_drop_owned_texture(mut cache, slot_id)
 }
 
-/// Uploads an RGBA8 texture to the GPU under `slot_id` with an explicit `gpu_api.SamplerMode`.
-/// Destroys any previous bind group and owned texture for `slot_id` before creating the
-/// replacement so unified Wasm hosts never destroy the newly created slot.
-/// Rejects `gpu_api.SamplerMode.ComparisonLessEqual`, which is invalid for 2D color sampling.
-pub fn render.Batch2DCache.register_texture_with_sampler(
+priv fn batch_cache_register_texture_hashed(
 	mut cache: render.Batch2DCache,
 	slot_id: u32,
 	width: u32,
 	height: u32,
 	rgba: [u8],
 	sampler: gpu_api.SamplerMode,
+	known_hash: u64,
 ) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	if sampler == .ComparisonLessEqual {
 		fail gpu_api.Error.BadState
@@ -605,10 +602,25 @@ pub fn render.Batch2DCache.register_texture_with_sampler(
 	gpu_api.Gpu.bind_texture(mut bgb, 0u32, tex)
 	gpu_api.Gpu.bind_sampler_mode(mut bgb, 1u32, sampler)
 	let bg = gpu_api.Gpu.build_bind_group(move bgb)
-	let thash = batch_hash_rgba(width, height, rgba)
+	let thash = if known_hash != 0u64 { known_hash } else { batch_hash_rgba(width, height, rgba) }
 	let _ = batch_cache_store_bind_group(mut cache, slot_id, sampler, move bg, true, thash)
 	cache.owned_tex_ids.push(slot_id)
 	cache.textures.push_linear(move tex)
+}
+
+/// Uploads an RGBA8 texture to the GPU under `slot_id` with an explicit `gpu_api.SamplerMode`.
+/// Destroys any previous bind group and owned texture for `slot_id` before creating the
+/// replacement so unified Wasm hosts never destroy the newly created slot.
+/// Rejects `gpu_api.SamplerMode.ComparisonLessEqual`, which is invalid for 2D color sampling.
+pub fn render.Batch2DCache.register_texture_with_sampler(
+	mut cache: render.Batch2DCache,
+	slot_id: u32,
+	width: u32,
+	height: u32,
+	rgba: [u8],
+	sampler: gpu_api.SamplerMode,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	batch_cache_register_texture_hashed(mut cache, slot_id, width, height, rgba, sampler, 0u64)?
 }
 
 /// Uploads an RGBA8 texture to the GPU under `slot_id` using `gpu_api.SamplerMode.LinearClamp`.
@@ -676,13 +688,17 @@ priv fn batch_cache_ensure_texture(
 			let entry = rw.reserved_textures[ri]
 			let td = entry.texture
 			let sampler = entry.sampler
-			let thash = batch_hash_rgba(td.width, td.height, td.rgba.view_of())
+			let thash = if entry.hash != 0u64 {
+				entry.hash
+			} else {
+				batch_hash_rgba(td.width, td.height, td.rgba.view_of())
+			}
 			if find_u32_slot(cache.tex_ids, tid) is .Some(idx) {
 				if cache.tex_has_hash[idx] && cache.tex_hashes[idx] == thash && cache.tex_samplers[idx] == sampler {
 					return idx
 				}
 			}
-			cache.register_texture_with_sampler(tid, td.width, td.height, td.rgba.view_of(), sampler)?
+			batch_cache_register_texture_hashed(mut cache, tid, td.width, td.height, td.rgba.view_of(), sampler, thash)?
 			return find_u32_slot(cache.tex_ids, tid) ?? (cache.tex_ids.len() - 1u64)
 		}
 	}
@@ -690,15 +706,18 @@ priv fn batch_cache_ensure_texture(
 		if cidx < rw.custom_textures.len() {
 			let td = rw.custom_textures[cidx]
 			let sampler = render.resolve_texture_sampler(rw, tid)
-			let thash = batch_hash_rgba(td.width, td.height, td.rgba.view_of())
+			let known = if cidx < rw.custom_texture_hashes.len() { rw.custom_texture_hashes[cidx] } else { 0u64 }
+			let thash = if known != 0u64 {
+				known
+			} else {
+				batch_hash_rgba(td.width, td.height, td.rgba.view_of())
+			}
 			if find_u32_slot(cache.tex_ids, tid) is .Some(idx) {
 				if cache.tex_has_hash[idx] && cache.tex_hashes[idx] == thash && cache.tex_samplers[idx] == sampler {
 					return idx
 				}
-				cache.register_texture_with_sampler(tid, td.width, td.height, td.rgba.view_of(), sampler)?
-				return find_u32_slot(cache.tex_ids, tid) ?? (cache.tex_ids.len() - 1u64)
 			}
-			cache.register_texture_with_sampler(tid, td.width, td.height, td.rgba.view_of(), sampler)?
+			batch_cache_register_texture_hashed(mut cache, tid, td.width, td.height, td.rgba.view_of(), sampler, thash)?
 			return find_u32_slot(cache.tex_ids, tid) ?? (cache.tex_ids.len() - 1u64)
 		}
 	}
@@ -772,23 +791,18 @@ priv fn render_2d_to_target_impl(
 	batch_cache_ensure_vbuf(mut cache, needed)?
 
 	if vcount > 0u32 {
-		let has_last = false
-		let last_tid: u32 = 0u32
+		let validated_tids = Set.new<u32>()
 		for qi in 0..rw.quads_2d.len() {
 			let q = rw.quads_2d[qi]
 			let tid = if q.shape == render.SHAPE_TEXTURED { q.texture_id } else { render.TEX_WHITE }
-			if !has_last || tid != last_tid {
+			if validated_tids.insert(tid) {
 				let _ = batch_cache_ensure_texture(mut cache, rw, tid)?
-				last_tid = tid
-				has_last = true
 			}
 		}
 		for ri in 0u64..cache.pending_runs.len() {
 			let tid = cache.pending_runs[ri].texture_id
-			if !has_last || tid != last_tid {
+			if validated_tids.insert(tid) {
 				let _ = batch_cache_ensure_texture(mut cache, rw, tid)?
-				last_tid = tid
-				has_last = true
 			}
 		}
 		if quad_vcount == 0u32 && pending_vcount > 0u32 {
