@@ -8,16 +8,49 @@ pub enum net.ReplicateMode {
 	All
 }
 
+priv fn is_policy_delim(b: u8) -> bool {
+	b == 59u8 || b == 44u8 || b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8
+}
+
 pub fn net.parse_replicate_policy(policy: str) -> net.ReplicateMode {
-	if policy.contains("replicate=all") {
-		.All
-	} else if policy.contains("replicate=interest") {
-		.Interest
-	} else if policy.contains("replicate=owner") {
-		.Owner
-	} else {
-		.None
+	let found: Option<net.ReplicateMode> = .None
+	let n = policy.len()
+	let i: u64 = 0u64
+	while i < n {
+		while i < n && is_policy_delim(policy.byte(i)) {
+			i += 1u64
+		}
+		let start = i
+		while i < n && !is_policy_delim(policy.byte(i)) {
+			i += 1u64
+		}
+		if i > start {
+			let tok = policy[start..i]
+			let parsed: Option<net.ReplicateMode> = if tok == "replicate=all" {
+				.Some(.All)
+			} else if tok == "replicate=interest" {
+				.Some(.Interest)
+			} else if tok == "replicate=owner" {
+				.Some(.Owner)
+			} else if tok == "replicate=none" {
+				.Some(.None)
+			} else if tok.starts_with("replicate=") {
+				return .None
+			} else {
+				.None
+			}
+			if parsed is .Some(mode) {
+				if found is .Some(prev) {
+					if prev != mode {
+						return .None
+					}
+				} else {
+					found = .Some(mode)
+				}
+			}
+		}
 	}
+	found ?? .None
 }
 
 @derive(Copy, std.Eq, std.Ord, std.Hash, std.Show, std.Json, bind.Pack)
@@ -37,7 +70,7 @@ pub const net.WS_MAX_PAYLOAD_BYTES: u64 = 16777216u64
 /// Allocates `NetId`s and binds each one to a local entity. Id 0 is never allocated.
 /// Also tracks the last applied tick per zone for monotonic stale-delta filtering.
 pub struct net.NetEntityMap {
-	pub next_id: u64
+	priv next_id: u64
 	pub keys: ecs.KeyMap<net.NetId>
 	pub zone_ticks: Map<u32, u64>
 }
@@ -72,8 +105,12 @@ pub fn net.NetEntityMap.register(mut m: net.NetEntityMap, e: ecs.Entity) -> net.
 	nid
 }
 
-/// Binds a remote id to `local`, replacing any binding either one had. Returns false when `local` is invalid.
+/// Binds a remote id to `local`, replacing any binding either one had.
+/// Returns false when `nid.id == 0` or `local` is invalid.
 pub fn net.NetEntityMap.bind_remote(mut m: net.NetEntityMap, nid: net.NetId, local: ecs.Entity) -> bool {
+	if nid.id == 0u64 {
+		return false
+	}
 	m.keys.bind(nid, local)
 }
 
@@ -103,7 +140,9 @@ pub struct net.WorldDelta {
 	pub tables: Vec<net.TableDelta>
 }
 
-/// Captures only replicated tables whose write sequence advanced since `last_epochs`.
+/// Captures only broadcast-replicated tables (`replicate=all` and `replicate=interest`) whose write sequence
+/// advanced since `last_epochs`. Skips every `replicate=owner` table; owner tables require
+/// `build_world_delta_for_client`.
 pub fn net.build_world_delta<W: ecs.Reflect>(
 	w: W,
 	zone_id: u32,
@@ -122,7 +161,7 @@ pub fn net.build_world_delta<W: ecs.Reflect>(
 		if ecs.Reflect.table_info(w, i) is .Some(info) {
 			let mode = net.parse_replicate_policy(info.policy)
 			let wseq = ecs.Reflect.table_write_seq(w, i)
-			if mode != .None && !(mode == .Owner && info.storage == "resource") && wseq > last_epochs[i] {
+			if mode != .None && mode != .Owner && wseq > last_epochs[i] {
 				deltas.push(net.TableDelta {
 					table_idx: i,
 					epoch: info.epoch,
@@ -176,7 +215,7 @@ priv fn stamp_packed_table_tick(packed: [u8], storage: str, tick: u64) -> Option
 		let .Some(rs) = ecs.unpack_value<ecs.RelationSnapshot>(packed) else {
 			return .None
 		}
-		if rs.epoch >= tick {
+		if rs.epoch == tick {
 			return .None
 		}
 		return .Some(ecs.pack_value(ecs.RelationSnapshot { epoch: tick, pairs: rs.pairs }))
@@ -184,7 +223,7 @@ priv fn stamp_packed_table_tick(packed: [u8], storage: str, tick: u64) -> Option
 	let .Some(pt) = ecs.packed_table_decode(packed) else {
 		return .None
 	}
-	if pt.epoch >= tick {
+	if pt.epoch == tick {
 		return .None
 	}
 	.Some(ecs.packed_table_encode(tick, pt.entities, pt.blobs))
@@ -669,8 +708,16 @@ priv fn baseline_record_pending(mut baseline: net.ClientBaseline, move snap: net
 				baseline.evicted_net_ids.push(eid)
 			}
 		}
+		let existing_evicted = Set.new<u64>()
+		for ei in 0u64..baseline.evicted_rows.len() {
+			let er = baseline.evicted_rows[ei]
+			let _ = existing_evicted.insert(baseline_row_key(er.table_idx, er.net_id.id))
+		}
 		for ri in 0u64..evicted.known_rows.len() {
-			baseline.evicted_rows.push(evicted.known_rows[ri])
+			let kr = evicted.known_rows[ri]
+			if existing_evicted.insert(baseline_row_key(kr.table_idx, kr.net_id.id)) {
+				baseline.evicted_rows.push(kr)
+			}
 		}
 		let trimmed: Vec<net.SentBaselineSnapshot> = Vec.with_capacity<net.SentBaselineSnapshot>(MAX_PENDING_BASELINES)
 		for i in 1u64..baseline.pending.len() {
@@ -908,82 +955,66 @@ pub fn net.apply_interest_delta_bin<W: ecs.Reflect>(
 		}
 	}
 
-	for di in 0u64..delta.despawned.len() {
-		let nid = net.NetId { id: delta.despawned[di] }
-		if net_map.local_of(nid) is .Some(local_e) {
-			let _ = ecs.Reflect.despawn_entity(mut w, local_e, delta.tick)
-			let _ = net_map.remove_entity(local_e)
-		}
-	}
-
-	for ri in 0u64..delta.removed_rows.len() {
-		let rm = delta.removed_rows[ri]
-		if ecs.Reflect.table_info(w, rm.table_idx) is .Some(info) {
-			let mode = net.parse_replicate_policy(info.policy)
-			if mode != .None && info.storage != "relation" && info.storage != "resource" {
-				if net_map.local_of(rm.net_id) is .Some(local_e) {
-					let _ = ecs.Reflect.remove_row(mut w, rm.table_idx, local_e, delta.tick)
-				}
-			}
-		}
-	}
-
-	let applied: u64 = 0u64
-	let invalid_rows: u64 = 0u64
-	let candidates: Vec<net.DecodedRow> = Vec.with_capacity<net.DecodedRow>(delta.rows.len())
-	let newly_bound_ids: Vec<u64> = []
-	let newly_bound_ents: Vec<ecs.Entity> = []
-
-	// Pass 1: validate row metadata/UTF-8 and reserve local entities so forward and mutual
-	// entity references within the same delta resolve to the newly spawned local handles.
+	// Pass 1: structurally preflight all rows before mutating world state or bindings.
+	let preflight: Vec<net.PendingWireRow> = Vec.with_capacity<net.PendingWireRow>(delta.rows.len())
 	for ri in 0u64..delta.rows.len() {
 		let r = delta.rows[ri]
 		if r.net_id.id == 0u64 {
-			invalid_rows += 1u64
-			continue
+			return 0u64
 		}
 		let .Some(info) = ecs.Reflect.table_info(w, r.table_idx) else {
-			invalid_rows += 1u64
-			continue
+			return 0u64
 		}
 		let mode = net.parse_replicate_policy(info.policy)
 		if mode == .None || info.storage == "relation" || info.storage == "resource" {
-			invalid_rows += 1u64
-			continue
+			return 0u64
 		}
 		let .Some(row_json) = decode_utf8_bytes(r.row_bytes.view_of()) else {
-			invalid_rows += 1u64
-			continue
+			return 0u64
 		}
-		let local_e = match net_map.local_of(r.net_id) {
+		preflight.push(net.PendingWireRow {
+			table_idx: r.table_idx,
+			net_id: r.net_id,
+			row_json: row_json,
+		})
+	}
+
+	// Pass 2: reserve local entities for forward/mutual refs, rewrite wire NetId refs, and apply row writes.
+	let candidates: Vec<net.DecodedRow> = Vec.with_capacity<net.DecodedRow>(preflight.len())
+	let newly_bound_ids: Vec<u64> = []
+	let newly_bound_ents: Vec<ecs.Entity> = []
+	for pi in 0u64..preflight.len() {
+		let p = preflight[pi]
+		let local_e = match net_map.local_of(p.net_id) {
 			.Some(existing) => {
 				if ecs.Reflect.is_entity_alive(w, existing) {
 					existing
 				} else {
 					let spawned = ecs.Reflect.spawn_entity(mut w)
-					let _ = net_map.bind_remote(r.net_id, spawned)
-					newly_bound_ids.push(r.net_id.id)
+					let _ = net_map.bind_remote(p.net_id, spawned)
+					newly_bound_ids.push(p.net_id.id)
 					newly_bound_ents.push(spawned)
 					spawned
 				}
 			}
 			.None => {
 				let spawned = ecs.Reflect.spawn_entity(mut w)
-				let _ = net_map.bind_remote(r.net_id, spawned)
-				newly_bound_ids.push(r.net_id.id)
+				let _ = net_map.bind_remote(p.net_id, spawned)
+				newly_bound_ids.push(p.net_id.id)
 				newly_bound_ents.push(spawned)
 				spawned
 			}
 		}
 		candidates.push(net.DecodedRow {
-			table_idx: r.table_idx,
-			net_id: r.net_id,
+			table_idx: p.table_idx,
+			net_id: p.net_id,
 			local_entity: local_e,
-			row_json: row_json,
+			row_json: p.row_json,
 		})
 	}
 
-	// Pass 2: rewrite wire NetId references to local entities and apply rows.
+	let applied: u64 = 0u64
+	let invalid_rows: u64 = 0u64
 	let succeeded_nids = Set.new<u64>()
 	for ci in 0u64..candidates.len() {
 		let c = candidates[ci]
@@ -999,7 +1030,7 @@ pub fn net.apply_interest_delta_bin<W: ecs.Reflect>(
 		}
 	}
 
-	// Pass 3: despawn any newly reserved entity whose rows all failed to decode or apply.
+	// Clean up any newly reserved entity whose rows all failed to decode or apply.
 	for ni in 0u64..newly_bound_ids.len() {
 		if !succeeded_nids.contains(newly_bound_ids[ni]) {
 			let _ = ecs.Reflect.despawn_entity(mut w, newly_bound_ents[ni], delta.tick)
@@ -1007,8 +1038,28 @@ pub fn net.apply_interest_delta_bin<W: ecs.Reflect>(
 		}
 	}
 
-	// Only advance monotonic tick watermark if the delta had no invalid rows (or applied cleanly).
+	// Pass 3: run removals, despawns, and tick watermark update only when all rows applied cleanly.
 	if invalid_rows == 0u64 {
+		for ri in 0u64..delta.removed_rows.len() {
+			let rm = delta.removed_rows[ri]
+			if ecs.Reflect.table_info(w, rm.table_idx) is .Some(info) {
+				let mode = net.parse_replicate_policy(info.policy)
+				if mode != .None && info.storage != "relation" && info.storage != "resource" {
+					if net_map.local_of(rm.net_id) is .Some(local_e) {
+						let _ = ecs.Reflect.remove_row(mut w, rm.table_idx, local_e, delta.tick)
+					}
+				}
+			}
+		}
+
+		for di in 0u64..delta.despawned.len() {
+			let nid = net.NetId { id: delta.despawned[di] }
+			if net_map.local_of(nid) is .Some(local_e) {
+				let _ = ecs.Reflect.despawn_entity(mut w, local_e, delta.tick)
+				let _ = net_map.remove_entity(local_e)
+			}
+		}
+
 		net_map.zone_ticks.insert(delta.zone_id, delta.tick)
 	}
 	applied
@@ -1144,6 +1195,9 @@ pub fn net.LagCompensationHistory.record_tick(
 			h.frames[i] = net.HistoryFrame { tick: tick, hitboxes: move hitboxes }
 			return ()
 		}
+	}
+	if !h.frames.is_empty() && tick < h.frames[h.frames.len() - 1u64].tick {
+		return ()
 	}
 	if h.frames.len() >= h.max_frames {
 		let trimmed: Vec<net.HistoryFrame> = Vec.with_capacity<net.HistoryFrame>(h.max_frames)
@@ -1541,31 +1595,127 @@ pub fn net.ws_compute_accept_key(client_key: str) -> str {
 	std.enc.base64_str(digest, std.enc.Base64.Standard)
 }
 
-priv fn ascii_lower(s: str) -> str {
-	let out = std.bytes.Bytes.with_capacity(s.len())
+priv fn ascii_eq_ignore_case(a: str, lower_b: str) -> bool {
+	if a.len() != lower_b.len() {
+		return false
+	}
+	for i in 0u64..a.len() {
+		let b = a.byte(i)
+		let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+		if lb != lower_b.byte(i) {
+			return false
+		}
+	}
+	true
+}
+
+priv fn has_ctl_or_space(s: str) -> bool {
 	for i in 0u64..s.len() {
 		let b = s.byte(i)
-		if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+		if b <= 32u8 || b == 127u8 {
+			return true
+		}
 	}
-	try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+	false
+}
+
+priv fn ws_valid_request_line(line: str) -> bool {
+	if line.len() <= 13u64 {
+		return false
+	}
+	if line[0u64..4u64] != "GET " || line[(line.len() - 9u64)..line.len()] != " HTTP/1.1" {
+		return false
+	}
+	let target = line[4u64..(line.len() - 9u64)]
+	!has_ctl_or_space(target)
+}
+
+priv fn http_header_has_token(val: str, target_lower: str) -> bool {
+	let n = val.len()
+	let start: u64 = 0u64
+	let i: u64 = 0u64
+	while i <= n {
+		if i == n || val.byte(i) == 44u8 {
+			if ascii_eq_ignore_case(val[start..i].trim(), target_lower) {
+				return true
+			}
+			start = i + 1u64
+		}
+		i += 1u64
+	}
+	false
 }
 
 /// Builds an RFC 6455 HTTP/1.1 101 Switching Protocols upgrade response for a WebSocket client handshake request.
 pub fn net.ws_build_upgrade_response(http_request: str) -> Option<str> {
-	let lines = http_request.lines()
+	let hdr_end = try { http_request.find("\r\n\r\n")? } catch { std.NotFound => return .None }
 	let client_key = ""
-	for i in 0u64..lines.len() {
-		let line = lines[i].trim()
-		let colon = try { line.find(":")? } catch { std.NotFound => line.len() }
-		if colon < line.len() {
-			let name = ascii_lower(line[0u64..colon].trim())
-			if name == "sec-websocket-key" {
-				client_key = line[(colon + 1u64)..line.len()].trim()
+	let has_upgrade = false
+	let has_connection_upgrade = false
+	let has_version_13 = false
+	let line_idx: u64 = 0u64
+	let pos: u64 = 0u64
+	while pos <= hdr_end {
+		let end = pos
+		while end < hdr_end {
+			let b = http_request.byte(end)
+			if b == 13u8 {
+				if end + 1u64 < hdr_end && http_request.byte(end + 1u64) == 10u8 {
+					break
+				}
+				return .None
+			}
+			if b == 10u8 {
+				return .None
+			}
+			end += 1u64
+		}
+		let line = http_request[pos..end]
+		if line_idx == 0u64 {
+			if !ws_valid_request_line(line) {
+				return .None
+			}
+		} else {
+			if line.is_empty() {
 				break
 			}
+			let colon = try { line.find(":")? } catch { std.NotFound => return .None }
+			if colon == 0u64 {
+				return .None
+			}
+			let raw_name = http_request[pos..(pos + colon)]
+			if has_ctl_or_space(raw_name) {
+				return .None
+			}
+			let val = http_request[(pos + colon + 1u64)..end].trim()
+			if ascii_eq_ignore_case(raw_name, "upgrade") {
+				if http_header_has_token(val, "websocket") {
+					has_upgrade = true
+				}
+			} else if ascii_eq_ignore_case(raw_name, "connection") {
+				if http_header_has_token(val, "upgrade") {
+					has_connection_upgrade = true
+				}
+			} else if ascii_eq_ignore_case(raw_name, "sec-websocket-version") {
+				if val == "13" {
+					has_version_13 = true
+				} else {
+					return .None
+				}
+			} else if ascii_eq_ignore_case(raw_name, "sec-websocket-key") {
+				if !client_key.is_empty() || val.is_empty() || has_ctl_or_space(val) {
+					return .None
+				}
+				client_key = val.clone()
+			}
 		}
+		line_idx += 1u64
+		if end == hdr_end {
+			break
+		}
+		pos = end + 2u64
 	}
-	if client_key.is_empty() {
+	if !has_upgrade || !has_connection_upgrade || !has_version_13 || client_key.is_empty() {
 		return .None
 	}
 	let accept = net.ws_compute_accept_key(client_key)
@@ -2617,4 +2767,183 @@ test "regression R5-S6-2 entity references converge when rowless target gains a 
 	assert(baseline.ack(9u64))
 	assert(cli_map.local_of(nid_b).is_none())
 	assert((cli.links.get_cloned(cli_a) ?? net.RefLink { target: ecs.ENTITY_INVALID }).target == ecs.ENTITY_INVALID)
+}
+
+test "regression S6A-1 S6A-2 S6A-3 S6A-6 S6A-8 S6A-14 S6A-16 net consensus fixes" {
+	// S6A-1: packet with internal epoch u64::MAX at delta.tick = 1 must not lock out delta.tick = 2.
+	let cli1 = net.RelRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		parents: ecs.Relation.new<ecs.ChildOf>(),
+	}
+	let e_a = cli1.entities.spawn()
+	let e_b = cli1.entities.spawn()
+	let poison_pos = ecs.packed_table_encode(
+		std.u64.MAX,
+		[e_a],
+		[ecs.pack_value(net.InterestPos { x: 1.0f32, y: 2.0f32 })],
+	)
+	let poison_rel = ecs.pack_value(ecs.RelationSnapshot {
+		epoch: std.u64.MAX,
+		pairs: [ecs.RelationPair { subject: e_a, object: e_b }],
+	})
+	let wd_poison = net.WorldDelta {
+		zone_id: 1u32,
+		tick: 1u64,
+		tables: [
+			net.TableDelta { table_idx: 0u64, epoch: std.u64.MAX, packed_bytes: poison_pos },
+			net.TableDelta { table_idx: 1u64, epoch: std.u64.MAX, packed_bytes: poison_rel },
+		],
+	}
+	assert(net.apply_world_delta(mut cli1, wd_poison))
+	let .Some(ti0) = ecs.Reflect.table_info(cli1, 0u64) else { assert(false); return () }
+	let .Some(ti1) = ecs.Reflect.table_info(cli1, 1u64) else { assert(false); return () }
+	assert(ti0.epoch == 1u64 && ti1.epoch == 1u64)
+	let next_pos = ecs.packed_table_encode(
+		2u64,
+		[e_a],
+		[ecs.pack_value(net.InterestPos { x: 9.0f32, y: 8.0f32 })],
+	)
+	let wd_next = net.WorldDelta {
+		zone_id: 1u32,
+		tick: 2u64,
+		tables: [net.TableDelta { table_idx: 0u64, epoch: 2u64, packed_bytes: next_pos }],
+	}
+	assert(net.apply_world_delta(mut cli1, wd_next))
+	assert(cli1.pos.get(e_a) == .Some(net.InterestPos { x: 9.0f32, y: 8.0f32 }))
+
+	// S6A-2: ClientBaseline evicted_rows deduplicates by baseline_row_key across >64 unacked ticks.
+	let srv2 = net.OwnerRepWorld {
+		entities: ecs.Entities.new(),
+		pos: net.InterestPos.Columns.new(),
+		secrets: net.OwnerSecret.Columns.new(),
+	}
+	let e2 = srv2.entities.spawn()
+	srv2.pos.insert(e2, net.InterestPos { x: 1.0f32, y: 2.0f32 }, 1u64)
+	srv2.secrets.insert(e2, net.OwnerSecret { gold: 42u32 }, 1u64)
+	let owners2 = net.OwnerMap.new()
+	owners2.set_owner(e2, 10u64)
+	let smap2 = net.NetEntityMap.new()
+	let base2 = net.ClientBaseline.new()
+	for t in 1u64..101u64 {
+		let _ = net.build_interest_delta_bin(srv2, 1u32, t, 10u64, owners2, mut smap2, [e2], mut base2)
+	}
+	assert(base2.pending_overflowed)
+	assert(base2.evicted_rows.len() == 2u64)
+
+	// S6A-3: build_world_delta skips every ReplicateMode.Owner table (columns as well as resources).
+	let ep3: Vec<u64> = []
+	let wd_bcast = net.build_world_delta(srv2, 1u32, 1u64, mut ep3)
+	assert(wd_bcast.tables.len() == 1u64 && wd_bcast.tables[0].table_idx == 0u64)
+	let ep3_cli: Vec<u64> = []
+	let wd_owner = net.build_world_delta_for_client(srv2, 1u32, 1u64, 10u64, owners2, mut ep3_cli)
+	assert(wd_owner.tables.len() == 2u64)
+
+	// S6A-6: NetEntityMap.bind_remote rejects net_id == 0.
+	let nm6 = net.NetEntityMap.new()
+	let valid_e = ecs.Entity { index: 1u32, gen: 1u32 }
+	assert(!nm6.bind_remote(net.NetId { id: 0u64 }, valid_e))
+	assert(nm6.local_of(net.NetId { id: 0u64 }).is_none())
+	assert(nm6.bind_remote(net.NetId { id: 5u64 }, valid_e))
+
+	// S6A-8: apply_interest_delta_bin preflights all rows before mutating, and skips removals/despawns on invalid rows.
+	let cli8 = net.InterestWorld { entities: ecs.Entities.new(), pos: net.InterestPos.Columns.new() }
+	let cmap8 = net.NetEntityMap.new()
+	let init_d = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 1u64,
+		baseline_tick: 0u64,
+		rows: [
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 1u64 }, row_bytes: std.bytes.of_str("{\"x\":1.0,\"y\":2.0}") },
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 2u64 }, row_bytes: std.bytes.of_str("{\"x\":3.0,\"y\":4.0}") },
+		],
+		removed_rows: [],
+		despawned: [],
+	}
+	assert(net.apply_interest_delta_bin(mut cli8, init_d, mut cmap8) == 2u64)
+	let .Some(c8_1) = cmap8.local_of(net.NetId { id: 1u64 }) else { assert(false); return () }
+	let .Some(c8_2) = cmap8.local_of(net.NetId { id: 2u64 }) else { assert(false); return () }
+
+	// Structural error (invalid UTF-8 on row 2) returns 0 with zero mutations, removals, or despawns.
+	let bad_struct = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 2u64,
+		baseline_tick: 1u64,
+		rows: [
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 1u64 }, row_bytes: std.bytes.of_str("{\"x\":99.0,\"y\":99.0}") },
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 3u64 }, row_bytes: [0xFFu8, 0xFEu8] },
+		],
+		removed_rows: [net.RowTombstone { table_idx: 0u64, net_id: net.NetId { id: 1u64 } }],
+		despawned: [2u64],
+	}
+	assert(net.apply_interest_delta_bin(mut cli8, bad_struct, mut cmap8) == 0u64)
+	assert(cli8.pos.get(c8_1) == .Some(net.InterestPos { x: 1.0f32, y: 2.0f32 }))
+	assert(cli8.entities.is_alive(c8_2))
+	assert(cmap8.local_of(net.NetId { id: 3u64 }).is_none())
+
+	// Ill-typed JSON row fails Pass 2 and skips Pass 3 removals/despawns.
+	let bad_typed = net.InterestDeltaBin {
+		zone_id: 1u32,
+		tick: 2u64,
+		baseline_tick: 1u64,
+		rows: [
+			net.BinRowDelta { table_idx: 0u64, net_id: net.NetId { id: 3u64 }, row_bytes: std.bytes.of_str("{\"x\":\"oops\",\"y\":1.0}") },
+		],
+		removed_rows: [net.RowTombstone { table_idx: 0u64, net_id: net.NetId { id: 1u64 } }],
+		despawned: [2u64],
+	}
+	assert(net.apply_interest_delta_bin(mut cli8, bad_typed, mut cmap8) == 0u64)
+	assert(cli8.pos.get(c8_1) == .Some(net.InterestPos { x: 1.0f32, y: 2.0f32 }))
+	assert(cli8.entities.is_alive(c8_2))
+	assert(cmap8.local_of(net.NetId { id: 3u64 }).is_none())
+
+	// S6A-14: parse_replicate_policy exact whole tokens and conflict fail-closed.
+	assert(net.parse_replicate_policy("foo=1; replicate=all, bar=2") == .All)
+	assert(net.parse_replicate_policy("  replicate=owner\treplicate=owner ") == .Owner)
+	assert(net.parse_replicate_policy("replicate=interest") == .Interest)
+	assert(net.parse_replicate_policy("replicate=none") == .None)
+	assert(net.parse_replicate_policy("not_replicate=all") == .None)
+	assert(net.parse_replicate_policy("replicate=all_extra") == .None)
+	assert(net.parse_replicate_policy("replicate=owner; replicate=all") == .None)
+	assert(net.parse_replicate_policy("replicate=all, replicate=none") == .None)
+	assert(net.parse_replicate_policy("replicate=all; replicate=unknown") == .None)
+
+	// S6A-14: ws_build_upgrade_response validates request line, header boundary, and required RFC 6455 headers.
+	let ok_multi_conn = "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(ok_multi_conn).is_some())
+	let bad_method = "POST /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(bad_method).is_none())
+	let bad_http = "GET /ws HTTP/1.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(bad_http).is_none())
+	let missing_upgrade = "GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(missing_upgrade).is_none())
+	let bad_conn = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	assert(net.ws_build_upgrade_response(bad_conn).is_none())
+	let bad_ver = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n"
+	assert(net.ws_build_upgrade_response(bad_ver).is_none())
+	let body_smuggle = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+	assert(net.ws_build_upgrade_response(body_smuggle).is_none())
+	let no_end = "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13"
+	assert(net.ws_build_upgrade_response(no_end).is_none())
+
+	// S6A-16: LagCompensationHistory keeps frames sorted, ignores out-of-order older ticks, and allows in-buffer replacement.
+	let hist = net.LagCompensationHistory.new(3u64)
+	let he = ecs.Entity { index: 9u32, gen: 1u32 }
+	hist.record_tick(10u64, [])
+	hist.record_tick(20u64, [])
+	hist.record_tick(30u64, [])
+	hist.record_tick(15u64, [net.HistoricalHitbox {
+		entity: he,
+		pos: spatial.WorldPos.new(5.0, 0.0, 0.0),
+		bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(5.0, 0.0, 0.0), 1.0, 1.0, 1.0),
+	}])
+	assert(hist.frames.len() == 3u64 && hist.frames[0].tick == 10u64 && hist.frames[1].tick == 20u64 && hist.frames[2].tick == 30u64)
+	hist.record_tick(20u64, [net.HistoricalHitbox {
+		entity: he,
+		pos: spatial.WorldPos.new(2.0, 0.0, 0.0),
+		bounds: spatial.Aabb3D.from_center(spatial.WorldPos.new(2.0, 0.0, 0.0), 1.0, 1.0, 1.0),
+	}])
+	assert(hist.frames[1].hitboxes.len() == 1u64 && hist.frames[1].hitboxes[0].entity == he)
+	hist.record_tick(40u64, [])
+	assert(hist.frames.len() == 3u64 && hist.frames[0].tick == 20u64 && hist.frames[1].tick == 30u64 && hist.frames[2].tick == 40u64)
 }
