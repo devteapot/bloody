@@ -163,20 +163,24 @@ World query and simulation methods use these parameter and result shapes:
 | Method | Parameters (`params_json`) | Result (`result_json`) |
 | :--- | :--- | :--- |
 | `world.entities` | `{"has":[...],"limit":N}` | `{"entities":[...],"total_count":N}` with matching entity handles up to `limit` and the total matching count before truncation. |
-| `world.expect` | Typed `agent.Predicate` | `{"matched":bool,"actual":...}` with the match flag and the observed row or field value. |
+| `world.expect` | Typed `agent.Predicate` | `{"matched":bool,"actual":...}` with the match flag and either a boolean `actual` for `exists` checks or the observed field value. |
 | `sim.step` | `{"ticks":N,"until":<Predicate\|null>}` | Post-step `{"ticks_run":N,"matched":bool}` sent after the requested ticks complete. |
-| `sim.input` | `{"frame":<InputFrame>,"hold_ticks":N}` | Confirmation after queuing `frame` for the next scheduled tick and holding it for `hold_ticks` ticks. |
+| `sim.input` | `{"frame":<InputFrame>,"hold_ticks":M}` | `{"queued_tick":N,"hold_ticks":M}` with the scheduled start tick and hold duration. |
 
-- **`agent.Predicate` format.** `world.expect` and `sim.step`'s optional `until` field accept an `agent.Predicate` object with `table` and `entity`. Specify `exists` to check whether the row is present or absent, or specify `field`, `op`, and `value` to compare a field value in that row.
-- **Post-step `sim.step` execution.** `sim.step` runs up to `ticks` fixed simulation steps before replying. When `until` is non-null, the host evaluates the predicate before the first tick and after each tick, stopping early with `ticks_run: 0` if already matched, and `matched` reports whether `until` matched.
-- **Scheduled `sim.input` holds.** `sim.input` schedules `frame` for the next tick and keeps it active for `hold_ticks` ticks. The first tick consumes single-tick edges such as pressed, released, pointer delta, scroll, and text fields, while held keys, buttons, actions, and axes stay active across the remaining held ticks.
-- **Strict parameter validation.** Every RPC method rejects unknown fields on RPC parameter objects with `bad_params`. When JSON decoding or schema validation fails, `bad_params` returns JSON byte-position details and typo hints in `result_json`.
+- **`agent.Predicate` format.** `world.expect` and the optional `until` field of `sim.step` accept an `agent.Predicate` object with `table` and `entity`. Specify `exists` to check row presence. That check returns a boolean `actual` value of `true` or `false`. Otherwise specify `field`, `op`, and `value` to compare a scalar field in that row. Resource tables require `ENTITY_INVALID`, always report `true` for `exists`, and compare fields inside the singleton value. Integer comparisons are exact across `i64` and `u64` values without `f64` rounding.
+- **Post-step `sim.step` execution.** `sim.step` accepts `ticks` from `1` to `10000`, the `agent.MAX_SIM_STEP_TICKS` limit. The default value of `ticks` is `1`. Values outside that range fail with `bad_params`. The host runs up to `ticks` fixed simulation steps before replying. When `until` is non-null, the host evaluates the predicate before the first tick and after each tick. If the predicate already matches, `sim.step` stops early and replies with `{"ticks_run":0,"matched":true}`. Otherwise `matched` reports whether `until` matched before `ticks` steps finished.
+- **Scheduled `sim.input` holds.** `sim.input` schedules `frame` for `hold_ticks` fixed ticks and returns `{"queued_tick":N,"hold_ticks":M}`. The default value of `hold_ticks` is `1`. When `frame.tick` is `0`, the host schedules `frame` for `current_tick + 1`. When `frame.tick` is greater than `current_tick`, the host schedules `frame` for `frame.tick`. Past or current explicit ticks where `0 < frame.tick <= current_tick`, a `hold_ticks` value of `0`, and overflowing schedules where `start_tick + hold_ticks - 1 > u64.MAX` fail with `bad_params`. The first active tick consumes single-tick edges such as pressed, released, pointer delta, scroll, and text fields, while held keys, buttons, actions, and axes stay active across the remaining held ticks. When multiple queued entries cover the same tick, the most recently queued entry wins for that tick. Scheduling future input does not trigger a `viewport` event until a tick runs.
+- **Strict parameter decoding and error details.** Every RPC method rejects malformed JSON and unknown fields in `params_json`. Parameterless RPC methods require `{}` and reject malformed JSON or unknown fields with `bad_params`. Decode failures return `bad_params`, `bad_input_frame`, `bad_plugin_event_params`, or `bad_plugin_preview_params` depending on the method. Those decode errors include byte-position details formatted as `{"at":...,"expected":"..."}` in `result_json`. Unknown methods, unknown tables, and unknown predicate fields return typo hints in `result_json` when a close match exists. Semantic validation errors such as out-of-range ticks, invalid input schedules, or empty `events.next` keys return `bad_params` without a byte offset or typo hint.
 
 Common error codes returned in `RpcResponse.error`:
 
 | Error code | Meaning |
 | :--- | :--- |
-| `bad_params` | `params_json` failed JSON decoding, contained an unknown field, or omitted required values such as empty `keys` in `events.next`. `result_json` includes JSON byte-position details and typo hints when available. |
+| `bad_params` | `params_json` failed JSON decoding, contained an unknown field, or failed semantic validation such as out-of-range ticks, invalid `sim.input` schedules, unknown predicate fields, or empty `keys` in `events.next`. JSON decode failures include `{"at":...,"expected":"..."}` in `result_json`. Unknown predicate fields include a typo hint when available. Other semantic validation errors omit byte offsets and hints. |
+| `bad_input_frame` | `sim.input` failed JSON decoding of `params_json` or `frame`. `result_json` includes `{"at":...,"expected":"..."}`. |
+| `bad_plugin_event_params` | `studio.plugin_event` failed JSON decoding of `params_json`. `result_json` includes `{"at":...,"expected":"..."}`. |
+| `bad_plugin_preview_params` | `studio.plugin_preview` failed JSON decoding of `params_json`. `result_json` includes `{"at":...,"expected":"..."}`. |
+| `unknown_method:<name>` | The server does not implement `<name>`. `result_json` may include a typo hint for the closest method name. |
 | `unknown_table` | A `world.*` or `studio.*` request named a table absent from the world schema. `result_json` may include a typo hint for the closest table name. |
 | `not_found` | A `world.*` or `studio.*` request targeted an entity or component row that does not exist in the shown world. |
 | `unknown_key` | An `events.next` key does not exist (`result_json` contains `{"key":"..."}`). |
@@ -258,7 +262,7 @@ The server generates `instance` as an 8-byte random lowercase hex string at star
 | `play` | `playing`, `live`, `paused`, `files_newer`, or `world_seq` changes in `studio.status`. |
 | `plugins` | `studio.contributions` entries or plugin preview images change. |
 | `media` | `studio.media_catalog` entries change. |
-| `viewport` | Shown world state changes before the next viewport frame, or the host publishes a new frame. |
+| `viewport` | Shown world state changes before the next viewport frame, or the host publishes a new frame. Queuing future input with `sim.input` does not trigger `viewport` until a tick runs. |
 
 `play.start`, `play.stop`, and a scene reload while stopped replace the shown world and trigger `entities` and every `table:<name>`. While the game runs, any table modified by a system triggers on each tick.
 
@@ -293,7 +297,7 @@ Any JSON payload argument (`scene-edit`, `set`, `input`, `expect`, `plugin-event
 | `entities [--has <t1,t2>] [--limit <N>]` | `world.entities` | List live entities filtered by required component tables and capped at `limit`. Returns `entities` and `total_count`. |
 | `expect <predicate_json\|@path>` | `world.expect` | Evaluate an `agent.Predicate` against the shown world and exit with `0` if matched or `1` if unmet. |
 | `step [N] [--until <predicate_json\|@path>]` | `sim.step` | Run up to `N` fixed ticks, stop early when `--until` matches, and print `{"ticks_run":N,"matched":bool}`. |
-| `input <input_frame_json\|@path> [--hold <N>]` | `sim.input` | Queue an `InputFrame` for the next scheduled tick and hold it for `N` ticks. |
+| `input <input_frame_json\|@path> [--hold <N>]` | `sim.input` | Queue an `InputFrame` for `frame.tick`, or the next tick when `frame.tick` is `0`, and hold it for `N` ticks. The default hold is `1`. |
 
 ### Scene, event, and plugin commands
 
@@ -319,6 +323,8 @@ Run `inspect_cli --help` for the full list of world, simulation, transform, pick
 | `0` | The command succeeded, a predicate check matched, or a state diff found no differences. |
 | `1` | A check or diff did not match, such as an unmatched `expect` predicate, an unmet `step --until` predicate, a non-empty `state-diff` or `state-diff-live`, or scene reload problems after `hold`. |
 | `2` | Bad CLI arguments, an RPC error response, or a transport failure. |
+
+`inspect_cli batch` classifies each response with the same `0`, `1`, and `2` exit-code rules. It exits with the highest severity across all lines, so `2` overrides `1`.
 
 ### Command notes
 

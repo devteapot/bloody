@@ -37,7 +37,7 @@ The engine splits into three tiers.
 | Core | `pkg/render` | `[]` | `RenderWorld`, extraction helpers, data-only `RenderGraph` planner, 2D and 3D pass building blocks, capability tiers |
 | Core | `pkg/physics2d` | `[]` | Pure-Blood fixed-timestep 2D collision and rigid body module with `Serial` and `Pool` kernel layers |
 | Core | `pkg/net` | `[]` | Replication policy parser, `NetId` to `Entity` map, delta snapshots, spatial interest queries, client prediction, rollback buffers, `service Transport` |
-| Core | `pkg/agent` | `[]` | Typed `Transaction` execution, structured world queries and predicates over `ecs.Reflect`, invariant runner, JSON-RPC protocol |
+| Core | `pkg/agent` | `[]` | Typed `Transaction` execution, structured world queries and predicates over `ecs.Reflect`, JSON-RPC protocol |
 | Backends | `pkg/test_runner` | `[]` | Test bundle wiring `Gpu.Sim`, `Audio.Sim`, `MemFs`, and `std.tasks.Tasks.Deterministic` |
 | Backends | `pkg/server_native` | `[]` (`test_caps: [.Scheduler, .Net]`) | Headless multi-zone server runtime wiring `std.tasks.PoolTasks`, `Pool` kernel layers, tick loop, and native transport |
 | Backends | `pkg/gpu_native` | `ffi` | Local C FFI layer implementing `service Gpu` over `wgpu-native` v29 on Linux and macOS |
@@ -324,7 +324,7 @@ An agent-first engine exposes world state, inputs, frames, and invariants throug
 
 ### Deterministic input logs and stepping
 
-`pkg/input` provides `input.InputLog` to record per-tick `InputFrame` entries and read them back with `frame_for_tick` during deterministic simulation runs such as `games/pong_sim`. Paired with fixed-timestep stepping, `ecs.Reflect` world snapshots, and `verify.compare` in `blood test`, tests replay the same recorded inputs deterministically within one compiled target binary.
+`pkg/input` provides `input.InputLog` to record per-tick `InputFrame` entries and read them back with `frame_for_tick` during deterministic simulation runs. In `games/pong_sim`, the replay test records inputs in `input.InputLog` and replays them with fixed-timestep stepping in `blood test`. The test compares final worlds through canonical equality assertions across serial, deterministic, and pooled execution within one compiled target binary.
 
 ### Hot reload and schema migration
 
