@@ -163,6 +163,14 @@ blood build arena3d.main -o /tmp/arena3d
 /tmp/arena3d serve --port 7777
 ```
 
+To serve on a non-loopback address, pass `--host <ip>` with an IPv4 or IPv6 literal. Set `BLOODY_RPC_TOKEN` to a non-empty value. The server exits before opening a socket when a non-loopback bind has no token:
+
+```sh
+BLOODY_RPC_TOKEN=secret /tmp/arena3d serve --host 100.94.70.9 --port 7777
+```
+
+`BLOODY_RPC_TOKEN` authenticates requests but does not encrypt TCP traffic. Use `tailscale serve --tcp` or `ssh -L` for encrypted transport. Shared tailnets still need `BLOODY_RPC_TOKEN` with `tailscale serve --tcp`.
+
 3. Build `inspect_cli`, write a reversible `SetRow` edit to `edit.json`, and inspect, edit, play, hold, and watch the server from a second terminal:
 
 ```json
@@ -204,6 +212,12 @@ See the [Scene and RPC reference](docs/scenes-and-rpc.md) for the entity file sc
 
 ```sh
 /tmp/bloody_studio attach 7777
+```
+
+The full form is `studio attach [target] [--host <host>] [--port <port>]` with default `127.0.0.1:7777`. The positional target accepts these forms: `7777`, `100.94.70.9`, `100.94.70.9:7777`, `dev-box`, `dev-box:7777`, `[fd7a::1]:7777`, `fd7a::1`. Studio reads `BLOODY_RPC_TOKEN` from the environment. It ignores `BLOODY_RPC_HOST` and `BLOODY_RPC_PORT`. To attach to a remote server, set `BLOODY_RPC_TOKEN` and pass the host as the target or with `--host`:
+
+```sh
+BLOODY_RPC_TOKEN=secret /tmp/bloody_studio attach 100.94.70.9:7777
 ```
 
 3. Pass `--out <file.png>` to capture a PNG image of Studio with the first entity selected and exit without opening a window:

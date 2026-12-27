@@ -1,6 +1,12 @@
 namespace studio
 
-priv const RETRY_MS: u64 = 500u64
+priv const RETRY_MIN_MS: u64 = 500u64
+priv const RETRY_MAX_MS: u64 = 5000u64
+priv const DIAL_TIMEOUT_MS: u64 = 5000u64
+priv const LIVENESS_MS: u64 = 5000u64
+priv const STALL_TIMEOUT_MS: u64 = 15000u64
+priv const CANDIDATE_TIMEOUT_MS: u64 = 3000u64
+priv const STARTUP_CAP_MS: u64 = 6000u64
 priv const WAIT_PAUSE_MS: u64 = 50u64
 
 @derive(Copy)
@@ -9,6 +15,7 @@ priv enum studio.Phase {
 	Starting
 	Running
 	Lost
+	Refused
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -87,7 +94,8 @@ priv struct studio.Loaded {
 }
 
 pub linear struct studio.Session {
-	pub port: u16
+	pub addr: std.sys.SocketAddr
+	priv bearer_token: str
 	priv ask: agent_native.RpcClient
 	priv wait: agent_native.RpcClient
 	priv phase: Phase
@@ -98,29 +106,101 @@ pub linear struct studio.Session {
 	priv round_world: u64
 	priv is_status_due: bool
 	priv keys: Vec<str>
+	priv sent_keys: Vec<str>
 	priv instance: str
 	priv seq: u64
-	priv wait_id: Option<u64>
+	priv wait_ids: Vec<u64>
 	priv wait_sent_ms: Option<u64>
 	priv next_try_ms: u64
 	priv was_lost: bool
 	priv is_selection_new: bool
 	priv next_drag_id: u64
+	priv ask_deadline_ms: Option<u64>
+	priv wait_deadline_ms: Option<u64>
+	priv dial_ask: Option<agent_native.RpcDial>
+	priv dial_wait: Option<agent_native.RpcDial>
+	priv dial_started_ms: u64
+	priv retry_ms: u64
+	priv last_now_ms: u64
 }
 
-priv fn connect(port: u16) -> agent_native.RpcClient needs { std.sys.Net } fails { std.sys.IoError } {
-	let cli = agent_native.RpcClient.connect_loopback(port)?
+/// Builds a connect timeout of `ms` milliseconds.
+priv fn ms_to_timespec(ms: u64) -> std.os.Timespec {
+	std.os.Timespec { sec: (ms / 1000u64).to_i64(), nsec: ((ms % 1000u64) * 1000000u64).to_i64() }
+}
+
+/// The time left until `deadline_ms`, or `.None` once it has passed, so callers can never
+/// underflow the subtraction.
+priv fn remaining_timespec(now_ms: u64, deadline_ms: u64) -> Option<std.os.Timespec> {
+	if now_ms >= deadline_ms { return .None }
+	.Some(ms_to_timespec(deadline_ms - now_ms))
+}
+
+/// Connects one client to `addr` with a bounded blocking timeout, sets it non-blocking,
+/// and applies the bearer token when non-empty.
+priv fn connect_addr(addr: std.sys.SocketAddr, timeout: std.os.Timespec, token: str) -> agent_native.RpcClient needs { std.sys.Net } fails { std.sys.IoError } {
+	let cli = agent_native.RpcClient.connect(addr, .Some(timeout))?
 	errdefer agent_native.RpcClient.close(move cli)
 	cli.set_nonblocking()?
+	if !token.is_empty() { cli.set_bearer_token(token) }
 	cli
 }
 
-pub fn studio.Session.open(port: u16) -> studio.Session needs { std.sys.Net } fails { std.sys.IoError } {
-	let ask = connect(port)?
-	errdefer agent_native.RpcClient.close(move ask)
-	let wait = connect(port)?
+/// Opens a session by trying each candidate address in order. The whole startup shares one
+/// `STARTUP_CAP_MS` budget. Each candidate gets at most `CANDIDATE_TIMEOUT_MS`, clamped to the
+/// remaining total budget, for both its `ask` and `wait` sockets. A candidate whose `wait`
+/// socket fails is abandoned and the next candidate is tried.
+pub fn studio.Session.open_candidates(addrs: [std.sys.SocketAddr], token: str) -> studio.Session needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+	let clock = std.time.Timer.start()
+	let last_err: Option<std.sys.IoError> = .None
+	for addr in addrs {
+		let elapsed = clock.elapsed_ms()
+		if elapsed >= STARTUP_CAP_MS {
+			last_err = .Some(std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: "" })
+			break
+		}
+		let cand_end = std.num.min(STARTUP_CAP_MS, elapsed + CANDIDATE_TIMEOUT_MS)
+		let .Some(ask_timeout) = remaining_timespec(clock.elapsed_ms(), cand_end) else {
+			last_err = .Some(std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: addr.text() })
+			continue
+		}
+		let ask = try {
+			connect_addr(addr, ask_timeout, token)?
+		} catch {
+			err => { last_err = .Some(err); continue }
+		}
+		let .Some(wait_timeout) = remaining_timespec(clock.elapsed_ms(), cand_end) else {
+			agent_native.RpcClient.close(move ask)
+			last_err = .Some(std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: addr.text() })
+			continue
+		}
+		let wait = try {
+			connect_addr(addr, wait_timeout, token)?
+		} catch {
+			err => {
+				agent_native.RpcClient.close(move ask)
+				last_err = .Some(err)
+				continue
+			}
+		}
+		return new_session(move ask, move wait, addr, token)
+	}
+	match move last_err {
+		.Some(err) => fail err,
+		.None => fail std.sys.IoError { kind: std.sys.IoKind.Other { code: std.os.ECONNREFUSED }, path: "" },
+	}
+}
+
+/// Opens a session on `127.0.0.1:port` with no token, for demo mode and loopback tests.
+pub fn studio.Session.open_loopback(port: u16) -> studio.Session needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+	let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+	studio.Session.open_candidates([addr], "")?
+}
+
+priv fn new_session(move ask: agent_native.RpcClient, move wait: agent_native.RpcClient, addr: std.sys.SocketAddr, token: str) -> studio.Session needs { std.sys.Net } {
 	let s = studio.Session {
-		port: port,
+		addr: addr,
+		bearer_token: token.clone(),
 		ask: move ask,
 		wait: move wait,
 		phase: .Greeting,
@@ -134,23 +214,38 @@ pub fn studio.Session.open(port: u16) -> studio.Session needs { std.sys.Net } fa
 		round_world: 0u64,
 		is_status_due: false,
 		keys: [],
+		sent_keys: [],
 		instance: "",
 		seq: 0u64,
-		wait_id: .None,
+		wait_ids: [],
 		wait_sent_ms: .None,
 		next_try_ms: 0u64,
 		was_lost: false,
 		is_selection_new: false,
 		next_drag_id: 0u64,
+		ask_deadline_ms: .None,
+		wait_deadline_ms: .None,
+		dial_ask: .None,
+		dial_wait: .None,
+		dial_started_ms: 0u64,
+		retry_ms: RETRY_MIN_MS,
+		last_now_ms: 0u64,
 	}
-	greet(mut s)
+	greet(mut s, 0u64)
 	s
 }
 
-pub fn studio.Session.close(move s: studio.Session) needs { std.sys.Net } {
-	let studio.Session { ask, wait, .. } = move s
+pub fn studio.Session.close(move s: studio.Session) needs { std.sys.Net, std.sys.Poll } {
+	let studio.Session { ask, wait, dial_ask, dial_wait, .. } = move s
+	cancel_slot(move dial_ask)
+	cancel_slot(move dial_wait)
 	agent_native.RpcClient.close(move ask)
 	agent_native.RpcClient.close(move wait)
+}
+
+/// Whether the session reached a terminal state that reconnecting cannot fix.
+pub fn studio.Session.is_terminal(s: studio.Session) -> bool {
+	s.phase is .Refused
 }
 
 /// Everything that the current view shows has been loaded once, and no request of Studio is open except `events.next`.
@@ -158,19 +253,223 @@ pub fn studio.Session.is_loaded(s: studio.Session) -> bool {
 	s.phase is .Running && s.asked.is_empty() && !s.is_status_due && !s.parts.any({ p => p.is_due && p.sent_ms.is_none() })
 }
 
+/// Cancels any in-progress dials and clears their state.
+priv fn cancel_dials(mut s: studio.Session) needs { std.sys.Net, std.sys.Poll } {
+	let ask_dial = std.mem.replace(mut s.dial_ask, .None)
+	cancel_slot(move ask_dial)
+	let wait_dial = std.mem.replace(mut s.dial_wait, .None)
+	cancel_slot(move wait_dial)
+}
+
+/// The result of stepping one dial.
+@derive(Copy)
+priv enum DialStep {
+	Empty
+	Pending
+	Ready
+	Failed
+}
+
+/// Cancels a dial slot if it holds a dial.
+priv fn cancel_slot(move slot: Option<agent_native.RpcDial>) needs { std.sys.Net, std.sys.Poll } {
+	match move slot {
+		.Some(d) => agent_native.RpcDial.cancel(move d),
+		.None => {},
+	}
+}
+
+/// Puts both dial slots back into the session, cancelling any old dials.
+priv fn put_dials(mut s: studio.Session, move ask_slot: Option<agent_native.RpcDial>, move wait_slot: Option<agent_native.RpcDial>) needs { std.sys.Net, std.sys.Poll } {
+	let old_a = std.mem.replace(mut s.dial_ask, move ask_slot)
+	cancel_slot(move old_a)
+	let old_w = std.mem.replace(mut s.dial_wait, move wait_slot)
+	cancel_slot(move old_w)
+}
+
+/// Steps one dial slot and returns its new state and the slot to put back.
+priv fn step_dial_slot(move slot: Option<agent_native.RpcDial>) -> (DialStep, Option<agent_native.RpcDial>) needs { std.sys.Net, std.sys.Poll } {
+	match move slot {
+		.None => (DialStep.Empty, .None),
+		.Some(dial) => {
+			let state = dial.step()
+			match state {
+				agent_native.RpcDialState.Pending => (DialStep.Pending, .Some(move dial)),
+				agent_native.RpcDialState.Ready => (DialStep.Ready, .Some(move dial)),
+				agent_native.RpcDialState.Failed(_) => {
+					agent_native.RpcDial.cancel(move dial)
+					(DialStep.Failed, .None)
+				},
+			}
+		},
+	}
+}
+
+/// Schedules the next retry and advances the backoff after a failed attempt.
+priv fn backoff(mut s: studio.Session, now_ms: u64) {
+	s.next_try_ms = now_ms + s.retry_ms
+	s.retry_ms = std.num.min(s.retry_ms * 2u64, RETRY_MAX_MS)
+}
+
+/// Advances the non-blocking reconnect dials. Returns true when both dials became ready
+/// and the session swapped to the new sockets and greeted.
+priv fn step_dials(mut s: studio.Session, now_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+	// Take both dials out of the session. They go back before every return.
+	let ask_slot = std.mem.replace(mut s.dial_ask, .None)
+	let wait_slot = std.mem.replace(mut s.dial_wait, .None)
+	let both_empty = ask_slot is .None && wait_slot is .None
+	if both_empty {
+		if now_ms < s.next_try_ms {
+			put_dials(mut s, move ask_slot, move wait_slot)
+			return false
+		}
+		s.dial_started_ms = now_ms
+		let ask_dial = try {
+			agent_native.RpcDial.start(s.addr)?
+		} catch {
+			std.sys.IoError { .. } => {
+				backoff(mut s, now_ms)
+				put_dials(mut s, move ask_slot, move wait_slot)
+				return false
+			}
+		}
+		let wait_dial = try {
+			agent_native.RpcDial.start(s.addr)?
+		} catch {
+			std.sys.IoError { .. } => {
+				agent_native.RpcDial.cancel(move ask_dial)
+				backoff(mut s, now_ms)
+				put_dials(mut s, move ask_slot, move wait_slot)
+				return false
+			}
+		}
+		cancel_slot(move ask_slot)
+		cancel_slot(move wait_slot)
+		put_dials(mut s, .Some(move ask_dial), .Some(move wait_dial))
+		return false
+	}
+	// A dial that runs past the deadline is cancelled and backs off.
+	if now_ms - s.dial_started_ms >= DIAL_TIMEOUT_MS {
+		cancel_slot(move ask_slot)
+		cancel_slot(move wait_slot)
+		backoff(mut s, now_ms)
+		return false
+	}
+	// Step the ask dial.
+	let (ask_step, ask_slot) = step_dial_slot(move ask_slot)
+	if ask_step is .Failed {
+		cancel_slot(move ask_slot)
+		cancel_slot(move wait_slot)
+		backoff(mut s, now_ms)
+		return false
+	}
+	// Step the wait dial.
+	let (wait_step, wait_slot) = step_dial_slot(move wait_slot)
+	if wait_step is .Failed {
+		cancel_slot(move ask_slot)
+		cancel_slot(move wait_slot)
+		backoff(mut s, now_ms)
+		return false
+	}
+	if !(ask_step is .Ready) || !(wait_step is .Ready) {
+		put_dials(mut s, move ask_slot, move wait_slot)
+		return false
+	}
+	// Both dials are ready. Swap them in, apply the token, and greet.
+	let new_ask = match move ask_slot {
+		.Some(d) => d.into_client(),
+		.None => {
+			cancel_slot(move wait_slot)
+			return false
+		},
+	}
+	let new_wait = match move wait_slot {
+		.Some(d) => d.into_client(),
+		.None => {
+			agent_native.RpcClient.close(move new_ask)
+			return false
+		},
+	}
+	try {
+		new_ask.set_nonblocking()?
+		new_wait.set_nonblocking()?
+	} catch {
+		std.sys.IoError { .. } => {
+			agent_native.RpcClient.close(move new_ask)
+			agent_native.RpcClient.close(move new_wait)
+			backoff(mut s, now_ms)
+			return false
+		}
+	}
+	if !s.bearer_token.is_empty() {
+		new_ask.set_bearer_token(s.bearer_token)
+		new_wait.set_bearer_token(s.bearer_token)
+	}
+	agent_native.RpcClient.close(std.mem.replace(mut s.ask, move new_ask))
+	agent_native.RpcClient.close(std.mem.replace(mut s.wait, move new_wait))
+	// Do not reset retry_ms here: only a successful greeting (phase -> Running) resets it.
+	// The in-flight tracking was already cleared by `reset_connection` when the session was lost.
+	greet(mut s, now_ms)
+	true
+}
+
+/// Refreshes the stall deadlines from byte progress and enforces them, exactly as `step` does
+/// after draining responses. Shared by `step` and `check_liveness` so both apply the same rule.
+priv fn update_deadlines(mut s: studio.Session, now_ms: u64, ask_bytes_before: u64, wait_bytes_before: u64) {
+	// Reset stall deadlines when bytes arrived, even mid-frame.
+	if s.ask.bytes_received > ask_bytes_before {
+		s.ask_deadline_ms = if s.asked.is_empty() { .None } else { .Some(now_ms + STALL_TIMEOUT_MS) }
+	}
+	if s.wait.bytes_received > wait_bytes_before {
+		s.wait_deadline_ms = if s.wait_ids.is_empty() { .None } else { .Some(now_ms + STALL_TIMEOUT_MS) }
+	}
+	if s.asked.is_empty() { s.ask_deadline_ms = .None }
+	if s.wait_ids.is_empty() { s.wait_deadline_ms = .None }
+	// Enforce stall deadlines only when the queue is non-empty and the deadline is set.
+	if !s.asked.is_empty() && s.ask_deadline_ms is .Some(dl) && now_ms >= dl {
+		s.ask.broken = true
+	}
+	if !s.wait_ids.is_empty() && s.wait_deadline_ms is .Some(dl) && now_ms >= dl {
+		s.wait.broken = true
+	}
+}
+
+/// Checks socket progress and stall deadlines without applying any buffered response to `st`.
+/// Drains raw bytes into the clients' `recv_buf` (detecting EOF and errors) and enforces the
+/// same stall deadlines as `step`, so a pre-dispatch call can drop a dead session before a
+/// queued UI mutation goes out while leaving every buffered reply for the end-of-frame `step`.
+/// Returns true when the session was lost.
+pub fn studio.Session.check_liveness(mut s: studio.Session, mut st: studio.State, now_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
+	s.last_now_ms = now_ms
+	if s.phase is .Lost || s.phase is .Refused { return false }
+	let ask_bytes_before = s.ask.bytes_received
+	let wait_bytes_before = s.wait.bytes_received
+	s.ask.poll_recv()
+	s.wait.poll_recv()
+	update_deadlines(mut s, now_ms, ask_bytes_before, wait_bytes_before)
+	if s.ask.broken || s.wait.broken {
+		lose(mut s, mut st)
+		return true
+	}
+	false
+}
+
 /// Takes the answers that have arrived and sends what is due. `now_ms` is any clock that does not go back.
 /// It returns true if `st` may have changed.
-pub fn studio.Session.step(mut s: studio.Session, mut st: studio.State, now_ms: u64) -> bool needs { std.sys.Net } {
+pub fn studio.Session.step(mut s: studio.Session, mut st: studio.State, now_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll } {
 	trim_console(mut st)
+	s.last_now_ms = now_ms
+	if s.phase is .Refused { return false }
 	if s.phase is .Lost {
-		if now_ms < s.next_try_ms { return false }
-		s.next_try_ms = now_ms + RETRY_MS
-		if !reopen(mut s) {
+		if step_dials(mut s, now_ms) {
 			let had_error = !st.connect_error.is_empty()
 			st.connect_error = ""
 			return had_error
 		}
+		return false
 	}
+	// Record bytes before the take_response loops so mid-frame progress resets the stall deadline.
+	let ask_bytes_before = s.ask.bytes_received
+	let wait_bytes_before = s.wait.bytes_received
 	let news = false
 	while s.ask.take_response() is .Some(resp) {
 		news = true
@@ -181,22 +480,27 @@ pub fn studio.Session.step(mut s: studio.Session, mut st: studio.State, now_ms: 
 		let asked = s.asked[0].purpose.clone()
 		s.asked = s.asked.slice(1u64, s.asked.len())
 		take_answer(mut s, mut st, asked, resp)
+		if s.phase is .Refused { return true }
 		show_pending(s, mut st)
 	}
 	while s.wait.take_response() is .Some(resp) {
 		news = true
-		let .Some(expected_id) = s.wait_id else {
+		if s.wait_ids.is_empty() {
 			s.wait.broken = true
 			break
 		}
+		let expected_id = s.wait_ids[0]
 		if resp.id != expected_id && !(resp.id == 0u64 && !resp.ok) {
 			s.wait.broken = true
 			break
 		}
-		s.wait_id = .None
+		s.wait_ids = s.wait_ids.slice(1u64, s.wait_ids.len())
 		take_events(mut s, mut st, resp)
+		if s.phase is .Refused { return true }
 	}
+	update_deadlines(mut s, now_ms, ask_bytes_before, wait_bytes_before)
 	if s.ask.broken || s.wait.broken {
+		if s.phase is .Refused { return true }
 		lose(mut s, mut st)
 		return true
 	}
@@ -205,14 +509,16 @@ pub fn studio.Session.step(mut s: studio.Session, mut st: studio.State, now_ms: 
 		send_round(mut s, st, now_ms)
 	}
 	if s.ask.broken || s.wait.broken {
+		if s.phase is .Refused { return true }
 		lose(mut s, mut st)
 		return true
 	}
 	news
 }
 
-priv fn greet(mut s: studio.Session) needs { std.sys.Net } {
+priv fn greet(mut s: studio.Session, now_ms: u64) needs { std.sys.Net } {
 	s.phase = .Greeting
+	s.last_now_ms = now_ms
 	send(mut s, "world.schema", "{}", Purpose.Load { part: .Schema, of: .None })
 	send(mut s, "studio.status", "{}", Purpose.EndOfRound)
 	s.is_loading = true
@@ -223,6 +529,9 @@ priv fn send(mut s: studio.Session, method: str, params: str, purpose: Purpose) 
 }
 
 priv fn send_for_world(mut s: studio.Session, method: str, params: str, world_seq: Option<u64>, purpose: Purpose) needs { std.sys.Net } {
+	if s.asked.is_empty() {
+		s.ask_deadline_ms = .Some(s.last_now_ms + STALL_TIMEOUT_MS)
+	}
 	let id = s.ask.send_for_world(method, params, world_seq)
 	s.asked.push(Asked { id: id, purpose: purpose.clone() })
 }
@@ -243,40 +552,51 @@ priv fn show_pending(s: studio.Session, mut st: studio.State) {
 	st.pending_edits = move out
 }
 
-priv fn lose(mut s: studio.Session, mut st: studio.State) {
-	for asked in s.asked {
-		if asked.purpose is .Act { what, .. } {
-			note_error(mut st, "The connection ended before the server answered ${what}. Check whether the change is there.")
-		}
-	}
+/// Resets the connection state shared by `lose` and terminal refusal. Sets the phase to
+/// `next_phase`, clears all in-flight request tracking, and cancels any dials.
+priv fn reset_connection(mut s: studio.Session, mut st: studio.State, next_phase: Phase) needs { std.sys.Net, std.sys.Poll } {
 	studio.cancel_drag(mut st)
-	if st.connected { s.was_lost = true }
 	st.connected = false
 	st.anim_ws.live_version = 0u64
 	st.dragging_slider_plugin = ""
 	st.dragging_slider_id = ""
 	st.pending_edits = []
-	s.phase = .Lost
+	s.phase = next_phase
+	// Send FIN on both sockets so the server sees EOF and drops both peers promptly,
+	// on a terminal refusal and on a loss alike. The fds stay valid linear handles
+	// that `Session.close` and the reconnect swap still release.
+	std.sys.Net.shutdown_write(s.ask.fd) ?? ()
+	std.sys.Net.shutdown_write(s.wait.fd) ?? ()
 	s.asked = []
 	s.loaded = []
 	s.is_loading = false
 	s.is_status_due = false
-	s.wait_id = .None
+	s.wait_ids = []
+	s.wait_sent_ms = .None
+	s.ask_deadline_ms = .None
+	s.wait_deadline_ms = .None
+	s.sent_keys = []
+	cancel_dials(mut s)
 }
 
-priv fn reopen(mut s: studio.Session) -> bool needs { std.sys.Net } {
-	let is_open = try {
-		let ask = connect(s.port)?
-		errdefer agent_native.RpcClient.close(move ask)
-		let wait = connect(s.port)?
-		agent_native.RpcClient.close(std.mem.replace(mut s.ask, move ask))
-		agent_native.RpcClient.close(std.mem.replace(mut s.wait, move wait))
-		true
-	} catch {
-		std.sys.IoError { .. } => false,
+priv fn lose(mut s: studio.Session, mut st: studio.State) needs { std.sys.Net, std.sys.Poll } {
+	for asked in s.asked {
+		if asked.purpose is .Act { what, .. } {
+			note_error(mut st, "The connection ended before the server answered ${what}. Check whether the change is there.")
+		}
 	}
-	if is_open { greet(mut s) }
-	is_open
+	if st.connected { s.was_lost = true }
+	let was_handshake = s.phase is .Greeting || s.phase is .Starting
+	reset_connection(mut s, mut st, .Lost)
+	if was_handshake {
+		// A failed greeting or startup advances the reconnect backoff.
+		backoff(mut s, s.last_now_ms)
+	} else {
+		// Losing a Running session still waits one minimum retry before the first
+		// reconnect dial, but does not advance the backoff: the first attempt keeps
+		// retry_ms at RETRY_MIN_MS and only a failed attempt doubles it.
+		s.next_try_ms = s.last_now_ms + RETRY_MIN_MS
+	}
 }
 
 priv fn parent_tables(st: studio.State) -> Vec<str> {
@@ -298,33 +618,59 @@ priv fn wanted_keys(st: studio.State) -> Vec<str> {
 	out
 }
 
+/// Sends `events.next` on the existing `wait` socket. A key change supersedes the parked
+/// wait on the same connection; the server answers the old wait and takes the new request.
+/// A liveness `events.next` goes out every `LIVENESS_MS` while at most one wait is outstanding.
 priv fn send_wait(mut s: studio.Session, st: studio.State, now_ms: u64) needs { std.sys.Net } {
 	let keys = wanted_keys(st)
 	if keys != s.keys {
-		if s.wait_id.is_some() {
-			try {
-				let wait = connect(s.port)?
-				agent_native.RpcClient.close(std.mem.replace(mut s.wait, move wait))
-			} catch {
-				std.sys.IoError { .. } => s.wait.broken = true,
-			}
-			s.wait_id = .None
-		}
 		for key in keys {
 			if !s.keys.contains(key) { load_key(mut s, st, key, true) }
 		}
 		s.keys = keys
-		s.wait_sent_ms = .None
 	}
-	if s.wait_id.is_some() || s.wait.broken { return () }
-	if s.wait_sent_ms is .Some(sent) && now_ms < sent + WAIT_PAUSE_MS { return () }
-	let params = agent_native.EventsNextParams { keys: s.keys.clone(), since: .Some(s.seq), instance: s.instance.clone() }
-	s.wait_id = .Some(s.wait.send("events.next", std.json.encode(params)))
-	s.wait_sent_ms = .Some(now_ms)
+	let keys_changed = s.keys != s.sent_keys
+	if s.wait_ids.is_empty() {
+		// No outstanding wait: send immediately on a key change, else after the pause.
+		if !keys_changed {
+			if s.wait_sent_ms is .Some(sent) {
+				if now_ms < sent + WAIT_PAUSE_MS { return () }
+			}
+		}
+		send_events_next(mut s, now_ms)
+		return ()
+	}
+	if s.wait.broken { return () }
+	if s.wait_ids.len() == 1u64 {
+		if keys_changed {
+			// Supersede the parked wait with the latest keys.
+			send_events_next(mut s, now_ms)
+			return ()
+		}
+		// Liveness: one outstanding wait unanswered for LIVENESS_MS.
+		if s.wait_sent_ms is .Some(sent) {
+			if now_ms >= sent + LIVENESS_MS {
+				send_events_next(mut s, now_ms)
+			}
+		}
+		return ()
+	}
+	// Two or more waits outstanding: wait for a reply. Since sent_keys != keys stays true,
+	// the next step sends the latest keys as soon as wait_ids drops to one.
 }
 
-priv fn take_events(mut s: studio.Session, mut st: studio.State, resp: agent.RpcResponse) {
-	s.wait_id = .None
+priv fn send_events_next(mut s: studio.Session, now_ms: u64) needs { std.sys.Net } {
+	let params = agent_native.EventsNextParams { keys: s.keys.clone(), since: .Some(s.seq), instance: s.instance.clone() }
+	let id = s.wait.send("events.next", std.json.encode(params))
+	if s.wait_ids.is_empty() {
+		s.wait_deadline_ms = .Some(now_ms + STALL_TIMEOUT_MS)
+	}
+	s.wait_ids.push(id)
+	s.wait_sent_ms = .Some(now_ms)
+	s.sent_keys = s.keys.clone()
+}
+
+priv fn take_events(mut s: studio.Session, mut st: studio.State, resp: agent.RpcResponse) needs { std.sys.Net, std.sys.Poll } {
 	let news_opt: Option<agent_native.EventsNextResult> = if resp.ok {
 		try {
 			.Some(std.json.decode<agent_native.EventsNextResult>(resp.result_json)?)
@@ -336,6 +682,10 @@ priv fn take_events(mut s: studio.Session, mut st: studio.State, resp: agent.Rpc
 	}
 	let .Some(news) = news_opt else {
 		log_line(mut st, "<- error: events.next ${resp.error}")
+		if resp.error == "unauthorized" {
+			refuse_studio(mut s, mut st, resp)
+			return ()
+		}
 		if s.phase is .Starting && !resp.ok { st.connect_error = plain_code(resp.error) }
 		s.wait.broken = true
 		return ()
@@ -345,14 +695,9 @@ priv fn take_events(mut s: studio.Session, mut st: studio.State, resp: agent.Rpc
 		s.wait.broken = true
 		return ()
 	}
-	s.seq = news.seq
-	if s.phase is .Running {
-		for key in news.changed {
-			load_key(mut s, st, key, false)
-		}
-		return ()
-	}
 	if is_other_server {
+		// A new server instance: take its instance and seq together. Below the early return
+		// above this can only happen in .Starting; .Running broke the wait socket already.
 		if !s.instance.is_empty() {
 			forget_world(mut st)
 			merge_remote_media_catalog(mut st, assets.MediaCatalog {})
@@ -361,10 +706,21 @@ priv fn take_events(mut s: studio.Session, mut st: studio.State, resp: agent.Rpc
 		st.plugin_preview_seqs = Map.new<str, u64>()
 		st.anim_ws.live_version = 0u64
 		s.instance = news.instance.clone()
+		s.seq = news.seq
+	} else {
+		// Same instance: never regress seq on a superseded reply.
+		s.seq = std.num.max(s.seq, news.seq)
+	}
+	if s.phase is .Running {
+		for key in news.changed {
+			load_key(mut s, st, key, false)
+		}
+		return ()
 	}
 	s.phase = .Running
 	st.connected = true
 	st.connect_error = ""
+	s.retry_ms = RETRY_MIN_MS
 	if s.was_lost {
 		s.was_lost = false
 		note(mut st, if studio.has_scenes(st) { "Studio is connected again. The undo history of the old connection is gone." } else { "Studio is connected again." })
@@ -465,7 +821,12 @@ priv fn send_round(mut s: studio.Session, st: studio.State, now_ms: u64) needs {
 	send(mut s, "studio.status", "{}", Purpose.EndOfRound)
 }
 
-priv fn take_answer(mut s: studio.Session, mut st: studio.State, purpose: Purpose, resp: agent.RpcResponse) needs { std.sys.Net } {
+priv fn take_answer(mut s: studio.Session, mut st: studio.State, purpose: Purpose, resp: agent.RpcResponse) needs { std.sys.Net, std.sys.Poll } {
+	// `unauthorized` is terminal regardless of which request purpose it answers.
+	if !resp.ok && resp.error == "unauthorized" {
+		refuse_studio(mut s, mut st, resp)
+		return ()
+	}
 	match purpose {
 		.Load { part, of } => {
 			if !resp.ok && s.phase is .Greeting { return refuse_studio(mut s, mut st, resp) }
@@ -497,12 +858,17 @@ priv fn plain_code(code: str) -> str {
 	if code.is_empty() { "no reason given" } else { code.replace("_", " ") }
 }
 
-priv fn refuse_studio(mut s: studio.Session, mut st: studio.State, resp: agent.RpcResponse) {
+priv fn refuse_studio(mut s: studio.Session, mut st: studio.State, resp: agent.RpcResponse) needs { std.sys.Net, std.sys.Poll } {
 	st.connect_error = plain_code(resp.error)
-	s.ask.broken = true
+	if resp.error == "unauthorized" {
+		// Terminal: clean up the connection state but do not retry.
+		reset_connection(mut s, mut st, .Refused)
+	} else {
+		s.ask.broken = true
+	}
 }
 
-priv fn take_status(mut s: studio.Session, mut st: studio.State, resp: agent.RpcResponse) {
+priv fn take_status(mut s: studio.Session, mut st: studio.State, resp: agent.RpcResponse) needs { std.sys.Net, std.sys.Poll } {
 	if !resp.ok { return refuse_studio(mut s, mut st, resp) }
 	let status = try {
 		std.json.decode<scene_native.StudioStatus>(resp.result_json)?
@@ -562,7 +928,14 @@ priv fn end_round(mut s: studio.Session, mut st: studio.State) needs { std.sys.N
 		if tree_dirty { st.tree = studio.build_tree(st.listing, st.entities, st.links) }
 		s.phase = .Starting
 		s.keys = wanted_keys(st)
-		s.wait_id = .Some(s.wait.send("events.next", std.json.encode(agent_native.EventsNextParams { keys: s.keys.clone() })))
+		// The first events.next after a greeting carries no `since` and no `instance`,
+		// so the server answers at once with its full current state.
+		let params = agent_native.EventsNextParams { keys: s.keys.clone() }
+		let id = s.wait.send("events.next", std.json.encode(params))
+		s.wait_ids.push(id)
+		s.wait_sent_ms = .Some(s.last_now_ms)
+		s.wait_deadline_ms = .Some(s.last_now_ms + STALL_TIMEOUT_MS)
+		s.sent_keys = s.keys.clone()
 		return ()
 	}
 	let tree_dirty = false
@@ -594,7 +967,7 @@ priv fn read_contributions(mut st: studio.State, json: str) -> Vec<agent.StudioC
 				continue
 			}
 		}
-		for i in 0..c.widgets.len() {
+		for i in 0u64..c.widgets.len() {
 			if c.widgets[i].clone() is agent.StudioWidget.Slider { id, label, value, min, max, step } {
 				let lo = std.f32.min(min, max)
 				let hi = std.f32.max(min, max)

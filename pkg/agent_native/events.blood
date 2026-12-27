@@ -65,6 +65,10 @@ priv struct agent_native.EventWait {
 	since: Option<u64>
 	is_other_server: bool
 	keys: Vec<u64>
+	/// Whether the peer had already read EOF when this wait started (a batch client that sent
+	/// complete lines and then `shutdown_write`): its immediate answers are still sent. A wait
+	/// that parked while the connection was open is never answered once the peer reads EOF.
+	allow_eof_answer: bool
 }
 
 priv fn new_event_log() -> EventLog needs { std.sys.Random } fails { std.sys.IoError } {
@@ -129,7 +133,8 @@ pub fn agent_native.RpcServer.start_wait<W: ecs.Reflect>(mut srv: agent_native.R
 		}
 	}
 	let is_other_server = (!p.instance.is_empty() && p.instance != srv.events.instance) || (p.since ?? 0u64) > srv.events.seq
-	srv.peers[at].waiting = .Some(EventWait { id: req.id, since: p.since, is_other_server: is_other_server, keys: move keys })
+	let allow_eof_answer = srv.peers[at].at_eof
+	srv.peers[at].waiting = .Some(EventWait { id: req.id, since: p.since, is_other_server: is_other_server, keys: move keys, allow_eof_answer: allow_eof_answer })
 }
 
 pub fn agent_native.RpcServer.bump_play_seq(mut srv: agent_native.RpcServer) {
@@ -234,19 +239,108 @@ priv fn note_host_events<W: ecs.Reflect>(mut srv: agent_native.RpcServer, w: W) 
 	srv.note_events(w, 0u64, 0u64, 0u64)
 }
 
+/// Peeks the next complete non-empty line of a peer's inbox without consuming bytes. Returns the
+/// decoded request only when the line fits `RPC_MAX_INBOX_LINE`, is valid UTF-8, and is valid
+/// `agent.RpcRequest` JSON; an incomplete, oversized, or malformed line yields `.None`.
+/// When the inbox is unchanged since a peek that found a definitive non-superseding line
+/// (malformed, invalid UTF-8, or a non-`events.next` method), returns `.None` without
+/// re-decoding. The cache is token-independent, so a bearer-token change never stale-caches
+/// an unauthorized `events.next`.
+priv fn peek_next_request(mut srv: agent_native.RpcServer, at: u64) -> Option<agent.RpcRequest> {
+	if srv.peers[at].peek_checked_len > 0u64 && srv.peers[at].peek_checked_len == srv.peers[at].inbox.len() {
+		return .None
+	}
+	let len = srv.peers[at].inbox.len()
+	let off: u64 = 0u64
+	while off < len {
+		let nl = std.bytes.find_byte(srv.peers[at].inbox, off, len, '\n')
+		if nl == len || nl - off > agent_native.RPC_MAX_INBOX_LINE {
+			return .None
+		}
+		let end = if nl > off && srv.peers[at].inbox.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+		let span = std.bytes.Span { off: off.to_u32(), len: (end - off).to_u32() }
+		let line_opt: Option<str> = try {
+			Option.Some(std.bytes.to_str(srv.peers[at].inbox.view_span(span))?)
+		} catch {
+			std.Malformed { .. } => Option.None,
+		}
+		match move line_opt {
+			Option.None => {
+				srv.peers[at].peek_checked_len = len
+				return .None
+			},
+			Option.Some(line) => {
+				let trimmed = line.trim()
+				if trimmed.is_empty() {
+					off = nl + 1u64
+					continue
+				}
+				let req_opt: Option<agent.RpcRequest> = try {
+					Option.Some(std.json.decode<agent.RpcRequest>(trimmed)?)
+				} catch {
+					std.json.Bad { .. } => Option.None,
+				}
+				match move req_opt {
+					Option.None => {
+						srv.peers[at].peek_checked_len = len
+						return .None
+					},
+					Option.Some(req) => {
+						if req.method != "events.next" {
+							srv.peers[at].peek_checked_len = len
+						}
+						return .Some(req)
+					},
+				}
+			},
+		}
+	}
+	.None
+}
+
 pub fn agent_native.RpcServer.answer_events(mut srv: agent_native.RpcServer) -> bool needs { std.sys.Net } {
 	let any = false
 	let at: u64 = 0u64
 	while at < srv.peers.len() {
+		if srv.peers[at].closing {
+			at += 1u64
+			continue
+		}
 		if srv.peers[at].waiting is .Some(wait) {
+			if srv.peers[at].at_eof && !wait.allow_eof_answer {
+				// This wait parked while the connection was still open and the peer has read EOF
+				// since, so it is gone. Per docs/scenes-and-rpc.md the server closes a waiting
+				// connection that reads EOF without sending a response, even when a watched key
+				// changed in this poll. `finish_poll` drops the peer.
+				srv.peers[at].closing = true
+				at += 1u64
+				continue
+			}
 			let since = wait.since ?? srv.events.seq
 			let changed = [srv.events.keys[i].name.clone() for i in wait.keys if wait.is_other_server || srv.events.keys[i].seq > since]
-			if wait.since is .None || !changed.is_empty() {
+			let answer_now = wait.since is .None || wait.is_other_server || !changed.is_empty()
+			let wait_id = wait.id
+			if answer_now {
 				let result = agent_native.EventsNextResult { instance: srv.events.instance.clone(), seq: srv.events.seq, changed: changed }
-				let id = wait.id
 				srv.peers[at].waiting = .None
-				srv.reply(at, agent.ok_response(id, std.json.encode(result)))
+				srv.reply(at, agent.ok_response(wait_id, std.json.encode(result)))
 				any = true
+			} else if !srv.peers[at].at_eof {
+				// The wait is parked with nothing changed. A complete, authorized `events.next`
+				// already queued on the same connection supersedes it: answer the old wait with
+				// an empty change set at its own `since` and let the outer poll loop take the
+				// queued request. A peer at EOF keeps its parked wait; `finish_poll` drops the
+				// disconnected peer as documented in `docs/scenes-and-rpc.md`.
+				let supersede = match peek_next_request(mut srv, at) {
+					Option.Some(req) => req.method == "events.next" && bearer_matches(srv.bearer_token, req.auth_token),
+					Option.None => false,
+				}
+				if supersede {
+					let result = agent_native.EventsNextResult { instance: srv.events.instance.clone(), seq: since, changed: [] }
+					srv.peers[at].waiting = .None
+					srv.reply(at, agent.ok_response(wait_id, std.json.encode(result)))
+					any = true
+				}
 			}
 		}
 		at += 1u64

@@ -80,6 +80,37 @@ priv fn send_line(cli: agent_native.RpcClient, id: u64, method: str, params: str
 	std.sys.Net.send(cli.fd, "${std.json.encode(agent.RpcRequest { id: id, method: method.clone(), params_json: js(params) })}\n")?
 }
 
+priv fn send_line_token(cli: agent_native.RpcClient, id: u64, method: str, params: str, token: str) needs { std.sys.Net } fails { std.sys.IoError } {
+	std.sys.Net.send(cli.fd, "${std.json.encode(agent.RpcRequest { id: id, method: method.clone(), params_json: js(params), auth_token: token.clone() })}\n")?
+}
+
+/// Polls the host and reads one response off `cli` through `take_response`. `cli` must be non-blocking.
+priv fn pump_line(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: agent_native.RpcClient) -> agent.RpcResponse needs { std.sys.Net, std.test.Asserts } {
+	let tick: u64 = 0u64
+	for _ in 0u32..200000u32 {
+		let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
+		let got = cli.take_response()
+		match move got {
+			Option.Some(resp) => return resp,
+			Option.None => assert(!cli.broken),
+		}
+	}
+	assert(false)
+	agent.RpcResponse { id: 0u64, ok: false }
+}
+
+/// Polls the host until `waiting_peer_count` reaches `want`.
+priv fn pump_waiting(mut srv: agent_native.RpcServer, mut w: EventWorld, want: u64) needs { std.sys.Net, std.test.Asserts } {
+	let tick: u64 = 0u64
+	for _ in 0u32..4096u32 {
+		let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
+		if srv.waiting_peer_count() == want {
+			return
+		}
+	}
+	assert(false)
+}
+
 priv fn host_ask(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: agent_native.RpcClient, method: str, params: str) -> agent.RpcResponse needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
 	send_line(cli, 5u64, method, params)?
 	host_line(mut srv, mut w, mut cli)?
@@ -394,5 +425,220 @@ test "rejected unknown-field write does not wake table events.next waiters" {
 		assert(!bad_resp.ok && bad_resp.error == "unknown_field:typo")
 		assert(srv.waiting_peer_count() == 1u64)
 		assert(w.bodies.get_cloned(e0) == .Some(EventBody { x: 1.0, y: 2.0, hp: 10i64 }))
+	}
+}
+
+test "events.next supersedes an idle parked wait when an authorized events.next queues behind it" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "Supersede")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = event_world()
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		let a = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move a)
+		b.set_nonblocking()?
+
+		send_line(b, 1u64, "events.next", "{'keys':['play']}")?
+		let baseline_resp = pump_line(mut srv, mut w, mut b)
+		assert(baseline_resp.id == 1u64 && baseline_resp.ok)
+		let baseline = done<agent_native.EventsNextResult>(baseline_resp)?
+
+		// Park wait 2 on b, then queue wait 3 behind it with the same params.
+		send_line(b, 2u64, "events.next", after("['play']", baseline))?
+		pump_waiting(mut srv, mut w, 1u64)
+		assert(srv.waiting_peer_count() == 1u64)
+		send_line(b, 3u64, "events.next", after("['play']", baseline))?
+
+		// The queued events.next supersedes the idle wait: the old wait is answered with an
+		// empty change set at its own since, and the new request takes over the parked slot.
+		let sup_resp = pump_line(mut srv, mut w, mut b)
+		assert(sup_resp.id == 2u64 && sup_resp.ok)
+		let sup = done<agent_native.EventsNextResult>(sup_resp)?
+		assert(sup.instance == baseline.instance && sup.seq == baseline.seq && sup.changed.is_empty())
+		assert(srv.waiting_peer_count() == 1u64)
+
+		// The new wait wakes on a real change.
+		assert(host_ask(mut srv, mut w, mut a, "studio.pause", "{}")?.ok)
+		let wake_resp = pump_line(mut srv, mut w, mut b)
+		assert(wake_resp.id == 3u64 && wake_resp.ok)
+		let wake = done<agent_native.EventsNextResult>(wake_resp)?
+		assert(wake.changed == ["play"] && wake.seq > baseline.seq)
+	}
+}
+
+test "events.next answers a parked wait's real changed keys before considering a queued supersede" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "SupersedePriority")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = event_world()
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		b.set_nonblocking()?
+
+		send_line(b, 1u64, "events.next", "{'keys':['play']}")?
+		let baseline = done<agent_native.EventsNextResult>(pump_line(mut srv, mut w, mut b))?
+		send_line(b, 2u64, "events.next", after("['play']", baseline))?
+		pump_waiting(mut srv, mut w, 1u64)
+
+		// Queue another events.next, then bump play before any poll runs, so the parked wait
+		// holds a real change when the queued request sits in the inbox.
+		send_line(b, 3u64, "events.next", after("['play']", baseline))?
+		srv.bump_play_seq()
+		let first = pump_line(mut srv, mut w, mut b)
+		assert(first.id == 2u64 && first.ok)
+		let first_ev = done<agent_native.EventsNextResult>(first)?
+		assert(first_ev.changed == ["play"] && first_ev.seq > baseline.seq)
+
+		// The queued request is answered against its own since, not superseded away.
+		let second = pump_line(mut srv, mut w, mut b)
+		assert(second.id == 3u64 && second.ok)
+		let second_ev = done<agent_native.EventsNextResult>(second)?
+		assert(second_ev.changed == ["play"])
+	}
+}
+
+test "events.next without the bearer token does not supersede a parked wait" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "SupersedeAuth")?
+		defer agent_native.RpcServer.close(move srv)
+		srv.set_bearer_token("secret-token")
+		let w = event_world()
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		b.set_nonblocking()?
+
+		send_line_token(b, 1u64, "events.next", "{'keys':['play']}", "secret-token")?
+		let baseline = done<agent_native.EventsNextResult>(pump_line(mut srv, mut w, mut b))?
+		send_line_token(b, 2u64, "events.next", after("['play']", baseline), "secret-token")?
+		pump_waiting(mut srv, mut w, 1u64)
+
+		// An unauthorized events.next queues behind the parked wait but must not supersede it.
+		send_line(b, 3u64, "events.next", after("['play']", baseline))?
+		let tick: u64 = 0u64
+		for _ in 0u32..256u32 {
+			let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
+			assert(b.take_response().is_none() && !b.broken)
+		}
+		assert(srv.waiting_peer_count() == 1u64)
+
+		// The parked wait still answers a real change, and the queued unauthorized request gets
+		// its own unauthorized answer once the wait clears.
+		srv.bump_play_seq()
+		let woken = pump_line(mut srv, mut w, mut b)
+		assert(woken.id == 2u64 && woken.ok)
+		assert(done<agent_native.EventsNextResult>(woken)?.changed == ["play"])
+		let rejected = pump_line(mut srv, mut w, mut b)
+		assert(rejected.id == 3u64 && !rejected.ok && rejected.error == "unauthorized")
+	}
+}
+
+test "a non-events.next request queued behind a parked wait stays queued until a watched key changes" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "SupersedeQueue")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = event_world()
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		b.set_nonblocking()?
+
+		send_line(b, 1u64, "events.next", "{'keys':['play']}")?
+		let baseline = done<agent_native.EventsNextResult>(pump_line(mut srv, mut w, mut b))?
+		send_line(b, 2u64, "events.next", after("['play']", baseline))?
+		pump_waiting(mut srv, mut w, 1u64)
+
+		// A studio.status request queues behind the parked wait and must not supersede it.
+		send_line(b, 3u64, "studio.status", "{}")?
+		let tick: u64 = 0u64
+		for _ in 0u32..256u32 {
+			let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
+			assert(b.take_response().is_none() && !b.broken)
+		}
+		assert(srv.waiting_peer_count() == 1u64)
+
+		// Once play changes, the wait answers first and the queued status request follows.
+		srv.bump_play_seq()
+		let woken = pump_line(mut srv, mut w, mut b)
+		assert(woken.id == 2u64 && woken.ok)
+		assert(done<agent_native.EventsNextResult>(woken)?.changed == ["play"])
+		let status = pump_line(mut srv, mut w, mut b)
+		assert(status.id == 3u64 && status.ok)
+		let st = done<agent_native.StudioStatus>(status)?
+		assert(st.title == "SupersedeQueue")
+	}
+}
+
+test "events.next does not supersede a parked wait after EOF and finish_poll closes the peer" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "EofNoSupersede")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = event_world()
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		b.set_nonblocking()?
+
+		send_line(b, 1u64, "events.next", "{'keys':['play']}")?
+		let baseline = done<agent_native.EventsNextResult>(pump_line(mut srv, mut w, mut b))?
+
+		// Park wait 2, then queue wait 3 behind it.
+		send_line(b, 2u64, "events.next", after("['play']", baseline))?
+		pump_waiting(mut srv, mut w, 1u64)
+		assert(srv.waiting_peer_count() == 1u64)
+		send_line(b, 3u64, "events.next", after("['play']", baseline))?
+
+		// The client sends nothing more. The next poll reads EOF, and the parked wait must
+		// not be superseded by the queued events.next: finish_poll drops the peer instead,
+		// as documented in docs/scenes-and-rpc.md.
+		std.sys.Net.shutdown_write(b.fd)?
+		let tick: u64 = 0u64
+		let peers_before = srv.peers.len()
+		for _ in 0u32..4096u32 {
+			let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
+			if srv.peers.len() < peers_before { break }
+			assert(b.take_response().is_none() && !b.broken)
+		}
+		assert(srv.peers.len() < peers_before)
+		assert(srv.waiting_peer_count() == 0u64)
+		assert(b.take_response().is_none())
+	}
+}
+
+test "events.next does not answer a wait that parked while open after the peer reads EOF" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "EofParkedWait")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = event_world()
+		let b = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move b)
+		b.set_nonblocking()?
+
+		send_line(b, 1u64, "events.next", "{'keys':['play']}")?
+		let baseline = done<agent_native.EventsNextResult>(pump_line(mut srv, mut w, mut b))?
+
+		// Park wait 2 while the connection is still open.
+		send_line(b, 2u64, "events.next", after("['play']", baseline))?
+		pump_waiting(mut srv, mut w, 1u64)
+		assert(srv.waiting_peer_count() == 1u64)
+
+		// The client sends nothing more. The server reads EOF on the parked connection.
+		std.sys.Net.shutdown_write(b.fd)?
+		for _ in 0u32..4096u32 {
+			srv.start_poll()
+			if srv.peers.len() == 1u64 && srv.peers[0].at_eof { break }
+		}
+		assert(srv.peers.len() == 1u64 && srv.peers[0].at_eof)
+
+		// A watched key changes in the same poll as the EOF. The parked wait must not be
+		// answered: docs/scenes-and-rpc.md closes a waiting connection that reads EOF
+		// without sending a response.
+		srv.bump_play_seq()
+		note_host_events(mut srv, w)
+		assert(!srv.answer_events())
+		assert(b.take_response().is_none() && !b.broken)
+		let peers_before = srv.peers.len()
+		let _ = srv.finish_poll()
+		assert(srv.peers.len() < peers_before)
+		assert(srv.waiting_peer_count() == 0u64)
+		assert(b.take_response().is_none())
 	}
 }

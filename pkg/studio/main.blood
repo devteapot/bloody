@@ -600,9 +600,9 @@ priv fn show_pictures(mut st: studio.State, mut win: ui.Window) -> bool needs { 
 	any
 }
 
-priv fn load_all(mut s: studio.Session, mut st: studio.State, serve: () -> ()) -> bool needs { std.sys.Net, std.sys.Clock } {
-	let clock = std.time.Timer.start()
+priv fn load_all(mut s: studio.Session, mut st: studio.State, clock: std.time.Timer, serve: () -> ()) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
 	while clock.elapsed_ms() < 20000u64 {
+		if s.is_terminal() { return false }
 		serve()
 		let _ = s.step(mut st, clock.elapsed_ms())
 		if s.is_loaded() { return true }
@@ -630,9 +630,103 @@ priv fn parse_ws_arg(arg: str) -> Option<(u32, str)> {
 	.Some((ws, ""))
 }
 
-priv fn open_error_text(port: u16, kind: std.sys.IoKind) -> str {
-	if kind == (std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) { "No server at 127.0.0.1:${port}." }
-	else { "Could not connect to 127.0.0.1:${port}." }
+priv fn is_ascii_digits(s: str) -> bool {
+	if s.is_empty() { return false }
+	for i in 0u64..s.len() {
+		let b = s.byte(i)
+		if b < 48u8 || b > 57u8 { return false }
+	}
+	true
+}
+
+/// Parses a strict port in `1..65535` from an all-digits string.
+priv fn parse_port_strict(s: str) -> Option<u16> {
+	if !is_ascii_digits(s) { return .None }
+	let v = try {
+		std.num.parse_u64(s)?
+	} catch {
+		std.Malformed { .. } => return .None,
+		std.Overflow { .. } => return .None,
+	}
+	if v < 1u64 || v > 65535u64 { return .None }
+	.Some(v.to_u16())
+}
+
+/// Why a positional attach target failed to parse.
+@derive(std.Eq, std.Show)
+priv enum TargetError {
+	InvalidPort { text: str }
+	InvalidTarget { text: str }
+}
+
+priv fn target_error_message(err: TargetError) -> str {
+	match err {
+		.InvalidPort { text } => "Invalid port: ${text}",
+		.InvalidTarget { text } => "Invalid target: ${text}",
+	}
+}
+
+/// Parses a positional attach target into `(host, port)`, where either may be absent.
+/// All-digits means port-only. Bracketed `[v6]` or `[v6]:port` extracts the inner host.
+/// A single colon with digits after means `host:port`. Multiple colons mean a bare IPv6
+/// literal. Anything else is a hostname.
+priv fn parse_target(target: str) -> Result<(Option<str>, Option<u16>), TargetError> {
+	let t = target.trim()
+	if t.is_empty() { return Result.Err(TargetError.InvalidTarget { text: t.clone() }) }
+	if is_ascii_digits(t) {
+		let .Some(port) = parse_port_strict(t) else { return Result.Err(TargetError.InvalidPort { text: t.clone() }) }
+		return Result.Ok((.None, .Some(port)))
+	}
+	if t.starts_with("[") {
+		let close: i64 = -1i64
+		for i in 1u64..t.len() {
+			if t.byte(i) == 93u8 { close = i.to_i64(); break }
+		}
+		if close <= 0i64 { return Result.Err(TargetError.InvalidTarget { text: t.clone() }) }
+		let c = close.to_u64()
+		let host = t[1u64..c].clone()
+		if host.is_empty() { return Result.Err(TargetError.InvalidTarget { text: t.clone() }) }
+		let rest = t[(c + 1u64)..t.len()].clone()
+		if rest.is_empty() { return Result.Ok((.Some(host), .None)) }
+		if !rest.starts_with(":") { return Result.Err(TargetError.InvalidTarget { text: t.clone() }) }
+		let port_str = rest[1u64..rest.len()].clone()
+		let .Some(port) = parse_port_strict(port_str) else { return Result.Err(TargetError.InvalidPort { text: port_str.clone() }) }
+		return Result.Ok((.Some(host), .Some(port)))
+	}
+	let colon_count: u64 = 0u64
+	let last_colon: i64 = -1i64
+	for i in 0u64..t.len() {
+		if t.byte(i) == 58u8 { colon_count += 1u64; last_colon = i.to_i64() }
+	}
+	if colon_count == 0u64 {
+		return Result.Ok((.Some(t.clone()), .None))
+	}
+	if colon_count == 1u64 {
+		let c = last_colon.to_u64()
+		let host_part = t[0u64..c].clone()
+		let port_part = t[(c + 1u64)..t.len()].clone()
+		if host_part.is_empty() { return Result.Err(TargetError.InvalidTarget { text: t.clone() }) }
+		let .Some(port) = parse_port_strict(port_part) else { return Result.Err(TargetError.InvalidPort { text: port_part.clone() }) }
+		return Result.Ok((.Some(host_part), .Some(port)))
+	}
+	// Multiple colons and no brackets: a bare IPv6 literal.
+	Result.Ok((.Some(t.clone()), .None))
+}
+
+/// Formats the startup error for a failed connect to `endpoint`.
+priv fn open_error_text(endpoint: str, kind: std.sys.IoKind) -> str {
+	if kind == (std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) {
+		"Could not connect to ${endpoint}. The server may listen only on 127.0.0.1; pass `--host` to `serve` to bind another address."
+	} else if kind is .TimedOut {
+		"Timed out connecting to ${endpoint}."
+	} else {
+		"Could not connect to ${endpoint}."
+	}
+}
+
+/// Formats the startup error for a DNS resolution failure.
+priv fn dns_error_text(host: str, endpoint: str) -> str {
+	"Could not resolve ${host} (${endpoint})."
 }
 
 priv fn parent_dir_of(path: str) -> Option<str> {
@@ -674,14 +768,29 @@ priv fn render_native_ui_png(mut st: studio.State, mut cache: render.GpuCache, o
 	sh.screenshot(out_path)
 }
 
-priv const CLI_USAGE: str = "Usage:\n  studio demo [out.png] [--workspace <name>] [--assets-dir <dir>]\n  studio attach [port] [--out <png>] [--2d] [--workspace <name>] [--assets-dir <dir>]\n\nOptions:\n  -h, --help            Show this help message\n  --workspace <name>    scene, animation, models, textures, assets, or plugin:<id>\n  --assets-dir <dir>    Scan an additional directory for local assets\n  --out <png>           Render one headless frame to a PNG instead of opening a window\n  --2d                  Use 2D gizmo mode in attach mode\n"
+priv const CLI_USAGE: str = "Usage:\n  studio demo [out.png] [--workspace <name>] [--assets-dir <dir>]\n  studio attach [target] [--host <host>] [--port <port>] [--out <png>] [--2d] [--workspace <name>] [--assets-dir <dir>]\n\nOptions:\n  -h, --help            Show this help message\n  --host <host>         Server host (default 127.0.0.1)\n  --port <port>         Server port (default 7777)\n  --workspace <name>    scene, animation, models, textures, assets, or plugin:<id>\n  --assets-dir <dir>    Scan an additional directory for local assets\n  --out <png>           Render one headless frame to a PNG instead of opening a window\n  --2d                  Use 2D gizmo mode in attach mode\n"
 
 @derive(std.Eq, std.Show)
 priv enum CliAction {
 	Help
 	Error { message: str }
 	Demo { out_path: str, ws_id: u32, plugin_ws_id: str, assets_dir: str }
-	Attach { port: u16, out_path: str, is_3d: bool, ws_id: u32, plugin_ws_id: str, assets_dir: str }
+	Attach { host: str, port: u16, out_path: str, is_3d: bool, ws_id: u32, plugin_ws_id: str, assets_dir: str }
+}
+
+/// The display name of a flag: the part before any `=`, so an inline value is never echoed.
+priv fn flag_display_name(flag: str) -> str {
+	for i in 0u64..flag.len() {
+		if flag.byte(i) == 61u8 { return flag[0u64..i].clone() }
+	}
+	flag.clone()
+}
+
+/// Whether the flag at `i` has no value: the args end, or the next token is another flag.
+/// A value that starts with `-` is refused so a following `--token=<secret>` is never
+/// swallowed as a value and echoed back in an error message.
+priv fn flag_value_missing(args: Vec<str>, i: u64) -> bool {
+	i + 1u64 >= args.len() || args[i + 1u64].starts_with("-")
 }
 
 priv fn parse_cli(args: Vec<str>) -> CliAction {
@@ -701,21 +810,22 @@ priv fn parse_cli(args: Vec<str>) -> CliAction {
 		return CliAction.Help
 	}
 	if cmd.starts_with("--") || cmd.starts_with("-") {
-		return CliAction.Error { message: "Unknown flag: ${cmd}" }
+		return CliAction.Error { message: "Unknown flag: ${flag_display_name(cmd)}" }
 	}
 	if cmd == "attach" {
-		let port_u64: u64 = 7777u64
+		let target_host: Option<str> = .None
+		let target_port: Option<u16> = .None
+		let flag_host: Option<str> = .None
+		let flag_port: Option<u16> = .None
 		let i: u64 = 1u64
 		if args.len() > 1u64 && !args[1].starts_with("-") {
-			port_u64 = try {
-				std.num.parse_u64(args[1])?
+			let parsed = try {
+				parse_target(args[1])?
 			} catch {
-				std.Malformed => return CliAction.Error { message: "Invalid port: ${args[1]}" }
-				std.Overflow => return CliAction.Error { message: "Invalid port: ${args[1]}" }
+				err => return CliAction.Error { message: target_error_message(err) },
 			}
-			if port_u64 < 1u64 || port_u64 > 65535u64 {
-				return CliAction.Error { message: "Invalid port: ${args[1]}" }
-			}
+			target_host = parsed.0
+			target_port = parsed.1
 			i = 2u64
 		}
 		let out_path = ""
@@ -726,30 +836,50 @@ priv fn parse_cli(args: Vec<str>) -> CliAction {
 		while i < args.len() {
 			let a = args[i]
 			if a == "--out" {
-				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --out" } }
+				if flag_value_missing(args, i) { return CliAction.Error { message: "Missing value for --out" } }
 				out_path = args[i + 1u64].clone()
 				i += 2u64
 			} else if a == "--workspace" {
-				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --workspace" } }
+				if flag_value_missing(args, i) { return CliAction.Error { message: "Missing value for --workspace" } }
 				let .Some((wid, pid)) = parse_ws_arg(args[i + 1u64]) else { return CliAction.Error { message: "Unknown workspace: ${args[i + 1u64]}" } }
 				ws_id = wid
 				plugin_ws_id = pid
 				i += 2u64
 			} else if a == "--assets-dir" {
-				if i + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --assets-dir" } }
+				if flag_value_missing(args, i) { return CliAction.Error { message: "Missing value for --assets-dir" } }
 				assets_dir = args[i + 1u64].clone()
+				i += 2u64
+			} else if a == "--host" {
+				if flag_value_missing(args, i) { return CliAction.Error { message: "Missing value for --host" } }
+				if flag_host.is_some() { return CliAction.Error { message: "Duplicate --host" } }
+				flag_host = .Some(args[i + 1u64].clone())
+				i += 2u64
+			} else if a == "--port" {
+				if flag_value_missing(args, i) { return CliAction.Error { message: "Missing value for --port" } }
+				if flag_port.is_some() { return CliAction.Error { message: "Duplicate --port" } }
+				let .Some(p) = parse_port_strict(args[i + 1u64]) else { return CliAction.Error { message: "Invalid port: ${args[i + 1u64]}" } }
+				flag_port = .Some(p)
 				i += 2u64
 			} else if a == "--2d" {
 				is_3d = false
 				i += 1u64
 			} else if a.starts_with("--") || a.starts_with("-") {
-				return CliAction.Error { message: "Unknown flag: ${a}" }
+				return CliAction.Error { message: "Unknown flag: ${flag_display_name(a)}" }
 			} else {
 				return CliAction.Error { message: "Unexpected argument: ${a}" }
 			}
 		}
+		if target_host.is_some() && flag_host.is_some() {
+			return CliAction.Error { message: "Conflicting host: target and --host both set it" }
+		}
+		if target_port.is_some() && flag_port.is_some() {
+			return CliAction.Error { message: "Conflicting port: target and --port both set it" }
+		}
+		let host = target_host ?? flag_host ?? "127.0.0.1"
+		let port = target_port ?? flag_port ?? 7777u16
 		return CliAction.Attach {
-			port: port_u64.to_u16(),
+			host: host,
+			port: port,
 			out_path: out_path,
 			is_3d: is_3d,
 			ws_id: ws_id,
@@ -769,17 +899,17 @@ priv fn parse_cli(args: Vec<str>) -> CliAction {
 	while ai < args.len() {
 		let a = args[ai]
 		if a == "--workspace" {
-			if ai + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --workspace" } }
+			if flag_value_missing(args, ai) { return CliAction.Error { message: "Missing value for --workspace" } }
 			let .Some((wid, pid)) = parse_ws_arg(args[ai + 1u64]) else { return CliAction.Error { message: "Unknown workspace: ${args[ai + 1u64]}" } }
 			ws_id = wid
 			plugin_ws_id = pid
 			ai += 2u64
 		} else if a == "--assets-dir" {
-			if ai + 1u64 >= args.len() { return CliAction.Error { message: "Missing value for --assets-dir" } }
+			if flag_value_missing(args, ai) { return CliAction.Error { message: "Missing value for --assets-dir" } }
 			assets_dir = args[ai + 1u64].clone()
 			ai += 2u64
 		} else if a.starts_with("--") || a.starts_with("-") {
-			return CliAction.Error { message: "Unknown flag: ${a}" }
+			return CliAction.Error { message: "Unknown flag: ${flag_display_name(a)}" }
 		} else if has_out_path {
 			return CliAction.Error { message: "Unexpected argument: ${a}" }
 		} else {
@@ -808,16 +938,26 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									std.sys.Stdio.eprintln("${message}\n${CLI_USAGE}")
 									return 2u8
 								}
-								.Attach { port, out_path, is_3d, ws_id, plugin_ws_id, assets_dir } => {
-								let s = try { studio.Session.open(port)? } catch {
+								.Attach { host, port, out_path, is_3d, ws_id, plugin_ws_id, assets_dir } => {
+								let endpoint = agent_native.format_endpoint(host, port)
+								let addrs = try {
+									agent_native.resolve_rpc(host, port)?
+								} catch {
+									_ => {
+										std.sys.Stdio.eprintln(dns_error_text(host, endpoint))
+										return 1u8
+									}
+								}
+								let token = (std.sys.Env.var("BLOODY_RPC_TOKEN") ?? "").trim().clone()
+								let s = try { studio.Session.open_candidates(addrs, token)? } catch {
 									std.sys.IoError { kind, .. } => {
-										std.sys.Stdio.eprintln(open_error_text(port, kind))
+										std.sys.Stdio.eprintln(open_error_text(endpoint, kind))
 										return 1u8
 									}
 								}
 								defer s.close()
 
-								let st = studio.State.new("127.0.0.1:${port}", "Bloody game")
+								let st = studio.State.new(endpoint, "Bloody game")
 								st.active_workspace = ws_id
 								st.active_plugin_ws = plugin_ws_id
 								st.assets_dir = assets_dir
@@ -828,7 +968,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								defer gpu_native.device_shutdown(dev)
 
 								if out_path.is_empty() {
-									let win = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio 127.0.0.1:${port}", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+									let win = ui.Window.open(studio.VIEW_W, studio.VIEW_H, "Bloody Studio ${endpoint}", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
 									defer win.close()
 									if win.is_open() {
 										// Upstream blocker (anomalyco/blood#208): `pkg/ui` enables `NSWindowStyleMaskFullSizeContentView`
@@ -866,6 +1006,14 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 												if !alive { break }
 												st.is_typing = studio.is_typing(sc)
 												let queued = std.mem.take(mut st.pending_msgs)
+												// Check liveness before dispatching queued input or plugin events, so a deadline
+												// that expired during a UI pause drops the session before a doomed mutation goes
+												// out, without applying buffered responses to the displayed state before dispatch.
+												let has_pre_news = if !queued.is_empty() || !st.pending_plugin_events.is_empty() {
+													s.check_liveness(mut st, clock.elapsed_ms())
+												} else {
+													false
+												}
 												for msg in queued {
 													if msg is studio.Msg.ViewportPick { x, y, vp_w, vp_h } {
 														st.vp_w = vp_w
@@ -918,7 +1066,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 												last_ns = now_ns
 												let has_news = s.step(mut st, clock.elapsed_ms())
 												let has_pictures = show_pictures(mut st, mut win)
-												if !queued.is_empty() || had_plugin_events || st.is_typing != was_typing || is_moving || has_news || has_pictures { sc.invalidate() }
+												if !queued.is_empty() || had_plugin_events || st.is_typing != was_typing || is_moving || has_pre_news || has_news || has_pictures { sc.invalidate() }
 											}
 										}
 										return 0u8
@@ -926,10 +1074,12 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 									out_path = "/tmp/bloody-proofs/studio_native_ui_attached.png"
 								}
 
-								let is_loaded = load_all(mut s, mut st, || {})
+								let load_timer = std.time.Timer.start()
+								let is_loaded = load_all(mut s, mut st, load_timer, || {})
 								if is_loaded { select_first(mut s, mut st) }
-								if !is_loaded || !load_all(mut s, mut st, || {}) {
-									std.sys.Stdio.write_out("Studio could not load everything from 127.0.0.1:${port}.\n")?
+								if !is_loaded || s.is_terminal() || !load_all(mut s, mut st, load_timer, || {}) {
+									let detail = if st.connect_error.is_empty() { "" } else { ": ${st.connect_error}" }
+									std.sys.Stdio.write_out("Studio could not load everything from ${endpoint}${detail}.\n")?
 									return 1u8
 								}
 								let ok = provide { gpu_native.Gpu.Native(dev) } {
@@ -943,7 +1093,7 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 								} else {
 									studio.workspace_name(ws_id)
 								}
-								std.sys.Stdio.write_out("bloody_studio_native_ui: mode=attach workspace=${ws_disp} port=${port} title=${st.status.title} state=${studio.play_label(st)} entities=${st.status.entity_count} tables=${st.schema.tables.len()} contributions=${st.contributions.len()} tick=${st.status.tick} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
+								std.sys.Stdio.write_out("bloody_studio_native_ui: mode=attach workspace=${ws_disp} endpoint=${endpoint} title=${st.status.title} state=${studio.play_label(st)} entities=${st.status.entity_count} tables=${st.schema.tables.len()} contributions=${st.contributions.len()} tick=${st.status.tick} wgpu_errors=${errs} screenshot_ok=${ok} png=${out_path}\n")?
 								if errs == 0u32 && ok { return 0u8 } else { return 1u8 }
 								}
 								.Demo { out_path, ws_id, plugin_ws_id, assets_dir } => {
@@ -1039,12 +1189,13 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 										ortho_height: dcam.ortho_height,
 									}))
 								}
-								let s = studio.Session.open(port)?
+								let s = studio.Session.open_loopback(port)?
 								defer s.close()
-								let is_loaded = load_all(mut s, mut st) { let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} } }
+								let load_timer = std.time.Timer.start()
+								let is_loaded = load_all(mut s, mut st, load_timer) { let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} } }
 								select_first(mut s, mut st)
 								is_loaded
-									&& load_all(mut s, mut st) { let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} } }
+									&& load_all(mut s, mut st, load_timer) { let _ = srv.poll_once(mut w, mut tick, 14850u64) { mut _w, move _c, mut _t => {} } }
 									&& render_native_ui_png(mut st, mut cache, out_path)?
 							}
 							let errs = gpu_native.device_error_count(dev)
@@ -1065,6 +1216,18 @@ pub fn studio.main() -> u8 fails { gpu_api.Error, std.sys.IoError } {
 	}
 }
 
+/// Asserts that parsing `args` fails with the missing-value error for `flag` and never echoes
+/// the inline secret that follows the flag.
+priv fn assert_missing_value(args: Vec<str>, flag: str) needs { std.test.Asserts } {
+	match parse_cli(args) {
+		CliAction.Error { message } => {
+			assert(message == "Missing value for ${flag}")
+			assert(!message.contains("example-placeholder"))
+		}
+		_ => assert(false),
+	}
+}
+
 test "parse_cli handles help, valid demo/attach args, and rejects unknown flags" {
 	assert(parse_cli(["-h"]) == CliAction.Help)
 	assert(parse_cli(["--help"]) == CliAction.Help)
@@ -1075,7 +1238,6 @@ test "parse_cli handles help, valid demo/attach args, and rejects unknown flags"
 	assert(parse_cli(["attach", "7777", "--bogus"]) is CliAction.Error { .. })
 	assert(parse_cli(["attach", "--bogus"]) is CliAction.Error { .. })
 	assert(parse_cli(["demo", "--workspace"]) is CliAction.Error { .. })
-	assert(parse_cli(["attach", "notaport"]) is CliAction.Error { .. })
 	for cmd in ["demo", "attach"] {
 		assert(parse_cli([cmd.clone(), "--workspace", "bogus"]) == CliAction.Error { message: "Unknown workspace: bogus" })
 		assert(parse_cli([cmd.clone(), "--workspace", "plugin:"]) == CliAction.Error { message: "Unknown workspace: plugin:" })
@@ -1094,7 +1256,64 @@ test "parse_cli handles help, valid demo/attach args, and rejects unknown flags"
 		plugin_ws_id: "",
 		assets_dir: "/a",
 	})
+
+	// All seven positional target forms share the same defaults; only host and port differ.
+	for (target, expected_host, expected_port) in [
+		("7777", "127.0.0.1", 7777u16),
+		("100.94.70.9", "100.94.70.9", 7777u16),
+		("100.94.70.9:7777", "100.94.70.9", 7777u16),
+		("dev-box", "dev-box", 7777u16),
+		("dev-box:7777", "dev-box", 7777u16),
+		("[fd7a::1]:7777", "fd7a::1", 7777u16),
+		("fd7a::1", "fd7a::1", 7777u16),
+	] {
+		assert(parse_cli(["attach", target.clone()]) == CliAction.Attach {
+			host: expected_host.clone(), port: expected_port, out_path: "", is_3d: true,
+			ws_id: studio.WS_SCENE, plugin_ws_id: "", assets_dir: "",
+		})
+	}
+
+	// Strict all-digits port rule: 0 and 99999 fail as invalid ports.
+	assert(parse_cli(["attach", "0"]) is CliAction.Error { .. })
+	assert(parse_cli(["attach", "99999"]) is CliAction.Error { .. })
+
+	// `notaport` is a valid hostname now, but `dev-box:notaport` fails.
+	assert(parse_cli(["attach", "notaport"]) == CliAction.Attach { host: "notaport", port: 7777u16, out_path: "", is_3d: true, ws_id: studio.WS_SCENE, plugin_ws_id: "", assets_dir: "" })
+	assert(parse_cli(["attach", "dev-box:notaport"]) is CliAction.Error { .. })
+
+	// Malformed brackets fail cleanly.
+	assert(parse_cli(["attach", "[fd7a::1"]) is CliAction.Error { .. })
+	assert(parse_cli(["attach", "[fd7a::1]:bad"]) is CliAction.Error { .. })
+
+	// Valid flag combinations.
+	assert(parse_cli(["attach", "7777", "--host", "dev-box"]) == CliAction.Attach { host: "dev-box", port: 7777u16, out_path: "", is_3d: true, ws_id: studio.WS_SCENE, plugin_ws_id: "", assets_dir: "" })
+	assert(parse_cli(["attach", "dev-box", "--port", "8080"]) == CliAction.Attach { host: "dev-box", port: 8080u16, out_path: "", is_3d: true, ws_id: studio.WS_SCENE, plugin_ws_id: "", assets_dir: "" })
+
+	// Conflicting or duplicate host/port arguments.
+	assert(parse_cli(["attach", "dev-box", "--host", "other"]) is CliAction.Error { .. })
+	assert(parse_cli(["attach", "dev-box:7777", "--port", "8080"]) is CliAction.Error { .. })
+	assert(parse_cli(["attach", "7777", "--port", "8080"]) is CliAction.Error { .. })
+	assert(parse_cli(["attach", "--host", "a", "--host", "b"]) is CliAction.Error { .. })
+	assert(parse_cli(["attach", "--port", "7777", "--port", "8080"]) is CliAction.Error { .. })
+
+	// --token is not a flag, and an inline value is never echoed back.
+	assert(parse_cli(["attach", "--token", "secret"]) is CliAction.Error { .. })
+	match parse_cli(["attach", "--token=super-secret"]) {
+		CliAction.Error { message } => {
+			assert(message == "Unknown flag: --token")
+			assert(!message.contains("super-secret"))
+		}
+		_ => assert(false),
+	}
+
+	// A value-taking flag followed by another flag reports the missing value instead of
+	// swallowing that flag as its value.
+	assert_missing_value(["attach", "--port", "--token=example-placeholder"], "--port")
+	assert_missing_value(["attach", "--workspace", "--token=example-placeholder"], "--workspace")
+	assert_missing_value(["demo", "--workspace", "--token=example-placeholder"], "--workspace")
+
 	assert(parse_cli(["attach", "8080", "--2d", "--out", "cap.png", "--workspace", "plugin:nav"]) == CliAction.Attach {
+		host: "127.0.0.1",
 		port: 8080u16,
 		out_path: "cap.png",
 		is_3d: false,
@@ -1103,6 +1322,7 @@ test "parse_cli handles help, valid demo/attach args, and rejects unknown flags"
 		assets_dir: "",
 	})
 	assert(parse_cli(["attach", "--out", "cap.png"]) == CliAction.Attach {
+		host: "127.0.0.1",
 		port: 7777u16,
 		out_path: "cap.png",
 		is_3d: true,
@@ -1248,7 +1468,10 @@ test "the game's media catalog maps every kind and matches local files by path" 
 	}
 }
 
-test "a refused connection gives a plain message" {
-	assert(open_error_text(7777u16, std.sys.IoKind.Other { code: std.os.ECONNREFUSED }) == "No server at 127.0.0.1:7777.")
-	assert(open_error_text(7777u16, .TimedOut) == "Could not connect to 127.0.0.1:7777.")
+test "startup error text distinguishes DNS failure, timeout, and connection refused" {
+	assert(dns_error_text("dev-box", "dev-box:7777") == "Could not resolve dev-box (dev-box:7777).")
+	let refused = open_error_text("dev-box:7777", std.sys.IoKind.Other { code: std.os.ECONNREFUSED })
+	assert(refused.contains("dev-box:7777") && refused.contains("127.0.0.1") && refused.contains("serve"))
+	assert(open_error_text("dev-box:7777", .TimedOut) == "Timed out connecting to dev-box:7777.")
+	assert(open_error_text("dev-box:7777", .Other { code: 999i32 }) == "Could not connect to dev-box:7777.")
 }

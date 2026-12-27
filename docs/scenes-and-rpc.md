@@ -46,7 +46,7 @@ Running `<game> check` invokes `scene_native.check`. It prints one `<path>: <cau
 
 ## JSON-RPC wire format
 
-`scene_native.serve` binds a non-blocking TCP JSON-RPC 2.0 listener on `127.0.0.1`. Pass `--port <0-65535>` to pick a port, or omit `--port` to bind an OS-assigned free port. When startup succeeds, the server prints `<title> listens on 127.0.0.1:<port>` on stdout. If initial scene loading fails, the server prints every problem and exits with status `1`.
+`scene_native.serve`, `modeler_native serve`, and `sprite_author_native serve` bind a non-blocking TCP JSON-RPC 2.0 listener on `127.0.0.1` by default. Pass `--host <ip>` to bind a different address. The value accepts IPv4 and IPv6 literals only. It rejects hostnames and `*`. Pass `--port <0-65535>` to pick a port. When `--port` is omitted, `scene_native.serve` binds an OS-assigned free port, `modeler_native serve` defaults to `7744`, and `sprite_author_native serve` defaults to `7745`. When startup succeeds, the server prints the actual bound address on stdout. IPv6 addresses use bracket formatting, such as `<title> listens on [::1]:<port>`. If initial scene loading fails, the server prints every problem and exits with status `1`.
 
 ### Request and response envelopes
 
@@ -81,8 +81,10 @@ Example request line:
 
 ### Ordering, trust model, and CSRF protection
 
-- **Per-connection ordering.** The server answers requests on one TCP connection in strict arrival order. Any request queued behind an active `events.next` waits until `events.next` completes. Clients that subscribe to events open a second TCP connection for other requests.
-- **Local loopback trust model.** `scene_native.serve` binds `127.0.0.1` with no bearer token by default. Any local process able to connect to that loopback port can read and edit scene files and control the running game. Servers that require authentication configure a token with `RpcServer.set_bearer_token`.
+- **Per-connection ordering.** The server answers requests on one TCP connection in strict arrival order. Any non-`events.next` request queued behind a parked `events.next` waits until `events.next` completes. A complete, authorized `events.next` queued behind an idle parked `events.next` supersedes it when no watched key has changed yet. The server answers the parked request with `{ instance, seq: since, changed: [] }`. It then processes the newer `events.next` immediately. Clients that subscribe to events open a second TCP connection for other requests.
+- **Loopback trust model.** Loopback addresses (`127.0.0.0/8`, `::1`, and IPv4-mapped loopback) require no token. Any local process able to connect to a loopback port can read and edit scene files and control the running game. The server reads `BLOODY_RPC_TOKEN` from the environment. It applies the token whenever set, including on loopback binds.
+- **Non-loopback token requirement.** Every non-loopback IP, including interface IPs such as `100.94.70.9` and wildcards `0.0.0.0` or `::`, requires a non-empty `BLOODY_RPC_TOKEN`. Without one, the server exits before opening a listening socket.
+- **Token authenticates without encrypting.** `BLOODY_RPC_TOKEN` authenticates requests but does not encrypt TCP traffic. Use `tailscale serve --tcp` or `ssh -L` for loopback forwarding and encrypted transport. Shared tailnets still need `BLOODY_RPC_TOKEN` with `tailscale serve --tcp`.
 - **Invalid-first-line CSRF closure.** If a connection sends a line that is not valid `RpcRequest` JSON or exceeds 8 MiB, the server replies with `invalid_rpc_json` or `request_too_large` and closes the connection immediately. Closing the connection prevents a browser HTTP request sent to a loopback port from reaching a JSON-RPC payload on a later line.
 
 ## RPC methods
@@ -338,7 +340,7 @@ Games expose the `serve` command by calling `scene_native.serve` with a `scene_n
 
 ## Studio multi-client behavior
 
-Run `/tmp/bloody_studio attach <port>` to connect Bloody Studio to a server on `127.0.0.1:<port>`. Multiple Studio windows and `inspect_cli` agents can attach to the same server concurrently. Pass `--out <file.png>` to render a PNG image of Studio with the first entity selected and exit without opening a window.
+Run `/tmp/bloody_studio attach [target] [--host <host>] [--port <port>]` to connect Bloody Studio to a server. The default target is `127.0.0.1:7777`. The positional target accepts these forms: `7777`, `100.94.70.9`, `100.94.70.9:7777`, `dev-box`, `dev-box:7777`, `[fd7a::1]:7777`, `fd7a::1`. Studio reads `BLOODY_RPC_TOKEN` from the environment. There is no `--token` flag. Studio ignores `BLOODY_RPC_HOST` and `BLOODY_RPC_PORT` so `studio attach 7777` never silently connects to another machine. Multiple Studio windows and `inspect_cli` agents can attach to the same server concurrently. Pass `--out <file.png>` to render a PNG image of Studio with the first entity selected and exit without opening a window.
 
 ### Connections and synchronization
 
@@ -347,7 +349,7 @@ Each Studio instance opens two non-blocking TCP connections:
 - An `ask` connection for queries, edits, and that instance's own `scene.History`.
 - A `wait` connection dedicated to `events.next` subscriptions.
 
-When another client changes a scene, Studio updates its view while keeping its local selection and unsent text drafts intact. If either connection drops, Studio retries every 0.5 s, reloads all state on reconnect, and starts with an empty undo history.
+When another client changes a scene, Studio updates its view while keeping its local selection and unsent text drafts intact. If either connection drops, Studio reconnects with a backoff from 500 ms to 5 s. Studio reloads all state on reconnect and starts with an empty undo history. An `unauthorized` response stops reconnection attempts and displays the error. The `wait` connection sends a liveness `events.next` every 5 s. Studio treats 15 s without bytes on `ask` or `wait` as a stall and reconnects. The 15-second no-bytes deadline applies independently on `ask` and `wait`, and only while that socket has an outstanding request. An idle socket with no outstanding request has no stall deadline.
 
 ### Outliner and inspector
 
