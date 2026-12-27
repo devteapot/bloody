@@ -340,9 +340,33 @@ priv fn build_entities(args: [str]) -> inspect_cli.BuildCallResult {
 	}
 }
 
+priv fn validate_and_encode_predicate(raw: str) -> Result<str, str> {
+	let pred = try { agent.decode_predicate(raw)? } catch {
+		bad => return Result.Err("invalid Predicate JSON at byte ${bad.at}: expected ${bad.expected}")
+	}
+	if pred.exists.is_none() && pred.value.is_none() {
+		return Result.Err("bad predicate: missing value")
+	}
+	if pred.exists.is_some() && (!pred.field.is_empty() || !pred.op.is_empty() || pred.value.is_some()) {
+		return Result.Err("bad predicate: exists cannot be combined with field, op, or value")
+	}
+	let t_js = std.json.encode(pred.table)
+	let e_js = std.json.encode(pred.entity)
+	if pred.exists is .Some(want) {
+		return Result.Ok("{\"table\":${t_js},\"entity\":${e_js},\"exists\":${std.json.encode(want)}}")
+	}
+	let .Some(val) = pred.value else {
+		return Result.Err("bad predicate: missing value")
+	}
+	let f_js = std.json.encode(pred.field)
+	let o_js = std.json.encode(pred.op)
+	let v_js = std.json.encode(val)
+	Result.Ok("{\"table\":${t_js},\"entity\":${e_js},\"field\":${f_js},\"op\":${o_js},\"value\":${v_js}}")
+}
+
 priv fn build_step(args: [str]) -> inspect_cli.BuildCallResult {
 	let ticks_opt: Option<u64> = .None
-	let until_opt: Option<agent.Predicate> = .None
+	let until_json_opt: Option<str> = .None
 	let i: u64 = 0u64
 	while i < args.len {
 		let a = args[i]
@@ -350,13 +374,13 @@ priv fn build_step(args: [str]) -> inspect_cli.BuildCallResult {
 			if i + 1u64 >= args.len {
 				return inspect_cli.BuildCallResult.Err { message: "missing value for --until" }
 			}
-			if until_opt.is_some() {
+			if until_json_opt.is_some() {
 				return inspect_cli.BuildCallResult.Err { message: "usage: step [N] [--until <predicate_json|@path>]" }
 			}
-			let pred = try { agent.decode_predicate(args[i + 1u64])? } catch {
-				bad => return inspect_cli.BuildCallResult.Err { message: "invalid Predicate JSON at byte ${bad.at}: expected ${bad.expected}" }
+			match validate_and_encode_predicate(args[i + 1u64]) {
+				Result.Ok(pred_json) => { until_json_opt = .Some(pred_json) }
+				Result.Err(msg) => return inspect_cli.BuildCallResult.Err { message: msg },
 			}
-			until_opt = .Some(pred)
 			i += 2u64
 		} else {
 			if ticks_opt.is_some() {
@@ -369,9 +393,13 @@ priv fn build_step(args: [str]) -> inspect_cli.BuildCallResult {
 			i += 1u64
 		}
 	}
-	let p = agent.StepParams { ticks: ticks_opt ?? 1u64, until: until_opt }
+	let ticks = ticks_opt ?? 1u64
+	let params_json = match until_json_opt {
+		.Some(pred_json) => "{\"ticks\":${ticks},\"until\":${pred_json}}",
+		.None => "{\"ticks\":${ticks}}",
+	}
 	inspect_cli.BuildCallResult.Ok {
-		spec: inspect_cli.RpcCallSpec { method: "sim.step", params_json: std.json.encode(p) },
+		spec: inspect_cli.RpcCallSpec { method: "sim.step", params_json: params_json },
 	}
 }
 
@@ -453,11 +481,11 @@ pub fn inspect_cli.build_call(pos: [str]) -> inspect_cli.BuildCallResult {
 		if pos.len != 2u64 {
 			return inspect_cli.BuildCallResult.Err { message: "usage: expect <predicate_json|@path>" }
 		}
-		let pred = try { agent.decode_predicate(pos[1])? } catch {
-			bad => return inspect_cli.BuildCallResult.Err { message: "invalid Predicate JSON at byte ${bad.at}: expected ${bad.expected}" }
-		}
-		return inspect_cli.BuildCallResult.Ok {
-			spec: inspect_cli.RpcCallSpec { method: "world.expect", params_json: std.json.encode(pred) },
+		match validate_and_encode_predicate(pos[1]) {
+			Result.Ok(pred_json) => return inspect_cli.BuildCallResult.Ok {
+				spec: inspect_cli.RpcCallSpec { method: "world.expect", params_json: pred_json },
+			}
+			Result.Err(msg) => return inspect_cli.BuildCallResult.Err { message: msg },
 		}
 	}
 	if cmd == "snapshot" {
@@ -1216,6 +1244,37 @@ priv fn run_state_diff_live(opts: inspect_cli.CliOptions, args: [str]) -> u8 nee
 	}
 }
 
+priv fn step_has_until(params_json: str) -> bool {
+	try {
+		if std.json.Cursor.new(params_json).get_field("until")? is .Some(val_cur) {
+			val_cur.kind()? != std.json.Kind.Null
+		} else {
+			false
+		}
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+}
+
+priv fn classify_response_exit(method: str, params_json: str, resp: agent.RpcResponse) -> u8 {
+	if !resp.ok {
+		return 2u8
+	}
+	if method == "world.expect" {
+		let res = try { std.json.decode<agent.ExpectResult>(resp.result_json)? } catch {
+			std.json.Bad { .. } => return 2u8,
+		}
+		return if res.matched { 0u8 } else { 1u8 }
+	}
+	if method == "sim.step" && step_has_until(params_json) {
+		let res = try { std.json.decode<agent.StepResult>(resp.result_json)? } catch {
+			std.json.Bad { .. } => return 2u8,
+		}
+		return if res.matched { 0u8 } else { 1u8 }
+	}
+	0u8
+}
+
 priv fn run_batch_tcp(opts: inspect_cli.CliOptions) -> u8 needs { std.sys.Net, std.sys.Stdio } fails { std.sys.IoError } {
 	let cli = try {
 		agent_native.RpcClient.connect(opts.host, opts.port)?
@@ -1234,7 +1293,7 @@ priv fn run_batch_tcp(opts: inspect_cli.CliOptions) -> u8 needs { std.sys.Net, s
 		return 2u8
 	}
 	let lines = text.lines()
-	let all_ok = true
+	let exit_code: u8 = 0u8
 	for i in 0u64..lines.len() {
 		let line = lines[i].trim()
 		if line.is_empty() { continue }
@@ -1243,7 +1302,7 @@ priv fn run_batch_tcp(opts: inspect_cli.CliOptions) -> u8 needs { std.sys.Net, s
 		} catch {
 			std.json.Bad { .. } => {
 				std.sys.Stdio.eprintln("error: invalid JSON-RPC request on line ${i + 1u64}")
-				all_ok = false
+				exit_code = 2u8
 				continue
 			}
 		}
@@ -1260,17 +1319,19 @@ priv fn run_batch_tcp(opts: inspect_cli.CliOptions) -> u8 needs { std.sys.Net, s
 		if resp.id != 0u64 {
 			resp.id = req.id
 		}
+		let line_code = classify_response_exit(req.method, req.params_json, resp)
+		if line_code > exit_code {
+			exit_code = line_code
+		}
 		if opts.raw {
 			std.sys.Stdio.write_out("${std.json.encode(resp)}\n")?
-			if !resp.ok { all_ok = false }
 		} else if resp.ok {
 			std.sys.Stdio.write_out("${resp.result_json}\n")?
 		} else {
 			std.sys.Stdio.eprintln(error_line(resp))
-			all_ok = false
 		}
 	}
-	if all_ok { 0u8 } else { 2u8 }
+	exit_code
 }
 
 pub fn inspect_cli.run_with_args(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Process } fails { std.sys.IoError } {
@@ -1411,19 +1472,7 @@ pub fn inspect_cli.run_with_args(args: [str]) -> u8 needs { std.sys.Env, std.sys
 	let out_line = inspect_cli.format_response_output(resp, opts.raw)
 	std.sys.Stdio.write_out("${out_line}\n")?
 
-	if spec.method == "world.expect" {
-		let res = try { std.json.decode<agent.ExpectResult>(resp.result_json)? } catch {
-			std.json.Bad { .. } => return 2u8,
-		}
-		return if res.matched { 0u8 } else { 1u8 }
-	}
-	if spec.method == "sim.step" {
-		let res = try { std.json.decode<agent.StepResult>(resp.result_json)? } catch {
-			std.json.Bad { .. } => return 2u8,
-		}
-		return if res.matched { 0u8 } else { 1u8 }
-	}
-	0u8
+	classify_response_exit(spec.method, spec.params_json, resp)
 }
 
 pub fn inspect_cli.main() -> u8 {

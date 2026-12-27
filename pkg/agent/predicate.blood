@@ -16,6 +16,20 @@ pub fn agent.bad_params_response(id: u64, bad: std.json.Bad) -> str {
 	agent.error_response(id, "bad_params", agent.json_bad_details(bad))
 }
 
+@derive(Copy, std.Eq, std.Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct agent.EmptyParams {}
+
+/// Strictly validates that `params_json` decodes as an empty JSON object `{}` with no unknown fields.
+pub fn agent.check_empty_params(id: u64, params_json: str) -> Option<str> {
+	try {
+		let _ = std.json.decode<agent.EmptyParams>(params_json)?
+		.None
+	} catch {
+		bad => .Some(agent.bad_params_response(id, bad)),
+	}
+}
+
 @derive(std.Eq, std.Show, std.Json)
 pub struct agent.HintDetail {
 	pub hint: str
@@ -40,26 +54,44 @@ priv fn str_lt(a: str, b: str) -> bool {
 	na < nb
 }
 
+priv const MAX_EDIT_DIST_BYTES: u64 = 128u64
+
 priv fn bounded_edit_distance(a: str, b: str, max_dist: u64) -> Option<u64> {
-	let na = a.len()
-	let nb = b.len()
+	if a.len() > MAX_EDIT_DIST_BYTES || b.len() > MAX_EDIT_DIST_BYTES {
+		return .None
+	}
+	let ca = [ch for ch in a.chars()]
+	let cb = [ch for ch in b.chars()]
+	let na = ca.len()
+	let nb = cb.len()
 	let diff = if na >= nb { na - nb } else { nb - na }
 	if diff > max_dist {
 		return .None
 	}
+	if na == 0u64 {
+		return .Some(nb)
+	}
+	if nb == 0u64 {
+		return .Some(na)
+	}
+	let inf = max_dist + 1u64
 	let prev: Vec<u64> = Vec.with_capacity<u64>(nb + 1u64)
 	let curr: Vec<u64> = Vec.with_capacity<u64>(nb + 1u64)
 	for j in 0u64..=nb {
-		prev.push(j)
-		curr.push(0u64)
+		prev.push(if j <= max_dist { j } else { inf })
+		curr.push(inf)
 	}
-	let inf = max_dist + 1u64
 	for i in 1u64..=na {
-		curr[0] = i
+		let lo: u64 = if i > max_dist { i - max_dist } else { 1u64 }
+		let hi: u64 = if i + max_dist < nb { i + max_dist } else { nb }
+		curr[0] = if i <= max_dist { i } else { inf }
+		if lo > 1u64 {
+			curr[lo - 1u64] = inf
+		}
 		let row_min = curr[0]
-		let ba = a.byte(i - 1u64)
-		for j in 1u64..=nb {
-			let cost = if ba == b.byte(j - 1u64) { 0u64 } else { 1u64 }
+		let cha = ca[i - 1u64]
+		for j in lo..=hi {
+			let cost = if cha == cb[j - 1u64] { 0u64 } else { 1u64 }
 			let del = prev[j] + 1u64
 			let ins = curr[j - 1u64] + 1u64
 			let sub = prev[j - 1u64] + cost
@@ -72,7 +104,11 @@ priv fn bounded_edit_distance(a: str, b: str, max_dist: u64) -> Option<u64> {
 		if row_min > max_dist {
 			return .None
 		}
-		for j in 0u64..=nb {
+		prev[0] = curr[0]
+		if lo > 1u64 {
+			prev[lo - 1u64] = inf
+		}
+		for j in lo..=hi {
 			prev[j] = curr[j]
 		}
 	}
@@ -189,7 +225,7 @@ pub struct agent.Predicate {
 }
 
 priv fn restore_null_value_field(mut pred: agent.Predicate, obj_cur: std.json.Cursor) fails { std.json.Bad } {
-	if pred.exists.is_none() && pred.value.is_none() {
+	if pred.value.is_none() {
 		if obj_cur.get_field("value")? is .Some(val_cur) && val_cur.kind()? == std.json.Kind.Null {
 			pred.value = .Some(std.json.Value.Null)
 		}
@@ -263,22 +299,124 @@ priv fn is_valid_op(op: str) -> bool {
 	op == "==" || op == "!=" || op == "<" || op == "<=" || op == ">" || op == ">="
 }
 
-priv fn parse_json_number_f64(num: std.json.Number) -> Option<f64> {
+@derive(Copy)
+priv enum ParsedNumber {
+	IntI64(i64)
+	IntU64(u64)
+	Float(f64)
+}
+
+priv fn is_json_int_token(text: str) -> bool {
+	if text.is_empty() {
+		return false
+	}
+	for i in 0u64..text.len() {
+		let b = text.byte(i)
+		if b == 46u8 || b == 101u8 || b == 69u8 {
+			return false
+		}
+	}
+	true
+}
+
+priv fn parse_json_number(num: std.json.Number) -> Option<ParsedNumber> {
+	if is_json_int_token(num.text) {
+		if num.text == "-0" {
+			return .Some(ParsedNumber.IntI64(0i64))
+		}
+		let i_opt: Option<i64> = try { .Some(std.num.parse_i64(num.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+		if i_opt is .Some(iv) {
+			return .Some(ParsedNumber.IntI64(iv))
+		}
+		let u_opt: Option<u64> = try { .Some(std.num.parse_u64(num.text)?) } catch { std.Malformed { .. } | std.Overflow { .. } => .None }
+		if u_opt is .Some(uv) {
+			return .Some(ParsedNumber.IntU64(uv))
+		}
+		return .None
+	}
 	let v = try { std.num.parse_f64(num.text)? } catch { std.Malformed { .. } => return .None }
 	if !std.f64.is_finite(v) {
 		return .None
 	}
-	.Some(v)
+	.Some(ParsedNumber.Float(v))
 }
 
-priv fn compare_f64(op: str, a: f64, b: f64) -> bool {
+priv fn cmp_i64(a: i64, b: i64) -> i32 {
+	if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> i32 {
+	if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_f64(a: f64, b: f64) -> i32 {
+	if a < b { -1i32 } else if a > b { 1i32 } else { 0i32 }
+}
+
+priv fn cmp_i64_f64(x: i64, y: f64) -> i32 {
+	// -2^63 and 2^63 are exact in IEEE 754 f64.
+	if y < -9223372036854775808.0 {
+		return 1i32
+	}
+	if y >= 9223372036854775808.0 {
+		return -1i32
+	}
+	let yf = std.f64.floor(y)
+	let yi = yf.to_i64()
+	if x < yi {
+		-1i32
+	} else if x > yi {
+		1i32
+	} else if y == yf {
+		0i32
+	} else {
+		-1i32
+	}
+}
+
+priv fn cmp_u64_f64(x: u64, y: f64) -> i32 {
+	// 2^64 is exact in IEEE 754 f64.
+	if y < 0.0 {
+		return 1i32
+	}
+	if y >= 18446744073709551616.0 {
+		return -1i32
+	}
+	let yf = std.f64.floor(y)
+	let yu = yf.to_u64()
+	if x < yu {
+		-1i32
+	} else if x > yu {
+		1i32
+	} else if y == yf {
+		0i32
+	} else {
+		-1i32
+	}
+}
+
+priv fn cmp_parsed_number(a: ParsedNumber, b: ParsedNumber) -> i32 {
+	match (a, b) {
+		(ParsedNumber.IntI64(x), ParsedNumber.IntI64(y)) => cmp_i64(x, y),
+		(ParsedNumber.IntU64(x), ParsedNumber.IntU64(y)) => cmp_u64(x, y),
+		(ParsedNumber.IntI64(x), ParsedNumber.IntU64(y)) => if x < 0i64 { -1i32 } else { cmp_u64(x.to_u64(), y) },
+		(ParsedNumber.IntU64(x), ParsedNumber.IntI64(y)) => if y < 0i64 { 1i32 } else { cmp_u64(x, y.to_u64()) },
+		(ParsedNumber.Float(x), ParsedNumber.Float(y)) => cmp_f64(x, y),
+		(ParsedNumber.IntI64(x), ParsedNumber.Float(y)) => cmp_i64_f64(x, y),
+		(ParsedNumber.Float(x), ParsedNumber.IntI64(y)) => -cmp_i64_f64(y, x),
+		(ParsedNumber.IntU64(x), ParsedNumber.Float(y)) => cmp_u64_f64(x, y),
+		(ParsedNumber.Float(x), ParsedNumber.IntU64(y)) => -cmp_u64_f64(y, x),
+	}
+}
+
+priv fn apply_ord(op: str, ord: i32) -> bool {
 	match op {
-		"==" => a == b,
-		"!=" => a != b,
-		"<" => a < b,
-		"<=" => a <= b,
-		">" => a > b,
-		">=" => a >= b,
+		"==" => ord == 0i32,
+		"!=" => ord != 0i32,
+		"<" => ord < 0i32,
+		"<=" => ord <= 0i32,
+		">" => ord > 0i32,
+		">=" => ord >= 0i32,
 		_ => false,
 	}
 }
@@ -298,7 +436,7 @@ priv fn compare_str(op: str, a: str, b: str) -> bool {
 priv fn validate_rhs(op: str, rhs: std.json.Value) -> Option<str> {
 	match rhs {
 		std.json.Value.Number { value } => {
-			if parse_json_number_f64(value).is_none() {
+			if parse_json_number(value).is_none() {
 				return .Some("{\"expected\":\"finite number\"}")
 			}
 			.None
@@ -323,9 +461,9 @@ priv fn validate_rhs(op: str, rhs: std.json.Value) -> Option<str> {
 priv fn compare_scalar(op: str, lhs: std.json.Value, rhs: std.json.Value) -> Result<bool, str> {
 	match (lhs, rhs) {
 		(std.json.Value.Number { value: ln }, std.json.Value.Number { value: rn }) => {
-			let .Some(lf) = parse_json_number_f64(ln) else { return Result.Err("{\"expected\":\"finite number\"}") }
-			let .Some(rf) = parse_json_number_f64(rn) else { return Result.Err("{\"expected\":\"finite number\"}") }
-			Result.Ok(compare_f64(op, lf, rf))
+			let .Some(lp) = parse_json_number(ln) else { return Result.Err("{\"expected\":\"finite number\"}") }
+			let .Some(rp) = parse_json_number(rn) else { return Result.Err("{\"expected\":\"finite number\"}") }
+			Result.Ok(apply_ord(op, cmp_parsed_number(lp, rp)))
 		}
 		(std.json.Value.Bool { value: lb }, std.json.Value.Bool { value: rb }) => {
 			if op == "==" { Result.Ok(lb == rb) }
@@ -359,6 +497,16 @@ pub fn agent.eval_predicate<W: ecs.Reflect>(w: W, pred: agent.Predicate) -> agen
 			details_json: agent.table_hint_json(w, pred.table),
 		}
 	}
+	let is_resource = match ecs.Reflect.table_info(w, tidx) {
+		.Some(info) => info.storage == "resource",
+		.None => false,
+	}
+	if is_resource && pred.entity != bloody_core.ENTITY_INVALID {
+		return agent.PredicateEval.Err {
+			error: "bad_params",
+			details_json: "{\"expected\":\"ENTITY_INVALID for resource table\"}",
+		}
+	}
 	if pred.exists is .Some(want) {
 		if !pred.field.is_empty() || !pred.op.is_empty() || pred.value.is_some() {
 			return agent.PredicateEval.Err {
@@ -366,7 +514,7 @@ pub fn agent.eval_predicate<W: ecs.Reflect>(w: W, pred: agent.Predicate) -> agen
 				details_json: "{\"expected\":\"exists without field, op, or value\"}",
 			}
 		}
-		let present = ecs.Reflect.has_entity(w, tidx, pred.entity)
+		let present = if is_resource { true } else { ecs.Reflect.has_entity(w, tidx, pred.entity) }
 		return agent.PredicateEval.Ok {
 			result: agent.ExpectResult {
 				matched: present == want,
@@ -409,7 +557,33 @@ pub fn agent.eval_predicate<W: ecs.Reflect>(w: W, pred: agent.Predicate) -> agen
 			details_json: agent.json_bad_details(bad),
 		}
 	}
-	match row_val {
+	let target_val = if is_resource {
+		match row_val {
+			std.json.Value.Object { keys, values } => {
+				let found_v: Option<u64> = .None
+				for i in 0u64..keys.len() {
+					if keys.get(i) == "value" {
+						found_v = .Some(i)
+						break
+					}
+				}
+				let .Some(vi) = found_v else {
+					return agent.PredicateEval.Err {
+						error: "bad_params",
+						details_json: "{\"expected\":\"resource wrapper with value field\"}",
+					}
+				}
+				values.get(vi).clone()
+			}
+			_ => return agent.PredicateEval.Err {
+				error: "bad_params",
+				details_json: "{\"expected\":\"resource wrapper object\"}",
+			}
+		}
+	} else {
+		row_val
+	}
+	match target_val {
 		std.json.Value.Object { keys, values } => {
 			let n = keys.len()
 			let found: Option<u64> = .None

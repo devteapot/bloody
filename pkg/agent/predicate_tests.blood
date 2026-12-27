@@ -254,4 +254,199 @@ test "sim.input validates SimInputParams, hold_ticks >= 1, and tick scheduling" 
 	).response_json)?
 	assert(!bad_field.ok && bad_field.error == "bad_input_frame")
 	assert(std.json.decode<agent.JsonBadDetails>(bad_field.result_json)?.at > 0u64)
+
+	// Overflow schedules rejected cleanly, while inclusive u64.MAX with hold_ticks=1 succeeds.
+	let ok_max = agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 5u64, method: "sim.input", params_json: "{\"frame\":{\"tick\":${std.u64.MAX}},\"hold_ticks\":1}" }),
+		5u64,
+	)
+	let resp_max = std.json.decode<agent.RpcResponse>(ok_max.response_json)?
+	assert(resp_max.ok && resp_max.result_json == "{\"queued_tick\":${std.u64.MAX},\"hold_ticks\":1}")
+	assert(ok_max.control is .Some(agent.ControlAction.InjectInput { hold_ticks: 1u64, .. }))
+
+	let bad_ovf = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 6u64, method: "sim.input", params_json: "{\"frame\":{\"tick\":${std.u64.MAX}},\"hold_ticks\":2}" }),
+		5u64,
+	).response_json)?
+	assert(!bad_ovf.ok && bad_ovf.error == "bad_params")
+
+	let bad_cur_max = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 7u64, method: "sim.input", params_json: "{\"frame\":{\"tick\":0},\"hold_ticks\":1}" }),
+		std.u64.MAX,
+	).response_json)?
+	assert(!bad_cur_max.ok && bad_cur_max.error == "bad_params")
+}
+
+@derive(Copy, bloody_core.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct BigInts {
+	pub s: i64
+	pub u: u64
+}
+
+@derive(Copy, bloody_core.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct PredConfig {
+	pub gravity: i32
+	pub max_speed: f32
+}
+
+@derive(ecs.World)
+priv struct BigAndResWorld {
+	pub entities: ecs.Entities
+	pub bigs: ecs.Sparse<BigInts>
+	pub config: ecs.Resource<PredConfig>
+}
+
+test "numeric predicates compare exact i64 and u64 values without f64 rounding and reject out-of-range integers" {
+	let w = BigAndResWorld {
+		entities: ecs.Entities.new(),
+		bigs: ecs.Sparse.new<BigInts>(),
+		config: ecs.Resource.new(PredConfig { gravity: 9i32, max_speed: 12.5f32 }, 0u64),
+	}
+	let e1 = w.entities.spawn()
+	w.bigs.insert(e1, BigInts { s: 9007199254740993i64, u: std.u64.MAX }, 1u64)
+	let e2 = w.entities.spawn()
+	w.bigs.insert(e2, BigInts { s: std.i64.MIN, u: 9007199254740992u64 }, 1u64)
+	let e1_js = std.json.encode(e1)
+	let e2_js = std.json.encode(e2)
+
+	for (params, want_match) in [
+		// 2^53 + 1 vs 2^53 (distinct in exact i64, equal in f64)
+		("{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"s\",\"op\":\"==\",\"value\":9007199254740992}", false),
+		("{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"s\",\"op\":\"==\",\"value\":9007199254740993}", true),
+		("{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"s\",\"op\":\">\",\"value\":9007199254740992}", true),
+		("{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"s\",\"op\":\">\",\"value\":9007199254740992.0}", true),
+		("{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"s\",\"op\":\"==\",\"value\":9007199254740992.0}", false),
+		// u64.MAX exact comparison and ordering
+		("{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"u\",\"op\":\"==\",\"value\":18446744073709551615}", true),
+		("{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"u\",\"op\":\"==\",\"value\":18446744073709551614}", false),
+		("{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"u\",\"op\":\">\",\"value\":18446744073709551614}", true),
+		("{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"u\",\"op\":\">\",\"value\":-1}", true),
+		// i64.MIN exact comparison and mixed i64 vs u64.MAX
+		("{\"table\":\"bigs\",\"entity\":${e2_js},\"field\":\"s\",\"op\":\"==\",\"value\":-9223372036854775808}", true),
+		("{\"table\":\"bigs\",\"entity\":${e2_js},\"field\":\"s\",\"op\":\"<\",\"value\":-9223372036854775807}", true),
+		("{\"table\":\"bigs\",\"entity\":${e2_js},\"field\":\"s\",\"op\":\"<\",\"value\":18446744073709551615}", true),
+		("{\"table\":\"bigs\",\"entity\":${e2_js},\"field\":\"s\",\"op\":\"==\",\"value\":18446744073709551615}", false),
+		("{\"table\":\"bigs\",\"entity\":${e2_js},\"field\":\"u\",\"op\":\"<\",\"value\":9007199254740993}", true),
+	] {
+		let r = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+			mut w,
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "world.expect", params_json: params.clone() }),
+			1u64,
+		).response_json)?
+		assert(r.ok)
+		let er = std.json.decode<agent.ExpectResult>(r.result_json)?
+		assert(er.matched == want_match)
+	}
+
+	// Out-of-range integer literals (> u64.MAX or < i64.MIN) are rejected with bad_params.
+	for bad_num in ["18446744073709551616", "-9223372036854775809"] {
+		let r = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+			mut w,
+			std.json.encode(agent.RpcRequest {
+				id: 2u64,
+				method: "world.expect",
+				params_json: "{\"table\":\"bigs\",\"entity\":${e1_js},\"field\":\"u\",\"op\":\"==\",\"value\":${bad_num}}",
+			}),
+			1u64,
+		).response_json)?
+		assert(!r.ok && r.error == "bad_params")
+	}
+}
+
+test "resource predicates require ENTITY_INVALID, report exists accurately, unwrap value, and hint inner fields" {
+	let w = BigAndResWorld {
+		entities: ecs.Entities.new(),
+		bigs: ecs.Sparse.new<BigInts>(),
+		config: ecs.Resource.new(PredConfig { gravity: 9i32, max_speed: 12.5f32 }, 0u64),
+	}
+	let e = w.entities.spawn()
+	let inv_js = std.json.encode(bloody_core.ENTITY_INVALID)
+	let e_js = std.json.encode(e)
+
+	// exists: true matches with actual: true; exists: false returns matched: false with actual: true.
+	let ex_t = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 1u64, method: "world.expect", params_json: "{\"table\":\"config\",\"entity\":${inv_js},\"exists\":true}" }),
+		1u64,
+	).response_json)?
+	assert(ex_t.ok && std.json.decode<agent.ExpectResult>(ex_t.result_json)? == agent.ExpectResult { matched: true, actual: .Some(std.json.Value.Bool { value: true }) })
+
+	let ex_f = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 2u64, method: "world.expect", params_json: "{\"table\":\"config\",\"entity\":${inv_js},\"exists\":false}" }),
+		1u64,
+	).response_json)?
+	assert(ex_f.ok && std.json.decode<agent.ExpectResult>(ex_f.result_json)? == agent.ExpectResult { matched: false, actual: .Some(std.json.Value.Bool { value: true }) })
+
+	// Field comparison unwraps {"value": {...}} and compares inner fields.
+	let cmp_ok = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 3u64, method: "world.expect", params_json: "{\"table\":\"config\",\"entity\":${inv_js},\"field\":\"gravity\",\"op\":\"==\",\"value\":9}" }),
+		1u64,
+	).response_json)?
+	assert(cmp_ok.ok && std.json.decode<agent.ExpectResult>(cmp_ok.result_json)?.matched)
+
+	// Typo hint suggests inner field name (not wrapper key).
+	let hint_r = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 4u64, method: "world.expect", params_json: "{\"table\":\"config\",\"entity\":${inv_js},\"field\":\"gravty\",\"op\":\"==\",\"value\":9}" }),
+		1u64,
+	).response_json)?
+	assert(!hint_r.ok && hint_r.error == "bad_params")
+	assert(std.json.decode<agent.HintDetail>(hint_r.result_json)? == agent.HintDetail { hint: "gravity" })
+
+	// Non-ENTITY_INVALID entity for a resource table is rejected with bad_params.
+	let bad_ent = std.json.decode<agent.RpcResponse>(agent.dispatch_rpc(
+		mut w,
+		std.json.encode(agent.RpcRequest { id: 5u64, method: "world.expect", params_json: "{\"table\":\"config\",\"entity\":${e_js},\"exists\":true}" }),
+		1u64,
+	).response_json)?
+	assert(!bad_ent.ok && bad_ent.error == "bad_params")
+}
+
+test "diagonal-band nearest_match handles long near-matches, length cap, and multibyte UTF-8 strings" {
+	let prefix = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 80 chars
+	let long_cand = "${prefix}_target"
+	let long_typo = "${prefix}_targt"
+	let long_far = "${prefix}_xxxxxx"
+	assert(agent.nearest_match(long_typo, [long_cand.clone(), long_far.clone()]) == .Some(long_cand.clone()))
+	assert(agent.nearest_match(long_far, [long_cand.clone()]).is_none())
+
+	// Strings exceeding 128-byte cap are skipped safely.
+	let over_cap = "${prefix}${prefix}_a"
+	let over_cap_typo = "${prefix}${prefix}_b"
+	assert(agent.nearest_match(over_cap_typo, [over_cap.clone()]).is_none())
+
+	// Multibyte UTF-8 strings measure edit distance in characters.
+	assert(agent.nearest_match("café", ["cafe", "cake"]) == .Some("cafe"))
+	assert(agent.nearest_match("日本語", ["日本話", "英語"]) == .Some("日本話"))
+}
+
+test "parameterless agent RPC methods reject malformed JSON and unknown fields without side effects" {
+	let w = PredWorld {
+		entities: ecs.Entities.new(),
+		units: ecs.Sparse.new<PredUnit>(),
+		markers: ecs.Sparse.new<PredMarker>(),
+	}
+	for method in ["world.schema", "world.snapshot", "world.spawn", "studio.hierarchy"] {
+		for bad_params in ["not json", "{\"extra\":1}"] {
+			let out = agent.dispatch_rpc(
+				mut w,
+				std.json.encode(agent.RpcRequest { id: 9u64, method: method.clone(), params_json: bad_params.clone() }),
+				1u64,
+			)
+			let resp = std.json.decode<agent.RpcResponse>(out.response_json)?
+			assert(!resp.ok && resp.error == "bad_params" && !out.is_write)
+			let det = std.json.decode<agent.JsonBadDetails>(resp.result_json)?
+			assert(!det.expected.is_empty())
+			if bad_params == "{\"extra\":1}" {
+				assert(det.at > 0u64)
+			}
+		}
+	}
+	// world.spawn rejections must not have spawned any entity.
+	assert(w.entities.live_count == 0u64)
 }

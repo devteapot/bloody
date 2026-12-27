@@ -88,3 +88,163 @@ test "inspect_cli returns exit code 0 on match, 1 on unmet check, and 2 on CLI o
 		}
 	}
 }
+
+@derive(bloody_core.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct NullableRow {
+	pub x: i32
+	pub note: Option<str> = .None
+}
+
+@derive(ecs.World)
+priv struct NullableTestWorld {
+	pub entities: ecs.Entities
+	pub rows: ecs.Dense<NullableRow>
+}
+
+priv fn serve_one_nullable_rpc(listener: std.os.Fd) -> bool needs { std.sys.Net } {
+	let w = NullableTestWorld { entities: ecs.Entities.new(), rows: ecs.Dense.new<NullableRow>() }
+	let e0 = w.entities.spawn()
+	w.rows.insert(e0, NullableRow { x: 1i32, note: .None }, 1u64)
+	try {
+		let peer = std.sys.Net.accept(listener)?
+		defer std.sys.Net.close_quiet(move peer)
+		let inbox = std.bytes.Bytes.new()
+		while !inbox.to_str()?.ends_with("\n") {
+			if std.sys.Net.recv_upto(peer, mut inbox, 65536u64)? == 0u64 {
+				return false
+			}
+		}
+		let out = agent.dispatch_rpc(mut w, inbox.to_str()?.trim(), 2u64)
+		std.sys.Net.send(peer, "${out.response_json}\n")?
+		true
+	} catch {
+		std.sys.IoError { .. } | std.Malformed => false,
+	}
+}
+
+test "inspect_cli rejects omitted predicate value and preserves explicit null for expect and step --until" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.SystemProcess, std.tasks.PoolTasks } {
+		let omitted = "{\"table\":\"rows\",\"entity\":{\"$$index\":0,\"$$gen\":1},\"field\":\"note\",\"op\":\"==\"}"
+		let explicit_null = "{\"table\":\"rows\",\"entity\":{\"$$index\":0,\"$$gen\":1},\"field\":\"note\",\"op\":\"==\",\"value\":null}"
+
+		// Omitted `value` must be rejected (exit 2) rather than serialized as `"value": null`.
+		provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+			assert(inspect_cli.run_with_args(["--format-only", "expect", omitted.clone()])? == 2u8)
+			assert(std.sys.Stdio.Capture.stderr_text()?.contains("missing value"))
+		}
+		provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+			assert(inspect_cli.run_with_args(["--format-only", "step", "5", "--until", omitted.clone()])? == 2u8)
+			assert(std.sys.Stdio.Capture.stderr_text()?.contains("missing value"))
+		}
+
+		// Explicit `"value": null` is preserved in encoded params and matches a nullable field end-to-end.
+		provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+			assert(inspect_cli.run_with_args(["--format-only", "expect", explicit_null.clone()])? == 0u8)
+			let req = std.json.decode<agent.RpcRequest>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+			let dec = agent.decode_predicate(req.params_json)?
+			assert(dec.value == .Some(std.json.Value.Null))
+		}
+		provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+			assert(inspect_cli.run_with_args(["--format-only", "step", "5", "--until", explicit_null.clone()])? == 0u8)
+			let req = std.json.decode<agent.RpcRequest>(std.sys.Stdio.Capture.stdout_text()?.trim())?
+			let p = agent.decode_step_params(req.params_json)?
+			let .Some(u) = p.until else { assert(false); return () }
+			assert(u.value == .Some(std.json.Value.Null))
+		}
+
+		// End-to-end live evaluation against NullableTestWorld where `note` is .None (JSON null).
+		let live_cases: Vec<Vec<str>> = [
+			["expect", explicit_null.clone()],
+			["step", "5", "--until", explicit_null.clone()],
+		]
+		for cli_args in live_cases {
+			let listener = std.sys.Net.listen(
+				std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 },
+				std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1i32 },
+			)?
+			defer std.sys.Net.close_quiet(move listener)
+			let all: Vec<str> = ["--port", "${std.sys.Net.local_port(listener)?}"]
+			for arg in cli_args { all.push(arg.clone()) }
+			provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+				let code = 0u8
+				let served = false
+				scope {
+					let server = fork { serve_one_nullable_rpc(listener) }
+					code = inspect_cli.run_with_args(all.view_of()) catch { std.sys.IoError { .. } => 255u8 }
+					served = server.join_ok()
+				}
+				assert(served && code == 0u8)
+				assert(std.sys.Stdio.Capture.stdout_text()?.contains("\"matched\":true"))
+			}
+		}
+	}
+}
+
+test "inspect_cli batch classifies unmet assertions as 1 and errors as 2 in both normal and --raw modes" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.SystemProcess, std.tasks.PoolTasks } {
+		let pred_js = "{\"table\":\"units\",\"entity\":{\"$$index\":0,\"$$gen\":1},\"exists\":true}"
+		let req_expect = std.json.encode(agent.RpcRequest { id: 1u64, method: "world.expect", params_json: pred_js.clone() })
+		let req_step_until = std.json.encode(agent.RpcRequest { id: 2u64, method: "sim.step", params_json: "{\"ticks\":5,\"until\":${pred_js}}" })
+		let req_status = std.json.encode(agent.RpcRequest { id: 3u64, method: "studio.status", params_json: "{}" })
+
+		for raw in [false, true] {
+			let batch_args: Vec<str> = if raw { ["--raw", "batch"] } else { ["batch"] }
+
+			// 1. All matched -> exit 0.
+			let ok_in = "${req_expect}\n${req_step_until}\n"
+			let r0 = run_against(
+				[ok_answer("{\"matched\":true,\"actual\":true}"), ok_answer("{\"ticks_run\":1,\"matched\":true}")],
+				batch_args.view_of(),
+				ok_in,
+			)?
+			assert(r0.code == 0u8)
+
+			// 2. Unmet world.expect -> exit 1.
+			let r1_exp = run_against(
+				[ok_answer("{\"matched\":false,\"actual\":false}"), ok_answer("{\"ticks_run\":1,\"matched\":true}")],
+				batch_args.view_of(),
+				ok_in,
+			)?
+			assert(r1_exp.code == 1u8)
+			if raw {
+				let out_lines = r1_exp.stdout.lines()
+				let first_resp = std.json.decode<agent.RpcResponse>(out_lines[0])?
+				assert(first_resp.ok && first_resp.result_json.contains("\"matched\":false"))
+			} else {
+				assert(r1_exp.stdout.contains("\"matched\":false"))
+			}
+
+			// 3. Unmet sim.step --until -> exit 1.
+			let r1_step = run_against(
+				[ok_answer("{\"matched\":true,\"actual\":true}"), ok_answer("{\"ticks_run\":5,\"matched\":false}")],
+				batch_args.view_of(),
+				ok_in,
+			)?
+			assert(r1_step.code == 1u8)
+			if raw {
+				let out_lines = r1_step.stdout.lines()
+				let second_resp = std.json.decode<agent.RpcResponse>(out_lines[1])?
+				assert(second_resp.ok && second_resp.result_json.contains("\"matched\":false"))
+			} else {
+				assert(r1_step.stdout.contains("\"matched\":false"))
+			}
+
+			// 4. Error overrides unmet check (2 > 1), regardless of ordering.
+			let mix_in = "${req_expect}\n${req_status}\n"
+			let r2_after = run_against(
+				[ok_answer("{\"matched\":false,\"actual\":false}"), failed_answer("bad_params", "")],
+				batch_args.view_of(),
+				mix_in,
+			)?
+			assert(r2_after.code == 2u8)
+
+			let rev_in = "${req_status}\n${req_expect}\n"
+			let r2_before = run_against(
+				[failed_answer("bad_params", ""), ok_answer("{\"matched\":false,\"actual\":false}")],
+				batch_args.view_of(),
+				rev_in,
+			)?
+			assert(r2_before.code == 2u8)
+		}
+	}
+}
