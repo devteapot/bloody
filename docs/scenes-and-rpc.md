@@ -181,7 +181,7 @@ Common error codes returned in `RpcResponse.error`:
 | `bad_plugin_event_params` | `studio.plugin_event` failed JSON decoding of `params_json`. `result_json` includes `{"at":...,"expected":"..."}`. |
 | `bad_plugin_preview_params` | `studio.plugin_preview` failed JSON decoding of `params_json`. `result_json` includes `{"at":...,"expected":"..."}`. |
 | `unknown_method:<name>` | The server does not implement `<name>`. `result_json` may include a typo hint for the closest method name. |
-| `unknown_table` | A `world.*` or `studio.*` request named a table absent from the world schema. `result_json` contains the requested table name and either a typo hint or the list of valid tables. |
+| `unknown_table` | A `world.*`, `studio.*`, or `sim.step` (`until`) request named a table absent from the world schema. `result_json` contains the requested table name and, when the schema is non-empty, either a typo hint or the list of valid tables. An empty schema omits both optional fields. |
 | `not_found` | A `world.*` or `studio.*` request targeted an entity or component row that does not exist in the shown world. |
 | `unknown_key` | An `events.next` key does not exist (`result_json` contains `{"key":"..."}`). |
 | `unknown_entity` | `scene.get` named a scene or entity ID that is not loaded. |
