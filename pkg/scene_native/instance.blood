@@ -26,7 +26,7 @@ pub struct scene_native.StudioStatus {
 	/// Increases each time another world starts to answer `world.*` requests.
 	/// A live handle from an earlier world can name a different entity.
 	pub world_seq: u64 = 0u64
-	/// A client holds the scenes, so `scene.edit`, `scene.undo`, `scene.redo` and `play.start` fail with `held`.
+	/// A client holds the scenes, so `scene.edit`, `scene.undo`, `scene.redo`, `scene.set_loaded`, `scene.create`, `scene.delete` and `play.start` fail with `held`.
 	pub held: bool = false
 	/// Why the scene files do not load. The scenes hold what they held before, until a load succeeds.
 	pub problems: Vec<scene.Problem> = []
@@ -60,6 +60,10 @@ priv struct scene_native.AliveAt {
 pub struct scene_native.Instance<A, W> {
 	priv create: fn() -> A
 	priv root: str
+	priv entry: Vec<str>
+	priv loaded: Vec<str>
+	priv available: Vec<str>
+	priv available_ids: Map<str, std.sys.FileId>
 	priv apps: Vec<LoadedApp<A>>
 	priv histories: Map<u64, scene.History>
 	priv holders: Set<u64>
@@ -85,6 +89,7 @@ pub struct scene_native.Instance<A, W> {
 priv fn build_app<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
 	create: fn() -> A,
 	root: str,
+	names: [str],
 ) -> LoadedApp<A> needs { std.sys.Fs } fails { scene.Refused } {
 	let app = create()
 	let lp = plugin.AppLoop.new(60u32)
@@ -96,7 +101,7 @@ priv fn build_app<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + s
 	let problems: Vec<scene.Problem> = []
 	scene_native.Game.with_world(mut app) { mut w =>
 		try {
-			scene.load_dir<W>(mut set, mut w, root, 0u64)?
+			scene.load_scenes<W>(mut set, mut w, root, names, 0u64)?
 		} catch {
 			scene.Refused { problems: found } => problems = found.clone()
 		}
@@ -108,14 +113,55 @@ priv fn build_app<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + s
 	LoadedApp<A> { app: move app, lp: move lp, set: move set }
 }
 
+priv fn validate_scene_list(names: [str], label: str) -> Vec<str> fails { scene.Refused } {
+	let problems: Vec<scene.Problem> = []
+	let seen = Set.new<str>()
+	let out: Vec<str> = []
+	for name in names {
+		if !scene.is_name(name) {
+			problems.push(scene.Problem {
+				scene: name.clone(),
+				file: "",
+				cause: "${label} name may hold only lowercase letters, digits and hyphens",
+			})
+		} else if !seen.insert(name.clone()) {
+			problems.push(scene.Problem { scene: name.clone(), file: "", cause: "${label} is listed twice" })
+		} else {
+			out.push(name.clone())
+		}
+	}
+	if !problems.is_empty() {
+		fail scene.Refused { problems: move problems }
+	}
+	out
+}
+
 pub fn scene_native.Instance.open<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
 	create: fn() -> A,
 	root: str,
+	entry_scenes: [str],
+	initial_scenes: Option<Vec<str>> = .None,
 ) -> scene_native.Instance<A, W> needs { std.sys.Fs } fails { scene.Refused } {
+	let entry = validate_scene_list(entry_scenes, "entry scene")?
+	let wanted = match initial_scenes {
+		.Some(custom) => validate_scene_list(custom, "scene")?
+		.None => entry.clone()
+	}
+	wanted.sort()
+	let root_problems: Vec<scene.Problem> = []
+	let available = scene.list_dir(root, mut root_problems)
+	if !root_problems.is_empty() {
+		fail scene.Refused { problems: move root_problems }
+	}
+	let available_ids = dir_ids(root, available)
 	scene_native.Instance<A, W> {
 		create: create,
 		root: root.clone(),
-		apps: [build_app<A, W>(create, root)?],
+		entry: entry,
+		loaded: wanted.clone(),
+		available: available,
+		available_ids: available_ids,
+		apps: [build_app<A, W>(create, root, wanted)?],
 		histories: Map.new<u64, scene.History>(),
 		holders: Set.new<u64>(),
 		live: false,
@@ -313,9 +359,6 @@ priv fn answer<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, W: ecs.
 	on_fixed_step: (mut A, u64, f32) -> (),
 ) -> str needs { std.sys.Fs, std.sys.Random } {
 	try {
-		if inst.is_held && (req.method == "scene.edit" || req.method == "scene.undo" || req.method == "scene.redo" || req.method == "play.start") {
-			fail Failure { code: "held" }
-		}
 		let result: str = match req.method {
 			"scene.list" => {
 				let _ = params<agent.EmptyParams>(req)?
@@ -326,16 +369,37 @@ priv fn answer<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, W: ecs.
 				let .Some(rows) = inst.apps[0].set.rows(p.scene, p.id) else { fail Failure { code: "unknown_entity" } }
 				std.json.encode(scene_native.SceneEntityRows { scene: p.scene.clone(), id: p.id.clone(), rows: rows })
 			}
+			"scene.set_loaded" => {
+				let p = params<scene_native.SetLoadedParams>(req)?
+				if inst.is_held { fail Failure { code: "held" } }
+				set_loaded_scenes(mut inst, mut srv, req.world_seq, p.scenes)?
+				std.json.encode(list_scenes(inst))
+			}
+			"scene.create" => {
+				let p = params<scene_native.SceneNameParams>(req)?
+				if inst.is_held { fail Failure { code: "held" } }
+				create_scene(mut inst, p.scene)?
+				std.json.encode(list_scenes(inst))
+			}
+			"scene.delete" => {
+				let p = params<scene_native.SceneNameParams>(req)?
+				if inst.is_held { fail Failure { code: "held" } }
+				delete_scene(mut inst, p.scene)?
+				std.json.encode(list_scenes(inst))
+			}
 			"scene.edit" => {
 				let p = params<scene_native.SceneEditParams>(req)?
+				if inst.is_held { fail Failure { code: "held" } }
 				std.json.encode(change_scenes(mut inst, mut srv, peer_id, SceneStep.Edit(p.changes.clone()))?)
 			}
 			"scene.undo" => {
 				let _ = params<agent.EmptyParams>(req)?
+				if inst.is_held { fail Failure { code: "held" } }
 				std.json.encode(change_scenes(mut inst, mut srv, peer_id, SceneStep.Undo)?)
 			}
 			"scene.redo" => {
 				let _ = params<agent.EmptyParams>(req)?
+				if inst.is_held { fail Failure { code: "held" } }
 				std.json.encode(change_scenes(mut inst, mut srv, peer_id, SceneStep.Redo)?)
 			}
 			"scene.hold" => {
@@ -357,7 +421,8 @@ priv fn answer<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, W: ecs.
 			}
 			"play.start" => {
 				let p = params<scene_native.PlayParams>(req)?
-				start_play(mut inst, mut srv, p.live)?
+				if inst.is_held { fail Failure { code: "held" } }
+				start_play(mut inst, mut srv, req.world_seq, p.live)?
 				std.json.encode(instance_status(inst, srv, peer_id))
 			}
 			"play.stop" => {
@@ -390,12 +455,15 @@ priv fn scene_rpc_methods() -> Vec<str> {
 	for m in [
 		"play.start",
 		"play.stop",
+		"scene.create",
+		"scene.delete",
 		"scene.edit",
 		"scene.get",
 		"scene.hold",
 		"scene.list",
 		"scene.redo",
 		"scene.release",
+		"scene.set_loaded",
 		"scene.undo",
 	] {
 		methods.push(m.clone())
@@ -627,6 +695,23 @@ pub struct scene_native.PlayParams {
 }
 
 @derive(std.Eq, std.Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct scene_native.SetLoadedParams {
+	pub scenes: Vec<str>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct scene_native.SceneNameParams {
+	pub scene: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct scene_native.ScenesNotLoadedDetails {
+	pub scenes: Vec<str>
+}
+
+@derive(std.Eq, std.Show, std.Json)
 pub struct scene_native.ListedEntity {
 	pub id: str
 	/// The handle in the world that answers `world.*` requests. It is null if that world no longer has the entity.
@@ -639,11 +724,13 @@ pub struct scene_native.ListedScene {
 	pub entities: Vec<scene_native.ListedEntity>
 }
 
-/// The loaded scenes. The handles are valid while `world_seq` in the status stays the same.
+/// The scene catalog and loaded scenes. The handles are valid while `world_seq` in the status stays the same.
 @derive(std.Eq, std.Show, std.Json)
 pub struct scene_native.SceneListing {
 	pub world_seq: u64
-	pub scenes: Vec<scene_native.ListedScene>
+	pub entry: Vec<str>
+	pub available: Vec<str>
+	pub loaded: Vec<scene_native.ListedScene>
 }
 
 /// The details of `disk_changed` and `disk_failed`. `kind` and `not_restored` are empty for `disk_changed`.
@@ -676,11 +763,162 @@ priv fn list_scenes<A: ecs.Reflect, W>(inst: scene_native.Instance<A, W>) -> sce
 	}
 	scene_native.SceneListing {
 		world_seq: inst.world_seq,
-		scenes: [scene_native.ListedScene {
+		entry: inst.entry.clone(),
+		available: inst.available.clone(),
+		loaded: [scene_native.ListedScene {
 			name: loaded.name.clone(),
 			entities: [scene_native.ListedEntity { id: item.id.clone(), entity: handles.lookup("${loaded.name}/${item.id}") } for item in loaded.entities],
 		} for loaded in inst.apps[0].set.scenes],
 	}
+}
+
+priv fn invalidate_scene_histories<A, W>(mut inst: scene_native.Instance<A, W>, name: str) {
+	let peer_ids = inst.histories.keys()
+	for pid in peer_ids {
+		if inst.histories.remove(pid) is .Some(h) {
+			let next_h = move h
+			next_h.invalidate_scene(name)
+			if !next_h.undo.is_empty() || !next_h.redo.is_empty() {
+				inst.histories.insert(pid, move next_h)
+			}
+		}
+	}
+}
+
+priv fn dir_ids(root: str, names: [str]) -> Map<str, std.sys.FileId> needs { std.sys.Fs } {
+	let out = Map.new<str, std.sys.FileId>()
+	for name in names {
+		let st = try { std.sys.Fs.lstat("${root}/${name}")? } catch { std.sys.IoError { .. } => continue }
+		if st.kind == std.sys.FileKind.Dir {
+			if st.file_id() is .Some(fid) {
+				out.insert(name.clone(), fid)
+			}
+		}
+	}
+	out
+}
+
+priv fn sync_catalog<A, W>(mut inst: scene_native.Instance<A, W>) -> Vec<scene.Problem> needs { std.sys.Fs } {
+	let root_problems: Vec<scene.Problem> = []
+	let next_available = scene.list_dir(inst.root, mut root_problems)
+	let next_ids = dir_ids(inst.root, next_available)
+	for old_name in inst.available {
+		if !inst.loaded.contains(old_name) {
+			let missing = !next_available.contains(old_name)
+			let replaced = match (inst.available_ids.lookup(old_name), next_ids.lookup(old_name)) {
+				(.Some(a), .Some(b)) => a != b
+				_ => false
+			}
+			if missing || replaced {
+				invalidate_scene_histories(mut inst, old_name)
+			}
+		}
+	}
+	inst.available_ids = move next_ids
+	if next_available != inst.available {
+		inst.available = next_available
+		inst.scenes_seq += 1u64
+	}
+	root_problems
+}
+
+priv fn set_loaded_scenes<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
+	mut inst: scene_native.Instance<A, W>,
+	mut srv: agent_native.RpcServer,
+	expected_seq: Option<u64>,
+	requested: Vec<str>,
+) needs { std.sys.Fs } fails { Failure } {
+	if is_playing(inst) {
+		fail Failure { code: "playing" }
+	}
+	if expected_seq is .Some(seq) {
+		if seq != inst.world_seq {
+			fail Failure { code: "world_changed" }
+		}
+	}
+	let wanted = try {
+		validate_scene_list(requested, "scene")?
+	} catch {
+		scene.Refused { problems } => fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) }
+	}
+	wanted.sort()
+	let root_problems = sync_catalog(mut inst)
+	if wanted == inst.loaded && inst.apps[0].set.same_scenes(inst.root, wanted) {
+		set_problems(mut inst, root_problems)
+		return ()
+	}
+	let next = try {
+		build_app<A, W>(inst.create, inst.root, wanted)?
+	} catch {
+		scene.Refused { problems } => fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) }
+	}
+	let prev_loaded = inst.loaded.clone()
+	clear_edit_world_backup(mut inst)
+	inst.apps[0].lp.shutdown(mut inst.apps[0].app)
+	inst.apps[0] = move next
+	inst.loaded = move wanted
+	for prev in prev_loaded {
+		if !inst.loaded.contains(prev) && !inst.available.contains(prev) {
+			invalidate_scene_histories(mut inst, prev)
+		}
+	}
+	set_problems(mut inst, root_problems)
+	inst.scenes_seq += 1u64
+	show_other_app(mut inst, mut srv)
+}
+
+priv fn create_scene<A, W>(
+	mut inst: scene_native.Instance<A, W>,
+	name: str,
+) needs { std.sys.Fs } fails { Failure } {
+	if is_playing(inst) {
+		fail Failure { code: "playing" }
+	}
+	let _ = sync_catalog(mut inst)
+	try {
+		scene.create_dir(inst.root, name)?
+	} catch {
+		scene.Refused { problems } => fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) }
+		scene.DiskFailed { path, kind, not_restored } => fail Failure {
+			code: "disk_failed",
+			details_json: std.json.encode(scene_native.DiskDetails { paths: [path.clone()], kind: "${kind}", not_restored: not_restored.clone(), reloaded: false, problems: [] }),
+		}
+	}
+	inst.own_writes.push(OwnWrite { path: name.clone(), age_s: 0.0f32 })
+	let _ = sync_catalog(mut inst)
+}
+
+priv fn delete_scene<A, W>(
+	mut inst: scene_native.Instance<A, W>,
+	name: str,
+) needs { std.sys.Fs } fails { Failure } {
+	if is_playing(inst) {
+		fail Failure { code: "playing" }
+	}
+	if !scene.is_name(name) {
+		let p = scene.Problem { scene: name.clone(), file: "", cause: "scene name may hold only lowercase letters, digits and hyphens" }
+		fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: [p] }) }
+	}
+	if inst.loaded.contains(name) {
+		let p = scene.Problem { scene: name.clone(), file: "", cause: "scene is loaded; close it before deleting" }
+		fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: [p] }) }
+	}
+	if inst.entry.contains(name) {
+		let p = scene.Problem { scene: name.clone(), file: "", cause: "entry scene cannot be deleted" }
+		fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: [p] }) }
+	}
+	try {
+		scene.delete_dir(inst.root, name)?
+	} catch {
+		scene.Refused { problems } => fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) }
+		scene.DiskFailed { path, kind, not_restored } => fail Failure {
+			code: "disk_failed",
+			details_json: std.json.encode(scene_native.DiskDetails { paths: [path.clone()], kind: "${kind}", not_restored: not_restored.clone(), reloaded: false, problems: [] }),
+		}
+	}
+	inst.own_writes.push(OwnWrite { path: name.clone(), age_s: 0.0f32 })
+	invalidate_scene_histories(mut inst, name)
+	let _ = sync_catalog(mut inst)
 }
 
 priv fn instance_status<A: ecs.Reflect, W>(inst: scene_native.Instance<A, W>, srv: agent_native.RpcServer, peer_id: u64) -> scene_native.StudioStatus {
@@ -720,7 +958,31 @@ priv fn change_scenes<A: plugin.AppRunner + ecs.Reflect + scene_native.Game<W>, 
 	let set = std.mem.replace(mut inst.apps[0].set, scene.SceneSet.new())
 	let tick = inst.apps[0].lp.ctx.tick
 	let history = inst.histories.remove(peer_id) ?? scene.History.new()
-	let out = run_scene_step<A, W>(mut inst.apps[0].app, mut set, mut history, inst.root, step, tick)
+	let out = SceneOutcome.Done([])
+	match step {
+		SceneStep.Undo => {
+			let missing = history.next_undo_missing(set)
+			if !missing.is_empty() {
+				inst.apps[0].set = move set
+				if !history.undo.is_empty() || !history.redo.is_empty() {
+					inst.histories.insert(peer_id, move history)
+				}
+				fail Failure { code: "scene_not_loaded", details_json: std.json.encode(scene_native.ScenesNotLoadedDetails { scenes: missing }) }
+			}
+		}
+		SceneStep.Redo => {
+			let missing = history.next_redo_missing(set)
+			if !missing.is_empty() {
+				inst.apps[0].set = move set
+				if !history.undo.is_empty() || !history.redo.is_empty() {
+					inst.histories.insert(peer_id, move history)
+				}
+				fail Failure { code: "scene_not_loaded", details_json: std.json.encode(scene_native.ScenesNotLoadedDetails { scenes: missing }) }
+			}
+		}
+		_ => {}
+	}
+	out = run_scene_step<A, W>(mut inst.apps[0].app, mut set, mut history, inst.root, step, tick)
 	inst.apps[0].set = move set
 	if !history.undo.is_empty() || !history.redo.is_empty() {
 		inst.histories.insert(peer_id, move history)
@@ -887,6 +1149,19 @@ priv fn is_outside_change<A, W>(mut inst: scene_native.Instance<A, W>, path: str
 	if parts.any({ part => part.starts_with(".") }) {
 		return false
 	}
+	if parts.len() == 1u64 {
+		let is_own = take_own_write(mut inst, parts[0])
+		if is_own && inst.problems.is_empty() {
+			return false
+		}
+		return true
+	}
+	if parts.len() == 0u64 {
+		return true
+	}
+	if !inst.loaded.contains(parts[0]) {
+		return false
+	}
 	if parts.len() != 2u64 {
 		return true
 	}
@@ -907,7 +1182,8 @@ priv fn recheck<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std
 ) needs { std.sys.Fs } {
 	inst.is_recheck_due = false
 	inst.quiet_s = 0.0f32
-	if inst.apps[0].set.same_dir(inst.root) {
+	let root_problems = sync_catalog(mut inst)
+	if root_problems.is_empty() && inst.apps[0].set.same_scenes(inst.root, inst.loaded) {
 		set_problems(mut inst, [])
 	} else {
 		let _ = reload(mut inst, mut srv)
@@ -918,16 +1194,26 @@ priv fn reload<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.
 	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
 ) -> Vec<scene.Problem> needs { std.sys.Fs } {
+	let root_problems = sync_catalog(mut inst)
 	try {
-		let next = build_app<A, W>(inst.create, inst.root)?
+		let next = build_app<A, W>(inst.create, inst.root, inst.loaded)?
+		if !root_problems.is_empty() {
+			next.lp.shutdown(mut next.app)
+			set_problems(mut inst, root_problems)
+			return root_problems
+		}
 		clear_edit_world_backup(mut inst)
 		inst.apps[0].lp.shutdown(mut inst.apps[0].app)
 		inst.apps[0] = move next
 		inst.scenes_seq += 1u64
 	} catch {
 		scene.Refused { problems } => {
-			set_problems(mut inst, problems)
-			return problems.clone()
+			let merged = root_problems.clone()
+			for p in problems {
+				merged.push(p.clone())
+			}
+			set_problems(mut inst, merged)
+			return merged
 		}
 	}
 	set_problems(mut inst, [])
@@ -941,18 +1227,34 @@ priv fn reload<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.
 priv fn start_play<A: plugin.AppRunner + scene_native.Game<W>, W: ecs.Reflect + std.Clone + std.Storable>(
 	mut inst: scene_native.Instance<A, W>,
 	mut srv: agent_native.RpcServer,
+	expected_seq: Option<u64>,
 	live: bool,
 ) needs { std.sys.Fs } fails { Failure } {
 	if is_playing(inst) {
-		fail Failure { code: "already_playing" }
+		fail Failure { code: "playing" }
 	}
+	if expected_seq is .Some(seq) {
+		if seq != inst.world_seq {
+			fail Failure { code: "world_changed" }
+		}
+	}
+	let root_problems = sync_catalog(mut inst)
 	let play = try {
-		build_app<A, W>(inst.create, inst.root)?
+		build_app<A, W>(inst.create, inst.root, inst.loaded)?
 	} catch {
 		scene.Refused { problems } => {
-			set_problems(mut inst, problems)
-			fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: problems.clone() }) }
+			let merged = root_problems.clone()
+			for p in problems {
+				merged.push(p.clone())
+			}
+			set_problems(mut inst, merged)
+			fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: merged }) }
 		}
+	}
+	if !root_problems.is_empty() {
+		play.lp.shutdown(mut play.app)
+		set_problems(mut inst, root_problems)
+		fail Failure { code: "refused", details_json: std.json.encode(scene.Refused { problems: root_problems }) }
 	}
 	set_problems(mut inst, [])
 	clear_edit_world_backup(mut inst)

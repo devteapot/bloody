@@ -34,6 +34,10 @@ priv const PROFILER_SAMPLES: u64 = 60u64
 priv const BUDGET_US: f32 = 16667.0f32
 /// The `State.open_select_key` of the menu that adds a component.
 priv const ADD_COMPONENT_KEY: str = "add_comp"
+/// The `State.open_select_key` of the inline scene opener in the outliner.
+priv const OPEN_SCENE_KEY: str = "open_scene"
+/// Prefix of `State.open_select_key` for a loaded scene's section menu.
+priv const SCENE_MENU_PREFIX: str = "scene_menu:"
 
 pub fn studio.theme() -> ui.Theme { ui.Theme.dark() }
 
@@ -61,6 +65,14 @@ pub enum studio.Msg {
 	Redo
 	SelectEntity { pub selection: studio.Selection }
 	SelectScene { pub name: str }
+	ToggleSceneCollapse { pub name: str }
+	OpenScene { pub name: str, pub additive: bool }
+	OpenEntryScenes
+	CloseScene { pub name: str }
+	ToggleNewScene
+	EditNewScene { pub text: str }
+	ConfirmNewScene
+	DeleteScene { pub name: str }
 	SelectComponent { pub table: str }
 	ToggleSelect { pub key: str }
 	AddComponent { pub table: str }
@@ -161,6 +173,10 @@ pub struct studio.State {
 	pub tree: Vec<studio.TreeRow>
 	pub selection: studio.Selection
 	pub target_scene: str
+	/// Local collapse state per loaded scene in the outliner. Collapsing does not unload entities.
+	pub collapsed_scenes: Set<str>
+	pub new_scene_open: bool
+	pub new_scene_text: str
 	/// The rows that the inspector edits: those in the file of a scene entity, and otherwise those in the world.
 	pub rows: Vec<scene.Row>
 	/// The entity to which `rows` belong. It is `None` until they are loaded.
@@ -232,12 +248,15 @@ pub fn studio.State.new(endpoint: str, title: str) -> studio.State {
 		endpoint: endpoint.clone(),
 		status: scene_native.StudioStatus { title: title.clone() },
 		schema: ecs.WorldSchema { name: title.clone(), tables: [] },
-		listing: scene_native.SceneListing { world_seq: 0u64, scenes: [] },
+		listing: scene_native.SceneListing { world_seq: 0u64, entry: [], available: [], loaded: [] },
 		entities: [],
 		links: [],
 		tree: [],
 		selection: .None,
 		target_scene: "",
+		collapsed_scenes: Set.new<str>(),
+		new_scene_open: false,
+		new_scene_text: "",
 		rows: [],
 		rows_of: .None,
 		rows_load_error: "",
@@ -550,6 +569,10 @@ pub fn studio.receive(mut st: studio.State, move msg: studio.Msg) {
 			studio.type_text(mut st, value)
 			return ()
 		}
+		.EditNewScene { text } => {
+			st.new_scene_text = text.clone()
+			return ()
+		}
 		.AssetsSetSearch { query } => st.assets_ws.search_query = query.clone()
 		.PluginWidgetChanged | .PluginSliderStart | .PluginSliderEnd => {
 			if studio.apply_plugin_msg(mut st, move msg) is .Some(ev) { queue_plugin_event(mut st, move ev, false) }
@@ -754,6 +777,7 @@ priv fn bind_shortcuts(st: studio.State, mut v: ui.View<studio.Msg>) {
 	// A shortcut of the window takes its key before a text field gets it.
 	if st.is_typing { return () }
 	if !st.open_select_key.is_empty() { v.key(.Escape, plain, studio.Msg.ToggleSelect { key: st.open_select_key.clone() }) }
+	else if is_scene && st.new_scene_open { v.key(.Escape, plain, studio.Msg.ToggleNewScene) }
 	if space_msg(st) is .Some(msg) { v.key(.Space, plain, msg) }
 	if !is_scene { return () }
 	v.key(.Char { ch: 'q' }, plain, studio.Msg.SetGizmo { mode: .Select })
@@ -910,6 +934,9 @@ priv fn draw_outliner(st: studio.State, look: Look, mut v: ui.View<studio.Msg>) 
 	v.col("left_dock", ui.Box { w: .Fixed { pt: LEFT_DOCK_W }, h: .Fill }, |mut v| {
 		ui.kit.panel(mut v, "outliner", 0.0, 0.0, studio.THEME) { mut v =>
 			pane_header(mut v, "hier_hdr", "Outliner", if count > 0u64 { "${count}" } else { "" }, LEFT_DOCK_W, look)
+			if studio.has_scenes(st) {
+				draw_scene_actions(st, look, mut v)
+			}
 			if st.tree.is_empty() {
 				empty_state(mut v, "empty", "No entities")
 				return ()
@@ -922,21 +949,148 @@ priv fn draw_outliner(st: studio.State, look: Look, mut v: ui.View<studio.Msg>) 
 	})
 }
 
+priv fn draw_scene_actions(st: studio.State, look: Look, mut v: ui.View<studio.Msg>) {
+	let can_manage = studio.can_manage_scenes(st)
+	let is_open_picker = st.open_select_key == OPEN_SCENE_KEY
+	v.row("scene_actions", ui.Box { w: .Fill, h: .Fixed { pt: 32.0 }, pad: ui.Insets.xy(PAD_X, 4.0), gap: 6.0, align: .Center }, |mut v| {
+		small_button(mut v, "btn_open_scene", "Open", .Secondary, can_manage, studio.Msg.ToggleSelect { key: OPEN_SCENE_KEY })
+		v.describe(if is_open_picker { ui.EXPANDED } else { 0u8 }, "")
+		small_button(mut v, "btn_new_scene", "New", .Secondary, can_manage || st.new_scene_open, studio.Msg.ToggleNewScene)
+		v.describe(if st.new_scene_open { ui.EXPANDED } else { 0u8 }, "")
+	})
+	studio.divider_h(mut v, "scene_actions_rule")
+	if is_open_picker {
+		draw_open_scene_picker(st, can_manage, look, mut v)
+	}
+	if st.new_scene_open {
+		draw_new_scene_form(st, can_manage, look, mut v)
+	}
+}
+
+priv fn draw_open_scene_picker(st: studio.State, can_manage: bool, look: Look, mut v: ui.View<studio.Msg>) {
+	let closed = studio.closed_scenes(st)
+	let has_unloaded_entry = st.listing.entry.any({ n => !is_scene_loaded(st.listing, n) })
+	v.col("open_scene_panel", ui.Box { w: .Fill, h: .Hug, style: look.well, pad: ui.Insets.xy(8.0, 6.0), gap: 4.0 }, |mut v| {
+		if closed.is_empty() && !has_unloaded_entry {
+			v.text("all_loaded", "All scenes are loaded", look.muted)
+		} else {
+			if has_unloaded_entry {
+				ui.kit.button(mut v, "btn_open_entry", "Open entry scenes", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, fill: true, disabled: !can_manage }, studio.THEME, studio.Msg.OpenEntryScenes)
+			}
+			if !closed.is_empty() {
+				let list_h = std.f32.min(closed.len().to_f32() * 28.0f32, 168.0f32)
+				v.scroll("open_scene_scroll", ui.Box { w: .Fill, h: .Fixed { pt: list_h }, gap: 2.0 }, |mut v| {
+					for ci in 0..closed.len() {
+						let name = closed[ci]
+						let shown = fit_text(mut v, name, font_body(), 108.0f32)
+						v.row_ix(ci, ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, gap: 4.0, align: .Center }, |mut v| {
+							v.text("n", shown, look.body)
+							v.spacer("sp", .Fill, .Fixed { pt: 1.0 })
+							small_button(mut v, "open", "Open", .Ghost, can_manage, studio.Msg.OpenScene { name: name.clone(), additive: false })
+							small_button(mut v, "add", "+", .Ghost, can_manage, studio.Msg.OpenScene { name: name.clone(), additive: true })
+						})
+					}
+				})
+			}
+		}
+	})
+	studio.divider_h(mut v, "open_scene_rule")
+}
+
+priv fn draw_new_scene_form(st: studio.State, can_manage: bool, look: Look, mut v: ui.View<studio.Msg>) {
+	let t = studio.theme()
+	let trimmed = st.new_scene_text.trim()
+	let valid = scene.is_name(trimmed)
+	let field_st = v.style(ui.Style {
+		bg: .Some(t.bg)
+		border: .Some(t.border)
+		border_w: 1.0
+		radius: 6.0
+		pad: ui.Insets.xy(8.0, 4.0)
+		font: font_console()
+		color: .Some(t.text)
+		focus_for: v.scope_id().child("new_scene_panel").child("new_scene_name")
+	})
+	v.col("new_scene_panel", ui.Box { w: .Fill, h: .Hug, style: look.well, pad: ui.Insets.xy(8.0, 6.0), gap: 6.0 }, |mut v| {
+		v.field(
+			"new_scene_name",
+			"scene-name",
+			st.new_scene_text,
+			ui.FieldSpec { w: .Fill, h: .Fixed { pt: 26.0 }, style: field_st },
+			|move txt| studio.Msg.EditNewScene { text: move txt },
+		)
+		v.on_key(.Enter, ui.Mods {}, studio.Msg.ConfirmNewScene)
+		v.on_key(.Escape, ui.Mods {}, studio.Msg.ToggleNewScene)
+		if !trimmed.is_empty() && !valid {
+			v.text("hint", "Use a-z, 0-9, and hyphens", look.warn)
+		}
+		v.row("new_scene_btns", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .End }, |mut v| {
+			small_button(mut v, "btn_cancel", "Cancel", .Ghost, true, studio.Msg.ToggleNewScene)
+			small_button(mut v, "btn_create", "Create", .Primary, can_manage && valid, studio.Msg.ConfirmNewScene)
+		})
+	})
+	studio.divider_h(mut v, "new_scene_rule")
+}
+
 priv fn draw_tree_row(st: studio.State, ti: u64, look: Look, mut v: ui.View<studio.Msg>) {
 	let row = st.tree[ti]
 	if row.selection == studio.Selection.None {
 		let is_scene = !row.scene.is_empty()
-		let is_target = is_scene && st.listing.scenes.len() > 1u64 && studio.spawn_scene(st) is .Some(name) && name == row.scene
-		let label = fit_text(mut v, row.label, font_strong(), LEFT_DOCK_W - PAD_X * 2.0f32 - (if is_target { 90.0f32 } else { 0.0f32 }))
-		v.row_ix(ti, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: if is_scene { look.row } else { look.clip }, pad: ui.Insets.xy(PAD_X, 0.0), align: .Center, justify: .SpaceBetween }, |mut v| {
-			if is_scene { v.on_click(studio.Msg.SelectScene { name: row.scene.clone() }) }
-			v.text("name", label, if is_scene { look.strong } else { look.muted })
-			if is_target { badge(mut v, "target", "Spawns here", .Neutral) }
+		if !is_scene {
+			let label = fit_text(mut v, row.label, font_strong(), LEFT_DOCK_W - PAD_X * 2.0f32)
+			v.row_ix(ti, ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: look.clip, pad: ui.Insets.xy(PAD_X, 0.0), align: .Center }, |mut v| {
+				v.text("name", label, look.muted)
+			})
+			return ()
+		}
+		let is_collapsed = st.collapsed_scenes.contains(row.scene)
+		let is_target = st.listing.loaded.len() > 1u64 && studio.spawn_scene(st) is .Some(name) && name == row.scene
+		let entity_count = scene_entity_count(st.listing, row.scene)
+		let is_missing = !st.listing.available.contains(row.scene)
+		let menu_key = "${SCENE_MENU_PREFIX}${row.scene}"
+		let menu_open = st.open_select_key == menu_key
+		let can_manage = studio.can_manage_scenes(st)
+		let can_delete = can_manage && entity_count == 0u64 && !st.listing.entry.contains(row.scene)
+		let count_text = "${entity_count}"
+		let count_w = v.measure_text(count_text, font_mono())
+		let name_room = std.f32.max(36.0f32, LEFT_DOCK_W - 2.0f32 - 8.0f32 - 20.0f32 - 22.0f32 - count_w - 16.0f32 - (if is_missing { 56.0f32 } else { 0.0f32 }))
+		let label = fit_text(mut v, row.label, font_strong(), name_room)
+		v.col_ix(ti, ui.Box { w: .Fill, h: .Hug }, |mut v| {
+			v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, style: look.row, align: .Center }, |mut v| {
+				v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: if is_target { look.bar_on } else { ui.StyleId.none() } })
+				v.decorative()
+				v.row("inner", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 4.0, top: 0.0, right: 4.0, bottom: 0.0 }, gap: 4.0, align: .Center }, |mut v| {
+					v.row("toggle", ui.Box { w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 24.0 }, style: look.row, align: .Center, justify: .Center }, |mut v| {
+						v.on_click(studio.Msg.ToggleSceneCollapse { name: row.scene.clone() })
+						v.text("g", if is_collapsed { ">" } else { "v" }, look.mono_muted)
+					})
+					v.row("select", ui.Box { w: .Fill, h: .Fill, style: look.clip, gap: 4.0, align: .Center }, |mut v| {
+						v.on_click(studio.Msg.SelectScene { name: row.scene.clone() })
+						v.text("name", label, look.strong)
+						if is_missing { badge(mut v, "missing", "Missing", .Warn) }
+					})
+					v.text("cnt", count_text, look.mono_muted)
+					v.row("btn_menu", ui.Box { w: .Fixed { pt: 22.0 }, h: .Fixed { pt: 22.0 }, style: look.row, align: .Center, justify: .Center }, |mut v| {
+						v.on_click(studio.Msg.ToggleSelect { key: menu_key.clone() })
+						v.describe(if menu_open { ui.EXPANDED } else { 0u8 }, "")
+						v.text("dots", "...", look.muted)
+					})
+				})
+			})
+			if menu_open {
+				v.col("scene_menu", ui.Box { w: .Fill, h: .Hug, style: look.well, pad: ui.Insets { left: 20.0, top: 4.0, right: 8.0, bottom: 4.0 }, gap: 2.0 }, |mut v| {
+					ui.kit.button(mut v, "mi_spawn", "Spawn here", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, fill: true }, studio.THEME, studio.Msg.SelectScene { name: row.scene.clone() })
+					ui.kit.button(mut v, "mi_close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, fill: true, disabled: !can_manage }, studio.THEME, studio.Msg.CloseScene { name: row.scene.clone() })
+					ui.kit.button(mut v, "mi_delete", "Delete scene", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, fill: true, disabled: !can_delete }, studio.THEME, studio.Msg.DeleteScene { name: row.scene.clone() })
+				})
+				studio.divider_h(mut v, "scene_menu_rule")
+			}
 		})
 		return ()
 	}
+	if !row.scene.is_empty() && st.collapsed_scenes.contains(row.scene) { return () }
 	let is_sel = row.selection == st.selection
-	let level = row.depth.to_f32() + (if st.listing.scenes.is_empty() { 0.0f32 } else { 1.0f32 })
+	let level = row.depth.to_f32() + (if st.listing.loaded.is_empty() { 0.0f32 } else { 1.0f32 })
 	v.row_ix(ti, ui.Box { w: .Fill, h: .Fixed { pt: 24.0 }, style: if is_sel { look.row_on } else { look.row }, align: .Center }, |mut v| {
 		v.on_click(studio.Msg.SelectEntity { selection: row.selection.clone() })
 		v.rect("bar", ui.Box { w: .Fixed { pt: 2.0 }, h: .Fill, style: if is_sel { look.bar_on } else { ui.StyleId.none() } })
@@ -952,8 +1106,9 @@ priv const GIZMO_LABELS: [str; 4] = ["Select", "Move", "Rotate", "Scale"]
 priv fn draw_scene_tools(st: studio.State, mut v: ui.View<studio.Msg>) {
 	let mode = match st.gizmo.mode { .Select => 0u64, .Translate => 1u64, .Rotate => 2u64, .Scale => 3u64 }
 	ui.kit.segments(mut v, "tool_seg", GIZMO_LABELS, mode, 228.0, studio.THEME, |i| studio.Msg.SetGizmo { mode: GIZMO_MODES[i] })
+	let can_spawn = st.connected && !st.status.held && (!studio.has_scenes(st) || !st.listing.loaded.is_empty())
 	v.row("edit_tools", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center }, |mut v| {
-		small_button(mut v, "btn_spw", "Spawn", .Ghost, st.connected && !st.status.held, studio.Msg.Spawn)
+		small_button(mut v, "btn_spw", "Spawn", .Ghost, can_spawn, studio.Msg.Spawn)
 		small_button(mut v, "btn_del", "Delete", .Ghost, studio.can_edit(st) && !studio.is_pending(st, st.selection, ""), studio.Msg.DeleteSelected)
 		if studio.has_scenes(st) {
 			small_button(mut v, "btn_undo", "Undo", .Ghost, can_undo(st), studio.Msg.Undo)
@@ -1744,4 +1899,56 @@ test "a slider drag sends its last value to the plugin and one line to the conso
 	assert(st.pending_plugin_events == [("p", agent.StudioEvent.WidgetChanged { widget_id: "s", value_json: "5" })])
 	assert(st.pending_msgs.is_empty() && st.console_lines.is_empty() && st.dragging_slider_id.is_empty())
 	assert(st.contributions[0].widgets[0] is agent.StudioWidget.Slider { value: v, .. } && v == 5.0f32)
+}
+
+test "outliner scene controls show with zero loaded scenes, hide on scene-free hosts, and collapse hides children" {
+	let st = scene_state()
+	st.listing = scene_native.SceneListing { world_seq: 1u64, entry: ["yard"], available: ["dock", "yard"], loaded: [] }
+	st.tree = []
+	let empty_loaded = drawn(st)
+	assert(["Open", "New", "No entities"].all({ t => empty_loaded.contains(t) }))
+
+	st.open_select_key = OPEN_SCENE_KEY.clone()
+	let picker = drawn(st)
+	assert(["Open entry scenes", "dock", "yard", "+"].all({ t => picker.contains(t) }))
+
+	st.open_select_key = ""
+	st.new_scene_open = true
+	st.new_scene_text = "Bad Scene"
+	assert(drawn(st).contains("Use a-z, 0-9, and hyphens") && drawn(st).contains("Create"))
+	st.new_scene_text = "arena-2"
+	assert(!drawn(st).contains("Use a-z, 0-9, and hyphens"))
+	st.new_scene_open = false
+
+	// Loaded scenes show entity count, Missing badge when absent from available, section menu, and collapse hides child rows.
+	st.selection = .None
+	st.listing = scene_native.SceneListing {
+		world_seq: 1u64,
+		entry: ["yard"],
+		available: ["dock"],
+		loaded: [
+			scene_native.ListedScene { name: "dock", entities: [] },
+			scene_native.ListedScene { name: "yard", entities: [scene_native.ListedEntity { id: "pebble", entity: .None }] },
+		],
+	}
+	st.tree = studio.build_tree(st.listing, [], [])
+	let loaded_txt = drawn(st)
+	assert(["dock", "yard", "pebble", "Missing", "..."].all({ t => loaded_txt.contains(t) }))
+
+	let _ = st.collapsed_scenes.insert("yard")
+	let collapsed_txt = drawn(st)
+	assert(collapsed_txt.contains("yard") && !collapsed_txt.contains("pebble"))
+	let _ = st.collapsed_scenes.remove("yard")
+
+	st.open_select_key = "${SCENE_MENU_PREFIX}dock"
+	let menu_txt = drawn(st)
+	assert(["Spawn here", "Close", "Delete scene"].all({ t => menu_txt.contains(t) }))
+
+	// Scene-free host hides Open and New scene controls.
+	st.open_select_key = ""
+	st.status.world_seq = 0u64
+	st.listing = scene_native.SceneListing { world_seq: 0u64, entry: [], available: [], loaded: [] }
+	st.tree = []
+	let scene_free = drawn(st)
+	assert(!scene_free.contains("Open") && !scene_free.contains("New"))
 }

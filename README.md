@@ -157,7 +157,7 @@ blood build arena3d.main -o /tmp/arena3d
 /tmp/arena3d check
 ```
 
-2. Start the scene server on loopback port `7777` so multiple clients can edit scenes and run the game together:
+2. Start the scene server on loopback port `7777` so multiple clients can edit scenes and run the game together. Pass `--scenes <a,b>` to load a subset of scenes, or `--scenes ""` to start with no scenes loaded:
 
 ```sh
 /tmp/arena3d serve --port 7777

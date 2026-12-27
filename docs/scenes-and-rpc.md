@@ -29,7 +29,7 @@ Example from `games/arena3d/scenes/station/satellite-75121b53.json`:
 
 ### Validation rules
 
-`scene.load`, `scene.load_dir`, and `scene_native.check` validate all scenes atomically. On any error, the loader leaves the world and `scene.SceneSet` unchanged and returns every `scene.Problem`.
+`scene.load`, `scene.load_dir`, `scene.load_scenes`, and `scene_native.check` validate target scenes atomically. On any error, the loader leaves the world and `scene.SceneSet` unchanged and returns every `scene.Problem`.
 
 The loader rejects:
 
@@ -42,11 +42,13 @@ The loader rejects:
 - Fields with the wrong type, missing required fields, or unknown fields ignored by the table decoder.
 - `ecs.ChildOf` relation rows with more than one parent or any cycle in `ecs.ChildOf` parent links.
 
-Running `<game> check` invokes `scene_native.check`. It prints one `<path>: <cause>` line per problem and exits with status `1` if any problem exists, or `0` when all scenes load.
+Running `<game> check` invokes `scene_native.check`. It validates every scene directory on disk, verifies that every declared entry scene exists with a unique valid name, prints one `<path>: <cause>` line per problem, and exits with status `1` if any problem exists, or `0` when all scenes load.
 
 ## JSON-RPC wire format
 
 `scene_native.serve`, `modeler_native serve`, and `sprite_author_native serve` bind a non-blocking TCP JSON-RPC 2.0 listener on `127.0.0.1` by default. Pass `--host <ip>` to bind a different address. The value accepts IPv4 and IPv6 literals only. It rejects hostnames and `*`. Pass `--port <0-65535>` to pick a port. When `--port` is omitted, `scene_native.serve` binds an OS-assigned free port, `modeler_native serve` defaults to `7744`, and `sprite_author_native serve` defaults to `7745`. When startup succeeds, the server prints the actual bound address on stdout. IPv6 addresses use bracket formatting, such as `<title> listens on [::1]:<port>`. If initial scene loading fails, the server prints every problem and exits with status `1`.
+
+`scene_native.serve` also accepts `--scenes <a,b>` to override the initial loaded scenes without changing the game's declared `entry` scenes. Pass `--scenes ""` to start with no scenes loaded. When `--scenes` is omitted, `scene_native.serve` loads the declared `entry` scenes. Multiple `scene_native.serve` processes can run in parallel against the same scenes directory on disjoint scene sets, such as `arena3d serve --scenes deck` and `arena3d serve --scenes station`. Each server watches and rebuilds only its own loaded scenes.
 
 ### Request and response envelopes
 
@@ -61,7 +63,7 @@ Each request and response is a single newline-delimited JSON object.
 | `method` | `str` | required | RPC method name. |
 | `params_json` | `str` | `"{}"` | JSON-encoded parameter string for `method`. |
 | `auth_token` | `str` | `""` | Optional bearer token when `RpcServer.set_bearer_token` is configured. |
-| `world_seq` | `Option<u64>` | `null` | Optional expected world generation counter. If the server replaced the live world, `world.*`, `sim.*`, and live `studio.*` requests fail with `world_changed`. |
+| `world_seq` | `Option<u64>` | `null` | Optional expected world generation counter. If the server replaced the live world, `world.*`, `sim.*`, live `studio.*`, `scene.set_loaded`, and `play.start` requests fail with `world_changed`. |
 
 Example request line:
 
@@ -93,16 +95,58 @@ Example request line:
 
 | Method | Parameters (`params_json`) | Result (`result_json`) |
 | :--- | :--- | :--- |
-| `scene.list` | `{}` | `SceneListing` containing `world_seq` and each loaded scene with its entity IDs and live `ecs.Entity` handles (or `null` if despawned in the shown world). |
+| `scene.list` | `{}` | `SceneListing` containing `world_seq`, `entry`, `available`, and `loaded`. Each entry in `loaded` holds a scene name, entity IDs, and live `ecs.Entity` handles, or `null` if despawned in the shown world. |
+| `scene.set_loaded` | `{"scenes":["deck","station"]}` | Updated `SceneListing`. Replaces the loaded edit scenes atomically in sorted order. Honors optional `RpcRequest.world_seq`. |
+| `scene.create` | `{"scene":"<name>"}` | Updated `SceneListing`. Creates an empty scene directory under `scenes_dir` without loading it. |
+| `scene.delete` | `{"scene":"<name>"}` | Updated `SceneListing`. Deletes a closed, empty, non-entry real scene directory nonrecursively and invalidates client undo and redo entries for that scene. |
 | `scene.get` | `{"scene":"<name>","id":"<id>"}` | `SceneEntityRows` containing `scene`, `id`, and `rows` (list of `{table, json}` entries from the entity file). |
 | `scene.edit` | `{"changes":[...]}` | Array of `scene.Delta` records describing each modified row or created or deleted entity. |
 | `scene.undo` | `{}` | Array of `scene.Delta` records reverted for the calling connection's newest undo entry. |
 | `scene.redo` | `{}` | Array of `scene.Delta` records reapplied for the calling connection's newest redo entry. |
-| `scene.hold` | `{}` | Current `StudioStatus`. Suspends scene mutations and file watcher reloads until released. |
+| `scene.hold` | `{}` | Current `StudioStatus`. Blocks scene mutations, scene set changes, scene directory changes, `play.start`, and file watcher reloads until released. |
 | `scene.release` | `{}` | Current `StudioStatus`, including any reload `problems` and whether `held` remains `true`. |
-| `play.start` | `{"live":false}` | Current `StudioStatus`. Starts a Play app from the scene files at tick `0`. |
+| `play.start` | `{"live":false}` | Current `StudioStatus`. Starts a Play app from the currently loaded scene files at tick `0`. Honors optional `RpcRequest.world_seq`. |
 | `play.stop` | `{}` | Current `StudioStatus`. Shuts down and discards the Play app. |
 | `events.next` | `{"keys":["scenes"],"since":12,"instance":"<hex>"}` | `EventsNextResult` containing `instance`, `seq`, and `changed` keys. Omit `since` and `instance` on the initial request. |
+
+### `SceneListing` fields
+
+`scene.list`, `scene.set_loaded`, `scene.create`, and `scene.delete` return a `SceneListing` JSON object:
+
+```json
+{
+	"world_seq": 1,
+	"entry": ["deck", "station"],
+	"available": ["deck", "outpost", "station"],
+	"loaded": [
+		{
+			"name": "station",
+			"entities": [
+				{ "id": "core-a1f3086c", "entity": { "$index": 0, "$gen": 1 } }
+			]
+		}
+	]
+}
+```
+
+| Field | Type | Description |
+| :--- | :--- | :--- |
+| `world_seq` | `u64` | Current world generation counter for the live `entity` handles in `loaded`. |
+| `entry` | `Vec<str>` | Declared startup scene names for the game. |
+| `available` | `Vec<str>` | All valid visible scene directories on disk, including currently loaded scenes. |
+| `loaded` | `Vec<ListedScene>` | Currently loaded edit scenes in sorted order, each holding `name` and `entities` (`{"id": str, "entity": Entity \| null}`). |
+
+### Scene loading and directory management
+
+`scene.set_loaded` replaces the loaded edit scenes atomically in sorted order. Pass `{"scenes":[...]}` to switch scenes, load a scene additively, close a scene, open `entry`, or unload every scene with `{"scenes":[]}`. The server honors optional `RpcRequest.world_seq` and fails with `bad_params`, `held`, `playing`, `world_changed`, or `refused`. A refused load leaves the previous edit world and `status.problems` intact. Changing the loaded set increments `scenes_seq` and `world_seq`.
+
+`scene.create` validates a scene name with `scene.is_name` and creates an empty directory under `scenes_dir` without loading it. It updates `available` and increments `scenes_seq` without incrementing `world_seq`. It fails with `bad_params`, `held`, `playing`, `refused`, or `disk_failed`. Git does not track an empty directory until a client adds an entity file to it.
+
+`scene.delete` removes a scene directory nonrecursively only when the scene is closed, has no visible or hidden files, is not in `entry`, and is a real directory. It invalidates undo and redo entries touching that scene across every connected client, updates `available`, and increments `scenes_seq` without incrementing `world_seq`. It fails with `bad_params`, `held`, `playing`, `refused`, or `disk_failed`.
+
+### Multi-scene editing in Bloody Studio
+
+In Bloody Studio, the Scene workspace Outliner shows `Open` and `New` controls above the entity tree, including when zero scenes are loaded. `Open` lists closed scenes from `available` with Open and additive `+` actions, plus `Open entry scenes` when any entry scene is closed. Each loaded scene header folds locally without unloading entities, marks the active spawn target with a 2 pt accent bar, flags missing directories with a warning badge, and provides `Spawn here`, `Close`, and guarded `Delete scene` actions. Closing a scene clears selection with a notice while preserving unsent drafts for when the scene reopens. The Assets workspace `Scenes` category reads directly from `scene.list` with Open and Add actions.
 
 ### `scene.edit` change variants
 
@@ -187,13 +231,14 @@ Common error codes returned in `RpcResponse.error`:
 | `not_found` | A `world.*` or `studio.*` request targeted an entity or component row that does not exist in the shown world. |
 | `unknown_key` | An `events.next` key does not exist (`result_json` contains `{"key":"..."}`). |
 | `unknown_entity` | `scene.get` named a scene or entity ID that is not loaded. |
-| `refused` | A scene edit, undo, redo, or `play.start` failed validation or optimistic concurrency checks (`result_json` contains `scene.Refused`). |
+| `refused` | A `scene.edit`, `scene.undo`, `scene.redo`, `scene.set_loaded`, `scene.create`, `scene.delete`, or `play.start` request failed validation or optimistic concurrency checks (`result_json` contains `scene.Refused`). |
 | `disk_changed` | One or more target scene files changed on disk outside the server (`result_json` contains `DiskDetails` with `paths`, `reloaded`, and `problems`). |
-| `disk_failed` | A filesystem operation failed while writing or restoring scene files (`result_json` contains `DiskDetails` with `paths`, `kind`, `not_restored`, `reloaded`, and `problems`). |
-| `held` | Another client holds `scene.hold`. |
+| `disk_failed` | A filesystem operation failed while writing or restoring scene files, or while creating or deleting a scene directory (`result_json` contains `DiskDetails` with `paths`, `kind`, `not_restored`, `reloaded`, and `problems`). |
+| `held` | A client holds `scene.hold`. |
 | `not_held` | `scene.release` was called by a connection that does not hold a lock. |
 | `not_playing` | `play.stop` or a live-world mutation was sent while the game is stopped. |
-| `already_playing` | `play.start` was called while a Play app is already running. |
+| `playing` | `play.start`, `scene.set_loaded`, `scene.create`, or `scene.delete` was called while a Play app is running. |
+| `scene_not_loaded` | The top entry of `scene.undo` or `scene.redo` touches one or more closed scenes. Both stacks stay intact, and `result_json` contains `{"scenes":[...]}`. |
 | `nothing_to_undo` | The calling connection has no undo entries. |
 | `nothing_to_redo` | The calling connection has no redo entries. |
 | `world_changed` | `RpcRequest.world_seq` did not match the server's current `world_seq`. |
@@ -207,32 +252,36 @@ Common error codes returned in `RpcResponse.error`:
 
 - **Row-level `before` checks.** `SetRow` and `RemoveRow` require the client's last-seen row value in `before`. The server compares `before` against the current row in `SceneSet` by JSON value. Object key order, whitespace, string escapes, and equivalent decimal number spellings do not cause mismatches. If the row differs, the server returns `refused`.
 - **On-disk verification.** Before writing files, `scene.edit`, `scene.undo`, and `scene.redo` verify that affected files on disk still match `SceneSet`. If an external tool modified those files, the server returns `disk_changed` with `paths`, reloads the scene directory, and reports reload `problems` if any.
-- **Live-world generation guard.** `world_seq` increments whenever `play.start`, `play.stop`, or a disk reload while stopped replaces the world answering `world.*` requests. Clients targeting live `ecs.Entity` handles can set `world_seq` on `RpcRequest` (or call `RpcClient.send_for_world`) so requests against a replaced world fail with `world_changed`.
+- **Live-world generation guard.** `world_seq` increments whenever `play.start`, `play.stop`, `scene.set_loaded`, or a disk reload while stopped replaces the world answering `world.*` requests. Clients targeting live `ecs.Entity` handles, or guarding `scene.set_loaded` and `play.start` against concurrent scene changes, can set `world_seq` on `RpcRequest` (or call `RpcClient.send_for_world`) so stale requests fail with `world_changed`.
 
 ### Per-connection undo and redo
 
 Each TCP connection owns an independent `scene.History`. Closing the connection discards its undo and redo stacks.
 
+Before modifying files, `scene.undo` and `scene.redo` run a non-destructive preflight check against the currently loaded scenes. If the top entry touches any closed scene, the server fails with `scene_not_loaded`, returns `{"scenes":[...]}` in `result_json`, and preserves both stacks. Deleting a scene via `scene.delete`, or removing a closed scene directory on disk, removes entries touching that scene from every client's undo and redo stacks.
+
 `scene.undo` and `scene.redo` check conflicts at row granularity for `SetRow` and `RemoveRow` deltas, comparing only the affected rows rather than unrelated rows on the same entity. `Spawn` and `Delete` deltas compare the full entity file text. If another client modified a conflicting row or entity, the server fails with `refused` and drops that entry from the stack. A refused `scene.redo` also drops later redo entries that touch the same entity or reference an entity spawned by the refused entry.
 
-### File watcher debounce
+### File watcher debounce and isolation
 
-The server calls the `poll_changed` callback on every loop iteration. When external file changes occur outside the server (such as `git checkout`), the server waits until no further external changes arrive for 0.1 s, then compares and reloads the scene directory once.
+The server calls the `poll_changed` callback on every loop iteration. When external file changes occur outside the server (such as `git checkout`), the server waits until no further external changes arrive for 0.1 s, then compares and reloads only its loaded scenes once.
 
-Reloads preserve all client undo histories. If a reload fails, the previously loaded scenes remain active, `studio.status` lists the errors in `problems` until a reload succeeds, and valid entity files remain editable. A successful reload while the game is stopped increments `world_seq` and invalidates prior live entity handles.
+Each server ignores file edits inside scenes it has not loaded. Two servers running in parallel on disjoint scenes, such as `arena3d serve --scenes deck` and `arena3d serve --scenes station`, do not trigger reloads in each other. External scene directory additions and removals still update `available` and increment `scenes_seq` without incrementing `world_seq` when loaded scenes are unchanged.
+
+Reloads preserve all client undo histories for scenes that still exist. If a reload fails, including when a loaded scene directory disappears on disk, the last valid edit world stays active and `studio.status` lists the errors in `problems`. Valid entity files remain editable, while `play.start` fails with `refused`. The server recovers when a client excludes the missing scene via `scene.set_loaded` or restores the directory on disk. A successful reload while the game is stopped increments `world_seq` and invalidates prior live entity handles.
 
 ### Hold and release
 
 A client sends `scene.hold` before performing multi-file external operations such as `git merge`. While any client holds:
 
-- `scene.edit`, `scene.undo`, `scene.redo`, and `play.start` fail with `held` for every client.
+- `scene.edit`, `scene.undo`, `scene.redo`, `scene.set_loaded`, `scene.create`, `scene.delete`, and `play.start` fail with `held` for every client.
 - File watcher reloads pause.
 
-Multiple clients can hold at the same time. A client releases its hold by sending `scene.release` or closing its TCP connection. When the last hold ends, the server compares all scene files once and reloads them if any differ. `scene.release` returns `StudioStatus` containing any reload `problems`, with `held` still `true` if another client holds.
+Multiple clients can hold at the same time. A client releases its hold by sending `scene.release` or closing its TCP connection. When the last hold ends, the server compares its loaded scene files and directory catalog once and reloads if any differ. `scene.release` returns `StudioStatus` containing any reload `problems`, with `held` still `true` if another client holds.
 
 ### Play and Play live
 
-- **Play (`{"live":false}`).** `play.start` builds a separate Play app from the scene files at tick `0`. Simulation ticks never write back to scene files. While playing, `world.*`, `sim.*`, and `studio.*` requests target the Play app, while `scene.*` edits still modify the files and the edit app. `studio.status` sets `files_newer` to `true` when the files diverge from the Play app.
+- **Play (`{"live":false}`).** `play.start` builds a separate Play app from the currently loaded scene files at tick `0`. It honors optional `RpcRequest.world_seq` and fails with `playing` if a Play app is already running. Simulation ticks never write back to scene files. While playing, `world.*`, `sim.*`, and `studio.*` requests target the Play app, while `scene.*` edits still modify the files and the edit app. `studio.status` sets `files_newer` to `true` when the files diverge from the Play app.
 - **Play live (`{"live":true}`).** Behaves like Play, and also applies every accepted `scene.edit`, `scene.undo`, and `scene.redo` delta to the Play app by entity ID through `scene.apply_live`. For modified rows, `scene.apply_live` overwrites only the fields changed by the edit so other simulated fields keep their live values.
 - **Stop (`play.stop`).** Shuts down and discards the Play app, restores the edit app as the shown world, and increments `world_seq`.
 
@@ -286,6 +335,7 @@ The server generates `instance` as an 8-byte random lowercase hex string at star
 | `-p`, `--port <port>` | `BLOODY_RPC_PORT` | TCP port of the running server. |
 | `--addr <host:port>` | none | Combined host and port. |
 | `--token <secret>` | `BLOODY_RPC_TOKEN` | Bearer token for authenticated servers. |
+| `--world-seq <u64>` | none | Expected `RpcRequest.world_seq` counter. The server fails with `world_changed` if the shown world changed. |
 | `-o`, `--out <path>` | none | Save `viewport` or `plugin-preview` output as a PNG file. |
 | `--raw` | none | Print the full `RpcResponse` JSON envelope instead of unwrapped `result_json`. |
 | `--format-only` | none | Print the formatted JSON-RPC request line without connecting. |
@@ -305,7 +355,10 @@ Any JSON payload argument (`scene-edit`, `set`, `input`, `expect`, `plugin-event
 
 | Command | RPC method | Description |
 | :--- | :--- | :--- |
-| `scene-list` | `scene.list` | List loaded scenes, entity IDs, and live handles. |
+| `scene-list` | `scene.list` | List `world_seq`, `entry`, `available`, and `loaded` scenes with entity IDs and live handles. |
+| `scene-set-loaded [scene...]` | `scene.set_loaded` | Replace the loaded scenes with the listed names, or pass no names to unload all scenes. |
+| `scene-create <scene>` | `scene.create` | Create an empty scene directory under `scenes_dir` without loading it. |
+| `scene-delete <scene>` | `scene.delete` | Delete a closed, empty, non-entry scene directory. |
 | `scene-get <scene> <id>` | `scene.get` | Print the file rows of one scene entity. |
 | `scene-edit <json\|@path>` | `scene.edit` | Apply a `{"changes":[...]}` edit payload to scene files. |
 | `play-start [--live]` | `play.start` | Start the game from scene files. Pass `--live` to enable live patching. |
@@ -336,7 +389,7 @@ Run `inspect_cli --help` for the full list of world, simulation, transform, pick
 
 ### Host integration
 
-Games expose the `serve` command by calling `scene_native.serve` with a `scene_native.Game` implementation that exposes the world inside the game's app struct, a `poll_changed` callback for external file changes, and an `on_fixed_step` callback for per-fixed-tick kernels or service bridges. See `games/arena3d/main.blood`. Return `[]` from `poll_changed` to detect external file changes only on edit and hold release.
+Games expose the `serve` command by calling `scene_native.serve` with a `scene_native.Game` implementation that exposes the world inside the game's app struct, a list of declared `entry_scenes`, a `poll_changed` callback for external file changes, and an `on_fixed_step` callback for per-fixed-tick kernels or service bridges. See `games/arena3d/main.blood`. Return `[]` from `poll_changed` to detect external file changes only on edit and hold release.
 
 ## Studio multi-client behavior
 

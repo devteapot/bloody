@@ -69,6 +69,10 @@ priv enum studio.Done {
 	Delete { of: studio.Selection }
 	Remove { of: studio.Selection, table: str }
 	Pause { paused: bool }
+	SetLoaded { target: Option<str> }
+	CreateScene { name: str }
+	CloseThenDeleteScene { name: str }
+	DeleteScene { name: str }
 }
 
 priv enum studio.Purpose {
@@ -700,6 +704,8 @@ priv fn take_events(mut s: studio.Session, mut st: studio.State, resp: agent.Rpc
 		// above this can only happen in .Starting; .Running broke the wait socket already.
 		if !s.instance.is_empty() {
 			forget_world(mut st)
+			st.listing = scene_native.SceneListing { world_seq: 0u64, entry: [], available: [], loaded: [] }
+			sync_scene_assets(mut st)
 			merge_remote_media_catalog(mut st, assets.MediaCatalog {})
 		}
 		st.viewport_seq = 0u64
@@ -881,7 +887,11 @@ priv fn take_status(mut s: studio.Session, mut st: studio.State, resp: agent.Rpc
 	}
 	let is_other_world = status.world_seq != st.status.world_seq
 	st.status = status
-	if is_other_world { forget_world(mut st) }
+	if is_other_world {
+		let listing_current = st.listing.world_seq == st.status.world_seq && st.status.world_seq > 0u64
+		forget_world(mut st)
+		if listing_current { st.listing.world_seq = st.status.world_seq }
+	}
 	if st.status.frame_us > 0u64 { st.profiler_us.push(st.status.frame_us) }
 	let n = st.profiler_us.len()
 	if n > PROFILER_SAMPLES { st.profiler_us = st.profiler_us.slice(n - PROFILER_SAMPLES, n) }
@@ -993,6 +1003,41 @@ priv fn fail_part(mut st: studio.State, answer: Loaded) {
 	if (answer.part == .FileRows || answer.part == .WorldRows) && answer.of == st.selection { st.rows_load_error = answer.error.clone() }
 }
 
+priv fn apply_scene_listing(mut s: studio.Session, mut st: studio.State, listing: scene_native.SceneListing) -> bool {
+	let old = studio.handle_of(st, st.selection)
+	let had_loaded_scene = match st.selection {
+		.InScene { scene, .. } => is_scene_loaded(st.listing, scene)
+		_ => false
+	}
+	st.listing = listing.clone()
+	if !st.target_scene.is_empty() && !is_scene_loaded(st.listing, st.target_scene) {
+		st.target_scene = ""
+	}
+	if st.selection is .InScene { scene, id } {
+		if !is_scene_loaded(st.listing, scene) {
+			if had_loaded_scene {
+				note(mut st, "Closed scene ${scene}. Reopen it to continue editing.")
+			} else {
+				note(mut st, "${st.selection.label()} no longer exists.")
+			}
+			clear_selection(mut st)
+		} else if find_listed(st.listing, scene, id) is .None {
+			lose_selection(mut st)
+		}
+	}
+	if st.drag is .Some(drag) {
+		if drag.of is .InScene { scene, .. } && !is_scene_loaded(st.listing, scene) {
+			studio.cancel_drag(mut st)
+		}
+	}
+	if studio.handle_of(st, st.selection) != old {
+		st.world_rows = []
+		load_soon(mut s, .WorldRows, true)
+	}
+	sync_scene_assets(mut st)
+	true
+}
+
 priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -> bool {
 	if !answer.error.is_empty() {
 		fail_part(mut st, answer)
@@ -1004,18 +1049,7 @@ priv fn take_part(mut s: studio.Session, mut st: studio.State, answer: Loaded) -
 				st.schema = std.json.decode<ecs.WorldSchema>(answer.json)?
 				false
 			}
-			.Scenes => {
-				let old = studio.handle_of(st, st.selection)
-				st.listing = std.json.decode<scene_native.SceneListing>(answer.json)?
-				if st.selection is .InScene { scene, id } {
-					if find_listed(st.listing, scene, id) is .None { lose_selection(mut st) }
-				}
-				if studio.handle_of(st, st.selection) != old {
-					st.world_rows = []
-					load_soon(mut s, .WorldRows, true)
-				}
-				true
-			}
+			.Scenes => apply_scene_listing(mut s, mut st, std.json.decode<scene_native.SceneListing>(answer.json)?)
 			.Entities => {
 				st.entities = std.json.decode<agent.EntitiesResult>(answer.json)?.entities
 				if st.selection is .Live { entity } {
@@ -1221,7 +1255,12 @@ priv fn failure(done: Done, resp: agent.RpcResponse) -> Option<str> {
 		"held" => "Another program is modifying the scene files."
 		"world_changed" => "The world of the game was replaced."
 		"not_playing" => "The game is stopped."
-		"already_playing" => "The game is already playing."
+		"playing" => "The game is playing. Stop it first."
+		"scene_not_loaded" => {
+			let details = try { std.json.decode<scene_native.ScenesNotLoadedDetails>(resp.result_json)? } catch { std.json.Bad { .. } => scene_native.ScenesNotLoadedDetails { scenes: [] } }
+			let names = if details.scenes.is_empty() { "required scenes" } else { std.text.join(details.scenes, ", ") }
+			"Open closed scene(s) ${names} before undoing/redoing."
+		}
 		"nothing_to_undo" | "nothing_to_redo" => "This connection has no such edit."
 		_ => tx_reason(resp.error)
 	})
@@ -1237,12 +1276,19 @@ priv fn delta_after(deltas: Vec<scene.Delta>, of: studio.Selection, table: str) 
 	.None
 }
 
+priv fn decode_listing(json: str) -> Option<scene_native.SceneListing> {
+	try { .Some(std.json.decode<scene_native.SceneListing>(json)?) } catch { std.json.Bad { .. } => .None }
+}
+
 priv fn finish_act(mut s: studio.Session, mut st: studio.State, what: str, done: Done, resp: agent.RpcResponse) needs { std.sys.Net } {
 	if failure(done, resp) is .Some(reason) {
 		note_error(mut st, "${what} failed. ${reason}")
 		match done {
 			.Drag { id, .. } => if st.drag is .Some(drag) && drag.id == id { studio.cancel_drag(mut st) }
-			_ => if !resp.ok && resp.error == "world_changed" { studio.cancel_drag(mut st) }
+			_ => if !resp.ok && resp.error == "world_changed" {
+				studio.cancel_drag(mut st)
+				if studio.has_scenes(st) { load_soon(mut s, .Scenes, true) }
+			}
 		}
 		return ()
 	}
@@ -1290,6 +1336,40 @@ priv fn finish_act(mut s: studio.Session, mut st: studio.State, what: str, done:
 			if st.selection == of { pick_table(mut st) }
 		}
 		.Pause { paused } => send_plugin_event(mut s, "*", agent.StudioEvent.PlayStateChanged { paused: paused, tick: st.status.tick })
+		.SetLoaded { target } => {
+			if decode_listing(resp.result_json) is .Some(listing) {
+				let _ = apply_scene_listing(mut s, mut st, listing)
+				if target is .Some(name) && is_scene_loaded(st.listing, name) { st.target_scene = name.clone() }
+				st.tree = studio.build_tree(st.listing, st.entities, st.links)
+			}
+		}
+		.CreateScene { name } => {
+			st.new_scene_open = false
+			st.new_scene_text = ""
+			if decode_listing(resp.result_json) is .Some(listing) {
+				let seq = listing.world_seq
+				let next = [listed.name.clone() for listed in listing.loaded]
+				if !next.contains(name) { next.push(name.clone()) }
+				let _ = apply_scene_listing(mut s, mut st, listing)
+				st.tree = studio.build_tree(st.listing, st.entities, st.links)
+				act_with_world(mut s, mut st, "Open scene ${name}", "scene.set_loaded", std.json.encode(scene_native.SetLoadedParams { scenes: next }), .Some(seq), Done.SetLoaded { target: .Some(name.clone()) })
+			}
+		}
+		.CloseThenDeleteScene { name } => {
+			if decode_listing(resp.result_json) is .Some(listing) {
+				let _ = apply_scene_listing(mut s, mut st, listing)
+				st.tree = studio.build_tree(st.listing, st.entities, st.links)
+			}
+			act(mut s, mut st, "Delete scene ${name}", "scene.delete", std.json.encode(scene_native.SceneNameParams { scene: name.clone() }), Done.DeleteScene { name: name.clone() })
+		}
+		.DeleteScene { name } => {
+			let _ = st.collapsed_scenes.remove(name)
+			st.drafts = [d.clone() for d in st.drafts if !(d.of is .InScene { scene, .. } && scene == name)]
+			if decode_listing(resp.result_json) is .Some(listing) {
+				let _ = apply_scene_listing(mut s, mut st, listing)
+				st.tree = studio.build_tree(st.listing, st.entities, st.links)
+			}
+		}
 	}
 }
 
@@ -1321,9 +1401,10 @@ pub fn studio.Session.handle(mut s: studio.Session, mut st: studio.State, move m
 	}
 	let has_scenes = studio.has_scenes(st)
 	let is_running = st.status.playing || !has_scenes
+	let scene_seq: Option<u64> = if has_scenes { .Some(st.listing.world_seq) } else { .None }
 	match move msg {
-		.Play => if !is_running { act(mut s, mut st, "Play", "play.start", "{\"live\":false}", .Nothing) }
-		.PlayLive => if !is_running { act(mut s, mut st, "Play live", "play.start", "{\"live\":true}", .Nothing) }
+		.Play => if !is_running { act_with_world(mut s, mut st, "Play", "play.start", "{\"live\":false}", scene_seq, .Nothing) }
+		.PlayLive => if !is_running { act_with_world(mut s, mut st, "Play live", "play.start", "{\"live\":true}", scene_seq, .Nothing) }
 		.Stop => if has_scenes && is_running { act(mut s, mut st, "Stop", "play.stop", "{}", .Nothing) }
 		.TogglePause => if is_running {
 			let paused = !st.status.paused
@@ -1362,6 +1443,66 @@ pub fn studio.Session.handle(mut s: studio.Session, mut st: studio.State, move m
 		.SelectScene { name } => {
 			st.notices = []
 			st.target_scene = name
+		}
+		.ToggleSceneCollapse { name } => {
+			if st.collapsed_scenes.contains(name) {
+				let _ = st.collapsed_scenes.remove(name)
+			} else {
+				let _ = st.collapsed_scenes.insert(name)
+			}
+		}
+		.OpenScene { name, additive } => {
+			if !has_scenes { return () }
+			if st.active_workspace != studio.WS_SCENE {
+				stop_media(mut st.assets_ws)
+				st.active_workspace = studio.WS_SCENE
+				st.active_plugin_ws = ""
+			}
+			let next: Vec<str> = if additive {
+				let out = [listed.name.clone() for listed in st.listing.loaded]
+				if !out.contains(name) { out.push(name.clone()) }
+				out
+			} else {
+				[name.clone()]
+			}
+			let target: Option<str> = if !additive { .Some(name.clone()) } else { .None }
+			let what = if additive { "Add scene ${name}" } else { "Open scene ${name}" }
+			act_with_world(mut s, mut st, what, "scene.set_loaded", std.json.encode(scene_native.SetLoadedParams { scenes: next }), scene_seq, Done.SetLoaded { target: target })
+		}
+		.OpenEntryScenes => {
+			if !has_scenes { return () }
+			act_with_world(mut s, mut st, "Open entry scenes", "scene.set_loaded", std.json.encode(scene_native.SetLoadedParams { scenes: st.listing.entry.clone() }), scene_seq, Done.SetLoaded { target: .None })
+		}
+		.CloseScene { name } => {
+			if !has_scenes { return () }
+			let next = [listed.name.clone() for listed in st.listing.loaded if listed.name != name]
+			act_with_world(mut s, mut st, "Close scene ${name}", "scene.set_loaded", std.json.encode(scene_native.SetLoadedParams { scenes: next }), scene_seq, Done.SetLoaded { target: .None })
+		}
+		.ToggleNewScene => {
+			if st.new_scene_open {
+				st.new_scene_open = false
+				st.new_scene_text = ""
+			} else if studio.can_manage_scenes(st) {
+				st.new_scene_open = true
+				st.new_scene_text = ""
+			}
+		}
+		.EditNewScene { text } => st.new_scene_text = text
+		.ConfirmNewScene => {
+			if !has_scenes { return () }
+			if s.asked.any({ a => a.purpose is .Act { done: .CreateScene { .. }, .. } }) { return () }
+			let name = st.new_scene_text.trim()
+			if !scene.is_name(name) { return () }
+			act(mut s, mut st, "Create scene ${name}", "scene.create", std.json.encode(scene_native.SceneNameParams { scene: name.clone() }), Done.CreateScene { name: name.clone() })
+		}
+		.DeleteScene { name } => {
+			if !has_scenes { return () }
+			if is_scene_loaded(st.listing, name) {
+				let next = [listed.name.clone() for listed in st.listing.loaded if listed.name != name]
+				act_with_world(mut s, mut st, "Close scene ${name}", "scene.set_loaded", std.json.encode(scene_native.SetLoadedParams { scenes: next }), scene_seq, Done.CloseThenDeleteScene { name: name.clone() })
+			} else {
+				act(mut s, mut st, "Delete scene ${name}", "scene.delete", std.json.encode(scene_native.SceneNameParams { scene: name.clone() }), Done.DeleteScene { name: name.clone() })
+			}
 		}
 		.SelectComponent { table } => st.selected_table = table
 		.ToggleSelect { key } => st.open_select_key = if st.open_select_key == key { "" } else { key }
