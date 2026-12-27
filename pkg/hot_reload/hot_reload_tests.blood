@@ -27,32 +27,84 @@ priv fn make_reload_world() -> hot_reload.ReloadWorld {
 	}
 }
 
-test "apply_reload chooses direct fast-path on matching ABI and JSON migration on schema change" {
-	let w_src = make_reload_world()
-	let e1 = ecs.Reflect.spawn_entity(mut w_src)
-	let e2 = ecs.Reflect.spawn_entity(mut w_src)
-	w_src.units.insert(e1, hot_reload.ReloadUnit { x: 10.0f32, y: 20.0f32, team: 1u32 }, 1u64)
-	w_src.units.insert(e2, hot_reload.ReloadUnit { x: -5.0f32, y: 8.5f32, team: 2u32 }, 1u64)
-	let snap = hot_reload.snapshot_encode(w_src)
+@derive(Copy, bloody_core.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+priv struct ReloadUnitV2 {
+	pub x: f32
+	pub y: f32
+	pub team: u32
+	pub armor: u32 = 10u32
+}
 
-	let abi_v1 = hot_reload.schema_abi_hash(w_src)
-	let abi_v2 = abi_v1 ^ 0x55AA_1234u64
+@derive(ecs.World, hot_reload.Layout)
+priv struct ReloadWorldV2 {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub units: ReloadUnitV2.Columns
+}
+
+@derive(Copy, bloody_core.CanonicalEq, std.Show, std.Json, bind.Pack, ecs.Columns)
+priv struct ReloadUnitV3 {
+	pub x: f32
+	pub y: f32
+	pub team: u32
+	pub armor: u32 = 10u32
+	pub speed: f32 = 1.5f32
+}
+
+@derive(ecs.World, hot_reload.Layout)
+priv struct ReloadWorldV3 {
+	@ecs.World(kind: "entities")
+	pub entities: ecs.Entities
+	pub units: ReloadUnitV3.Columns
+}
+
+test "apply_reload chooses direct fast-path, validates new_abi_hash, and chains consecutive migrations" {
+	let w_v1 = make_reload_world()
+	let e1 = ecs.Reflect.spawn_entity(mut w_v1)
+	let e2 = ecs.Reflect.spawn_entity(mut w_v1)
+	w_v1.units.insert(e1, hot_reload.ReloadUnit { x: 10.0f32, y: 20.0f32, team: 1u32 }, 1u64)
+	w_v1.units.insert(e2, hot_reload.ReloadUnit { x: -5.0f32, y: 8.5f32, team: 2u32 }, 1u64)
+	let snap_v1 = hot_reload.snapshot_encode(w_v1)
+	let abi_v1 = hot_reload.schema_abi_hash(w_v1)
+
 	let sess = hot_reload.ReloadSession.new(abi_v1)
-
 	let w_live = make_reload_world()
-	let out1 = hot_reload.apply_reload(mut sess, mut w_live, abi_v1, snap, false)
+	let out1 = hot_reload.apply_reload(mut sess, mut w_live, abi_v1, snap_v1, false)
 	assert(out1 == hot_reload.ReloadOutcome.Direct)
 	assert(sess.generation == 1u32 && sess.reloads_direct == 1u32 && sess.reloads_migrated == 0u32)
 
-	let out2 = hot_reload.apply_reload(mut sess, mut w_live, abi_v2, snap, false)
-	assert(out2 == hot_reload.ReloadOutcome.Migrated)
-	assert(sess.current_abi_hash == abi_v2)
-	assert(sess.generation == 2u32 && sess.reloads_migrated == 1u32)
-	assert(w_live == w_src)
+	// A mismatched new_abi_hash must fail without mutating w_v2 or sess.current_abi_hash.
+	let w_v2 = ReloadWorldV2 { entities: ecs.Entities.new(), units: ReloadUnitV2.Columns.new() }
+	let abi_v2 = hot_reload.schema_abi_hash(w_v2)
+	assert(abi_v2 != abi_v1)
+	let bad_hash_out = hot_reload.apply_reload(mut sess, mut w_v2, abi_v2 ^ 1u64, snap_v1, false)
+	assert(bad_hash_out == hot_reload.ReloadOutcome.Failed)
+	assert(sess.current_abi_hash == abi_v1 && sess.generation == 1u32 && sess.reloads_failed == 1u32)
+	assert(w_v2.units.len() == 0u64)
 
-	let out3 = hot_reload.apply_reload(mut sess, mut w_live, abi_v2 + 1u64, "{not valid json", false)
-	assert(out3 == hot_reload.ReloadOutcome.Failed)
-	assert(sess.reloads_failed == 1u32 && sess.current_abi_hash == abi_v2)
+	// Migration 1: V1 -> V2 with matching destination hash.
+	let out2 = hot_reload.apply_reload(mut sess, mut w_v2, abi_v2, snap_v1, false)
+	assert(out2 == hot_reload.ReloadOutcome.Migrated)
+	assert(sess.current_abi_hash == abi_v2 && sess.generation == 2u32 && sess.reloads_migrated == 1u32)
+	let .Some(u1_v2) = w_v2.units.get(e1) else { assert(false); return () }
+	let .Some(u2_v2) = w_v2.units.get(e2) else { assert(false); return () }
+	assert(u1_v2.x == 10.0f32 && u1_v2.y == 20.0f32 && u1_v2.team == 1u32 && u1_v2.armor == 10u32)
+	assert(u2_v2.x == -5.0f32 && u2_v2.y == 8.5f32 && u2_v2.team == 2u32 && u2_v2.armor == 10u32)
+
+	// Migration 2: V2 -> V3 succeeds consecutively because sess.current_abi_hash matches snap_v2.
+	let snap_v2 = hot_reload.snapshot_encode(w_v2)
+	let w_v3 = ReloadWorldV3 { entities: ecs.Entities.new(), units: ReloadUnitV3.Columns.new() }
+	let abi_v3 = hot_reload.schema_abi_hash(w_v3)
+	assert(abi_v3 != abi_v2)
+	let out3 = hot_reload.apply_reload(mut sess, mut w_v3, abi_v3, snap_v2, false)
+	assert(out3 == hot_reload.ReloadOutcome.Migrated)
+	assert(sess.current_abi_hash == abi_v3 && sess.generation == 3u32 && sess.reloads_migrated == 2u32)
+	let .Some(u1_v3) = w_v3.units.get(e1) else { assert(false); return () }
+	assert(u1_v3.x == 10.0f32 && u1_v3.team == 1u32 && u1_v3.armor == 10u32 && u1_v3.speed == 1.5f32)
+
+	let out4 = hot_reload.apply_reload(mut sess, mut w_v3, abi_v3 + 1u64, "{not valid json", false)
+	assert(out4 == hot_reload.ReloadOutcome.Failed)
+	assert(sess.reloads_failed == 2u32 && sess.current_abi_hash == abi_v3)
 }
 
 test "FileWatcher.Null and FileWatcher.Mock drive DataAssetStore hot invalidation" {
@@ -1684,4 +1736,99 @@ test "apply_reload handles multibyte UTF-8 edge labels without trapping during d
 	assert(sess.current_abi_hash == h_new && sess.reloads_migrated == 1u32)
 	let .Some(u) = w_new.units.get(e1) else { assert(false); return () }
 	assert(u.x == 2.0f32 && u.y == 3.0f32 && u.team == 4u32)
+}
+
+@derive(Copy, bloody_core.CanonicalEq, std.Show, std.Json)
+pub struct hot_reload.DeepWrapLeafV1 {
+	pub id: u32
+	pub team: u32
+}
+
+@derive(Copy, bloody_core.CanonicalEq, std.Show, std.Json)
+pub struct hot_reload.DeepWrapLeafV2 {
+	pub id: u32
+}
+
+pub struct hot_reload.DeepWrapBoxV1 {
+	pub v: Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<hot_reload.DeepWrapLeafV1>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+}
+
+pub struct hot_reload.DeepWrapBoxV2 {
+	pub v: Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<Vec<hot_reload.DeepWrapLeafV2>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>
+}
+
+priv fn consume_deep_wrap_v1(move d: Option<hot_reload.DeepWrapBoxV1>) {
+	match move d {
+		.None => (),
+		other => consume_deep_wrap_v1(move other),
+	}
+}
+
+priv fn consume_deep_wrap_v2(move d: Option<hot_reload.DeepWrapBoxV2>) {
+	match move d {
+		.None => (),
+		other => consume_deep_wrap_v2(move other),
+	}
+}
+
+@derive(hot_reload.Layout)
+pub struct hot_reload.DeepWrapWorldV1 {
+	pub roots: Option<hot_reload.DeepWrapBoxV1>
+}
+
+@derive(hot_reload.Layout)
+pub struct hot_reload.DeepWrapWorldV2 {
+	pub roots: Option<hot_reload.DeepWrapBoxV2>
+}
+
+test "derive_layout and drop check preserve full type keys across 62 consecutive Vec wrappers" {
+	let w_old = hot_reload.DeepWrapWorldV1 { roots: .None }
+	let w_new = hot_reload.DeepWrapWorldV2 { roots: .None }
+	let sigs_old = hot_reload.Layout.table_type_sigs(w_old)
+	let sigs_new = hot_reload.Layout.table_type_sigs(w_new)
+	let hot_reload.DeepWrapWorldV1 { roots: r_old } = move w_old
+	let hot_reload.DeepWrapWorldV2 { roots: r_new } = move w_new
+	consume_deep_wrap_v1(move r_old)
+	consume_deep_wrap_v2(move r_new)
+
+	// 1 Option + 1 wrapper struct + 62 distinct Vec nodes + 1 leaf struct = 65 distinct nodes
+	assert(sigs_old.len() == 1u64 && sigs_new.len() == 1u64)
+	assert(sigs_old[0].type_nodes.len() == 65u64 && sigs_new[0].type_nodes.len() == 65u64)
+
+	let layout_old = hot_reload.WorldLayout {
+		name: "DeepWrapWorld",
+		tables: [
+			hot_reload.TableLayout {
+				name: sigs_old[0].name.clone(),
+				storage: "sparse",
+				policy: "none",
+				relation: "",
+				type_sig: sigs_old[0].type_sig.clone(),
+				root_type: sigs_old[0].root_type.clone(),
+				type_nodes: sigs_old[0].type_nodes.clone(),
+			},
+		],
+	}
+	let layout_new = hot_reload.WorldLayout {
+		name: "DeepWrapWorld",
+		tables: [
+			hot_reload.TableLayout {
+				name: sigs_new[0].name.clone(),
+				storage: "sparse",
+				policy: "none",
+				relation: "",
+				type_sig: sigs_new[0].type_sig.clone(),
+				root_type: sigs_new[0].root_type.clone(),
+				type_nodes: sigs_new[0].type_nodes.clone(),
+			},
+		],
+	}
+	assert(hot_reload.hash_world_layout(layout_old) != hot_reload.hash_world_layout(layout_new))
+
+	let .Some(dropped) = hot_reload.diff_world_layouts(layout_old, layout_new) else {
+		assert(false)
+		return ()
+	}
+	let expected = "roots?.v[][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][][].team"
+	assert(dropped == [expected])
 }
