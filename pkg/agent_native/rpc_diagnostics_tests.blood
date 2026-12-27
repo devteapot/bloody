@@ -13,7 +13,9 @@ priv struct DiagWorld {
 }
 
 @derive(Copy)
-priv struct DiagPlugin {}
+priv struct DiagPlugin {
+	pub events_received: u64 = 0u64
+}
 
 impl plugin.Plugin for DiagPlugin {
 	fn meta(_p: DiagPlugin) -> plugin.PluginMeta {
@@ -34,7 +36,10 @@ impl plugin.Plugin for DiagPlugin {
 	fn post_update(mut _p: DiagPlugin, mut _ctx: plugin.PluginCtx) {}
 	fn extract(_p: DiagPlugin, mut _rw: render.RenderWorld) {}
 	fn studio_view(_p: DiagPlugin, _q: agent.StudioQuery) -> Option<agent.StudioContribution> { .None }
-	fn on_studio_event(mut _p: DiagPlugin, _ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool { false }
+	fn on_studio_event(mut p: DiagPlugin, _ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool {
+		p.events_received += 1u64
+		true
+	}
 	fn shutdown(mut _p: DiagPlugin, mut _ctx: plugin.PluginCtx) {}
 }
 
@@ -180,5 +185,65 @@ test "parameterless studio TCP RPC methods reject malformed JSON and unknown fie
 			let det = std.json.decode<agent.JsonBadDetails>(r.result_json)?
 			assert(!det.expected.is_empty())
 		}
+	}
+}
+
+test "poll_app_with rejects unknown fields in StudioEvent without dispatch and guards u64.MAX stepping" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "DiagGuard")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = DiagWorld { entities: ecs.Entities.new(), counters: ecs.Dense.new<DiagCounter>() }
+		let e0 = w.entities.spawn()
+		w.counters.insert(e0, DiagCounter { count: 0i32, edge_hits: 0i32 }, 0u64)
+		let app = DiagApp { world: w, diag: DiagPlugin {} }
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+		lp.clock.tick = std.u64.MAX - 1u64
+		lp.ctx.tick = std.u64.MAX - 1u64
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let reqs: Vec<str> = [
+			// 1. Unknown field inside StudioEvent.Command returns bad_plugin_event_params with byte offset and never dispatches.
+			std.json.encode(agent.RpcRequest {
+				id: 1u64,
+				method: "studio.plugin_event",
+				params_json: "{\"plugin_id\":\"diag.counter\",\"event\":{\"Command\":{\"command_id\":\"go\",\"params_json\":\"{}\",\"extra\":1}}}",
+			}),
+			// 2. Queue 1-tick press at u64.MAX (frame.tick == 0 schedules current_tick + 1 == u64.MAX).
+			std.json.encode(agent.RpcRequest {
+				id: 2u64,
+				method: "sim.input",
+				params_json: "{\"frame\":{\"axis_y\":1.0,\"pointer_pressed\":1},\"hold_ticks\":1}",
+			}),
+			// 3. Step 1 tick delivers the press at u64.MAX.
+			std.json.encode(agent.RpcRequest { id: 3u64, method: "sim.step", params_json: "{\"ticks\":1}" }),
+			// 4. Attempting another step at u64.MAX is rejected with bad_params and does not replay u64.MAX.
+			std.json.encode(agent.RpcRequest { id: 4u64, method: "sim.step", params_json: "{\"ticks\":1}" }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 4u64 && pend == 0u64 { break }
+		}
+		assert(srv.requests_served == 4u64)
+
+		let rx = std.bytes.Bytes.with_capacity(2048u64)
+		let r1 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r3 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r4 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+
+		assert(!r1.ok && r1.error == "bad_plugin_event_params")
+		let det1 = std.json.decode<agent.JsonBadDetails>(r1.result_json)?
+		assert(det1.at > 0u64 && !det1.expected.is_empty())
+		assert(app.diag.events_received == 0u64)
+
+		assert(r2.ok && r2.result_json == "{\"queued_tick\":${std.u64.MAX},\"hold_ticks\":1}")
+		assert(r3.ok && std.json.decode<agent.StepResult>(r3.result_json)? == agent.StepResult { ticks_run: 1u64, matched: true })
+		assert(!r4.ok && r4.error == "bad_params")
+		assert(lp.clock.tick == std.u64.MAX && lp.ctx.tick == std.u64.MAX)
+		assert(app.world.counters.get_cloned(e0) == .Some(DiagCounter { count: 2i32, edge_hits: 1i32 }))
 	}
 }
