@@ -832,6 +832,7 @@ pub struct plugin.AppLoop {
 	pub media_catalog: assets.MediaCatalog
 	pub initialized: bool
 	priv input_queue: input.InputQueue
+	priv pending_input: Option<input.InputFrame>
 }
 
 pub fn plugin.AppLoop.new(fixed_hz: u32) -> plugin.AppLoop {
@@ -844,7 +845,21 @@ pub fn plugin.AppLoop.new(fixed_hz: u32) -> plugin.AppLoop {
 		media_catalog: assets.MediaCatalog.new(),
 		initialized: false,
 		input_queue: input.InputQueue.new(),
+		pending_input: .None,
 	}
+}
+
+/// Sets the pause flag and clears pending accumulated fixed-tick input when pausing.
+pub fn plugin.AppLoop.set_paused(mut lp: plugin.AppLoop, paused: bool) {
+	lp.ctx.paused = paused
+	if paused {
+		lp.pending_input = .None
+	}
+}
+
+/// Discards transient hardware input edges accumulated across zero-step frames.
+pub fn plugin.AppLoop.clear_pending_input(mut lp: plugin.AppLoop) {
+	lp.pending_input = .None
 }
 
 /// Schedules an `InputFrame` for `hold_ticks` fixed ticks starting on `frame.tick` (or `clock.tick + 1` when `frame.tick == 0`).
@@ -882,6 +897,7 @@ pub fn plugin.AppLoop.startup<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut a
 		for i in 0u64..init_media.len() {
 			lp.media_catalog.upsert(init_media[i].clone())
 		}
+		lp.pending_input = .None
 		lp.initialized = true
 	}
 	report
@@ -900,6 +916,9 @@ pub fn plugin.AppLoop.step_fixed_n_with<A: plugin.AppRunner>(
 	}
 	let remaining = std.u64.MAX - lp.clock.tick
 	let actual_steps = if steps < remaining { steps } else { remaining }
+	if actual_steps > 0u64 {
+		lp.pending_input = .None
+	}
 	for _ in 0u64..actual_steps {
 		lp.clock.tick += 1u64
 		let step_tick = lp.clock.tick
@@ -957,32 +976,56 @@ pub fn plugin.AppLoop.step_frame_with<A: plugin.AppRunner>(
 	}
 
 	let fixed_steps: u32 = 0u32
-	if !lp.ctx.paused {
+	if lp.ctx.paused {
+		lp.pending_input = .None
+	} else {
 		let prev_tick = lp.clock.tick
 		let remaining = std.u64.MAX - prev_tick
 		let max_steps = if remaining < 8u64 { remaining } else { 8u64 }
 		let steps = lp.clock.advance(safe_dt.to_f64(), max_steps)
 		fixed_steps = steps.to_u32()
-		for s in 0u64..steps {
-			let step_tick = prev_tick + (s + 1u64)
-			let step_dt = lp.ctx.fixed_dt
-			lp.ctx.tick = step_tick
-			lp.ctx.elapsed_s += step_dt.to_f64()
-			match lp.input_queue.resolve_for_tick(step_tick) {
-				.Some(f) => {
-					lp.ctx.hid = f.hid_keys
-					lp.ctx.input = move f
+		if steps == 0u64 {
+			if max_steps == 0u64 {
+				lp.pending_input = .None
+			} else {
+				let acc = match std.mem.take(mut lp.pending_input) {
+					.Some(prev) => {
+						prev.accumulate_edges(frame_input)
+						prev
+					}
+					.None => frame_input.clone(),
 				}
-				.None => {
-					let hw = if s == 0u64 { frame_input.clone() } else { frame_input.without_edges() }
-					hw.tick = step_tick
-					lp.ctx.input = move hw
-					lp.ctx.hid = hid
-				}
+				lp.pending_input = .Some(move acc)
 			}
-			plugin.AppRunner.step_fixed_all(mut app, mut lp.ctx)
-			on_fixed_step(mut app, step_tick, step_dt)
-			lp.ctx.swap_messages()
+		} else {
+			let first_hw = match std.mem.take(mut lp.pending_input) {
+				.Some(prev) => {
+					prev.accumulate_edges(frame_input)
+					prev
+				}
+				.None => frame_input.clone(),
+			}
+			for s in 0u64..steps {
+				let step_tick = prev_tick + (s + 1u64)
+				let step_dt = lp.ctx.fixed_dt
+				lp.ctx.tick = step_tick
+				lp.ctx.elapsed_s += step_dt.to_f64()
+				match lp.input_queue.resolve_for_tick(step_tick) {
+					.Some(f) => {
+						lp.ctx.hid = f.hid_keys
+						lp.ctx.input = move f
+					}
+					.None => {
+						let hw = if s == 0u64 { first_hw.clone() } else { frame_input.without_edges() }
+						hw.tick = step_tick
+						lp.ctx.input = move hw
+						lp.ctx.hid = hid
+					}
+				}
+				plugin.AppRunner.step_fixed_all(mut app, mut lp.ctx)
+				on_fixed_step(mut app, step_tick, step_dt)
+				lp.ctx.swap_messages()
+			}
 		}
 		lp.ctx.tick = lp.clock.tick
 	}
@@ -1036,6 +1079,7 @@ pub fn plugin.AppLoop.shutdown<A: plugin.AppRunner>(mut lp: plugin.AppLoop, mut 
 	lp.ctx.messages.clear()
 	lp.ctx.next_messages.clear()
 	lp.input_queue.clear()
+	lp.pending_input = .None
 	lp.ctx.world.invalidate()
 	lp.initialized = false
 }

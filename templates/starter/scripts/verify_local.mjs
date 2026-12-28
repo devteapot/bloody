@@ -50,15 +50,26 @@ function parseArgs(argv) {
   return { bloodyRoot, rev, buildNative, keepTemp };
 }
 
-function resolveHeadCommit(repoRoot) {
-  const res = spawnSync("git", ["rev-parse", "HEAD"], {
+function resolveCommit(repoRoot, ref = "HEAD") {
+  const res = spawnSync("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
     cwd: repoRoot,
     encoding: "utf8",
   });
   if (res.status !== 0) {
-    throw new Error(`git rev-parse HEAD failed in ${repoRoot}: ${(res.stderr || res.stdout || "").trim()}`);
+    throw new Error(`git rev-parse ${ref} failed in ${repoRoot}: ${(res.stderr || res.stdout || "").trim()}`);
   }
   return res.stdout.trim();
+}
+
+function isRepoDirty(repoRoot) {
+  const res = spawnSync("git", ["status", "--porcelain", "--untracked-files=normal"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+  });
+  if (res.status !== 0) {
+    throw new Error(`git status failed in ${repoRoot}: ${(res.stderr || res.stdout || "").trim()}`);
+  }
+  return res.stdout.trim().length > 0;
 }
 
 function copyStarterTree(srcDir, dstDir) {
@@ -106,8 +117,8 @@ function runCmd(cmd, args, cwd, extraEnv = {}) {
   return (res.stdout || "").trim();
 }
 
-async function verifyBuiltWasm(wasmPath, bloodyRoot) {
-  const webhostPath = path.join(bloodyRoot, "pkg/platform_wasm/web/bloody_webhost.js");
+async function verifyBuiltWasm(wasmPath, webRuntimeDir) {
+  const webhostPath = path.join(webRuntimeDir, "bloody_webhost.js");
   const { REQUIRED_WASM_EXPORTS, validateWasmExports } = await import(pathToFileURL(webhostPath).href);
 
   const bytes = fs.readFileSync(wasmPath);
@@ -188,15 +199,64 @@ async function verifyBuiltWasm(wasmPath, bloodyRoot) {
   };
 }
 
+function syncAndVerifyWebRuntime(bloodyRoot, tempDir, headRev, pinnedRev) {
+  const syncScript = path.join(bloodyRoot, "scripts", "sync-wasm-web.mjs");
+  const syncedWebDir = path.join(tempDir, "web", "bloody");
+  let runtimeSourceRoot = bloodyRoot;
+  const extraArgs = ["--consumer", tempDir];
+
+  // Use a clean detached clone whenever the checkout is dirty or pinnedRev differs from HEAD,
+  // so browser runtime modules always come from the exact committed revision fetched by Blood.
+  if (pinnedRev !== headRev || isRepoDirty(bloodyRoot)) {
+    runtimeSourceRoot = path.join(tempDir, ".bloody-pinned-checkout");
+    runCmd("git", ["clone", "--no-checkout", "--shared", bloodyRoot, runtimeSourceRoot], tempDir);
+    runCmd("git", ["checkout", "--detach", pinnedRev], runtimeSourceRoot);
+  }
+
+  runCmd(
+    process.execPath,
+    [syncScript, "--bloody", runtimeSourceRoot, "--out", syncedWebDir, ...extraArgs],
+    tempDir,
+  );
+  runCmd(
+    process.execPath,
+    [syncScript, "--bloody", runtimeSourceRoot, "--out", syncedWebDir, ...extraArgs, "--verify"],
+    tempDir,
+  );
+
+  const manifestPath = path.join(syncedWebDir, "bloody-web-manifest.json");
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  assert.equal(manifest.source_rev, pinnedRev, "manifest source_rev must match pinned Bloody revision");
+  assert.equal(Object.keys(manifest.files).length, 5, "manifest must list all 5 browser runtime modules");
+
+  return {
+    syncedWebDir,
+    summary: {
+      sourceRev: manifest.source_rev.slice(0, 12),
+      dirty: manifest.dirty,
+      files: Object.keys(manifest.files).length,
+      consumerChecked: true,
+    },
+  };
+}
+
 async function main() {
   const { bloodyRoot, rev: argRev, buildNative, keepTemp } = parseArgs(process.argv.slice(2));
-  const rev = argRev || resolveHeadCommit(bloodyRoot);
+  const headRev = resolveCommit(bloodyRoot, "HEAD");
+  const rev = argRev ? resolveCommit(bloodyRoot, argRev) : headRev;
   const repoUrl = pathToFileURL(bloodyRoot).href;
 
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bloody-starter-verify-"));
   try {
     copyStarterTree(STARTER_ROOT, tempDir);
     rewriteGitSources(tempDir, repoUrl, rev);
+
+    const { syncedWebDir, summary: webSyncSummary } = syncAndVerifyWebRuntime(
+      bloodyRoot,
+      tempDir,
+      headRev,
+      rev,
+    );
 
     const localEnv = { BLOOD_PKG_ALLOW_LOCAL: "1" };
     runCmd("blood", ["pkg", "lock"], tempDir, localEnv);
@@ -212,7 +272,7 @@ async function main() {
       tempDir,
       localEnv,
     );
-    const wasmSummary = await verifyBuiltWasm(wasmOut, bloodyRoot);
+    const wasmSummary = await verifyBuiltWasm(wasmOut, syncedWebDir);
 
     let nativeSummary = null;
     if (buildNative) {
@@ -226,6 +286,7 @@ async function main() {
         {
           status: "OK",
           rev: rev.slice(0, 12),
+          webSync: webSyncSummary,
           wasm: wasmSummary,
           native: nativeSummary,
         },

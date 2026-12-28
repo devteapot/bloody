@@ -15,6 +15,16 @@ blood check
 
 The setup script checks the `wgpu-native` v29.0.1.1 archive checksum and installs it under `pkg/gpu_native/.wgpu`. Blood links the static archive so temporary test binaries can run outside the build directory.
 
+## External .Git game workspaces
+
+Out-of-tree games that consume Bloody through `.Git` dependencies do not fetch `pkg/gpu_native/.wgpu`. Because `pkg/gpu_native/package.blood` already searches `/usr/local/include` and `/usr/local/lib`, install `wgpu-native` v29.0.1.1 into `/usr/local`:
+
+```sh
+sudo bash scripts/setup-macos.sh --prefix /usr/local
+```
+
+This installs `webgpu.h` and `wgpu.h` into `/usr/local/include/webgpu/` and `libwgpu_native.a` into `/usr/local/lib/libwgpu_native.a`. Verify Apple Silicon `.Git` builds against Bloody's pinned Blood `0.0.25` toolchain.
+
 ## Build and run Pong or Bloody Studio
 
 ```sh

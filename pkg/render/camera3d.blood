@@ -1,16 +1,9 @@
 namespace render
 
-priv fn camera3d_sanitize_fov(fov_y_rad: f32) -> f32 {
-	if std.f32.is_finite(fov_y_rad) && fov_y_rad > 0.05f32 && fov_y_rad < 3.09f32 {
-		fov_y_rad
-	} else {
-		0.9f32
-	}
-}
-
 /// Projects a camera-relative 3D point into framebuffer pixel coordinates `(px, py, ndc_z)` with
-/// top-left origin (`+Y` down) and WebGPU `[0, 1]` NDC depth. Returns `.None` when the viewport is
-/// invalid, the point is non-finite, or the point lies outside `[z_near, z_far]` / behind the camera.
+/// top-left origin (`+Y` down) and WebGPU Reverse-Z `[0, 1]` NDC depth, where `z_near` maps to
+/// `1.0` and `z_far` maps to `0.0`. Returns `.None` when the viewport is invalid, the point is
+/// non-finite, or the point lies outside `[z_near, z_far]` or behind the camera.
 pub fn render.Camera3D.world_to_screen(
 	cam: render.Camera3D,
 	world_pos: spatial.Vec3,
@@ -27,26 +20,48 @@ pub fn render.Camera3D.world_to_screen(
 	if !std.f32.is_finite(aspect) || aspect <= 0.0f32 {
 		return .None
 	}
-	let vp = cam.view_proj(aspect)
-	let clip = vp.mul_vec4(spatial.Vec4 {
-		x: world_pos.x,
-		y: world_pos.y,
-		z: world_pos.z,
+	let (fwd, right, up) = cam.basis()
+	let delta = world_pos.sub(cam.eye)
+	let depth = delta.dot(fwd)
+	let view_pos = spatial.Vec4 {
+		x: delta.dot(right),
+		y: delta.dot(up),
+		z: -depth,
 		w: 1.0f32,
-	})
-	if !std.f32.is_finite(clip.w) || clip.w <= 0.00001f32 {
+	}
+	if !std.f32.is_finite(view_pos.x) || !std.f32.is_finite(view_pos.y) || !std.f32.is_finite(view_pos.z) {
+		return .None
+	}
+	let is_ortho = cam.is_orthographic()
+	let (zn, zf) = if is_ortho {
+		spatial.sanitize_ortho_depth(cam.z_near, cam.z_far)
+	} else {
+		spatial.sanitize_persp_depth(cam.z_near, cam.z_far)
+	}
+	let near_tol = spatial.view_depth_tolerance(fwd, delta, zn, zn, zf)
+	let far_tol = spatial.view_depth_tolerance(fwd, delta, zf, zn, zf)
+	if (!is_ortho && depth <= 0.0f32) || depth < zn - near_tol || depth > zf + far_tol {
+		return .None
+	}
+	let proj = if is_ortho {
+		let half_h = cam.ortho_height * 0.5f32
+		let half_w = half_h * aspect
+		spatial.Mat4.ortho_rh_reverse_zo(-half_w, half_w, -half_h, half_h, zn, zf)
+	} else {
+		spatial.Mat4.perspective_rh_reverse_zo(cam.fov_y_rad, aspect, zn, zf)
+	}
+	let clip = proj.mul_vec4(view_pos)
+	if !std.f32.is_finite(clip.w) || clip.w <= 0.0f32 {
 		return .None
 	}
 	let inv_w = 1.0f32 / clip.w
 	let ndc_x = clip.x * inv_w
 	let ndc_y = clip.y * inv_w
-	let ndc_z = clip.z * inv_w
-	if !std.f32.is_finite(ndc_x) || !std.f32.is_finite(ndc_y) || !std.f32.is_finite(ndc_z) {
+	let raw_ndc_z = clip.z * inv_w
+	if !std.f32.is_finite(ndc_x) || !std.f32.is_finite(ndc_y) || !std.f32.is_finite(raw_ndc_z) {
 		return .None
 	}
-	if ndc_z < 0.0f32 || ndc_z > 1.0f32 {
-		return .None
-	}
+	let ndc_z = std.f32.clamp(raw_ndc_z, 0.0f32, 1.0f32)
 	let px = (ndc_x * 0.5f32 + 0.5f32) * vp_w
 	let py = (0.5f32 - ndc_y * 0.5f32) * vp_h
 	.Some(spatial.Vec3.new(px, py, ndc_z))
@@ -62,10 +77,10 @@ pub fn render.Camera3D.screen_to_ray(
 	vp_w: f32,
 	vp_h: f32,
 ) -> (spatial.Vec3, spatial.Vec3) {
-	let w = if std.f32.is_finite(vp_w) && vp_w > 0.0001f32 { vp_w } else { 1.0f32 }
-	let h = if std.f32.is_finite(vp_h) && vp_h > 0.0001f32 { vp_h } else { 1.0f32 }
+	let w = if std.f32.is_finite(vp_w) && vp_w > 0.0f32 { vp_w } else { 1.0f32 }
+	let h = if std.f32.is_finite(vp_h) && vp_h > 0.0f32 { vp_h } else { 1.0f32 }
 	let raw_aspect = w / h
-	let aspect = if std.f32.is_finite(raw_aspect) && raw_aspect > 0.0001f32 { raw_aspect } else { 1.0f32 }
+	let ortho_aspect = if std.f32.is_finite(raw_aspect) && raw_aspect > 0.0f32 { raw_aspect } else { 1.0f32 }
 	let safe_px = if std.f32.is_finite(px) { px } else { w * 0.5f32 }
 	let safe_py = if std.f32.is_finite(py) { py } else { h * 0.5f32 }
 	let nx = safe_px / w
@@ -75,17 +90,16 @@ pub fn render.Camera3D.screen_to_ray(
 	let (right, cam_up, fwd) = spatial.camera_basis_rh(cam.eye, cam.target, cam.up)
 	if cam.is_orthographic() {
 		let half_h = cam.ortho_height * 0.5f32
-		let half_w = half_h * aspect
+		let half_w = half_h * ortho_aspect
 		let orig = cam.eye
 			.add(right.scale(ndc_x * half_w))
 			.add(cam_up.scale(ndc_y * half_h))
 		return (orig, fwd)
 	}
-	let half_fov = camera3d_sanitize_fov(cam.fov_y_rad) * 0.5f32
-	let tan_half = std.f32.sin(half_fov) / std.f32.max(std.f32.cos(half_fov), 0.0001f32)
+	let (f, asp) = spatial.sanitize_persp_focal_aspect(cam.fov_y_rad, raw_aspect)
 	let dir = fwd
-		.add(right.scale(ndc_x * tan_half * aspect))
-		.add(cam_up.scale(ndc_y * tan_half))
+		.add(right.scale((ndc_x * asp) / f))
+		.add(cam_up.scale(ndc_y / f))
 		.normalize()
 	(cam.eye, dir)
 }

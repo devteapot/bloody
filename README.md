@@ -63,6 +63,11 @@ The engine packages under `pkg/` include the core, optional `caps: []` domain mo
 - **WebAssembly.** `pkg/platform_wasm` (zero-import pull-ABI bridge, unified 2D, 3D, PBR, and compute WebGPU executor in `bloody_webgpu.js`, browser gamepads, touch, IME, and `fetch` plus IndexedDB asset caching, saves up to 16 MiB in localStorage or IndexedDB, and `bloody_webhost.js`, which connects a module to its canvas, input, audio, saves, and frame loop), `pkg/wasm_smoke`.
 - **Agent and editor tooling.** `pkg/agent` (JSON-RPC 2.0 protocol, typed row transactions, `StudioContribution` and `StudioEvent` registry), `pkg/agent_native` (batch stdio and live non-blocking TCP JSON-RPC server with `poll_app_with` and client), `pkg/scene_native` (multi-client scene server `Instance`, `serve` command with per-fixed-step callbacks, and `check` CLI validator), `pkg/sprite_author_native` (CPU-only 2D sprite authoring CLI `validate`, `render`, `audit`, `pack`, `build`, and `serve` for Bloody Studio), `pkg/inspect_cli`, `pkg/editor` (in-process controller plus 2D and 3D viewport transform gizmos), `pkg/studio` (standalone desktop Studio built on Blood's native `ui` and `ui.kit` packages with five workspaces, live plugin contributions, GPU viewport, and TCP attach), `pkg/test_runner`.
 
+### Rendering and input notes
+
+- **HDR sky domes in `pkg/render`.** `pkg/render_sky` is a separate optional SDR composite pipeline. Games that render HDR scenes with `render.GpuCache` should draw a camera-centered dome with `unlit: true`, `no_fog: true`, and `cast_shadows: false`. Add a custom material when you need procedural sky shading so the dome shares the PBR depth buffer and HDR tonemapping.
+- **Raw input and convenience axes.** `InputFrame.axis_x` and `InputFrame.axis_y` combine `WASD` and arrow keys for quick 2D and 3D movement. Merging gamepad sticks and D-pad into those axes through `platform_native.merge_gamepad_axes` is opt-in. Games that need separate keyboard, arrow, D-pad, or dual-stick bindings should read `InputFrame.hid_keys`, `GamepadState`, or `input.ActionScheme` directly.
+
 ## Example games
 
 The example packages under `games/` exercise the engine layers and keep game logic out of `pkg/`. Run `ls -1 games` for the directory list.
@@ -77,7 +82,7 @@ The example packages under `games/` exercise the engine layers and keep game log
 
 Install [Blood](https://github.com/anomalyco/blood#get-started) on `PATH`. The workspace pins [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). On Linux and macOS, Blood downloads the pinned version on first use. Your default compiler stays unchanged.
 
-On Linux, install Clang 19 or newer, `ld.lld`, and a Vulkan driver. Run `bash scripts/setup-linux.sh` to install the checksum-pinned `wgpu-native` v29.0.1.1 static archive into `pkg/gpu_native/.wgpu`, or install `wgpu-native` v29 under `/usr/local`. Run `bash scripts/test-gpu-smoke.sh` (`--lavapipe`, `--hardware`, or `--all`) to verify the native GPU shim and adapter selection on Linux or macOS. The native builds also need development headers for X11, Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig, libpng, and ALSA.
+On Linux, install Clang 19 or newer, `ld.lld`, and a Vulkan driver. Run `bash scripts/setup-linux.sh` to install the checksum-pinned `wgpu-native` v29.0.1.1 static archive into `pkg/gpu_native/.wgpu`, or pass `--prefix /usr/local` for out-of-tree `.Git` workspaces. Run `bash scripts/test-gpu-smoke.sh` (`--lavapipe`, `--hardware`, or `--all`) to verify the native GPU shim and adapter selection on Linux or macOS. The native builds also need development headers for X11, Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig, libpng, and ALSA.
 
 For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The WebAssembly checks need `wasm-ld` and Node.js.
 

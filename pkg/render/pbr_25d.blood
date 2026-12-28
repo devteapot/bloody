@@ -33,18 +33,26 @@ pub const render.GPU_PBR_FOG_STRIDE: u64 = 32u64
 ///
 /// Layout (32 bytes, 16-byte aligned, zero implicit padding):
 /// - `color_near` (offset 0): `(fog_color.r, fog_color.g, fog_color.b, fog_near)`
-/// - `far_pad` (offset 16): `(fog_far, 0.0, 0.0, 0.0)`
+/// - `far_max` (offset 16): `(fog_far, fog_max, 0.0, 0.0)`
 @repr(C, nopad)
 @derive(abi.Wgsl, Copy)
 pub struct render.GpuPbrFog {
 	pub color_near: simd<f32, 4>
-	pub far_pad: simd<f32, 4>
+	pub far_max: simd<f32, 4>
 }
 
 /// Returns the `abi.Wgsl`-generated WGSL struct declaration for `render.GpuPbrFog`.
 pub fn render.GpuPbrFog.wgsl_decl() -> str {
 	let probe: Option<render.GpuPbrFog> = Option.None
 	abi.Wgsl.wgsl_decl(probe)
+}
+
+priv fn sanitize_fog_max(v: f32) -> f32 {
+	if std.f32.is_finite(v) {
+		std.f32.clamp(v, 0.0f32, 1.0f32)
+	} else {
+		1.0f32
+	}
 }
 
 /// Builds a `render.GpuPbrFog` record from `scene`.
@@ -56,9 +64,9 @@ pub fn render.GpuPbrFog.from_scene(scene: render.PbrScene) -> render.GpuPbrFog {
 			scene.fog_color.b,
 			scene.fog_near,
 		]),
-		far_pad: std.simd.f32x4.from_array([
+		far_max: std.simd.f32x4.from_array([
 			scene.fog_far,
-			0.0f32,
+			sanitize_fog_max(scene.fog_max),
 			0.0f32,
 			0.0f32,
 		]),
@@ -76,7 +84,7 @@ priv fn fog_push_f32x4_le(mut out: std.bytes.Bytes, v: simd<f32, 4>) {
 /// Appends one 32-byte little-endian `render.GpuPbrFog` record.
 pub fn render.GpuPbrFog.push_bytes_le(fog: render.GpuPbrFog, mut out: std.bytes.Bytes) {
 	fog_push_f32x4_le(mut out, fog.color_near)
-	fog_push_f32x4_le(mut out, fog.far_pad)
+	fog_push_f32x4_le(mut out, fog.far_max)
 }
 
 /// Encodes `scene`'s forward distance fog parameters into a 32-byte little-endian GPU payload.
@@ -137,6 +145,14 @@ priv fn sanitize_albedo_sampler(sampler: gpu_api.SamplerMode) -> gpu_api.Sampler
 	}
 }
 
+priv fn validate_texture_data(tex: assets.TextureData) -> bool {
+	if tex.width == 0u32 || tex.height == 0u32 {
+		return false
+	}
+	let pixels = tex.width.to_u64() * tex.height.to_u64()
+	tex.rgba.len() % 4u64 == 0u64 && tex.rgba.len() / 4u64 == pixels
+}
+
 priv fn upsert_reserved_texture(
 	mut reserved: Vec<render.ReservedTextureEntry>,
 	slot_id: u32,
@@ -145,6 +161,9 @@ priv fn upsert_reserved_texture(
 	sampler: gpu_api.SamplerMode,
 ) -> bool {
 	if slot_id < render.RESERVED_SLOT_MIN || slot_id > render.RESERVED_SLOT_MAX {
+		return false
+	}
+	if !validate_texture_data(tex) {
 		return false
 	}
 	let entry = render.ReservedTextureEntry {
@@ -165,7 +184,9 @@ priv fn upsert_reserved_texture(
 	true
 }
 
-/// Registers a reserved-slot texture (`512..=999`) with an explicit `gpu_api.SamplerMode` on `scene`.
+/// Registers a reserved-slot texture (`512..=999`) with an explicit albedo `gpu_api.SamplerMode`
+/// on `scene`. Returns `false` if `slot_id` is out of range or `tex` has invalid dimensions or
+/// RGBA byte length. Non-albedo PBR maps use the shared material sampler.
 pub fn render.PbrScene.register_reserved_texture(
 	mut scene: render.PbrScene,
 	slot_id: u32,
@@ -175,7 +196,9 @@ pub fn render.PbrScene.register_reserved_texture(
 	upsert_reserved_texture(mut scene.reserved_textures, slot_id, move tex, 0u64, sampler)
 }
 
-/// Registers a pre-hashed reserved-slot texture (`512..=999`) with an explicit `gpu_api.SamplerMode` on `scene`.
+/// Registers a pre-hashed reserved-slot texture (`512..=999`) with an explicit albedo
+/// `gpu_api.SamplerMode` on `scene`. Returns `false` if `slot_id` is out of range or `tex` has
+/// invalid dimensions or RGBA byte length. Non-albedo PBR maps use the shared material sampler.
 pub fn render.PbrScene.register_reserved_texture_hashed(
 	mut scene: render.PbrScene,
 	slot_id: u32,
@@ -201,6 +224,110 @@ pub fn render.PbrScene.sampler_for_texture(scene: render.PbrScene, tex_id: u32) 
 		}
 	}
 	.LinearRepeat
+}
+
+/// Uploads or updates a persistent reserved-slot texture (`RESERVED_SLOT_MIN..=RESERVED_SLOT_MAX`)
+/// and its albedo `gpu_api.SamplerMode` directly in `cache`.
+/// The stored sampler applies to albedo sampling (`PbrMaterial.tex_id`); normal, metallic-roughness,
+/// AO, and emissive maps use the shared material sampler.
+/// Rejects non-reserved slot IDs, `ComparisonLessEqual`, zero dimensions, and mismatched RGBA byte lengths.
+pub fn render.GpuCache.upload_reserved_texture(
+	mut cache: render.GpuCache,
+	slot_id: u32,
+	tex: assets.TextureData,
+	sampler: gpu_api.SamplerMode,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if slot_id < render.RESERVED_SLOT_MIN || slot_id > render.RESERVED_SLOT_MAX {
+		fail gpu_api.Error.BadState
+	}
+	if sampler == .ComparisonLessEqual {
+		fail gpu_api.Error.BadState
+	}
+	if !validate_texture_data(tex) {
+		fail gpu_api.Error.BadState
+	}
+	let thash = render.hash_texture_data(tex)
+	if cache_find_u32(cache.tex_ids, slot_id) is .Some(slot) {
+		if cache.tex_hashes[slot] == thash {
+			cache.tex_samplers[slot] = sampler
+			return ()
+		}
+		let gt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: tex.width,
+			height: tex.height,
+			format: .Rgba8Unorm,
+			usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		gpu_api.Gpu.write_texture_rgba8(mut gt, tex.width, tex.height, tex.rgba.view_of())
+		cache.tex_handles.push_linear(move gt)
+		let last = cache.tex_handles.len_linear() - 1u64
+		cache.tex_handles.swap(slot, last)
+		if cache.tex_handles.try_pop() is .Some(old_t) {
+			gpu_api.Gpu.destroy_texture(move old_t)
+		}
+		cache.tex_hashes[slot] = thash
+		cache.tex_samplers[slot] = sampler
+		return ()
+	}
+	let gt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: tex.width,
+		height: tex.height,
+		format: .Rgba8Unorm,
+		usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+	})?
+	gpu_api.Gpu.write_texture_rgba8(mut gt, tex.width, tex.height, tex.rgba.view_of())
+	cache.tex_ids.push(slot_id)
+	cache.tex_hashes.push(thash)
+	cache.tex_samplers.push(sampler)
+	cache.tex_handles.push_linear(move gt)
+}
+
+/// Evicts a cached reserved-slot texture (`RESERVED_SLOT_MIN..=RESERVED_SLOT_MAX`) and destroys its GPU handle.
+/// Returns `false` if `slot_id` is outside the reserved range or not cached.
+pub fn render.GpuCache.evict_reserved_texture(
+	mut cache: render.GpuCache,
+	slot_id: u32,
+) -> bool needs { gpu_api.Gpu } {
+	if slot_id < render.RESERVED_SLOT_MIN || slot_id > render.RESERVED_SLOT_MAX {
+		return false
+	}
+	let .Some(idx) = cache_find_u32(cache.tex_ids, slot_id) else {
+		return false
+	}
+	let last = cache.tex_handles.len_linear() - 1u64
+	if idx != last {
+		cache.tex_ids[idx] = cache.tex_ids[last]
+		cache.tex_hashes[idx] = cache.tex_hashes[last]
+		cache.tex_samplers[idx] = cache.tex_samplers[last]
+		cache.tex_handles.swap(idx, last)
+	}
+	let _ = cache.tex_ids.try_pop()
+	let _ = cache.tex_hashes.try_pop()
+	let _ = cache.tex_samplers.try_pop()
+	if cache.tex_handles.try_pop() is .Some(old_t) {
+		gpu_api.Gpu.destroy_texture(move old_t)
+	}
+	true
+}
+
+/// Returns whether reserved texture `slot_id` (`RESERVED_SLOT_MIN..=RESERVED_SLOT_MAX`) is currently cached.
+pub fn render.GpuCache.has_reserved_texture(cache: render.GpuCache, slot_id: u32) -> bool {
+	if slot_id < render.RESERVED_SLOT_MIN || slot_id > render.RESERVED_SLOT_MAX {
+		return false
+	}
+	cache_find_u32(cache.tex_ids, slot_id).is_some()
+}
+
+/// Returns the cached albedo `gpu_api.SamplerMode` for reserved texture `slot_id`, or `.None` if absent.
+/// Non-albedo PBR maps use the shared material sampler.
+pub fn render.GpuCache.reserved_texture_sampler(cache: render.GpuCache, slot_id: u32) -> Option<gpu_api.SamplerMode> {
+	if slot_id < render.RESERVED_SLOT_MIN || slot_id > render.RESERVED_SLOT_MAX {
+		return .None
+	}
+	match cache_find_u32(cache.tex_ids, slot_id) {
+		.Some(slot) => .Some(cache.tex_samplers[slot]),
+		.None => .None,
+	}
 }
 
 /// Adds a point light positioned in `f64` world coordinates (subtracted against `camera.origin` at render time).
@@ -460,6 +587,7 @@ pub fn render.RenderWorld.to_pbr_scene(rw: render.RenderWorld) -> render.PbrScen
 		fog_color: rw.fog_color,
 		fog_near: rw.fog_near,
 		fog_far: rw.fog_far,
+		fog_max: rw.fog_max,
 		exposure: rw.exposure,
 		bloom_strength: rw.bloom_strength,
 		bloom_threshold: rw.bloom_threshold,

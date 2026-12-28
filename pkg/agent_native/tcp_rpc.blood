@@ -748,7 +748,7 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 	let served = srv.requests_served
 	let had_evs = false
 	let panels_dirty = false
-	lp.ctx.paused = srv.paused
+	lp.set_paused(srv.paused)
 	let pre_evs = srv.drain_plugin_events()
 	if !pre_evs.is_empty() {
 		had_evs = true
@@ -792,7 +792,7 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 			if lp.ctx.paused != srv.paused {
 				panels_dirty = true
 			}
-			lp.ctx.paused = srv.paused
+			lp.set_paused(srv.paused)
 			let response_json = if out.unknown_method {
 				let supported = agent_native.studio_rpc_methods(agent_native.RpcHostMode.AppPoll)
 				agent.error_response(
@@ -862,7 +862,7 @@ pub fn agent_native.RpcServer.poll_app_with<A: plugin.AppRunner + ecs.Reflect>(
 	}
 	let pending_out_bytes = srv.finish_poll()
 	let handled = srv.requests_served - served
-	lp.ctx.paused = srv.paused
+	lp.set_paused(srv.paused)
 
 	if handled > 0u64 || had_evs {
 		let post_q = agent.StudioQuery { tick: lp.ctx.tick, paused: lp.ctx.paused }
@@ -2390,6 +2390,8 @@ priv struct PipelineOrderPlugin {
 	pub armed_before_step: bool = false
 	pub paused_during_step: bool = false
 	pub paused_on_event: bool = false
+	pub saw_space_pressed: bool = false
+	pub saw_text_non_empty: bool = false
 	pub axis_sum: f32 = 0.0f32
 	pub steps: u64 = 0u64
 }
@@ -2403,6 +2405,12 @@ impl plugin.Plugin for PipelineOrderPlugin {
 		if p.steps == 0u64 {
 			p.armed_before_step = p.armed
 			p.paused_during_step = ctx.paused
+		}
+		if ctx.input.is_hid_pressed(input.HID_SPACE) {
+			p.saw_space_pressed = true
+		}
+		if !ctx.input.text_utf8.is_empty() {
+			p.saw_text_non_empty = true
 		}
 		p.steps += 1u64
 		p.axis_sum += ctx.input.axis_y
@@ -2631,5 +2639,49 @@ test "poll_app_with reports not_handled for rejected or unknown named plugin eve
 		assert(r4.ok && std.json.decode<agent.PluginEventResult>(r4.result_json)? == agent.PluginEventResult { handled: 1u64, plugin_id: "pipe.order" })
 		assert(r5.ok && std.json.decode<agent.PluginEventResult>(r5.result_json)? == agent.PluginEventResult { handled: 0u64, plugin_id: "*" })
 		assert(r6.ok && std.json.decode<agent.PluginEventResult>(r6.result_json)? == agent.PluginEventResult { handled: 1u64, plugin_id: "*" })
+	}
+}
+
+test "poll_with_app clears pending accumulated input when RPC pauses and resumes within one poll" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "RpcPauseClearsPending")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = PipelineOrderApp {
+			world: StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() },
+			pipe: PipelineOrderPlugin {},
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		// Queue transient input on a zero-tick half-frame.
+		let half_dt = 0.5f32 / 60.0f32
+		let f1 = input.InputFrame.empty(0u64)
+		f1.append_text("old")
+		f1.hid_pressed.set(input.HID_SPACE)
+		let steps0 = lp.step_frame_with(mut app, half_dt, f1, input.HidKeys.empty()) { _, _, _ => () }
+		assert(steps0 == 0u32)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+		let reqs: Vec<str> = [
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.pause", params_json: "{}" }),
+			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.resume", params_json: "{}" }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 2u64 && pend == 0u64 { break }
+		}
+		assert(srv.requests_served == 2u64 && !lp.ctx.paused)
+		let rx = std.bytes.Bytes.with_capacity(1024u64)
+		let r1 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(r1.ok && r2.ok)
+
+		// Next half-frame triggers a fixed tick; cleared pending input must not leak "old" or Space.
+		let steps1 = lp.step_frame_with(mut app, half_dt, input.InputFrame.empty(0u64), input.HidKeys.empty()) { _, _, _ => () }
+		assert(steps1 == 1u32)
+		assert(app.pipe.steps == 1u64)
+		assert(!app.pipe.saw_space_pressed && !app.pipe.saw_text_non_empty)
 	}
 }

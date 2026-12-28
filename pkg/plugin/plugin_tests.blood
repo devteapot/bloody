@@ -1109,3 +1109,139 @@ test "AppLoop stops cleanly at u64.MAX without replaying tick u64.MAX or queued 
 	let ran = lp.step_frame(mut app, 3.5f32 / 60.0f32, input.InputFrame.empty(0u64), input.HidKeys.empty())
 	assert(ran == 0u32 && app.trace.seen.len() == 1u64 && lp.clock.tick == std.u64.MAX)
 }
+
+test "AppLoop accumulates transient edges across zero-tick frames, delivers once, clears on pause and reset, and yields to InputQueue" {
+	let app = InputTraceApp { trace: InputTracePlugin { seen: [] } }
+	let lp = plugin.AppLoop.new(60u32)
+	assert(lp.startup(mut app).ok)
+
+	// 120 Hz render / 60 Hz sim: frame 1 runs 0 fixed ticks and presses Space + left mouse.
+	let f1 = input.InputFrame.empty(0u64)
+	f1.hid_keys.set(input.HID_SPACE)
+	f1.hid_pressed.set(input.HID_SPACE)
+	f1.pointer_buttons = input.MOUSE_LEFT
+	f1.pointer_pressed = input.MOUSE_LEFT
+	f1.mouse_dx = 4.0f32
+	f1.mouse_dy = -1.5f32
+	f1.scroll_delta = 2.0f32
+	f1.scroll_unit = input.SCROLL_UNIT_LINE
+	f1.text_utf8 = "a"
+	let steps1 = lp.step_frame(mut app, 0.5f32 / 60.0f32, f1.clone(), f1.hid_keys)
+	assert(steps1 == 0u32 && app.trace.seen.is_empty())
+	assert(app.trace.seen_update.len() == 1u64 && app.trace.seen_update[0].is_hid_pressed(input.HID_SPACE))
+
+	// Clone determinism check: a cloned AppLoop with pending input produces identical next-tick output.
+	let cloned_lp = lp.clone()
+	let cloned_app = InputTraceApp { trace: InputTracePlugin { seen: [] } }
+
+	// Frame 2 runs 1 fixed tick and releases Space + left mouse (sub-frame tap across 120 Hz frames).
+	let f2 = input.InputFrame.empty(0u64)
+	f2.axis_x = 0.5f32
+	f2.hid_released.set(input.HID_SPACE)
+	f2.pointer_released = input.MOUSE_LEFT
+	f2.mouse_dx = 3.0f32
+	f2.mouse_dy = 0.5f32
+	f2.text_utf8 = "b"
+	let steps2 = lp.step_frame(mut app, 0.5f32 / 60.0f32, f2.clone(), f2.hid_keys)
+	let cloned_steps2 = cloned_lp.step_frame(mut cloned_app, 0.5f32 / 60.0f32, f2.clone(), f2.hid_keys)
+	assert(steps2 == 1u32 && cloned_steps2 == 1u32 && app.trace.seen.len() == 1u64)
+	assert(cloned_app.trace.seen[0] == app.trace.seen[0])
+
+	// Tick 1 receives accumulated press+release edges, summed deltas, preserved scroll, appended text, and latest held state.
+	let t1 = app.trace.seen[0].clone()
+	assert(t1.tick == 1u64 && t1.axis_x == 0.5f32)
+	assert(t1.is_hid_pressed(input.HID_SPACE) && t1.is_hid_released(input.HID_SPACE) && !t1.is_hid_down(input.HID_SPACE))
+	assert(t1.pointer_pressed == input.MOUSE_LEFT && t1.pointer_released == input.MOUSE_LEFT && t1.pointer_buttons == 0u8)
+	assert(std.f32.abs(t1.mouse_dx - 7.0f32) < 0.0001f32 && std.f32.abs(t1.mouse_dy + 1.0f32) < 0.0001f32)
+	assert(std.f32.abs(t1.scroll_delta - 2.0f32) < 0.0001f32 && t1.scroll_unit == input.SCROLL_UNIT_LINE)
+	assert(t1.text_utf8 == "ab")
+
+	// Render-frame update and post_update receive Frame 2's unmodified input, not the accumulated fixed-tick frame.
+	assert(app.trace.seen_update.len() == 2u64 && app.trace.seen_post_update.len() == 2u64)
+	assert(!app.trace.seen_update[1].is_hid_pressed(input.HID_SPACE) && app.trace.seen_update[1].text_utf8 == "b")
+	assert(std.f32.abs(app.trace.seen_update[1].mouse_dx - 3.0f32) < 0.0001f32)
+	assert(!app.trace.seen_post_update[1].is_hid_pressed(input.HID_SPACE) && app.trace.seen_post_update[1].text_utf8 == "b")
+
+	// Multi-tick delivery: zero-tick press fires on the first fixed tick only, never twice.
+	let f3 = input.InputFrame.empty(0u64)
+	f3.hid_keys.set(input.HID_E)
+	f3.hid_pressed.set(input.HID_E)
+	f3.mouse_dx = 6.0f32
+	f3.text_utf8 = "x"
+	assert(lp.step_frame(mut app, 0.5f32 / 60.0f32, f3.clone(), f3.hid_keys) == 0u32)
+
+	let f4 = input.InputFrame.empty(0u64)
+	f4.hid_keys.set(input.HID_D)
+	let steps4 = lp.step_frame(mut app, 1.5f32 / 60.0f32, f4.clone(), f4.hid_keys)
+	assert(steps4 == 2u32 && app.trace.seen.len() == 3u64)
+	assert(app.trace.seen[1].tick == 2u64 && app.trace.seen[1].is_hid_pressed(input.HID_E) && app.trace.seen[1].is_hid_down(input.HID_D))
+	assert(std.f32.abs(app.trace.seen[1].mouse_dx - 6.0f32) < 0.0001f32 && app.trace.seen[1].text_utf8 == "x")
+	assert(app.trace.seen[2].tick == 3u64 && !app.trace.seen[2].is_hid_pressed(input.HID_E) && app.trace.seen[2].is_hid_down(input.HID_D))
+	assert(app.trace.seen[2].mouse_dx == 0.0f32 && app.trace.seen[2].text_utf8 == "")
+
+	// Pause via set_paused(true) discards pending zero-tick input before resume.
+	let f_pause1 = input.InputFrame.empty(0u64)
+	f_pause1.hid_pressed.set(input.HID_F)
+	f_pause1.text_utf8 = "pre_pause"
+	assert(lp.step_frame(mut app, 0.5f32 / 60.0f32, f_pause1.clone(), f_pause1.hid_keys) == 0u32)
+	lp.set_paused(true)
+	lp.set_paused(false)
+	let steps_after_pause = lp.step_frame(mut app, 0.5f32 / 60.0f32, input.InputFrame.empty(0u64), input.HidKeys.empty())
+	assert(steps_after_pause == 1u32)
+	let after_p = app.trace.seen[app.trace.seen.len() - 1u64].clone()
+	assert(!after_p.is_hid_pressed(input.HID_F) && after_p.text_utf8 == "")
+
+	// Paused stepping (pause-menu clicks) never accumulates into resumed fixed ticks.
+	lp.ctx.paused = true
+	let pause_click = input.InputFrame.empty(0u64)
+	pause_click.pointer_pressed = input.MOUSE_LEFT
+	pause_click.text_utf8 = "menu"
+	assert(lp.step_frame(mut app, 1.0f32 / 60.0f32, pause_click.clone(), pause_click.hid_keys) == 0u32)
+	assert(app.trace.seen_update[app.trace.seen_update.len() - 1u64].pointer_pressed == input.MOUSE_LEFT)
+	lp.set_paused(false)
+	let steps_resumed = lp.step_frame(mut app, 1.0f32 / 60.0f32, input.InputFrame.empty(0u64), input.HidKeys.empty())
+	assert(steps_resumed == 1u32)
+	let resumed = app.trace.seen[app.trace.seen.len() - 1u64].clone()
+	assert(resumed.pointer_pressed == 0u8 && resumed.text_utf8 == "")
+
+	// Reset via clear_pending_input and shutdown/startup discards pending edges.
+	let f_reset = input.InputFrame.empty(0u64)
+	f_reset.hid_pressed.set(input.HID_G)
+	assert(lp.step_frame(mut app, 0.5f32 / 60.0f32, f_reset.clone(), f_reset.hid_keys) == 0u32)
+	lp.clear_pending_input()
+	assert(lp.step_frame(mut app, 0.5f32 / 60.0f32, input.InputFrame.empty(0u64), input.HidKeys.empty()) == 1u32)
+	assert(!app.trace.seen[app.trace.seen.len() - 1u64].is_hid_pressed(input.HID_G))
+
+	let f_shut = input.InputFrame.empty(0u64)
+	f_shut.hid_pressed.set(input.HID_Q)
+	assert(lp.step_frame(mut app, 0.5f32 / 60.0f32, f_shut.clone(), f_shut.hid_keys) == 0u32)
+	lp.shutdown(mut app)
+	assert(lp.startup(mut app).ok)
+	assert(lp.step_frame(mut app, 0.5f32 / 60.0f32, input.InputFrame.empty(0u64), input.HidKeys.empty()) == 1u32)
+	assert(!app.trace.seen[app.trace.seen.len() - 1u64].is_hid_pressed(input.HID_Q))
+
+	// Scheduled InputQueue override discards superseded pending hardware edges so they never fire later.
+	let f_hw = input.InputFrame.empty(0u64)
+	f_hw.hid_pressed.set(input.HID_R)
+	f_hw.mouse_dx = 12.0f32
+	f_hw.text_utf8 = "hw"
+	assert(lp.step_frame(mut app, 0.5f32 / 60.0f32, f_hw.clone(), f_hw.hid_keys) == 0u32)
+
+	let next_tick = lp.clock.tick + 1u64
+	let qf = input.InputFrame.empty(next_tick)
+	qf.hid_keys.set(input.HID_W)
+	qf.hid_pressed.set(input.HID_W)
+	qf.text_utf8 = "sched"
+	lp.queue_input(qf, 1u64)
+
+	let before_q = app.trace.seen.len()
+	let q_steps = lp.step_frame(mut app, 1.5f32 / 60.0f32, input.InputFrame.empty(0u64), input.HidKeys.empty())
+	assert(q_steps == 2u32 && app.trace.seen.len() == before_q + 2u64)
+	assert(app.trace.seen[before_q].tick == next_tick && app.trace.seen[before_q].is_hid_pressed(input.HID_W) && app.trace.seen[before_q].text_utf8 == "sched")
+	assert(!app.trace.seen[before_q].is_hid_pressed(input.HID_R))
+	assert(!app.trace.seen[before_q + 1u64].is_hid_pressed(input.HID_R) && app.trace.seen[before_q + 1u64].mouse_dx == 0.0f32 && app.trace.seen[before_q + 1u64].text_utf8 == "")
+
+	assert(lp.step_frame(mut app, 1.0f32 / 60.0f32, input.InputFrame.empty(0u64), input.HidKeys.empty()) == 1u32)
+	let after_q = app.trace.seen[app.trace.seen.len() - 1u64].clone()
+	assert(!after_q.is_hid_pressed(input.HID_R) && after_q.mouse_dx == 0.0f32 && after_q.text_utf8 == "")
+}

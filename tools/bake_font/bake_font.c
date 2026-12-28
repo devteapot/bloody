@@ -6,8 +6,9 @@
  *       $(pkg-config --cflags --libs freetype2) -lm -o target/bake_font
  *
  * Usage:
- *   bake_font --input <font.ttf|otf> [--size 24] [--spread 4] [--padding 1]
- *             [--width 0] [--height 0] [--out atlas.bsdf] [--blood-out file.blood]
+ *   bake_font --input <font.ttf|otf> [--size 28] [--spread 3] [--padding 1]
+ *             [--width 0] [--height 0] [--charset-file file.txt]
+ *             [--out atlas.bsdf] [--blood-out file.blood]
  */
 
 #include <ctype.h>
@@ -27,10 +28,14 @@
 #define BSDF_MAGIC_3 0x46u /* 'F' */
 #define BSDF_VERSION 1u
 #define BSDF_MAX_ATLAS_DIM 8192u
+#define BSDF_MAX_GLYPHS 65536u
+#define BSDF_MAX_KERNINGS 1048576u
+#define UNICODE_MAX_CP 0x10FFFFu
+#define UNICODE_BITMAP_BYTES ((UNICODE_MAX_CP + 1u + 7u) / 8u)
+#define MAX_KERNING_GLYPHS 2048u
 
 #define ASCII_FIRST 32u
 #define ASCII_LAST 126u
-#define ASCII_COUNT (ASCII_LAST - ASCII_FIRST + 1u)
 
 typedef struct {
     uint32_t codepoint;
@@ -56,6 +61,74 @@ typedef struct {
     size_t len;
     size_t cap;
 } ByteBuf;
+
+static void cp_bitmap_set(uint8_t *bitmap, uint32_t cp) {
+    if (cp <= UNICODE_MAX_CP) {
+        bitmap[cp >> 3] |= (uint8_t)(1u << (cp & 7u));
+    }
+}
+
+static int cp_bitmap_get(const uint8_t *bitmap, uint32_t cp) {
+    if (cp > UNICODE_MAX_CP) return 0;
+    return (bitmap[cp >> 3] & (uint8_t)(1u << (cp & 7u))) != 0u;
+}
+
+static size_t utf8_expected_len(uint8_t b0) {
+    if (b0 < 0x80u) return 1u;
+    if (b0 >= 0xC2u && b0 <= 0xDFu) return 2u;
+    if (b0 >= 0xE0u && b0 <= 0xEFu) return 3u;
+    if (b0 >= 0xF0u && b0 <= 0xF4u) return 4u;
+    return 0u;
+}
+
+static int decode_utf8_char(const uint8_t *buf, size_t len, size_t *pos, uint32_t *out_cp) {
+    size_t i = *pos;
+    if (i >= len) return 0;
+    uint8_t b0 = buf[i];
+
+    if (b0 < 0x80u) {
+        *out_cp = (uint32_t)b0;
+        *pos = i + 1u;
+        return 1;
+    }
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (i + 1u >= len) return 0;
+        uint8_t b1 = buf[i + 1u];
+        if ((b1 & 0xC0u) != 0x80u) return 0;
+        *out_cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        *pos = i + 2u;
+        return 1;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (i + 2u >= len) return 0;
+        uint8_t b1 = buf[i + 1u];
+        uint8_t b2 = buf[i + 2u];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return 0;
+        if (b0 == 0xE0u && b1 < 0xA0u) return 0;
+        if (b0 == 0xEDu && b1 >= 0xA0u) return 0;
+        *out_cp = ((uint32_t)(b0 & 0x0Fu) << 12)
+                | ((uint32_t)(b1 & 0x3Fu) << 6)
+                | (uint32_t)(b2 & 0x3Fu);
+        *pos = i + 3u;
+        return 1;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (i + 3u >= len) return 0;
+        uint8_t b1 = buf[i + 1u];
+        uint8_t b2 = buf[i + 2u];
+        uint8_t b3 = buf[i + 3u];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return 0;
+        if (b0 == 0xF0u && b1 < 0x90u) return 0;
+        if (b0 == 0xF4u && b1 >= 0x90u) return 0;
+        *out_cp = ((uint32_t)(b0 & 0x07u) << 18)
+                | ((uint32_t)(b1 & 0x3Fu) << 12)
+                | ((uint32_t)(b2 & 0x3Fu) << 6)
+                | (uint32_t)(b3 & 0x3Fu);
+        *pos = i + 4u;
+        return 1;
+    }
+    return 0;
+}
 
 static int buf_reserve(ByteBuf *b, size_t extra) {
     if (b->len + extra <= b->cap) return 1;
@@ -292,6 +365,72 @@ static int try_shelf_pack(
     return 1;
 }
 
+static int read_charset_file_into_bitmap(const char *path, uint8_t *bitmap) {
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        fprintf(stderr, "bake_font: failed to open '%s' for reading\n", path);
+        return 0;
+    }
+
+    uint8_t buf[4096 + 4];
+    size_t buffered = 0u;
+    size_t file_offset = 0u;
+
+    for (;;) {
+        size_t n = fread(buf + buffered, 1u, 4096u, f);
+        int read_err = ferror(f);
+        int at_eof = feof(f);
+        if (read_err) {
+            fprintf(stderr, "bake_font: failed while reading '%s'\n", path);
+            fclose(f);
+            return 0;
+        }
+        size_t avail = buffered + n;
+        size_t pos = 0u;
+        while (pos < avail) {
+            size_t need = utf8_expected_len(buf[pos]);
+            if (need == 0u) {
+                fprintf(stderr, "bake_font: invalid UTF-8 sequence in '%s' at byte offset %zu\n", path, file_offset + pos);
+                fclose(f);
+                return 0;
+            }
+            if (pos + need > avail) {
+                if (at_eof) {
+                    fprintf(stderr, "bake_font: invalid UTF-8 sequence in '%s' at byte offset %zu\n", path, file_offset + pos);
+                    fclose(f);
+                    return 0;
+                }
+                break;
+            }
+            size_t start = pos;
+            uint32_t cp = 0u;
+            if (!decode_utf8_char(buf, avail, &pos, &cp)) {
+                fprintf(stderr, "bake_font: invalid UTF-8 sequence in '%s' at byte offset %zu\n", path, file_offset + start);
+                fclose(f);
+                return 0;
+            }
+            if (cp < 0x20u || cp == 0x7Fu || cp == 0xFEFFu) {
+                continue;
+            }
+            cp_bitmap_set(bitmap, cp);
+        }
+        file_offset += pos;
+        buffered = avail - pos;
+        if (buffered > 0u) {
+            memmove(buf, buf + pos, buffered);
+        }
+        if (at_eof) {
+            break;
+        }
+    }
+
+    if (fclose(f) != 0) {
+        fprintf(stderr, "bake_font: failed to close '%s'\n", path);
+        return 0;
+    }
+    return 1;
+}
+
 static int write_file_bytes(const char *path, const uint8_t *data, size_t len) {
     FILE *f = fopen(path, "wb");
     if (!f) {
@@ -403,12 +542,13 @@ static int write_blood_file(
 static void print_usage(void) {
     fprintf(stderr,
         "Usage: bake_font --input <font.ttf|otf> [options]\n"
-        "  --input <path>        TrueType/OpenType font file (required)\n"
+        "  --input <path>        TrueType or OpenType font file (required)\n"
         "  --size <px>           Pixel em size (default: 28, range: 8..128)\n"
         "  --spread <px>         SDF spread radius in pixels (default: 3, range: 2..32)\n"
         "  --padding <px>        Atlas gutter between glyphs in pixels (default: 1)\n"
         "  --width <px>          Fixed atlas width (default: auto, max: 8192)\n"
         "  --height <px>         Fixed atlas height (default: auto, max: 8192)\n"
+        "  --charset-file <path> UTF-8 file of extra codepoints to bake with ASCII 32..126\n"
         "  --out <file.bsdf>     Output BSDF binary file\n"
         "  --blood-out <file>    Output // @generated Blood file\n"
         "  --fn-name <name>      Blood function name (default: render.default_font_sdf_bytes)\n");
@@ -416,6 +556,7 @@ static void print_usage(void) {
 
 int main(int argc, char **argv) {
     const char *input_path = NULL;
+    const char *charset_file = NULL;
     const char *out_path = NULL;
     const char *blood_out_path = NULL;
     const char *fn_name = "render.default_font_sdf_bytes";
@@ -438,6 +579,8 @@ int main(int argc, char **argv) {
             fixed_w_ul = strtoul(argv[++i], NULL, 10);
         } else if (strcmp(argv[i], "--height") == 0 && i + 1 < argc) {
             fixed_h_ul = strtoul(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--charset-file") == 0 && i + 1 < argc) {
+            charset_file = argv[++i];
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             out_path = argv[++i];
         } else if (strcmp(argv[i], "--blood-out") == 0 && i + 1 < argc) {
@@ -482,9 +625,47 @@ int main(int argc, char **argv) {
     uint32_t fixed_w = (uint32_t)fixed_w_ul;
     uint32_t fixed_h = (uint32_t)fixed_h_ul;
 
+    uint8_t *cp_bitmap = (uint8_t *)calloc(UNICODE_BITMAP_BYTES, 1u);
+    if (!cp_bitmap) {
+        fprintf(stderr, "bake_font: out of memory allocating codepoint bitmap\n");
+        return 1;
+    }
+    for (uint32_t cp = ASCII_FIRST; cp <= ASCII_LAST; ++cp) {
+        cp_bitmap_set(cp_bitmap, cp);
+    }
+    if (charset_file && !read_charset_file_into_bitmap(charset_file, cp_bitmap)) {
+        free(cp_bitmap);
+        return 1;
+    }
+    size_t unique_count = 0u;
+    for (uint32_t cp = 0u; cp <= UNICODE_MAX_CP; ++cp) {
+        if (cp_bitmap_get(cp_bitmap, cp)) {
+            unique_count++;
+        }
+    }
+    if (unique_count > (size_t)BSDF_MAX_GLYPHS) {
+        fprintf(stderr, "bake_font: glyph count %zu exceeds maximum %u\n", unique_count, BSDF_MAX_GLYPHS);
+        free(cp_bitmap);
+        return 1;
+    }
+    uint32_t *cp_data = (uint32_t *)malloc(unique_count * sizeof(uint32_t));
+    if (!cp_data) {
+        fprintf(stderr, "bake_font: out of memory allocating codepoints\n");
+        free(cp_bitmap);
+        return 1;
+    }
+    size_t cp_idx = 0u;
+    for (uint32_t cp = 0u; cp <= UNICODE_MAX_CP; ++cp) {
+        if (cp_bitmap_get(cp_bitmap, cp)) {
+            cp_data[cp_idx++] = cp;
+        }
+    }
+    free(cp_bitmap);
+
     FT_Library lib = NULL;
     if (FT_Init_FreeType(&lib) != 0 || !lib) {
         fprintf(stderr, "bake_font: FT_Init_FreeType failed\n");
+        free(cp_data);
         return 1;
     }
 
@@ -500,12 +681,14 @@ int main(int argc, char **argv) {
     if (FT_New_Face(lib, input_path, 0, &face) != 0 || !face) {
         fprintf(stderr, "bake_font: failed to load font '%s'\n", input_path);
         FT_Done_FreeType(lib);
+        free(cp_data);
         return 1;
     }
     if (FT_Set_Pixel_Sizes(face, 0u, (FT_UInt)pixel_size) != 0) {
         fprintf(stderr, "bake_font: FT_Set_Pixel_Sizes(%u) failed\n", pixel_size);
         FT_Done_Face(face);
         FT_Done_FreeType(lib);
+        free(cp_data);
         return 1;
     }
 
@@ -517,18 +700,23 @@ int main(int argc, char **argv) {
         if (!(line_height > 0.0f)) line_height = (float)pixel_size * 1.2f;
     }
 
-    BakedGlyph glyphs[ASCII_COUNT];
-    memset(glyphs, 0, sizeof(glyphs));
-
+    size_t glyph_count = unique_count;
     int exit_code = 1;
+    BakedGlyph *glyphs = (BakedGlyph *)calloc(glyph_count, sizeof(BakedGlyph));
     BakedKerning *kerns = NULL;
+    PackOrder *order = NULL;
     uint8_t *atlas_r8 = NULL;
     ByteBuf bsdf = { NULL, 0u, 0u };
+    if (!glyphs) goto cleanup;
 
-    for (uint32_t i = 0u; i < ASCII_COUNT; ++i) {
-        uint32_t cp = ASCII_FIRST + i;
+    for (size_t i = 0u; i < glyph_count; ++i) {
+        uint32_t cp = cp_data[i];
         glyphs[i].codepoint = cp;
         FT_UInt gidx = FT_Get_Char_Index(face, (FT_ULong)cp);
+        if (gidx == 0u && (cp < ASCII_FIRST || cp > ASCII_LAST)) {
+            fprintf(stderr, "bake_font: font '%s' is missing glyph for U+%04X\n", input_path, cp);
+            goto cleanup;
+        }
         glyphs[i].glyph_index = (uint32_t)gidx;
 
         if (FT_Load_Glyph(face, gidx, FT_LOAD_NO_HINTING | FT_LOAD_NO_BITMAP) != 0) {
@@ -590,52 +778,23 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Extract deterministic kerning pairs in ascending (left_cp, right_cp) order. */
-    size_t kern_count = 0u;
-    size_t kern_cap = 256u;
-    kerns = (BakedKerning *)malloc(kern_cap * sizeof(BakedKerning));
-    if (!kerns) goto cleanup;
-
-    if (FT_HAS_KERNING(face)) {
-        for (uint32_t l = 0u; l < ASCII_COUNT; ++l) {
-            if (glyphs[l].glyph_index == 0u) continue;
-            for (uint32_t r = 0u; r < ASCII_COUNT; ++r) {
-                if (glyphs[r].glyph_index == 0u) continue;
-                FT_Vector delta = { 0, 0 };
-                if (FT_Get_Kerning(face, glyphs[l].glyph_index, glyphs[r].glyph_index, FT_KERNING_UNFITTED, &delta) == 0) {
-                    if (delta.x != 0) {
-                        if (kern_count == kern_cap) {
-                            kern_cap *= 2u;
-                            BakedKerning *next = (BakedKerning *)realloc(kerns, kern_cap * sizeof(BakedKerning));
-                            if (!next) goto cleanup;
-                            kerns = next;
-                        }
-                        kerns[kern_count].left_cp = glyphs[l].codepoint;
-                        kerns[kern_count].right_cp = glyphs[r].codepoint;
-                        kerns[kern_count].kern_px = (float)delta.x / 64.0f;
-                        kern_count++;
-                    }
-                }
-            }
-        }
-    }
-
-    /* Deterministic shelf pack. */
-    PackOrder order[ASCII_COUNT];
-    for (size_t i = 0u; i < ASCII_COUNT; ++i) {
+    /* Deterministic shelf pack before kerning extraction so unpackable charsets fail immediately. */
+    order = (PackOrder *)malloc(glyph_count * sizeof(PackOrder));
+    if (!order) goto cleanup;
+    for (size_t i = 0u; i < glyph_count; ++i) {
         order[i].idx = i;
         order[i].w = glyphs[i].bmp_w;
         order[i].h = glyphs[i].bmp_h;
         order[i].cp = glyphs[i].codepoint;
     }
-    qsort(order, ASCII_COUNT, sizeof(PackOrder), cmp_pack_order);
+    qsort(order, glyph_count, sizeof(PackOrder), cmp_pack_order);
 
     uint32_t atlas_w = fixed_w;
     uint32_t atlas_h = fixed_h;
     int packed = 0;
 
     if (atlas_w > 0u && atlas_h > 0u) {
-        packed = try_shelf_pack(glyphs, order, ASCII_COUNT, atlas_w, atlas_h, padding);
+        packed = try_shelf_pack(glyphs, order, glyph_count, atlas_w, atlas_h, padding);
     } else {
         static const uint32_t CANDIDATES[][2] = {
             { 128u, 128u },
@@ -646,13 +805,17 @@ int main(int argc, char **argv) {
             { 1024u, 512u },
             { 1024u, 1024u },
             { 2048u, 1024u },
-            { 2048u, 2048u }
+            { 2048u, 2048u },
+            { 4096u, 2048u },
+            { 4096u, 4096u },
+            { 8192u, 4096u },
+            { 8192u, 8192u }
         };
         size_t nc = sizeof(CANDIDATES) / sizeof(CANDIDATES[0]);
         for (size_t ci = 0u; ci < nc; ++ci) {
             uint32_t cw = fixed_w > 0u ? fixed_w : CANDIDATES[ci][0];
             uint32_t ch = fixed_h > 0u ? fixed_h : CANDIDATES[ci][1];
-            if (try_shelf_pack(glyphs, order, ASCII_COUNT, cw, ch, padding)) {
+            if (try_shelf_pack(glyphs, order, glyph_count, cw, ch, padding)) {
                 atlas_w = cw;
                 atlas_h = ch;
                 packed = 1;
@@ -670,11 +833,49 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
+    /* Extract deterministic kerning pairs in ascending (left_cp, right_cp) order.
+       Skip O(N^2) kerning queries above MAX_KERNING_GLYPHS to keep large charsets bounded. */
+    size_t kern_count = 0u;
+    size_t kern_cap = 256u;
+    kerns = (BakedKerning *)malloc(kern_cap * sizeof(BakedKerning));
+    if (!kerns) goto cleanup;
+
+    if (FT_HAS_KERNING(face) && glyph_count <= (size_t)MAX_KERNING_GLYPHS) {
+        for (size_t l = 0u; l < glyph_count; ++l) {
+            if (glyphs[l].glyph_index == 0u) continue;
+            for (size_t r = 0u; r < glyph_count; ++r) {
+                if (glyphs[r].glyph_index == 0u) continue;
+                FT_Vector delta = { 0, 0 };
+                if (FT_Get_Kerning(face, glyphs[l].glyph_index, glyphs[r].glyph_index, FT_KERNING_UNFITTED, &delta) == 0) {
+                    if (delta.x != 0) {
+                        if (kern_count >= (size_t)BSDF_MAX_KERNINGS) {
+                            fprintf(stderr, "bake_font: kerning pair count exceeds maximum %u\n", BSDF_MAX_KERNINGS);
+                            goto cleanup;
+                        }
+                        if (kern_count == kern_cap) {
+                            kern_cap *= 2u;
+                            BakedKerning *next = (BakedKerning *)realloc(kerns, kern_cap * sizeof(BakedKerning));
+                            if (!next) goto cleanup;
+                            kerns = next;
+                        }
+                        kerns[kern_count].left_cp = glyphs[l].codepoint;
+                        kerns[kern_count].right_cp = glyphs[r].codepoint;
+                        kerns[kern_count].kern_px = (float)delta.x / 64.0f;
+                        kern_count++;
+                    }
+                }
+            }
+        }
+    } else if (FT_HAS_KERNING(face)) {
+        fprintf(stderr, "bake_font: note: skipping O(N^2) kerning extraction for %zu glyphs (limit %u)\n",
+            glyph_count, MAX_KERNING_GLYPHS);
+    }
+
     size_t atlas_bytes = (size_t)atlas_w * (size_t)atlas_h;
     atlas_r8 = (uint8_t *)calloc(atlas_bytes, 1u);
     if (!atlas_r8) goto cleanup;
 
-    for (size_t i = 0u; i < ASCII_COUNT; ++i) {
+    for (size_t i = 0u; i < glyph_count; ++i) {
         const BakedGlyph *g = &glyphs[i];
         if (!g->pixels || g->bmp_w == 0u || g->bmp_h == 0u) continue;
         for (uint32_t y = 0u; y < g->bmp_h; ++y) {
@@ -697,12 +898,12 @@ int main(int argc, char **argv) {
     if (!buf_push_f32_le(&bsdf, line_height)) goto cleanup;
     if (!buf_push_f32_le(&bsdf, ascent)) goto cleanup;
     if (!buf_push_f32_le(&bsdf, descent)) goto cleanup;
-    if (!buf_push_u32_le(&bsdf, (uint32_t)ASCII_COUNT)) goto cleanup;
+    if (!buf_push_u32_le(&bsdf, (uint32_t)glyph_count)) goto cleanup;
     if (!buf_push_u32_le(&bsdf, (uint32_t)kern_count)) goto cleanup;
 
     float inv_w = 1.0f / (float)atlas_w;
     float inv_h = 1.0f / (float)atlas_h;
-    for (size_t i = 0u; i < ASCII_COUNT; ++i) {
+    for (size_t i = 0u; i < glyph_count; ++i) {
         const BakedGlyph *g = &glyphs[i];
         float uv_x = (g->bmp_w > 0u) ? ((float)g->atlas_x * inv_w) : 0.0f;
         float uv_y = (g->bmp_h > 0u) ? ((float)g->atlas_y * inv_h) : 0.0f;
@@ -736,23 +937,28 @@ int main(int argc, char **argv) {
     }
     if (blood_out_path && !write_blood_file(
         blood_out_path, fn_name, input_path, pixel_size, spread_px,
-        atlas_w, atlas_h, ASCII_COUNT, (uint32_t)kern_count,
+        atlas_w, atlas_h, (uint32_t)glyph_count, (uint32_t)kern_count,
         bsdf.data, bsdf.len, sha_hex
     )) {
         goto cleanup;
     }
 
-    printf("baked %s -> %ux%u R8 SDF (%u glyphs, %zu kerning pairs, %zu bytes, sha256=%s)\n",
-        input_path, atlas_w, atlas_h, ASCII_COUNT, kern_count, bsdf.len, sha_hex);
+    printf("baked %s -> %ux%u R8 SDF (%zu glyphs, %zu kerning pairs, %zu bytes, sha256=%s)\n",
+        input_path, atlas_w, atlas_h, glyph_count, kern_count, bsdf.len, sha_hex);
     exit_code = 0;
 
 cleanup:
     free(bsdf.data);
     free(atlas_r8);
+    free(order);
     free(kerns);
-    for (size_t i = 0u; i < ASCII_COUNT; ++i) {
-        free(glyphs[i].pixels);
+    if (glyphs) {
+        for (size_t i = 0u; i < glyph_count; ++i) {
+            free(glyphs[i].pixels);
+        }
+        free(glyphs);
     }
+    free(cp_data);
     FT_Done_Face(face);
     FT_Done_FreeType(lib);
     return exit_code;

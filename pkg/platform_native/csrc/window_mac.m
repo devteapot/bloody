@@ -764,12 +764,14 @@ static NSString *bpnExtractString(id stringObj) {
                 }
                 break;
             }
-            uint64_t kbit = keyMask(event.keyCode);
-            if (kbit && (keys & kbit) == 0ull) pendingPressed |= kbit;
-            keys |= kbit;
-            uint8_t hid = macKeyToHid(event.keyCode);
-            if (hid && !hidIsSet(hidKeys, hid)) hidSetBit(pendingHidPressed, hid);
-            hidSetBit(hidKeys, hid);
+            if (!event.isARepeat) {
+                uint64_t kbit = keyMask(event.keyCode);
+                if (kbit && (keys & kbit) == 0ull) pendingPressed |= kbit;
+                keys |= kbit;
+                uint8_t hid = macKeyToHid(event.keyCode);
+                if (hid && !hidIsSet(hidKeys, hid)) hidSetBit(pendingHidPressed, hid);
+                hidSetBit(hidKeys, hid);
+            }
             if (textInputEnabled && focused &&
                 !(event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand))) {
                 if ([self.contentView isKindOfClass:[BpnMetalView class]]) {
@@ -825,6 +827,25 @@ static NSString *bpnExtractString(id stringObj) {
                 hidClearBit(hidKeys, 230);
             }
             if (flags & NSEventModifierFlagCommand) {
+                if (!hidIsSet(hidKeys, 227) && !hidIsSet(hidKeys, 231)) {
+                    // macOS can swallow keyup events for non-modifier keys held during Command chords.
+                    uint64_t modKeys = (1ull << 20) | (1ull << 21);
+                    uint64_t nonModKeys = keys & ~modKeys;
+                    if (nonModKeys) {
+                        pendingReleased |= nonModKeys;
+                        keys &= modKeys;
+                    }
+                    uint64_t keep0 = 1ull << 57;      // CapsLock
+                    uint64_t keep3 = 0xFFull << 32;   // HID 224..231 modifiers
+                    pendingHidReleased[0] |= hidKeys[0] & ~keep0;
+                    hidKeys[0] &= keep0;
+                    pendingHidReleased[1] |= hidKeys[1];
+                    hidKeys[1] = 0ull;
+                    pendingHidReleased[2] |= hidKeys[2];
+                    hidKeys[2] = 0ull;
+                    pendingHidReleased[3] |= hidKeys[3] & ~keep3;
+                    hidKeys[3] &= keep3;
+                }
                 if (!hidIsSet(hidKeys, 227)) hidSetBit(pendingHidPressed, 227);
                 hidSetBit(hidKeys, 227);
             } else {

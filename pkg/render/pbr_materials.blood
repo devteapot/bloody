@@ -15,7 +15,7 @@ pub fn render.MaterialShaderHandle.is_valid(h: render.MaterialShaderHandle) -> b
 	h.gen != 0u32
 }
 
-/// Generational handle to a custom opaque PBR material instance created via
+/// Generational handle to a custom opaque or alpha-masked PBR material instance created via
 /// `render.GpuCache.create_material` or `render.GpuCache.create_material_unbound`.
 @derive(Copy, bloody_core.CanonicalEq, std.Hash, std.Show, std.Json)
 pub struct render.MaterialHandle {
@@ -184,8 +184,48 @@ priv fn bytes_find_subslice(haystack: [u8], needle: [u8]) -> Option<u64> {
 	.None
 }
 
-priv fn wgsl_is_ascii_ws(b: u8) -> bool {
-	b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
+/// Returns the UTF-8 byte length of a WGSL line break starting at `pos`, or `0` if none.
+/// Recognizes LF, VT, FF, CR, NEL (`U+0085`), LS (`U+2028`), and PS (`U+2029`).
+priv fn wgsl_line_break_len(b: [u8], pos: u64) -> u64 {
+	let n = b.len()
+	if pos >= n {
+		return 0u64
+	}
+	let c0 = b[pos]
+	if c0 == 10u8 || c0 == 11u8 || c0 == 12u8 || c0 == 13u8 {
+		return 1u64
+	}
+	if c0 == 0xC2u8 && pos + 1u64 < n && b[pos + 1u64] == 0x85u8 {
+		return 2u64
+	}
+	if c0 == 0xE2u8 && pos + 2u64 < n && b[pos + 1u64] == 0x80u8
+		&& (b[pos + 2u64] == 0xA8u8 || b[pos + 2u64] == 0xA9u8)
+	{
+		return 3u64
+	}
+	0u64
+}
+
+/// Returns the UTF-8 byte length of WGSL blankspace starting at `pos`, or `0` if none.
+priv fn wgsl_blankspace_len(b: [u8], pos: u64) -> u64 {
+	let n = b.len()
+	if pos >= n {
+		return 0u64
+	}
+	let c0 = b[pos]
+	if c0 == 32u8 || c0 == 9u8 {
+		return 1u64
+	}
+	let lb = wgsl_line_break_len(b, pos)
+	if lb > 0u64 {
+		return lb
+	}
+	if c0 == 0xE2u8 && pos + 2u64 < n && b[pos + 1u64] == 0x80u8
+		&& (b[pos + 2u64] == 0x8Eu8 || b[pos + 2u64] == 0x8Fu8)
+	{
+		return 3u64
+	}
+	0u64
 }
 
 priv fn wgsl_is_ident_cont(b: u8) -> bool {
@@ -195,16 +235,27 @@ priv fn wgsl_is_ident_cont(b: u8) -> bool {
 		|| b == 95u8
 }
 
-/// Advances `pos` past ASCII whitespace, WGSL `//` line comments, and nested `/* ... */` block comments.
+/// Returns true if byte `b[pos]` is part of a WGSL identifier (ASCII `[0-9A-Za-z_]` or any
+/// non-ASCII UTF-8 byte that is not WGSL blankspace/line-break).
+priv fn wgsl_is_ident_byte(b: [u8], pos: u64) -> bool {
+	if pos >= b.len() {
+		return false
+	}
+	let c = b[pos]
+	wgsl_is_ident_cont(c) || (c >= 0x80u8 && wgsl_blankspace_len(b, pos) == 0u64)
+}
+
+/// Advances `pos` past WGSL blankspace, `//` line comments, and nested `/* ... */` block comments.
 priv fn wgsl_skip_trivia(b: [u8], pos: u64) -> u64 {
 	let n = b.len()
 	let i = pos
 	while i < n {
-		if wgsl_is_ascii_ws(b[i]) {
-			i += 1u64
+		let ws_len = wgsl_blankspace_len(b, i)
+		if ws_len > 0u64 {
+			i += ws_len
 		} else if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 47u8 {
 			i += 2u64
-			while i < n && b[i] != 10u8 && b[i] != 13u8 {
+			while i < n && wgsl_line_break_len(b, i) == 0u64 {
 				i += 1u64
 			}
 		} else if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 42u8 {
@@ -274,7 +325,7 @@ priv fn validate_custom_material_wgsl_groups(wgsl: str) fails { gpu_api.Error } 
 			if j + 5u64 <= n
 				&& b[j] == 103u8 && b[j + 1u64] == 114u8 && b[j + 2u64] == 111u8
 				&& b[j + 3u64] == 117u8 && b[j + 4u64] == 112u8
-				&& (j + 5u64 == n || !wgsl_is_ident_cont(b[j + 5u64]))
+				&& (j + 5u64 == n || !wgsl_is_ident_byte(b.view_of(), j + 5u64))
 			{
 				let k = wgsl_skip_trivia(b.view_of(), j + 5u64)
 				if k >= n || b[k] != 40u8 {
@@ -299,12 +350,46 @@ priv fn validate_custom_material_wgsl_groups(wgsl: str) fails { gpu_api.Error } 
 	}
 }
 
+/// Rejects any standalone `discard` identifier token outside comments so custom materials
+/// cannot diverge from the masked depth prepass and shadow passes.
+priv fn validate_custom_material_wgsl_no_discard(wgsl: str) fails { gpu_api.Error } {
+	let b = std.bytes.of_str(wgsl)
+	let n = b.len()
+	let i: u64 = 0u64
+	while i < n {
+		i = wgsl_skip_trivia(b.view_of(), i)
+		if i >= n {
+			break
+		}
+		if wgsl_is_ident_byte(b.view_of(), i) {
+			let start = i
+			while i < n && wgsl_is_ident_byte(b.view_of(), i) {
+				i += 1u64
+			}
+			if i - start == 7u64
+				&& b[start] == 100u8
+				&& b[start + 1u64] == 105u8
+				&& b[start + 2u64] == 115u8
+				&& b[start + 3u64] == 99u8
+				&& b[start + 4u64] == 97u8
+				&& b[start + 5u64] == 114u8
+				&& b[start + 6u64] == 100u8
+			{
+				fail gpu_api.Error.DeviceError("custom material WGSL cannot use discard; use AlphaMode.Mask for alpha-tested coverage")
+			}
+		} else {
+			i += 1u64
+		}
+	}
+}
+
 /// Composes the full PBR WGSL module with `wgsl` spliced into the custom material hook slot.
 priv fn compose_custom_material_wgsl(wgsl: str) -> str fails { gpu_api.Error } {
 	if wgsl.is_empty() {
 		fail gpu_api.Error.BadState
 	}
 	validate_custom_material_wgsl_groups(wgsl)?
+	validate_custom_material_wgsl_no_discard(wgsl)?
 	let base = std.bytes.of_str(render.SHADER_PBR_WGSL)
 	let begin_marker = std.bytes.of_str("// __BLOODY_CUSTOM_MATERIAL_BEGIN__")
 	let end_marker = std.bytes.of_str("// __BLOODY_CUSTOM_MATERIAL_END__")
@@ -334,14 +419,16 @@ priv fn compose_custom_material_wgsl(wgsl: str) -> str fails { gpu_api.Error } {
 	}
 }
 
-/// Compiles a custom opaque PBR fragment shader and builds its three static opaque pipelines
-/// for front-face, mirrored-scale, and double-sided draws once for sharing across `MaterialHandle`
-/// instances.
+/// Compiles a custom opaque or alpha-masked PBR fragment shader and builds its three static
+/// pipelines for front-face, mirrored-scale, and double-sided draws once for sharing across
+/// `MaterialHandle` instances.
 ///
 /// Trust model: `wgsl` is trusted application shader source spliced directly into the engine PBR
 /// WGSL module. Do not pass untrusted user-supplied strings. Any `@group(N)` attribute where `N`
 /// is not literal `1` is rejected with `gpu_api.Error.BadState` because `@group(0)` is reserved
-/// for engine PBR bindings and groups `>= 2` are not bound by the renderer.
+/// for engine PBR bindings and groups `>= 2` are not bound by the renderer. Standalone `discard`
+/// tokens outside comments are rejected with `gpu_api.Error.DeviceError` so custom shaders cannot
+/// diverge from the masked shadow and depth prepasses; use `AlphaMode.Mask` instead.
 ///
 /// The WGSL snippet must define `fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut`
 /// and place all custom bindings in `@group(1)`.

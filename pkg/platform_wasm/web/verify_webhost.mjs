@@ -896,6 +896,226 @@ check("R2-S8-38: attachWebInput blur with held pointer button invokes onPointerU
   input.detach();
 });
 
+check("keyboard repeat after blur does not resurrect keys or fire hid_pressed", () => {
+  const canvas = new FakeElement("canvas");
+  const keyEvents = [];
+  const input = attachWebInput(canvas, {
+    onKeyDown: (code) => keyEvents.push(["down", code]),
+    onKeyUp: (code) => keyEvents.push(["up", code]),
+  });
+  const sent = { hid: new Uint32Array(8), pressed: new Uint32Array(8), released: new Uint32Array(8) };
+  const exp = {
+    bloody_wasm_hid_set_u32: (i, v) => { sent.hid[i] = v; },
+    bloody_wasm_hid_set_edges_u32: (i, p, r) => { sent.pressed[i] = p; sent.released[i] = r; },
+  };
+  const sync = () => {
+    sent.hid.fill(0); sent.pressed.fill(0); sent.released.fill(0);
+    input.syncToWasm(exp);
+  };
+
+  win.fire("keydown", { code: "KeyW", target: body });
+  sync();
+  assert.equal(sent.hid[0], 1 << 26);
+  assert.equal(sent.pressed[0], 1 << 26);
+  assert.equal(sent.released[0], 0);
+
+  win.fire("blur");
+  sync();
+  assert.equal(input.keysDown.size, 0);
+  assert.equal(sent.hid[0], 0);
+  assert.equal(sent.pressed[0], 0);
+  assert.equal(sent.released[0], 1 << 26);
+
+  win.fire("keydown", { code: "KeyW", repeat: true, target: body });
+  sync();
+  assert.equal(input.keysDown.size, 0, "repeat after blur must not re-add key to keysDown");
+  assert.ok(input.getHidWords().every((w) => w === 0), "repeat after blur must not set HID state");
+  assert.equal(sent.hid[0], 0);
+  assert.equal(sent.pressed[0], 0, "repeat after blur must not fire hid_pressed");
+  assert.equal(sent.released[0], 0);
+  assert.deepEqual(keyEvents, [["down", "KeyW"], ["up", "KeyW"]]);
+
+  win.fire("keyup", { code: "KeyW", target: body });
+  sync();
+  assert.equal(sent.released[0], 0, "physical keyup after blur must not emit a duplicate release");
+  assert.deepEqual(keyEvents, [["down", "KeyW"], ["up", "KeyW"]]);
+
+  win.fire("keydown", { code: "KeyW", repeat: false, target: body });
+  sync();
+  assert.equal(sent.hid[0], 1 << 26);
+  assert.equal(sent.pressed[0], 1 << 26);
+  input.detach();
+});
+
+check("Meta keydown releases held non-modifier keys without dropping pointer buttons and ignores Cmd chords", () => {
+  const canvas = new FakeElement("canvas");
+  const keyEvents = [];
+  const pointerUps = [];
+  const input = attachWebInput(canvas, {
+    onKeyDown: (code) => keyEvents.push(["down", code]),
+    onKeyUp: (code) => keyEvents.push(["up", code]),
+    onPointerUp: (_x, _y, b) => pointerUps.push(b),
+  });
+  const sent = { hid: new Uint32Array(8), pressed: new Uint32Array(8), released: new Uint32Array(8) };
+  const exp = {
+    bloody_wasm_hid_set_u32: (i, v) => { sent.hid[i] = v; },
+    bloody_wasm_hid_set_edges_u32: (i, p, r) => { sent.pressed[i] = p; sent.released[i] = r; },
+  };
+  const sync = () => {
+    sent.hid.fill(0); sent.pressed.fill(0); sent.released.fill(0);
+    input.syncToWasm(exp);
+  };
+
+  canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 10, clientY: 12 });
+  win.fire("keydown", { code: "KeyW", target: body });
+  win.fire("keydown", { code: "ShiftLeft", target: body });
+  sync();
+  keyEvents.length = 0;
+
+  win.fire("keydown", { code: "MetaLeft", metaKey: true, target: body });
+  sync();
+  assert.equal(input.keysDown.has("KeyW"), false, "MetaLeft must release held non-modifier keys");
+  assert.equal(input.keysDown.has("ShiftLeft"), true, "MetaLeft must preserve held modifier keys");
+  assert.equal(input.keysDown.has("MetaLeft"), true);
+  assert.equal(sent.hid[0] & (1 << 26), 0);
+  assert.equal(sent.released[0], 1 << 26, "released non-modifier key must latch hid_released");
+  assert.equal(input.getPointer().buttons, 1, "MetaLeft must not drop held pointer buttons");
+  assert.deepEqual(pointerUps, []);
+  assert.deepEqual(keyEvents, [["up", "KeyW"], ["down", "MetaLeft"]]);
+
+  keyEvents.length = 0;
+  assert.equal(win.fire("keydown", { code: "KeyC", metaKey: true, target: body }).defaultPrevented, false);
+  assert.equal(win.fire("keydown", { code: "ArrowLeft", metaKey: true, target: body }).defaultPrevented, false);
+  sync();
+  assert.equal(input.keysDown.has("KeyC"), false, "Cmd+C must not enter keysDown");
+  assert.equal(input.keysDown.has("ArrowLeft"), false, "Cmd+ArrowLeft must not enter keysDown");
+  assert.equal(sent.hid[0] & (1 << 6), 0, "Cmd+C must not set HID bit");
+  assert.equal(sent.pressed[0] & (1 << 6), 0, "Cmd+C must not fire hid_pressed");
+  assert.deepEqual(keyEvents, []);
+
+  // Release MetaLeft with no KeyC keyup (macOS swallows chord keyups).
+  win.fire("keyup", { code: "MetaLeft", metaKey: false, target: body });
+  sync();
+  assert.equal(input.keysDown.has("KeyC"), false);
+  assert.equal(input.keysDown.has("MetaLeft"), false);
+  assert.equal(input.keysDown.has("ShiftLeft"), true);
+  assert.equal(input.getPointer().buttons, 1);
+
+  // MetaRight also releases held non-modifier keys without dropping pointer buttons.
+  win.fire("keydown", { code: "KeyD", target: body });
+  sync();
+  win.fire("keydown", { code: "MetaRight", metaKey: true, target: body });
+  sync();
+  assert.equal(input.keysDown.has("KeyD"), false);
+  assert.equal(sent.released[0], 1 << 7);
+  assert.equal(input.getPointer().buttons, 1);
+
+  // onKeyUp still clears a previously accepted key even if modifier state changed.
+  win.fire("keyup", { code: "MetaRight", metaKey: false, target: body });
+  win.fire("keydown", { code: "KeyE", target: body });
+  sync();
+  win.fire("keyup", { code: "KeyE", metaKey: true, target: body });
+  sync();
+  assert.equal(input.keysDown.has("KeyE"), false);
+  assert.equal(sent.hid[0] & (1 << 8), 0);
+  assert.equal(sent.released[0], 1 << 8);
+
+  // Focusing a DOM text input and pressing Meta releases already-held non-modifier keys
+  // without accepting the DOM-owned Meta key.
+  win.fire("keydown", { code: "KeyW", target: body });
+  sync();
+  assert.equal(input.keysDown.has("KeyW"), true);
+  const textInput = new FakeElement("input");
+  doc.activeElement = textInput;
+  keyEvents.length = 0;
+  win.fire("keydown", { code: "MetaLeft", metaKey: true, target: textInput });
+  win.fire("keyup", { code: "MetaLeft", metaKey: false, target: textInput });
+  doc.activeElement = body;
+  sync();
+  assert.equal(input.keysDown.has("KeyW"), false, "Meta while DOM input focused must release previously held KeyW");
+  assert.equal(input.keysDown.has("MetaLeft"), false, "DOM-owned MetaLeft must not be accepted into game keysDown");
+  assert.equal(sent.hid[0] & (1 << 26), 0);
+  assert.equal(sent.released[0] & (1 << 26), 1 << 26);
+  assert.deepEqual(keyEvents, [["up", "KeyW"]]);
+  input.detach();
+});
+
+check("Ctrl+W and Alt+A still register normally without filtering Ctrl or Alt", () => {
+  const canvas = new FakeElement("canvas");
+  const input = attachWebInput(canvas);
+  const sent = { hid: new Uint32Array(8), pressed: new Uint32Array(8), released: new Uint32Array(8) };
+  const exp = {
+    bloody_wasm_hid_set_u32: (i, v) => { sent.hid[i] = v; },
+    bloody_wasm_hid_set_edges_u32: (i, p, r) => { sent.pressed[i] = p; sent.released[i] = r; },
+  };
+  const sync = () => {
+    sent.hid.fill(0); sent.pressed.fill(0); sent.released.fill(0);
+    input.syncToWasm(exp);
+  };
+
+  win.fire("keydown", { code: "ControlLeft", ctrlKey: true, target: body });
+  win.fire("keydown", { code: "KeyW", ctrlKey: true, target: body });
+  win.fire("keydown", { code: "AltLeft", altKey: true, target: body });
+  win.fire("keydown", { code: "KeyA", altKey: true, target: body });
+  sync();
+  assert.equal(input.keysDown.has("KeyW"), true, "Ctrl+W must register");
+  assert.equal(input.keysDown.has("KeyA"), true, "Alt+A must register");
+  assert.equal(sent.hid[0], (1 << 26) | (1 << 4));
+  assert.equal(sent.pressed[0], (1 << 26) | (1 << 4));
+
+  win.fire("keyup", { code: "KeyW", ctrlKey: true, target: body });
+  win.fire("keyup", { code: "KeyA", altKey: true, target: body });
+  sync();
+  assert.equal(input.keysDown.has("KeyW"), false);
+  assert.equal(input.keysDown.has("KeyA"), false);
+  assert.equal(sent.hid[0], 0);
+  assert.equal(sent.released[0], (1 << 26) | (1 << 4));
+  input.detach();
+});
+
+check("held Space and ArrowDown repeats still call preventDefault without re-firing press state", () => {
+  const canvas = new FakeElement("canvas");
+  const downs = [];
+  const input = attachWebInput(canvas, { onKeyDown: (code) => downs.push(code) });
+  const sent = { hid: new Uint32Array(8), pressed: new Uint32Array(8), released: new Uint32Array(8) };
+  const exp = {
+    bloody_wasm_hid_set_u32: (i, v) => { sent.hid[i] = v; },
+    bloody_wasm_hid_set_edges_u32: (i, p, r) => { sent.pressed[i] = p; sent.released[i] = r; },
+  };
+  const sync = () => {
+    sent.hid.fill(0); sent.pressed.fill(0); sent.released.fill(0);
+    input.syncToWasm(exp);
+  };
+
+  assert.equal(win.fire("keydown", { code: "Space", target: body }).defaultPrevented, true);
+  assert.equal(win.fire("keydown", { code: "ArrowDown", target: body }).defaultPrevented, true);
+  sync();
+  assert.deepEqual(downs, ["Space", "ArrowDown"]);
+
+  assert.equal(win.fire("keydown", { code: "Space", repeat: true, target: body }).defaultPrevented, true);
+  assert.equal(win.fire("keydown", { code: "ArrowDown", repeat: true, target: body }).defaultPrevented, true);
+  sync();
+  assert.deepEqual(downs, ["Space", "ArrowDown"], "repeat events must not re-fire onKeyDown");
+  assert.equal(sent.pressed[1], 0);
+  assert.equal(sent.pressed[2], 0);
+
+  // Even after blur clears held keys, Space/ArrowDown repeats still stop page scroll without resurrecting keys.
+  win.fire("blur");
+  sync();
+  assert.equal(win.fire("keydown", { code: "Space", repeat: true, target: body }).defaultPrevented, true);
+  assert.equal(win.fire("keydown", { code: "ArrowDown", repeat: true, target: body }).defaultPrevented, true);
+  sync();
+  assert.equal(input.keysDown.size, 0);
+  assert.ok(input.getHidWords().every((w) => w === 0));
+  assert.equal(sent.pressed[1], 0);
+  assert.equal(sent.pressed[2], 0);
+
+  // Inside a control selector, repeat does not call preventDefault.
+  const button = new FakeElement("button");
+  assert.equal(win.fire("keydown", { code: "ArrowDown", repeat: true, target: button }).defaultPrevented, false);
+  input.detach();
+});
+
 check("F1+F5+F6: real compiled wasm_smoke.wasm exports all bloody_wasm_* bridges and runs end-to-end under BloodyWebHost", async () => {
   const wasmBytes = fs.readFileSync(wasmSmokePath);
   const mod = new WebAssembly.Module(wasmBytes);

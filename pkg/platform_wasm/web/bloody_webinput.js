@@ -74,6 +74,13 @@ const DOM_CODE_TO_HID = Object.freeze({
   ControlRight: 228, ShiftRight: 229, AltRight: 230, MetaRight: 231,
 });
 
+const MODIFIER_CODES = new Set([
+  "ControlLeft", "ControlRight",
+  "ShiftLeft", "ShiftRight",
+  "AltLeft", "AltRight",
+  "MetaLeft", "MetaRight",
+]);
+
 /**
  * Maps a DOM KeyboardEvent.code string (e.g. "KeyW", "ShiftLeft") to a USB HID Usage Page 0x07 scancode.
  */
@@ -372,22 +379,48 @@ export function attachWebInput(canvas, handlers = {}) {
     return eventInside(e, controlSelector);
   }
 
-  function onKeyDown(e) {
-    if (isDomKey(e)) return;
-    pollPointerLockRequest(lastWasmExports);
-    if (pendingPointerLockRequest === true) applyPointerLockRequest(true);
-    keysDown.add(e.code);
-    setHidBit(domCodeToHid(e.code), true);
-    if (handlers.onKeyDown) handlers.onKeyDown(e.code, e);
+  function releaseNonModifierKeys() {
+    for (const code of Array.from(keysDown)) {
+      if (MODIFIER_CODES.has(code)) continue;
+      keysDown.delete(code);
+      setHidBit(domCodeToHid(code), false);
+      if (handlers.onKeyUp) handlers.onKeyUp(code);
+    }
+  }
+
+  function preventScrollKey(e) {
     const scrolls = e.code === "Space" || e.code.startsWith("Arrow");
     if (scrolls && !keyInside(e, controlSelector)) e.preventDefault();
   }
 
+  function onKeyDown(e) {
+    const isMeta = e.code === "MetaLeft" || e.code === "MetaRight";
+    if (isMeta && !e.repeat) {
+      // macOS swallows keyup events for non-modifier keys held during Command chords.
+      releaseNonModifierKeys();
+    }
+    if (isDomKey(e)) return;
+    const isModifier = MODIFIER_CODES.has(e.code);
+    if (e.metaKey && !isModifier) return;
+    if (e.repeat) {
+      preventScrollKey(e);
+      return;
+    }
+    if (!isMeta && !e.metaKey) {
+      pollPointerLockRequest(lastWasmExports);
+      if (pendingPointerLockRequest === true) applyPointerLockRequest(true);
+    }
+    keysDown.add(e.code);
+    setHidBit(domCodeToHid(e.code), true);
+    if (handlers.onKeyDown) handlers.onKeyDown(e.code, e);
+    preventScrollKey(e);
+  }
+
   function onKeyUp(e) {
-    if (!keysDown.has(e.code) && isDomKey(e)) return;
-    keysDown.delete(e.code);
+    const wasDown = keysDown.delete(e.code);
+    if (!wasDown && isDomKey(e)) return;
     setHidBit(domCodeToHid(e.code), false);
-    if (handlers.onKeyUp) handlers.onKeyUp(e.code, e);
+    if (wasDown && handlers.onKeyUp) handlers.onKeyUp(e.code, e);
   }
 
   function onBlur() {

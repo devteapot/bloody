@@ -322,8 +322,130 @@ pub fn spatial.Mat4.inverse(a: spatial.Mat4) -> Option<spatial.Mat4> {
 	.Some(spatial.Mat4 { m: out })
 }
 
-/// Right-handed orthographic projection for WebGPU clip-space depth `[0, 1]`.
-pub fn spatial.Mat4.orthographic_rh_zo(
+priv fn sanitize_ortho_bounds(lo: f32, hi: f32) -> (f32, f32) {
+	if std.f32.is_finite(lo) && std.f32.is_finite(hi) && hi != lo {
+		let span = hi.to_f64() - lo.to_f64()
+		let inv = 1.0 / span
+		let scale = (2.0 * inv).to_f32()
+		let trans = (-(hi.to_f64() + lo.to_f64()) * inv).to_f32()
+		if std.f32.is_finite(scale) && scale != 0.0f32 && std.f32.is_finite(trans) {
+			return (lo, hi)
+		}
+	}
+	(-1.0f32, 1.0f32)
+}
+
+/// Sanitizes orthographic depth bounds into representably distinct finite `(z_near, z_far)` with
+/// `z_far > z_near`. Negative `z_near` values are preserved.
+pub fn spatial.sanitize_ortho_depth(z_near: f32, z_far: f32) -> (f32, f32) {
+	let zn = if std.f32.is_finite(z_near) { z_near } else { 0.0f32 }
+	let zf = if std.f32.is_finite(z_far) && z_far > zn {
+		z_far
+	} else {
+		let step = std.f32.max(1.0f32, std.f32.abs(zn) * 0.5f32)
+		let cand = zn + step
+		if std.f32.is_finite(cand) && cand > zn {
+			cand
+		} else {
+			return (0.0f32, 1.0f32)
+		}
+	}
+	let span = zf.to_f64() - zn.to_f64()
+	if !std.f64.is_finite(span) || span <= 0.0 {
+		return (0.0f32, 1.0f32)
+	}
+	let inv = (1.0 / span).to_f32()
+	let zf_inv = (zf.to_f64() / span).to_f32()
+	let zn_inv = (zn.to_f64() / span).to_f32()
+	if !std.f32.is_finite(inv) || inv <= 0.0f32 || !std.f32.is_finite(zf_inv) || !std.f32.is_finite(zn_inv) {
+		return (0.0f32, 1.0f32)
+	}
+	(zn, zf)
+}
+
+/// Sanitizes perspective depth bounds into representably distinct positive finite `(z_near, z_far)`
+/// with `z_far > z_near > 0`.
+pub fn spatial.sanitize_persp_depth(z_near: f32, z_far: f32) -> (f32, f32) {
+	let zn = if std.f32.is_finite(z_near) && z_near > 0.0f32 { z_near } else { 0.1f32 }
+	let zf = if std.f32.is_finite(z_far) && z_far > zn {
+		z_far
+	} else {
+		let step = std.f32.max(100.0f32, zn * 0.5f32)
+		let cand = zn + step
+		if std.f32.is_finite(cand) && cand > zn {
+			cand
+		} else {
+			return (0.1f32, 100.0f32)
+		}
+	}
+	let zn64 = zn.to_f64()
+	let zf64 = zf.to_f64()
+	let span = zf64 - zn64
+	if !std.f64.is_finite(span) || span <= 0.0 {
+		return (0.1f32, 100.0f32)
+	}
+	let m10_r = (zn64 / span).to_f32()
+	let m10_f = (zf64 / span).to_f32()
+	let m14 = ((zf64 * zn64) / span).to_f32()
+	if !std.f32.is_finite(m10_r) || !std.f32.is_finite(m10_f) || !std.f32.is_finite(m14) || m14 <= 0.0f32 {
+		return (0.1f32, 100.0f32)
+	}
+	(zn, zf)
+}
+
+/// Sanitizes perspective field of view and aspect ratio into `(focal_y, aspect)` matching
+/// `perspective_rh_reverse_zo` and camera picking rays. Preserves all positive finite aspect
+/// ratios whose horizontal focal length is finite and all FOV values in `(0, PI)`.
+pub fn spatial.sanitize_persp_focal_aspect(fov_y_rad: f32, aspect: f32) -> (f32, f32) {
+	let valid_fov = if std.f32.is_finite(fov_y_rad) && fov_y_rad > 0.0f32 && fov_y_rad < std.f32.PI {
+		fov_y_rad
+	} else {
+		0.9f32
+	}
+	let half = valid_fov * 0.5f32
+	let sin_h = std.f32.sin(half)
+	let cos_h = std.f32.cos(half)
+	let f = if sin_h > 0.0f32 && cos_h > 0.0f32 {
+		let fp = cos_h / sin_h
+		if std.f32.is_finite(fp) && fp > 0.0f32 { fp } else { std.f32.cos(0.45f32) / std.f32.sin(0.45f32) }
+	} else {
+		std.f32.cos(0.45f32) / std.f32.sin(0.45f32)
+	}
+	let asp = if std.f32.is_finite(aspect) && aspect > 0.0f32 {
+		let fx = f / aspect
+		if std.f32.is_finite(fx) && fx > 0.0f32 { aspect } else { 1.0f32 }
+	} else {
+		1.0f32
+	}
+	(f, asp)
+}
+
+priv fn sanitize_persp_params(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> (f32, f32, f32, f32) {
+	let (f, asp) = spatial.sanitize_persp_focal_aspect(fov_y_rad, aspect)
+	let (zn, zf) = spatial.sanitize_persp_depth(z_near, z_far)
+	(f, asp, zn, zf)
+}
+
+/// Computes a scale-aware view-space depth rounding tolerance for camera-relative `delta`
+/// (`world_pos - eye`) along camera forward `fwd` against `plane_z`, independent of camera translation.
+pub fn spatial.view_depth_tolerance(
+	fwd: spatial.Vec3,
+	delta: spatial.Vec3,
+	plane_z: f32,
+	z_near: f32,
+	z_far: f32,
+) -> f32 {
+	let dot_mag = std.f32.abs(fwd.x * delta.x)
+		+ std.f32.abs(fwd.y * delta.y)
+		+ std.f32.abs(fwd.z * delta.z)
+	let span_cap = std.f32.max(z_far - z_near, 0.0f32) * 0.01f32
+	std.f32.min(std.f32.max(std.f32.abs(plane_z), dot_mag) * 2.0e-6f32, span_cap)
+}
+
+/// Right-handed Reverse-Z finite orthographic projection for WebGPU clip-space depth `[0, 1]`.
+/// Maps `z_near` to `1.0` and `z_far` to `0.0`. Use for all orthographic 3D cameras.
+/// Non-finite or degenerate bounds fall back to `[-1, 1]`, and `z_far` must exceed `z_near`.
+pub fn spatial.Mat4.ortho_rh_reverse_zo(
 	left: f32,
 	right: f32,
 	bottom: f32,
@@ -331,17 +453,49 @@ pub fn spatial.Mat4.orthographic_rh_zo(
 	z_near: f32,
 	z_far: f32,
 ) -> spatial.Mat4 {
-	let rl = 1.0f32 / (right - left)
-	let tb = 1.0f32 / (top - bottom)
-	let zn = z_near.to_f64()
-	let zf = z_far.to_f64()
+	let (l, r) = sanitize_ortho_bounds(left, right)
+	let (b, t) = sanitize_ortho_bounds(bottom, top)
+	let (zn_f, zf_f) = spatial.sanitize_ortho_depth(z_near, z_far)
+	let zn = zn_f.to_f64()
+	let zf = zf_f.to_f64()
+	let rl = 1.0 / (r.to_f64() - l.to_f64())
+	let tb = 1.0 / (t.to_f64() - b.to_f64())
+	let inv_depth = 1.0 / (zf - zn)
+	spatial.Mat4 {
+		m: [
+			(2.0 * rl).to_f32(), 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, (2.0 * tb).to_f32(), 0.0f32, 0.0f32,
+			0.0f32, 0.0f32, inv_depth.to_f32(), 0.0f32,
+			(-(r.to_f64() + l.to_f64()) * rl).to_f32(), (-(t.to_f64() + b.to_f64()) * tb).to_f32(), (zf * inv_depth).to_f32(), 1.0f32,
+		],
+	}
+}
+
+/// Right-handed forward-Z orthographic projection for WebGPU clip-space depth `[0, 1]`.
+/// Maps `z_near` to `0.0` and `z_far` to `1.0`. Use only for shadow map projections.
+/// Non-finite or degenerate bounds fall back to `[-1, 1]`, and `z_far` must exceed `z_near`.
+pub fn spatial.Mat4.ortho_rh_forward_zo(
+	left: f32,
+	right: f32,
+	bottom: f32,
+	top: f32,
+	z_near: f32,
+	z_far: f32,
+) -> spatial.Mat4 {
+	let (l, r) = sanitize_ortho_bounds(left, right)
+	let (b, t) = sanitize_ortho_bounds(bottom, top)
+	let (zn_f, zf_f) = spatial.sanitize_ortho_depth(z_near, z_far)
+	let zn = zn_f.to_f64()
+	let zf = zf_f.to_f64()
+	let rl = 1.0 / (r.to_f64() - l.to_f64())
+	let tb = 1.0 / (t.to_f64() - b.to_f64())
 	let fn_inv = 1.0 / (zn - zf)
 	spatial.Mat4 {
 		m: [
-			2.0f32 * rl, 0.0f32, 0.0f32, 0.0f32,
-			0.0f32, 2.0f32 * tb, 0.0f32, 0.0f32,
+			(2.0 * rl).to_f32(), 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, (2.0 * tb).to_f32(), 0.0f32, 0.0f32,
 			0.0f32, 0.0f32, fn_inv.to_f32(), 0.0f32,
-			-(right + left) * rl, -(top + bottom) * tb, (zn * fn_inv).to_f32(), 1.0f32,
+			(-(r.to_f64() + l.to_f64()) * rl).to_f32(), (-(t.to_f64() + b.to_f64()) * tb).to_f32(), (zn * fn_inv).to_f32(), 1.0f32,
 		],
 	}
 }
@@ -382,16 +536,35 @@ pub fn spatial.Mat4.mul_vec4(a: spatial.Mat4, v: spatial.Vec4) -> spatial.Vec4 {
 	}
 }
 
-/// Right-handed perspective projection for WebGPU clip-space depth `[0, 1]`.
-pub fn spatial.Mat4.perspective_rh_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> spatial.Mat4 {
-	let half = fov_y_rad * 0.5f32
-	let f = std.f32.cos(half) / std.f32.sin(half)
-	let zn = z_near.to_f64()
-	let zf = z_far.to_f64()
+/// Right-handed Reverse-Z finite perspective projection for WebGPU clip-space depth `[0, 1]`.
+/// Maps `z_near` to `1.0` and `z_far` to `0.0`. Use for all perspective 3D cameras.
+/// Invalid field of view, aspect ratio, or depth bounds are sanitized to finite positive values.
+pub fn spatial.Mat4.perspective_rh_reverse_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> spatial.Mat4 {
+	let (f, asp, zn_f, zf_f) = sanitize_persp_params(fov_y_rad, aspect, z_near, z_far)
+	let zn = zn_f.to_f64()
+	let zf = zf_f.to_f64()
+	let inv_depth = 1.0 / (zf - zn)
+	spatial.Mat4 {
+		m: [
+			f / asp, 0.0f32, 0.0f32, 0.0f32,
+			0.0f32, f, 0.0f32, 0.0f32,
+			0.0f32, 0.0f32, (zn * inv_depth).to_f32(), -1.0f32,
+			0.0f32, 0.0f32, (zf * zn * inv_depth).to_f32(), 0.0f32,
+		],
+	}
+}
+
+/// Right-handed forward-Z perspective projection for WebGPU clip-space depth `[0, 1]`.
+/// Maps `z_near` to `0.0` and `z_far` to `1.0`. Use only for shadow map projections.
+/// Invalid field of view, aspect ratio, or depth bounds are sanitized to finite positive values.
+pub fn spatial.Mat4.perspective_rh_forward_zo(fov_y_rad: f32, aspect: f32, z_near: f32, z_far: f32) -> spatial.Mat4 {
+	let (f, asp, zn_f, zf_f) = sanitize_persp_params(fov_y_rad, aspect, z_near, z_far)
+	let zn = zn_f.to_f64()
+	let zf = zf_f.to_f64()
 	let inv_depth = 1.0 / (zn - zf)
 	spatial.Mat4 {
 		m: [
-			f / aspect, 0.0f32, 0.0f32, 0.0f32,
+			f / asp, 0.0f32, 0.0f32, 0.0f32,
 			0.0f32, f, 0.0f32, 0.0f32,
 			0.0f32, 0.0f32, (zf * inv_depth).to_f32(), -1.0f32,
 			0.0f32, 0.0f32, (zn * zf * inv_depth).to_f32(), 0.0f32,
