@@ -1,0 +1,1180 @@
+namespace physics3d
+
+priv struct TriMeshStepState3D {
+	pub seen_tri_keys: Set<physics3d.PairId3D>
+	pub seen_trimesh_pairs: Set<physics3d.PairId3D>
+	pub tri_candidates: Vec<TriContactCandidate3D>
+	pub def_tri_a: Vec<u64>
+	pub def_tri_b: Vec<u64>
+	pub def_tri_keys: Vec<physics3d.PairId3D>
+	pub cached_tri_by_pair: Map<physics3d.PairId3D, Vec<physics3d.PairId3D>>
+}
+
+priv fn wm3d_trimesh_step_state_new(active_keys: [physics3d.PairId3D]) -> TriMeshStepState3D {
+	TriMeshStepState3D {
+		seen_tri_keys: Set.new<physics3d.PairId3D>(),
+		seen_trimesh_pairs: Set.new<physics3d.PairId3D>(),
+		tri_candidates: [],
+		def_tri_a: [],
+		def_tri_b: [],
+		def_tri_keys: [],
+		cached_tri_by_pair: wm3d_collect_cached_tri_by_pair(active_keys),
+	}
+}
+
+priv struct TriContactCandidate3D {
+	pub pkey: physics3d.PairId3D
+	pub dyn_row: u64
+	pub mesh_row: u64
+	pub ca: bloody_core.Entity
+	pub cb: bloody_core.Entity
+	pub mesh_is_b: bool
+	pub contact_n: spatial.Vec3
+	pub ga: u64
+	pub gb: u64
+	pub pair_thresh: f32
+	pub is_trig: bool
+	pub from_cache: bool
+	pub is_face: bool
+	pub max_depth: f32
+	pub tri_a: Vec3D64
+	pub tri_b: Vec3D64
+	pub tri_c: Vec3D64
+	pub tri_wn: Vec3D64
+	pub points: Vec<physics3d.ManifoldPoint3D>
+}
+
+priv fn wm3d_lookup_trimesh(
+	e: bloody_core.Entity,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+) -> Option<view physics3d.TriMesh3D> from { meshes } {
+	match meshes.get_view(physics3d.entity_key_3d(e)) {
+		.Some(m) => {
+			if !m.bvh.entries.is_empty() && aabb_is_valid(m.local_bounds) {
+				.Some(m)
+			} else {
+				.None
+			}
+		}
+		.None => .None,
+	}
+}
+
+priv fn wm3d_trimesh_geom_sig(
+	h_in: u64,
+	e: bloody_core.Entity,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+) -> u64 {
+	// Use precomputed TriMesh3D.geom_sig so triangles are never rehashed per step.
+	match wm3d_lookup_trimesh(e, meshes) {
+		.Some(mesh) => {
+			let h = std.u64.wrapping_mul(h_in ^ 1u64, std.hash.FNV_PRIME)
+			std.u64.wrapping_mul(h ^ mesh.geom_sig, std.hash.FNV_PRIME)
+		}
+		.None => std.u64.wrapping_mul(h_in ^ 2u64, std.hash.FNV_PRIME),
+	}
+}
+
+priv fn wm3d_trimesh_min_extent(
+	e: bloody_core.Entity,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+) -> f32 {
+	if wm3d_lookup_trimesh(e, meshes) is .Some(m) {
+		let b = m.local_bounds
+		let dx = (b.max_x - b.min_x).to_f32()
+		let dy = (b.max_y - b.min_y).to_f32()
+		let dz = (b.max_z - b.min_z).to_f32()
+		let span = std.f32.max(dx, std.f32.max(dy, dz))
+		if span.is_finite() {
+			return std.f32.max(1.0f32, span)
+		}
+	}
+	1.0f32
+}
+
+priv fn wm3d_trimesh_max_extent(
+	e: bloody_core.Entity,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+) -> f32 {
+	if wm3d_lookup_trimesh(e, meshes) is .Some(m) {
+		let b = m.local_bounds
+		let mx = std.f64.max(std.f64.abs(b.min_x), std.f64.abs(b.max_x))
+		let my = std.f64.max(std.f64.abs(b.min_y), std.f64.abs(b.max_y))
+		let mz = std.f64.max(std.f64.abs(b.min_z), std.f64.abs(b.max_z))
+		let r = std.f64.sqrt(mx * mx + my * my + mz * mz).to_f32()
+		if r.is_finite() {
+			return std.f32.max(1e-4f32, r)
+		}
+	}
+	1e-4f32
+}
+
+priv fn wm3d_trimesh_max_radius_f64(
+	e: bloody_core.Entity,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+) -> f64 {
+	if wm3d_lookup_trimesh(e, meshes) is .Some(m) {
+		let b = m.local_bounds
+		let mx = std.f64.max(std.f64.abs(b.min_x), std.f64.abs(b.max_x))
+		let my = std.f64.max(std.f64.abs(b.min_y), std.f64.abs(b.max_y))
+		let mz = std.f64.max(std.f64.abs(b.min_z), std.f64.abs(b.max_z))
+		return std.f64.sqrt(mx * mx + my * my + mz * mz)
+	}
+	0.0
+}
+
+priv fn wm3d_trimesh_aabb(
+	bodies: physics3d.RigidBody3D.Columns,
+	row: u64,
+	c: spatial.WorldPos,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+) -> spatial.Aabb3D {
+	if wm3d_lookup_trimesh(bodies.entities[row], meshes) is .Some(m) {
+		let b = m.local_bounds
+		let lcx = 0.5 * (b.min_x + b.max_x)
+		let lcy = 0.5 * (b.min_y + b.max_y)
+		let lcz = 0.5 * (b.min_z + b.max_z)
+		let lhx = 0.5 * (b.max_x - b.min_x)
+		let lhy = 0.5 * (b.max_y - b.min_y)
+		let lhz = 0.5 * (b.max_z - b.min_z)
+		let axes = quat_to_axes_f64(body3d_raw_quat(bodies, row))
+		let wc = axes_rotate_f64(axes, lcx, lcy, lcz)
+		let cx = c.x + wc.x
+		let cy = c.y + wc.y
+		let cz = c.z + wc.z
+		let ex = std.f64.abs(axes[0].x) * lhx + std.f64.abs(axes[1].x) * lhy + std.f64.abs(axes[2].x) * lhz
+		let ey = std.f64.abs(axes[0].y) * lhx + std.f64.abs(axes[1].y) * lhy + std.f64.abs(axes[2].y) * lhz
+		let ez = std.f64.abs(axes[0].z) * lhx + std.f64.abs(axes[1].z) * lhy + std.f64.abs(axes[2].z) * lhz
+		return spatial.Aabb3D {
+			min_x: (cx - ex) - 0.01,
+			min_y: (cy - ey) - 0.01,
+			min_z: (cz - ez) - 0.01,
+			max_x: (cx + ex) + 0.01,
+			max_y: (cy + ey) + 0.01,
+			max_z: (cz + ez) + 0.01,
+		}
+	}
+	aabb_empty()
+}
+
+priv fn wm3d_point_in_tri_interior(
+	p: Vec3D64,
+	tri_a: Vec3D64,
+	tri_b: Vec3D64,
+	tri_c: Vec3D64,
+	tri_wn: Vec3D64,
+	margin: f64,
+) -> bool {
+	let vs: [Vec3D64; 3] = [tri_a, tri_b, tri_c]
+	for ei in 0..3u64 {
+		let v0 = vs[ei]
+		let v1 = vs[(ei + 1u64) % 3u64]
+		let v_opp = vs[(ei + 2u64) % 3u64]
+		let edge = v64_sub(v1, v0)
+		let in_raw = v64_cross(tri_wn, edge)
+		let in_len = v64_len(in_raw)
+		if !(in_len > 1e-18) || !in_len.is_finite() {
+			return false
+		}
+		let in_n = v64_scale(in_raw, 1.0 / in_len)
+		if v64_dot(in_n, v64_sub(v_opp, v0)) < 0.0 {
+			in_n = v64_scale(in_n, -1.0)
+		}
+		if v64_dot(v64_sub(p, v0), in_n) <= margin {
+			return false
+		}
+	}
+	true
+}
+
+priv fn wm3d_classify_tri_face_contact(
+	dyn_shape: u32,
+	n_mesh_to_dyn: Vec3D64,
+	tri_a: Vec3D64,
+	tri_b: Vec3D64,
+	tri_c: Vec3D64,
+	tri_wn: Vec3D64,
+	mesh_is_b: bool,
+	rel_m: Vec3D64,
+	axes_m: [Vec3D64; 3],
+	points: [physics3d.ManifoldPoint3D],
+) -> (bool, Vec3D64) {
+	let d = v64_dot(n_mesh_to_dyn, tri_wn)
+	let oriented_wn = if d >= 0.0 { tri_wn } else { v64_scale(tri_wn, -1.0) }
+	if std.f64.abs(d) <= 0.9999 {
+		return (false, oriented_wn)
+	}
+	// Spheres and capsules clamp edge contacts onto the triangle boundary even when the normal is nearly aligned.
+	if dyn_shape == physics3d.SHAPE_SPHERE || dyn_shape == physics3d.SHAPE_CAPSULE {
+		let interior = for pi in 0..points.len() {
+			let loc_m = if mesh_is_b { points[pi].local_b } else { points[pi].local_a }
+			let p_mesh_rel = v64_add(rel_m, axes_rotate_world_pos(axes_m, loc_m))
+			if wm3d_point_in_tri_interior(p_mesh_rel, tri_a, tri_b, tri_c, oriented_wn, 1e-4) {
+				break true
+			}
+		} else {
+			false
+		}
+		return (interior, oriented_wn)
+	}
+	(true, oriented_wn)
+}
+
+priv fn wm3d_tri_behind_plane(
+	tri_a: Vec3D64,
+	tri_b: Vec3D64,
+	tri_c: Vec3D64,
+	plane_pt: Vec3D64,
+	plane_n: Vec3D64,
+	tol: f64,
+) -> bool {
+	v64_dot(v64_sub(tri_a, plane_pt), plane_n) <= tol
+		&& v64_dot(v64_sub(tri_b, plane_pt), plane_n) <= tol
+		&& v64_dot(v64_sub(tri_c, plane_pt), plane_n) <= tol
+}
+
+priv fn wm3d_tri_suppressed_by_face(
+	tri_a: Vec3D64,
+	tri_b: Vec3D64,
+	tri_c: Vec3D64,
+	tri_wn: Vec3D64,
+	plane_pt: Vec3D64,
+	plane_n: Vec3D64,
+	tol: f64,
+) -> bool {
+	if wm3d_tri_behind_plane(tri_a, tri_b, tri_c, plane_pt, plane_n, tol) {
+		return true
+	}
+	// Suppress non-face seam snags on gentle concave terrain creases under 25 degrees while keeping steeper concave walls.
+	v64_dot(tri_wn, plane_n) > 0.90
+}
+
+priv fn wm3d_point_suppressed_by_accepted_faces(
+	pt: physics3d.ManifoldPoint3D,
+	cand: TriContactCandidate3D,
+	rel_m: Vec3D64,
+	axes_m: [Vec3D64; 3],
+	acc_a: [Vec3D64],
+	acc_b: [Vec3D64],
+	acc_c: [Vec3D64],
+	acc_n_vec: [Vec3D64],
+	edge_tol: f64,
+	edge_tol_sq: f64,
+) -> bool {
+	let loc_m = if cand.mesh_is_b { pt.local_b } else { pt.local_a }
+	let p_mesh_rel = v64_add(rel_m, axes_rotate_world_pos(axes_m, loc_m))
+	let acc_n = acc_a.len()
+	for ai in 0..acc_n {
+		if wm3d_tri_suppressed_by_face(cand.tri_a, cand.tri_b, cand.tri_c, cand.tri_wn, acc_a[ai], acc_n_vec[ai], edge_tol) {
+			let cp = closest_point_on_triangle_v64(p_mesh_rel, acc_a[ai], acc_b[ai], acc_c[ai])
+			if v64_len_sq(v64_sub(p_mesh_rel, cp)) <= edge_tol_sq {
+				return true
+			}
+		}
+	}
+	false
+}
+
+priv fn trimesh_tri_world_rel_f64(
+	mesh: physics3d.TriMesh3D,
+	tri_idx: u64,
+	pos_m: spatial.WorldPos,
+	axes_m: [Vec3D64; 3],
+	origin: spatial.WorldPos,
+) -> Option<(Vec3D64, Vec3D64, Vec3D64, Vec3D64)> {
+	let base = tri_idx * 3u64
+	if base + 2u64 >= mesh.indices.len() {
+		return .None
+	}
+	let i0 = mesh.indices[base].to_u64()
+	let i1 = mesh.indices[base + 1u64].to_u64()
+	let i2 = mesh.indices[base + 2u64].to_u64()
+	let vn = mesh.verts.len()
+	if i0 >= vn || i1 >= vn || i2 >= vn {
+		return .None
+	}
+	let va = vec3_to_v64(mesh.verts[i0])
+	let vb = vec3_to_v64(mesh.verts[i1])
+	let vc = vec3_to_v64(mesh.verts[i2])
+	let (ln_raw, ln_len, l1, l2) = gjk_triangle_normal_raw_f64(va, vb, vc)
+	if !(ln_len > l1 * l2 * 1e-14 && ln_len > 1e-18) || !ln_len.is_finite() {
+		return .None
+	}
+	let ln = v64_scale(ln_raw, 1.0 / ln_len)
+	let wn_raw = axes_rotate_f64(axes_m, ln.x, ln.y, ln.z)
+	let wn_len = v64_len(wn_raw)
+	if !(wn_len > 1e-18) || !wn_len.is_finite() {
+		return .None
+	}
+	let wn = v64_scale(wn_raw, 1.0 / wn_len)
+	let rel_m = Vec3D64 { x: pos_m.x - origin.x, y: pos_m.y - origin.y, z: pos_m.z - origin.z }
+	let wa = v64_add(rel_m, axes_rotate_f64(axes_m, va.x, va.y, va.z))
+	let wb = v64_add(rel_m, axes_rotate_f64(axes_m, vb.x, vb.y, vb.z))
+	let wc = v64_add(rel_m, axes_rotate_f64(axes_m, vc.x, vc.y, vc.z))
+	.Some((wa, wb, wc, wn))
+}
+
+priv fn wm3d_push_cached_tri_candidate(
+	bodies: physics3d.RigidBody3D.Columns,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+	body_raw_quat: [spatial.Quat],
+	pkey: physics3d.PairId3D,
+	prev: physics3d.ContactManifold3D,
+	ia: u64,
+	ib: u64,
+	pair_thresh: f32,
+	move pts: Vec<physics3d.ManifoldPoint3D>,
+	max_d: f32,
+	mut seen_tri_keys: Set<physics3d.PairId3D>,
+	mut tri_candidates: Vec<TriContactCandidate3D>,
+) -> bool {
+	if pts.is_empty() {
+		return false
+	}
+	let mesh_is_b = bodies.shape[ib] == physics3d.SHAPE_TRIMESH
+	let mesh_row = if mesh_is_b { ib } else { ia }
+	let dyn_row = if mesh_is_b { ia } else { ib }
+	let .Some(mesh) = wm3d_lookup_trimesh(bodies.entities[mesh_row], meshes) else {
+		return false
+	}
+	let pos_d = spatial.WorldPos.new(bodies.px[dyn_row], bodies.py[dyn_row], bodies.pz[dyn_row])
+	let pos_m = spatial.WorldPos.new(bodies.px[mesh_row], bodies.py[mesh_row], bodies.pz[mesh_row])
+	let axes_m = quat_to_axes_f64(body_raw_quat[mesh_row])
+	let tri_idx = (pkey.sub - 1u32).to_u64()
+	let .Some((tri_wa, tri_wb, tri_wc, tri_wn)) = trimesh_tri_world_rel_f64(mesh, tri_idx, pos_m, axes_m, pos_d) else {
+		return false
+	}
+	let rel_m = Vec3D64 { x: pos_m.x - pos_d.x, y: pos_m.y - pos_d.y, z: pos_m.z - pos_d.z }
+	let n64 = vec3_to_v64(prev.normal)
+	let n_mesh_to_dyn = if mesh_is_b { v64_scale(n64, -1.0) } else { n64 }
+	let (is_face, oriented_wn) = wm3d_classify_tri_face_contact(
+		bodies.shape[dyn_row],
+		n_mesh_to_dyn,
+		tri_wa,
+		tri_wb,
+		tri_wc,
+		tri_wn,
+		mesh_is_b,
+		rel_m,
+		axes_m,
+		pts.view_of(),
+	)
+	let _ = seen_tri_keys.insert(pkey)
+	tri_candidates.push(TriContactCandidate3D {
+		pkey: pkey,
+		dyn_row: dyn_row,
+		mesh_row: mesh_row,
+		ca: prev.entity_a,
+		cb: prev.entity_b,
+		mesh_is_b: mesh_is_b,
+		contact_n: prev.normal,
+		ga: prev.geom_sig_a,
+		gb: prev.geom_sig_b,
+		pair_thresh: pair_thresh,
+		is_trig: false,
+		from_cache: true,
+		is_face: is_face,
+		max_depth: max_d,
+		tri_a: tri_wa,
+		tri_b: tri_wb,
+		tri_c: tri_wc,
+		tri_wn: oriented_wn,
+		points: move pts,
+	})
+	true
+}
+
+priv fn wm3d_collect_cached_tri_by_pair(
+	active_keys: [physics3d.PairId3D],
+) -> Map<physics3d.PairId3D, Vec<physics3d.PairId3D>> {
+	let cached_tri_by_pair = Map.new<physics3d.PairId3D, Vec<physics3d.PairId3D>>()
+	for ci in 0..active_keys.len() {
+		let ck = active_keys[ci]
+		if ck.sub > 0u32 {
+			let base_k = physics3d.PairId3D { min_id: ck.min_id, max_id: ck.max_id, sub: 0u32 }
+			match cached_tri_by_pair.lookup(base_k) {
+				.Some(v) => {
+					v.push(ck)
+					cached_tri_by_pair.insert(base_k, move v)
+				}
+				.None => {
+					let v: Vec<physics3d.PairId3D> = [ck]
+					cached_tri_by_pair.insert(base_k, move v)
+				}
+			}
+		}
+	}
+	cached_tri_by_pair
+}
+
+priv fn wm3d_check_sleeping_manifold_valid(
+	bodies: physics3d.RigidBody3D.Columns,
+	body_raw_quat: [spatial.Quat],
+	body_min_ext: [f32],
+	body_geom_sig: [u64],
+	persistence_threshold: f32,
+	prev: physics3d.ContactManifold3D,
+	ra: u64,
+	rb: u64,
+) -> (bool, bool, f64, spatial.WorldPos) {
+	let geom_ok = prev.geom_sig_a == body_geom_sig[ra] && prev.geom_sig_b == body_geom_sig[rb]
+	let still_valid = false
+	let rep_pos = spatial.WorldPos.new(bodies.px[ra], bodies.py[ra], bodies.pz[ra])
+	let rep_signed_depth = std.f64.NEG_INFINITY
+	if geom_ok {
+		let min_ext = std.f32.min(body_min_ext[ra], body_min_ext[rb])
+		let pair_thresh = std.f32.max(1e-4f32, std.f32.min(persistence_threshold, min_ext * 0.25f32)).to_f64()
+		let pair_spec = std.f32.max(1e-4f32, std.f32.min(0.004f32, min_ext * 0.05f32)).to_f64()
+		let t_sq = pair_thresh * pair_thresh
+		let cpa = spatial.WorldPos.new(bodies.px[ra], bodies.py[ra], bodies.pz[ra])
+		let cpb = spatial.WorldPos.new(bodies.px[rb], bodies.py[rb], bodies.pz[rb])
+		let dpos_x = cpb.x - cpa.x
+		let dpos_y = cpb.y - cpa.y
+		let dpos_z = cpb.z - cpa.z
+		let axes_a = quat_to_axes_f64(body_raw_quat[ra])
+		let axes_b = quat_to_axes_f64(body_raw_quat[rb])
+		let nx = prev.normal.x.to_f64()
+		let ny = prev.normal.y.to_f64()
+		let nz = prev.normal.z.to_f64()
+		for p in 0..prev.len() {
+			let pt = prev.point_at(p)
+			let wa_off = axes_rotate_world_pos(axes_a, pt.local_a)
+			let wb_off = axes_rotate_world_pos(axes_b, pt.local_b)
+			let dx = dpos_x + (wb_off.x - wa_off.x)
+			let dy = dpos_y + (wb_off.y - wa_off.y)
+			let dz = dpos_z + (wb_off.z - wa_off.z)
+			let sep = dx * nx + dy * ny + dz * nz
+			let tx = dx - nx * sep
+			let ty = dy - ny * sep
+			let tz = dz - nz * sep
+			let tang_sq = tx * tx + ty * ty + tz * tz
+			let depth_grew = -sep > pt.depth.to_f64() + pair_spec
+			if sep <= pair_thresh && !depth_grew && tang_sq <= t_sq {
+				let signed_depth = -sep
+				if !still_valid || signed_depth > rep_signed_depth {
+					still_valid = true
+					rep_pos = spatial.WorldPos.new(
+						cpa.x + wa_off.x + 0.5 * dx,
+						cpa.y + wa_off.y + 0.5 * dy,
+						cpa.z + wa_off.z + 0.5 * dz,
+					)
+					rep_signed_depth = signed_depth
+				}
+			}
+		}
+	}
+	(geom_ok, still_valid, rep_signed_depth, rep_pos)
+}
+
+priv fn wm3d_reproject_persisted_points(
+	bodies: physics3d.RigidBody3D.Columns,
+	body_raw_quat: [spatial.Quat],
+	prev: physics3d.ContactManifold3D,
+	ia: u64,
+	ib: u64,
+	pair_spec: f64,
+	thresh_sq: f64,
+) -> (Vec<physics3d.ManifoldPoint3D>, f32) {
+	let cpa = spatial.WorldPos.new(bodies.px[ia], bodies.py[ia], bodies.pz[ia])
+	let cpb = spatial.WorldPos.new(bodies.px[ib], bodies.py[ib], bodies.pz[ib])
+	let dpos_x = cpb.x - cpa.x
+	let dpos_y = cpb.y - cpa.y
+	let dpos_z = cpb.z - cpa.z
+	let axes_a = quat_to_axes_f64(body_raw_quat[ia])
+	let axes_b = quat_to_axes_f64(body_raw_quat[ib])
+	let nx = prev.normal.x.to_f64()
+	let ny = prev.normal.y.to_f64()
+	let nz = prev.normal.z.to_f64()
+	let kept_pts: Vec<physics3d.ManifoldPoint3D> = []
+	let max_d = std.f32.NEG_INFINITY
+	for p in 0..prev.len() {
+		let pt = prev.point_at(p)
+		let wa_off = axes_rotate_world_pos(axes_a, pt.local_a)
+		let wb_off = axes_rotate_world_pos(axes_b, pt.local_b)
+		let dx = dpos_x + (wb_off.x - wa_off.x)
+		let dy = dpos_y + (wb_off.y - wa_off.y)
+		let dz = dpos_z + (wb_off.z - wa_off.z)
+		let sep = dx * nx + dy * ny + dz * nz
+		let tx = dx - nx * sep
+		let ty = dy - ny * sep
+		let tz = dz - nz * sep
+		let tang_sq = tx * tx + ty * ty + tz * tz
+		let depth_grew = -sep > pt.depth.to_f64() + pair_spec
+		if sep <= pair_spec && !depth_grew && tang_sq <= thresh_sq {
+			let wa = spatial.WorldPos.new(cpa.x + wa_off.x, cpa.y + wa_off.y, cpa.z + wa_off.z)
+			let wb = spatial.WorldPos.new(cpb.x + wb_off.x, cpb.y + wb_off.y, cpb.z + wb_off.z)
+			let next_age = if pt.age < std.u32.MAX { pt.age + 1u32 } else { pt.age }
+			let new_d = (-sep).to_f32()
+			if new_d > max_d { max_d = new_d }
+			kept_pts.push(physics3d.ManifoldPoint3D {
+				local_a: pt.local_a,
+				local_b: pt.local_b,
+				world_a: wa,
+				world_b: wb,
+				depth: new_d,
+				normal_impulse: pt.normal_impulse,
+				tangent_impulse_1: pt.tangent_impulse_1,
+				tangent_impulse_2: pt.tangent_impulse_2,
+				age: next_age,
+				feature_id: pt.feature_id,
+			})
+		}
+	}
+	(move kept_pts, max_d)
+}
+
+priv fn wm3d_step_trimesh_bp_pair(
+	mut bodies: physics3d.RigidBody3D.Columns,
+	mut cache: physics3d.ManifoldCache3D,
+	hulls: Map<u64, physics3d.ConvexHull3D>,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+	entries: [spatial.BvhEntry3D],
+	body_raw_quat: [spatial.Quat],
+	body_min_ext: [f32],
+	body_geom_sig: [u64],
+	static_active: [bool],
+	mut tm: TriMeshStepState3D,
+	pkey: physics3d.PairId3D,
+	i: u64,
+	j: u64,
+	im_a: f32,
+	im_b: f32,
+	is_trig: bool,
+	a_sleeping: bool,
+	b_sleeping: bool,
+	is_new_sleeper_pair: bool,
+) -> bool {
+	let woke = false
+	if a_sleeping && b_sleeping && !is_trig {
+		let keep_asleep = true
+		let valid_sub_keys: Vec<physics3d.PairId3D> = []
+		if tm.cached_tri_by_pair.get_view(pkey) is .Some(sub_list) {
+			let any_valid = false
+			for si in 0..sub_list.len() {
+				let sk = sub_list[si]
+				let sk_ok = false
+				if cache.manifolds.lookup(sk) is .Some(prev) {
+					if bodies.row_of(prev.entity_a) is .Some(ra) {
+						if bodies.row_of(prev.entity_b) is .Some(rb) {
+							let (_geom_ok, still_valid, _d, _p) = wm3d_check_sleeping_manifold_valid(
+								bodies, body_raw_quat, body_min_ext, body_geom_sig, cache.persistence_threshold, prev, ra, rb,
+							)
+							sk_ok = still_valid
+						}
+					}
+				}
+				if sk_ok {
+					any_valid = true
+					valid_sub_keys.push(sk)
+				} else {
+					let _ = cache.manifolds.remove(sk)
+				}
+			}
+			if !any_valid {
+				if im_a > 0.0f32 && bodies.sleeping[i] {
+					bodies.sleeping[i] = false
+					bodies.sleep_timer[i] = 0.0f32
+					woke = true
+				}
+				if im_b > 0.0f32 && bodies.sleeping[j] {
+					bodies.sleeping[j] = false
+					bodies.sleep_timer[j] = 0.0f32
+					woke = true
+				}
+				keep_asleep = false
+			}
+		} else if is_new_sleeper_pair {
+			keep_asleep = false
+		}
+		if keep_asleep {
+			for vi in 0..valid_sub_keys.len() {
+				tm.def_tri_a.push(i)
+				tm.def_tri_b.push(j)
+				tm.def_tri_keys.push(valid_sub_keys[vi])
+			}
+			return woke
+		}
+	}
+	let _ = tm.seen_trimesh_pairs.insert(pkey)
+	if wm3d_collide_trimesh_pair(
+		mut bodies, cache, hulls, meshes, entries,
+		body_raw_quat, body_min_ext, body_geom_sig, static_active,
+		mut tm.seen_tri_keys, mut tm.tri_candidates,
+		i, j, im_a, im_b, is_trig, is_new_sleeper_pair,
+	) {
+		woke = true
+	}
+	woke
+}
+
+priv fn wm3d_step_trimesh_wake_pair(
+	mut bodies: physics3d.RigidBody3D.Columns,
+	cache: physics3d.ManifoldCache3D,
+	hulls: Map<u64, physics3d.ConvexHull3D>,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+	entries: [spatial.BvhEntry3D],
+	body_raw_quat: [spatial.Quat],
+	body_min_ext: [f32],
+	body_geom_sig: [u64],
+	static_active: [bool],
+	mut tm: TriMeshStepState3D,
+	pkey: physics3d.PairId3D,
+	ia: u64,
+	ib: u64,
+	im_a: f32,
+	im_b: f32,
+) {
+	if tm.seen_trimesh_pairs.contains(pkey) {
+		return ()
+	}
+	let _ = tm.seen_trimesh_pairs.insert(pkey)
+	let _ = wm3d_collide_trimesh_pair(
+		mut bodies, cache, hulls, meshes, entries,
+		body_raw_quat, body_min_ext, body_geom_sig, static_active,
+		mut tm.seen_tri_keys, mut tm.tri_candidates,
+		ia, ib, im_a, im_b, false, false,
+	)
+}
+
+priv fn wm3d_collect_sleeping_tri_candidates(
+	bodies: physics3d.RigidBody3D.Columns,
+	cache: physics3d.ManifoldCache3D,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+	body_raw_quat: [spatial.Quat],
+	static_active: [bool],
+	mut tm: TriMeshStepState3D,
+) {
+	for d in 0..tm.def_tri_keys.len() {
+		let di = tm.def_tri_a[d]
+		let dj = tm.def_tri_b[d]
+		let sk = tm.def_tri_keys[d]
+		let a_sleeping = wm3d_body_is_inactive(bodies, static_active, di)
+		let b_sleeping = wm3d_body_is_inactive(bodies, static_active, dj)
+		if a_sleeping && b_sleeping && !tm.seen_tri_keys.contains(sk) {
+			if cache.manifolds.lookup(sk) is .Some(prev) {
+				if bodies.row_of(prev.entity_a) is .Some(ia) {
+					if bodies.row_of(prev.entity_b) is .Some(ib) {
+						let pts = Vec.with_capacity<physics3d.ManifoldPoint3D>(prev.len())
+						let max_d = std.f32.NEG_INFINITY
+						for p in 0..prev.len() {
+							let pt = prev.point_at(p)
+							if pt.depth > max_d { max_d = pt.depth }
+							pts.push(pt)
+						}
+						let _ = wm3d_push_cached_tri_candidate(
+							bodies, meshes, body_raw_quat, sk, prev, ia, ib,
+							cache.persistence_threshold, move pts, max_d,
+							mut tm.seen_tri_keys, mut tm.tri_candidates,
+						)
+					}
+				}
+			}
+		}
+	}
+}
+
+priv fn wm3d_persist_missed_trimesh_manifold(
+	mut bodies: physics3d.RigidBody3D.Columns,
+	mut cache: physics3d.ManifoldCache3D,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+	entries: [spatial.BvhEntry3D],
+	body_valid: [bool],
+	body_raw_quat: [spatial.Quat],
+	body_min_ext: [f32],
+	body_geom_sig: [u64],
+	old_key: physics3d.PairId3D,
+	mut tm: TriMeshStepState3D,
+) {
+	let keep = false
+	if cache.manifolds.lookup(old_key) is .Some(prev) {
+		if bodies.row_of(prev.entity_a) is .Some(ia) {
+			if bodies.row_of(prev.entity_b) is .Some(ib) {
+				let sh_a = bodies.shape[ia]
+				let sh_b = bodies.shape[ib]
+				let one_tm = (sh_a == physics3d.SHAPE_TRIMESH) != (sh_b == physics3d.SHAPE_TRIMESH)
+				if one_tm {
+					let min_ext = std.f32.min(body_min_ext[ia], body_min_ext[ib])
+					let pair_thresh = std.f32.max(1e-4f32, std.f32.min(cache.persistence_threshold, min_ext * 0.25f32)).to_f64()
+					let pair_spec = std.f32.max(1e-4f32, std.f32.min(0.004f32, min_ext * 0.05f32)).to_f64()
+					let im_a = if !body_valid[ia] || bodies.is_static[ia] { 0.0f32 } else { bodies.inv_mass[ia] }
+					let im_b = if !body_valid[ib] || bodies.is_static[ib] { 0.0f32 } else { bodies.inv_mass[ib] }
+					let geom_ok = prev.geom_sig_a == body_geom_sig[ia] && prev.geom_sig_b == body_geom_sig[ib]
+					let can_collide = body_valid[ia] && body_valid[ib] && geom_ok
+						&& aabb_is_valid(entries[ia].bounds) && aabb_is_valid(entries[ib].bounds)
+						&& aabb_expand(entries[ia].bounds, pair_thresh).intersects(entries[ib].bounds)
+						&& physics3d.layers_match(
+							bodies.layer_bits[ia], bodies.mask_bits[ia],
+							bodies.layer_bits[ib], bodies.mask_bits[ib],
+						) && !(bodies.is_trigger[ia] || bodies.is_trigger[ib])
+						&& (im_a + im_b > 0.0f32)
+					if can_collide {
+						let (kept_pts, max_d) = wm3d_reproject_persisted_points(
+							bodies, body_raw_quat, prev, ia, ib, pair_spec, pair_thresh * pair_thresh,
+						)
+						keep = wm3d_push_cached_tri_candidate(
+							bodies, meshes, body_raw_quat, old_key, prev, ia, ib,
+							pair_thresh.to_f32(), move kept_pts, max_d,
+							mut tm.seen_tri_keys, mut tm.tri_candidates,
+						)
+					}
+				}
+			}
+		}
+		if !keep {
+			if bodies.row_of(prev.entity_a) is .Some(ia) {
+				if body_valid[ia] && !bodies.is_static[ia] && bodies.inv_mass[ia] > 0.0f32 && bodies.sleeping[ia] {
+					bodies.sleeping[ia] = false
+					bodies.sleep_timer[ia] = 0.0f32
+				}
+			}
+			if bodies.row_of(prev.entity_b) is .Some(ib) {
+				if body_valid[ib] && !bodies.is_static[ib] && bodies.inv_mass[ib] > 0.0f32 && bodies.sleeping[ib] {
+					bodies.sleeping[ib] = false
+					bodies.sleep_timer[ib] = 0.0f32
+				}
+			}
+		}
+	}
+	if !keep {
+		let _ = cache.manifolds.remove(old_key)
+	}
+}
+
+priv fn wm3d_collide_trimesh_pair(
+	mut bodies: physics3d.RigidBody3D.Columns,
+	cache: physics3d.ManifoldCache3D,
+	hulls: Map<u64, physics3d.ConvexHull3D>,
+	meshes: Map<u64, physics3d.TriMesh3D>,
+	entries: [spatial.BvhEntry3D],
+	body_raw_quat: [spatial.Quat],
+	body_min_ext: [f32],
+	body_geom_sig: [u64],
+	static_active: [bool],
+	mut seen_tri_keys: Set<physics3d.PairId3D>,
+	mut tri_candidates: Vec<TriContactCandidate3D>,
+	i: u64,
+	j: u64,
+	im_a_in: f32,
+	im_b_in: f32,
+	is_trig: bool,
+	wake_on_hit: bool,
+) -> bool {
+	let swap_canon = physics3d.entity_key_3d(bodies.entities[i]) > physics3d.entity_key_3d(bodies.entities[j])
+	let ra = if swap_canon { j } else { i }
+	let rb = if swap_canon { i } else { j }
+	let im_a = if swap_canon { im_b_in } else { im_a_in }
+	let im_b = if swap_canon { im_a_in } else { im_b_in }
+	let sh_a = bodies.shape[ra]
+	let sh_b = bodies.shape[rb]
+	if sh_a == physics3d.SHAPE_TRIMESH && sh_b == physics3d.SHAPE_TRIMESH {
+		return false
+	}
+	let mesh_is_b = sh_b == physics3d.SHAPE_TRIMESH
+	let mesh_row = if mesh_is_b { rb } else { ra }
+	let dyn_row = if mesh_is_b { ra } else { rb }
+	let im_dyn = if mesh_is_b { im_a } else { im_b }
+	if im_dyn <= 0.0f32 || (!bodies.is_static[mesh_row] && bodies.inv_mass[mesh_row] > 0.0f32) {
+		return false
+	}
+	let .Some(mesh) = wm3d_lookup_trimesh(bodies.entities[mesh_row], meshes) else { return false }
+	let .Some(shape_d) = wm3d_body_shape(bodies, dyn_row, hulls) else { return false }
+
+	let ca = bodies.entities[ra]
+	let cb = bodies.entities[rb]
+	let ga = body_geom_sig[ra]
+	let gb = body_geom_sig[rb]
+	let pos_d = spatial.WorldPos.new(bodies.px[dyn_row], bodies.py[dyn_row], bodies.pz[dyn_row])
+	let pos_m = spatial.WorldPos.new(bodies.px[mesh_row], bodies.py[mesh_row], bodies.pz[mesh_row])
+	let rot_d = body_raw_quat[dyn_row]
+	let rot_m = body_raw_quat[mesh_row]
+	let axes_d = quat_to_axes_f64(rot_d)
+	let axes_m = quat_to_axes_f64(rot_m)
+
+	// Transform the dynamic body world AABB into the static mesh local frame in 64-bit floating point.
+	let db = entries[dyn_row].bounds
+	let rel_c = Vec3D64 {
+		x: 0.5 * (db.min_x + db.max_x) - pos_m.x,
+		y: 0.5 * (db.min_y + db.max_y) - pos_m.y,
+		z: 0.5 * (db.min_z + db.max_z) - pos_m.z,
+	}
+	let whx = 0.5 * (db.max_x - db.min_x)
+	let why = 0.5 * (db.max_y - db.min_y)
+	let whz = 0.5 * (db.max_z - db.min_z)
+	let lc = axes_inv_rotate_f64(axes_m, rel_c)
+	let lhx = std.f64.abs(axes_m[0].x) * whx + std.f64.abs(axes_m[0].y) * why + std.f64.abs(axes_m[0].z) * whz
+	let lhy = std.f64.abs(axes_m[1].x) * whx + std.f64.abs(axes_m[1].y) * why + std.f64.abs(axes_m[1].z) * whz
+	let lhz = std.f64.abs(axes_m[2].x) * whx + std.f64.abs(axes_m[2].y) * why + std.f64.abs(axes_m[2].z) * whz
+	let local_q = spatial.Aabb3D {
+		min_x: lc.x - lhx,
+		min_y: lc.y - lhy,
+		min_z: lc.z - lhz,
+		max_x: lc.x + lhx,
+		max_y: lc.y + lhy,
+		max_z: lc.z + lhz,
+	}
+
+	let tri_cands = mesh.bvh.query_box(local_q)
+	if tri_cands.is_empty() {
+		return false
+	}
+	let tri_ids = Vec.with_capacity<u64>(tri_cands.len())
+	for ti in 0..tri_cands.len() {
+		tri_ids.push(tri_cands[ti].index.to_u64())
+	}
+	if tri_ids.len() > 1u64 {
+		tri_ids.sort()
+	}
+
+	let rel_d = Vec3D64 {}
+	let rel_m = Vec3D64 { x: pos_m.x - pos_d.x, y: pos_m.y - pos_d.y, z: pos_m.z - pos_d.z }
+	let rel_a64 = if mesh_is_b { rel_d } else { rel_m }
+	let rel_b64 = if mesh_is_b { rel_m } else { rel_d }
+	let axes_a = if mesh_is_b { axes_d } else { axes_m }
+	let axes_b = if mesh_is_b { axes_m } else { axes_d }
+	let min_ext = std.f32.min(body_min_ext[ra], body_min_ext[rb])
+	let pair_thresh = std.f32.max(1e-4f32, std.f32.min(cache.persistence_threshold, min_ext * 0.25f32))
+	let woke = false
+	let vn = mesh.verts.len()
+
+	for ti in 0..tri_ids.len() {
+		let tri_idx = tri_ids[ti]
+		if ti > 0u64 && tri_idx == tri_ids[ti - 1u64] {
+			continue
+		}
+		let base = tri_idx * 3u64
+		if base + 2u64 >= mesh.indices.len() {
+			continue
+		}
+		let i0 = mesh.indices[base].to_u64()
+		let i1 = mesh.indices[base + 1u64].to_u64()
+		let i2 = mesh.indices[base + 2u64].to_u64()
+		if i0 >= vn || i1 >= vn || i2 >= vn {
+			continue
+		}
+		let va = mesh.verts[i0]
+		let vb = mesh.verts[i1]
+		let vc = mesh.verts[i2]
+		let cent = spatial.Vec3.new(
+			(va.x + vb.x + vc.x) / 3.0f32,
+			(va.y + vb.y + vc.y) / 3.0f32,
+			(va.z + vb.z + vc.z) / 3.0f32,
+		)
+		let br_sq = std.f32.max(
+			va.sub(cent).len_sq(),
+			std.f32.max(vb.sub(cent).len_sq(), vc.sub(cent).len_sq()),
+		)
+		let tri_hull = physics3d.ConvexHull3D {
+			vertices: [va, vb, vc],
+			centroid: cent,
+			bounding_radius: std.f32.sqrt(br_sq),
+		}
+		let shape_tri = physics3d.ConvexShape3D.Hull(tri_hull)
+		let hit_opt = if mesh_is_b {
+			collide_convex_3d_rel64(shape_d, rel_d, rot_d, shape_tri, rel_m, rot_m)
+		} else {
+			collide_convex_3d_rel64(shape_tri, rel_m, rot_m, shape_d, rel_d, rot_d)
+		}
+		if hit_opt is .Some(epa) {
+			let .Some((tri_wa, tri_wb, tri_wc, tri_wn)) = trimesh_tri_world_rel_f64(mesh, tri_idx, pos_m, axes_m, pos_d) else {
+				continue
+			}
+			let (raw_pts, contact_n) = if !is_trig {
+				if mesh_is_b {
+					wm3d_generate_clipped_contacts(shape_d, rel_d, rot_d, shape_tri, rel_m, rot_m, epa)
+				} else {
+					wm3d_generate_clipped_contacts(shape_tri, rel_m, rot_m, shape_d, rel_d, rot_d, epa)
+				}
+			} else {
+				let trig_pts: Vec<RawContactPt3D> = [RawContactPt3D {
+					rel_a: epa.point_a,
+					rel_b: epa.point_b,
+					depth: epa.depth.to_f32(),
+				}]
+				(move trig_pts, v64_to_vec3(epa.normal).normalize())
+			}
+
+			let inc_pts = Vec.with_capacity<physics3d.ManifoldPoint3D>(raw_pts.len())
+			let max_d = epa.depth.to_f32()
+			for p_i in 0..raw_pts.len() {
+				let rp = raw_pts[p_i]
+				if rp.depth > max_d { max_d = rp.depth }
+				let off_a = v64_sub(rp.rel_a, rel_a64)
+				let off_b = v64_sub(rp.rel_b, rel_b64)
+				let la = axes_inv_rotate_to_world_pos(axes_a, off_a)
+				let lb = axes_inv_rotate_to_world_pos(axes_b, off_b)
+				let wa = spatial.WorldPos.new(pos_d.x + rp.rel_a.x, pos_d.y + rp.rel_a.y, pos_d.z + rp.rel_a.z)
+				let wb = spatial.WorldPos.new(pos_d.x + rp.rel_b.x, pos_d.y + rp.rel_b.y, pos_d.z + rp.rel_b.z)
+				inc_pts.push(physics3d.ManifoldPoint3D {
+					local_a: la,
+					local_b: lb,
+					world_a: wa,
+					world_b: wb,
+					depth: rp.depth,
+					normal_impulse: 0.0f32,
+					tangent_impulse_1: 0.0f32,
+					tangent_impulse_2: 0.0f32,
+					age: 0u32,
+					feature_id: rp.feature_id,
+				})
+			}
+
+			let n64 = vec3_to_v64(contact_n)
+			let n_mesh_to_dyn = if mesh_is_b { v64_scale(n64, -1.0) } else { n64 }
+			let (is_face, oriented_wn) = wm3d_classify_tri_face_contact(
+				bodies.shape[dyn_row],
+				n_mesh_to_dyn,
+				tri_wa,
+				tri_wb,
+				tri_wc,
+				tri_wn,
+				mesh_is_b,
+				rel_m,
+				axes_m,
+				inc_pts.view_of(),
+			)
+			let sub_id = (tri_idx + 1u64).to_u32()
+			let pkey = physics3d.PairId3D.from_entities_sub(ca, cb, sub_id)
+			if !is_trig {
+				let _ = seen_tri_keys.insert(pkey)
+			}
+			tri_candidates.push(TriContactCandidate3D {
+				pkey: pkey,
+				dyn_row: dyn_row,
+				mesh_row: mesh_row,
+				ca: ca,
+				cb: cb,
+				mesh_is_b: mesh_is_b,
+				contact_n: contact_n,
+				ga: ga,
+				gb: gb,
+				pair_thresh: pair_thresh,
+				is_trig: is_trig,
+				from_cache: false,
+				is_face: is_face,
+				max_depth: max_d,
+				tri_a: tri_wa,
+				tri_b: tri_wb,
+				tri_c: tri_wc,
+				tri_wn: oriented_wn,
+				points: move inc_pts,
+			})
+
+			if !is_trig && bodies.sleeping[dyn_row] && (wake_on_hit || static_active[mesh_row]) {
+				bodies.sleeping[dyn_row] = false
+				bodies.sleep_timer[dyn_row] = 0.0f32
+				woke = true
+			}
+		}
+	}
+	woke
+}
+
+/// Applies the cross-chunk internal-edge filter across both newly generated and persistent cached
+/// triangle contacts for every dynamic body, commits accepted triangle manifolds to `cache`,
+/// removes rejected or trigger-converted manifolds, and emits at most one `Contact3D` per entity pair.
+priv fn wm3d_resolve_tri_candidates(
+	mut bodies: physics3d.RigidBody3D.Columns,
+	mut cache: physics3d.ManifoldCache3D,
+	entity_keys: [u64],
+	body_valid: [bool],
+	body_raw_quat: [spatial.Quat],
+	body_min_ext: [f32],
+	mut tri_candidates: Vec<TriContactCandidate3D>,
+	mut contacts: Vec<physics3d.Contact3D>,
+	mut seen_set: Set<physics3d.PairId3D>,
+	mut next_keys: Vec<physics3d.PairId3D>,
+) {
+	let total = tri_candidates.len()
+	if total == 0u64 {
+		return ()
+	}
+	if total > 1u64 {
+		tri_candidates.sort_by { a, b =>
+			let ka = entity_keys[a.dyn_row]
+			let kb = entity_keys[b.dyn_row]
+			if ka < kb {
+				.Less
+			} else if ka > kb {
+				.Greater
+			} else if a.is_face && !b.is_face {
+				.Less
+			} else if !a.is_face && b.is_face {
+				.Greater
+			} else if a.max_depth > b.max_depth {
+				.Less
+			} else if a.max_depth < b.max_depth {
+				.Greater
+			} else {
+				pair_id_cmp_3d(a.pkey, b.pkey)
+			}
+		}
+	}
+
+	let pair_best_contact = Map.new<physics3d.PairId3D, physics3d.Contact3D>()
+	let pair_contact_keys: Vec<physics3d.PairId3D> = []
+
+	let idx: u64 = 0u64
+	while idx < total {
+		let cur_dyn = tri_candidates[idx].dyn_row
+		let pos_d = spatial.WorldPos.new(bodies.px[cur_dyn], bodies.py[cur_dyn], bodies.pz[cur_dyn])
+		let edge_tol = std.f64.max(1e-3, std.f64.min(0.01, body_min_ext[cur_dyn].to_f64() * 0.02))
+		let edge_tol_sq = edge_tol * edge_tol
+		let acc_a: Vec<Vec3D64> = []
+		let acc_b: Vec<Vec3D64> = []
+		let acc_c: Vec<Vec3D64> = []
+		let acc_n_vec: Vec<Vec3D64> = []
+
+		while idx < total && tri_candidates[idx].dyn_row == cur_dyn {
+			let cand = tri_candidates[idx]
+			idx += 1u64
+
+			let pos_m = spatial.WorldPos.new(bodies.px[cand.mesh_row], bodies.py[cand.mesh_row], bodies.pz[cand.mesh_row])
+			let axes_m = quat_to_axes_f64(body_raw_quat[cand.mesh_row])
+			let rel_m = Vec3D64 { x: pos_m.x - pos_d.x, y: pos_m.y - pos_d.y, z: pos_m.z - pos_d.z }
+
+			let kept_pts = Vec.with_capacity<physics3d.ManifoldPoint3D>(cand.points.len())
+			if cand.is_face || cand.is_trig {
+				for pi in 0..cand.points.len() {
+					kept_pts.push(cand.points[pi])
+				}
+				if !kept_pts.is_empty() && !cand.is_trig {
+					acc_a.push(cand.tri_a)
+					acc_b.push(cand.tri_b)
+					acc_c.push(cand.tri_c)
+					acc_n_vec.push(cand.tri_wn)
+				}
+			} else {
+				for pi in 0..cand.points.len() {
+					let pt = cand.points[pi]
+					if !wm3d_point_suppressed_by_accepted_faces(
+						pt, cand, rel_m, axes_m,
+						acc_a.view_of(), acc_b.view_of(), acc_c.view_of(), acc_n_vec.view_of(),
+						edge_tol, edge_tol_sq,
+					) {
+						kept_pts.push(pt)
+					}
+				}
+			}
+
+			if kept_pts.is_empty() {
+				let _ = cache.manifolds.remove(cand.pkey)
+				if !cand.is_trig && cand.from_cache && body_valid[cur_dyn] && !bodies.is_static[cur_dyn] && bodies.inv_mass[cur_dyn] > 0.0f32 && bodies.sleeping[cur_dyn] {
+					bodies.sleeping[cur_dyn] = false
+					bodies.sleep_timer[cur_dyn] = 0.0f32
+				}
+				continue
+			}
+
+			if !cand.is_trig {
+				if cand.from_cache {
+					let kept_mf = physics3d.ContactManifold3D {
+						entity_a: cand.ca,
+						entity_b: cand.cb,
+						normal: cand.contact_n,
+						geom_sig_a: cand.ga,
+						geom_sig_b: cand.gb,
+					}
+					for pi in 0..kept_pts.len() {
+						let _ = kept_mf.push_point(kept_pts[pi])
+					}
+					cache.manifolds.insert(cand.pkey, kept_mf)
+				} else {
+					let ra = if cand.mesh_is_b { cand.dyn_row } else { cand.mesh_row }
+					let rb = if cand.mesh_is_b { cand.mesh_row } else { cand.dyn_row }
+					let pos_a = spatial.WorldPos.new(bodies.px[ra], bodies.py[ra], bodies.pz[ra])
+					let pos_b = spatial.WorldPos.new(bodies.px[rb], bodies.py[rb], bodies.pz[rb])
+					let rot_a = body_raw_quat[ra]
+					let rot_b = body_raw_quat[rb]
+					update_pair_sub_with_threshold_3d(
+						mut cache,
+						cand.pkey.sub,
+						cand.ca,
+						cand.cb,
+						cand.contact_n,
+						kept_pts.view_of(),
+						pos_a,
+						rot_a,
+						pos_b,
+						rot_b,
+						cand.ga,
+						cand.gb,
+						cand.pair_thresh,
+					)
+					// Prune any retained cached point on an edge or vertex manifold that now lies on an accepted face triangle.
+					if !cand.is_face && !acc_a.is_empty() {
+						if cache.manifolds.lookup(cand.pkey) is .Some(merged_mf) {
+							let clean_mf = physics3d.ContactManifold3D {
+								entity_a: merged_mf.entity_a,
+								entity_b: merged_mf.entity_b,
+								normal: merged_mf.normal,
+								geom_sig_a: merged_mf.geom_sig_a,
+								geom_sig_b: merged_mf.geom_sig_b,
+							}
+							for pi in 0..merged_mf.len() {
+								let pt = merged_mf.point_at(pi)
+								if !wm3d_point_suppressed_by_accepted_faces(
+									pt, cand, rel_m, axes_m,
+									acc_a.view_of(), acc_b.view_of(), acc_c.view_of(), acc_n_vec.view_of(),
+									edge_tol, edge_tol_sq,
+								) {
+									let _ = clean_mf.push_point(pt)
+								}
+							}
+							if clean_mf.is_empty() {
+								let _ = cache.manifolds.remove(cand.pkey)
+								continue
+							}
+							cache.manifolds.insert(cand.pkey, clean_mf)
+						}
+					}
+				}
+				if seen_set.insert(cand.pkey) {
+					next_keys.push(cand.pkey)
+				}
+			} else {
+				let _ = cache.manifolds.remove(cand.pkey)
+			}
+
+			// Deduplicate emitted Contact3D events per entity pair by keeping the deepest contact.
+			let rep = kept_pts[0]
+			for pi in 1u64..kept_pts.len() {
+				if kept_pts[pi].depth > rep.depth {
+					rep = kept_pts[pi]
+				}
+			}
+			let hit_pos = spatial.WorldPos.new(
+				0.5 * (rep.world_a.x + rep.world_b.x),
+				0.5 * (rep.world_a.y + rep.world_b.y),
+				0.5 * (rep.world_a.z + rep.world_b.z),
+			)
+			let ev = physics3d.Contact3D {
+				a: cand.ca,
+				b: cand.cb,
+				nx: cand.contact_n.x,
+				ny: cand.contact_n.y,
+				nz: cand.contact_n.z,
+				penetration: std.f32.max(0.0f32, rep.depth),
+				contact_pos: hit_pos,
+				is_trigger: cand.is_trig,
+			}
+			let pair_key0 = physics3d.PairId3D { min_id: cand.pkey.min_id, max_id: cand.pkey.max_id, sub: 0u32 }
+			match pair_best_contact.lookup(pair_key0) {
+				.None => {
+					pair_best_contact.insert(pair_key0, ev)
+					pair_contact_keys.push(pair_key0)
+				}
+				.Some(prev_ev) => {
+					if ev.penetration > prev_ev.penetration {
+						pair_best_contact.insert(pair_key0, ev)
+					}
+				}
+			}
+		}
+	}
+
+	for i in 0..pair_contact_keys.len() {
+		if pair_best_contact.lookup(pair_contact_keys[i]) is .Some(ev) {
+			contacts.push(ev)
+		}
+	}
+}

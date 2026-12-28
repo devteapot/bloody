@@ -18,6 +18,8 @@ pub struct physics3d_plugin.Physics3DPlugin {
 	/// plugin-only bodies from `app.world.entities` rather than a separate `ecs.Entities` allocator.
 	pub sync_world_table: str = ""
 	pub synced_world_entities: Set<u64> = Set.new<u64>()
+	priv pending_wake_entities: Set<u64> = Set.new<u64>()
+	priv pending_wake_regions: Vec<spatial.Aabb3D> = []
 }
 
 pub fn physics3d_plugin.Physics3DPlugin.new() -> physics3d_plugin.Physics3DPlugin {
@@ -35,6 +37,8 @@ pub fn physics3d_plugin.Physics3DPlugin.new() -> physics3d_plugin.Physics3DPlugi
 		last_islands: 0u64,
 		sync_world_table: "",
 		synced_world_entities: Set.new<u64>(),
+		pending_wake_entities: Set.new<u64>(),
+		pending_wake_regions: [],
 	}
 }
 
@@ -84,8 +88,8 @@ priv fn aabb_union_3d(a: spatial.Aabb3D, b: spatial.Aabb3D) -> spatial.Aabb3D {
 }
 
 /// Invalidates cached contact manifolds for `entity` and wakes dynamic bodies overlapping `bounds`
-/// or previously in contact with `entity`.
-pub fn physics3d_plugin.Physics3DPlugin.invalidate_trimesh_region(
+/// or previously in contact with `entity`. Queues wakes across `import_synced_bodies_3d` for synced worlds.
+priv fn invalidate_trimesh_region(
 	mut p: physics3d_plugin.Physics3DPlugin,
 	entity: bloody_core.Entity,
 	bounds: spatial.Aabb3D,
@@ -101,6 +105,7 @@ pub fn physics3d_plugin.Physics3DPlugin.invalidate_trimesh_region(
 		if k.min_id == ek || k.max_id == ek {
 			if p.manifolds.manifolds.lookup(k) is .Some(mf) {
 				let other = if physics3d.entity_key_3d(mf.entity_a) == ek { mf.entity_b } else { mf.entity_a }
+				let _ = p.pending_wake_entities.insert(other.to_u64())
 				if p.bodies.row_of(other) is .Some(row) {
 					if !p.bodies.is_static[row] && p.bodies.inv_mass[row] > 0.0f32 && p.bodies.sleeping[row] {
 						p.bodies.sleeping[row] = false
@@ -126,18 +131,54 @@ pub fn physics3d_plugin.Physics3DPlugin.invalidate_trimesh_region(
 			max_y: bounds.max_y + pad,
 			max_z: bounds.max_z + pad,
 		}
+		p.pending_wake_regions.push(wake_box)
 		for i in 0u64..p.bodies.len() {
 			if !p.bodies.is_static[i] && p.bodies.inv_mass[i] > 0.0f32 && p.bodies.sleeping[i] {
 				let b = physics3d.rigid_body_row_aabb(p.bodies, i, p.hulls, p.meshes)
 				if aabb_is_valid_3d(b) && b.intersects(wake_box) {
 					p.bodies.sleeping[i] = false
 					p.bodies.sleep_timer[i] = 0.0f32
+					let _ = p.pending_wake_entities.insert(p.bodies.entities[i].to_u64())
 					woke = true
 				}
 			}
 		}
 	}
 
+	if woke {
+		p.bodies.mark_changed(tick)
+	}
+}
+
+priv fn apply_pending_wakes_3d(mut p: physics3d_plugin.Physics3DPlugin, tick: u64) {
+	if p.pending_wake_entities.is_empty() && p.pending_wake_regions.is_empty() {
+		return ()
+	}
+	let woke = false
+	let has_regions = !p.pending_wake_regions.is_empty()
+	for i in 0u64..p.bodies.len() {
+		if !p.bodies.is_static[i] && p.bodies.inv_mass[i] > 0.0f32 && p.bodies.sleeping[i] {
+			let should_wake = p.pending_wake_entities.contains(p.bodies.entities[i].to_u64())
+			if !should_wake && has_regions {
+				let b = physics3d.rigid_body_row_aabb(p.bodies, i, p.hulls, p.meshes)
+				if aabb_is_valid_3d(b) {
+					for ri in 0u64..p.pending_wake_regions.len() {
+						if b.intersects(p.pending_wake_regions[ri]) {
+							should_wake = true
+							break
+						}
+					}
+				}
+			}
+			if should_wake {
+				p.bodies.sleeping[i] = false
+				p.bodies.sleep_timer[i] = 0.0f32
+				woke = true
+			}
+		}
+	}
+	p.pending_wake_entities = Set.new<u64>()
+	p.pending_wake_regions.clear()
 	if woke {
 		p.bodies.mark_changed(tick)
 	}
@@ -175,7 +216,7 @@ pub fn physics3d_plugin.Physics3DPlugin.set_trimesh(
 		},
 	}
 	let union_bounds = aabb_union_3d(old_aabb, new_aabb)
-	p.invalidate_trimesh_region(entity, union_bounds, tick)
+	invalidate_trimesh_region(mut p, entity, union_bounds, tick)
 	physics3d.bvh_sync_rigid_bodies(mut p.bvh, p.bodies, p.hulls, p.meshes)
 }
 
@@ -198,7 +239,7 @@ pub fn physics3d_plugin.Physics3DPlugin.remove_trimesh(
 		},
 	}
 	let removed = p.meshes.remove(physics3d.entity_key_3d(entity)).is_some()
-	p.invalidate_trimesh_region(entity, old_aabb, tick)
+	invalidate_trimesh_region(mut p, entity, old_aabb, tick)
 	physics3d.bvh_sync_rigid_bodies(mut p.bvh, p.bodies, p.hulls, p.meshes)
 	removed
 }
@@ -244,6 +285,8 @@ pub fn physics3d_plugin.Physics3DPlugin.restore_state(
 	p.enabled = state.enabled
 	p.sync_world_table = state.sync_world_table.clone()
 	p.last_islands = 0u64
+	p.pending_wake_entities = Set.new<u64>()
+	p.pending_wake_regions = []
 
 	if keep_synced {
 		let restored_plugin_indices = Set.new<u32>()
@@ -424,6 +467,7 @@ impl plugin.Plugin for physics3d_plugin.Physics3DPlugin {
 			return ()
 		}
 		let was_sleeping = import_synced_bodies_3d(mut p, ctx)
+		apply_pending_wakes_3d(mut p, ctx.tick)
 		physics3d.integrate_rigid_bodies_3d(mut p.bodies, 0.0f32, p.gravity_y, 0.0f32, ctx.fixed_dt, ctx.tick)
 		let _ = physics3d.solve_manifolds_warm_3d(
 			mut p.bodies,
@@ -544,6 +588,8 @@ impl plugin.Plugin for physics3d_plugin.Physics3DPlugin {
 			agent.StudioEvent.Command { command_id, .. } => {
 				if command_id == "wake_all" {
 					let _ = import_synced_bodies_3d(mut p, ctx)
+					p.pending_wake_entities = Set.new<u64>()
+					p.pending_wake_regions.clear()
 					wake_all_3d(mut p, ctx.tick)
 					write_back_synced_bodies_3d(p, mut ctx, Set.new<u64>())
 					ctx.log("physics3d:wake_all")
@@ -567,6 +613,8 @@ impl plugin.Plugin for physics3d_plugin.Physics3DPlugin {
 		p.manifolds = physics3d.ManifoldCache3D.new()
 		p.bvh = spatial.Bvh3D.new()
 		p.last_islands = 0u64
+		p.pending_wake_entities = Set.new<u64>()
+		p.pending_wake_regions = []
 		ctx.log("physics3d:shutdown")
 	}
 }
