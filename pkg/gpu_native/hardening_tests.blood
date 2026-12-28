@@ -181,3 +181,132 @@ test "gpu_native reports adapter metadata and supports readback discard" {
 		}
 	}
 }
+
+test "gpu_native compiles and renders custom lit PBR materials sharing one pipeline with distinct @group(1) bindings" {
+	let tint_wgsl = r#"
+struct TintParams {
+	color: vec4<f32>,
+}
+@group(1) @binding(0) var<uniform> u_tint: TintParams;
+@group(1) @binding(1) var detail_tex: texture_2d<f32>;
+@group(1) @binding(2) var detail_samp: sampler;
+
+fn material(in: MaterialIn, _base: MaterialOut) -> MaterialOut {
+	// Deliberately ignore `_base` to prove @group(0) automatic bind-group layout stays intact on wgpu.
+	let detail = textureSample(detail_tex, detail_samp, in.local_pos.xy * 0.5 + vec2<f32>(0.5));
+	return MaterialOut(
+		u_tint.color.rgb * detail.rgb,
+		normalize(in.normal),
+		0.0,
+		0.7,
+		1.0,
+		vec3<f32>(0.0),
+	);
+}
+"#
+
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let cache = render.GpuCache.init()?
+			defer render.GpuCache.destroy(move cache)
+
+			// Invalid WGSL fails synchronously on native wgpu.
+			let bad_rejected = try {
+				let h_bad = cache.create_material_shader("fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return nonexistent_var; }")?
+				let _ = cache.destroy_material_shader(h_bad)
+				false
+			} catch {
+				gpu_api.Error.DeviceError(_) => true,
+				gpu_api.Error.BadState => true,
+				gpu_api.Error.InvalidHandle => false,
+				gpu_api.Error.SwapchainOutdated => false,
+			}
+			assert(bad_rejected)
+
+			// Compile one custom shader and bind two distinct @group(1) uniform buffers + detail texture.
+			let sh = cache.create_material_shader(tint_wgsl)?
+
+			let detail_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 1u32, height: 1u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move detail_tex)
+			gpu_api.Gpu.write_texture_rgba8(mut detail_tex, 1u32, 1u32, [255u8, 255u8, 255u8, 255u8])
+
+			let buf_red = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move buf_red)
+			let red_bytes = std.bytes.Bytes.with_capacity(16u64)
+			red_bytes.push_u32_le(std.f32.to_bits(0.95f32))
+			red_bytes.push_u32_le(std.f32.to_bits(0.05f32))
+			red_bytes.push_u32_le(std.f32.to_bits(0.05f32))
+			red_bytes.push_u32_le(std.f32.to_bits(1.0f32))
+			gpu_api.Gpu.write_buffer(mut buf_red, 0u64, red_bytes.view_of())
+
+			let buf_blue = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move buf_blue)
+			let blue_bytes = std.bytes.Bytes.with_capacity(16u64)
+			blue_bytes.push_u32_le(std.f32.to_bits(0.05f32))
+			blue_bytes.push_u32_le(std.f32.to_bits(0.10f32))
+			blue_bytes.push_u32_le(std.f32.to_bits(0.95f32))
+			blue_bytes.push_u32_le(std.f32.to_bits(1.0f32))
+			gpu_api.Gpu.write_buffer(mut buf_blue, 0u64, blue_bytes.view_of())
+
+			let bgb_red = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_buffer(mut bgb_red, 0u32, buf_red, 0u64, 16u64)
+			gpu_api.Gpu.bind_texture(mut bgb_red, 1u32, detail_tex)
+			gpu_api.Gpu.bind_sampler_mode(mut bgb_red, 2u32, .LinearRepeat)
+			let mat_red = cache.create_material(sh, gpu_api.Gpu.build_bind_group(move bgb_red))?
+
+			let bgb_blue = gpu_api.Gpu.begin_bind_group()
+			gpu_api.Gpu.bind_buffer(mut bgb_blue, 0u32, buf_blue, 0u64, 16u64)
+			gpu_api.Gpu.bind_texture(mut bgb_blue, 1u32, detail_tex)
+			gpu_api.Gpu.bind_sampler_mode(mut bgb_blue, 2u32, .LinearRepeat)
+			let mat_blue = cache.create_material(sh, gpu_api.Gpu.build_bind_group(move bgb_blue))?
+
+			let scene = render.PbrScene.new()
+			scene.camera = render.Camera3D {
+				origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+				eye: spatial.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+				target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+				up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				fov_y_rad: 0.9f32,
+				z_near: 0.1f32,
+				z_far: 50.0f32,
+			}
+			scene.sun_dir = spatial.Vec3.new(0.0f32, 0.3f32, 1.0f32).normalize()
+			scene.bloom_strength = 0.0f32
+			scene.vignette = 0.0f32
+			scene.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				model: spatial.Mat4.translation(spatial.Vec3.new(-1.1f32, 0.0f32, 0.0f32)),
+				material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), custom: mat_red },
+			})
+			scene.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				model: spatial.Mat4.translation(spatial.Vec3.new(1.1f32, 0.0f32, 0.0f32)),
+				material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), custom: mat_blue },
+			})
+
+			let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 64u32, 32u32)?
+			assert(rgba.len() == 64u64 * 32u64 * 4u64)
+			assert(gpu_api.Gpu.poll_error().is_none())
+
+			// Left cube front face center (x=24, y=16) renders red; right cube front face center (x=40, y=16) renders blue.
+			let left_off = (16u64 * 64u64 + 24u64) * 4u64
+			let right_off = (16u64 * 64u64 + 40u64) * 4u64
+			assert(rgba[left_off] > 140u8 && rgba[left_off] > rgba[left_off + 2u64] + 80u8)
+			assert(rgba[right_off + 2u64] > 140u8 && rgba[right_off + 2u64] > rgba[right_off] + 80u8)
+
+			// Destroy materials before referenced textures/buffers and before destroying the shader.
+			assert(cache.destroy_material(mat_red))
+			assert(cache.destroy_material(mat_blue))
+			assert(cache.destroy_material_shader(sh))
+		}
+	}
+}

@@ -544,9 +544,19 @@ struct VsOut {
 	@location(7) debug_info: vec3<f32>,
 	@location(8) @interpolate(flat) debug_bone_id: u32,
 	@location(9) det_sign: f32,
+	@location(10) local_pos: vec3<f32>,
+	@location(11) @interpolate(flat) instance_index: u32,
 }
 
-fn pbr_vertex(inst: PbrInstanceData, wp: vec4<f32>, m: mat4x4<f32>, normal: vec3<f32>, uv: vec2<f32>) -> VsOut {
+fn pbr_vertex(
+	inst: PbrInstanceData,
+	local_pos: vec3<f32>,
+	wp: vec4<f32>,
+	m: mat4x4<f32>,
+	normal: vec3<f32>,
+	uv: vec2<f32>,
+	inst_id: u32,
+) -> VsOut {
 	let a0 = m[0].xyz;
 	let b0 = m[1].xyz;
 	let c0 = m[2].xyz;
@@ -577,6 +587,8 @@ fn pbr_vertex(inst: PbrInstanceData, wp: vec4<f32>, m: mat4x4<f32>, normal: vec3
 	out.debug_info = vec3<f32>(inst.debug_params.x, select(0.0, 1.0, inst.debug_params.y > 0.5), det_sign);
 	out.debug_bone_id = u32(inst.debug_params.y + 0.5);
 	out.det_sign = det_sign;
+	out.local_pos = local_pos;
+	out.instance_index = inst_id;
 	return out;
 }
 
@@ -584,7 +596,7 @@ fn pbr_vertex(inst: PbrInstanceData, wp: vec4<f32>, m: mat4x4<f32>, normal: vec3
 fn vs_pbr(v: VsIn, @builtin(instance_index) inst_id: u32) -> VsOut {
 	let inst = instances[inst_id];
 	let wp = inst.model * vec4<f32>(v.pos, 1.0);
-	return pbr_vertex(inst, wp, inst.model, v.normal, v.uv);
+	return pbr_vertex(inst, v.pos, wp, inst.model, v.normal, v.uv, inst_id);
 }
 
 @vertex
@@ -599,7 +611,7 @@ fn vs_pbr_skinned(v: VsInSkinned, @builtin(instance_index) inst_id: u32) -> VsOu
 	      + joint_palette[base + j.w] * v.weights.w;
 	let m = inst.model * s;
 	let wp = m * vec4<f32>(v.pos, 1.0);
-	var out = pbr_vertex(inst, wp, m, v.normal, v.uv);
+	var out = pbr_vertex(inst, v.pos, wp, m, v.normal, v.uv, inst_id);
 	if (inst.debug_params.x > 0.5) {
 		let chosen = vec4<u32>(out.debug_bone_id);
 		out.debug_info.y = dot(v.weights, select(vec4<f32>(0.0), vec4<f32>(1.0), j == chosen));
@@ -999,6 +1011,33 @@ fn eval_dynamic_light(
 	return eval_ggx_with_coat(n, v, l, albedo, metallic, roughness, f0, coat, coat_rough, pt_rad);
 }
 
+// Geometry and frame inputs passed to custom PBR material shaders.
+// `local_pos` is mesh-local position (stable across camera-origin rebasing).
+// `world_pos` is camera-relative world position.
+struct MaterialIn {
+	local_pos: vec3<f32>,
+	world_pos: vec3<f32>,
+	normal: vec3<f32>,
+	uv: vec2<f32>,
+	instance_index: u32,
+}
+
+// Surface PBR properties returned by custom PBR material shaders in linear color space.
+struct MaterialOut {
+	albedo: vec3<f32>,
+	normal: vec3<f32>,
+	metallic: f32,
+	roughness: f32,
+	ao: f32,
+	emissive: vec3<f32>,
+}
+
+// __BLOODY_CUSTOM_MATERIAL_BEGIN__
+fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
+	return base;
+}
+// __BLOODY_CUSTOM_MATERIAL_END__
+
 @fragment
 fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
 	// Sample all textures and screen-space derivatives in uniform control flow before any discard.
@@ -1050,6 +1089,31 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 		n = vec3<f32>(0.0, 1.0, 0.0);
 	}
 
+	let tex_linear = pow(max(texel.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+	let base_albedo = max(in.albedo.rgb, vec3<f32>(0.0)) * tex_linear;
+	let base_emissive = select(in.emissive.rgb, in.emissive.rgb * pow(max(em_sample, vec3<f32>(0.0)), vec3<f32>(2.2)), has_emissive);
+	var base_metallic = clamp(in.mat_params.x, 0.0, 1.0);
+	var base_roughness = clamp(in.mat_params.y, 0.045, 1.0);
+	if (has_mr) {
+		base_roughness = clamp(base_roughness * mr_sample.g, 0.045, 1.0);
+		base_metallic = clamp(base_metallic * mr_sample.b, 0.0, 1.0);
+	}
+	let base_ao = select(1.0, clamp(ao_sample, 0.0, 1.0), has_ao);
+
+	// Run custom material hook in uniform control flow before normal-derivative filtering and discard.
+	let mat_out = material(
+		MaterialIn(in.local_pos, in.world_pos, n, in.uv, in.instance_index),
+		MaterialOut(base_albedo, n, base_metallic, base_roughness, base_ao, base_emissive),
+	);
+	n = mat_out.normal;
+	if (dot(n, n) < 1e-12) { n = vec3<f32>(0.0, 1.0, 0.0); }
+	n = normalize(n);
+	let albedo = max(mat_out.albedo, vec3<f32>(0.0));
+	let emissive_out = max(mat_out.emissive, vec3<f32>(0.0));
+	let metallic = clamp(mat_out.metallic, 0.0, 1.0);
+	var roughness = clamp(mat_out.roughness, 0.045, 1.0);
+	let ao = clamp(mat_out.ao, 0.0, 1.0);
+
 	let dndu = dpdx(n);
 	let dndv = dpdy(n);
 
@@ -1064,19 +1128,9 @@ fn fs_pbr(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4
 		return vec4<f32>(pow(enc, vec3<f32>(2.2)), out_alpha);
 	}
 
-	let tex_linear = pow(max(texel.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
-	let albedo = max(in.albedo.rgb, vec3<f32>(0.0)) * tex_linear;
-	let emissive_out = select(in.emissive.rgb, in.emissive.rgb * pow(max(em_sample, vec3<f32>(0.0)), vec3<f32>(2.2)), has_emissive);
 	if (is_unlit && in.debug_info.x <= 0.5) {
 		return vec4<f32>(apply_pbr_fog(albedo + emissive_out, in.world_pos), out_alpha);
 	}
-	var metallic = clamp(in.mat_params.x, 0.0, 1.0);
-	var roughness = clamp(in.mat_params.y, 0.045, 1.0);
-	if (has_mr) {
-		roughness = clamp(roughness * mr_sample.g, 0.045, 1.0);
-		metallic = clamp(metallic * mr_sample.b, 0.0, 1.0);
-	}
-	let ao = select(1.0, clamp(ao_sample, 0.0, 1.0), has_ao);
 	let coat = clamp(in.coat_params.x, 0.0, 1.0);
 	var coat_rough = clamp(in.coat_params.y, 0.045, 1.0);
 
@@ -1486,6 +1540,7 @@ pub linear struct render.GpuCache {
 	pub u_post_buf: gpu_api.Buffer
 	pub lut_cache: render.LutGpuCache
 	pub owned_meshes: render.MeshRegistry
+	pub custom_materials: render.MaterialRegistry
 	pub frame_bgs: Vec<gpu_api.BindGroup>
 	pub frame_pipes: Vec<gpu_api.Pipeline>
 	pub instance_buf: gpu_api.Buffer
@@ -1876,6 +1931,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 		u_post_buf: move u_post_buf,
 		lut_cache: render.LutGpuCache.new(),
 		owned_meshes: render.MeshRegistry.new(),
+		custom_materials: render.MaterialRegistry.new(),
 		frame_bgs: Vec.new_linear<gpu_api.BindGroup>(),
 		frame_pipes: Vec.new_linear<gpu_api.Pipeline>(),
 		instance_buf: move instance_buf,
@@ -1978,6 +2034,7 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 		u_post_buf,
 		lut_cache,
 		owned_meshes,
+		custom_materials,
 		frame_bgs,
 		frame_pipes,
 		instance_buf,
@@ -1996,6 +2053,7 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 	} = cache
 	frame_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
 	frame_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	render.MaterialRegistry.destroy(move custom_materials)
 	render.MeshRegistry.destroy(move owned_meshes)
 	tex_handles.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
 	mesh_ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
@@ -2664,6 +2722,7 @@ priv fn pbr_ortho_rh_zo(left: f32, right: f32, bottom: f32, top: f32, z_near: f3
 priv struct PbrBatchKey {
 	pub mesh_id: u32
 	pub mesh_handle: render.MeshHandle = render.MESH_HANDLE_INVALID
+	pub custom_material: render.MaterialHandle = render.MATERIAL_HANDLE_INVALID
 	pub tex_id: u32
 	pub normal_tex_id: u32 = 0u32
 	pub mr_tex_id: u32 = 0u32
@@ -2702,6 +2761,7 @@ pub struct render.PbrMaterial {
 	pub uv_rect: render.UvRect = render.UvRect {}
 	pub unlit: bool = false
 	pub ground_normal: bool = false
+	pub custom: render.MaterialHandle = render.MATERIAL_HANDLE_INVALID
 }
 
 pub fn render.PbrMaterial.with_maps(
@@ -3051,6 +3111,7 @@ priv fn compute_csm_cascades_core(
 	scene: render.PbrScene,
 	owned_gens: [u32],
 	owned_alive: [bool],
+	owned_centers: [spatial.Vec3],
 	owned_radii: [f32],
 ) -> render.CsmCascades {
 	let sun = scene.sun_dir.normalize()
@@ -3127,22 +3188,26 @@ priv fn compute_csm_cascades_core(
 		if (d.layer_mask & scene.layer_mask) == 0u32 || is_blend_pipe_kind(mat_pipe_kind(d.material)) {
 			continue
 		}
+		let local_center = spatial.Vec3 {}
 		let base_r = if d.bounding_radius > 0.0f32 && std.f32.is_finite(d.bounding_radius) {
 			d.bounding_radius
 		} else if d.mesh_handle.is_valid() {
 			let hidx = d.mesh_handle.id.to_u64()
 			if hidx < owned_gens.len() && owned_alive[hidx] && owned_gens[hidx] == d.mesh_handle.gen {
+				local_center = owned_centers[hidx]
 				owned_radii[hidx]
 			} else {
 				1.7320508f32
 			}
 		} else if d.mesh_id >= 100u32 && (d.mesh_id - 100u32).to_u64() < scene.custom_meshes.len() {
-			render.mesh_bounding_radius(scene.custom_meshes[(d.mesh_id - 100u32).to_u64()])
+			let (_, c, r) = render.compute_mesh_bounds(scene.custom_meshes[(d.mesh_id - 100u32).to_u64()])
+			local_center = c
+			r
 		} else {
 			render.builtin_mesh_bounding_radius(d.mesh_id)
 		}
 		let m = d.resolved_model(scene.camera.origin)
-		let c4 = m.mul_vec4(spatial.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+		let c4 = m.mul_vec4(spatial.Vec4 { x: local_center.x, y: local_center.y, z: local_center.z, w: 1.0f32 })
 		let rel = spatial.Vec3.new(c4.x, c4.y, c4.z).sub(center)
 		let s_proj = rel.dot(sun)
 		let ext_s = pbr_axis_extent(m, base_r, sun)
@@ -3245,8 +3310,9 @@ priv fn compute_csm_cascades_core(
 pub fn render.compute_csm_cascades(scene: render.PbrScene) -> render.CsmCascades {
 	let empty_u32: Vec<u32> = []
 	let empty_b: Vec<bool> = []
+	let empty_v3: Vec<spatial.Vec3> = []
 	let empty_f: Vec<f32> = []
-	compute_csm_cascades_core(scene, empty_u32.view_of(), empty_b.view_of(), empty_f.view_of())
+	compute_csm_cascades_core(scene, empty_u32.view_of(), empty_b.view_of(), empty_v3.view_of(), empty_f.view_of())
 }
 
 pub fn render.compute_csm_cascades_cached(cache: render.GpuCache, scene: render.PbrScene) -> render.CsmCascades {
@@ -3254,6 +3320,7 @@ pub fn render.compute_csm_cascades_cached(cache: render.GpuCache, scene: render.
 		scene,
 		cache.owned_meshes.gens.view_of(),
 		cache.owned_meshes.alive.view_of(),
+		cache.owned_meshes.bounding_centers.view_of(),
 		cache.owned_meshes.bounding_radii.view_of(),
 	)
 }
@@ -3710,6 +3777,9 @@ priv struct PbrBatch {
 	pub first_instance: u32 = 0u32
 	pub slot: u64 = 0u64
 	pub owned_mesh: bool = false
+	pub has_custom_material: bool = false
+	pub custom_shader_slot: u64 = 0u64
+	pub custom_mat_slot: u64 = 0u64
 	pub albedo_tex_slot: u64 = 0u64
 	pub albedo_sampler: gpu_api.SamplerMode = .LinearRepeat
 }
@@ -3719,6 +3789,7 @@ priv fn pbr_key(d: PbrItem, shadow_only: bool) -> PbrBatchKey {
 	PbrBatchKey {
 		mesh_id: d.mesh_id,
 		mesh_handle: d.mesh_handle,
+		custom_material: d.material.custom,
 		tex_id: d.material.tex_id,
 		normal_tex_id: d.material.normal_tex_id,
 		mr_tex_id: d.material.metallic_roughness_tex_id,
@@ -3733,8 +3804,37 @@ priv fn pbr_key(d: PbrItem, shadow_only: bool) -> PbrBatchKey {
 	}
 }
 
-/// Checks static mesh non-emptiness and returns its local bounding radius without cloning any mesh.
-priv fn pbr_static_mesh_radius(custom_meshes: Vec<assets.MeshData>, mesh_id: u32, explicit_radius: f32) -> Option<f32> {
+priv fn pbr_validate_custom_material(
+	mat: render.PbrMaterial,
+	is_skinned: bool,
+	mat_gens: [u32],
+	mat_alive: [bool],
+	check_handles: bool,
+) fails { gpu_api.Error } {
+	if mat.custom.id == 0u32 && mat.custom.gen == 0u32 {
+		return ()
+	}
+	if !mat.custom.is_valid() {
+		fail gpu_api.Error.InvalidHandle
+	}
+	if check_handles {
+		let midx = mat.custom.id.to_u64()
+		if midx >= mat_gens.len() || !mat_alive[midx] || mat_gens[midx] != mat.custom.gen {
+			fail gpu_api.Error.InvalidHandle
+		}
+	}
+	if is_skinned {
+		fail gpu_api.Error.BadState
+	}
+	match mat.alpha_mode {
+		.Opaque => (),
+		.Mask(_) | .Blend => fail gpu_api.Error.BadState,
+	}
+}
+
+/// Checks static mesh non-emptiness and returns its local `(center, radius)` without cloning any mesh.
+priv fn pbr_static_mesh_bounds(custom_meshes: Vec<assets.MeshData>, mesh_id: u32, explicit_radius: f32) -> Option<(spatial.Vec3, f32)> {
+	let has_explicit = explicit_radius > 0.0f32 && std.f32.is_finite(explicit_radius)
 	if mesh_id >= 100u32 {
 		let idx = (mesh_id - 100u32).to_u64()
 		if idx < custom_meshes.len() {
@@ -3742,11 +3842,15 @@ priv fn pbr_static_mesh_radius(custom_meshes: Vec<assets.MeshData>, mesh_id: u32
 			if cm.vertices.is_empty() || cm.indices.is_empty() {
 				return .None
 			}
-			return .Some(if explicit_radius > 0.0f32 { explicit_radius } else { render.mesh_bounding_radius(cm) })
+			if has_explicit {
+				return .Some((spatial.Vec3 {}, explicit_radius))
+			}
+			let (_, center, rad) = render.compute_mesh_bounds(cm)
+			return .Some((center, rad))
 		}
-		return .Some(if explicit_radius > 0.0f32 { explicit_radius } else { render.builtin_mesh_bounding_radius(render.MESH_CUBE) })
+		return .Some((spatial.Vec3 {}, if has_explicit { explicit_radius } else { render.builtin_mesh_bounding_radius(render.MESH_CUBE) }))
 	}
-	.Some(if explicit_radius > 0.0f32 { explicit_radius } else { render.builtin_mesh_bounding_radius(mesh_id) })
+	.Some((spatial.Vec3 {}, if has_explicit { explicit_radius } else { render.builtin_mesh_bounding_radius(mesh_id) }))
 }
 
 priv fn pbr_insert_item(
@@ -3806,7 +3910,10 @@ priv fn pbr_batches_core(
 	check_palettes: bool,
 	owned_gens: [u32],
 	owned_alive: [bool],
+	owned_centers: [spatial.Vec3],
 	owned_radii: [f32],
+	mat_gens: [u32],
+	mat_alive: [bool],
 	check_handles: bool,
 ) -> (Vec<PbrBatch>, u64) fails { gpu_api.Error } {
 	let frustum = render.extract_frustum_planes(cam_vp)
@@ -3827,6 +3934,7 @@ priv fn pbr_batches_core(
 			let d = scene.skinned_draws[si]
 			si += 1u64
 			if (scene.layer_mask & d.layer_mask) == 0u32 { continue }
+			pbr_validate_custom_material(d.material, true, mat_gens, mat_alive, check_handles)?
 			let pid = d.palette_id.to_u64()
 			if check_palettes && (pid >= bases.len() || d.mesh_id.to_u64() >= scene.custom_skinned_meshes.len()) {
 				fail gpu_api.Error.InvalidHandle
@@ -3835,7 +3943,7 @@ priv fn pbr_batches_core(
 			let smesh = scene.custom_skinned_meshes[d.mesh_id.to_u64()]
 			if smesh.vertices.is_empty() || smesh.indices.is_empty() { continue }
 			center = d.posed_center
-			radius = if d.bounding_radius > 0.0f32 { d.bounding_radius } else { pbr_skinned_mesh_bounding_radius(smesh, d.posed_center) }
+			radius = if d.bounding_radius > 0.0f32 && std.f32.is_finite(d.bounding_radius) { d.bounding_radius } else { pbr_skinned_mesh_bounding_radius(smesh, d.posed_center) }
 			let resolved = d.resolved_model(origin)
 			let has_pal = pid < scene.skin_palettes.len()
 			let j_base = if pid < bases.len() { bases[pid] } else { 0u32 }
@@ -3862,18 +3970,26 @@ priv fn pbr_batches_core(
 			let d = scene.draws[ri]
 			ri += 1u64
 			if (scene.layer_mask & d.layer_mask) == 0u32 { continue }
+			pbr_validate_custom_material(d.material, false, mat_gens, mat_alive, check_handles)?
+			let has_explicit_r = d.bounding_radius > 0.0f32 && std.f32.is_finite(d.bounding_radius)
 			if d.mesh_handle.is_valid() {
 				if check_handles {
 					let hidx = d.mesh_handle.id.to_u64()
 					if hidx >= owned_gens.len() || !owned_alive[hidx] || owned_gens[hidx] != d.mesh_handle.gen {
 						fail gpu_api.Error.InvalidHandle
 					}
-					radius = if d.bounding_radius > 0.0f32 { d.bounding_radius } else { owned_radii[hidx] }
+					if has_explicit_r {
+						radius = d.bounding_radius
+					} else {
+						center = owned_centers[hidx]
+						radius = owned_radii[hidx]
+					}
 				} else {
-					radius = if d.bounding_radius > 0.0f32 { d.bounding_radius } else { 1.7320508f32 }
+					radius = if has_explicit_r { d.bounding_radius } else { 1.7320508f32 }
 				}
 			} else {
-				let .Some(rad) = pbr_static_mesh_radius(scene.custom_meshes, d.mesh_id, d.bounding_radius) else { continue }
+				let .Some((c, rad)) = pbr_static_mesh_bounds(scene.custom_meshes, d.mesh_id, d.bounding_radius) else { continue }
+				center = c
 				radius = rad
 			}
 			let resolved = d.resolved_model(origin)
@@ -3895,6 +4011,7 @@ priv fn pbr_batches_core(
 	for bi in 0..scene.billboards.len() {
 		let b = scene.billboards[bi]
 		if (scene.layer_mask & b.layer_mask) == 0u32 { continue }
+		pbr_validate_custom_material(b.material, false, mat_gens, mat_alive, check_handles)?
 		let d = render.resolve_billboard_draw(b, scene.camera)
 		let item = PbrItem {
 			mesh_id: d.mesh_id,
@@ -3928,10 +4045,12 @@ priv fn pbr_batches_core(
 priv fn pbr_batches(scene: render.PbrScene, cam_vp: spatial.Mat4, csm: render.CsmCascades, bases: Vec<u32>) -> Vec<PbrBatch> fails { gpu_api.Error } {
 	let empty_u32: Vec<u32> = []
 	let empty_b: Vec<bool> = []
+	let empty_v3: Vec<spatial.Vec3> = []
 	let empty_f: Vec<f32> = []
 	let (batches, _) = pbr_batches_core(
 		scene, scene.cull_frustum, cam_vp, csm, bases, true,
-		empty_u32.view_of(), empty_b.view_of(), empty_f.view_of(), false,
+		empty_u32.view_of(), empty_b.view_of(), empty_v3.view_of(), empty_f.view_of(),
+		empty_u32.view_of(), empty_b.view_of(), false,
 	)?
 	batches
 }
@@ -3983,11 +4102,13 @@ pub fn render.compute_3d_stats_for_viewport(rw: render.RenderWorld, width: u32, 
 	let csm = render.compute_csm_cascades(scene)
 	let empty_u32: Vec<u32> = []
 	let empty_b: Vec<bool> = []
+	let empty_v3: Vec<spatial.Vec3> = []
 	let empty_f: Vec<f32> = []
 	let batches = try {
 		let (bs, _) = pbr_batches_core(
 			scene, scene.cull_frustum, cam_vp, csm, [], false,
-			empty_u32.view_of(), empty_b.view_of(), empty_f.view_of(), false,
+			empty_u32.view_of(), empty_b.view_of(), empty_v3.view_of(), empty_f.view_of(),
+			empty_u32.view_of(), empty_b.view_of(), false,
 		)?
 		bs
 	} catch {
@@ -4009,11 +4130,13 @@ pub fn render.compute_3d_stats(rw: render.RenderWorld) -> render.RenderStats {
 	}
 	let empty_u32: Vec<u32> = []
 	let empty_b: Vec<bool> = []
+	let empty_v3: Vec<spatial.Vec3> = []
 	let empty_f: Vec<f32> = []
 	let batches = try {
 		let (bs, _) = pbr_batches_core(
 			scene, false, spatial.Mat4.identity(), empty_csm, [], false,
-			empty_u32.view_of(), empty_b.view_of(), empty_f.view_of(), false,
+			empty_u32.view_of(), empty_b.view_of(), empty_v3.view_of(), empty_f.view_of(),
+			empty_u32.view_of(), empty_b.view_of(), false,
 		)?
 		bs
 	} catch {
@@ -4341,7 +4464,10 @@ priv fn pbr_execute_3pass_cached(
 		scene, scene.cull_frustum, cam_vp, csm, bases, true,
 		cache.owned_meshes.gens.view_of(),
 		cache.owned_meshes.alive.view_of(),
+		cache.owned_meshes.bounding_centers.view_of(),
 		cache.owned_meshes.bounding_radii.view_of(),
+		cache.custom_materials.mat_gens.view_of(),
+		cache.custom_materials.mat_alive.view_of(),
 		true,
 	)?
 	cache.last_instances_culled = culled
@@ -4364,6 +4490,14 @@ priv fn pbr_execute_3pass_cached(
 	let instances = std.bytes.Bytes.with_capacity((scene.draws.len() + scene.skinned_draws.len() + scene.billboards.len()) * render.GPU_PBR_INSTANCE_STRIDE)
 	for bi in 0..batches.len() {
 		let key = batches[bi].key
+		if key.custom_material.is_valid() {
+			let .Some((s_slot, m_slot)) = cache.custom_materials.resolve_draw_slots(key.custom_material) else {
+				fail gpu_api.Error.InvalidHandle
+			}
+			batches[bi].has_custom_material = true
+			batches[bi].custom_shader_slot = s_slot
+			batches[bi].custom_mat_slot = m_slot
+		}
 		if key.mesh_handle.is_valid() {
 			let .Some(oslot) = cache.owned_meshes.resolve_slot(key.mesh_handle) else {
 				fail gpu_api.Error.InvalidHandle
@@ -4603,6 +4737,21 @@ priv fn pbr_execute_3pass_cached(
 	for bi in 0..batches.len() {
 		let key = batches[bi].key
 		if key.shadow_only { continue }
+		if batches[bi].has_custom_material {
+			let sslot = batches[bi].custom_shader_slot
+			if key.pipe_kind == 1u32 {
+				gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.custom_materials.pipes_double_sided[sslot])
+			} else if key.mirrored {
+				gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.custom_materials.pipes_mirrored[sslot])
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.custom_materials.pipes_normal[sslot])
+			}
+			if cache.custom_materials.shader_uses_group1[sslot] {
+				gpu_api.Gpu.set_render_bind_group(mut pass_pbr, 1u32, cache.custom_materials.bind_groups[batches[bi].custom_mat_slot])
+			}
+			pbr_draw_batch(mut pass_pbr, cache, batches[bi], cache.frame_bgs[pbr_bg_base + bi])
+			continue
+		}
 		match (key.skinned, key.pipe_kind) {
 			(true, 3u32) => gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.pipe_pbr_skinned_alpha_double_sided),
 			(true, 2u32) => if key.mirrored {
@@ -4709,6 +4858,7 @@ pub fn render.encode_pbr_to_target(
 	let w = if width == 0u32 { 1u32 } else { width }
 	let h = if height == 0u32 { 1u32 } else { height }
 	cache.release_frame_resources()
+	errdefer cache.release_frame_resources()
 
 	let (post_kind, custom_post_idx, has_lut, lut_pipe_kind, lut_custom_idx, lut_bg_idx) = try {
 		let caps = gpu_api.Gpu.capabilities()
@@ -4810,6 +4960,7 @@ pub fn render.render_pbr_to_target(
 		let w = if width == 0u32 { 1u32 } else { width }
 		let h = if height == 0u32 { 1u32 } else { height }
 		cache.release_frame_resources()
+		errdefer cache.release_frame_resources()
 		let enc = gpu_api.Gpu.begin_encoder()
 		let (enc_bloom, bg_post_idx) = pbr_execute_3pass_cached(mut cache, scene, w, h, move enc)?
 		let caps = gpu_api.Gpu.capabilities()
