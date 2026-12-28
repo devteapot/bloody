@@ -3,6 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 wgpu=pkg/gpu_native/.wgpu
 mkdir -p target
+clang -std=c11 -Wall -Wextra tests/macos_gamepad.m \
+    pkg/platform_native/csrc/gamepad_native.c pkg/platform_native/csrc/gamepad_mac.m \
+    -framework Foundation -framework GameController -framework CoreHaptics \
+    -o target/test-macos-gamepad
+target/test-macos-gamepad
+
 clang -std=c11 -Wall -Wextra -I"$wgpu/include" tests/macos.m \
     pkg/gpu_native/csrc/gpu_native_shim.c pkg/audio_native/csrc/audio_native_shim.c \
     "$wgpu/static/libwgpu_native.a" -liconv -framework AppKit -framework QuartzCore \

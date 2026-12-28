@@ -27,7 +27,7 @@ blood build studio.main -o target/studio
 target/studio demo target/studio_pbr.png
 ```
 
-The native macOS window (`pkg/platform_native/csrc/window_mac.m`) uses AppKit, Metal (`CAMetalLayer`), and Audio Queue Services (`pkg/audio_native/csrc/audio_native_shim.c`) with Retina resizing, mouse capture, and window occlusion handling. The gamepad backend currently reads physical controllers only on Linux and Windows.
+The native macOS window (`pkg/platform_native/csrc/window_mac.m`) uses AppKit, Metal (`CAMetalLayer`), and Audio Queue Services (`pkg/audio_native/csrc/audio_native_shim.c`) with Retina resizing, mouse capture, and window occlusion handling. The macOS gamepad backend (`pkg/platform_native/csrc/gamepad_mac.m`) uses `GameController.framework` (`GCExtendedGamepad`) and `CoreHaptics` for up to 4 hot-pluggable controllers with dual-handle and combined-handle rumble. The backend caps rumble duration at 30,000 ms to match Linux and Windows.
 
 ## Studio titlebar reservation
 
@@ -37,12 +37,25 @@ This fixed strip is a workaround for [Blood issue 208](https://github.com/anomal
 
 When Blood issue 208 lands, delete `studio.MAC_TITLEBAR_H` and replace the fixed reservation with the host titlebar inset or a standard non-overlapping titlebar. That refactor will recover the 32 pt strip in fullscreen and match each macOS SDK's exact titlebar height.
 
+## Gamepad notes
+
+- The macOS backend supports only controllers that expose `GCExtendedGamepad`. It ignores `GCMicroGamepad` remotes and generic raw HID pads that Apple does not support.
+- Call all `bpn_pad_*` functions from the main thread with one active physical manager per process, matching `window_mac.m`. `bpn_pad_poll` does not pump a run loop; run it alongside an active AppKit event loop, such as an open polled Bloody window.
+- `bpn_pad_init` sets `GCController.shouldMonitorBackgroundEvents` to true while at least one manager is active. `bpn_pad_shutdown` restores the previous value when the last manager shuts down.
+
+These hardware checks still need testing on a physical Mac running macOS 15:
+
+1. Face button swap between A and B and between X and Y on Nintendo Switch Pro and paired Joy-Con L and R controllers.
+2. Controller discovery and background input in unbundled CLI binaries without a `CFBundleIdentifier`. Apps packaged as `.app` bundles provide their own `Info.plist`.
+3. Whether `GameController` discovers physical controllers in a process that does not pump the main run loop.
+4. Bluetooth rumble localities on physical DualSense and Xbox Series controllers.
+
 ## Verify the port
 
 ```sh
 bash scripts/test-macos.sh
 ```
 
-Use an unlocked desktop with an audio output. The script floats its test window above normal windows so Metal can present frames. The native test posts local AppKit events and checks the mouse, keyboard, Retina size, Metal presentation before and after a resize, visibility changes, close, and the Audio Queue callback using a silent voice. It then builds and runs `pong_native` and `studio`, and runs `blood test --all-reaching`.
+Use an unlocked desktop with an audio output. The script runs the windowless `GCController` snapshot test (`tests/macos_gamepad.m`) before the windowed Metal and Audio Queue test. It floats its test window above normal windows so Metal can present frames. The native window test posts local AppKit events and checks the mouse, keyboard, Retina size, Metal presentation before and after a resize, visibility changes, close, and the Audio Queue callback using a silent voice. It then builds and runs `pong_native` and `studio`, and runs `blood test --all-reaching`.
 
 The original M1 Pro test used Blood `v0.0.19`. The workspace now pins `v0.0.25`. Blood targets macOS 15 by default. A newer Homebrew libpng can raise a deployment target warning. Check the linked libraries before distributing binaries to older Macs.
