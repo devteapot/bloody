@@ -97,6 +97,7 @@ static uint32_t bpnMapNsTouchPhase(NSTouchPhase p) {
     NSRange _markedRange;
     NSRange _selectedRange;
 }
+- (void)clearMarkedState;
 @end
 
 static uint64_t keyMask(unsigned short code) {
@@ -279,13 +280,16 @@ static int hidIsSet(const uint64_t words[4], uint8_t hid) {
     BpnTouchEvent touchEvents[BPN_MAX_TOUCH_EVENTS];
     uint32_t touchEventCount;
     BOOL closed, resized, pendingResized, focused, grabbed, wantsGrab, cursorVisible, cursorHiddenByUs;
+    BOOL textInputEnabled, suppressingTextCallbacks;
 }
 - (void)syncSize;
 - (void)syncCursorVisibility;
 - (void)grab:(BOOL)enable;
 - (void)appendText:(NSString *)chars;
+- (void)clearImePreedit;
 - (void)setImePreedit:(NSString *)str;
 - (void)appendImeCommit:(NSString *)str;
+- (void)cancelMarkedText;
 - (void)upsertTouchId:(uint64_t)tid x:(float)x y:(float)y pressure:(float)p phase:(uint32_t)phase;
 - (void)commitPendingFrame;
 @end
@@ -350,41 +354,48 @@ static NSString *bpnExtractString(id stringObj) {
 - (BOOL)wantsUpdateLayer { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 
+- (void)clearMarkedState {
+    _markedRange = NSMakeRange(NSNotFound, 0);
+    _selectedRange = NSMakeRange(0, 0);
+}
+
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
     (void)replacementRange;
+    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    if (!win || !win->textInputEnabled || !win->focused || win->suppressingTextCallbacks) {
+        [self clearMarkedState];
+        return;
+    }
     NSString *s = bpnExtractString(string);
     if (s && s.length > 0) {
         _markedRange = NSMakeRange(0, s.length);
         _selectedRange = selectedRange;
     } else {
-        _markedRange = NSMakeRange(NSNotFound, 0);
-        _selectedRange = NSMakeRange(0, 0);
+        [self clearMarkedState];
     }
-    BpnWindow *win = bpnFindRegisteredWindow(self.window);
-    if (win) [win setImePreedit:s];
+    [win setImePreedit:s];
 }
 
 - (void)unmarkText {
-    _markedRange = NSMakeRange(NSNotFound, 0);
+    [self clearMarkedState];
     BpnWindow *win = bpnFindRegisteredWindow(self.window);
-    if (win) [win setImePreedit:nil];
+    if (win) [win clearImePreedit];
 }
 
 - (void)insertText:(id)string replacementRange:(NSRange)replacementRange {
     (void)replacementRange;
     BOOL wasMarked = [self hasMarkedText];
     NSString *s = bpnExtractString(string);
-    _markedRange = NSMakeRange(NSNotFound, 0);
-    _selectedRange = NSMakeRange(0, 0);
+    [self clearMarkedState];
     BpnWindow *win = bpnFindRegisteredWindow(self.window);
-    if (win) {
-        [win setImePreedit:nil];
-        if (s && s.length > 0) {
-            if (wasMarked) {
-                [win appendImeCommit:s];
-            } else {
-                [win appendText:s];
-            }
+    if (!win) return;
+    [win clearImePreedit];
+    if (!win->textInputEnabled || !win->focused || win->suppressingTextCallbacks) return;
+    if (s && s.length > 0) {
+        if (wasMarked) {
+            [win appendImeCommit:s];
+        } else {
+            [win appendText:s];
         }
     }
 }
@@ -516,6 +527,8 @@ static NSString *bpnExtractString(id stringObj) {
     }
 }
 - (void)close {
+    textInputEnabled = NO;
+    [self cancelMarkedText];
     wantsGrab = NO;
     cursorVisible = YES;
     [self grab:NO];
@@ -529,6 +542,7 @@ static NSString *bpnExtractString(id stringObj) {
 }
 - (void)resignKeyWindow {
     focused = NO;
+    [self cancelMarkedText];
     [self grab:NO];
     pendingReleased |= keys;
     for (int i = 0; i < 4; i++) pendingHidReleased[i] |= hidKeys[i];
@@ -549,29 +563,41 @@ static NSString *bpnExtractString(id stringObj) {
     imeCommitLen = imeCommitCap = 0u;
     [super dealloc];
 }
+- (void)clearImePreedit {
+    imePreeditLen = 0u;
+}
+- (void)cancelMarkedText {
+    BOOL prevSuppress = suppressingTextCallbacks;
+    suppressingTextCallbacks = YES;
+    if ([self.contentView isKindOfClass:[BpnMetalView class]]) {
+        BpnMetalView *view = (BpnMetalView *)self.contentView;
+        [[view inputContext] discardMarkedText];
+        [view clearMarkedState];
+    }
+    imePreeditLen = 0u;
+    suppressingTextCallbacks = prevSuppress;
+}
 - (void)setImePreedit:(NSString *)str {
     if (!str || str.length == 0) {
         imePreeditLen = 0u;
         return;
     }
-    const char *utf8 = str.UTF8String;
-    if (!utf8) {
+    if (!textInputEnabled || suppressingTextCallbacks) return;
+    NSData *utf8Data = [str dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8Data || utf8Data.length == 0) {
         imePreeditLen = 0u;
         return;
     }
-    size_t ulen = strlen(utf8);
     (void)bpnMacBufSet(&imePreeditBuf, &imePreeditLen, &imePreeditCap,
-                       (const uint8_t *)utf8, ulen, BPN_MAX_TEXT_BYTES);
+                       (const uint8_t *)utf8Data.bytes, utf8Data.length, BPN_MAX_TEXT_BYTES);
 }
 - (void)appendImeCommit:(NSString *)str {
+    if (!textInputEnabled || suppressingTextCallbacks) return;
     if (!str || str.length == 0) return;
-    const char *utf8 = str.UTF8String;
-    if (!utf8) return;
-    size_t ulen = strlen(utf8);
-    if (ulen > 0u) {
-        (void)bpnMacBufAppend(&imeCommitBuf, &imeCommitLen, &imeCommitCap,
-                              (const uint8_t *)utf8, ulen, BPN_MAX_TEXT_BYTES);
-    }
+    NSData *utf8Data = [str dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8Data || utf8Data.length == 0) return;
+    (void)bpnMacBufAppend(&imeCommitBuf, &imeCommitLen, &imeCommitCap,
+                          (const uint8_t *)utf8Data.bytes, utf8Data.length, BPN_MAX_TEXT_BYTES);
 }
 - (void)upsertTouchId:(uint64_t)tid x:(float)x y:(float)y pressure:(float)p phase:(uint32_t)phase {
     if (phase > 3u) phase = 3u;
@@ -695,11 +721,12 @@ static NSString *bpnExtractString(id stringObj) {
     memcpy(committedTouches, touches, sizeof(committedTouches));
 }
 - (void)appendText:(NSString *)chars {
+    if (!textInputEnabled || suppressingTextCallbacks) return;
     if (!chars || chars.length == 0) return;
-    const char *utf8 = chars.UTF8String;
-    if (!utf8) return;
-    const uint8_t *p = (const uint8_t *)utf8;
-    size_t len = strlen(utf8);
+    NSData *utf8Data = [chars dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8Data || utf8Data.length == 0) return;
+    const uint8_t *p = (const uint8_t *)utf8Data.bytes;
+    size_t len = utf8Data.length;
     size_t i = 0u;
     while (i < len) {
         uint8_t c = p[i];
@@ -743,7 +770,8 @@ static NSString *bpnExtractString(id stringObj) {
             uint8_t hid = macKeyToHid(event.keyCode);
             if (hid && !hidIsSet(hidKeys, hid)) hidSetBit(pendingHidPressed, hid);
             hidSetBit(hidKeys, hid);
-            if (!(event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand))) {
+            if (textInputEnabled && focused &&
+                !(event.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagCommand))) {
                 if ([self.contentView isKindOfClass:[BpnMetalView class]]) {
                     [(BpnMetalView *)self.contentView interpretKeyEvents:@[event]];
                 }
@@ -881,7 +909,13 @@ static NSString *bpnExtractString(id stringObj) {
 uint64_t bpn_window_open(const uint8_t *title, size_t len, uint32_t w, uint32_t h) {
     if (![NSThread isMainThread] || !w || !h) return 0;
     @autoreleasepool {
-        if (!NSApp) {
+        BOOL isInitialLaunch = (NSApp == nil);
+        if (isInitialLaunch) {
+            // In-memory registration default disables Press-and-Hold accent popovers
+            // without writing to user preferences; explicit user defaults still win.
+            [[NSUserDefaults standardUserDefaults] registerDefaults:@{
+                @"ApplePressAndHoldEnabled": @NO,
+            }];
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
             [NSApp finishLaunching];
@@ -903,7 +937,8 @@ uint64_t bpn_window_open(const uint8_t *title, size_t len, uint32_t w, uint32_t 
         win.releasedWhenClosed = NO;
         // Automated presentation tests need an unobscured drawable even if the
         // terminal regains focus between test processes.
-        if (getenv("BLOODY_MACOS_TEST_WINDOW")) win.level = NSFloatingWindowLevel;
+        BOOL isTestWindow = getenv("BLOODY_MACOS_TEST_WINDOW") != NULL;
+        if (isTestWindow) win.level = NSFloatingWindowLevel;
         win.title = [[[NSString alloc] initWithBytes:title length:len encoding:NSUTF8StringEncoding] autorelease] ?: @"Bloody";
         win.acceptsMouseMovedEvents = YES;
         win.contentMinSize = NSMakeSize(160, 90);
@@ -914,10 +949,21 @@ uint64_t bpn_window_open(const uint8_t *title, size_t len, uint32_t w, uint32_t 
         bpnRegisterWindow(win);
         [win center];
         [win makeKeyAndOrderFront:nil];
-        [NSApp activate];
-        // Launching a CLI binary from a background terminal may leave it behind
-        // the terminal window. Show it once without forcing keyboard focus.
-        if (!NSApp.active) [win orderFrontRegardless];
+        if (isInitialLaunch && !isTestWindow) {
+            // Standalone CLI binaries launched from Terminal do not receive cooperative
+            // activation yield on macOS 14+; request activation once on initial launch.
+            #pragma clang diagnostic push
+            #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            [NSApp activateIgnoringOtherApps:YES];
+            #pragma clang diagnostic pop
+            if (!NSApp.active) {
+                [NSApp activate];
+                if (!NSApp.active) [win orderFrontRegardless];
+            }
+        } else {
+            [NSApp activate];
+            if (isTestWindow && !NSApp.active) [win orderFrontRegardless];
+        }
         win->focused = win.keyWindow;
         [win syncSize];
         win->pendingResized = NO;
@@ -1075,6 +1121,38 @@ uint64_t bpn_window_hid_released_word(uint64_t h, uint32_t word_idx) {
 uint32_t bpn_window_text_len(uint64_t h) {
     BpnWindow *win = (BpnWindow *)h;
     return win ? win->textLen : 0u;
+}
+
+void bpn_window_set_text_input_enabled(uint64_t h, uint32_t enabled) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win || win->closed) return;
+    BOOL want = enabled != 0u;
+    if (want == win->textInputEnabled) return;
+    @autoreleasepool {
+        if (want) {
+            win->textInputEnabled = YES;
+        } else {
+            win->textInputEnabled = NO;
+            [win cancelMarkedText];
+            win->textLen = 0u;
+            win->imeCommitLen = 0u;
+        }
+    }
+}
+
+uint32_t bpn_window_is_text_input_enabled(uint64_t h) {
+    BpnWindow *win = (BpnWindow *)h;
+    return (win && win->textInputEnabled) ? 1u : 0u;
+}
+
+void bpn_window_inject_text(uint64_t h, const uint8_t *src, size_t len) {
+    BpnWindow *win = (BpnWindow *)h;
+    if (!win || win->closed || !src || len == 0u) return;
+    @autoreleasepool {
+        NSString *s = [[[NSString alloc] initWithBytes:src length:len encoding:NSUTF8StringEncoding] autorelease];
+        if (!s) return;
+        [win appendText:s];
+    }
 }
 
 uint32_t bpn_window_poll_text(uint64_t h, uint8_t *dst, size_t dst_len) {

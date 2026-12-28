@@ -12,6 +12,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -21,19 +22,15 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
-#elif defined(__APPLE__)
-#include <objc/runtime.h>
-#include <objc/message.h>
-#include <CoreGraphics/CoreGraphics.h>
 #elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <imm.h>
 #endif
 
 #define BPN_BACKEND_HEADLESS 0u
 #define BPN_BACKEND_WAYLAND  1u
 #define BPN_BACKEND_X11      2u
-#define BPN_BACKEND_METAL    3u
 #define BPN_BACKEND_WIN32    4u
 
 #define BPN_MAX_TOUCHES 10u
@@ -79,6 +76,35 @@ static size_t bpn_utf8_trim_len(const uint8_t *buf, size_t len) {
     size_t have = len - (i - 1u);
     if (have < need) return i - 1u;
     return len;
+}
+
+static int bpn_is_valid_utf8(const uint8_t *s, size_t len) {
+    size_t i = 0u;
+    while (i < len) {
+        uint8_t c = s[i];
+        if (c < 0x80u) {
+            i += 1u;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            if (i + 1u >= len || (s[i + 1u] & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(s[i + 1u] & 0x3Fu);
+            if (cp < 0x80u) return 0;
+            i += 2u;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            if (i + 2u >= len || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 6) | (uint32_t)(s[i + 2u] & 0x3Fu);
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0;
+            i += 3u;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            if (i + 3u >= len || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u || (s[i + 3u] & 0xC0u) != 0x80u) return 0;
+            uint32_t cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 12) |
+                          ((uint32_t)(s[i + 2u] & 0x3Fu) << 6) | (uint32_t)(s[i + 3u] & 0x3Fu);
+            if (cp < 0x10000u || cp > 0x10FFFFu) return 0;
+            i += 4u;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static int bpn_buf_append(uint8_t **buf, uint32_t *len, uint32_t *cap, const uint8_t *src, size_t src_len, size_t max_bytes) {
@@ -640,11 +666,22 @@ static int bpn_wl_load_api(BpnWlApi *api) {
     return 1;
 }
 
-#define BPN_MAX_X11_INCR_SENDS 8u
-#define BPN_MAX_WL_CLIP_SENDS  8u
-#define BPN_CLIP_INCR_IDLE_MS  10000l
-#define BPN_CLIP_READ_IDLE_MS  200l
-#define BPN_CLIP_READ_TOTAL_MS 10000l
+#define BPN_MAX_X11_INCR_SENDS    8u
+#define BPN_MAX_WL_CLIP_SENDS     8u
+#define BPN_X11_FILTERED_INIT_CAP 64u
+#define BPN_X11_FILTERED_MAX_CAP  8192u
+#define BPN_CLIP_INCR_IDLE_MS     10000l
+#define BPN_CLIP_READ_IDLE_MS     200l
+#define BPN_CLIP_READ_TOTAL_MS    10000l
+
+typedef struct BpnX11FilteredKey {
+    uint8_t active;
+    uint8_t is_release;
+    unsigned int keycode;
+    Time time;
+    uint64_t session_gen;
+    uint64_t seq;
+} BpnX11FilteredKey;
 
 typedef struct BpnX11IncrSend {
     int active;
@@ -689,6 +726,13 @@ typedef struct BpnWindow {
     Cursor blank_cursor;
     XIM xim;
     XIC xic;
+    uint32_t x11_xim_is_local;
+    uint32_t x11_xim_has_retry_ts;
+    struct timespec x11_xim_last_retry_ts;
+    uint64_t x11_text_session_gen;
+    BpnX11FilteredKey *x11_filtered_keys;
+    uint32_t x11_filtered_cap;
+    uint64_t x11_filtered_seq;
     uint32_t wants_cursor_grab;
     uint32_t warp_pending;
     int warp_target_x;
@@ -735,11 +779,6 @@ typedef struct BpnWindow {
     struct bpn_xkb_context *xkb_ctx;
     struct bpn_xkb_keymap *xkb_keymap;
     struct bpn_xkb_state *xkb_state;
-#elif defined(__APPLE__)
-    id ns_app;
-    id ns_window;
-    id ns_view;
-    id metal_layer;
 #elif defined(_WIN32)
     HINSTANCE hinstance;
     HWND hwnd;
@@ -749,10 +788,19 @@ typedef struct BpnWindow {
     int cursor_hidden_by_us;
     uint32_t wants_cursor_grab;
     wchar_t high_surrogate;
+    HIMC ime_ctx;
+    uint32_t win32_dead_key_pending;
+    UINT ime_resolved_vk;
+    struct {
+        uint64_t bit;
+        uint8_t hid;
+        uint8_t valid;
+    } win32_scancode_keys[512];
 #endif
     uint32_t width;
     uint32_t height;
     float scale_factor;
+    uint32_t text_input_enabled;
     uint64_t keys_mask;
     uint64_t keys_pressed_mask;
     uint64_t keys_released_mask;
@@ -1029,12 +1077,42 @@ static int bpn_touch_id_in_events(const BpnWindow *w, uint64_t id) {
     return 0;
 }
 
-#if defined(__linux__) || defined(_WIN32)
 static void bpn_text_append(BpnWindow *w, const uint8_t *bytes, size_t len) {
-    if (!w || !bytes || len == 0u) return;
+    if (!w || !w->text_input_enabled || !bytes || len == 0u) return;
     (void)bpn_buf_append(&w->text_buf, &w->text_len, &w->text_cap, bytes, len, BPN_MAX_TEXT_BYTES);
 }
 
+static void bpn_text_append_filtered(BpnWindow *w, const uint8_t *bytes, size_t len) {
+    if (!w || !w->text_input_enabled || !bytes || len == 0u) return;
+    if (!bpn_is_valid_utf8(bytes, len)) return;
+    size_t i = 0u;
+    while (i < len) {
+        uint8_t c = bytes[i];
+        size_t clen = 1u;
+        uint32_t cp = c;
+        if ((c & 0x80u) == 0u) {
+            clen = 1u;
+            cp = c;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            clen = 2u;
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(bytes[i + 1u] & 0x3Fu);
+        } else if ((c & 0xF0u) == 0xE0u) {
+            clen = 3u;
+            cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(bytes[i + 1u] & 0x3Fu) << 6) |
+                 (uint32_t)(bytes[i + 2u] & 0x3Fu);
+        } else {
+            clen = 4u;
+            cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(bytes[i + 1u] & 0x3Fu) << 12) |
+                 ((uint32_t)(bytes[i + 2u] & 0x3Fu) << 6) | (uint32_t)(bytes[i + 3u] & 0x3Fu);
+        }
+        if (!(cp < 0x20u || cp == 0x7Fu || (cp >= 0xF700u && cp <= 0xF8FFu))) {
+            bpn_text_append(w, bytes + i, clen);
+        }
+        i += clen;
+    }
+}
+
+#if defined(__linux__) || defined(_WIN32)
 static void bpn_touch_upsert(BpnWindow *w, uint64_t id, float x, float y, float pressure, uint32_t phase) {
     if (!w) return;
     if (phase > 3u) phase = 3u;
@@ -1134,11 +1212,16 @@ static void bpn_touch_upsert(BpnWindow *w, uint64_t id, float x, float y, float 
 #ifdef _WIN32
 static void bpn_ime_set_preedit(BpnWindow *w, const uint8_t *bytes, size_t len) {
     if (!w) return;
+    if (!bytes || len == 0u) {
+        w->ime_preedit_len = 0u;
+        return;
+    }
+    if (!w->text_input_enabled || !w->focused) return;
     (void)bpn_buf_set(&w->ime_preedit_buf, &w->ime_preedit_len, &w->ime_preedit_cap, bytes, len, BPN_MAX_TEXT_BYTES);
 }
 
 static void bpn_ime_append_commit(BpnWindow *w, const uint8_t *bytes, size_t len) {
-    if (!w || !bytes || len == 0u) return;
+    if (!w || !w->text_input_enabled || !w->focused || !bytes || len == 0u) return;
     (void)bpn_buf_append(&w->ime_commit_buf, &w->ime_commit_len, &w->ime_commit_cap, bytes, len, BPN_MAX_TEXT_BYTES);
 }
 #endif
@@ -1433,6 +1516,7 @@ static void bpn_wl_kbd_leave(void *data, struct bpn_wl_proxy *kbd, uint32_t seri
     BpnWindow *w = (BpnWindow *)data;
     if (w) {
         w->focused = 0u;
+        w->ime_preedit_len = 0u;
         bpn_clear_all_held_on_blur(w);
     }
 }
@@ -1449,16 +1533,29 @@ static void bpn_wl_kbd_key(void *data, struct bpn_wl_proxy *kbd, uint32_t serial
     } else {
         bpn_record_key_up(w, bit, hid);
     }
-    if (state != 0u) {
+    if (state != 0u && w->text_input_enabled && w->focused) {
         int ctrl_down = ((w->hid_words[3] & ((1ULL << (224u & 63u)) | (1ULL << (228u & 63u)))) != 0ULL);
         int alt_down = ((w->hid_words[3] & (1ULL << (226u & 63u))) != 0ULL);
         if (!ctrl_down && !alt_down && bpn_wl_ensure_xkb_state(w)) {
             char utf8[64];
             int n = g_xkb_api.state_key_get_utf8(w->xkb_state, key + 8u, utf8, sizeof(utf8));
             if (n > 0) {
-                if ((size_t)n >= sizeof(utf8)) n = (int)sizeof(utf8) - 1;
-                if (!(n == 1 && ((unsigned char)utf8[0] < 0x20u || (unsigned char)utf8[0] == 0x7Fu))) {
-                    bpn_text_append(w, (const uint8_t *)utf8, (size_t)n);
+                if ((size_t)n < sizeof(utf8)) {
+                    if (!(n == 1 && ((unsigned char)utf8[0] < 0x20u || (unsigned char)utf8[0] == 0x7Fu))) {
+                        bpn_text_append(w, (const uint8_t *)utf8, (size_t)n);
+                    }
+                } else if ((size_t)n <= BPN_MAX_TEXT_BYTES) {
+                    size_t need = (size_t)n + 1u;
+                    char *dyn = (char *)malloc(need);
+                    if (dyn) {
+                        int dn = g_xkb_api.state_key_get_utf8(w->xkb_state, key + 8u, dyn, need);
+                        if (dn > 0 && (size_t)dn < need) {
+                            if (!(dn == 1 && ((unsigned char)dyn[0] < 0x20u || (unsigned char)dyn[0] == 0x7Fu))) {
+                                bpn_text_append(w, (const uint8_t *)dyn, (size_t)dn);
+                            }
+                        }
+                        free(dyn);
+                    }
                 }
             }
         }
@@ -2129,6 +2226,7 @@ static void bpn_wl_seat_caps(void *data, struct bpn_wl_proxy *seat, uint32_t cap
         w->wl.proxy_destroy(w->wl_keyboard);
         w->wl_keyboard = NULL;
         w->focused = 0u;
+        w->ime_preedit_len = 0u;
         w->keys_released_mask |= w->keys_mask;
         w->keys_mask = 0ULL;
         for (int i = 0; i < 4; ++i) {
@@ -2482,35 +2580,6 @@ static Cursor bpn_make_blank_cursor(Display *dpy, Window win) {
     return cursor;
 }
 
-static int bpn_is_valid_utf8(const uint8_t *s, size_t len) {
-    size_t i = 0u;
-    while (i < len) {
-        uint8_t c = s[i];
-        if (c < 0x80u) {
-            i += 1u;
-        } else if ((c & 0xE0u) == 0xC0u) {
-            if (i + 1u >= len || (s[i + 1u] & 0xC0u) != 0x80u) return 0;
-            uint32_t cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(s[i + 1u] & 0x3Fu);
-            if (cp < 0x80u) return 0;
-            i += 2u;
-        } else if ((c & 0xF0u) == 0xE0u) {
-            if (i + 2u >= len || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u) return 0;
-            uint32_t cp = ((uint32_t)(c & 0x0Fu) << 12) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 6) | (uint32_t)(s[i + 2u] & 0x3Fu);
-            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return 0;
-            i += 3u;
-        } else if ((c & 0xF8u) == 0xF0u) {
-            if (i + 3u >= len || (s[i + 1u] & 0xC0u) != 0x80u || (s[i + 2u] & 0xC0u) != 0x80u || (s[i + 3u] & 0xC0u) != 0x80u) return 0;
-            uint32_t cp = ((uint32_t)(c & 0x07u) << 18) | ((uint32_t)(s[i + 1u] & 0x3Fu) << 12) |
-                          ((uint32_t)(s[i + 2u] & 0x3Fu) << 6) | (uint32_t)(s[i + 3u] & 0x3Fu);
-            if (cp < 0x10000u || cp > 0x10FFFFu) return 0;
-            i += 4u;
-        } else {
-            return 0;
-        }
-    }
-    return 1;
-}
-
 static int bpn_encode_utf8(uint32_t cp, char out[8]) {
     if (cp < 0x20u || cp == 0x7Fu || (cp >= 0xD800u && cp <= 0xDFFFu) || cp > 0x10FFFFu) return 0;
     if (cp < 0x80u) {
@@ -2558,7 +2627,7 @@ static int bpn_x11_keysym_to_utf8(KeySym ks, char out[16]) {
 }
 
 static int bpn_x11_try_grab_pointer(BpnWindow *w) {
-    if (!w || !w->dpy || !w->win) return 0;
+    if (!w || !w->dpy || !w->win || !w->focused) return 0;
     if (w->cursor_grabbed) return 1;
     if (!w->blank_cursor) {
         w->blank_cursor = bpn_make_blank_cursor(w->dpy, w->win);
@@ -3069,126 +3138,210 @@ static int bpn_wl_read_selection(BpnWindow *w) {
     return 1;
 }
 
-#endif
-
-#ifdef __APPLE__
-
-typedef struct BpnNSPoint {
-    double x;
-    double y;
-} BpnNSPoint;
-
-typedef struct BpnNSSize {
-    double width;
-    double height;
-} BpnNSSize;
-
-typedef struct BpnNSRect {
-    BpnNSPoint origin;
-    BpnNSSize size;
-} BpnNSRect;
-
-static id bpn_msg_id(id obj, const char *sel_name) {
-    return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel_name));
-}
-
-static void bpn_msg_void(id obj, const char *sel_name) {
-    ((void (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel_name));
-}
-
-static void bpn_msg_void_id(id obj, const char *sel_name, id arg) {
-    ((void (*)(id, SEL, id))objc_msgSend)(obj, sel_registerName(sel_name), arg);
-}
-
-static void bpn_msg_void_bool(id obj, const char *sel_name, signed char arg) {
-    ((void (*)(id, SEL, signed char))objc_msgSend)(obj, sel_registerName(sel_name), arg);
-}
-
-static signed char bpn_msg_bool(id obj, const char *sel_name) {
-    return ((signed char (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel_name));
-}
-
-static unsigned long bpn_msg_ulong(id obj, const char *sel_name) {
-    return ((unsigned long (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel_name));
-}
-
-static unsigned short bpn_msg_ushort(id obj, const char *sel_name) {
-    return ((unsigned short (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel_name));
-}
-
-static double bpn_msg_double(id obj, const char *sel_name) {
-#if defined(__x86_64__)
-    return ((double (*)(id, SEL))objc_msgSend_fpret)(obj, sel_registerName(sel_name));
-#else
-    return ((double (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel_name));
-#endif
-}
-
-static BpnNSPoint bpn_msg_point(id obj, const char *sel_name) {
-    return ((BpnNSPoint (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel_name));
-}
-
-static BpnNSRect bpn_msg_rect(id obj, const char *sel_name) {
-#if defined(__x86_64__)
-    return ((BpnNSRect (*)(id, SEL))objc_msgSend_stret)(obj, sel_registerName(sel_name));
-#else
-    return ((BpnNSRect (*)(id, SEL))objc_msgSend)(obj, sel_registerName(sel_name));
-#endif
-}
-
-static uint64_t map_macos_keycode(unsigned short kc) {
-    switch (kc) {
-        case 0x0Du: return BPN_BIT_W;
-        case 0x01u: return BPN_BIT_S;
-        case 0x00u: return BPN_BIT_A;
-        case 0x02u: return BPN_BIT_D;
-        case 0x7Eu: return BPN_BIT_UP;
-        case 0x7Du: return BPN_BIT_DOWN;
-        case 0x7Bu: return BPN_BIT_LEFT;
-        case 0x7Cu: return BPN_BIT_RIGHT;
-        case 0x31u: return BPN_BIT_SPACE;
-        case 0x24u: return BPN_BIT_ENTER;
-        case 0x35u: return BPN_BIT_ESC;
-        case 0x30u: return BPN_BIT_TAB;
-        case 0x26u: case 0x03u: return BPN_BIT_J;
-        case 0x28u: return BPN_BIT_K;
-        case 0x0Eu: return BPN_BIT_E;
-        case 0x23u: return BPN_BIT_P;
-        case 0x08u: return BPN_BIT_C;
-        case 0x0Bu: return BPN_BIT_B;
-        case 0x05u: return BPN_BIT_G;
-        case 0x2Eu: return BPN_BIT_M;
-        case 0x12u: return BPN_BIT_1;
-        case 0x13u: return BPN_BIT_2;
-        case 0x14u: return BPN_BIT_3;
-        case 0x15u: return BPN_BIT_4;
-        case 0x17u: return BPN_BIT_5;
-        case 0x0Cu: return BPN_BIT_Q;
-        case 0x0Fu: return BPN_BIT_R;
-        case 0x38u: case 0x3Cu: return BPN_BIT_LSHIFT;
-        case 0x3Bu: case 0x3Eu: return BPN_BIT_LCTRL;
-        default: return 0ULL;
+static void bpn_x11_xim_destroy_cb(XIM xim, XPointer client_data, XPointer call_data) {
+    (void)xim; (void)call_data;
+    BpnWindow *w = (BpnWindow *)client_data;
+    if (w) {
+        w->xic = NULL;
+        w->xim = NULL;
+        w->x11_xim_is_local = 0u;
+        w->x11_xim_has_retry_ts = 0u;
+        w->x11_text_session_gen++;
     }
 }
 
-static uint8_t map_macos_keycode_hid(unsigned short kc) {
-    switch (kc) {
-        case 0x00u: return 4u;  case 0x0Bu: return 5u;  case 0x08u: return 6u;  case 0x02u: return 7u;
-        case 0x0Eu: return 8u;  case 0x03u: return 9u;  case 0x05u: return 10u; case 0x04u: return 11u;
-        case 0x22u: return 12u; case 0x26u: return 13u; case 0x28u: return 14u; case 0x25u: return 15u;
-        case 0x2Eu: return 16u; case 0x2Du: return 17u; case 0x1Fu: return 18u; case 0x23u: return 19u;
-        case 0x0Cu: return 20u; case 0x0Fu: return 21u; case 0x01u: return 22u; case 0x11u: return 23u;
-        case 0x20u: return 24u; case 0x09u: return 25u; case 0x0Du: return 26u; case 0x07u: return 27u;
-        case 0x10u: return 28u; case 0x06u: return 29u;
-        case 0x12u: return 30u; case 0x13u: return 31u; case 0x14u: return 32u; case 0x15u: return 33u;
-        case 0x17u: return 34u; case 0x16u: return 35u; case 0x1Au: return 36u; case 0x1Cu: return 37u;
-        case 0x19u: return 38u; case 0x1Du: return 39u;
-        case 0x24u: return 40u; case 0x35u: return 41u; case 0x33u: return 42u; case 0x30u: return 43u;
-        case 0x31u: return 44u;
-        case 0x7Cu: return 79u; case 0x7Bu: return 80u; case 0x7Du: return 81u; case 0x7Eu: return 82u;
-        case 0x3Bu: return 224u; case 0x38u: return 225u; case 0x3Au: return 226u; case 0x37u: return 227u;
-        case 0x3Eu: return 228u; case 0x3Cu: return 229u; case 0x3Du: return 230u; case 0x36u: return 231u;
-        default: return 0u;
+static int bpn_x11_modifiers_use_local_im(const char *mods) {
+    if (!mods || mods[0] == '\0') return 1;
+    const char *im = strstr(mods, "@im=");
+    if (!im) return 1;
+    im += 4;
+    if (im[0] == '\0' || im[0] == '@') return 1;
+    if (strncmp(im, "none", 4) == 0 && (im[4] == '\0' || im[4] == '@')) return 1;
+    if (strncmp(im, "local", 5) == 0 && (im[5] == '\0' || im[5] == '@')) return 1;
+    return 0;
+}
+
+static Bool bpn_x11_xic_destroy_cb(XIC xic, XPointer client_data, XPointer call_data) {
+    (void)xic; (void)call_data;
+    BpnWindow *w = (BpnWindow *)client_data;
+    if (w) {
+        w->xic = NULL;
+        w->x11_xim_has_retry_ts = 0u;
+    }
+    return True;
+}
+
+static void bpn_x11_attach_im_callbacks(BpnWindow *w, XIM im, XIC ic) {
+    if (im) {
+        XIMCallback im_cb;
+        im_cb.client_data = (XPointer)w;
+        im_cb.callback = bpn_x11_xim_destroy_cb;
+        (void)XSetIMValues(im, XNDestroyCallback, &im_cb, NULL);
+    }
+    if (ic) {
+        XICCallback ic_cb;
+        ic_cb.client_data = (XPointer)w;
+        ic_cb.callback = bpn_x11_xic_destroy_cb;
+        (void)XSetICValues(ic, XNDestroyCallback, &ic_cb, NULL);
+    }
+}
+
+static void bpn_x11_push_filtered_key(BpnWindow *w, uint8_t is_release, unsigned int keycode, Time ev_time) {
+    if (!w || keycode == 0u || ev_time == 0) return;
+    int slot = -1;
+    uint32_t oldest_idx = 0u;
+    uint64_t oldest_seq = UINT64_MAX;
+    for (uint32_t i = 0u; i < w->x11_filtered_cap; ++i) {
+        if (!w->x11_filtered_keys[i].active) {
+            slot = (int)i;
+            break;
+        }
+        if (w->x11_filtered_keys[i].seq < oldest_seq) {
+            oldest_seq = w->x11_filtered_keys[i].seq;
+            oldest_idx = i;
+        }
+    }
+    if (slot < 0 && w->x11_filtered_cap < BPN_X11_FILTERED_MAX_CAP) {
+        uint32_t new_cap = (w->x11_filtered_cap == 0u) ? BPN_X11_FILTERED_INIT_CAP : (w->x11_filtered_cap * 2u);
+        if (new_cap > BPN_X11_FILTERED_MAX_CAP) new_cap = BPN_X11_FILTERED_MAX_CAP;
+        BpnX11FilteredKey *nb = (BpnX11FilteredKey *)realloc(
+            w->x11_filtered_keys, (size_t)new_cap * sizeof(BpnX11FilteredKey));
+        if (nb) {
+            memset(nb + w->x11_filtered_cap, 0,
+                   (size_t)(new_cap - w->x11_filtered_cap) * sizeof(BpnX11FilteredKey));
+            slot = (int)w->x11_filtered_cap;
+            w->x11_filtered_keys = nb;
+            w->x11_filtered_cap = new_cap;
+        }
+    }
+    if (slot < 0 && w->x11_filtered_cap == 0u) return;
+    uint32_t dst = (slot >= 0) ? (uint32_t)slot : oldest_idx;
+    w->x11_filtered_keys[dst].active = 1u;
+    w->x11_filtered_keys[dst].is_release = is_release;
+    w->x11_filtered_keys[dst].keycode = keycode;
+    w->x11_filtered_keys[dst].time = ev_time;
+    w->x11_filtered_keys[dst].session_gen = w->x11_text_session_gen;
+    w->x11_filtered_keys[dst].seq = ++w->x11_filtered_seq;
+}
+
+static int bpn_x11_consume_filtered_key(BpnWindow *w, uint8_t is_release, unsigned int keycode, Time ev_time, uint64_t *out_gen) {
+    if (!w || !w->x11_filtered_keys || keycode == 0u || ev_time == 0) return 0;
+    int best = -1;
+    uint64_t best_seq = UINT64_MAX;
+    for (uint32_t i = 0u; i < w->x11_filtered_cap; ++i) {
+        BpnX11FilteredKey *e = &w->x11_filtered_keys[i];
+        if (e->active && e->is_release == is_release && e->keycode == keycode && e->time == ev_time) {
+            if (e->seq < best_seq) {
+                best_seq = e->seq;
+                best = (int)i;
+            }
+        }
+    }
+    if (best < 0) return 0;
+    if (out_gen) *out_gen = w->x11_filtered_keys[best].session_gen;
+    w->x11_filtered_keys[best].active = 0u;
+    return 1;
+}
+
+static void bpn_x11_ensure_xic(BpnWindow *w) {
+    if (!w || w->backend_kind != BPN_BACKEND_X11 || !w->dpy || !w->win) return;
+    static int x11_locale_init = 0;
+    if (!x11_locale_init) {
+        x11_locale_init = 1;
+        const char *cur_ctype = setlocale(LC_CTYPE, NULL);
+        if (!cur_ctype || strcmp(cur_ctype, "C") == 0 || strcmp(cur_ctype, "POSIX") == 0) {
+            (void)setlocale(LC_CTYPE, "");
+        }
+        if (XSupportsLocale() && XSetLocaleModifiers(NULL) == NULL) {
+            (void)XSetLocaleModifiers("");
+        }
+    }
+    if (!w->xim) {
+        w->x11_xim_is_local = 0u;
+        w->xim = XOpenIM(w->dpy, NULL, NULL, NULL);
+        if (w->xim) {
+            w->x11_xim_is_local = bpn_x11_modifiers_use_local_im(XSetLocaleModifiers(NULL)) ? 1u : 0u;
+            bpn_x11_attach_im_callbacks(w, w->xim, NULL);
+        } else {
+            clock_gettime(CLOCK_MONOTONIC, &w->x11_xim_last_retry_ts);
+            w->x11_xim_has_retry_ts = 1u;
+        }
+    }
+    if (w->xim && !w->xic) {
+        w->xic = XCreateIC(w->xim,
+            XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+            XNClientWindow, w->win,
+            XNFocusWindow, w->win,
+            NULL);
+        if (w->xic) {
+            bpn_x11_attach_im_callbacks(w, NULL, w->xic);
+        } else {
+            clock_gettime(CLOCK_MONOTONIC, &w->x11_xim_last_retry_ts);
+            w->x11_xim_has_retry_ts = 1u;
+        }
+    }
+}
+
+static void bpn_x11_close_xim(BpnWindow *w) {
+    if (!w) return;
+    if (w->xic) {
+        char *rem = Xutf8ResetIC(w->xic);
+        if (rem) XFree(rem);
+        XUnsetICFocus(w->xic);
+        XDestroyIC(w->xic);
+        w->xic = NULL;
+    }
+    if (w->xim) {
+        XCloseIM(w->xim);
+        w->xim = NULL;
+    }
+    w->x11_xim_is_local = 0u;
+    w->x11_xim_has_retry_ts = 0u;
+}
+
+static void bpn_x11_maybe_reopen_xic(BpnWindow *w) {
+    if (!w || w->backend_kind != BPN_BACKEND_X11 || !w->text_input_enabled || !w->focused || w->xic) return;
+    struct timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    if (w->x11_xim_has_retry_ts && bpn_elapsed_ms(w->x11_xim_last_retry_ts, now_ts) < 500l) {
+        return;
+    }
+    w->x11_xim_last_retry_ts = now_ts;
+    w->x11_xim_has_retry_ts = 1u;
+    bpn_x11_ensure_xic(w);
+    if (w->xic) {
+        w->x11_xim_has_retry_ts = 0u;
+        XSetICFocus(w->xic);
+    }
+}
+
+static void bpn_x11_set_focused(BpnWindow *w, int focused) {
+    if (!w) return;
+    if (focused) {
+        if (w->focused) return;
+        w->focused = 1u;
+        bpn_linux_set_active_if_registered(w);
+        if (w->text_input_enabled) {
+            if (!w->xic) bpn_x11_ensure_xic(w);
+            if (w->xic) XSetICFocus(w->xic);
+        }
+        if (w->wants_cursor_grab && !w->cursor_grabbed) {
+            (void)bpn_x11_try_grab_pointer(w);
+        }
+    } else {
+        if (w->focused) {
+            w->focused = 0u;
+            w->x11_text_session_gen++;
+        }
+        bpn_x11_close_xim(w);
+        w->ime_preedit_len = 0u;
+        bpn_clear_all_held_on_blur(w);
+        if (w->cursor_grabbed) {
+            XUngrabPointer(w->dpy, CurrentTime);
+            w->cursor_grabbed = 0u;
+            w->warp_pending = 0u;
+            w->has_last_raw = 0u;
+        }
     }
 }
 
@@ -3196,65 +3349,63 @@ static uint8_t map_macos_keycode_hid(unsigned short kc) {
 
 #ifdef _WIN32
 
-#ifndef WM_IME_STARTCOMPOSITION
-#define WM_IME_STARTCOMPOSITION 0x010D
-#endif
-#ifndef WM_IME_ENDCOMPOSITION
-#define WM_IME_ENDCOMPOSITION 0x010E
-#endif
-#ifndef WM_IME_COMPOSITION
-#define WM_IME_COMPOSITION 0x010F
-#endif
-#ifndef GCS_COMPSTR
-#define GCS_COMPSTR 0x0008
-#endif
-#ifndef GCS_RESULTSTR
-#define GCS_RESULTSTR 0x0800
-#endif
+static void bpn_win32_clear_dead_key(BpnWindow *w) {
+    if (!w) return;
+    BYTE empty_state[256];
+    WCHAR dummy[4];
+    memset(empty_state, 0, sizeof(empty_state));
+    (void)ToUnicodeEx(VK_SPACE, MapVirtualKeyW(VK_SPACE, MAPVK_VK_TO_VSC),
+                      empty_state, dummy, 4, 0, GetKeyboardLayout(0));
+    w->win32_dead_key_pending = 0u;
+}
 
-static void bpn_win32_read_ime_string(BpnWindow *w, HWND hwnd, DWORD index, int is_commit) {
-    HMODULE imm = LoadLibraryA("imm32.dll");
-    if (!imm) return;
-    typedef HANDLE (WINAPI *ImmGetContextFn)(HWND);
-    typedef BOOL (WINAPI *ImmReleaseContextFn)(HWND, HANDLE);
-    typedef LONG (WINAPI *ImmGetCompStrWFn)(HANDLE, DWORD, LPVOID, DWORD);
-    ImmGetContextFn get_ctx = (ImmGetContextFn)(void *)GetProcAddress(imm, "ImmGetContext");
-    ImmReleaseContextFn rel_ctx = (ImmReleaseContextFn)(void *)GetProcAddress(imm, "ImmReleaseContext");
-    ImmGetCompStrWFn get_str = (ImmGetCompStrWFn)(void *)GetProcAddress(imm, "ImmGetCompositionStringW");
-    if (get_ctx && rel_ctx && get_str) {
-        HANDLE himc = get_ctx(hwnd);
+static void bpn_win32_cancel_ime(BpnWindow *w, int owned_focus) {
+    if (!w) return;
+    if (w->ime_ctx) {
+        ImmNotifyIME(w->ime_ctx, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+    } else if (w->hwnd && (owned_focus || GetFocus() == w->hwnd)) {
+        HIMC himc = ImmGetContext(w->hwnd);
         if (himc) {
-            LONG bytes = get_str(himc, index, NULL, 0);
-            if (bytes > 0 && (size_t)bytes <= BPN_MAX_TEXT_BYTES) {
-                wchar_t *wbuf = (wchar_t *)malloc((size_t)bytes);
-                if (wbuf) {
-                    LONG got = get_str(himc, index, wbuf, (DWORD)bytes);
-                    if (got > 0) {
-                        int wchars = (int)(got / (LONG)sizeof(wchar_t));
-                        if (wchars > 0) {
-                            int need = WideCharToMultiByte(CP_UTF8, 0, wbuf, wchars, NULL, 0, NULL, NULL);
-                            if (need > 0) {
-                                char *utf8 = (char *)malloc((size_t)need);
-                                if (utf8) {
-                                    int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, wchars, utf8, need, NULL, NULL);
-                                    if (n > 0) {
-                                        if (is_commit) bpn_ime_append_commit(w, (const uint8_t *)utf8, (size_t)n);
-                                        else bpn_ime_set_preedit(w, (const uint8_t *)utf8, (size_t)n);
-                                    }
-                                    free(utf8);
-                                }
-                            }
-                        }
-                    }
-                    free(wbuf);
-                }
-            } else if (!is_commit) {
-                w->ime_preedit_len = 0u;
-            }
-            rel_ctx(hwnd, himc);
+            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            ImmReleaseContext(w->hwnd, himc);
         }
     }
-    FreeLibrary(imm);
+    w->ime_preedit_len = 0u;
+    w->high_surrogate = 0;
+}
+
+static void bpn_win32_read_ime_string(BpnWindow *w, HWND hwnd, DWORD index, int is_commit) {
+    if (!w || !w->text_input_enabled || !w->focused) return;
+    HIMC himc = ImmGetContext(hwnd);
+    if (!himc) return;
+    LONG bytes = ImmGetCompositionStringW(himc, index, NULL, 0);
+    if (bytes > 0 && (size_t)bytes <= BPN_MAX_TEXT_BYTES) {
+        wchar_t *wbuf = (wchar_t *)malloc((size_t)bytes);
+        if (wbuf) {
+            LONG got = ImmGetCompositionStringW(himc, index, wbuf, (DWORD)bytes);
+            if (got > 0) {
+                int wchars = (int)(got / (LONG)sizeof(wchar_t));
+                if (wchars > 0) {
+                    int need = WideCharToMultiByte(CP_UTF8, 0, wbuf, wchars, NULL, 0, NULL, NULL);
+                    if (need > 0) {
+                        char *utf8 = (char *)malloc((size_t)need);
+                        if (utf8) {
+                            int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, wchars, utf8, need, NULL, NULL);
+                            if (n > 0) {
+                                if (is_commit) bpn_ime_append_commit(w, (const uint8_t *)utf8, (size_t)n);
+                                else bpn_ime_set_preedit(w, (const uint8_t *)utf8, (size_t)n);
+                            }
+                            free(utf8);
+                        }
+                    }
+                }
+            }
+            free(wbuf);
+        }
+    } else if (!is_commit) {
+        w->ime_preedit_len = 0u;
+    }
+    ImmReleaseContext(hwnd, himc);
 }
 
 static void bpn_win32_enable_dpi(void) {
@@ -3416,6 +3567,20 @@ static uint8_t map_win32_vk_hid(WPARAM vk, LPARAM lp) {
     }
 }
 
+static WPARAM bpn_win32_resolve_vk(BpnWindow *w, WPARAM wp, LPARAM lp, UINT *out_sc_idx) {
+    UINT sc = (UINT)((lp >> 16) & 0xFFu);
+    UINT ext = (UINT)((lp >> 24) & 1u);
+    if (out_sc_idx) *out_sc_idx = (ext << 8) | sc;
+    if (wp != VK_PROCESSKEY) return wp;
+    if (w && w->ime_resolved_vk != 0u) return (WPARAM)w->ime_resolved_vk;
+    if (sc != 0u) {
+        UINT sc_ex = (ext ? 0xE000u : 0u) | sc;
+        UINT mapped = MapVirtualKeyW(sc_ex, MAPVK_VSC_TO_VK_EX);
+        if (mapped != 0u) return (WPARAM)mapped;
+    }
+    return wp;
+}
+
 static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (!w) {
@@ -3434,15 +3599,29 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
                 bpn_win32_apply_cursor_grab(w);
             }
             return 0;
-        case WM_KILLFOCUS:
+        case WM_KILLFOCUS: {
+            int was_focused = (w->focused != 0u);
+            int had_ime_or_dead = (w->text_input_enabled != 0u || w->win32_dead_key_pending != 0u);
             w->focused = 0u;
+            memset(w->win32_scancode_keys, 0, sizeof(w->win32_scancode_keys));
+            bpn_win32_cancel_ime(w, was_focused);
+            if (was_focused && had_ime_or_dead) {
+                bpn_win32_clear_dead_key(w);
+            } else {
+                w->win32_dead_key_pending = 0u;
+            }
             bpn_clear_all_held_on_blur(w);
-            w->high_surrogate = 0;
             if (GetCapture() == hwnd) {
                 ReleaseCapture();
             }
             bpn_win32_release_cursor_grab(w);
             return 0;
+        }
+        case WM_SYSCOMMAND:
+            if ((wp & 0xFFF0u) == SC_KEYMENU && lp != (LPARAM)' ') {
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_CAPTURECHANGED:
             if ((HWND)lp != hwnd) {
                 w->mouse_released |= w->mouse_buttons;
@@ -3451,8 +3630,16 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         case WM_IME_STARTCOMPOSITION:
             w->ime_preedit_len = 0u;
+            if (!w->text_input_enabled || !w->focused) return 0;
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_IME_COMPOSITION:
+            if (!w->text_input_enabled || !w->focused) {
+                w->ime_preedit_len = 0u;
+                return 0;
+            }
+            if (lp == 0) {
+                w->ime_preedit_len = 0u;
+            }
             if (lp & GCS_RESULTSTR) {
                 bpn_win32_read_ime_string(w, hwnd, GCS_RESULTSTR, 1);
                 w->ime_preedit_len = 0u;
@@ -3466,6 +3653,7 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_IME_ENDCOMPOSITION:
             w->ime_preedit_len = 0u;
+            if (!w->text_input_enabled || !w->focused) return 0;
             return DefWindowProcW(hwnd, msg, wp, lp);
 #ifdef WM_TOUCH
         case WM_TOUCH: {
@@ -3513,22 +3701,93 @@ static LRESULT CALLBACK bpn_win32_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
             return 0;
         }
         case WM_KEYDOWN: {
-            bpn_record_key_down(w, map_win32_vk(wp), map_win32_vk_hid(wp, lp));
+            UINT sc = (UINT)((lp >> 16) & 0xFFu);
+            UINT sc_idx = (((UINT)((lp >> 24) & 1u)) << 8) | sc;
+            uint64_t bit = 0ULL;
+            uint8_t hid = 0u;
+            if (sc != 0u && w->win32_scancode_keys[sc_idx].valid) {
+                bit = w->win32_scancode_keys[sc_idx].bit;
+                hid = w->win32_scancode_keys[sc_idx].hid;
+            } else {
+                WPARAM vk = bpn_win32_resolve_vk(w, wp, lp, &sc_idx);
+                bit = map_win32_vk(vk);
+                hid = map_win32_vk_hid(vk, lp);
+                if (sc != 0u) {
+                    w->win32_scancode_keys[sc_idx].bit = bit;
+                    w->win32_scancode_keys[sc_idx].hid = hid;
+                    w->win32_scancode_keys[sc_idx].valid = 1u;
+                }
+            }
+            bpn_record_key_down(w, bit, hid);
             return 0;
         }
         case WM_SYSKEYDOWN: {
-            bpn_record_key_down(w, map_win32_vk(wp), map_win32_vk_hid(wp, lp));
+            UINT sc = (UINT)((lp >> 16) & 0xFFu);
+            UINT sc_idx = (((UINT)((lp >> 24) & 1u)) << 8) | sc;
+            uint64_t bit = 0ULL;
+            uint8_t hid = 0u;
+            if (sc != 0u && w->win32_scancode_keys[sc_idx].valid) {
+                bit = w->win32_scancode_keys[sc_idx].bit;
+                hid = w->win32_scancode_keys[sc_idx].hid;
+            } else {
+                WPARAM vk = bpn_win32_resolve_vk(w, wp, lp, &sc_idx);
+                bit = map_win32_vk(vk);
+                hid = map_win32_vk_hid(vk, lp);
+                if (sc != 0u) {
+                    w->win32_scancode_keys[sc_idx].bit = bit;
+                    w->win32_scancode_keys[sc_idx].hid = hid;
+                    w->win32_scancode_keys[sc_idx].valid = 1u;
+                }
+            }
+            bpn_record_key_down(w, bit, hid);
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         case WM_KEYUP: {
-            bpn_record_key_up(w, map_win32_vk(wp), map_win32_vk_hid(wp, lp));
+            UINT sc_idx = 0u;
+            WPARAM vk = bpn_win32_resolve_vk(w, wp, lp, &sc_idx);
+            uint64_t bit = 0ULL;
+            uint8_t hid = 0u;
+            if ((sc_idx & 0xFFu) != 0u && w->win32_scancode_keys[sc_idx].valid) {
+                bit = w->win32_scancode_keys[sc_idx].bit;
+                hid = w->win32_scancode_keys[sc_idx].hid;
+                w->win32_scancode_keys[sc_idx].valid = 0u;
+            } else {
+                bit = map_win32_vk(vk);
+                hid = map_win32_vk_hid(vk, lp);
+            }
+            bpn_record_key_up(w, bit, hid);
             return 0;
         }
         case WM_SYSKEYUP: {
-            bpn_record_key_up(w, map_win32_vk(wp), map_win32_vk_hid(wp, lp));
+            UINT sc_idx = 0u;
+            WPARAM vk = bpn_win32_resolve_vk(w, wp, lp, &sc_idx);
+            uint64_t bit = 0ULL;
+            uint8_t hid = 0u;
+            if ((sc_idx & 0xFFu) != 0u && w->win32_scancode_keys[sc_idx].valid) {
+                bit = w->win32_scancode_keys[sc_idx].bit;
+                hid = w->win32_scancode_keys[sc_idx].hid;
+                w->win32_scancode_keys[sc_idx].valid = 0u;
+            } else {
+                bit = map_win32_vk(vk);
+                hid = map_win32_vk_hid(vk, lp);
+            }
+            bpn_record_key_up(w, bit, hid);
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
+        case WM_DEADCHAR:
+        case WM_SYSDEADCHAR:
+            if (!w->text_input_enabled || !w->focused) {
+                w->win32_dead_key_pending = 0u;
+                return 0;
+            }
+            w->win32_dead_key_pending = 1u;
+            return 0;
         case WM_CHAR: {
+            w->win32_dead_key_pending = 0u;
+            if (!w->text_input_enabled || !w->focused) {
+                w->high_surrogate = 0;
+                return 0;
+            }
             wchar_t ch = (wchar_t)wp;
             if (ch >= 0xD800u && ch <= 0xDBFFu) {
                 w->high_surrogate = ch;
@@ -3723,7 +3982,6 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     }
     w->window_id = g_bpn_next_window_id++;
     w->backend_kind = BPN_BACKEND_X11;
-    w->focused = 1u;
     w->dpy = dpy;
     w->win = win;
     w->wm_delete = wm_delete;
@@ -3733,76 +3991,17 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     w->atom_prop = XInternAtom(dpy, "BLOODY_CLIPBOARD", False);
     w->atom_incr = XInternAtom(dpy, "INCR", False);
     w->atom_net_wm_name = atom_net_wm_name;
-    w->xim = XOpenIM(dpy, NULL, NULL, NULL);
-    if (w->xim) {
-        w->xic = XCreateIC(w->xim,
-            XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
-            XNClientWindow, win,
-            XNFocusWindow, win,
-            NULL);
-    }
     w->width = width;
     w->height = height;
     w->scale_factor = 1.0f;
     w->cursor_visible = 1u;
+    {
+        Window focus_win = None;
+        int revert_to = RevertToNone;
+        XGetInputFocus(dpy, &focus_win, &revert_to);
+        w->focused = (focus_win == win) ? 1u : 0u;
+    }
     bpn_linux_register_win(w);
-    return (uint64_t)(uintptr_t)w;
-
-#elif defined(__APPLE__)
-    Class cls_app = objc_getClass("NSApplication");
-    Class cls_win = objc_getClass("NSWindow");
-    Class cls_str = objc_getClass("NSString");
-    Class cls_mtl = objc_getClass("CAMetalLayer");
-    if (!cls_app || !cls_win || !cls_str || !cls_mtl) return 0;
-
-    id app = bpn_msg_id((id)cls_app, "sharedApplication");
-    if (!app) return 0;
-    ((signed char (*)(id, SEL, long))objc_msgSend)(app, sel_registerName("setActivationPolicy:"), 0L);
-
-    BpnNSRect rect = { { 100.0, 100.0 }, { (double)width, (double)height } };
-    unsigned long style = 15UL;
-    id raw_win = bpn_msg_id((id)cls_win, "alloc");
-    id ns_win = ((id (*)(id, SEL, BpnNSRect, unsigned long, unsigned long, signed char))objc_msgSend)(
-        raw_win,
-        sel_registerName("initWithContentRect:styleMask:backing:defer:"),
-        rect, style, 2UL, 0);
-    if (!ns_win) return 0;
-
-    bpn_msg_void_bool(ns_win, "setReleasedWhenClosed:", 0);
-    id ns_title = ((id (*)(id, SEL, const char *))objc_msgSend)(
-        (id)cls_str, sel_registerName("stringWithUTF8String:"), title_buf);
-    if (ns_title) bpn_msg_void_id(ns_win, "setTitle:", ns_title);
-
-    id view = bpn_msg_id(ns_win, "contentView");
-    id layer = bpn_msg_id((id)cls_mtl, "layer");
-    if (!view || !layer) {
-        bpn_msg_void(ns_win, "close");
-        return 0;
-    }
-    bpn_msg_void_bool(view, "setWantsLayer:", 1);
-    bpn_msg_void_id(view, "setLayer:", layer);
-    bpn_msg_void_bool(ns_win, "setAcceptsMouseMovedEvents:", 1);
-    bpn_msg_void_id(ns_win, "makeKeyAndOrderFront:", (id)0);
-    bpn_msg_void_bool(app, "activateIgnoringOtherApps:", 1);
-    bpn_msg_void(app, "finishLaunching");
-
-    BpnWindow *w = (BpnWindow *)calloc(1, sizeof(BpnWindow));
-    if (!w) {
-        bpn_msg_void(ns_win, "close");
-        return 0;
-    }
-    w->window_id = g_bpn_next_window_id++;
-    w->backend_kind = BPN_BACKEND_METAL;
-    w->focused = 1u;
-    w->ns_app = app;
-    w->ns_window = ns_win;
-    w->ns_view = view;
-    w->metal_layer = layer;
-    w->width = width;
-    w->height = height;
-    w->scale_factor = (float)bpn_msg_double(ns_win, "backingScaleFactor");
-    if (w->scale_factor < 1.0f) w->scale_factor = 1.0f;
-    w->cursor_visible = 1u;
     return (uint64_t)(uintptr_t)w;
 
 #elif defined(_WIN32)
@@ -3812,7 +4011,7 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     memset(&wc, 0, sizeof(wc));
     wc.lpfnWndProc = bpn_win32_wndproc;
     wc.hInstance = hinst;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hCursor = LoadCursorW(NULL, MAKEINTRESOURCEW(32512));
     wc.lpszClassName = L"BloodyPlatformWindowW";
     RegisterClassW(&wc);
 
@@ -3862,8 +4061,10 @@ uint64_t bpn_window_open(const uint8_t *title, size_t title_len, uint32_t width,
     }
 #endif
 
+    ImmAssociateContext(hwnd, NULL);
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
+    w->focused = (GetFocus() == hwnd) ? 1u : 0u;
 #ifdef WM_TOUCH
     {
         HMODULE u32 = GetModuleHandleA("user32.dll");
@@ -3905,31 +4106,41 @@ void bpn_window_close(uint64_t win_h) {
             bpn_x11_free_incr_send(w, &w->x11_incr_sends[i], 0);
         }
         if (w->cursor_grabbed) XUngrabPointer(w->dpy, CurrentTime);
-        if (w->xic) { XDestroyIC(w->xic); w->xic = NULL; }
-        if (w->xim) { XCloseIM(w->xim); w->xim = NULL; }
+        bpn_x11_close_xim(w);
+        free(w->x11_filtered_keys);
+        w->x11_filtered_keys = NULL;
+        w->x11_filtered_cap = 0u;
         if (w->blank_cursor) XFreeCursor(w->dpy, w->blank_cursor);
         if (w->win) XDestroyWindow(w->dpy, w->win);
         XCloseDisplay(w->dpy);
     }
-#elif defined(__APPLE__)
-    if (w->cursor_grabbed) {
-        CGAssociateMouseAndMouseCursorPosition(true);
-        CGDisplayShowCursor(kCGDirectMainDisplay);
-    }
-    if (w->ns_window) {
-        bpn_msg_void(w->ns_window, "close");
-        bpn_msg_void(w->ns_window, "release");
-    }
 #elif defined(_WIN32)
+    {
+        int owns_focus = (w->hwnd && GetFocus() == w->hwnd);
+        int was_focused = (owns_focus || w->focused != 0u);
+        int had_ime_or_dead = (w->text_input_enabled != 0u || w->win32_dead_key_pending != 0u);
+        w->text_input_enabled = 0u;
+        bpn_win32_cancel_ime(w, was_focused);
+        if (was_focused && had_ime_or_dead) {
+            bpn_win32_clear_dead_key(w);
+        } else {
+            w->win32_dead_key_pending = 0u;
+        }
+    }
     w->wants_cursor_grab = 0u;
     bpn_win32_release_cursor_grab(w);
     w->cursor_visible = 1u;
     bpn_win32_sync_cursor(w);
     ClipCursor(NULL);
     if (w->hwnd) {
+        ImmAssociateContext(w->hwnd, NULL);
         if (GetCapture() == w->hwnd) ReleaseCapture();
         SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, 0);
         DestroyWindow(w->hwnd);
+    }
+    if (w->ime_ctx) {
+        ImmDestroyContext(w->ime_ctx);
+        w->ime_ctx = NULL;
     }
 #endif
     bpn_window_free_buffers(w);
@@ -4014,102 +4225,27 @@ uint32_t bpn_window_poll(uint64_t win_h) {
         while (XPending(w->dpy) > 0) {
             XEvent ev;
             XNextEvent(w->dpy, &ev);
-            if (ev.type == ClientMessage) {
-                if ((Atom)ev.xclient.data.l[0] == w->wm_delete) {
-                    w->should_close = 1u;
+            if (ev.xany.window != w->win) {
+                if (w->xim && XFilterEvent(&ev, None)) {
+                    continue;
                 }
-            } else if (ev.type == SelectionRequest) {
-                bpn_x11_handle_selection_request(w, &ev.xselectionrequest);
-            } else if (ev.type == PropertyNotify) {
-                bpn_x11_handle_property_delete(w, &ev.xproperty);
-            } else if (ev.type == MapNotify) {
-                if (w->wants_cursor_grab && !w->cursor_grabbed) {
-                    (void)bpn_x11_try_grab_pointer(w);
+                if (ev.type == PropertyNotify) {
+                    bpn_x11_handle_property_delete(w, &ev.xproperty);
                 }
-            } else if (ev.type == UnmapNotify) {
-                if (w->cursor_grabbed) {
-                    XUngrabPointer(w->dpy, CurrentTime);
-                    w->cursor_grabbed = 0u;
-                    w->warp_pending = 0u;
-                    w->has_last_raw = 0u;
-                }
-            } else if (ev.type == FocusIn) {
-                w->focused = 1u;
-                bpn_linux_set_active_if_registered(w);
-                if (w->wants_cursor_grab && !w->cursor_grabbed) {
-                    (void)bpn_x11_try_grab_pointer(w);
-                }
-            } else if (ev.type == FocusOut) {
-                w->focused = 0u;
-                bpn_clear_all_held_on_blur(w);
-                if (w->cursor_grabbed) {
-                    XUngrabPointer(w->dpy, CurrentTime);
-                    w->cursor_grabbed = 0u;
-                    w->warp_pending = 0u;
-                    w->has_last_raw = 0u;
-                }
-            } else if (ev.type == ConfigureNotify) {
-                uint32_t nw = (uint32_t)ev.xconfigure.width;
-                uint32_t nh = (uint32_t)ev.xconfigure.height;
-                if (nw > 0u && nh > 0u && (nw != w->width || nh != w->height)) {
-                    w->width = nw;
-                    w->height = nh;
-                    w->resized = 1u;
-                }
-            } else if (ev.type == KeyPress) {
-                /* Map physical scancodes from evdev keycode (X11 keycode - 8), layout-independent. */
-                uint64_t bit = 0ULL;
-                uint8_t hid = 0u;
-                if (ev.xkey.keycode >= 8u) {
-                    uint32_t evdev_kc = (uint32_t)ev.xkey.keycode - 8u;
-                    bit = map_linux_keycode(evdev_kc);
-                    hid = map_linux_keycode_hid(evdev_kc);
-                }
-                if (bit == 0ULL || hid == 0u) {
-                    KeySym ks_fallback = XLookupKeysym(&ev.xkey, 0);
-                    if (bit == 0ULL) bit = map_x11_keysym(ks_fallback);
-                    if (hid == 0u) hid = map_x11_keysym_hid(ks_fallback);
-                }
-                bpn_record_key_down(w, bit, hid);
-
-                if ((ev.xkey.state & (ControlMask | Mod1Mask)) == 0u) {
-                    char utf8[64];
-                    KeySym txt_ks = NoSymbol;
-                    int utf8_len = 0;
-                    if (w->xic) {
-                        Status status = 0;
-                        int n = Xutf8LookupString(w->xic, &ev.xkey, utf8, (int)sizeof(utf8), &txt_ks, &status);
-                        if (n > 0 && (status == XLookupChars || status == XLookupBoth) &&
-                            bpn_is_valid_utf8((const uint8_t *)utf8, (size_t)n)) {
-                            utf8_len = n;
-                        }
+                continue;
+            }
+            if (ev.type == KeyPress) {
+                /* Map physical scancodes from evdev keycode (X11 keycode - 8), layout-independent.
+                 * Match pending XIM-filtered keys by exact FIFO (keycode, time) and session generation.
+                 * Stale replays belonged to a closed XIM session and are dropped cleanly; same-session
+                 * replays run through the focused XIC's XFilterEvent before Xutf8LookupString. */
+                uint64_t replay_gen = 0ULL;
+                int is_xim_replay = bpn_x11_consume_filtered_key(w, 0u, ev.xkey.keycode, ev.xkey.time, &replay_gen);
+                if (is_xim_replay) {
+                    if (!w->text_input_enabled || !w->focused || replay_gen != w->x11_text_session_gen) {
+                        continue;
                     }
-                    if (utf8_len == 0) {
-                        if (txt_ks == NoSymbol) {
-                            char tmp[16];
-                            (void)XLookupString(&ev.xkey, tmp, (int)sizeof(tmp), &txt_ks, NULL);
-                        }
-                        if (txt_ks != NoSymbol) {
-                            utf8_len = bpn_x11_keysym_to_utf8(txt_ks, utf8);
-                        }
-                    }
-                    if (utf8_len > 0 &&
-                        !(utf8_len == 1 && ((unsigned char)utf8[0] < 0x20u || (unsigned char)utf8[0] == 0x7Fu))) {
-                        bpn_text_append(w, (const uint8_t *)utf8, (size_t)utf8_len);
-                    }
-                }
-            } else if (ev.type == KeyRelease) {
-                int is_repeat = 0;
-                if (XPending(w->dpy) > 0) {
-                    XEvent next_ev;
-                    XPeekEvent(w->dpy, &next_ev);
-                    if (next_ev.type == KeyPress &&
-                        next_ev.xkey.time == ev.xkey.time &&
-                        next_ev.xkey.keycode == ev.xkey.keycode) {
-                        is_repeat = 1;
-                    }
-                }
-                if (!is_repeat) {
+                } else if (ev.xkey.keycode != 0u) {
                     uint64_t bit = 0ULL;
                     uint8_t hid = 0u;
                     if (ev.xkey.keycode >= 8u) {
@@ -4122,7 +4258,151 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                         if (bit == 0ULL) bit = map_x11_keysym(ks_fallback);
                         if (hid == 0u) hid = map_x11_keysym_hid(ks_fallback);
                     }
-                    bpn_record_key_up(w, bit, hid);
+                    bpn_record_key_down(w, bit, hid);
+                }
+
+                if (w->text_input_enabled && w->focused) {
+                    if (!w->xic) bpn_x11_maybe_reopen_xic(w);
+                    int is_shortcut = (ev.xkey.keycode != 0u &&
+                                       (ev.xkey.state & (ControlMask | Mod1Mask)) != 0u);
+                    if (w->xic && !(w->x11_xim_is_local && is_shortcut) && XFilterEvent(&ev, None)) {
+                        if (!w->x11_xim_is_local) {
+                            bpn_x11_push_filtered_key(w, 0u, ev.xkey.keycode, ev.xkey.time);
+                        }
+                        continue;
+                    }
+                    if (!is_shortcut) {
+                        char utf8[64];
+                        KeySym txt_ks = NoSymbol;
+                        if (w->xic) {
+                            Status status = 0;
+                            int n = Xutf8LookupString(w->xic, &ev.xkey, utf8, (int)sizeof(utf8), &txt_ks, &status);
+                            if (status == XBufferOverflow) {
+                                if (n > 0 && (size_t)n <= BPN_MAX_TEXT_BYTES) {
+                                    char *dyn = (char *)malloc((size_t)n);
+                                    if (dyn) {
+                                        Status dyn_status = 0;
+                                        int dn = Xutf8LookupString(w->xic, &ev.xkey, dyn, n, &txt_ks, &dyn_status);
+                                        if (dn > 0 && (dyn_status == XLookupChars || dyn_status == XLookupBoth) &&
+                                            bpn_is_valid_utf8((const uint8_t *)dyn, (size_t)dn) &&
+                                            !(dn == 1 && ((unsigned char)dyn[0] < 0x20u || (unsigned char)dyn[0] == 0x7Fu))) {
+                                            bpn_text_append(w, (const uint8_t *)dyn, (size_t)dn);
+                                        }
+                                        free(dyn);
+                                    }
+                                }
+                            } else if ((status == XLookupChars || status == XLookupBoth) && n > 0 &&
+                                       bpn_is_valid_utf8((const uint8_t *)utf8, (size_t)n) &&
+                                       !(n == 1 && ((unsigned char)utf8[0] < 0x20u || (unsigned char)utf8[0] == 0x7Fu))) {
+                                bpn_text_append(w, (const uint8_t *)utf8, (size_t)n);
+                            }
+                        } else {
+                            char tmp[16];
+                            (void)XLookupString(&ev.xkey, tmp, (int)sizeof(tmp), &txt_ks, NULL);
+                            if (txt_ks != NoSymbol) {
+                                int utf8_len = bpn_x11_keysym_to_utf8(txt_ks, utf8);
+                                if (utf8_len > 0 &&
+                                    !(utf8_len == 1 && ((unsigned char)utf8[0] < 0x20u || (unsigned char)utf8[0] == 0x7Fu))) {
+                                    bpn_text_append(w, (const uint8_t *)utf8, (size_t)utf8_len);
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            } else if (ev.type == KeyRelease) {
+                uint64_t replay_gen = 0ULL;
+                int is_xim_replay = bpn_x11_consume_filtered_key(w, 1u, ev.xkey.keycode, ev.xkey.time, &replay_gen);
+                if (is_xim_replay) {
+                    if (w->text_input_enabled && w->focused && w->xic &&
+                        replay_gen == w->x11_text_session_gen) {
+                        (void)XFilterEvent(&ev, None);
+                    }
+                    continue;
+                }
+                if (ev.xkey.keycode != 0u) {
+                    int is_repeat = 0;
+                    if (XPending(w->dpy) > 0) {
+                        XEvent next_ev;
+                        XPeekEvent(w->dpy, &next_ev);
+                        if (next_ev.type == KeyPress &&
+                            next_ev.xkey.window == ev.xkey.window &&
+                            next_ev.xkey.time == ev.xkey.time &&
+                            next_ev.xkey.keycode == ev.xkey.keycode) {
+                            is_repeat = 1;
+                        }
+                    }
+                    if (!is_repeat) {
+                        uint64_t bit = 0ULL;
+                        uint8_t hid = 0u;
+                        if (ev.xkey.keycode >= 8u) {
+                            uint32_t evdev_kc = (uint32_t)ev.xkey.keycode - 8u;
+                            bit = map_linux_keycode(evdev_kc);
+                            hid = map_linux_keycode_hid(evdev_kc);
+                        }
+                        if (bit == 0ULL || hid == 0u) {
+                            KeySym ks_fallback = XLookupKeysym(&ev.xkey, 0);
+                            if (bit == 0ULL) bit = map_x11_keysym(ks_fallback);
+                            if (hid == 0u) hid = map_x11_keysym_hid(ks_fallback);
+                        }
+                        bpn_record_key_up(w, bit, hid);
+                    }
+                }
+                if (w->text_input_enabled && w->focused && w->xic && XFilterEvent(&ev, None)) {
+                    if (!w->x11_xim_is_local) {
+                        bpn_x11_push_filtered_key(w, 1u, ev.xkey.keycode, ev.xkey.time);
+                    }
+                }
+                continue;
+            }
+            if (w->xim &&
+                ev.type != FocusIn && ev.type != FocusOut &&
+                ev.type != ConfigureNotify && ev.type != MapNotify && ev.type != UnmapNotify &&
+                XFilterEvent(&ev, None)) {
+                continue;
+            }
+            if (ev.type == ClientMessage) {
+                if ((Atom)ev.xclient.data.l[0] == w->wm_delete) {
+                    w->should_close = 1u;
+                }
+            } else if (ev.type == SelectionRequest) {
+                bpn_x11_handle_selection_request(w, &ev.xselectionrequest);
+            } else if (ev.type == PropertyNotify) {
+                bpn_x11_handle_property_delete(w, &ev.xproperty);
+            } else if (ev.type == MapNotify) {
+                if (ev.xmap.window == w->win && w->wants_cursor_grab && !w->cursor_grabbed) {
+                    (void)bpn_x11_try_grab_pointer(w);
+                }
+            } else if (ev.type == UnmapNotify) {
+                if (ev.xunmap.window == w->win) {
+                    bpn_x11_set_focused(w, 0);
+                }
+            } else if (ev.type == FocusIn) {
+                if (ev.xfocus.mode != NotifyGrab &&
+                    ev.xfocus.mode != NotifyWhileGrabbed &&
+                    ev.xfocus.detail != NotifyPointerRoot &&
+                    ev.xfocus.detail != NotifyDetailNone) {
+                    bpn_x11_set_focused(w, 1);
+                    bpn_linux_set_active_if_registered(w);
+                    if (w->wants_cursor_grab && !w->cursor_grabbed) {
+                        (void)bpn_x11_try_grab_pointer(w);
+                    }
+                }
+            } else if (ev.type == FocusOut) {
+                if (ev.xfocus.detail != NotifyInferior &&
+                    ev.xfocus.detail != NotifyPointerRoot &&
+                    ev.xfocus.detail != NotifyDetailNone) {
+                    bpn_x11_set_focused(w, 0);
+                }
+            } else if (ev.type == ConfigureNotify) {
+                if (ev.xconfigure.window == w->win) {
+                    uint32_t nw = (uint32_t)ev.xconfigure.width;
+                    uint32_t nh = (uint32_t)ev.xconfigure.height;
+                    if (nw > 0u && nh > 0u && (nw != w->width || nh != w->height)) {
+                        w->width = nw;
+                        w->height = nh;
+                        w->resized = 1u;
+                    }
                 }
             } else if (ev.type == MotionNotify) {
                 int ix = ev.xmotion.x;
@@ -4176,6 +4456,9 @@ uint32_t bpn_window_poll(uint64_t win_h) {
                 if (ev.xbutton.button == 9) bpn_record_mouse_up(w, 16u);
             }
         }
+        if (w->text_input_enabled && w->focused && !w->xic) {
+            bpn_x11_maybe_reopen_xic(w);
+        }
         if (w->wants_cursor_grab && !w->cursor_grabbed && w->focused) {
             (void)bpn_x11_try_grab_pointer(w);
         }
@@ -4192,71 +4475,6 @@ uint32_t bpn_window_poll(uint64_t win_h) {
         }
     }
 
-#elif defined(__APPLE__)
-    if (w->ns_app && w->ns_window) {
-        Class cls_str = objc_getClass("NSString");
-        id mode = ((id (*)(id, SEL, const char *))objc_msgSend)(
-            (id)cls_str, sel_registerName("stringWithUTF8String:"), "kCFRunLoopDefaultMode");
-        for (;;) {
-            id ev = ((id (*)(id, SEL, unsigned long long, id, id, signed char))objc_msgSend)(
-                w->ns_app,
-                sel_registerName("nextEventMatchingMask:untilDate:inMode:dequeue:"),
-                ~0ULL, (id)0, mode, 1);
-            if (!ev) break;
-            unsigned long etype = bpn_msg_ulong(ev, "type");
-            if (etype == 10UL) {
-                unsigned short kc = bpn_msg_ushort(ev, "keyCode");
-                bpn_record_key_down(w, map_macos_keycode(kc), map_macos_keycode_hid(kc));
-            } else if (etype == 11UL) {
-                unsigned short kc = bpn_msg_ushort(ev, "keyCode");
-                bpn_record_key_up(w, map_macos_keycode(kc), map_macos_keycode_hid(kc));
-            } else if (etype == 12UL) {
-                unsigned long flags = bpn_msg_ulong(ev, "modifierFlags");
-                if (flags & (1UL << 17)) bpn_record_key_down(w, BPN_BIT_LSHIFT, 225u);
-                else bpn_record_key_up(w, BPN_BIT_LSHIFT, 225u);
-                if (flags & (1UL << 18)) bpn_record_key_down(w, BPN_BIT_LCTRL, 224u);
-                else bpn_record_key_up(w, BPN_BIT_LCTRL, 224u);
-            } else if (etype == 1UL || etype == 2UL || etype == 3UL || etype == 4UL) {
-                BpnNSPoint pt = bpn_msg_point(ev, "locationInWindow");
-                if (w->width > 0u && w->height > 0u) {
-                    bpn_update_pointer_from_button(w, (float)pt.x, (float)w->height - (float)pt.y);
-                }
-                if (etype == 1UL) bpn_record_mouse_down(w, 1u);
-                else if (etype == 2UL) bpn_record_mouse_up(w, 1u);
-                else if (etype == 3UL) bpn_record_mouse_down(w, 2u);
-                else if (etype == 4UL) bpn_record_mouse_up(w, 2u);
-            } else if (etype == 5UL || etype == 6UL || etype == 7UL) {
-                BpnNSPoint pt = bpn_msg_point(ev, "locationInWindow");
-                if (w->width > 0u && w->height > 0u) {
-                    w->mouse_x = (float)pt.x;
-                    w->mouse_y = (float)w->height - (float)pt.y;
-                }
-                w->mouse_dx += (float)bpn_msg_double(ev, "deltaX");
-                w->mouse_dy += (float)bpn_msg_double(ev, "deltaY");
-            } else if (etype == 22UL) {
-                w->scroll_delta += (float)bpn_msg_double(ev, "scrollingDeltaY");
-                w->scroll_x += (float)bpn_msg_double(ev, "scrollingDeltaX");
-            }
-            if (etype != 10UL && etype != 11UL) {
-                bpn_msg_void_id(w->ns_app, "sendEvent:", ev);
-            }
-        }
-        bpn_msg_void(w->ns_app, "updateWindows");
-
-        if (!bpn_msg_bool(w->ns_window, "isVisible")) {
-            w->should_close = 1u;
-        } else if (w->ns_view) {
-            BpnNSRect bounds = bpn_msg_rect(w->ns_view, "bounds");
-            uint32_t nw = (uint32_t)bounds.size.width;
-            uint32_t nh = (uint32_t)bounds.size.height;
-            if (nw > 0u && nh > 0u && (nw != w->width || nh != w->height)) {
-                w->width = nw;
-                w->height = nh;
-                w->resized = 1u;
-            }
-        }
-    }
-
 #elif defined(_WIN32)
     if (w->hwnd) {
         MSG msg;
@@ -4264,8 +4482,23 @@ uint32_t bpn_window_poll(uint64_t win_h) {
             if (msg.message == WM_QUIT) {
                 w->should_close = 1u;
             } else {
-                TranslateMessage(&msg);
+                w->ime_resolved_vk = 0u;
+                if ((msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN ||
+                     msg.message == WM_KEYUP || msg.message == WM_SYSKEYUP) &&
+                    msg.wParam == VK_PROCESSKEY) {
+                    UINT orig_vk = ImmGetVirtualKey(msg.hwnd);
+                    if (orig_vk != VK_PROCESSKEY && orig_vk != 0u) {
+                        w->ime_resolved_vk = orig_vk;
+                    }
+                }
+                int is_alt_space = (msg.message == WM_SYSKEYDOWN &&
+                                    msg.wParam == VK_SPACE &&
+                                    (msg.lParam & 0x20000000) != 0);
+                if ((w->text_input_enabled && w->focused) || is_alt_space) {
+                    TranslateMessage(&msg);
+                }
                 DispatchMessageW(&msg);
+                w->ime_resolved_vk = 0u;
             }
         }
     }
@@ -4436,8 +4669,6 @@ uint64_t bpn_window_handle_a(uint64_t win_h) {
     if (w->backend_kind == BPN_BACKEND_WAYLAND) return (uint64_t)(uintptr_t)w->wl_display;
     if (w->backend_kind == BPN_BACKEND_X11) return (uint64_t)(uintptr_t)w->dpy;
     return 0u;
-#elif defined(__APPLE__)
-    return (uint64_t)(uintptr_t)w->metal_layer;
 #elif defined(_WIN32)
     return (uint64_t)(uintptr_t)w->hinstance;
 #else
@@ -4452,8 +4683,6 @@ uint64_t bpn_window_handle_b(uint64_t win_h) {
     if (w->backend_kind == BPN_BACKEND_WAYLAND) return (uint64_t)(uintptr_t)w->wl_surface;
     if (w->backend_kind == BPN_BACKEND_X11) return (uint64_t)w->win;
     return 0u;
-#elif defined(__APPLE__)
-    return 0u;
 #elif defined(_WIN32)
     return (uint64_t)(uintptr_t)w->hwnd;
 #else
@@ -4462,13 +4691,8 @@ uint64_t bpn_window_handle_b(uint64_t win_h) {
 }
 
 uint64_t bpn_window_metal_layer(uint64_t win_h) {
-#ifdef __APPLE__
-    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
-    return w ? (uint64_t)(uintptr_t)w->metal_layer : 0u;
-#else
     (void)win_h;
     return 0u;
-#endif
 }
 
 uint64_t bpn_window_x11_display(uint64_t win_h) {
@@ -4592,6 +4816,77 @@ uint32_t bpn_window_text_len(uint64_t win_h) {
     return w ? w->text_len : 0u;
 }
 
+void bpn_window_set_text_input_enabled(uint64_t win_h, uint32_t enabled) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w) return;
+    uint32_t want = enabled ? 1u : 0u;
+    if (want == w->text_input_enabled) {
+#ifdef __linux__
+        if (want && w->backend_kind == BPN_BACKEND_X11 && w->focused) {
+            bpn_x11_maybe_reopen_xic(w);
+        }
+#endif
+        return;
+    }
+    if (want) {
+        w->text_input_enabled = 1u;
+#ifdef __linux__
+        if (w->backend_kind == BPN_BACKEND_X11 && w->focused) {
+            bpn_x11_ensure_xic(w);
+            if (w->xic) {
+                XSetICFocus(w->xic);
+            }
+        }
+#elif defined(_WIN32)
+        if (w->hwnd) {
+            if (!w->ime_ctx) {
+                w->ime_ctx = ImmCreateContext();
+            }
+            if (w->ime_ctx) {
+                ImmAssociateContext(w->hwnd, w->ime_ctx);
+            } else {
+                ImmAssociateContextEx(w->hwnd, NULL, IACE_DEFAULT);
+            }
+        }
+#endif
+    } else {
+        w->text_input_enabled = 0u;
+#ifdef __linux__
+        if (w->backend_kind == BPN_BACKEND_X11) {
+            w->x11_text_session_gen++;
+            bpn_x11_close_xim(w);
+        }
+#elif defined(_WIN32)
+        {
+            int owns_focus = (w->hwnd && GetFocus() == w->hwnd);
+            bpn_win32_cancel_ime(w, owns_focus);
+            if (owns_focus) {
+                bpn_win32_clear_dead_key(w);
+            } else {
+                w->win32_dead_key_pending = 0u;
+            }
+            if (w->hwnd) {
+                ImmAssociateContext(w->hwnd, NULL);
+            }
+        }
+#endif
+        w->text_len = 0u;
+        w->ime_preedit_len = 0u;
+        w->ime_commit_len = 0u;
+    }
+}
+
+uint32_t bpn_window_is_text_input_enabled(uint64_t win_h) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    return w ? w->text_input_enabled : 0u;
+}
+
+void bpn_window_inject_text(uint64_t win_h, const uint8_t *src, size_t len) {
+    BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
+    if (!w || !src || len == 0u) return;
+    bpn_text_append_filtered(w, src, len);
+}
+
 uint32_t bpn_window_poll_text(uint64_t win_h, uint8_t *dst, size_t dst_len) {
     BpnWindow *w = (BpnWindow *)(uintptr_t)win_h;
     if (!w || !w->text_buf || w->text_len == 0u) return 0u;
@@ -4628,13 +4923,6 @@ void bpn_window_set_title(uint64_t win_h, const uint8_t *title, size_t len) {
     } else if (w->backend_kind == BPN_BACKEND_X11 && w->dpy && w->win) {
         bpn_x11_set_title(w->dpy, w->win, w->atom_utf8, w->atom_net_wm_name, buf, n);
         XFlush(w->dpy);
-    }
-#elif defined(__APPLE__)
-    if (w->ns_window) {
-        Class cls_str = objc_getClass("NSString");
-        id ns_title = ((id (*)(id, SEL, const char *))objc_msgSend)(
-            (id)cls_str, sel_registerName("stringWithUTF8String:"), buf);
-        if (ns_title) bpn_msg_void_id(w->ns_window, "setTitle:", ns_title);
     }
 #elif defined(_WIN32)
     if (w->hwnd) {
@@ -4673,10 +4961,6 @@ void bpn_window_set_fullscreen(uint64_t win_h, uint32_t fullscreen) {
         XSendEvent(w->dpy, DefaultRootWindow(w->dpy), False,
                    SubstructureRedirectMask | SubstructureNotifyMask, &xev);
         XFlush(w->dpy);
-    }
-#elif defined(__APPLE__)
-    if (w->ns_window) {
-        bpn_msg_void_id(w->ns_window, "toggleFullScreen:", (id)0);
     }
 #elif defined(_WIN32)
     if (w->hwnd) {
@@ -4724,12 +5008,6 @@ void bpn_window_set_cursor_visible(uint64_t win_h, uint32_t visible) {
         }
         XFlush(w->dpy);
     }
-#elif defined(__APPLE__)
-    if (!w->cursor_visible || w->cursor_grabbed) {
-        CGDisplayHideCursor(kCGDirectMainDisplay);
-    } else {
-        CGDisplayShowCursor(kCGDirectMainDisplay);
-    }
 #elif defined(_WIN32)
     bpn_win32_sync_cursor(w);
 #endif
@@ -4761,16 +5039,6 @@ void bpn_window_set_cursor_grab(uint64_t win_h, uint32_t grabbed) {
             w->has_last_raw = 0u;
             XFlush(w->dpy);
         }
-    }
-#elif defined(__APPLE__)
-    if (grabbed && !w->cursor_grabbed) {
-        CGAssociateMouseAndMouseCursorPosition(false);
-        CGDisplayHideCursor(kCGDirectMainDisplay);
-        w->cursor_grabbed = 1u;
-    } else if (!grabbed && w->cursor_grabbed) {
-        CGAssociateMouseAndMouseCursorPosition(true);
-        if (w->cursor_visible) CGDisplayShowCursor(kCGDirectMainDisplay);
-        w->cursor_grabbed = 0u;
     }
 #elif defined(_WIN32)
     if (!w->hwnd) return;
