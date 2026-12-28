@@ -1,0 +1,245 @@
+namespace plugin_native
+
+priv fn build_cdylib_plugin(pkg_dir: str, pkg_name: str, src_name: str, src_body: str, out_so: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+	std.sys.Fs.make_dir_all(pkg_dir)?
+	let manifest = "Package {\n\tname: \"${pkg_name}\"\n\tffi: Ffi {\n\t\tsymbols: [\"bloody_plugin_*\"]\n\t}\n}\n"
+	std.sys.Fs.write("${pkg_dir}/package.blood", std.bytes.of_str(manifest))?
+	std.sys.Fs.write("${pkg_dir}/${src_name}", std.bytes.of_str(src_body))?
+
+	let cmd = std.sys.command("blood")
+	cmd.cwd = pkg_dir.clone()
+	cmd.args = ["build", pkg_name.clone(), "--emit", "cdylib", "-o", out_so.clone()]
+	let ran = std.sys.Process.run_status(cmd)?
+	let exited_ok = match ran.status {
+		std.sys.Exit.Code { code } => code == 0u8,
+		std.sys.Exit.Signal { .. } => false,
+		std.sys.Exit.Unknown => false,
+	}
+	if !exited_ok {
+		std.sys.Stdio.eprintln("[plugin_native] blood build ${pkg_name} --emit cdylib failed: status=${ran.status} stdout=${ran.stdout} stderr=${ran.stderr}")
+	}
+	assert(exited_ok)
+	assert(std.sys.Fs.exists(out_so)?)
+}
+
+priv fn full_plugin_source() -> str {
+	r#"namespace blood_so_plugin
+
+pub struct PluginState {
+	pub steps: u64
+	pub stage_sum: u64
+	pub last_tick: u64
+	pub dt_milli_sum: u64
+	pub events: u64
+	pub trace_path: str
+}
+
+priv fn copy_c_bytes(ptr: std.ffi.Ptr<u8>, len: u32) -> std.bytes.Bytes needs { std.Unsafe } {
+	let n = len.to_u64()
+	let out = std.bytes.Bytes.with_capacity(n)
+	for i in 0u64..n {
+		out.push_byte(std.ffi.Ptr.read_at<u8>(ptr, i))
+	}
+	out
+}
+
+priv fn parse_record_command(raw: [u8]) -> Option<str> {
+	try {
+		let cmd = std.json.Cursor.new(raw).field("Command")?
+		let command_id = cmd.field("command_id")?.as_str()?
+		let params_json = cmd.field("params_json")?.as_str()?
+		if command_id == "record" && !params_json.is_empty() {
+			.Some(params_json)
+		} else {
+			.None
+		}
+	} catch {
+		std.json.Bad { .. } => .None,
+	}
+}
+
+@export("bloody_plugin_meta")
+pub fn blood_so_plugin.meta() -> std.ffi.CStr {
+	c"{\"id\":\"native.blood_so\",\"name\":\"Blood Shared Plugin\",\"version\":\"0.2.5\"}"
+}
+
+@export("bloody_plugin_init")
+pub fn blood_so_plugin.init() -> u64 {
+	std.hot.box_new<PluginState>(PluginState {
+		steps: 0u64,
+		stage_sum: 0u64,
+		last_tick: 0u64,
+		dt_milli_sum: 0u64,
+		events: 0u64,
+		trace_path: "",
+	})
+}
+
+@export("bloody_plugin_step")
+pub fn blood_so_plugin.step(ctx: u64, stage: u32, tick: u64, dt: f32) {
+	if ctx == 0u64 { return () }
+	std.hot.with_box_mut<PluginState, ()>(ctx) { mut st =>
+		st.steps = st.steps + 1u64
+		st.stage_sum = st.stage_sum + stage.to_u64()
+		st.last_tick = tick
+		let dt_ms = (dt.to_f64() * 1000.0f64 + 0.5f64).to_u64()
+		st.dt_milli_sum = st.dt_milli_sum + dt_ms
+	}
+}
+
+@export("bloody_plugin_event")
+pub fn blood_so_plugin.event(ctx: u64, event_json: Option<std.ffi.Ptr<u8>>, len: u32) -> u32 {
+	if ctx == 0u64 || len == 0u32 { return 0u32 }
+	let .Some(ptr) = event_json else { return 0u32 }
+	let raw = provide { std.Unsafe } { copy_c_bytes(ptr, len) }
+	let .Some(path) = parse_record_command(raw.view_of()) else { return 0u32 }
+	std.hot.with_box_mut<PluginState, u32>(ctx) { mut st =>
+		if st.steps < 2u64 {
+			return 0u32
+		}
+		st.events = st.events + 1u64
+		st.trace_path = path.clone()
+		1u32
+	}
+}
+
+@export("bloody_plugin_shutdown")
+pub fn blood_so_plugin.shutdown(ctx: u64) {
+	if ctx == 0u64 { return () }
+	let st = std.hot.box_into_inner<PluginState>(ctx)
+	if !st.trace_path.is_empty() {
+		let line = "steps=${st.steps} stage_sum=${st.stage_sum} last_tick=${st.last_tick} dt_ms=${st.dt_milli_sum} events=${st.events} shutdown=1"
+		provide { std.sys.SystemFs } {
+			let _ = try {
+				std.sys.Fs.write(st.trace_path, std.bytes.of_str(line))?
+				true
+			} catch {
+				std.sys.IoError { .. } => false,
+			}
+		}
+	}
+}
+"#
+}
+
+priv fn minimal_plugin_source() -> str {
+	r#"namespace minimal_so_plugin
+
+@export("bloody_plugin_meta")
+pub fn minimal_so_plugin.meta() -> std.ffi.CStr {
+	c"{\"id\":\"native.blood_min\",\"name\":\"Blood Minimal Plugin\",\"version\":\"0.1.0\"}"
+}
+
+@export("bloody_plugin_step")
+pub fn minimal_so_plugin.step(_ctx: u64, _stage: u32, _tick: u64, _dt: f32) {}
+"#
+}
+
+priv fn missing_step_plugin_source() -> str {
+	r#"namespace missing_step_plugin
+
+@export("bloody_plugin_meta")
+pub fn missing_step_plugin.meta() -> std.ffi.CStr {
+	c"{\"id\":\"native.blood_bad\",\"name\":\"Missing Step Plugin\",\"version\":\"0.1.0\"}"
+}
+"#
+}
+
+test "plugin_native compiles and loads real Blood cdylib shared plugins on Linux" {
+	if std.os.target_os() != 0u8 {
+		return ()
+	}
+
+	provide { plugin_native.DynPluginShim, std.sys.Host } {
+		let tmp = std.r#test.TempDir.with_prefix("bloody_plugin_native_so")?
+		defer std.r#test.TempDir.close_quiet(move tmp)
+
+		let full_so = "${tmp.path()}/libblood_so_plugin.so"
+		let trace_path = "${tmp.path()}/shutdown_trace.txt"
+		build_cdylib_plugin(
+			"${tmp.path()}/full_pkg",
+			"blood_so_plugin",
+			"blood_so_plugin.blood",
+			full_plugin_source(),
+			full_so,
+		)?
+
+		let .Some(p) = plugin_native.NativeDynamicPlugin.load(full_so) else {
+			assert(false)
+			return ()
+		}
+		assert(p.plugin_meta.id == "native.blood_so")
+		assert(p.plugin_meta.name == "Blood Shared Plugin")
+		assert(p.plugin_meta.version == "0.2.5")
+		assert(p.init_native())
+
+		// Plugin state rejects "record" until at least two steps have run.
+		assert(!p.dispatch_native_event(agent.StudioEvent.Command {
+			command_id: "record",
+			params_json: trace_path.clone(),
+		}))
+		assert(p.events_handled == 0u64)
+
+		p.step_native(plugin.STAGE_FIXED, 7u64, 0.016f32)
+		p.step_native(plugin.STAGE_UPDATE, 8u64, 0.008f32)
+		assert(p.steps_executed == 2u64)
+
+		assert(p.dispatch_native_event(agent.StudioEvent.Command {
+			command_id: "record",
+			params_json: trace_path.clone(),
+		}))
+		assert(p.events_handled == 1u64)
+
+		assert(!p.dispatch_native_event(agent.StudioEvent.Command {
+			command_id: "ignored",
+			params_json: trace_path.clone(),
+		}))
+		assert(p.events_handled == 1u64)
+
+		p.step_native(plugin.STAGE_POST_UPDATE, 9u64, 0.004f32)
+		assert(p.steps_executed == 3u64)
+
+		p.unload()
+		assert(p.handle == 0u64)
+
+		let trace = std.sys.Fs.read_text(trace_path)?
+		assert(trace == "steps=3 stage_sum=7 last_tick=9 dt_ms=28 events=1 shutdown=1")
+
+		// Loader preserves required (meta, step) vs optional (init, event, shutdown) exports.
+		let min_so = "${tmp.path()}/libminimal_so_plugin.so"
+		build_cdylib_plugin(
+			"${tmp.path()}/min_pkg",
+			"minimal_so_plugin",
+			"minimal_so_plugin.blood",
+			minimal_plugin_source(),
+			min_so,
+		)?
+
+		let .Some(min_p) = plugin_native.NativeDynamicPlugin.load(min_so) else {
+			assert(false)
+			return ()
+		}
+		assert(min_p.plugin_meta.id == "native.blood_min")
+		assert(min_p.init_native())
+		min_p.step_native(plugin.STAGE_FIXED, 1u64, 0.016f32)
+		assert(min_p.steps_executed == 1u64)
+		assert(!min_p.dispatch_native_event(agent.StudioEvent.Command {
+			command_id: "record",
+			params_json: trace_path.clone(),
+		}))
+		assert(min_p.events_handled == 0u64)
+		min_p.unload()
+		assert(min_p.handle == 0u64)
+
+		// Loader rejects a real .so missing a required export (bloody_plugin_step).
+		let bad_so = "${tmp.path()}/libmissing_step_plugin.so"
+		build_cdylib_plugin(
+			"${tmp.path()}/bad_pkg",
+			"missing_step_plugin",
+			"missing_step_plugin.blood",
+			missing_step_plugin_source(),
+			bad_so,
+		)?
+		assert(plugin_native.NativeDynamicPlugin.load(bad_so).is_none())
+	}
+}
