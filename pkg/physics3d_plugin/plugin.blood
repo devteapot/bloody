@@ -4,6 +4,8 @@ pub struct physics3d_plugin.Physics3DPlugin {
 	pub bodies: physics3d.RigidBody3D.Columns
 	pub manifolds: physics3d.ManifoldCache3D
 	pub hulls: Map<u64, physics3d.ConvexHull3D> = Map.new<u64, physics3d.ConvexHull3D>()
+	/// Static triangle meshes keyed by `physics3d.entity_key_3d`. Kept outside `Physics3DState` snapshots.
+	pub meshes: Map<u64, physics3d.TriMesh3D> = Map.new<u64, physics3d.TriMesh3D>()
 	pub joints: Vec<physics3d.Joint3D> = []
 	pub bvh: spatial.Bvh3D = spatial.Bvh3D.new()
 	pub gravity_y: f32 = -9.81f32
@@ -23,6 +25,7 @@ pub fn physics3d_plugin.Physics3DPlugin.new() -> physics3d_plugin.Physics3DPlugi
 		bodies: physics3d.RigidBody3D.Columns.new(),
 		manifolds: physics3d.ManifoldCache3D.new(),
 		hulls: Map.new<u64, physics3d.ConvexHull3D>(),
+		meshes: Map.new<u64, physics3d.TriMesh3D>(),
 		joints: [],
 		bvh: spatial.Bvh3D.new(),
 		gravity_y: -9.81f32,
@@ -49,10 +52,155 @@ priv fn rebuild_bvh_3d(mut p: physics3d_plugin.Physics3DPlugin) {
 	for i in 0u64..n {
 		entries.push(spatial.BvhEntry3D {
 			entity: p.bodies.entities[i],
-			bounds: physics3d.rigid_body_row_aabb(p.bodies, i, p.hulls),
+			bounds: physics3d.rigid_body_row_aabb(p.bodies, i, p.hulls, p.meshes),
 		})
 	}
 	p.bvh = spatial.Bvh3D.build(entries.view_of())
+}
+
+priv fn aabb_is_valid_3d(b: spatial.Aabb3D) -> bool {
+	b.min_x.is_finite() && b.min_y.is_finite() && b.min_z.is_finite()
+		&& b.max_x.is_finite() && b.max_y.is_finite() && b.max_z.is_finite()
+		&& b.min_x <= b.max_x && b.min_y <= b.max_y && b.min_z <= b.max_z
+}
+
+priv fn aabb_union_3d(a: spatial.Aabb3D, b: spatial.Aabb3D) -> spatial.Aabb3D {
+	let va = aabb_is_valid_3d(a)
+	let vb = aabb_is_valid_3d(b)
+	if va && vb {
+		spatial.Aabb3D {
+			min_x: std.f64.min(a.min_x, b.min_x),
+			min_y: std.f64.min(a.min_y, b.min_y),
+			min_z: std.f64.min(a.min_z, b.min_z),
+			max_x: std.f64.max(a.max_x, b.max_x),
+			max_y: std.f64.max(a.max_y, b.max_y),
+			max_z: std.f64.max(a.max_z, b.max_z),
+		}
+	} else if va {
+		a
+	} else {
+		b
+	}
+}
+
+/// Invalidates cached contact manifolds for `entity` and wakes dynamic bodies overlapping `bounds`
+/// or previously in contact with `entity`.
+pub fn physics3d_plugin.Physics3DPlugin.invalidate_trimesh_region(
+	mut p: physics3d_plugin.Physics3DPlugin,
+	entity: bloody_core.Entity,
+	bounds: spatial.Aabb3D,
+	tick: u64,
+) {
+	let ek = physics3d.entity_key_3d(entity)
+	let _ = p.manifolds.static_poses.remove(ek)
+	let woke = false
+
+	let next_active: Vec<physics3d.PairId3D> = []
+	for i in 0u64..p.manifolds.active_keys.len() {
+		let k = p.manifolds.active_keys[i]
+		if k.min_id == ek || k.max_id == ek {
+			if p.manifolds.manifolds.lookup(k) is .Some(mf) {
+				let other = if physics3d.entity_key_3d(mf.entity_a) == ek { mf.entity_b } else { mf.entity_a }
+				if p.bodies.row_of(other) is .Some(row) {
+					if !p.bodies.is_static[row] && p.bodies.inv_mass[row] > 0.0f32 && p.bodies.sleeping[row] {
+						p.bodies.sleeping[row] = false
+						p.bodies.sleep_timer[row] = 0.0f32
+						woke = true
+					}
+				}
+			}
+			let _ = p.manifolds.manifolds.remove(k)
+		} else {
+			next_active.push(k)
+		}
+	}
+	p.manifolds.active_keys = move next_active
+
+	if aabb_is_valid_3d(bounds) {
+		let pad = 0.05
+		let wake_box = spatial.Aabb3D {
+			min_x: bounds.min_x - pad,
+			min_y: bounds.min_y - pad,
+			min_z: bounds.min_z - pad,
+			max_x: bounds.max_x + pad,
+			max_y: bounds.max_y + pad,
+			max_z: bounds.max_z + pad,
+		}
+		for i in 0u64..p.bodies.len() {
+			if !p.bodies.is_static[i] && p.bodies.inv_mass[i] > 0.0f32 && p.bodies.sleeping[i] {
+				let b = physics3d.rigid_body_row_aabb(p.bodies, i, p.hulls, p.meshes)
+				if aabb_is_valid_3d(b) && b.intersects(wake_box) {
+					p.bodies.sleeping[i] = false
+					p.bodies.sleep_timer[i] = 0.0f32
+					woke = true
+				}
+			}
+		}
+	}
+
+	if woke {
+		p.bodies.mark_changed(tick)
+	}
+}
+
+/// Inserts or replaces the `TriMesh3D` for `entity`, invalidates stale manifolds, wakes dynamic bodies
+/// overlapping the union of old and new chunk bounds, and syncs the broadphase BVH.
+pub fn physics3d_plugin.Physics3DPlugin.set_trimesh(
+	mut p: physics3d_plugin.Physics3DPlugin,
+	entity: bloody_core.Entity,
+	move mesh: physics3d.TriMesh3D,
+	tick: u64,
+) {
+	let old_aabb = match p.bodies.row_of(entity) {
+		.Some(row) => physics3d.rigid_body_row_aabb(p.bodies, row, p.hulls, p.meshes),
+		.None => spatial.Aabb3D {
+			min_x: std.f64.INFINITY,
+			min_y: std.f64.INFINITY,
+			min_z: std.f64.INFINITY,
+			max_x: std.f64.NEG_INFINITY,
+			max_y: std.f64.NEG_INFINITY,
+			max_z: std.f64.NEG_INFINITY,
+		},
+	}
+	p.meshes.insert(physics3d.entity_key_3d(entity), move mesh)
+	let new_aabb = match p.bodies.row_of(entity) {
+		.Some(row) => physics3d.rigid_body_row_aabb(p.bodies, row, p.hulls, p.meshes),
+		.None => spatial.Aabb3D {
+			min_x: std.f64.INFINITY,
+			min_y: std.f64.INFINITY,
+			min_z: std.f64.INFINITY,
+			max_x: std.f64.NEG_INFINITY,
+			max_y: std.f64.NEG_INFINITY,
+			max_z: std.f64.NEG_INFINITY,
+		},
+	}
+	let union_bounds = aabb_union_3d(old_aabb, new_aabb)
+	p.invalidate_trimesh_region(entity, union_bounds, tick)
+	physics3d.bvh_sync_rigid_bodies(mut p.bvh, p.bodies, p.hulls, p.meshes)
+}
+
+/// Removes the `TriMesh3D` for `entity`, invalidates stale manifolds, wakes dynamic bodies overlapping
+/// the removed chunk bounds, and syncs the broadphase BVH.
+pub fn physics3d_plugin.Physics3DPlugin.remove_trimesh(
+	mut p: physics3d_plugin.Physics3DPlugin,
+	entity: bloody_core.Entity,
+	tick: u64,
+) -> bool {
+	let old_aabb = match p.bodies.row_of(entity) {
+		.Some(row) => physics3d.rigid_body_row_aabb(p.bodies, row, p.hulls, p.meshes),
+		.None => spatial.Aabb3D {
+			min_x: std.f64.INFINITY,
+			min_y: std.f64.INFINITY,
+			min_z: std.f64.INFINITY,
+			max_x: std.f64.NEG_INFINITY,
+			max_y: std.f64.NEG_INFINITY,
+			max_z: std.f64.NEG_INFINITY,
+		},
+	}
+	let removed = p.meshes.remove(physics3d.entity_key_3d(entity)).is_some()
+	p.invalidate_trimesh_region(entity, old_aabb, tick)
+	physics3d.bvh_sync_rigid_bodies(mut p.bvh, p.bodies, p.hulls, p.meshes)
+	removed
 }
 
 pub fn physics3d_plugin.Physics3DPlugin.capture_state(p: physics3d_plugin.Physics3DPlugin) -> physics3d.Physics3DState {
@@ -282,6 +430,7 @@ impl plugin.Plugin for physics3d_plugin.Physics3DPlugin {
 			mut p.manifolds,
 			mut p.bvh,
 			p.hulls,
+			p.meshes,
 			p.joints.view_of(),
 			ctx.fixed_dt,
 			p.iterations,

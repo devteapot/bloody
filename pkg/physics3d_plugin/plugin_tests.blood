@@ -944,7 +944,7 @@ test "Physics3DState snapshot preserves full entity_key_3d hull key across entit
 	assert(app_rest.phys3d.hulls.lookup(e2.index.to_u64()).is_none())
 
 	let .Some(e2_row) = app_rest.phys3d.bodies.row_of(e2) else { assert(false); return () }
-	let e2_aabb = physics3d.rigid_body_row_aabb(app_rest.phys3d.bodies, e2_row, app_rest.phys3d.hulls)
+	let e2_aabb = physics3d.rigid_body_row_aabb(app_rest.phys3d.bodies, e2_row, app_rest.phys3d.hulls, app_rest.phys3d.meshes)
 	assert(e2_aabb.min_x > e2_aabb.max_x)
 	assert(physics3d.bvh_raycast(
 		app_rest.phys3d.bvh,
@@ -1470,4 +1470,177 @@ test "Physics3DPlugin post-startup rollback preserves plugin-only and synced bod
 		10.0,
 	) else { assert(false); return () }
 	assert(hit_box2.entity == box2)
+}
+
+priv fn make_valley_trimesh() -> physics3d.TriMesh3D {
+	let verts: Vec<spatial.Vec3> = [
+		spatial.Vec3.new(-6.0f32, 3.6f32, -6.0f32),
+		spatial.Vec3.new(0.0f32, 0.0f32, -6.0f32),
+		spatial.Vec3.new(-6.0f32, 3.6f32, 6.0f32),
+		spatial.Vec3.new(0.0f32, 0.0f32, 6.0f32),
+		spatial.Vec3.new(6.0f32, 3.6f32, -6.0f32),
+		spatial.Vec3.new(6.0f32, 3.6f32, 6.0f32),
+	]
+	let indices: Vec<u32> = [
+		0u32, 2u32, 1u32,
+		1u32, 2u32, 3u32,
+		1u32, 3u32, 4u32,
+		4u32, 3u32, 5u32,
+	]
+	physics3d.TriMesh3D.build(verts.view_of(), indices.view_of())
+}
+
+priv fn make_flat_floor_trimesh(y: f32) -> physics3d.TriMesh3D {
+	let verts: Vec<spatial.Vec3> = [
+		spatial.Vec3.new(-6.0f32, y, -6.0f32),
+		spatial.Vec3.new(-6.0f32, y, 6.0f32),
+		spatial.Vec3.new(6.0f32, y, -6.0f32),
+		spatial.Vec3.new(6.0f32, y, 6.0f32),
+	]
+	let indices: Vec<u32> = [0u32, 1u32, 2u32, 2u32, 1u32, 3u32]
+	physics3d.TriMesh3D.build(verts.view_of(), indices.view_of())
+}
+
+test "Physics3DPlugin trimesh snapshot round-trip preserves PairId3D.sub and reproduces identical steps" {
+	let dt = 1.0f32 / 60.0f32
+	let p1 = physics3d_plugin.Physics3DPlugin.new()
+	let es = ecs.Entities.new()
+	let chunk = es.spawn()
+	let box_e = es.spawn()
+
+	p1.bodies.insert(chunk, physics3d.RigidBody3D {
+		px: 0.0, py: 0.0, pz: 0.0,
+		shape: physics3d.SHAPE_TRIMESH,
+		inv_mass: 0.0f32, inv_ix: 0.0f32, inv_iy: 0.0f32, inv_iz: 0.0f32,
+		friction: 0.6f32, restitution: 0.0f32, is_static: true,
+	}, 0u64)
+	let (bix, biy, biz) = physics3d.RigidBody3D.box_inv_inertia(1.0f32, 0.5f32, 0.5f32, 0.5f32)
+	p1.bodies.insert(box_e, physics3d.RigidBody3D {
+		px: 0.0, py: 1.5, pz: 0.0,
+		half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
+		shape: physics3d.SHAPE_OBB,
+		inv_mass: 1.0f32, inv_ix: bix, inv_iy: biy, inv_iz: biz,
+		friction: 0.6f32, restitution: 0.0f32,
+	}, 0u64)
+	p1.set_trimesh(chunk, move make_valley_trimesh(), 0u64)
+
+	let ctx1 = plugin.PluginCtx.new(dt)
+	plugin.Plugin.init(mut p1, mut ctx1)
+	for t in 1u64..=45u64 {
+		ctx1.tick = t
+		plugin.Plugin.fixed_update(mut p1, mut ctx1)
+	}
+	assert(p1.manifolds.active_keys.len() >= 2u64)
+
+	let snap = p1.capture_state()
+	assert(snap.active_keys.len() >= 2u64)
+	let saw_distinct_sub = false
+	let first_sub = snap.active_keys[0].sub
+	assert(first_sub > 0u32)
+	for i in 1u64..snap.active_keys.len() {
+		assert(snap.active_keys[i].sub > 0u32)
+		if snap.active_keys[i].sub != first_sub {
+			saw_distinct_sub = true
+		}
+	}
+	assert(saw_distinct_sub)
+
+	// Round-trip through JSON and binary bind.Pack while keeping meshes outside Physics3DState.
+	let snap_json = std.json.encode(snap)
+	let decoded_opt: Option<physics3d.Physics3DState> = try {
+		.Some(std.json.decode<physics3d.Physics3DState>(snap_json)?)
+	} catch {
+		std.json.Bad { .. } => .None
+	}
+	let .Some(snap_from_json) = decoded_opt else { assert(false); return () }
+	let packed = ecs.pack_value(snap)
+	let .Some(snap_from_bin) = ecs.unpack_value<physics3d.Physics3DState>(packed.view_of()) else {
+		assert(false); return ()
+	}
+	assert(snap_from_json == snap && snap_from_bin == snap)
+
+	let p_json = physics3d_plugin.Physics3DPlugin.new()
+	p_json.meshes.insert(physics3d.entity_key_3d(chunk), make_valley_trimesh())
+	p_json.restore_state(snap_from_json)
+
+	let p_bin = physics3d_plugin.Physics3DPlugin.new()
+	p_bin.meshes.insert(physics3d.entity_key_3d(chunk), make_valley_trimesh())
+	p_bin.restore_state(snap_from_bin)
+
+	assert(p_json.capture_state() == snap && p_bin.capture_state() == snap)
+	assert(!p_json.bvh.is_empty() && !p_bin.bvh.is_empty())
+
+	let ctx_j = plugin.PluginCtx.new(dt)
+	let ctx_b = plugin.PluginCtx.new(dt)
+	for t in 46u64..=80u64 {
+		ctx1.tick = t
+		ctx_j.tick = t
+		ctx_b.tick = t
+		plugin.Plugin.fixed_update(mut p1, mut ctx1)
+		plugin.Plugin.fixed_update(mut p_json, mut ctx_j)
+		plugin.Plugin.fixed_update(mut p_bin, mut ctx_b)
+		assert(p1.bodies.get(box_e) == p_json.bodies.get(box_e))
+		assert(p1.bodies.get(box_e) == p_bin.bodies.get(box_e))
+		assert(p1.capture_state() == p_json.capture_state())
+		assert(p1.capture_state() == p_bin.capture_state())
+	}
+}
+
+test "Physics3DPlugin trimesh edit and removal wakes sleeping bodies" {
+	let dt = 1.0f32 / 60.0f32
+	let p = physics3d_plugin.Physics3DPlugin.new()
+	let es = ecs.Entities.new()
+	let chunk = es.spawn()
+	let box_e = es.spawn()
+
+	p.bodies.insert(chunk, physics3d.RigidBody3D {
+		px: 0.0, py: 0.0, pz: 0.0,
+		shape: physics3d.SHAPE_TRIMESH,
+		inv_mass: 0.0f32, inv_ix: 0.0f32, inv_iy: 0.0f32, inv_iz: 0.0f32,
+		friction: 0.7f32, restitution: 0.0f32, is_static: true,
+	}, 0u64)
+	let (bix, biy, biz) = physics3d.RigidBody3D.box_inv_inertia(1.0f32, 0.5f32, 0.5f32, 0.5f32)
+	p.bodies.insert(box_e, physics3d.RigidBody3D {
+		px: 0.0, py: 0.52, pz: 0.0,
+		half_x: 0.5f32, half_y: 0.5f32, half_z: 0.5f32,
+		shape: physics3d.SHAPE_OBB,
+		inv_mass: 1.0f32, inv_ix: bix, inv_iy: biy, inv_iz: biz,
+		friction: 0.7f32, restitution: 0.0f32,
+		linear_damping: 0.08f32, angular_damping: 0.1f32,
+	}, 0u64)
+	let floor0 = make_flat_floor_trimesh(0.0f32)
+	let sig0 = floor0.geom_sig
+	p.set_trimesh(chunk, move floor0, 0u64)
+
+	let ctx = plugin.PluginCtx.new(dt)
+	plugin.Plugin.init(mut p, mut ctx)
+	for t in 1u64..=120u64 {
+		ctx.tick = t
+		plugin.Plugin.fixed_update(mut p, mut ctx)
+	}
+	let .Some(b_row) = p.bodies.row_of(box_e) else { assert(false); return () }
+	assert(p.bodies.sleeping[b_row])
+	assert(p.bodies.py[b_row] > 0.45 && p.bodies.py[b_row] < 0.55)
+
+	// Edit chunk mesh to a lower floor at y = -2.0: sleeping box must wake and fall to y ~ -1.5.
+	let floor_low = make_flat_floor_trimesh(-2.0f32)
+	assert(floor_low.geom_sig != sig0)
+	p.set_trimesh(chunk, move floor_low, 121u64)
+	assert(!p.bodies.sleeping[b_row])
+
+	for t in 121u64..=240u64 {
+		ctx.tick = t
+		plugin.Plugin.fixed_update(mut p, mut ctx)
+	}
+	assert(p.bodies.sleeping[b_row])
+	assert(p.bodies.py[b_row] > -1.55 && p.bodies.py[b_row] < -1.45)
+
+	// Remove chunk mesh: sleeping box must wake and fall freely below y = -2.5.
+	assert(p.remove_trimesh(chunk, 241u64))
+	assert(!p.bodies.sleeping[b_row])
+	for t in 241u64..=290u64 {
+		ctx.tick = t
+		plugin.Plugin.fixed_update(mut p, mut ctx)
+	}
+	assert(p.bodies.py[b_row] < -2.5)
 }
