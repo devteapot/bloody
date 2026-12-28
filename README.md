@@ -75,9 +75,9 @@ The example packages under `games/` exercise the engine layers and keep game log
 
 ## Quick start
 
-Install [Blood](https://github.com/anomalyco/blood#get-started) on `PATH`. The workspace pins [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). On Linux and macOS, Blood downloads the pinned version on first use. Your default compiler stays unchanged.
+Install [Blood](https://github.com/anomalyco/blood#get-started) on `PATH`. The workspace pins [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25). On Linux and macOS, Blood downloads the pinned version on first use. Your default compiler stays unchanged.
 
-On Linux, install Clang 19 or newer, `ld.lld`, and a Vulkan driver. Run `bash scripts/setup-linux.sh` to install the checksum-pinned `wgpu-native` v29.0.1.1 static archive into `pkg/gpu_native/.wgpu`, or install `wgpu-native` v29 under `/usr/local`. Run `bash scripts/test-gpu-smoke.sh` (`--lavapipe`, `--hardware`, or `--all`) to verify the native GPU shim and adapter selection on Linux or macOS. The native builds also need development headers for X11, Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig, libpng, and ALSA. Studio uses a [patch to the Linux UI header](https://github.com/devteapot/blood/commit/19f1b7b312027fde56c895c2a9eaa86b3a06e65d) for [Blood issue 229](https://github.com/anomalyco/blood/issues/229). The package lock includes the patch.
+On Linux, install Clang 19 or newer, `ld.lld`, and a Vulkan driver. Run `bash scripts/setup-linux.sh` to install the checksum-pinned `wgpu-native` v29.0.1.1 static archive into `pkg/gpu_native/.wgpu`, or install `wgpu-native` v29 under `/usr/local`. Run `bash scripts/test-gpu-smoke.sh` (`--lavapipe`, `--hardware`, or `--all`) to verify the native GPU shim and adapter selection on Linux or macOS. The native builds also need development headers for X11, Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig, libpng, and ALSA.
 
 For Apple Silicon, follow the [macOS setup and tests](docs/macos.md). The WebAssembly checks need `wasm-ld` and Node.js.
 
