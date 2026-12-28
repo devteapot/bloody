@@ -1,0 +1,160 @@
+namespace scene_native
+
+priv fn schema_prop_keys(schema: std.json.Value) -> Vec<str> fails { std.NotFound } {
+	let std.json.Value.Object { keys, .. } = schema.get("properties")? else { return [] }
+	let out: Vec<str> = []
+	for i in 0u64..keys.len() {
+		out.push(keys.get(i).clone())
+	}
+	out
+}
+
+priv fn schema_required_keys(schema: std.json.Value) -> Vec<str> {
+	let req_opt: Option<std.json.Value> = try { .Some(schema.get("required")?) } catch { std.NotFound { .. } => .None }
+	let .Some(std.json.Value.List { items }) = req_opt else { return [] }
+	let out: Vec<str> = []
+	for i in 0u64..items.len() {
+		if items.get(i).as_str() is .Some(s) {
+			out.push(s)
+		}
+	}
+	out
+}
+
+priv fn find_schema(result: agent.RpcSchemaResult, method: str) -> Option<std.json.Value> {
+	for entry in result.methods {
+		if entry.method == method {
+			return .Some(entry.params.clone())
+		}
+	}
+	.None
+}
+
+priv fn decode_ok<T: std.Json>(raw: str) -> bool {
+	try {
+		let _ = std.json.decode<T>(raw)?
+		true
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+}
+
+priv fn enum_variant_tags(schema: std.json.Value) -> Vec<str> fails { std.NotFound } {
+	let std.json.Value.List { items } = schema.get("oneOf")? else { return [] }
+	let out: Vec<str> = []
+	for i in 0u64..items.len() {
+		let std.json.Value.Object { keys, .. } = items.get(i).get("properties")? else { continue }
+		if keys.len() == 1u64 {
+			out.push(keys.get(0u64).clone())
+		}
+	}
+	out
+}
+
+test "scene_native Instance rpc.schema covers every scene_rpc_methods entry, works while held or playing, and dispatches every method" {
+	provide { std.sys.Net.Live, std.sys.MemFs, std.sys.Random.Fixed } {
+		let inst = open_mini()?
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "MiniSchema")?
+		defer agent_native.RpcServer.close(move srv)
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let r_all = ask(mut inst, mut srv, mut cli, "rpc.schema", "{}")?
+		assert(r_all.ok)
+		let catalog = std.json.decode<agent.RpcSchemaResult>(r_all.result_json)?
+
+		let expected = scene_rpc_methods()
+		expected.sort()
+		let got: Vec<str> = [e.method.clone() for e in catalog.methods]
+		assert(got == expected)
+		assert(got.contains("rpc.schema") && got.contains("scene.edit") && got.contains("play.start") && got.contains("events.next"))
+
+		// Every method in rpc.schema must be handled by Instance (never unknown_method) and emit a strict object schema.
+		for entry in catalog.methods {
+			assert(entry.params.get("type")?.as_str() == .Some("object"))
+			assert(entry.params.get("additionalProperties")?.as_bool() == .Some(false))
+			if entry.method == "events.next" {
+				let probe = ask(mut inst, mut srv, mut cli, "events.next", "{}")?
+				assert(!probe.ok && probe.error == "bad_params")
+				continue
+			}
+			// Send invalid type or empty params that cannot mutate state while checking dispatch recognition.
+			let probe_params = if entry.method == "scene.hold" || entry.method == "play.start" { "{\"extra\":1}" } else { "{}" }
+			let probe = ask(mut inst, mut srv, mut cli, entry.method, probe_params)?
+			assert(!probe.error.starts_with("unknown_method:"))
+		}
+
+		// Filtering, typo hints for scene/play methods, and strict unknown-field rejection.
+		let r_edit = ask(mut inst, mut srv, mut cli, "rpc.schema", "{\"method\":\"scene.edit\"}")?
+		assert(r_edit.ok)
+		let edit_only = std.json.decode<agent.RpcSchemaResult>(r_edit.result_json)?
+		assert(edit_only.methods.len() == 1u64 && edit_only.methods[0].method == "scene.edit")
+
+		let r_typo = ask(mut inst, mut srv, mut cli, "rpc.schema", "{\"method\":\"scene.lst\"}")?
+		assert(!r_typo.ok && r_typo.error == "unknown_method:scene.lst")
+		assert(std.json.decode<agent.HintDetail>(r_typo.result_json)? == agent.HintDetail { hint: "scene.list" })
+
+		let r_bad = ask(mut inst, mut srv, mut cli, "rpc.schema", "{\"extra\":1}")?
+		assert(!r_bad.ok && r_bad.error == "bad_params")
+
+		// rpc.schema succeeds while held and while playing.
+		assert(ask(mut inst, mut srv, mut cli, "scene.hold", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut cli, "rpc.schema", "{\"method\":\"scene.hold\"}")?.ok)
+		assert(ask(mut inst, mut srv, mut cli, "scene.release", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut cli, "play.start", "{}")?.ok)
+		assert(ask(mut inst, mut srv, mut cli, "rpc.schema", "{\"method\":\"play.stop\"}")?.ok)
+		assert(ask(mut inst, mut srv, mut cli, "play.stop", "{}")?.ok)
+	}
+}
+
+test "scene_native RPC parameter schemas agree with decoders for scene.* and play.* methods" {
+	let catalog = agent.RpcSchemaResult { methods: scene_native.scene_rpc_schemas() }
+
+	// scene.get: requires scene + id.
+	let .Some(get_s) = find_schema(catalog, "scene.get") else { assert(false); return () }
+	assert(schema_required_keys(get_s) == ["scene", "id"])
+	assert(decode_ok<scene_native.SceneGetParams>("{\"scene\":\"yard\",\"id\":\"rock-00000001\"}"))
+	assert(!decode_ok<scene_native.SceneGetParams>("{\"scene\":\"yard\"}"))
+	assert(!decode_ok<scene_native.SceneGetParams>("{\"scene\":\"yard\",\"id\":\"rock-00000001\",\"extra\":1}"))
+
+	// scene.set_loaded: requires scenes array.
+	let .Some(load_s) = find_schema(catalog, "scene.set_loaded") else { assert(false); return () }
+	assert(schema_required_keys(load_s) == ["scenes"])
+	assert(decode_ok<scene_native.SetLoadedParams>("{\"scenes\":[\"yard\"]}"))
+	assert(!decode_ok<scene_native.SetLoadedParams>("{}"))
+	assert(!decode_ok<scene_native.SetLoadedParams>("{\"scenes\":\"yard\"}"))
+
+	// scene.create & scene.delete: require scene.
+	let .Some(create_s) = find_schema(catalog, "scene.create") else { assert(false); return () }
+	let .Some(delete_s) = find_schema(catalog, "scene.delete") else { assert(false); return () }
+	assert(create_s == delete_s && schema_required_keys(create_s) == ["scene"])
+	assert(decode_ok<scene_native.SceneNameParams>("{\"scene\":\"yard\"}"))
+	assert(!decode_ok<scene_native.SceneNameParams>("{}"))
+	assert(!decode_ok<scene_native.SceneNameParams>("{\"scene\":\"yard\",\"extra\":1}"))
+
+	// play.start: optional live bool.
+	let .Some(play_s) = find_schema(catalog, "play.start") else { assert(false); return () }
+	assert(schema_prop_keys(play_s)? == ["live"] && schema_required_keys(play_s).is_empty())
+	assert(decode_ok<scene_native.PlayParams>("{}"))
+	assert(decode_ok<scene_native.PlayParams>("{\"live\":true}"))
+	assert(!decode_ok<scene_native.PlayParams>("{\"live\":\"yes\"}"))
+	assert(!decode_ok<scene_native.PlayParams>("{\"extra\":1}"))
+
+	// scene.edit: requires changes array of scene.Change enum variants (SetRow, RemoveRow, Spawn, Delete).
+	let .Some(edit_s) = find_schema(catalog, "scene.edit") else { assert(false); return () }
+	assert(schema_required_keys(edit_s) == ["changes"])
+	let change_schema = edit_s.get("properties")?.get("changes")?.get("items")?
+	assert(enum_variant_tags(change_schema)? == ["SetRow", "RemoveRow", "Spawn", "Delete"])
+	assert(decode_ok<scene_native.SceneEditParams>("{\"changes\":[{\"SetRow\":{\"scene\":\"yard\",\"id\":\"rock-00000001\",\"table\":\"bodies\",\"before\":null,\"row\":\"{}\"}}]}"))
+	assert(decode_ok<scene_native.SceneEditParams>("{\"changes\":[{\"Spawn\":{\"scene\":\"yard\",\"prefix\":\"crate\",\"rows\":[{\"table\":\"bodies\",\"json\":\"{}\"}]}}]}"))
+	assert(decode_ok<scene_native.SceneEditParams>("{\"changes\":[{\"Delete\":{\"scene\":\"yard\",\"id\":\"rock-00000001\"}}]}"))
+	assert(!decode_ok<scene_native.SceneEditParams>("{}"))
+	assert(!decode_ok<scene_native.SceneEditParams>("{\"changes\":[{\"Delete\":{\"scene\":\"yard\",\"id\":\"rock-00000001\",\"extra\":1}}]}"))
+	assert(!decode_ok<scene_native.SceneEditParams>("{\"changes\":[{\"Spawn\":{\"scene\":\"yard\",\"prefix\":\"crate\",\"rows\":[{\"table\":\"bodies\",\"json\":\"{}\",\"extra\":1}]}}]}"))
+
+	// Parameterless scene/play methods: empty properties and required.
+	for name in ["scene.list", "scene.undo", "scene.redo", "scene.hold", "scene.release", "play.stop"] {
+		let .Some(s) = find_schema(catalog, name) else { assert(false); return () }
+		assert(schema_prop_keys(s)?.is_empty() && schema_required_keys(s).is_empty())
+	}
+}

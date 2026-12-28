@@ -1,0 +1,182 @@
+namespace agent_native
+
+priv fn schema_prop_keys(schema: std.json.Value) -> Vec<str> fails { std.NotFound } {
+	let std.json.Value.Object { keys, .. } = schema.get("properties")? else { return [] }
+	let out: Vec<str> = []
+	for i in 0u64..keys.len() {
+		out.push(keys.get(i).clone())
+	}
+	out
+}
+
+priv fn schema_required_keys(schema: std.json.Value) -> Vec<str> {
+	let req_opt: Option<std.json.Value> = try { .Some(schema.get("required")?) } catch { std.NotFound { .. } => .None }
+	let .Some(std.json.Value.List { items }) = req_opt else { return [] }
+	let out: Vec<str> = []
+	for i in 0u64..items.len() {
+		if items.get(i).as_str() is .Some(s) {
+			out.push(s)
+		}
+	}
+	out
+}
+
+priv fn find_schema(result: agent.RpcSchemaResult, method: str) -> Option<std.json.Value> {
+	for entry in result.methods {
+		if entry.method == method {
+			return .Some(entry.params.clone())
+		}
+	}
+	.None
+}
+
+priv fn decode_ok<T: std.Json>(raw: str) -> bool {
+	try {
+		let _ = std.json.decode<T>(raw)?
+		true
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+}
+
+priv fn enum_variant_tags(schema: std.json.Value) -> Vec<str> fails { std.NotFound } {
+	let std.json.Value.List { items } = schema.get("oneOf")? else { return [] }
+	let out: Vec<str> = []
+	for i in 0u64..items.len() {
+		let std.json.Value.Object { keys, .. } = items.get(i).get("properties")? else { continue }
+		if keys.len() == 1u64 {
+			out.push(keys.get(0u64).clone())
+		}
+	}
+	out
+}
+
+test "RpcServer rpc.schema matches exact dispatched methods across Direct, WorldPoll, and AppPoll modes" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+		// 1. Direct mode via dispatch_studio_or_agent.
+		let srv_d = agent_native.RpcServer.bind_loopback(0u16, "DirectSchema")?
+		defer agent_native.RpcServer.close(move srv_d)
+		let wd = DiagWorld { entities: ecs.Entities.new(), counters: ecs.Dense.new<DiagCounter>() }
+
+		let direct_out = srv_d.dispatch_studio_or_agent(mut wd, agent.RpcRequest { id: 1u64, method: "rpc.schema" }, 0u64, 0u64)
+		assert(!direct_out.unknown_method && !direct_out.is_write)
+		let direct_res = std.json.decode<agent.RpcSchemaResult>(std.json.decode<agent.RpcResponse>(direct_out.response_json)?.result_json)?
+		let expected_direct = agent_native.studio_rpc_methods(agent_native.RpcHostMode.Direct)
+		expected_direct.sort()
+		let got_direct: Vec<str> = [e.method.clone() for e in direct_res.methods]
+		assert(got_direct == expected_direct)
+		assert(!got_direct.contains("events.next") && !got_direct.contains("studio.plugin_event"))
+		for m in got_direct {
+			let probe = srv_d.dispatch_studio_or_agent(mut wd, agent.RpcRequest { id: 2u64, method: m.clone(), params_json: "{}" }, 0u64, 0u64)
+			assert(!probe.unknown_method)
+			assert(!std.json.decode<agent.RpcResponse>(probe.response_json)?.error.starts_with("unknown_method:"))
+		}
+
+		// 2. WorldPoll mode via poll_once over TCP.
+		let srv_w = agent_native.RpcServer.bind_loopback(0u16, "WorldPollSchema")?
+		defer agent_native.RpcServer.close(move srv_w)
+		let ww = DiagWorld { entities: ecs.Entities.new(), counters: ecs.Dense.new<DiagCounter>() }
+		let tick: u64 = 0u64
+		let cli_w = agent_native.RpcClient.connect_loopback(srv_w.port)?
+		defer agent_native.RpcClient.close(move cli_w)
+
+		let req_w = "${std.json.encode(agent.RpcRequest { id: 1u64, method: "rpc.schema" })}\n${std.json.encode(agent.RpcRequest { id: 2u64, method: "rpc.schema", params_json: "{\"method\":\"events.nxt\"}" })}\n"
+		std.sys.Net.send(cli_w.fd, req_w)?
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv_w.poll_once(mut ww, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
+			if srv_w.requests_served >= 2u64 && pend == 0u64 { break }
+		}
+		let rx_w = std.bytes.Bytes.with_capacity(8192u64)
+		let resp_w1 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli_w.fd, mut rx_w)?)?
+		let resp_w2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli_w.fd, mut rx_w)?)?
+		assert(resp_w1.ok)
+		let world_res = std.json.decode<agent.RpcSchemaResult>(resp_w1.result_json)?
+		let expected_world = agent_native.studio_rpc_methods(agent_native.RpcHostMode.WorldPoll)
+		expected_world.sort()
+		let got_world: Vec<str> = [e.method.clone() for e in world_res.methods]
+		assert(got_world == expected_world)
+		assert(got_world.contains("events.next") && !got_world.contains("studio.plugin_event"))
+		assert(!resp_w2.ok && resp_w2.error == "unknown_method:events.nxt")
+		assert(std.json.decode<agent.HintDetail>(resp_w2.result_json)? == agent.HintDetail { hint: "events.next" })
+
+		// 3. AppPoll mode via poll_with_app over TCP.
+		let srv_a = agent_native.RpcServer.bind_loopback(0u16, "AppPollSchema")?
+		defer agent_native.RpcServer.close(move srv_a)
+		let app = DiagApp { world: DiagWorld { entities: ecs.Entities.new(), counters: ecs.Dense.new<DiagCounter>() }, diag: DiagPlugin {} }
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+		let cli_a = agent_native.RpcClient.connect_loopback(srv_a.port)?
+		defer agent_native.RpcClient.close(move cli_a)
+
+		let req_a = "${std.json.encode(agent.RpcRequest { id: 1u64, method: "rpc.schema" })}\n${std.json.encode(agent.RpcRequest { id: 2u64, method: "rpc.schema", params_json: "{\"method\":\"studio.plugin_evnt\"}" })}\n"
+		std.sys.Net.send(cli_a.fd, req_a)?
+		for _ in 0u32..4096u32 {
+			let (_, pend) = srv_a.poll_with_app(mut lp, mut app, 16000u64)
+			if srv_a.requests_served >= 2u64 && pend == 0u64 { break }
+		}
+		let rx_a = std.bytes.Bytes.with_capacity(8192u64)
+		let resp_a1 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli_a.fd, mut rx_a)?)?
+		let resp_a2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli_a.fd, mut rx_a)?)?
+		assert(resp_a1.ok)
+		let app_res = std.json.decode<agent.RpcSchemaResult>(resp_a1.result_json)?
+		let expected_app = agent_native.studio_rpc_methods(agent_native.RpcHostMode.AppPoll)
+		expected_app.sort()
+		let got_app: Vec<str> = [e.method.clone() for e in app_res.methods]
+		assert(got_app == expected_app)
+		assert(got_app.contains("events.next") && got_app.contains("studio.plugin_event") && !got_app.contains("scene.list"))
+		assert(!resp_a2.ok && resp_a2.error == "unknown_method:studio.plugin_evnt")
+		assert(std.json.decode<agent.HintDetail>(resp_a2.result_json)? == agent.HintDetail { hint: "studio.plugin_event" })
+	}
+}
+
+test "agent_native host RPC parameter schemas agree with decoders for events.next, studio.plugin_event, and studio.* params" {
+	let catalog = agent.RpcSchemaResult { methods: agent_native.studio_rpc_schemas(agent_native.RpcHostMode.AppPoll) }
+
+	// events.next: requires keys, optional since + instance, denies unknown fields.
+	let .Some(ev_s) = find_schema(catalog, "events.next") else { assert(false); return () }
+	assert(ev_s.get("additionalProperties")?.as_bool() == .Some(false))
+	assert(schema_prop_keys(ev_s)? == ["keys", "since", "instance"])
+	assert(schema_required_keys(ev_s) == ["keys"])
+	assert(decode_ok<agent_native.EventsNextParams>("{\"keys\":[\"entities\"]}"))
+	assert(decode_ok<agent_native.EventsNextParams>("{\"keys\":[\"entities\"],\"since\":null,\"instance\":\"abc\"}"))
+	assert(!decode_ok<agent_native.EventsNextParams>("{}"))
+	assert(!decode_ok<agent_native.EventsNextParams>("{\"keys\":[\"entities\"],\"extra\":1}"))
+
+	// studio.viewport_frame: optional since_seq.
+	let .Some(vp_s) = find_schema(catalog, "studio.viewport_frame") else { assert(false); return () }
+	assert(vp_s.get("additionalProperties")?.as_bool() == .Some(false))
+	assert(schema_prop_keys(vp_s)? == ["since_seq"] && schema_required_keys(vp_s).is_empty())
+	assert(decode_ok<agent.ViewportFrameParams>("{}"))
+	assert(decode_ok<agent.ViewportFrameParams>("{\"since_seq\":4}"))
+	assert(!decode_ok<agent.ViewportFrameParams>("{\"since_seq\":\"4\"}"))
+	assert(!decode_ok<agent.ViewportFrameParams>("{\"since_sq\":4}"))
+
+	// studio.plugin_preview: requires image_key, optional since_seq.
+	let .Some(prev_s) = find_schema(catalog, "studio.plugin_preview") else { assert(false); return () }
+	assert(prev_s.get("additionalProperties")?.as_bool() == .Some(false))
+	assert(schema_prop_keys(prev_s)? == ["image_key", "since_seq"])
+	assert(schema_required_keys(prev_s) == ["image_key"])
+	assert(decode_ok<agent.PluginPreviewParams>("{\"image_key\":\"k\"}"))
+	assert(!decode_ok<agent.PluginPreviewParams>("{}"))
+	assert(!decode_ok<agent.PluginPreviewParams>("{\"image_key\":\"k\",\"extra\":1}"))
+
+	// studio.plugin_event: requires plugin_id + StudioEvent enum variants (including EntitySelected with Entity schema).
+	let .Some(pe_s) = find_schema(catalog, "studio.plugin_event") else { assert(false); return () }
+	assert(pe_s.get("additionalProperties")?.as_bool() == .Some(false))
+	assert(schema_required_keys(pe_s) == ["plugin_id", "event"])
+	let ev_enum = pe_s.get("properties")?.get("event")?
+	assert(enum_variant_tags(ev_enum)? == [
+		"Command",
+		"WidgetChanged",
+		"EntitySelected",
+		"HandleDragged",
+		"ViewportClick",
+		"AssetSelected",
+		"PlayStateChanged",
+	])
+	assert(decode_ok<agent.PluginEventEnvelope>("{\"plugin_id\":\"p\",\"event\":{\"Command\":{\"command_id\":\"go\",\"params_json\":\"{}\"}}}") )
+	assert(decode_ok<agent.PluginEventEnvelope>("{\"plugin_id\":\"p\",\"event\":{\"EntitySelected\":{\"entity\":{\"$$index\":1,\"$$gen\":2},\"table_names\":[]}}}") )
+	assert(!decode_ok<agent.PluginEventEnvelope>("{\"plugin_id\":\"p\"}"))
+	assert(!decode_ok<agent.PluginEventEnvelope>("{\"plugin_id\":\"p\",\"event\":{\"Command\":{\"command_id\":\"go\",\"params_json\":\"{}\",\"extra\":1}}}"))
+	assert(!decode_ok<agent.PluginEventEnvelope>("{\"plugin_id\":\"p\",\"event\":{\"EntitySelected\":{\"entity\":{\"index\":1,\"gen\":2},\"table_names\":[]}}}"))
+}

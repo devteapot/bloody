@@ -1,0 +1,216 @@
+namespace agent
+
+@derive(Copy, bloody_core.CanonicalEq, std.Show, std.Json, bind.Pack)
+priv struct SchemaTestComp {
+	pub hp: i32
+}
+
+@derive(ecs.World)
+priv struct SchemaTestWorld {
+	pub entities: ecs.Entities
+	pub comps: ecs.Sparse<SchemaTestComp>
+}
+
+priv fn schema_prop_keys(schema: std.json.Value) -> Vec<str> fails { std.NotFound } {
+	let std.json.Value.Object { keys, .. } = schema.get("properties")? else { return [] }
+	let out: Vec<str> = []
+	for i in 0u64..keys.len() {
+		out.push(keys.get(i).clone())
+	}
+	out
+}
+
+priv fn schema_required_keys(schema: std.json.Value) -> Vec<str> {
+	let req_opt: Option<std.json.Value> = try { .Some(schema.get("required")?) } catch { std.NotFound { .. } => .None }
+	let .Some(std.json.Value.List { items }) = req_opt else { return [] }
+	let out: Vec<str> = []
+	for i in 0u64..items.len() {
+		if items.get(i).as_str() is .Some(s) {
+			out.push(s)
+		}
+	}
+	out
+}
+
+priv fn find_schema(result: agent.RpcSchemaResult, method: str) -> Option<std.json.Value> {
+	for entry in result.methods {
+		if entry.method == method {
+			return .Some(entry.params.clone())
+		}
+	}
+	.None
+}
+
+priv fn decode_ok<T: std.Json>(raw: str) -> bool {
+	try {
+		let _ = std.json.decode<T>(raw)?
+		true
+	} catch {
+		std.json.Bad { .. } => false,
+	}
+}
+
+test "rpc.schema covers every core_rpc_methods entry with no drift and supports filtering and strict params" {
+	let w = SchemaTestWorld { entities: ecs.Entities.new(), comps: ecs.Sparse.new<SchemaTestComp>() }
+
+	let out = agent.dispatch_request(mut w, agent.RpcRequest { id: 1u64, method: "rpc.schema" }, 0u64)
+	assert(!out.is_write && out.control.is_none() && !out.unknown_method)
+	let resp = std.json.decode<agent.RpcResponse>(out.response_json)?
+	assert(resp.ok && resp.id == 1u64)
+	let catalog = std.json.decode<agent.RpcSchemaResult>(resp.result_json)?
+
+	let expected = agent.core_rpc_methods()
+	expected.sort()
+	let got: Vec<str> = [entry.method.clone() for entry in catalog.methods]
+	assert(got == expected)
+	assert(got.contains("rpc.schema"))
+
+	// Every reported method must be recognized by agent.dispatch_request (never unknown_method) and emit a strict object schema.
+	for entry in catalog.methods {
+		assert(entry.params.get("type")?.as_str() == .Some("object"))
+		assert(entry.params.get("additionalProperties")?.as_bool() == .Some(false))
+		let probe = agent.dispatch_request(mut w, agent.RpcRequest { id: 2u64, method: entry.method.clone(), params_json: "{}" }, 0u64)
+		assert(!probe.unknown_method)
+		let probe_resp = std.json.decode<agent.RpcResponse>(probe.response_json)?
+		assert(!probe_resp.error.starts_with("unknown_method:"))
+	}
+
+	// Single-method filter returns exactly that method's schema; explicit null returns the full list.
+	let one_out = agent.dispatch_request(
+		mut w,
+		agent.RpcRequest { id: 3u64, method: "rpc.schema", params_json: "{\"method\":\"sim.step\"}" },
+		0u64,
+	)
+	let one_resp = std.json.decode<agent.RpcResponse>(one_out.response_json)?
+	assert(one_resp.ok)
+	let one_res = std.json.decode<agent.RpcSchemaResult>(one_resp.result_json)?
+	assert(one_res.methods.len() == 1u64 && one_res.methods[0].method == "sim.step")
+	assert(find_schema(catalog, "sim.step") == .Some(one_res.methods[0].params.clone()))
+
+	let null_out = agent.dispatch_request(
+		mut w,
+		agent.RpcRequest { id: 4u64, method: "rpc.schema", params_json: "{\"method\":null}" },
+		0u64,
+	)
+	let null_res = std.json.decode<agent.RpcSchemaResult>(std.json.decode<agent.RpcResponse>(null_out.response_json)?.result_json)?
+	assert(null_res == catalog)
+
+	// Unknown method filter returns unknown_method with typo hint; unknown fields return bad_params with byte offset.
+	let typo_out = agent.dispatch_request(
+		mut w,
+		agent.RpcRequest { id: 5u64, method: "rpc.schema", params_json: "{\"method\":\"world.gt\"}" },
+		0u64,
+	)
+	let typo_resp = std.json.decode<agent.RpcResponse>(typo_out.response_json)?
+	assert(!typo_resp.ok && typo_resp.error == "unknown_method:world.gt")
+	assert(std.json.decode<agent.HintDetail>(typo_resp.result_json)? == agent.HintDetail { hint: "world.get" })
+
+	let bad_out = agent.dispatch_request(
+		mut w,
+		agent.RpcRequest { id: 6u64, method: "rpc.schema", params_json: "{\"methd\":\"sim.step\"}" },
+		0u64,
+	)
+	let bad_resp = std.json.decode<agent.RpcResponse>(bad_out.response_json)?
+	assert(!bad_resp.ok && bad_resp.error == "bad_params")
+	let det = std.json.decode<agent.JsonBadDetails>(bad_resp.result_json)?
+	assert(det.at > 0u64 && !det.expected.is_empty())
+}
+
+test "core rpc.schema properties, required fields, and additionalProperties agree with std.json.decode" {
+	let w = SchemaTestWorld { entities: ecs.Entities.new(), comps: ecs.Sparse.new<SchemaTestComp>() }
+	let resp = std.json.decode<agent.RpcResponse>(agent.dispatch_request(mut w, agent.RpcRequest { method: "rpc.schema" }, 0u64).response_json)?
+	let catalog = std.json.decode<agent.RpcSchemaResult>(resp.result_json)?
+
+	// EmptyParams methods: empty properties, no required keys, reject unknown fields.
+	let .Some(spawn_s) = find_schema(catalog, "world.spawn") else { assert(false); return () }
+	assert(schema_prop_keys(spawn_s)?.is_empty() && schema_required_keys(spawn_s).is_empty())
+	assert(decode_ok<agent.EmptyParams>("{}"))
+	assert(!decode_ok<agent.EmptyParams>("{\"extra\":1}"))
+
+	// world.get: requires table_idx + Entity ($index, $gen).
+	let .Some(get_s) = find_schema(catalog, "world.get") else { assert(false); return () }
+	assert(schema_required_keys(get_s) == ["table_idx", "entity"])
+	assert(get_s.get("properties")?.get("entity")? == bloody_core.Entity.json_schema())
+	assert(decode_ok<agent.GetParams>("{\"table_idx\":0,\"entity\":{\"$$index\":1,\"$$gen\":1}}"))
+	assert(!decode_ok<agent.GetParams>("{\"table_idx\":0}"))
+	assert(!decode_ok<agent.GetParams>("{\"table_idx\":0,\"entity\":{\"$$index\":1}}"))
+	assert(!decode_ok<agent.GetParams>("{\"table_idx\":0,\"entity\":{\"index\":1,\"gen\":1}}"))
+	assert(!decode_ok<agent.GetParams>("{\"table_idx\":0,\"entity\":{\"$$index\":1,\"$$gen\":1},\"extra\":true}"))
+
+	// world.set_by_name: requires table_name, entity, json.
+	let .Some(set_s) = find_schema(catalog, "world.set_by_name") else { assert(false); return () }
+	assert(schema_required_keys(set_s) == ["table_name", "entity", "json"])
+	assert(decode_ok<agent.SetByNameParams>("{\"table_name\":\"comps\",\"entity\":{\"$$index\":0,\"$$gen\":1},\"json\":\"{}\"}"))
+	assert(!decode_ok<agent.SetByNameParams>("{\"table_name\":\"comps\",\"entity\":{\"$$index\":0,\"$$gen\":1}}"))
+	assert(!decode_ok<agent.SetByNameParams>("{\"table_name\":\"comps\",\"entity\":{\"$$index\":0,\"$$gen\":1},\"json\":\"{}\",\"typo\":1}"))
+
+	// world.entities: optional defaulted has + limit, no required fields.
+	let .Some(ents_s) = find_schema(catalog, "world.entities") else { assert(false); return () }
+	assert(schema_prop_keys(ents_s)? == ["has", "limit"] && schema_required_keys(ents_s).is_empty())
+	assert(decode_ok<agent.EntitiesParams>("{}"))
+	assert(decode_ok<agent.EntitiesParams>("{\"has\":[\"comps\"],\"limit\":null}"))
+	assert(!decode_ok<agent.EntitiesParams>("{\"has\":\"comps\"}"))
+	assert(!decode_ok<agent.EntitiesParams>("{\"unknown\":1}"))
+
+	// world.expect / sim.step: Predicate requires table + entity; StepParams has all optional fields.
+	let .Some(pred_s) = find_schema(catalog, "world.expect") else { assert(false); return () }
+	assert(schema_required_keys(pred_s) == ["table", "entity"])
+	assert(schema_prop_keys(pred_s)? == ["table", "entity", "exists", "field", "op", "value"])
+	assert(decode_ok<agent.Predicate>("{\"table\":\"comps\",\"entity\":{\"$$index\":0,\"$$gen\":1}}"))
+	assert(!decode_ok<agent.Predicate>("{\"table\":\"comps\"}"))
+	assert(!decode_ok<agent.Predicate>("{\"table\":\"comps\",\"entity\":{\"$$index\":0,\"$$gen\":1},\"extra\":1}"))
+
+	let .Some(step_s) = find_schema(catalog, "sim.step") else { assert(false); return () }
+	assert(schema_prop_keys(step_s)? == ["ticks", "until"] && schema_required_keys(step_s).is_empty())
+	assert(decode_ok<agent.StepParams>("{}"))
+	assert(decode_ok<agent.StepParams>("{\"ticks\":3,\"until\":null}"))
+	assert(!decode_ok<agent.StepParams>("{\"ticks\":\"3\"}"))
+	assert(!decode_ok<agent.StepParams>("{\"tikcs\":3}"))
+
+	// studio.apply_transform & studio.pick_entity & rpc.schema.
+	let .Some(xf_s) = find_schema(catalog, "studio.apply_transform") else { assert(false); return () }
+	assert(schema_required_keys(xf_s) == ["entity"])
+	assert(decode_ok<agent.ApplyTransformParams>("{\"entity\":{\"$$index\":0,\"$$gen\":1}}"))
+	assert(!decode_ok<agent.ApplyTransformParams>("{}"))
+
+	let .Some(pick_s) = find_schema(catalog, "studio.pick_entity") else { assert(false); return () }
+	assert(schema_required_keys(pick_s).is_empty())
+	assert(decode_ok<agent.PickEntityParams>("{}"))
+	assert(!decode_ok<agent.PickEntityParams>("{\"ox\":\"zero\"}"))
+
+	let .Some(self_s) = find_schema(catalog, "rpc.schema") else { assert(false); return () }
+	assert(schema_prop_keys(self_s)? == ["method"] && schema_required_keys(self_s).is_empty())
+	assert(decode_ok<agent.RpcSchemaParams>("{}"))
+	assert(decode_ok<agent.RpcSchemaParams>("{\"method\":\"world.get\"}"))
+	assert(!decode_ok<agent.RpcSchemaParams>("{\"method\":42}"))
+	assert(!decode_ok<agent.RpcSchemaParams>("{\"extra\":1}"))
+}
+
+test "sim.input schema mirrors input.InputFrame and input.HidKeys wire fields with zero drift" {
+	let schema = agent.SimInputParams.json_schema()
+	assert(schema_required_keys(schema) == ["frame"])
+	assert(schema_prop_keys(schema)? == ["frame", "hold_ticks"])
+	assert(schema.get("additionalProperties")?.as_bool() == .Some(false))
+
+	let frame_schema = schema.get("properties")?.get("frame")?
+	assert(frame_schema.get("type")?.as_str() == .Some("object"))
+	assert(frame_schema.get("additionalProperties")?.as_bool() == .Some(false))
+	assert(schema_required_keys(frame_schema).is_empty())
+
+	let encoded_frame = std.json.Value.parse(std.json.encode(input.InputFrame.empty(0u64)))?
+	let std.json.Value.Object { keys: wire_frame_keys, .. } = encoded_frame else { assert(false); return () }
+	let wire_keys: Vec<str> = [wire_frame_keys.get(i).clone() for i in 0u64..wire_frame_keys.len()]
+	assert(schema_prop_keys(frame_schema)? == wire_keys)
+
+	let hid_schema = frame_schema.get("properties")?.get("hid_keys")?
+	let encoded_hid = std.json.Value.parse(std.json.encode(input.HidKeys.empty()))?
+	let std.json.Value.Object { keys: wire_hid_keys, .. } = encoded_hid else { assert(false); return () }
+	let hid_keys: Vec<str> = [wire_hid_keys.get(i).clone() for i in 0u64..wire_hid_keys.len()]
+	assert(schema_prop_keys(hid_schema)? == hid_keys)
+	assert(hid_schema.get("additionalProperties")?.as_bool() == .Some(false))
+
+	assert(decode_ok<agent.SimInputParams>("{\"frame\":{}}"))
+	assert(!decode_ok<agent.SimInputParams>("{}"))
+	assert(!decode_ok<agent.SimInputParams>("{\"frame\":{\"bogus\":1}}"))
+	assert(!decode_ok<agent.SimInputParams>("{\"frame\":{\"hid_keys\":{\"w4\":1}}}"))
+}
