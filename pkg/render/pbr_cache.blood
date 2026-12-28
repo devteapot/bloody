@@ -1931,7 +1931,7 @@ pub fn render.GpuCache.init() -> render.GpuCache needs { gpu_api.Gpu } fails { g
 		u_post_buf: move u_post_buf,
 		lut_cache: render.LutGpuCache.new(),
 		owned_meshes: render.MeshRegistry.new(),
-		custom_materials: render.MaterialRegistry.new(),
+		custom_materials: material_registry_new(),
 		frame_bgs: Vec.new_linear<gpu_api.BindGroup>(),
 		frame_pipes: Vec.new_linear<gpu_api.Pipeline>(),
 		instance_buf: move instance_buf,
@@ -2053,7 +2053,7 @@ pub fn render.GpuCache.destroy(move cache: render.GpuCache) needs { gpu_api.Gpu 
 	} = cache
 	frame_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
 	frame_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
-	render.MaterialRegistry.destroy(move custom_materials)
+	material_registry_destroy(move custom_materials)
 	render.MeshRegistry.destroy(move owned_meshes)
 	tex_handles.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
 	mesh_ibufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
@@ -3056,26 +3056,18 @@ priv fn compute_csm_cascades_core(
 	let (l_right, l_up, _) = spatial.camera_basis_rh(center.add(sun), center, up)
 	for i in 0..scene.draws.len() {
 		let d = scene.draws[i]
-		if (d.layer_mask & scene.layer_mask) == 0u32 || is_blend_pipe_kind(mat_pipe_kind(d.material)) {
+		if (d.layer_mask & scene.layer_mask) == 0u32 || !d.cast_shadows || is_blend_pipe_kind(mat_pipe_kind(d.material)) {
 			continue
 		}
-		let local_center = spatial.Vec3 {}
-		let base_r = if d.bounding_radius > 0.0f32 && std.f32.is_finite(d.bounding_radius) {
-			d.bounding_radius
-		} else if d.mesh_handle.is_valid() {
-			let hidx = d.mesh_handle.id.to_u64()
-			if hidx < owned_gens.len() && owned_alive[hidx] && owned_gens[hidx] == d.mesh_handle.gen {
-				local_center = owned_centers[hidx]
-				owned_radii[hidx]
-			} else {
-				1.7320508f32
-			}
-		} else if d.mesh_id >= 100u32 && (d.mesh_id - 100u32).to_u64() < scene.custom_meshes.len() {
-			let (_, c, r) = render.compute_mesh_bounds(scene.custom_meshes[(d.mesh_id - 100u32).to_u64()])
-			local_center = c
-			r
-		} else {
-			render.builtin_mesh_bounding_radius(d.mesh_id)
+		let .Some((local_center, base_r)) = resolve_static_draw_local_bounds_unchecked(
+			d,
+			scene.custom_meshes.view_of(),
+			owned_gens,
+			owned_alive,
+			owned_centers,
+			owned_radii,
+		) else {
+			continue
 		}
 		let m = d.resolved_model(scene.camera.origin)
 		let c4 = m.mul_vec4(spatial.Vec4 { x: local_center.x, y: local_center.y, z: local_center.z, w: 1.0f32 })
@@ -3125,7 +3117,7 @@ priv fn compute_csm_cascades_core(
 	}
 	for i in 0..scene.skinned_draws.len() {
 		let d = scene.skinned_draws[i]
-		if (d.layer_mask & scene.layer_mask) == 0u32 || is_blend_pipe_kind(mat_pipe_kind(d.material)) {
+		if (d.layer_mask & scene.layer_mask) == 0u32 || !d.cast_shadows || is_blend_pipe_kind(mat_pipe_kind(d.material)) {
 			continue
 		}
 		let base_r = if d.bounding_radius > 0.0f32 && std.f32.is_finite(d.bounding_radius) {
@@ -3650,6 +3642,7 @@ priv struct PbrBatch {
 	pub owned_mesh: bool = false
 	pub has_custom_material: bool = false
 	pub custom_shader_slot: u64 = 0u64
+	pub custom_mat_has_bindings: bool = false
 	pub custom_mat_slot: u64 = 0u64
 	pub albedo_tex_slot: u64 = 0u64
 	pub albedo_sampler: gpu_api.SamplerMode = .LinearRepeat
@@ -3701,27 +3694,6 @@ priv fn pbr_validate_custom_material(
 		.Opaque => (),
 		.Mask(_) | .Blend => fail gpu_api.Error.BadState,
 	}
-}
-
-/// Checks static mesh non-emptiness and returns its local `(center, radius)` without cloning any mesh.
-priv fn pbr_static_mesh_bounds(custom_meshes: Vec<assets.MeshData>, mesh_id: u32, explicit_radius: f32) -> Option<(spatial.Vec3, f32)> {
-	let has_explicit = explicit_radius > 0.0f32 && std.f32.is_finite(explicit_radius)
-	if mesh_id >= 100u32 {
-		let idx = (mesh_id - 100u32).to_u64()
-		if idx < custom_meshes.len() {
-			let cm = custom_meshes[idx]
-			if cm.vertices.is_empty() || cm.indices.is_empty() {
-				return .None
-			}
-			if has_explicit {
-				return .Some((spatial.Vec3 {}, explicit_radius))
-			}
-			let (_, center, rad) = render.compute_mesh_bounds(cm)
-			return .Some((center, rad))
-		}
-		return .Some((spatial.Vec3 {}, if has_explicit { explicit_radius } else { render.builtin_mesh_bounding_radius(render.MESH_CUBE) }))
-	}
-	.Some((spatial.Vec3 {}, if has_explicit { explicit_radius } else { render.builtin_mesh_bounding_radius(mesh_id) }))
 }
 
 priv fn pbr_insert_item(
@@ -3842,27 +3814,22 @@ priv fn pbr_batches_core(
 			ri += 1u64
 			if (scene.layer_mask & d.layer_mask) == 0u32 { continue }
 			pbr_validate_custom_material(d.material, false, mat_gens, mat_alive, check_handles)?
-			let has_explicit_r = d.bounding_radius > 0.0f32 && std.f32.is_finite(d.bounding_radius)
-			if d.mesh_handle.is_valid() {
-				if check_handles {
-					let hidx = d.mesh_handle.id.to_u64()
-					if hidx >= owned_gens.len() || !owned_alive[hidx] || owned_gens[hidx] != d.mesh_handle.gen {
-						fail gpu_api.Error.InvalidHandle
-					}
-					if has_explicit_r {
-						radius = d.bounding_radius
-					} else {
-						center = owned_centers[hidx]
-						radius = owned_radii[hidx]
-					}
-				} else {
-					radius = if has_explicit_r { d.bounding_radius } else { 1.7320508f32 }
+			if d.mesh_handle.is_valid() && check_handles {
+				let hidx = d.mesh_handle.id.to_u64()
+				if hidx >= owned_gens.len() || !owned_alive[hidx] || owned_gens[hidx] != d.mesh_handle.gen {
+					fail gpu_api.Error.InvalidHandle
 				}
-			} else {
-				let .Some((c, rad)) = pbr_static_mesh_bounds(scene.custom_meshes, d.mesh_id, d.bounding_radius) else { continue }
-				center = c
-				radius = rad
 			}
+			let .Some((c, rad)) = resolve_static_draw_local_bounds_unchecked(
+				d,
+				scene.custom_meshes.view_of(),
+				owned_gens,
+				owned_alive,
+				owned_centers,
+				owned_radii,
+			) else { continue }
+			center = c
+			radius = rad
 			let resolved = d.resolved_model(origin)
 			PbrItem {
 				mesh_id: d.mesh_id, mesh_handle: d.mesh_handle, model: resolved, material: d.material,
@@ -4362,12 +4329,13 @@ priv fn pbr_execute_3pass_cached(
 	for bi in 0..batches.len() {
 		let key = batches[bi].key
 		if key.custom_material.is_valid() {
-			let .Some((s_slot, m_slot)) = cache.custom_materials.resolve_draw_slots(key.custom_material) else {
+			let .Some((s_slot, has_bg, bg_slot)) = material_registry_resolve_draw_slots(cache.custom_materials, key.custom_material) else {
 				fail gpu_api.Error.InvalidHandle
 			}
 			batches[bi].has_custom_material = true
 			batches[bi].custom_shader_slot = s_slot
-			batches[bi].custom_mat_slot = m_slot
+			batches[bi].custom_mat_has_bindings = has_bg
+			batches[bi].custom_mat_slot = bg_slot
 		}
 		if key.mesh_handle.is_valid() {
 			let .Some(oslot) = cache.owned_meshes.resolve_slot(key.mesh_handle) else {
@@ -4609,17 +4577,15 @@ priv fn pbr_execute_3pass_cached(
 		let key = batches[bi].key
 		if key.shadow_only { continue }
 		if batches[bi].has_custom_material {
-			let sslot = batches[bi].custom_shader_slot
-			if key.pipe_kind == 1u32 {
-				gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.custom_materials.pipes_double_sided[sslot])
-			} else if key.mirrored {
-				gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.custom_materials.pipes_mirrored[sslot])
-			} else {
-				gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.custom_materials.pipes_normal[sslot])
-			}
-			if cache.custom_materials.shader_uses_group1[sslot] {
-				gpu_api.Gpu.set_render_bind_group(mut pass_pbr, 1u32, cache.custom_materials.bind_groups[batches[bi].custom_mat_slot])
-			}
+			material_registry_bind_pass(
+				mut pass_pbr,
+				cache.custom_materials,
+				batches[bi].custom_shader_slot,
+				key.pipe_kind,
+				key.mirrored,
+				batches[bi].custom_mat_has_bindings,
+				batches[bi].custom_mat_slot,
+			)
 			pbr_draw_batch(mut pass_pbr, cache, batches[bi], cache.frame_bgs[pbr_bg_base + bi])
 			continue
 		}

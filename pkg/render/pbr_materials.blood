@@ -16,7 +16,7 @@ pub fn render.MaterialShaderHandle.is_valid(h: render.MaterialShaderHandle) -> b
 }
 
 /// Generational handle to a custom opaque PBR material instance created via
-/// `render.GpuCache.create_material`.
+/// `render.GpuCache.create_material` or `render.GpuCache.create_material_unbound`.
 @derive(Copy, bloody_core.CanonicalEq, std.Hash, std.Show, std.Json)
 pub struct render.MaterialHandle {
 	pub id: u32 = 0u32
@@ -30,30 +30,31 @@ pub fn render.MaterialHandle.is_valid(h: render.MaterialHandle) -> bool {
 	h.gen != 0u32
 }
 
-/// Dense store of custom PBR material shaders, their opaque render pipelines, and bound material instances.
+/// Encapsulated store of custom PBR material shaders, their opaque render pipelines, and material instances.
 pub linear struct render.MaterialRegistry {
-	pub shader_gens: Vec<u32>
-	pub shader_alive: Vec<bool>
-	pub shader_ref_counts: Vec<u32>
-	pub shader_slot: Vec<u64>
-	pub shader_free_ids: Vec<u32>
-	pub shaders: Vec<gpu_api.Shader>
-	pub pipes_normal: Vec<gpu_api.Pipeline>
-	pub pipes_mirrored: Vec<gpu_api.Pipeline>
-	pub pipes_double_sided: Vec<gpu_api.Pipeline>
-	pub shader_uses_group1: Vec<bool>
-	pub shader_owners: Vec<u32>
+	priv shader_gens: Vec<u32>
+	priv shader_alive: Vec<bool>
+	priv shader_ref_counts: Vec<u32>
+	priv shader_slot: Vec<u64>
+	priv shader_free_ids: Vec<u32>
+	priv shaders: Vec<gpu_api.Shader>
+	priv pipes_normal: Vec<gpu_api.Pipeline>
+	priv pipes_mirrored: Vec<gpu_api.Pipeline>
+	priv pipes_double_sided: Vec<gpu_api.Pipeline>
+	priv shader_owners: Vec<u32>
 
-	pub mat_gens: Vec<u32>
-	pub mat_alive: Vec<bool>
-	pub mat_shader_ids: Vec<u32>
-	pub mat_slot: Vec<u64>
-	pub mat_free_ids: Vec<u32>
-	pub bind_groups: Vec<gpu_api.BindGroup>
-	pub mat_owners: Vec<u32>
+	priv mat_gens: Vec<u32>
+	priv mat_alive: Vec<bool>
+	priv mat_shader_ids: Vec<u32>
+	priv mat_has_bindings: Vec<bool>
+	priv mat_bg_slot: Vec<u64>
+	priv mat_free_ids: Vec<u32>
+	priv mat_live_count: u64
+	priv bind_groups: Vec<gpu_api.BindGroup>
+	priv bg_owners: Vec<u32>
 }
 
-pub fn render.MaterialRegistry.new() -> render.MaterialRegistry {
+priv fn material_registry_new() -> render.MaterialRegistry {
 	render.MaterialRegistry {
 		shader_gens: [],
 		shader_alive: [],
@@ -64,19 +65,20 @@ pub fn render.MaterialRegistry.new() -> render.MaterialRegistry {
 		pipes_normal: Vec.new_linear<gpu_api.Pipeline>(),
 		pipes_mirrored: Vec.new_linear<gpu_api.Pipeline>(),
 		pipes_double_sided: Vec.new_linear<gpu_api.Pipeline>(),
-		shader_uses_group1: [],
 		shader_owners: [],
 		mat_gens: [],
 		mat_alive: [],
 		mat_shader_ids: [],
-		mat_slot: [],
+		mat_has_bindings: [],
+		mat_bg_slot: [],
 		mat_free_ids: [],
+		mat_live_count: 0u64,
 		bind_groups: Vec.new_linear<gpu_api.BindGroup>(),
-		mat_owners: [],
+		bg_owners: [],
 	}
 }
 
-pub fn render.MaterialRegistry.destroy(move reg: render.MaterialRegistry) needs { gpu_api.Gpu } {
+priv fn material_registry_destroy(move reg: render.MaterialRegistry) needs { gpu_api.Gpu } {
 	let render.MaterialRegistry {
 		bind_groups,
 		pipes_double_sided,
@@ -97,10 +99,18 @@ pub fn render.MaterialRegistry.live_shader_count(reg: render.MaterialRegistry) -
 }
 
 pub fn render.MaterialRegistry.live_material_count(reg: render.MaterialRegistry) -> u64 {
-	reg.bind_groups.len_linear()
+	reg.mat_live_count
 }
 
-pub fn render.MaterialRegistry.resolve_shader_slot(reg: render.MaterialRegistry, handle: render.MaterialShaderHandle) -> Option<u64> {
+pub fn render.GpuCache.custom_material_shader_count(cache: render.GpuCache) -> u64 {
+	cache.custom_materials.live_shader_count()
+}
+
+pub fn render.GpuCache.custom_material_count(cache: render.GpuCache) -> u64 {
+	cache.custom_materials.live_material_count()
+}
+
+priv fn material_registry_resolve_shader_slot(reg: render.MaterialRegistry, handle: render.MaterialShaderHandle) -> Option<u64> {
 	if !handle.is_valid() {
 		return .None
 	}
@@ -111,8 +121,8 @@ pub fn render.MaterialRegistry.resolve_shader_slot(reg: render.MaterialRegistry,
 	.Some(reg.shader_slot[idx])
 }
 
-/// Resolves a live `MaterialHandle` to dense `(shader_slot, material_bind_group_slot)` indices.
-pub fn render.MaterialRegistry.resolve_draw_slots(reg: render.MaterialRegistry, handle: render.MaterialHandle) -> Option<(u64, u64)> {
+/// Resolves a live `MaterialHandle` to `(shader_slot, has_group1_bindings, bind_group_slot)`.
+priv fn material_registry_resolve_draw_slots(reg: render.MaterialRegistry, handle: render.MaterialHandle) -> Option<(u64, bool, u64)> {
 	if !handle.is_valid() {
 		return .None
 	}
@@ -124,7 +134,28 @@ pub fn render.MaterialRegistry.resolve_draw_slots(reg: render.MaterialRegistry, 
 	if sid >= reg.shader_gens.len() || !reg.shader_alive[sid] {
 		return .None
 	}
-	.Some((reg.shader_slot[sid], reg.mat_slot[idx]))
+	.Some((reg.shader_slot[sid], reg.mat_has_bindings[idx], reg.mat_bg_slot[idx]))
+}
+
+priv fn material_registry_bind_pass(
+	mut pass: gpu_api.RenderPass,
+	reg: render.MaterialRegistry,
+	shader_slot: u64,
+	pipe_kind: u32,
+	mirrored: bool,
+	has_bindings: bool,
+	bg_slot: u64,
+) needs { gpu_api.Gpu } {
+	if pipe_kind == 1u32 {
+		gpu_api.Gpu.set_render_pipeline(mut pass, reg.pipes_double_sided[shader_slot])
+	} else if mirrored {
+		gpu_api.Gpu.set_render_pipeline(mut pass, reg.pipes_mirrored[shader_slot])
+	} else {
+		gpu_api.Gpu.set_render_pipeline(mut pass, reg.pipes_normal[shader_slot])
+	}
+	if has_bindings {
+		gpu_api.Gpu.set_render_bind_group(mut pass, 1u32, reg.bind_groups[bg_slot])
+	}
 }
 
 @overflow(wrap)
@@ -153,81 +184,127 @@ priv fn bytes_find_subslice(haystack: [u8], needle: [u8]) -> Option<u64> {
 	.None
 }
 
-priv fn is_ascii_ws(b: u8) -> bool {
-	b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+priv fn wgsl_is_ascii_ws(b: u8) -> bool {
+	b == 32u8 || b == 9u8 || b == 10u8 || b == 11u8 || b == 12u8 || b == 13u8
 }
 
-/// Reports whether `wgsl` contains a `@group(1)` attribute outside WGSL line and block comments.
-priv fn wgsl_references_group1(wgsl: str) -> bool {
+priv fn wgsl_is_ident_cont(b: u8) -> bool {
+	(b >= 48u8 && b <= 57u8)
+		|| (b >= 65u8 && b <= 90u8)
+		|| (b >= 97u8 && b <= 122u8)
+		|| b == 95u8
+}
+
+/// Advances `pos` past ASCII whitespace, WGSL `//` line comments, and nested `/* ... */` block comments.
+priv fn wgsl_skip_trivia(b: [u8], pos: u64) -> u64 {
+	let n = b.len()
+	let i = pos
+	while i < n {
+		if wgsl_is_ascii_ws(b[i]) {
+			i += 1u64
+		} else if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 47u8 {
+			i += 2u64
+			while i < n && b[i] != 10u8 && b[i] != 13u8 {
+				i += 1u64
+			}
+		} else if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 42u8 {
+			let depth: u32 = 1u32
+			i += 2u64
+			while i < n && depth > 0u32 {
+				if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 42u8 {
+					depth += 1u32
+					i += 2u64
+				} else if i + 1u64 < n && b[i] == 42u8 && b[i + 1u64] == 47u8 {
+					depth -= 1u32
+					i += 2u64
+				} else {
+					i += 1u64
+				}
+			}
+		} else {
+			break
+		}
+	}
+	i
+}
+
+/// Checks whether a WGSL integer literal token starting at `pos` equals `1` (decimal `1` or hex `0x1`,
+/// with optional `u` or `i` suffix) and returns the byte index right after the literal.
+priv fn wgsl_match_literal_one(b: [u8], pos: u64) -> Option<u64> {
+	let n = b.len()
+	if pos >= n {
+		return .None
+	}
+	let p = pos
+	if b[p] == 49u8 {
+		p += 1u64
+	} else if b[p] == 48u8 && p + 2u64 < n && (b[p + 1u64] == 120u8 || b[p + 1u64] == 88u8) {
+		p += 2u64
+		while p < n && b[p] == 48u8 {
+			p += 1u64
+		}
+		if p >= n || b[p] != 49u8 {
+			return .None
+		}
+		p += 1u64
+	} else {
+		return .None
+	}
+	if p < n && (b[p] == 117u8 || b[p] == 105u8) {
+		p += 1u64
+	}
+	if p < n && wgsl_is_ident_cont(b[p]) {
+		return .None
+	}
+	.Some(p)
+}
+
+/// Rejects any `@group(...)` attribute outside comments whose index is not literal `1`.
+priv fn validate_custom_material_wgsl_groups(wgsl: str) fails { gpu_api.Error } {
 	let b = std.bytes.of_str(wgsl)
 	let n = b.len()
 	let i: u64 = 0u64
-	let block_depth: u32 = 0u32
 	while i < n {
-		if block_depth > 0u32 {
-			if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 42u8 {
-				block_depth += 1u32
-				i += 2u64
-			} else if i + 1u64 < n && b[i] == 42u8 && b[i + 1u64] == 47u8 {
-				block_depth -= 1u32
-				i += 2u64
-			} else {
-				i += 1u64
-			}
-			continue
+		i = wgsl_skip_trivia(b.view_of(), i)
+		if i >= n {
+			break
 		}
-		if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 47u8 {
-			i += 2u64
-			while i < n && b[i] != 10u8 {
-				i += 1u64
-			}
-			continue
-		}
-		if i + 1u64 < n && b[i] == 47u8 && b[i + 1u64] == 42u8 {
-			block_depth = 1u32
-			i += 2u64
-			continue
-		}
-		// Match `@group(1)` with optional ASCII whitespace around the parentheses and index.
 		if b[i] == 64u8 {
-			let j = i + 1u64
-			while j < n && is_ascii_ws(b[j]) { j += 1u64 }
+			let j = wgsl_skip_trivia(b.view_of(), i + 1u64)
 			if j + 5u64 <= n
 				&& b[j] == 103u8 && b[j + 1u64] == 114u8 && b[j + 2u64] == 111u8
 				&& b[j + 3u64] == 117u8 && b[j + 4u64] == 112u8
+				&& (j + 5u64 == n || !wgsl_is_ident_cont(b[j + 5u64]))
 			{
-				let k = j + 5u64
-				while k < n && is_ascii_ws(b[k]) { k += 1u64 }
-				if k < n && b[k] == 40u8 {
-					k += 1u64
-					while k < n && is_ascii_ws(b[k]) { k += 1u64 }
-					if k < n && b[k] == 49u8 {
-						k += 1u64
-						// Allow optional `u` or `i` integer suffix in WGSL.
-						if k < n && (b[k] == 117u8 || b[k] == 105u8) {
-							k += 1u64
-						}
-						while k < n && is_ascii_ws(b[k]) { k += 1u64 }
-						if k < n && b[k] == 41u8 {
-							return true
-						}
-					}
+				let k = wgsl_skip_trivia(b.view_of(), j + 5u64)
+				if k >= n || b[k] != 40u8 {
+					fail gpu_api.Error.BadState
 				}
+				let arg = wgsl_skip_trivia(b.view_of(), k + 1u64)
+				let .Some(after_num) = wgsl_match_literal_one(b.view_of(), arg) else {
+					fail gpu_api.Error.BadState
+				}
+				let close = wgsl_skip_trivia(b.view_of(), after_num)
+				if close < n && b[close] == 44u8 {
+					close = wgsl_skip_trivia(b.view_of(), close + 1u64)
+				}
+				if close >= n || b[close] != 41u8 {
+					fail gpu_api.Error.BadState
+				}
+				i = close + 1u64
+				continue
 			}
 		}
 		i += 1u64
 	}
-	false
 }
 
 /// Composes the full PBR WGSL module with `wgsl` spliced into the custom material hook slot.
-///
-/// `wgsl` must define `fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut` and place any
-/// game bindings in `@group(1)`. All 21 engine PBR bindings in `@group(0)` remain unchanged.
-pub fn render.compose_custom_material_wgsl(wgsl: str) -> str fails { gpu_api.Error } {
+priv fn compose_custom_material_wgsl(wgsl: str) -> str fails { gpu_api.Error } {
 	if wgsl.is_empty() {
 		fail gpu_api.Error.BadState
 	}
+	validate_custom_material_wgsl_groups(wgsl)?
 	let base = std.bytes.of_str(render.SHADER_PBR_WGSL)
 	let begin_marker = std.bytes.of_str("// __BLOODY_CUSTOM_MATERIAL_BEGIN__")
 	let end_marker = std.bytes.of_str("// __BLOODY_CUSTOM_MATERIAL_END__")
@@ -261,6 +338,11 @@ pub fn render.compose_custom_material_wgsl(wgsl: str) -> str fails { gpu_api.Err
 /// for front-face, mirrored-scale, and double-sided draws once for sharing across `MaterialHandle`
 /// instances.
 ///
+/// Trust model: `wgsl` is trusted application shader source spliced directly into the engine PBR
+/// WGSL module. Do not pass untrusted user-supplied strings. Any `@group(N)` attribute where `N`
+/// is not literal `1` is rejected with `gpu_api.Error.BadState` because `@group(0)` is reserved
+/// for engine PBR bindings and groups `>= 2` are not bound by the renderer.
+///
 /// The WGSL snippet must define `fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut`
 /// and place all custom bindings in `@group(1)`.
 ///
@@ -268,16 +350,18 @@ pub fn render.compose_custom_material_wgsl(wgsl: str) -> str fails { gpu_api.Err
 /// - `@group(0)` uses 9 sampled textures, 3 samplers, 5 storage buffers, and 1 uniform buffer in
 ///   the fragment stage. Under WebGPU default limits, `@group(1)` has 7 sampled textures, 13
 ///   samplers, 3 storage buffers, and 11 uniform buffers remaining.
-/// - Every `@group(1)` resource bound in `create_material` must be statically referenced by
-///   `material()` because native and Wasm backends derive bind-group layouts automatically.
+/// - Shaders that declare `@group(1)` bindings must be instantiated with `create_material`, and
+///   every bound resource must be statically referenced by `material()` because native and Wasm
+///   backends derive bind-group layouts automatically.
+/// - Shaders that declare zero `@group(1)` bindings must be instantiated with
+///   `create_material_unbound`.
 /// - On Wasm, `compile_shader` queues compilation asynchronously on the browser GPU device, so run
 ///   custom material shaders through native CI tests to catch WGSL errors synchronously.
 pub fn render.GpuCache.create_material_shader(
 	mut cache: render.GpuCache,
 	wgsl: str,
 ) -> render.MaterialShaderHandle needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let full_wgsl = render.compose_custom_material_wgsl(wgsl)?
-	let uses_group1 = wgsl_references_group1(wgsl)
+	let full_wgsl = compose_custom_material_wgsl(wgsl)?
 
 	let shader = gpu_api.Gpu.compile_shader(.Wgsl, full_wgsl)?
 	errdefer gpu_api.Gpu.destroy_shader(move shader)
@@ -295,7 +379,6 @@ pub fn render.GpuCache.create_material_shader(
 	cache.custom_materials.pipes_normal.push_linear(move pipe_normal)
 	cache.custom_materials.pipes_mirrored.push_linear(move pipe_mirrored)
 	cache.custom_materials.pipes_double_sided.push_linear(move pipe_double_sided)
-	cache.custom_materials.shader_uses_group1.push(uses_group1)
 
 	let id: u32 = match cache.custom_materials.shader_free_ids.try_pop() {
 		.Some(reused_id) => {
@@ -320,6 +403,8 @@ pub fn render.GpuCache.create_material_shader(
 
 /// Creates a custom opaque PBR material instance bound to `shader` with `@group(1)` `bindings`.
 ///
+/// The renderer always binds `bindings` at `@group(1)` when drawing this material. Use
+/// `create_material_unbound` for custom shaders that declare zero `@group(1)` bindings.
 /// Multiple `MaterialHandle` instances share the pipelines compiled by `shader` without
 /// recompiling. Destroy each material via `destroy_material` before destroying any textures or
 /// buffers referenced by `bindings`, and before calling `destroy_material_shader` on `shader`.
@@ -328,14 +413,14 @@ pub fn render.GpuCache.create_material(
 	shader: render.MaterialShaderHandle,
 	move bindings: gpu_api.BindGroup,
 ) -> render.MaterialHandle needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	if cache.custom_materials.resolve_shader_slot(shader).is_none() {
+	if material_registry_resolve_shader_slot(cache.custom_materials, shader).is_none() {
 		gpu_api.Gpu.destroy_bind_group(move bindings)
 		fail gpu_api.Error.InvalidHandle
 	}
 	let sid = shader.id.to_u64()
 	cache.custom_materials.shader_ref_counts[sid] = cache.custom_materials.shader_ref_counts[sid] + 1u32
 
-	let mslot = cache.custom_materials.bind_groups.len_linear()
+	let bslot = cache.custom_materials.bind_groups.len_linear()
 	cache.custom_materials.bind_groups.push_linear(move bindings)
 
 	let id: u32 = match cache.custom_materials.mat_free_ids.try_pop() {
@@ -343,7 +428,8 @@ pub fn render.GpuCache.create_material(
 			let idx = reused_id.to_u64()
 			cache.custom_materials.mat_alive[idx] = true
 			cache.custom_materials.mat_shader_ids[idx] = shader.id
-			cache.custom_materials.mat_slot[idx] = mslot
+			cache.custom_materials.mat_has_bindings[idx] = true
+			cache.custom_materials.mat_bg_slot[idx] = bslot
 			reused_id
 		}
 		.None => {
@@ -351,15 +437,52 @@ pub fn render.GpuCache.create_material(
 			cache.custom_materials.mat_gens.push(1u32)
 			cache.custom_materials.mat_alive.push(true)
 			cache.custom_materials.mat_shader_ids.push(shader.id)
-			cache.custom_materials.mat_slot.push(mslot)
+			cache.custom_materials.mat_has_bindings.push(true)
+			cache.custom_materials.mat_bg_slot.push(bslot)
 			new_id
 		}
 	}
-	cache.custom_materials.mat_owners.push(id)
+	cache.custom_materials.bg_owners.push(id)
+	cache.custom_materials.mat_live_count += 1u64
 	render.MaterialHandle { id: id, gen: cache.custom_materials.mat_gens[id.to_u64()] }
 }
 
-/// Destroys a custom material instance and its `@group(1)` bind group, bumping its slot generation.
+/// Creates a custom opaque PBR material instance for a `shader` that declares zero `@group(1)`
+/// bindings. The renderer skips `set_render_bind_group(1, ...)` for draws using this material.
+pub fn render.GpuCache.create_material_unbound(
+	mut cache: render.GpuCache,
+	shader: render.MaterialShaderHandle,
+) -> render.MaterialHandle fails { gpu_api.Error } {
+	if material_registry_resolve_shader_slot(cache.custom_materials, shader).is_none() {
+		fail gpu_api.Error.InvalidHandle
+	}
+	let sid = shader.id.to_u64()
+	cache.custom_materials.shader_ref_counts[sid] = cache.custom_materials.shader_ref_counts[sid] + 1u32
+
+	let id: u32 = match cache.custom_materials.mat_free_ids.try_pop() {
+		.Some(reused_id) => {
+			let idx = reused_id.to_u64()
+			cache.custom_materials.mat_alive[idx] = true
+			cache.custom_materials.mat_shader_ids[idx] = shader.id
+			cache.custom_materials.mat_has_bindings[idx] = false
+			cache.custom_materials.mat_bg_slot[idx] = 0u64
+			reused_id
+		}
+		.None => {
+			let new_id = cache.custom_materials.mat_gens.len().to_u32()
+			cache.custom_materials.mat_gens.push(1u32)
+			cache.custom_materials.mat_alive.push(true)
+			cache.custom_materials.mat_shader_ids.push(shader.id)
+			cache.custom_materials.mat_has_bindings.push(false)
+			cache.custom_materials.mat_bg_slot.push(0u64)
+			new_id
+		}
+	}
+	cache.custom_materials.mat_live_count += 1u64
+	render.MaterialHandle { id: id, gen: cache.custom_materials.mat_gens[id.to_u64()] }
+}
+
+/// Destroys a custom material instance and any owned `@group(1)` bind group, bumping its slot generation.
 /// Call this before destroying textures or buffers referenced by the material's bind group.
 pub fn render.GpuCache.destroy_material(
 	mut cache: render.GpuCache,
@@ -375,17 +498,19 @@ pub fn render.GpuCache.destroy_material(
 	{
 		return false
 	}
-	let mslot = cache.custom_materials.mat_slot[idx]
-	let last = cache.custom_materials.bind_groups.len_linear() - 1u64
-	if mslot != last {
-		cache.custom_materials.bind_groups.swap(mslot, last)
-		let moved_owner = cache.custom_materials.mat_owners[last]
-		cache.custom_materials.mat_owners[mslot] = moved_owner
-		cache.custom_materials.mat_slot[moved_owner.to_u64()] = mslot
-	}
-	let _ = cache.custom_materials.mat_owners.try_pop()
-	if cache.custom_materials.bind_groups.try_pop() is .Some(old_bg) {
-		gpu_api.Gpu.destroy_bind_group(move old_bg)
+	if cache.custom_materials.mat_has_bindings[idx] {
+		let bslot = cache.custom_materials.mat_bg_slot[idx]
+		let last = cache.custom_materials.bind_groups.len_linear() - 1u64
+		if bslot != last {
+			cache.custom_materials.bind_groups.swap(bslot, last)
+			let moved_owner = cache.custom_materials.bg_owners[last]
+			cache.custom_materials.bg_owners[bslot] = moved_owner
+			cache.custom_materials.mat_bg_slot[moved_owner.to_u64()] = bslot
+		}
+		let _ = cache.custom_materials.bg_owners.try_pop()
+		if cache.custom_materials.bind_groups.try_pop() is .Some(old_bg) {
+			gpu_api.Gpu.destroy_bind_group(move old_bg)
+		}
 	}
 
 	let sid = cache.custom_materials.mat_shader_ids[idx].to_u64()
@@ -394,8 +519,10 @@ pub fn render.GpuCache.destroy_material(
 	}
 
 	cache.custom_materials.mat_alive[idx] = false
+	cache.custom_materials.mat_has_bindings[idx] = false
 	cache.custom_materials.mat_gens[idx] = material_next_gen(cache.custom_materials.mat_gens[idx])
 	cache.custom_materials.mat_free_ids.push(h.id)
+	cache.custom_materials.mat_live_count -= 1u64
 	true
 }
 
@@ -425,12 +552,10 @@ pub fn render.GpuCache.destroy_material_shader(
 		cache.custom_materials.pipes_normal.swap(sslot, last)
 		cache.custom_materials.pipes_mirrored.swap(sslot, last)
 		cache.custom_materials.pipes_double_sided.swap(sslot, last)
-		cache.custom_materials.shader_uses_group1[sslot] = cache.custom_materials.shader_uses_group1[last]
 		let moved_owner = cache.custom_materials.shader_owners[last]
 		cache.custom_materials.shader_owners[sslot] = moved_owner
 		cache.custom_materials.shader_slot[moved_owner.to_u64()] = sslot
 	}
-	let _ = cache.custom_materials.shader_uses_group1.try_pop()
 	let _ = cache.custom_materials.shader_owners.try_pop()
 	if cache.custom_materials.pipes_double_sided.try_pop() is .Some(p) {
 		gpu_api.Gpu.destroy_render_pipeline(move p)
@@ -449,133 +574,4 @@ pub fn render.GpuCache.destroy_material_shader(
 	cache.custom_materials.shader_gens[idx] = material_next_gen(cache.custom_materials.shader_gens[idx])
 	cache.custom_materials.shader_free_ids.push(h.id)
 	true
-}
-
-priv fn studio_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
-	let t = std.f32.clamp((x - edge0) / (edge1 - edge0), 0.0f32, 1.0f32)
-	t * t * (3.0f32 - 2.0f32 * t)
-}
-
-priv fn studio_softbox_panel(
-	dir: spatial.Vec3,
-	center: spatial.Vec3,
-	half_w: f32,
-	half_h: f32,
-	softness: f32,
-) -> f32 {
-	let c = center.normalize()
-	let d_front = dir.dot(c)
-	if d_front <= 0.0f32 {
-		return 0.0f32
-	}
-	let up_ref = if std.f32.abs(c.y) > 0.92f32 {
-		spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
-	} else {
-		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
-	}
-	let right = up_ref.cross(c).normalize()
-	let up = c.cross(right).normalize()
-	let u = std.f32.abs(dir.dot(right))
-	let v = std.f32.abs(dir.dot(up))
-	let mx = 1.0f32 - studio_smoothstep(half_w, half_w + softness, u)
-	let my = 1.0f32 - studio_smoothstep(half_h, half_h + softness, v)
-	let front = studio_smoothstep(0.05f32, 0.25f32, d_front)
-	mx * my * front
-}
-
-priv fn eval_studio_softbox_hdr(dir: spatial.Vec3, floor_radiance: render.Color) -> spatial.Vec3 {
-	let d = dir.normalize()
-	let base_r: f32 = 0.0f32
-	let base_g: f32 = 0.0f32
-	let base_b: f32 = 0.0f32
-	let hor_r = 0.11f32 * 0.96f32
-	let hor_g = 0.11f32 * 0.98f32
-	let hor_b = 0.11f32 * 1.02f32
-	if d.y >= 0.0f32 {
-		let t = studio_smoothstep(0.0f32, 0.72f32, d.y)
-		let lum = 0.11f32 + t * 0.06f32
-		base_r = lum * 0.96f32
-		base_g = lum * 0.98f32
-		base_b = lum * 1.02f32
-	} else {
-		let t = studio_smoothstep(0.0f32, 0.25f32, -d.y)
-		base_r = hor_r + (floor_radiance.r - hor_r) * t
-		base_g = hor_g + (floor_radiance.g - hor_g) * t
-		base_b = hor_b + (floor_radiance.b - hor_b) * t
-	}
-
-	let key_m = studio_softbox_panel(d, spatial.Vec3.new(0.62f32, 0.52f32, 0.58f32), 0.26f32, 0.20f32, 0.14f32)
-	let fill_m = studio_softbox_panel(d, spatial.Vec3.new(-0.74f32, 0.34f32, 0.58f32), 0.32f32, 0.24f32, 0.18f32)
-	let rim_m = studio_softbox_panel(d, spatial.Vec3.new(-0.18f32, 0.44f32, -0.88f32), 0.42f32, 0.08f32, 0.08f32)
-	let top_m = studio_softbox_panel(d, spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.38f32, 0.38f32, 0.22f32)
-
-	let r = base_r + key_m * 0.92f32 + fill_m * 0.42f32 + rim_m * 0.84f32 + top_m * 0.48f32
-	let g = base_g + key_m * 0.85f32 + fill_m * 0.54f32 + rim_m * 0.88f32 + top_m * 0.50f32
-	let b = base_b + key_m * 0.74f32 + fill_m * 0.66f32 + rim_m * 0.94f32 + top_m * 0.53f32
-	spatial.Vec3.new(
-		std.f32.max(r, 0.0f32),
-		std.f32.max(g, 0.0f32),
-		std.f32.max(b, 0.0f32),
-	)
-}
-
-priv fn build_studio_softbox_hdr_buffer(w: u32, h: u32, floor_radiance: render.Color) -> Vec<f32> {
-	let pi = 3.14159265359f32
-	let two_pi = 6.28318530718f32
-	let hdr: Vec<f32> = Vec.with_capacity<f32>(w.to_u64() * h.to_u64() * 4u64)
-	for py in 0u32..h {
-		let v = (py.to_f32() + 0.5f32) / h.to_f32()
-		let theta = v * pi
-		let sin_t = std.f32.sin(theta)
-		let cos_t = std.f32.cos(theta)
-		for px in 0u32..w {
-			let u = (px.to_f32() + 0.5f32) / w.to_f32()
-			let phi = u * two_pi
-			let dir = spatial.Vec3.new(
-				sin_t * std.f32.cos(phi),
-				cos_t,
-				sin_t * std.f32.sin(phi),
-			)
-			let c = eval_studio_softbox_hdr(dir, floor_radiance)
-			hdr.push(c.x)
-			hdr.push(c.y)
-			hdr.push(c.z)
-			hdr.push(1.0f32)
-		}
-	}
-	hdr
-}
-
-pub fn render.build_studio_softbox_env_texture(floor_radiance: render.Color) -> assets.TextureData {
-	let w: u32 = 256u32
-	let h: u32 = 128u32
-	let hdr = build_studio_softbox_hdr_buffer(w, h, floor_radiance)
-	let inv_gamma = 1.0f32 / 2.2f32
-	let rgba: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
-	let px_count = w.to_u64() * h.to_u64()
-	for i in 0..px_count {
-		let base = i * 4u64
-		let sr = std.f32.pow(std.f32.clamp(hdr[base], 0.0f32, 1.0f32), inv_gamma)
-		let sg = std.f32.pow(std.f32.clamp(hdr[base + 1u64], 0.0f32, 1.0f32), inv_gamma)
-		let sb = std.f32.pow(std.f32.clamp(hdr[base + 2u64], 0.0f32, 1.0f32), inv_gamma)
-		rgba.push(std.f32.round(sr * 255.0f32).to_u8())
-		rgba.push(std.f32.round(sg * 255.0f32).to_u8())
-		rgba.push(std.f32.round(sb * 255.0f32).to_u8())
-		rgba.push(255u8)
-	}
-	assets.TextureData { width: w, height: h, rgba: rgba }
-}
-
-pub fn render.build_studio_softbox_probe(floor_radiance: render.Color) -> render.ReflectionProbe {
-	let w: u32 = 256u32
-	let h: u32 = 128u32
-	let hdr = build_studio_softbox_hdr_buffer(w, h, floor_radiance)
-	let sh = render.project_equirect_or_hdr(hdr.view_of(), w, h)
-	render.ReflectionProbe {
-		position: spatial.WorldPos.new(0.0, 0.0, 0.0),
-		radius: 1000.0f32,
-		sh: sh,
-		env_intensity: 1.25f32,
-		prefilter_tex_id: render.TEX_STUDIO_SOFTBOX_ENV,
-	}
 }
