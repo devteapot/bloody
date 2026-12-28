@@ -483,6 +483,8 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             isSwapchain: rec.usesSwapchain,
           });
           activePass = rec;
+          let currentPipeline = null;
+          const currentBindGroups = new Map();
           return {
             setPipeline(pipe) {
               assert.ok(!rec.ended, "setPipeline after pass.end()");
@@ -499,11 +501,13 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
                   }
                 }
               }
+              currentPipeline = pipe;
               rec.pipelines.push(pipe);
             },
             setBindGroup(index, bg) {
               assert.ok(!rec.ended, "setBindGroup after pass.end()");
               assert.equal(bg?.__kind, "bindGroup");
+              currentBindGroups.set(index, bg);
               rec.bindGroups.push({ index, bg });
             },
             setVertexBuffer(slot, buf, offset = 0, size) {
@@ -531,13 +535,28 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             draw(vertexCount, instanceCount, firstVertex, firstInstance) {
               assert.ok(!rec.ended, "draw after pass.end()");
               assert.ok(rec.pipelines.length > 0, "draw without active render pipeline");
-              rec.draws.push({ vertexCount, instanceCount, firstVertex, firstInstance });
+              rec.draws.push({
+                vertexCount,
+                instanceCount,
+                firstVertex,
+                firstInstance,
+                pipeline: currentPipeline,
+                bindGroups: new Map(currentBindGroups),
+              });
             },
             drawIndexed(indexCount, instanceCount, firstIndex, baseVertex, firstInstance) {
               assert.ok(!rec.ended, "drawIndexed after pass.end()");
               assert.ok(rec.pipelines.length > 0, "drawIndexed without active render pipeline");
               assert.ok(rec.indexBuffers.length > 0, "drawIndexed without bound index buffer");
-              rec.indexedDraws.push({ indexCount, instanceCount, firstIndex, baseVertex, firstInstance });
+              rec.indexedDraws.push({
+                indexCount,
+                instanceCount,
+                firstIndex,
+                baseVertex,
+                firstInstance,
+                pipeline: currentPipeline,
+                bindGroups: new Map(currentBindGroups),
+              });
             },
             drawIndirect(buf, offset) {
               assert.ok(!rec.ended, "drawIndirect after pass.end()");
@@ -1510,10 +1529,78 @@ const pbrHdrPassIdx = pbrLog.renderPasses.findIndex(
   (p) => !p.depthOnly && p.desc.colorAttachments[0]?.view?.format === "rgba16float" && p.desc.depthStencilAttachment,
 );
 assert.ok(pbrHdrPassIdx > 0, "PBR HDR main pass must execute after shadow/depth passes");
+const pbrHdrPass = pbrLog.renderPasses[pbrHdrPassIdx];
 assert.ok(
-  pbrLog.renderPasses[pbrHdrPassIdx].indexedDraws.length >= 2,
-  `PBR HDR main pass must draw both cube and alpha-masked sprite, got ${pbrLog.renderPasses[pbrHdrPassIdx].indexedDraws.length} indexed draws`,
+  pbrHdrPass.indexedDraws.length >= 4,
+  `PBR HDR main pass must draw cube, alpha-masked sprite, and two custom-material cubes, got ${pbrHdrPass.indexedDraws.length} indexed draws`,
 );
+
+// Verify M2 custom lit PBR materials share one shader pipeline across two distinct @group(1) uniform buffers.
+const customMatShaders = pbrLog.shaders.filter((s) => s.code.includes("u_custom_tint"));
+assert.equal(customMatShaders.length, 1, `expected exactly 1 custom material shader module, got ${customMatShaders.length}`);
+const customMatShader = customMatShaders[0];
+const customMatPipelines = pbrLog.renderPipelines.filter((p) => p.desc.fragment?.module === customMatShader);
+assert.equal(
+  customMatPipelines.length,
+  3,
+  `expected 3 compiled pipelines (normal, mirrored, double-sided) for 1 custom shader, got ${customMatPipelines.length}`,
+);
+
+const customDraws = pbrHdrPass.indexedDraws.filter((d) => d.pipeline?.desc?.fragment?.module === customMatShader);
+assert.equal(customDraws.length, 2, `expected 2 custom-material indexed draws in PBR HDR pass, got ${customDraws.length}`);
+assert.equal(
+  customDraws[0].pipeline.id,
+  customDraws[1].pipeline.id,
+  "both custom-material draws must share the same compiled render pipeline",
+);
+assert.ok(
+  customDraws[0].pipeline.autoLayouts?.get(1)?.has(0),
+  "custom material pipeline auto layout must include @group(1) @binding(0)",
+);
+
+const group1Binds = pbrHdrPass.bindGroups.filter((b) => b.index === 1);
+assert.equal(group1Binds.length, 2, `expected 2 @group(1) bind group binds in PBR HDR pass, got ${group1Binds.length}`);
+const customBg1 = customDraws[0].bindGroups.get(1);
+const customBg2 = customDraws[1].bindGroups.get(1);
+assert.ok(customBg1 && customBg2, "both custom-material draws must bind @group(1)");
+assert.equal(group1Binds[0].bg.id, customBg1.id, "first @group(1) setBindGroup must match first custom draw");
+assert.equal(group1Binds[1].bg.id, customBg2.id, "second @group(1) setBindGroup must match second custom draw");
+assert.notEqual(customBg1.id, customBg2.id, "the two custom-material draws must bind distinct @group(1) bind groups");
+assert.equal(customBg1.layout.ownerId, customDraws[0].pipeline.id, "custom @group(1) bind group 1 must match shared pipeline layout");
+assert.equal(customBg1.layout.index, 1, "custom bind group 1 must target group index 1");
+assert.equal(customBg2.layout.ownerId, customDraws[1].pipeline.id, "custom @group(1) bind group 2 must match shared pipeline layout");
+assert.equal(customBg2.layout.index, 1, "custom bind group 2 must target group index 1");
+
+const customEntry1 = customBg1.entries.find((e) => e.binding === 0);
+const customEntry2 = customBg2.entries.find((e) => e.binding === 0);
+assert.equal(customEntry1?.resource?.buffer?.__kind, "buffer", "custom @group(1) binding 0 draw 1 must bind a buffer");
+assert.equal(customEntry2?.resource?.buffer?.__kind, "buffer", "custom @group(1) binding 0 draw 2 must bind a buffer");
+const customBuf1 = customEntry1.resource.buffer;
+const customBuf2 = customEntry2.resource.buffer;
+assert.notEqual(customBuf1.id, customBuf2.id, "the two @group(1) bind groups must reference distinct uniform buffers");
+assert.ok((customBuf1.usage & 0x0040) !== 0, "custom material buffer 1 must have UNIFORM usage");
+assert.ok((customBuf2.usage & 0x0040) !== 0, "custom material buffer 2 must have UNIFORM usage");
+assert.ok(customBuf1.destroyed && customBuf2.destroyed, "both custom material uniform buffers must be destroyed on teardown");
+
+const readTintVec4 = (entry) => {
+  const b = entry.resource.buffer.bytes;
+  const dv = new DataView(b.buffer, b.byteOffset + (entry.resource.offset ?? 0), 16);
+  return [dv.getFloat32(0, true), dv.getFloat32(4, true), dv.getFloat32(8, true), dv.getFloat32(12, true)];
+};
+const tintA = readTintVec4(customEntry1);
+const tintB = readTintVec4(customEntry2);
+assert.notDeepEqual(tintA, tintB, "the two custom uniform buffers must contain distinct written data");
+const expectedTints = [
+  [0.75, 0.25, 0.125, 1.0],
+  [0.125, 0.5, 0.875, 1.0],
+];
+for (const want of expectedTints) {
+  assert.ok(
+    (tintA[0] === want[0] && tintA[1] === want[1] && tintA[2] === want[2] && tintA[3] === want[3])
+      || (tintB[0] === want[0] && tintB[1] === want[1] && tintB[2] === want[2] && tintB[3] === want[3]),
+    `expected custom uniform buffer data ${JSON.stringify(want)}, got ${JSON.stringify([tintA, tintB])}`,
+  );
+}
 
 const pbrSwapchainPasses = pbrLog.renderPasses
   .map((pass, idx) => ({ pass, idx }))
@@ -1541,6 +1628,12 @@ assert.ok(hudSwapPass.pass.draws.length >= 1, "2D HUD overlay pass must issue at
 assert.ok(pbrLog.submits >= 2, `expected at least 2 submits (PBR + 2D HUD overlay), got ${pbrLog.submits}`);
 assert.equal(pbrLog.destroyedBuffers, pbrLog.buffers.length, "PBR + HUD caches must destroy all buffers cleanly");
 assert.equal(pbrLog.destroyedTextures, pbrLog.textures.length, "PBR + HUD caches must destroy all textures cleanly");
+assert.equal(pbrHudExec.resources.buffers.size, 0, "teardown must leave zero leaked buffer handles");
+assert.equal(pbrHudExec.resources.textures.size, 0, "teardown must leave zero leaked texture handles");
+assert.equal(pbrHudExec.resources.shaders.size, 0, "teardown must leave zero leaked shader handles");
+assert.equal(pbrHudExec.resources.renderPipelines.size, 0, "teardown must leave zero leaked render pipeline handles");
+assert.equal(pbrHudExec.resources.computePipelines.size, 0, "teardown must leave zero leaked compute pipeline handles");
+assert.equal(pbrHudExec.resources.bindGroupSpecs.size, 0, "teardown must leave zero leaked bind group handles");
 pbrHudExec.destroy();
 
 // Verify swapchain format adaptation when browser canvas format is rgba8unorm instead of bgra8unorm
@@ -1553,6 +1646,11 @@ assert.equal(rgbaSwapPasses[0].desc.colorAttachments[0].loadOp, "clear");
 assert.equal(rgbaSwapPasses[0].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
 assert.equal(rgbaSwapPasses[1].desc.colorAttachments[0].loadOp, "load");
 assert.equal(rgbaSwapPasses[1].pipelines[0].desc.fragment.targets[0].format, "rgba8unorm");
+assert.equal(pbrHudRgbaExec.resources.buffers.size, 0, "rgba8unorm replay must leave zero leaked buffers");
+assert.equal(pbrHudRgbaExec.resources.textures.size, 0, "rgba8unorm replay must leave zero leaked textures");
+assert.equal(pbrHudRgbaExec.resources.shaders.size, 0, "rgba8unorm replay must leave zero leaked shaders");
+assert.equal(pbrHudRgbaExec.resources.renderPipelines.size, 0, "rgba8unorm replay must leave zero leaked render pipelines");
+assert.equal(pbrHudRgbaExec.resources.bindGroupSpecs.size, 0, "rgba8unorm replay must leave zero leaked bind groups");
 pbrHudRgbaExec.destroy();
 
 // 13. Round 1 fuzz consensus regressions: S4-1, S4-2, S4-3, S4-7, S4-8
@@ -1741,6 +1839,7 @@ console.log(JSON.stringify({
   pbrHudBindGroups: pbrLog.bindGroups.length,
   pbrHudSubmits: pbrLog.submits,
   pbrHudFinalLoadOp: hudSwapPass.pass.desc.colorAttachments[0].loadOp,
+  pbrCustomMaterialDraws: customDraws.length,
   blendModesVerified: BLEND_CODES.length,
   opcodesVerified: verifiedOpcodeCount,
 }, null, 2));
