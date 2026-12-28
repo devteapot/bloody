@@ -1,0 +1,404 @@
+namespace environment_demo
+
+/// Integer chunk coordinate in 64-bit world space.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct environment_demo.ChunkCoord {
+	pub cx: i64 = 0i64
+	pub cy: i64 = 0i64
+	pub cz: i64 = 0i64
+}
+
+pub fn environment_demo.ChunkCoord.new(cx: i64, cy: i64, cz: i64) -> environment_demo.ChunkCoord {
+	environment_demo.ChunkCoord { cx: cx, cy: cy, cz: cz }
+}
+
+/// Floor integer division for positive divisors.
+pub fn environment_demo.floor_div_i64(a: i64, b: i64) -> i64 {
+	let q = a / b
+	let r = a % b
+	if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
+		q - 1i64
+	} else {
+		q
+	}
+}
+
+/// Euclidean remainder in `[0, b - 1]` for positive divisors.
+pub fn environment_demo.euclid_mod_i64(a: i64, b: i64) -> i64 {
+	let r = a % b
+	if r < 0i64 { r + b } else { r }
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+	if v < 0i64 { -v } else { v }
+}
+
+/// Deterministic chunk key packed into a non-zero `bloody_core.Entity` for `ColliderQuery3D` hits.
+@overflow(wrap)
+pub fn environment_demo.chunk_coord_entity(coord: environment_demo.ChunkCoord) -> bloody_core.Entity {
+	let h: u64 = 14695981039346656037u64
+	let prime: u64 = 1099511628211u64
+	h = (h ^ coord.cx.to_u64()) * prime
+	h = (h ^ coord.cy.to_u64()) * prime
+	h = (h ^ coord.cz.to_u64()) * prime
+	let idx = (h & 0xFFFF_FFFFu64).to_u32()
+	let gen_raw = ((h >> 32u64) & 0xFFFF_FFFFu64).to_u32()
+	let gen = if gen_raw == 0u32 { 1u32 } else { gen_raw }
+	bloody_core.Entity { index: idx, gen: gen }
+}
+
+/// Bounded streaming window around a 64-bit `spatial.WorldPos` camera anchor.
+@derive(Copy, std.Eq, std.Show)
+pub struct environment_demo.ChunkWindowConfig {
+	pub chunk_size_x: f64 = 16.0
+	pub chunk_size_y: f64 = 16.0
+	pub chunk_size_z: f64 = 16.0
+	pub load_radius_xz: i64 = 1i64
+	pub evict_radius_xz: i64 = 2i64
+	pub min_cy: i64 = 0i64
+	pub max_cy: i64 = 0i64
+}
+
+pub fn environment_demo.ChunkWindowConfig.anchor_coord(
+	cfg: environment_demo.ChunkWindowConfig,
+	pos: spatial.WorldPos,
+) -> environment_demo.ChunkCoord {
+	let cx = std.f64.floor(pos.x / cfg.chunk_size_x).to_i64()
+	let cy = if cfg.min_cy == cfg.max_cy {
+		cfg.min_cy
+	} else {
+		let raw_y = std.f64.floor(pos.y / cfg.chunk_size_y).to_i64()
+		if raw_y < cfg.min_cy {
+			cfg.min_cy
+		} else if raw_y > cfg.max_cy {
+			cfg.max_cy
+		} else {
+			raw_y
+		}
+	}
+	let cz = std.f64.floor(pos.z / cfg.chunk_size_z).to_i64()
+	environment_demo.ChunkCoord { cx: cx, cy: cy, cz: cz }
+}
+
+pub fn environment_demo.ChunkWindowConfig.chunk_origin(
+	cfg: environment_demo.ChunkWindowConfig,
+	coord: environment_demo.ChunkCoord,
+) -> spatial.WorldPos {
+	spatial.WorldPos.new(
+		coord.cx.to_f64() * cfg.chunk_size_x,
+		coord.cy.to_f64() * cfg.chunk_size_y,
+		coord.cz.to_f64() * cfg.chunk_size_z,
+	)
+}
+
+/// Simulation state for one resident chunk slot.
+@derive(Copy, std.Eq, std.Show)
+pub struct environment_demo.ChunkSlotState {
+	pub coord: environment_demo.ChunkCoord
+	pub revision: u64 = 1u64
+	pub dirty: bool = true
+	pub has_geometry: bool = false
+}
+
+/// Newly loaded and evicted chunk coordinates from one anchor update.
+pub struct environment_demo.ChunkWindowDelta {
+	pub loaded: Vec<environment_demo.ChunkCoord> = []
+	pub evicted: Vec<environment_demo.ChunkCoord> = []
+}
+
+/// Pure simulation chunk residency table with hysteresis eviction and revision tracking.
+/// Reused by both heightfield and voxel scenes without coupling to any generator type.
+pub struct environment_demo.ChunkResidency {
+	pub config: environment_demo.ChunkWindowConfig
+	pub anchor: environment_demo.ChunkCoord = environment_demo.ChunkCoord {}
+	pub has_anchor: bool = false
+	pub slots: Map<environment_demo.ChunkCoord, environment_demo.ChunkSlotState>
+	pub order: Vec<environment_demo.ChunkCoord>
+}
+
+pub fn environment_demo.ChunkResidency.new(config: environment_demo.ChunkWindowConfig) -> environment_demo.ChunkResidency {
+	let evict_r = if config.evict_radius_xz < config.load_radius_xz {
+		config.load_radius_xz
+	} else {
+		config.evict_radius_xz
+	}
+	let fixed = environment_demo.ChunkWindowConfig {
+		chunk_size_x: config.chunk_size_x,
+		chunk_size_y: config.chunk_size_y,
+		chunk_size_z: config.chunk_size_z,
+		load_radius_xz: config.load_radius_xz,
+		evict_radius_xz: evict_r,
+		min_cy: config.min_cy,
+		max_cy: config.max_cy,
+	}
+	environment_demo.ChunkResidency {
+		config: fixed,
+		anchor: environment_demo.ChunkCoord {},
+		has_anchor: false,
+		slots: Map.new<environment_demo.ChunkCoord, environment_demo.ChunkSlotState>(),
+		order: [],
+	}
+}
+
+pub fn environment_demo.ChunkResidency.len(res: environment_demo.ChunkResidency) -> u64 {
+	res.order.len()
+}
+
+pub fn environment_demo.ChunkResidency.contains(
+	res: environment_demo.ChunkResidency,
+	coord: environment_demo.ChunkCoord,
+) -> bool {
+	res.slots.lookup(coord).is_some()
+}
+
+pub fn environment_demo.ChunkResidency.revision_of(
+	res: environment_demo.ChunkResidency,
+	coord: environment_demo.ChunkCoord,
+) -> u64 {
+	match res.slots.lookup(coord) {
+		.Some(st) => st.revision,
+		.None => 0u64,
+	}
+}
+
+pub fn environment_demo.ChunkResidency.is_dirty(
+	res: environment_demo.ChunkResidency,
+	coord: environment_demo.ChunkCoord,
+) -> bool {
+	match res.slots.lookup(coord) {
+		.Some(st) => st.dirty,
+		.None => false,
+	}
+}
+
+/// Updates the bounded chunk window around `anchor_pos`, loading chunks inside `load_radius_xz`
+/// and evicting chunks outside `evict_radius_xz`.
+pub fn environment_demo.ChunkResidency.update_anchor(
+	mut res: environment_demo.ChunkResidency,
+	anchor_pos: spatial.WorldPos,
+) -> environment_demo.ChunkWindowDelta {
+	let next_anchor = res.config.anchor_coord(anchor_pos)
+	res.anchor = next_anchor
+	res.has_anchor = true
+
+	let delta = environment_demo.ChunkWindowDelta {}
+	let keep: Vec<environment_demo.ChunkCoord> = Vec.with_capacity<environment_demo.ChunkCoord>(res.order.len())
+	let evict_r = res.config.evict_radius_xz
+	for i in 0u64..res.order.len() {
+		let c = res.order[i]
+		let outside_x = abs_i64(c.cx - next_anchor.cx) > evict_r
+		let outside_z = abs_i64(c.cz - next_anchor.cz) > evict_r
+		let outside_y = c.cy < res.config.min_cy || c.cy > res.config.max_cy
+		if outside_x || outside_z || outside_y {
+			let _ = res.slots.remove(c)
+			delta.evicted.push(c)
+		} else {
+			keep.push(c)
+		}
+	}
+	res.order = move keep
+
+	let load_r = res.config.load_radius_xz
+	for cy in res.config.min_cy..=res.config.max_cy {
+		for dz in -load_r..=load_r {
+			for dx in -load_r..=load_r {
+				let c = environment_demo.ChunkCoord {
+					cx: next_anchor.cx + dx,
+					cy: cy,
+					cz: next_anchor.cz + dz,
+				}
+				if res.slots.lookup(c).is_none() {
+					res.slots.insert(c, environment_demo.ChunkSlotState {
+						coord: c,
+						revision: 1u64,
+						dirty: true,
+						has_geometry: false,
+					})
+					res.order.push(c)
+					delta.loaded.push(c)
+				}
+			}
+		}
+	}
+	delta
+}
+
+/// Marks a resident chunk dirty and increments its revision.
+pub fn environment_demo.ChunkResidency.mark_dirty(
+	mut res: environment_demo.ChunkResidency,
+	coord: environment_demo.ChunkCoord,
+) -> bool {
+	if res.slots.lookup(coord) is .Some(st) {
+		res.slots.insert(coord, environment_demo.ChunkSlotState {
+			coord: st.coord,
+			revision: st.revision + 1u64,
+			dirty: true,
+			has_geometry: st.has_geometry,
+		})
+		true
+	} else {
+		false
+	}
+}
+
+/// Clears the dirty flag on a resident chunk after its mesh has been built or synced.
+pub fn environment_demo.ChunkResidency.mark_clean(
+	mut res: environment_demo.ChunkResidency,
+	coord: environment_demo.ChunkCoord,
+	has_geometry: bool,
+) {
+	if res.slots.lookup(coord) is .Some(st) {
+		res.slots.insert(coord, environment_demo.ChunkSlotState {
+			coord: st.coord,
+			revision: st.revision,
+			dirty: false,
+			has_geometry: has_geometry,
+		})
+	}
+}
+
+/// Returns resident chunk coordinates currently marked dirty in deterministic order.
+pub fn environment_demo.ChunkResidency.dirty_coords(
+	res: environment_demo.ChunkResidency,
+) -> Vec<environment_demo.ChunkCoord> {
+	let out: Vec<environment_demo.ChunkCoord> = []
+	for i in 0u64..res.order.len() {
+		let c = res.order[i]
+		if res.slots.lookup(c) is .Some(st) {
+			if st.dirty {
+				out.push(c)
+			}
+		}
+	}
+	out
+}
+
+/// GPU-side entry tracking a persistent `render.MeshHandle` and its last uploaded chunk revision.
+@derive(Copy, std.Eq, std.Show)
+pub struct environment_demo.ChunkGpuEntry {
+	pub mesh: render.MeshHandle = render.MESH_HANDLE_INVALID
+	pub uploaded_revision: u64 = 0u64
+}
+
+/// Main-loop owned GPU mesh residency map separated from simulation chunk state.
+/// Uploads new chunks, reuses `render.MeshHandle` slots via `update_mesh`, and evicts removed or empty chunks.
+pub struct environment_demo.ChunkGpuResidency {
+	pub entries: Map<environment_demo.ChunkCoord, environment_demo.ChunkGpuEntry>
+	pub order: Vec<environment_demo.ChunkCoord>
+}
+
+pub fn environment_demo.ChunkGpuResidency.new() -> environment_demo.ChunkGpuResidency {
+	environment_demo.ChunkGpuResidency {
+		entries: Map.new<environment_demo.ChunkCoord, environment_demo.ChunkGpuEntry>(),
+		order: [],
+	}
+}
+
+pub fn environment_demo.ChunkGpuResidency.len(gpu: environment_demo.ChunkGpuResidency) -> u64 {
+	gpu.order.len()
+}
+
+pub fn environment_demo.ChunkGpuResidency.mesh_handle(
+	gpu: environment_demo.ChunkGpuResidency,
+	coord: environment_demo.ChunkCoord,
+) -> Option<render.MeshHandle> {
+	match gpu.entries.lookup(coord) {
+		.Some(entry) => if entry.mesh.is_valid() { .Some(entry.mesh) } else { .None },
+		.None => .None,
+	}
+}
+
+priv fn remove_coord_from_order(mut order: Vec<environment_demo.ChunkCoord>, coord: environment_demo.ChunkCoord) {
+	let n = order.len()
+	for i in 0u64..n {
+		if order[i] == coord {
+			let last = n - 1u64
+			if i != last {
+				order[i] = order[last]
+			}
+			let _ = order.try_pop()
+			return ()
+		}
+	}
+}
+
+/// Uploads, updates in place, or evicts the GPU mesh for `coord`.
+/// Returns `true` when `coord` holds a live GPU mesh after the sync.
+pub fn environment_demo.ChunkGpuResidency.sync_chunk_mesh(
+	mut gpu: environment_demo.ChunkGpuResidency,
+	mut cache: render.GpuCache,
+	coord: environment_demo.ChunkCoord,
+	revision: u64,
+	mesh_opt: Option<assets.MeshData>,
+) -> bool needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let has_mesh = match mesh_opt {
+		.Some(m) => !m.vertices.is_empty() && !m.indices.is_empty(),
+		.None => false,
+	}
+	if !has_mesh {
+		let _ = gpu.evict_chunk(mut cache, coord)
+		return false
+	}
+	let .Some(mesh) = mesh_opt else { return false }
+	if gpu.entries.lookup(coord) is .Some(existing) {
+		if existing.mesh.is_valid() && cache.update_mesh(existing.mesh, mesh)? {
+			gpu.entries.insert(coord, environment_demo.ChunkGpuEntry {
+				mesh: existing.mesh,
+				uploaded_revision: revision,
+			})
+			return true
+		}
+	}
+	let handle = cache.upload_mesh(mesh)?
+	let is_new = gpu.entries.lookup(coord).is_none()
+	gpu.entries.insert(coord, environment_demo.ChunkGpuEntry {
+		mesh: handle,
+		uploaded_revision: revision,
+	})
+	if is_new {
+		gpu.order.push(coord)
+	}
+	true
+}
+
+/// Evicts the GPU mesh owned by `coord` if present.
+pub fn environment_demo.ChunkGpuResidency.evict_chunk(
+	mut gpu: environment_demo.ChunkGpuResidency,
+	mut cache: render.GpuCache,
+	coord: environment_demo.ChunkCoord,
+) -> bool needs { gpu_api.Gpu } {
+	if gpu.entries.remove(coord) is .Some(entry) {
+		remove_coord_from_order(mut gpu.order, coord)
+		if entry.mesh.is_valid() {
+			cache.evict_mesh(entry.mesh)
+		} else {
+			false
+		}
+	} else {
+		false
+	}
+}
+
+/// Evicts GPU meshes for every coordinate in `coords`.
+pub fn environment_demo.ChunkGpuResidency.evict_many(
+	mut gpu: environment_demo.ChunkGpuResidency,
+	mut cache: render.GpuCache,
+	coords: [environment_demo.ChunkCoord],
+) -> u64 needs { gpu_api.Gpu } {
+	let count: u64 = 0u64
+	for i in 0u64..coords.len() {
+		if gpu.evict_chunk(mut cache, coords[i]) {
+			count += 1u64
+		}
+	}
+	count
+}
+
+/// Evicts all resident GPU chunk meshes.
+pub fn environment_demo.ChunkGpuResidency.evict_all(
+	mut gpu: environment_demo.ChunkGpuResidency,
+	mut cache: render.GpuCache,
+) needs { gpu_api.Gpu } {
+	let coords = gpu.order.clone()
+	let _ = gpu.evict_many(mut cache, coords.view_of())
+}

@@ -1,0 +1,893 @@
+namespace environment_demo
+
+/// Global integer grid sample coordinate for heightfield evaluation and edits.
+@derive(Copy, std.Eq, std.Hash, std.Show)
+pub struct environment_demo.SampleCoord2D {
+	pub gx: i64 = 0i64
+	pub gz: i64 = 0i64
+}
+
+/// Configuration for the heightfield terrain generator and streaming window.
+@derive(Copy, std.Eq, std.Show)
+pub struct environment_demo.HeightfieldConfig {
+	pub cells_per_side: u32 = 16u32
+	pub cell_size: f64 = 1.0
+	pub base_height: f64 = 0.0
+	pub amplitude: f64 = 3.2
+	pub seed: u32 = 0x5EED_7E22u32
+	pub load_radius_xz: i64 = 1i64
+	pub evict_radius_xz: i64 = 2i64
+	pub friction: f32 = 0.65f32
+	pub restitution: f32 = 0.0f32
+}
+
+pub fn environment_demo.HeightfieldConfig.window_config(
+	cfg: environment_demo.HeightfieldConfig,
+) -> environment_demo.ChunkWindowConfig {
+	let side = cfg.cells_per_side.to_f64() * cfg.cell_size
+	environment_demo.ChunkWindowConfig {
+		chunk_size_x: side,
+		chunk_size_y: side,
+		chunk_size_z: side,
+		load_radius_xz: cfg.load_radius_xz,
+		evict_radius_xz: cfg.evict_radius_xz,
+		min_cy: 0i64,
+		max_cy: 0i64,
+	}
+}
+
+/// Procedural splat and triplanar custom PBR material snippet shared across heightfield chunks.
+/// Each chunk supplies its own `@group(1)` uniform phase offset and RGBA8 splat weight texture.
+pub const environment_demo.HEIGHTFIELD_SPLAT_TRIPLANAR_WGSL: str = r#"
+struct TerrainChunkUniform {
+	chunk_phase_scale: vec4<f32>,
+	grass_tint_rock_rough: vec4<f32>,
+	rock_tint_snow_h: vec4<f32>,
+}
+
+@group(1) @binding(0) var<uniform> u_chunk: TerrainChunkUniform;
+@group(1) @binding(1) var splat_tex: texture_2d<f32>;
+@group(1) @binding(2) var splat_samp: sampler;
+@group(1) @binding(3) var detail_tex: texture_2d<f32>;
+@group(1) @binding(4) var detail_samp: sampler;
+
+fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
+	let n = normalize(in.normal);
+	let tri_p = (in.local_pos + u_chunk.chunk_phase_scale.xyz) * u_chunk.chunk_phase_scale.w;
+	let raw_w = pow(abs(n), vec3<f32>(4.0));
+	let tri_w = raw_w / max(raw_w.x + raw_w.y + raw_w.z, 1e-4);
+
+	let d_x = textureSample(detail_tex, detail_samp, tri_p.zy).rgb;
+	let d_y = textureSample(detail_tex, detail_samp, tri_p.xz).rgb;
+	let d_z = textureSample(detail_tex, detail_samp, tri_p.xy).rgb;
+	let detail = d_x * tri_w.x + d_y * tri_w.y + d_z * tri_w.z;
+
+	let splat_raw = textureSample(splat_tex, splat_samp, in.uv);
+	let splat_sum = max(splat_raw.r + splat_raw.g + splat_raw.b + splat_raw.a, 1e-4);
+	let splat = splat_raw / splat_sum;
+
+	let grass_col = u_chunk.grass_tint_rock_rough.rgb * (0.75 + 0.5 * detail);
+	let rock_col = u_chunk.rock_tint_snow_h.rgb * (0.65 + 0.7 * detail);
+	let dirt_col = vec3<f32>(0.42, 0.31, 0.21) * (0.75 + 0.5 * detail);
+	let snow_col = vec3<f32>(0.88, 0.91, 0.96) * (0.9 + 0.2 * detail);
+	let height_snow = smoothstep(u_chunk.rock_tint_snow_h.w - 0.5, u_chunk.rock_tint_snow_h.w + 0.75, in.local_pos.y);
+
+	let blended = grass_col * splat.r + rock_col * splat.g + dirt_col * splat.b + snow_col * splat.a;
+	var out = base;
+	out.albedo = mix(blended, snow_col, height_snow * 0.35);
+	out.normal = n;
+	out.metallic = 0.0;
+	out.roughness = clamp(mix(0.82, u_chunk.grass_tint_rock_rough.w, splat.g), 0.15, 0.98);
+	return out;
+}
+"#
+
+priv const TRIPLANAR_REPEAT_PERIOD: f64 = 64.0
+priv const TRIPLANAR_UV_SCALE: f32 = 0.25f32
+
+priv fn wrap_i64_to_i32(v: i64) -> i32 {
+	(v & 0xFFFF_FFFFi64).to_i32()
+}
+
+priv fn quintic_fade(t: f64) -> f64 {
+	t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+priv fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+	a + (b - a) * t
+}
+
+/// Evaluates one octave of smooth 2D lattice noise from global integer coordinates using `noise.Noise`.
+/// Uses `i64` lattice division and `f64` interpolation so 64-bit world origins keep full precision.
+priv fn noise_octave_i64(n: noise.Noise, gx: i64, gz: i64, stride: i64, octave: i32) -> f64 {
+	let ix0 = environment_demo.floor_div_i64(gx, stride)
+	let iz0 = environment_demo.floor_div_i64(gz, stride)
+	let fx = environment_demo.euclid_mod_i64(gx, stride).to_f64() / stride.to_f64()
+	let fz = environment_demo.euclid_mod_i64(gz, stride).to_f64() / stride.to_f64()
+	let u = quintic_fade(fx)
+	let v = quintic_fade(fz)
+
+	let x0 = wrap_i64_to_i32(ix0)
+	let x1 = wrap_i64_to_i32(ix0 + 1i64)
+	let z0 = wrap_i64_to_i32(iz0)
+	let z1 = wrap_i64_to_i32(iz0 + 1i64)
+
+	let s00 = n.signed(x0, z0, octave, 0i32).to_f64()
+	let s10 = n.signed(x1, z0, octave, 0i32).to_f64()
+	let s01 = n.signed(x0, z1, octave, 0i32).to_f64()
+	let s11 = n.signed(x1, z1, octave, 0i32).to_f64()
+
+	lerp_f64(lerp_f64(s00, s10, u), lerp_f64(s01, s11, u), v)
+}
+
+/// Pure simulation state for the streamed heightfield terrain.
+pub struct environment_demo.HeightfieldWorld {
+	pub config: environment_demo.HeightfieldConfig
+	pub residency: environment_demo.ChunkResidency
+	pub height_edits: Map<environment_demo.SampleCoord2D, f64>
+}
+
+pub fn environment_demo.HeightfieldWorld.new(
+	config: environment_demo.HeightfieldConfig,
+) -> environment_demo.HeightfieldWorld {
+	environment_demo.HeightfieldWorld {
+		config: config,
+		residency: environment_demo.ChunkResidency.new(config.window_config()),
+		height_edits: Map.new<environment_demo.SampleCoord2D, f64>(),
+	}
+}
+
+/// Samples global terrain elevation in `f64` at global integer sample `(gx, gz)`.
+/// Adjacent chunks query identical integer coordinates along shared edges and get identical heights.
+pub fn environment_demo.HeightfieldWorld.sample_height(
+	world: environment_demo.HeightfieldWorld,
+	gx: i64,
+	gz: i64,
+) -> f64 {
+	let h = world.config.base_height
+	if world.config.amplitude != 0.0 {
+		let n = noise.Noise { seed: world.config.seed }
+		let fbm = noise_octave_i64(n, gx, gz, 32i64, 0i32) * 0.56
+			+ noise_octave_i64(n, gx, gz, 16i64, 1i32) * 0.26
+			+ noise_octave_i64(n, gx, gz, 8i64, 2i32) * 0.12
+			+ noise_octave_i64(n, gx, gz, 4i64, 3i32) * 0.06
+		h += fbm * world.config.amplitude
+	}
+	if world.height_edits.lookup(environment_demo.SampleCoord2D { gx: gx, gz: gz }) is .Some(delta) {
+		h += delta
+	}
+	h
+}
+
+/// Samples the smooth central-difference surface normal at global integer sample `(gx, gz)`.
+/// Adjacent chunks compute bit-identical normals along every shared seam vertex.
+pub fn environment_demo.HeightfieldWorld.sample_normal(
+	world: environment_demo.HeightfieldWorld,
+	gx: i64,
+	gz: i64,
+) -> spatial.Vec3 {
+	let h_l = world.sample_height(gx - 1i64, gz)
+	let h_r = world.sample_height(gx + 1i64, gz)
+	let h_d = world.sample_height(gx, gz - 1i64)
+	let h_u = world.sample_height(gx, gz + 1i64)
+	let dx = h_l - h_r
+	let dy = 2.0 * world.config.cell_size
+	let dz = h_d - h_u
+	let len = std.f64.sqrt(dx * dx + dy * dy + dz * dz)
+	if !(len > 1e-12) {
+		return spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+	let inv = 1.0 / len
+	spatial.Vec3.new((dx * inv).to_f32(), (dy * inv).to_f32(), (dz * inv).to_f32())
+}
+
+/// Interpolates exact height on the triangulated heightfield surface at 64-bit world position `(wx, wz)`.
+pub fn environment_demo.HeightfieldWorld.surface_height_at(
+	world: environment_demo.HeightfieldWorld,
+	wx: f64,
+	wz: f64,
+) -> f64 {
+	let step = world.config.cell_size
+	let gx = std.f64.floor(wx / step).to_i64()
+	let gz = std.f64.floor(wz / step).to_i64()
+	let fx = std.f64.clamp((wx - gx.to_f64() * step) / step, 0.0, 1.0)
+	let fz = std.f64.clamp((wz - gz.to_f64() * step) / step, 0.0, 1.0)
+
+	let h00 = world.sample_height(gx, gz)
+	let h10 = world.sample_height(gx + 1i64, gz)
+	let h01 = world.sample_height(gx, gz + 1i64)
+	let h11 = world.sample_height(gx + 1i64, gz + 1i64)
+
+	// Matches triangle split (v00, v01, v10) and (v10, v01, v11).
+	if fx + fz <= 1.0 {
+		h00 + (h10 - h00) * fx + (h01 - h00) * fz
+	} else {
+		h11 + (h01 - h11) * (1.0 - fx) + (h10 - h11) * (1.0 - fz)
+	}
+}
+
+pub fn environment_demo.HeightfieldWorld.chunk_origin(
+	world: environment_demo.HeightfieldWorld,
+	coord: environment_demo.ChunkCoord,
+) -> spatial.WorldPos {
+	world.residency.config.chunk_origin(coord)
+}
+
+pub fn environment_demo.HeightfieldWorld.update_anchor(
+	mut world: environment_demo.HeightfieldWorld,
+	anchor_pos: spatial.WorldPos,
+) -> environment_demo.ChunkWindowDelta {
+	world.residency.update_anchor(anchor_pos)
+}
+
+/// Adds `delta_y` to global sample `(gx, gz)` and marks every resident chunk whose mesh or normals
+/// reference `(gx, gz)` as dirty.
+pub fn environment_demo.HeightfieldWorld.edit_sample(
+	mut world: environment_demo.HeightfieldWorld,
+	gx: i64,
+	gz: i64,
+	delta_y: f64,
+) {
+	let key = environment_demo.SampleCoord2D { gx: gx, gz: gz }
+	let cur = world.height_edits.lookup(key) ?? 0.0
+	world.height_edits.insert(key, cur + delta_y)
+
+	let cells = world.config.cells_per_side.to_i64()
+	// Central differences touch neighbors within +-1 sample, so mark chunks covering [gx-1..gx+1, gz-1..gz+1].
+	let cx_min = environment_demo.floor_div_i64(gx - 1i64, cells)
+	let cx_max = environment_demo.floor_div_i64(gx + 1i64, cells)
+	let cz_min = environment_demo.floor_div_i64(gz - 1i64, cells)
+	let cz_max = environment_demo.floor_div_i64(gz + 1i64, cells)
+	for cz in cz_min..=cz_max {
+		for cx in cx_min..=cx_max {
+			let _ = world.residency.mark_dirty(environment_demo.ChunkCoord.new(cx, 0i64, cz))
+		}
+	}
+}
+
+/// Shifts every sample inside a resident chunk by `delta_y` and marks touched chunks dirty.
+pub fn environment_demo.HeightfieldWorld.offset_chunk_heights(
+	mut world: environment_demo.HeightfieldWorld,
+	coord: environment_demo.ChunkCoord,
+	delta_y: f64,
+) {
+	let cells = world.config.cells_per_side.to_i64()
+	let base_gx = coord.cx * cells
+	let base_gz = coord.cz * cells
+	for lz in 0i64..=cells {
+		for lx in 0i64..=cells {
+			let key = environment_demo.SampleCoord2D { gx: base_gx + lx, gz: base_gz + lz }
+			let cur = world.height_edits.lookup(key) ?? 0.0
+			world.height_edits.insert(key, cur + delta_y)
+		}
+	}
+	for dz in -1i64..=1i64 {
+		for dx in -1i64..=1i64 {
+			let _ = world.residency.mark_dirty(environment_demo.ChunkCoord.new(coord.cx + dx, 0i64, coord.cz + dz))
+		}
+	}
+}
+
+/// Builds a chunk-local `f32` `assets.MeshData` with continuous global heights and normals.
+/// Pair this mesh with `world.chunk_origin(coord)` as its 64-bit `spatial.WorldPos` transform.
+pub fn environment_demo.HeightfieldWorld.build_chunk_mesh(
+	world: environment_demo.HeightfieldWorld,
+	coord: environment_demo.ChunkCoord,
+) -> assets.MeshData {
+	let cells = world.config.cells_per_side
+	let stride = cells + 1u32
+	let step = world.config.cell_size
+	let cells_i64 = cells.to_i64()
+	let base_gx = coord.cx * cells_i64
+	let base_gz = coord.cz * cells_i64
+	let inv_cells = 1.0f32 / cells.to_f32()
+
+	let verts = Vec.with_capacity<assets.Vertex3D>((stride * stride).to_u64())
+	for iz in 0u32..=cells {
+		let gz = base_gz + iz.to_i64()
+		let lz = (iz.to_f64() * step).to_f32()
+		let v = iz.to_f32() * inv_cells
+		for ix in 0u32..=cells {
+			let gx = base_gx + ix.to_i64()
+			let lx = (ix.to_f64() * step).to_f32()
+			let ly = world.sample_height(gx, gz).to_f32()
+			let n = world.sample_normal(gx, gz)
+			let u = ix.to_f32() * inv_cells
+			verts.push(assets.Vertex3D {
+				px: lx,
+				py: ly,
+				pz: lz,
+				nx: n.x,
+				ny: n.y,
+				nz: n.z,
+				u: u,
+				v: v,
+			})
+		}
+	}
+
+	let indices = Vec.with_capacity<u32>((cells * cells * 6u32).to_u64())
+	for iz in 0u32..cells {
+		for ix in 0u32..cells {
+			let v00 = iz * stride + ix
+			let v10 = v00 + 1u32
+			let v01 = (iz + 1u32) * stride + ix
+			let v11 = v01 + 1u32
+			indices.push(v00)
+			indices.push(v01)
+			indices.push(v10)
+			indices.push(v10)
+			indices.push(v01)
+			indices.push(v11)
+		}
+	}
+
+	assets.MeshData { vertices: verts, indices: indices }
+}
+
+/// Builds a chunk-local `physics3d.TriMesh3D` matching `build_chunk_mesh`.
+pub fn environment_demo.HeightfieldWorld.build_chunk_trimesh(
+	world: environment_demo.HeightfieldWorld,
+	coord: environment_demo.ChunkCoord,
+) -> physics3d.TriMesh3D {
+	let mesh = world.build_chunk_mesh(coord)
+	let verts = Vec.with_capacity<spatial.Vec3>(mesh.vertices.len())
+	for i in 0u64..mesh.vertices.len() {
+		let v = mesh.vertices[i]
+		verts.push(spatial.Vec3.new(v.px, v.py, v.pz))
+	}
+	physics3d.TriMesh3D.build(verts.view_of(), mesh.indices.view_of())
+}
+
+/// Builds a per-chunk RGBA8 biome splat weight texture (R=grass, G=rock, B=dirt, A=snow).
+pub fn environment_demo.HeightfieldWorld.build_chunk_splat_rgba8(
+	world: environment_demo.HeightfieldWorld,
+	coord: environment_demo.ChunkCoord,
+) -> (u32, u32, Vec<u8>) {
+	let cells = world.config.cells_per_side
+	let cells_i64 = cells.to_i64()
+	let base_gx = coord.cx * cells_i64
+	let base_gz = coord.cz * cells_i64
+	let out = Vec.with_capacity<u8>((cells * cells * 4u32).to_u64())
+	for iz in 0u32..cells {
+		let gz = base_gz + iz.to_i64()
+		for ix in 0u32..cells {
+			let gx = base_gx + ix.to_i64()
+			let h = world.sample_height(gx, gz).to_f32()
+			let n = world.sample_normal(gx, gz)
+			let slope = 1.0f32 - std.f32.clamp(n.y, 0.0f32, 1.0f32)
+
+			let w_rock = std.f32.clamp(slope * 4.5f32, 0.0f32, 1.0f32)
+			let w_snow = std.f32.clamp((h - 1.5f32) * 0.6f32, 0.0f32, 1.0f32) * (1.0f32 - w_rock * 0.6f32)
+			let w_dirt = std.f32.clamp((-h - 0.6f32) * 0.55f32, 0.0f32, 1.0f32) * (1.0f32 - w_rock)
+			let w_grass = std.f32.max(0.05f32, 1.0f32 - w_rock - w_snow - w_dirt)
+			let sum = w_grass + w_rock + w_dirt + w_snow
+			let inv = if sum > 1e-5f32 { 255.0f32 / sum } else { 0.0f32 }
+
+			out.push(std.f32.clamp(w_grass * inv, 0.0f32, 255.0f32).to_u8())
+			out.push(std.f32.clamp(w_rock * inv, 0.0f32, 255.0f32).to_u8())
+			out.push(std.f32.clamp(w_dirt * inv, 0.0f32, 255.0f32).to_u8())
+			out.push(std.f32.clamp(w_snow * inv, 0.0f32, 255.0f32).to_u8())
+		}
+	}
+	(cells, cells, out)
+}
+
+priv fn pack_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn positive_mod_f64(v: f64, period: f64) -> f64 {
+	let q = std.f64.floor(v / period)
+	v - q * period
+}
+
+/// Packs the 48-byte `@group(1)` `TerrainChunkUniform` buffer for `coord`.
+/// Computes the triplanar repeat phase in `f64` so cross-chunk shading matches across seams at 1e8 m.
+pub fn environment_demo.pack_heightfield_chunk_uniform(
+	origin: spatial.WorldPos,
+) -> Vec<u8> {
+	let px = positive_mod_f64(origin.x, TRIPLANAR_REPEAT_PERIOD).to_f32()
+	let py = positive_mod_f64(origin.y, TRIPLANAR_REPEAT_PERIOD).to_f32()
+	let pz = positive_mod_f64(origin.z, TRIPLANAR_REPEAT_PERIOD).to_f32()
+
+	let bytes = std.bytes.Bytes.with_capacity(48u64)
+	pack_f32_le(mut bytes, px)
+	pack_f32_le(mut bytes, py)
+	pack_f32_le(mut bytes, pz)
+	pack_f32_le(mut bytes, TRIPLANAR_UV_SCALE)
+
+	// grass_tint_rock_rough
+	pack_f32_le(mut bytes, 0.24f32)
+	pack_f32_le(mut bytes, 0.48f32)
+	pack_f32_le(mut bytes, 0.18f32)
+	pack_f32_le(mut bytes, 0.90f32)
+
+	// rock_tint_snow_h
+	pack_f32_le(mut bytes, 0.42f32)
+	pack_f32_le(mut bytes, 0.41f32)
+	pack_f32_le(mut bytes, 0.44f32)
+	pack_f32_le(mut bytes, 2.2f32)
+
+	std.bytes.Bytes.into_vec(move bytes)
+}
+
+priv fn build_detail_texture_rgba8(size: u32) -> Vec<u8> {
+	let n = noise.Noise { seed: 0xD37A_1101u32 }
+	let out = Vec.with_capacity<u8>((size * size * 4u32).to_u64())
+	for y in 0u32..size {
+		for x in 0u32..size {
+			let v0 = noise.periodic_perlin2(x.to_f32() * 0.25f32, y.to_f32() * 0.25f32, 8i32, 8i32, n.seed)
+			let v1 = noise.periodic_perlin2(x.to_f32() * 0.5f32, y.to_f32() * 0.5f32, 16i32, 16i32, n.seed ^ 0x9E37u32)
+			let luma = std.f32.clamp(0.55f32 + 0.30f32 * v0 + 0.15f32 * v1, 0.15f32, 1.0f32)
+			let b = (luma * 255.0f32).to_u8()
+			out.push(b)
+			out.push(b)
+			out.push(b)
+			out.push(255u8)
+		}
+	}
+	out
+}
+
+/// GPU material pool owning ONE compiled splat+triplanar `MaterialShaderHandle` shared across chunks
+/// and one `@group(1)` `MaterialHandle` (uniform phase + per-chunk splat texture) per resident chunk.
+pub linear struct environment_demo.HeightfieldGpuMaterials {
+	pub shader: render.MaterialShaderHandle
+	pub detail_tex: gpu_api.Texture
+	pub slot_by_coord: Map<environment_demo.ChunkCoord, u64>
+	pub coords: Vec<environment_demo.ChunkCoord>
+	pub materials: Vec<render.MaterialHandle>
+	pub uniform_bufs: Vec<gpu_api.Buffer>
+	pub splat_texs: Vec<gpu_api.Texture>
+}
+
+pub fn environment_demo.HeightfieldGpuMaterials.init(
+	mut cache: render.GpuCache,
+) -> environment_demo.HeightfieldGpuMaterials needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let shader = cache.create_material_shader(environment_demo.HEIGHTFIELD_SPLAT_TRIPLANAR_WGSL)?
+	errdefer {
+		let _ = cache.destroy_material_shader(shader)
+	}
+
+	let detail_size = 32u32
+	let detail_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: detail_size,
+		height: detail_size,
+		format: .Rgba8Unorm,
+		usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+	})?
+	let detail_rgba = build_detail_texture_rgba8(detail_size)
+	gpu_api.Gpu.write_texture_rgba8(mut detail_tex, detail_size, detail_size, detail_rgba.view_of())
+
+	environment_demo.HeightfieldGpuMaterials {
+		shader: shader,
+		detail_tex: move detail_tex,
+		slot_by_coord: Map.new<environment_demo.ChunkCoord, u64>(),
+		coords: [],
+		materials: [],
+		uniform_bufs: Vec.new_linear<gpu_api.Buffer>(),
+		splat_texs: Vec.new_linear<gpu_api.Texture>(),
+	}
+}
+
+pub fn environment_demo.HeightfieldGpuMaterials.len(
+	mats: environment_demo.HeightfieldGpuMaterials,
+) -> u64 {
+	mats.materials.len()
+}
+
+pub fn environment_demo.HeightfieldGpuMaterials.material_handle(
+	mats: environment_demo.HeightfieldGpuMaterials,
+	coord: environment_demo.ChunkCoord,
+) -> Option<render.MaterialHandle> {
+	match mats.slot_by_coord.lookup(coord) {
+		.Some(slot) => .Some(mats.materials[slot]),
+		.None => .None,
+	}
+}
+
+/// Uploads or updates the `@group(1)` uniform buffer and splat texture for `coord`.
+/// Reuses existing GPU resources when `coord` already has a live material slot.
+pub fn environment_demo.HeightfieldGpuMaterials.sync_chunk(
+	mut mats: environment_demo.HeightfieldGpuMaterials,
+	mut cache: render.GpuCache,
+	world: environment_demo.HeightfieldWorld,
+	coord: environment_demo.ChunkCoord,
+) -> render.MaterialHandle needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let u_bytes = environment_demo.pack_heightfield_chunk_uniform(world.chunk_origin(coord))
+	let (sw, sh, splat_rgba) = world.build_chunk_splat_rgba8(coord)
+
+	if mats.slot_by_coord.lookup(coord) is .Some(slot) {
+		gpu_api.Gpu.write_buffer(mut mats.uniform_bufs[slot], 0u64, u_bytes.view_of())
+		gpu_api.Gpu.write_texture_rgba8(mut mats.splat_texs[slot], sw, sh, splat_rgba.view_of())
+		return mats.materials[slot]
+	}
+
+	let ubuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 48u64,
+		usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+	})?
+	errdefer gpu_api.Gpu.destroy_buffer(move ubuf)
+	gpu_api.Gpu.write_buffer(mut ubuf, 0u64, u_bytes.view_of())
+
+	let stex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: sw,
+		height: sh,
+		format: .Rgba8Unorm,
+		usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+	})?
+	errdefer gpu_api.Gpu.destroy_texture(move stex)
+	gpu_api.Gpu.write_texture_rgba8(mut stex, sw, sh, splat_rgba.view_of())
+
+	let bgb = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubuf, 0u64, 48u64)
+	gpu_api.Gpu.bind_texture(mut bgb, 1u32, stex)
+	gpu_api.Gpu.bind_sampler_mode(mut bgb, 2u32, .LinearClamp)
+	gpu_api.Gpu.bind_texture(mut bgb, 3u32, mats.detail_tex)
+	gpu_api.Gpu.bind_sampler_mode(mut bgb, 4u32, .LinearRepeat)
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)
+
+	let mat_h = cache.create_material(mats.shader, move bg)?
+	let slot = mats.materials.len()
+	mats.slot_by_coord.insert(coord, slot)
+	mats.coords.push(coord)
+	mats.materials.push(mat_h)
+	mats.uniform_bufs.push_linear(move ubuf)
+	mats.splat_texs.push_linear(move stex)
+	mat_h
+}
+
+/// Destroys the chunk's `MaterialHandle` before releasing its `@group(1)` uniform buffer and splat texture.
+pub fn environment_demo.HeightfieldGpuMaterials.evict_chunk(
+	mut mats: environment_demo.HeightfieldGpuMaterials,
+	mut cache: render.GpuCache,
+	coord: environment_demo.ChunkCoord,
+) -> bool needs { gpu_api.Gpu } {
+	let .Some(slot) = mats.slot_by_coord.remove(coord) else {
+		return false
+	}
+	let mat_h = mats.materials[slot]
+	let _ = cache.destroy_material(mat_h)
+
+	let last = mats.materials.len() - 1u64
+	if slot != last {
+		let moved_coord = mats.coords[last]
+		mats.coords[slot] = moved_coord
+		mats.materials[slot] = mats.materials[last]
+		mats.uniform_bufs.swap(slot, last)
+		mats.splat_texs.swap(slot, last)
+		mats.slot_by_coord.insert(moved_coord, slot)
+	}
+	let _ = mats.coords.try_pop()
+	let _ = mats.materials.try_pop()
+	if mats.uniform_bufs.try_pop() is .Some(ub) {
+		gpu_api.Gpu.destroy_buffer(move ub)
+	}
+	if mats.splat_texs.try_pop() is .Some(st) {
+		gpu_api.Gpu.destroy_texture(move st)
+	}
+	true
+}
+
+pub fn environment_demo.HeightfieldGpuMaterials.evict_many(
+	mut mats: environment_demo.HeightfieldGpuMaterials,
+	mut cache: render.GpuCache,
+	coords: [environment_demo.ChunkCoord],
+) -> u64 needs { gpu_api.Gpu } {
+	let removed: u64 = 0u64
+	for i in 0u64..coords.len() {
+		if mats.evict_chunk(mut cache, coords[i]) {
+			removed += 1u64
+		}
+	}
+	removed
+}
+
+/// Destroys all per-chunk `MaterialHandle` instances, releases their buffers and textures,
+/// destroys the shared `MaterialShaderHandle`, and destroys the shared detail texture.
+pub fn environment_demo.HeightfieldGpuMaterials.destroy(
+	move mats: environment_demo.HeightfieldGpuMaterials,
+	mut cache: render.GpuCache,
+) -> bool needs { gpu_api.Gpu } {
+	let environment_demo.HeightfieldGpuMaterials {
+		shader,
+		detail_tex,
+		materials,
+		uniform_bufs,
+		splat_texs,
+		..
+	} = mats
+	for i in 0u64..materials.len() {
+		let _ = cache.destroy_material(materials[i])
+	}
+	uniform_bufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	splat_texs.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	let shader_destroyed = cache.destroy_material_shader(shader)
+	gpu_api.Gpu.destroy_texture(move detail_tex)
+	shader_destroyed
+}
+
+/// Syncs evicted and dirty heightfield chunks into GPU mesh and custom material residency.
+pub fn environment_demo.sync_heightfield_gpu(
+	mut world: environment_demo.HeightfieldWorld,
+	mut gpu_meshes: environment_demo.ChunkGpuResidency,
+	mut gpu_mats: environment_demo.HeightfieldGpuMaterials,
+	mut cache: render.GpuCache,
+	evicted: [environment_demo.ChunkCoord],
+) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let _ = gpu_meshes.evict_many(mut cache, evicted)
+	let _ = gpu_mats.evict_many(mut cache, evicted)
+
+	let dirty = world.residency.dirty_coords()
+	for i in 0u64..dirty.len() {
+		let coord = dirty[i]
+		let rev = world.residency.revision_of(coord)
+		let mesh = world.build_chunk_mesh(coord)
+		let live = gpu_meshes.sync_chunk_mesh(mut cache, coord, rev, .Some(mesh))?
+		let _ = gpu_mats.sync_chunk(mut cache, world, coord)?
+		world.residency.mark_clean(coord, live)
+	}
+	dirty.len()
+}
+
+/// Appends draw commands for every resident heightfield chunk using its persistent `MeshHandle`
+/// and shared-shader `@group(1)` `MaterialHandle` with 64-bit `spatial.WorldPos` origins.
+pub fn environment_demo.push_heightfield_draws(
+	mut scene: render.PbrScene,
+	world: environment_demo.HeightfieldWorld,
+	gpu_meshes: environment_demo.ChunkGpuResidency,
+	gpu_mats: environment_demo.HeightfieldGpuMaterials,
+) -> u64 {
+	let count: u64 = 0u64
+	for i in 0u64..world.residency.order.len() {
+		let coord = world.residency.order[i]
+		let .Some(mh) = gpu_meshes.mesh_handle(coord) else { continue }
+		let .Some(mat_h) = gpu_mats.material_handle(coord) else { continue }
+		scene.add_draw(render.PbrMeshDraw {
+			mesh_handle: mh,
+			model: spatial.Mat4.identity(),
+			world_pos: world.chunk_origin(coord),
+			has_world_pos: true,
+			material: render.PbrMaterial {
+				albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+				metallic: 0.0f32,
+				roughness: 0.85f32,
+				custom: mat_h,
+			},
+		})
+		count += 1u64
+	}
+	count
+}
+
+priv fn capsule_point_dist_sq(pos: spatial.WorldPos, half_height: f64, q: spatial.WorldPos) -> f64 {
+	let dx = q.x - pos.x
+	let dz = q.z - pos.z
+	let cy = std.f64.clamp(q.y, pos.y - half_height, pos.y + half_height)
+	let dy = q.y - cy
+	dx * dx + dy * dy + dz * dz
+}
+
+/// `physics3d.ColliderQuery3D` layer that sweeps capsules directly against resident heightfield triangles
+/// in 64-bit world coordinates via `physics3d.sweep_capsule_triangle`.
+pub layer environment_demo.HeightfieldColliderQuery3D(
+	world: environment_demo.HeightfieldWorld,
+): physics3d.ColliderQuery3D {
+	fn depenetrate(ch: physics3d.Character3D) -> spatial.WorldPos {
+		let pos = spatial.WorldPos.new(ch.px, ch.py, ch.pz)
+		let r = ch.radius.to_f64()
+		let hh = ch.half_height.to_f64()
+		let step = world.config.cell_size
+		let cells = world.config.cells_per_side.to_i64()
+
+		for _ in 0u32..6u32 {
+			let gx0 = std.f64.floor((pos.x - r - step) / step).to_i64()
+			let gx1 = std.f64.floor((pos.x + r + step) / step).to_i64()
+			let gz0 = std.f64.floor((pos.z - r - step) / step).to_i64()
+			let gz1 = std.f64.floor((pos.z + r + step) / step).to_i64()
+			let pushed = false
+
+			for gz in gz0..=gz1 {
+				let cz = environment_demo.floor_div_i64(gz, cells)
+				for gx in gx0..=gx1 {
+					let cx = environment_demo.floor_div_i64(gx, cells)
+					if !world.residency.contains(environment_demo.ChunkCoord.new(cx, 0i64, cz)) {
+						continue
+					}
+					let x0 = gx.to_f64() * step
+					let x1 = (gx + 1i64).to_f64() * step
+					let z0 = gz.to_f64() * step
+					let z1 = (gz + 1i64).to_f64() * step
+					let p00 = spatial.WorldPos.new(x0, world.sample_height(gx, gz), z0)
+					let p10 = spatial.WorldPos.new(x1, world.sample_height(gx + 1i64, gz), z0)
+					let p01 = spatial.WorldPos.new(x0, world.sample_height(gx, gz + 1i64), z1)
+					let p11 = spatial.WorldPos.new(x1, world.sample_height(gx + 1i64, gz + 1i64), z1)
+
+					if physics3d.sweep_capsule_triangle(pos, r, hh, 0.0, 0.0, 0.0, p00, p01, p10) is .Some(h0) {
+						let dist = std.f64.sqrt(capsule_point_dist_sq(pos, hh, h0.hit_pos))
+						let pen = r - dist
+						if pen > 1e-6 {
+							let push = pen + 1e-4
+							pos = spatial.WorldPos.new(
+								pos.x + h0.normal.x.to_f64() * push,
+								pos.y + h0.normal.y.to_f64() * push,
+								pos.z + h0.normal.z.to_f64() * push,
+							)
+							pushed = true
+						}
+					}
+					if physics3d.sweep_capsule_triangle(pos, r, hh, 0.0, 0.0, 0.0, p10, p01, p11) is .Some(h1) {
+						let dist = std.f64.sqrt(capsule_point_dist_sq(pos, hh, h1.hit_pos))
+						let pen = r - dist
+						if pen > 1e-6 {
+							let push = pen + 1e-4
+							pos = spatial.WorldPos.new(
+								pos.x + h1.normal.x.to_f64() * push,
+								pos.y + h1.normal.y.to_f64() * push,
+								pos.z + h1.normal.z.to_f64() * push,
+							)
+							pushed = true
+						}
+					}
+				}
+			}
+			if !pushed {
+				break
+			}
+		}
+		pos
+	}
+
+	fn sweep_capsule(
+		pos: spatial.WorldPos,
+		radius: f64,
+		half_height: f64,
+		dx: f64,
+		dy: f64,
+		dz: f64,
+		_layer_bits: u32,
+		_mask_bits: u32,
+		exclude_entity: bloody_core.Entity,
+	) -> Option<physics3d.ColliderSweepHit3D> {
+		let step = world.config.cell_size
+		let cells = world.config.cells_per_side.to_i64()
+		let min_x = std.f64.min(pos.x, pos.x + dx) - radius - step
+		let max_x = std.f64.max(pos.x, pos.x + dx) + radius + step
+		let min_z = std.f64.min(pos.z, pos.z + dz) - radius - step
+		let max_z = std.f64.max(pos.z, pos.z + dz) + radius + step
+
+		let gx0 = std.f64.floor(min_x / step).to_i64()
+		let gx1 = std.f64.floor(max_x / step).to_i64()
+		let gz0 = std.f64.floor(min_z / step).to_i64()
+		let gz1 = std.f64.floor(max_z / step).to_i64()
+
+		let best_t = 1.000001
+		let best: Option<physics3d.ColliderSweepHit3D> = .None
+
+		for gz in gz0..=gz1 {
+			let cz = environment_demo.floor_div_i64(gz, cells)
+			for gx in gx0..=gx1 {
+				let cx = environment_demo.floor_div_i64(gx, cells)
+				let coord = environment_demo.ChunkCoord.new(cx, 0i64, cz)
+				if !world.residency.contains(coord) {
+					continue
+				}
+				let ent = environment_demo.chunk_coord_entity(coord)
+				if ent == exclude_entity {
+					continue
+				}
+
+				let x0 = gx.to_f64() * step
+				let x1 = (gx + 1i64).to_f64() * step
+				let z0 = gz.to_f64() * step
+				let z1 = (gz + 1i64).to_f64() * step
+				let p00 = spatial.WorldPos.new(x0, world.sample_height(gx, gz), z0)
+				let p10 = spatial.WorldPos.new(x1, world.sample_height(gx + 1i64, gz), z0)
+				let p01 = spatial.WorldPos.new(x0, world.sample_height(gx, gz + 1i64), z1)
+				let p11 = spatial.WorldPos.new(x1, world.sample_height(gx + 1i64, gz + 1i64), z1)
+
+				if physics3d.sweep_capsule_triangle(pos, radius, half_height, dx, dy, dz, p00, p01, p10) is .Some(h0) {
+					if best.is_none() || h0.t < best_t {
+						best_t = h0.t
+						best = .Some(physics3d.ColliderSweepHit3D {
+							entity: ent,
+							frac: h0.t,
+							hit_pos: h0.hit_pos,
+							normal: h0.normal,
+						})
+					}
+				}
+				if physics3d.sweep_capsule_triangle(pos, radius, half_height, dx, dy, dz, p10, p01, p11) is .Some(h1) {
+					if best.is_none() || h1.t < best_t {
+						best_t = h1.t
+						best = .Some(physics3d.ColliderSweepHit3D {
+							entity: ent,
+							frac: h1.t,
+							hit_pos: h1.hit_pos,
+							normal: h1.normal,
+						})
+					}
+				}
+			}
+		}
+		best
+	}
+
+	fn platform_velocity(_entity: bloody_core.Entity) -> spatial.Vec3 {
+		spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+
+	fn sweep_triggers(
+		_start_pos: spatial.WorldPos,
+		_end_pos: spatial.WorldPos,
+		_radius: f64,
+		_half_height: f64,
+		_layer_bits: u32,
+		_mask_bits: u32,
+	) -> Vec<bloody_core.Entity> {
+		[]
+	}
+}
+
+/// Synchronizes resident heightfield chunks into static `SHAPE_TRIMESH` bodies on `Physics3DPlugin`.
+pub struct environment_demo.HeightfieldPhysicsSync {
+	pub chunk_entities: Map<environment_demo.ChunkCoord, bloody_core.Entity>
+}
+
+pub fn environment_demo.HeightfieldPhysicsSync.new() -> environment_demo.HeightfieldPhysicsSync {
+	environment_demo.HeightfieldPhysicsSync {
+		chunk_entities: Map.new<environment_demo.ChunkCoord, bloody_core.Entity>(),
+	}
+}
+
+/// Removes evicted chunk trimeshes and attaches or updates `SHAPE_TRIMESH` bodies for `coords`.
+pub fn environment_demo.HeightfieldPhysicsSync.sync_chunks(
+	mut sync: environment_demo.HeightfieldPhysicsSync,
+	mut phys: physics3d_plugin.Physics3DPlugin,
+	mut entities: ecs.Entities,
+	world: environment_demo.HeightfieldWorld,
+	evicted: [environment_demo.ChunkCoord],
+	dirty: [environment_demo.ChunkCoord],
+	tick: u64,
+) {
+	for i in 0u64..evicted.len() {
+		let c = evicted[i]
+		if sync.chunk_entities.remove(c) is .Some(ent) {
+			let _ = phys.remove_trimesh(ent, tick)
+			let _ = phys.bodies.remove(ent, tick)
+			let _ = entities.despawn(ent)
+		}
+	}
+
+	for i in 0u64..dirty.len() {
+		let c = dirty[i]
+		if !world.residency.contains(c) {
+			continue
+		}
+		let ent = match sync.chunk_entities.lookup(c) {
+			.Some(existing) => existing,
+			.None => {
+				let spawned = entities.spawn()
+				let origin = world.chunk_origin(c)
+				phys.bodies.insert(spawned, physics3d.RigidBody3D {
+					px: origin.x,
+					py: origin.y,
+					pz: origin.z,
+					shape: physics3d.SHAPE_TRIMESH,
+					inv_mass: 0.0f32,
+					inv_ix: 0.0f32,
+					inv_iy: 0.0f32,
+					inv_iz: 0.0f32,
+					friction: world.config.friction,
+					restitution: world.config.restitution,
+					is_static: true,
+				}, tick)
+				sync.chunk_entities.insert(c, spawned)
+				spawned
+			}
+		}
+		let tri_mesh = world.build_chunk_trimesh(c)
+		phys.set_trimesh(ent, move tri_mesh, tick)
+	}
+}
