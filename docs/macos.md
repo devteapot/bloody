@@ -3,10 +3,10 @@
 Run these commands at the repository root. Studio needs Xcode Command Line Tools 16.3 or newer. The build looks for Homebrew in `/opt/homebrew`.
 
 ```sh
-brew install libpng freetype webp
+brew install freetype
 mkdir -p target/blood
-curl -fLsS https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-macos-arm64.tar.gz -o target/blood.tar.gz
-echo 'd480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566  target/blood.tar.gz' | shasum -a 256 -c - && tar xzf target/blood.tar.gz -C target/blood
+curl -fLsS https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-macos-arm64.tar.gz -o target/blood.tar.gz
+echo 'd057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028  target/blood.tar.gz' | shasum -a 256 -c - && tar xzf target/blood.tar.gz -C target/blood
 export PATH="$PWD/target/blood:$PATH"
 bash scripts/setup-macos.sh
 blood pkg fetch
@@ -23,7 +23,7 @@ Out-of-tree games that consume Bloody through `.Git` dependencies do not fetch `
 sudo bash scripts/setup-macos.sh --prefix /usr/local
 ```
 
-This installs `webgpu.h` and `wgpu.h` into `/usr/local/include/webgpu/` and `libwgpu_native.a` into `/usr/local/lib/libwgpu_native.a`. Verify Apple Silicon `.Git` builds against Bloody's pinned Blood `0.0.25` toolchain.
+This installs `webgpu.h` and `wgpu.h` into `/usr/local/include/webgpu/` and `libwgpu_native.a` into `/usr/local/lib/libwgpu_native.a`. Verify Apple Silicon `.Git` builds against Bloody's pinned Blood `0.0.26` toolchain.
 
 ## Build and run Pong or Bloody Studio
 
@@ -68,4 +68,4 @@ bash scripts/test-macos.sh
 
 Use an unlocked desktop with an audio output. The script runs the windowless `GCController` snapshot test (`tests/macos_gamepad.m`) before the windowed Metal and Audio Queue test. It floats its test window above normal windows so Metal can present frames. The native window test posts local AppKit events and checks the mouse, keyboard, Retina size, Metal presentation before and after a resize, visibility changes, close, and the Audio Queue callback using a silent voice. It then builds and runs `pong_native` and `studio`, and runs `blood test --all-reaching`.
 
-The original M1 Pro test used Blood `v0.0.19`. The workspace now pins `v0.0.25`. Blood targets macOS 15 by default. A newer Homebrew libpng can raise a deployment target warning. Check the linked libraries before distributing binaries to older Macs.
+The original M1 Pro test used Blood `v0.0.19`. The workspace now pins `v0.0.26`. Blood targets macOS 15 by default. Check the linked libraries before distributing binaries to older Macs.

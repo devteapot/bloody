@@ -6,7 +6,7 @@ This directory is a standalone Blood workspace that consumes Bloody packages thr
 
 | Path | Role |
 | :--- | :--- |
-| `workspace.blood` | Pins Blood `0.0.25` and declares `pkg/game_sim`, `pkg/game_native`, and `pkg/game_wasm`. |
+| `workspace.blood` | Pins Blood `0.0.26` and declares `pkg/game_sim`, `pkg/game_native`, and `pkg/game_wasm`. |
 | `pkg/game_sim/` | Pure `caps: []` simulation depending on Bloody `input`, `spatial`, `render`, `gpu_api`, and `audio_api`. It reads unified `input.InputFrame` coordinates in framebuffer pixels with a top-left Y-down origin and latched key or pointer presses. |
 | `pkg/game_native/` | Native desktop executable with Blood FFI allowlists (`bgn_*`, `bpn_*`, `ban_*`), `app_runner.open_session` and `app_runner.run_session_steps` windowed startup, and a `headless` verification command using `app_runner.run_session_headless`. |
 | `pkg/game_wasm/` | `wasm32-unknown-unknown` `cdylib` module using `gpu_api.wasm_state_new()`, `audio_api.wasm_audio_state_new()`, `platform_wasm.poll_input_frame()`, and `platform_wasm.drain_ended_audio_voices()`. It requires zero JavaScript export patches. |
@@ -16,19 +16,19 @@ This directory is a standalone Blood workspace that consumes Bloody packages thr
 
 Out-of-tree `.Git` workspaces do not fetch Bloody's local `pkg/gpu_native/.wgpu` directory. `pkg/gpu_native/package.blood` already searches `/usr/local/include` and `/usr/local/lib`, so install `wgpu-native` v29.0.1.1 into `/usr/local` before building `game_native`.
 
-On Linux, install Clang 19 or newer, `ld.lld`, a Vulkan driver, and development headers for X11, Wayland, XCB, xkbcommon, libpng, and ALSA. Then install `wgpu-native` into `/usr/local`:
+On Linux, install Clang 19 or newer, `ld.lld`, a Vulkan driver, and development headers for X11, Wayland, XCB, xkbcommon, and ALSA. Then install `wgpu-native` into `/usr/local`:
 
 ```sh
 sudo bash /path/to/bloody/scripts/setup-linux.sh --prefix /usr/local
 ```
 
-On Apple Silicon macOS, install Xcode Command Line Tools 16.3 or newer and Homebrew `libpng`, `freetype`, and `webp`. Then install `wgpu-native` into `/usr/local`:
+On Apple Silicon macOS, install Xcode Command Line Tools 16.3 or newer and Homebrew `freetype`. Then install `wgpu-native` into `/usr/local`:
 
 ```sh
 sudo bash /path/to/bloody/scripts/setup-macos.sh --prefix /usr/local
 ```
 
-Verify Apple Silicon `.Git` builds against Bloody's pinned Blood `0.0.25` toolchain.
+Verify Apple Silicon `.Git` builds against Bloody's pinned Blood `0.0.26` toolchain.
 
 ## Quick start
 
