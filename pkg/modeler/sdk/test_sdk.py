@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import zlib
 
 try:
     import numpy as np
@@ -752,6 +753,259 @@ class FieldAndPaintTests(unittest.TestCase):
         self.assertEqual(build("Head fur").paint_info["coat"]["nodes"], ["Hat", "Head fur"])
         with self.assertRaisesRegex(RuntimeError, r"duplicate node id 'Head'"):
             build("Head")
+
+    def decode_png(self, data):
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        pos = 8
+        width = height = color_type = 0
+        idat = bytearray()
+        while pos < len(data):
+            length = int.from_bytes(data[pos:pos + 4], "big")
+            kind = data[pos + 4:pos + 8]
+            chunk = data[pos + 8:pos + 8 + length]
+            pos += 12 + length
+            if kind == b"IHDR":
+                width = int.from_bytes(chunk[0:4], "big")
+                height = int.from_bytes(chunk[4:8], "big")
+                self.assertEqual(chunk[8], 8)
+                color_type = chunk[9]
+            elif kind == b"IDAT":
+                idat.extend(chunk)
+            elif kind == b"IEND":
+                break
+        channels = 3 if color_type == 2 else 4
+        raw = np.frombuffer(zlib.decompress(bytes(idat)), dtype=np.uint8).reshape(height, 1 + width * channels)
+        self.assertTrue(np.all(raw[:, 0] == 2))
+        pixels = np.cumsum(raw[:, 1:], axis=0, dtype=np.uint32).astype(np.uint8)
+        return color_type, pixels.reshape(height, width, channels)
+
+    def test_paint_rgba_alpha_mode_and_glb(self):
+        m = sdk.Model("Leaf")
+        leaf = m.material("leaf", "#808080", alpha_mode="mask", alpha_cutoff=0.4)
+        stone = m.material("stone")
+        m.box("Leaf", (0, 50, 0), (100, 100, 100), leaf)
+        m.box("Roof", (0, 115, 0), (160, 20, 160), stone)
+        max_shade = [0.0]
+
+        def leaf_rgba(s):
+            max_shade[0] = max(max_shade[0], float(s.shade.max()))
+            out = np.zeros((len(s), 4))
+            transparent = s.pos[:, 0] < 0
+            out[transparent, 0] = 1.0
+            out[~transparent, 1] = 1.0
+            out[~transparent, 3] = 0.75
+            return out
+
+        m.paint("leaf", leaf_rgba, size=128, shadow=0.8)
+        m._paint(bin_path=BINARY)
+        self.assertGreater(max_shade[0], 0.2)
+        color_type, rgba = self.decode_png(base64.b64decode(m._materials[0]["paint"]["png"]))
+        self.assertEqual(color_type, 6)
+        self.assertEqual(rgba.shape, (128, 128, 4))
+        # Shadow darkens RGB but leaves alpha exact (0 or round(0.75 * 255) == 191).
+        self.assertEqual(set(np.unique(rgba[:, :, 3]).tolist()), {0, 191})
+        opaque_mask = rgba[:, :, 3] == 191
+        self.assertGreater(int(rgba[opaque_mask, 1].max()) - int(rgba[opaque_mask, 1].min()), 20)
+        # Transparent texels preserve non-zero RGB (not zeroed or premultiplied).
+        trans_texels = (rgba[:, :, 3] == 0) & (rgba[:, :, 1] == 0)
+        self.assertGreater(int(trans_texels.sum()), 100)
+        self.assertGreater(int(rgba[trans_texels, 0].min()), 20)
+        # Unused background pixels carry alpha 0 and mean RGB from both halves.
+        unused = (rgba[:, :, 3] == 0) & (rgba[:, :, 0] > 0) & (rgba[:, :, 1] > 0)
+        self.assertGreater(int(unused.sum()), 100)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "leaf.glb"
+            res = m.export(glb_path, bin_path=BINARY)
+            self.assertTrue(res["verified"] and res["round_trip_ok"])
+            glb = glb_path.read_bytes()
+            self.assertEqual(glb[:4], b"glTF")
+            json_len = int.from_bytes(glb[12:16], "little")
+            gltf = json.loads(glb[20:20 + json_len].decode("utf-8"))
+            bin_off = 20 + json_len
+            bin_len = int.from_bytes(glb[bin_off:bin_off + 4], "little")
+            bin_buf = glb[bin_off + 8:bin_off + 8 + bin_len]
+            gltf_mat = next(mat for mat in gltf["materials"] if mat["name"] == "leaf")
+            self.assertEqual(gltf_mat["alphaMode"], "MASK")
+            self.assertAlmostEqual(gltf_mat["alphaCutoff"], 0.4, places=5)
+            tex_idx = gltf_mat["pbrMetallicRoughness"]["baseColorTexture"]["index"]
+            bv = gltf["bufferViews"][gltf["images"][gltf["textures"][tex_idx]["source"]]["bufferView"]]
+            img_bytes = bin_buf[bv.get("byteOffset", 0):bv.get("byteOffset", 0) + bv["byteLength"]]
+            glb_ct, glb_rgba = self.decode_png(img_bytes)
+            self.assertEqual(glb_ct, 6)
+            np.testing.assert_array_equal(glb_rgba, rgba)
+
+        # Block-mode probe checks alpha and falls back to one call when alpha is global-dependent.
+        def global_alpha(s):
+            y = s.pos[:, 1]
+            span = max(float(y.max() - y.min()), 1e-9)
+            out = np.full((len(s), 4), 0.5)
+            out[:, 3] = (y - y.min()) / span
+            return out
+
+        pictures = []
+        for block in (1 << 12, 1 << 30):
+            calls = []
+            mb = sdk.Model("AlphaBlocks")
+            mb.sphere("Ball", (0, 60, 0), 60, mb.material("glass", alpha_mode="blend"))
+            mb.paint("glass", lambda s: calls.append(len(s)) or global_alpha(s), size=256, shadow=0)
+            with patch.object(sdk, "_PAINT_BLOCK", block):
+                mb._paint(bin_path=BINARY)
+            pictures.append(mb._materials[0]["paint"]["png"])
+            if block == 1 << 12:
+                self.assertEqual(sum(n > block for n in calls), 1)
+        self.assertEqual(*pictures)
+
+        # Opaque materials reject 4-channel RGBA regardless of opacity or alpha=1.0.
+        for opacity in (1.0, 0.5):
+            with self.subTest(opacity=opacity):
+                mo = sdk.Model("OpaqueReject")
+                mo.box("Box", (0, 50, 0), (100, 100, 100), mo.material("wall", opacity=opacity, alpha_mode="opaque"))
+                mo.paint("wall", lambda s: np.ones((len(s), 4)), size=64, shadow=0)
+                with self.assertRaisesRegex(ValueError, "alpha_mode"):
+                    mo._paint(bin_path=BINARY)
+
+    def test_paint_metallic_roughness_dict_and_validation(self):
+        m = sdk.Model("PbrPaint")
+        coat = m.material("coat", "#808080", metallic=0.2, roughness=0.6)
+        stone = m.material("stone")
+        m.box("Box", (0, 50, 0), (100, 100, 100), coat)
+        m.box("Roof", (0, 115, 0), (160, 20, 160), stone)
+
+        captured = {}
+
+        def full_pbr(s):
+            half = s.pos[:, 0] < 0
+            r = np.where(half, 0.2, 0.8)
+            met = np.where(half, 0.0, 1.0)
+            captured["mean_g"] = int(np.round(r.mean() * 255))
+            captured["mean_b"] = int(np.round(met.mean() * 255))
+            return {"color": np.full((len(s), 3), 0.8), "roughness": r, "metallic": met}
+
+        m.paint("coat", full_pbr, size=128, shadow=0.8)
+        m._paint(bin_path=BINARY)
+        paint_spec = m._materials[0]["paint"]
+        self.assertIn("metallic_roughness_png", paint_spec)
+        self.assertNotIn("metallic_roughness_png", m._plain_dict()["materials"][0]["paint"])
+        col_ct, col_rgb = self.decode_png(base64.b64decode(paint_spec["png"]))
+        self.assertEqual(col_ct, 2)
+        self.assertGreater(int(col_rgb[:, :, 0].max()) - int(col_rgb[:, :, 0].min()), 20)
+        mr_ct, mr_rgb = self.decode_png(base64.b64decode(paint_spec["metallic_roughness_png"]))
+        self.assertEqual(mr_ct, 2)
+        self.assertEqual(mr_rgb.shape, (128, 128, 3))
+        self.assertTrue(np.all(mr_rgb[:, :, 0] == 255))
+        # Shadow does not alter active G or B; unused pixels hold mean G and B.
+        unused = (mr_rgb[:, :, 1] != 51) & (mr_rgb[:, :, 1] != 204)
+        self.assertGreater(int(unused.sum()), 100)
+        self.assertTrue(np.all(mr_rgb[unused, 1] == captured["mean_g"]))
+        self.assertTrue(np.all(mr_rgb[unused, 2] == captured["mean_b"]))
+        self.assertEqual(set(np.unique(mr_rgb[~unused, 1]).tolist()), {51, 204})
+        self.assertEqual(set(np.unique(mr_rgb[~unused, 2]).tolist()), {0, 255})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            glb_path = Path(tmp) / "pbr_paint.glb"
+            res = m.export(glb_path, bin_path=BINARY)
+            self.assertTrue(res["verified"] and res["round_trip_ok"])
+            glb = glb_path.read_bytes()
+            self.assertEqual(glb[:4], b"glTF")
+            json_len = int.from_bytes(glb[12:16], "little")
+            gltf = json.loads(glb[20:20 + json_len].decode("utf-8"))
+            bin_off = 20 + json_len
+            bin_len = int.from_bytes(glb[bin_off:bin_off + 4], "little")
+            bin_buf = glb[bin_off + 8:bin_off + 8 + bin_len]
+            gltf_mat = next(mat for mat in gltf["materials"] if mat["name"] == "coat")
+            pbr_mr = gltf_mat["pbrMetallicRoughness"]
+            self.assertAlmostEqual(pbr_mr["metallicFactor"], 1.0, places=5)
+            self.assertAlmostEqual(pbr_mr["roughnessFactor"], 1.0, places=5)
+            mr_tex_idx = pbr_mr["metallicRoughnessTexture"]["index"]
+            bv = gltf["bufferViews"][gltf["images"][gltf["textures"][mr_tex_idx]["source"]]["bufferView"]]
+            img_bytes = bin_buf[bv.get("byteOffset", 0):bv.get("byteOffset", 0) + bv["byteLength"]]
+            glb_mr_ct, glb_mr_rgb = self.decode_png(img_bytes)
+            self.assertEqual(glb_mr_ct, 2)
+            np.testing.assert_array_equal(glb_mr_rgb, mr_rgb)
+            # Also verify viewport PBR render succeeds with metallic_roughness_png bound.
+            png_path = Path(tmp) / "pbr_paint.png"
+            m.render(png_path, size=64, bin_path=BINARY)
+            self.assertTrue(png_path.exists() and png_path.stat().st_size > 100)
+
+        # Partial dict with roughness fills metallic from scalar, and scalar edits invalidate paint cache.
+        m.paint("coat", lambda s: {"color": np.full((len(s), 3), 0.5), "roughness": np.full(len(s), 0.4)}, size=64, shadow=0)
+        m._paint(bin_path=BINARY)
+        _, mr_r = self.decode_png(base64.b64decode(m._materials[0]["paint"]["metallic_roughness_png"]))
+        self.assertTrue(np.all(mr_r[:, :, 0] == 255))
+        self.assertTrue(np.all(mr_r[:, :, 1] == 102))
+        self.assertTrue(np.all(mr_r[:, :, 2] == 51))
+        m._materials[0]["metallic"] = 0.8
+        m._paint(bin_path=BINARY)
+        _, mr_r2 = self.decode_png(base64.b64decode(m._materials[0]["paint"]["metallic_roughness_png"]))
+        self.assertTrue(np.all(mr_r2[:, :, 2] == 204))
+
+        # Partial dict with metallic fills roughness from scalar.
+        m.paint("coat", lambda s: {"color": np.full((len(s), 3), 0.5), "metallic": np.full(len(s), 0.9)}, size=64, shadow=0)
+        m._paint(bin_path=BINARY)
+        _, mr_m = self.decode_png(base64.b64decode(m._materials[0]["paint"]["metallic_roughness_png"]))
+        self.assertTrue(np.all(mr_m[:, :, 1] == 153))
+        self.assertTrue(np.all(mr_m[:, :, 2] == 230))
+
+        # Color-only dict produces no metallic_roughness_png.
+        m.paint("coat", lambda s: {"color": np.full((len(s), 3), 0.5)}, size=64, shadow=0)
+        m._paint(bin_path=BINARY)
+        self.assertNotIn("metallic_roughness_png", m._materials[0]["paint"])
+
+        # Dict validation errors.
+        bad_cases = [
+            ("missing color", lambda s: {"roughness": np.zeros(len(s))}, "color"),
+            ("unknown key", lambda s: {"color": np.ones((len(s), 3)), "ao": np.ones(len(s))},
+             r"'color'.*'roughness'.*'metallic'"),
+            ("roughness 2D", lambda s: {"color": np.ones((len(s), 3)), "roughness": np.ones((len(s), 1))}, "roughness"),
+            ("metallic scalar", lambda s: {"color": np.ones((len(s), 3)), "metallic": 0.5}, "metallic"),
+            ("roughness nan", lambda s: {"color": np.ones((len(s), 3)), "roughness": np.full(len(s), np.nan)}, "roughness"),
+            ("metallic inf", lambda s: {"color": np.ones((len(s), 3)), "metallic": np.full(len(s), np.inf)}, "metallic"),
+        ]
+        for label, fn, pattern in bad_cases:
+            with self.subTest(label):
+                m.paint("coat", fn, size=64, shadow=0)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    m._paint(bin_path=BINARY)
+
+        # Block-mode probe checks roughness, metallic, and dict key mismatches.
+        def global_channel(channel):
+            def fn(s):
+                y = s.pos[:, 1]
+                span = max(float(y.max() - y.min()), 1e-9)
+                return {"color": np.full((len(s), 3), 0.5), channel: (y - y.min()) / span}
+            return fn
+
+        for channel in ("roughness", "metallic"):
+            mr_pics = []
+            for block in (1 << 12, 1 << 30):
+                calls = []
+                mb = sdk.Model("MrBlocks")
+                mb.sphere("Ball", (0, 60, 0), 60, mb.material("coat"))
+                mb.paint("coat", lambda s, f=global_channel(channel): calls.append(len(s)) or f(s), size=256, shadow=0)
+                with patch.object(sdk, "_PAINT_BLOCK", block):
+                    mb._paint(bin_path=BINARY)
+                mr_pics.append(mb._materials[0]["paint"]["metallic_roughness_png"])
+                if block == 1 << 12:
+                    self.assertEqual(sum(n > block for n in calls), 1)
+            self.assertEqual(*mr_pics)
+
+        # Probe vs block key mismatch falls back to the single full-array call.
+        mismatch_calls = []
+
+        def mismatch_fn(s):
+            mismatch_calls.append(len(s))
+            if len(s) == 4096:
+                return {"color": np.full((len(s), 3), 0.5), "roughness": np.full(len(s), 0.3)}
+            return {"color": np.full((len(s), 3), 0.5)}
+
+        mm = sdk.Model("KeyMismatch")
+        mm.sphere("Ball", (0, 60, 0), 60, mm.material("coat"))
+        mm.paint("coat", mismatch_fn, size=256, shadow=0)
+        with patch.object(sdk, "_PAINT_BLOCK", 1 << 12):
+            mm._paint(bin_path=BINARY)
+        self.assertEqual(sum(n > (1 << 12) for n in mismatch_calls), 1)
+        self.assertNotIn("metallic_roughness_png", mm._materials[0]["paint"])
 
     def test_failed_commands_leave_no_older_output(self):
         binary = str(sdk._resolve_bin())

@@ -2845,42 +2845,111 @@ class PaintPoints:
 _PAINT_BLOCK = 1 << 17
 
 
-def _paint_colors(entry: dict[str, Any], table: list[Any], painter: dict[str, Any], pool: Any) -> Any:
+_PAINT_DICT_KEYS = frozenset({"color", "roughness", "metallic"})
+
+
+def _paint_colors(
+    entry: dict[str, Any],
+    table: list[Any],
+    painter: dict[str, Any],
+    pool: Any,
+    material_spec: dict[str, Any],
+) -> tuple[Any, Any | None, Any | None]:
     np = _numpy()
     tris, b, c, shade, faces, positions, normals, owners, sources = table
     n = len(tris)
+    mat_name = entry["material"]
 
-    def paint(rows: Any) -> tuple[Any, Any]:
+    def validate_channel(raw: Any, channel: str, count: int) -> Any:
+        arr = np.asarray(raw, dtype=np.float64)
+        if arr.ndim != 1 or arr.shape != (count,) or not np.all(np.isfinite(arr)):
+            raise ValueError(
+                f"The paint function for {mat_name!r} must return finite 1D values for {channel!r} "
+                f"with shape ({count},). It returned shape {arr.shape}"
+            )
+        return np.clip(arr, 0.0, 1.0)
+
+    def paint(rows: Any) -> tuple[Any, Any, Any | None, Any | None, frozenset[Any] | None]:
         corners = faces[tris[rows]]
         wb, wc = b[rows].astype(np.float64), c[rows].astype(np.float64)
         weights = np.stack([1 - wb - wc, wb, wc], axis=1)
         normal = np.einsum("ij,ijk->ik", weights, normals[corners])
         normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-9)
-        s = PaintPoints(entry["material"], entry["nodes"], owners[corners[:, 0]],
+        s = PaintPoints(mat_name, entry["nodes"], owners[corners[:, 0]],
                         np.einsum("ij,ijk->ik", weights, positions[corners]), normal,
                         shade[rows].astype(np.float64), corners, weights, sources, entry["node_vertices"])
-        color = np.asarray(painter["fn"](s), dtype=np.float64)
-        if color.shape != (len(s), 3) or not np.all(np.isfinite(color)):
-            raise ValueError(f"The paint function for {entry['material']!r} must return finite colours "
-                             f"with shape ({len(s)}, 3). It returned shape {color.shape}")
-        color = np.clip(color, 0, 1)
-        return color, color * (1 - painter["shadow"] * s.shade)[:, None]
+        result = painter["fn"](s)
+        roughness = None
+        metallic = None
+        keys: frozenset[Any] | None = None
+        if isinstance(result, dict):
+            keys = frozenset(result.keys())
+            unknown = sorted(keys - _PAINT_DICT_KEYS, key=repr)
+            if unknown:
+                bad = ", ".join(repr(k) for k in unknown)
+                raise ValueError(
+                    f"The paint function for {mat_name!r} returned unknown key(s) {bad}. "
+                    "Valid keys are 'color', 'roughness', 'metallic'"
+                )
+            if "color" not in result:
+                raise ValueError(
+                    f"The paint function for {mat_name!r} returned a dict without required key 'color'"
+                )
+            raw_color = result["color"]
+            if "roughness" in result:
+                roughness = validate_channel(result["roughness"], "roughness", len(s))
+            if "metallic" in result:
+                metallic = validate_channel(result["metallic"], "metallic", len(s))
+        else:
+            raw_color = result
+
+        color = np.asarray(raw_color, dtype=np.float64)
+        if color.ndim != 2 or color.shape[0] != len(s) or color.shape[1] not in (3, 4) or not np.all(np.isfinite(color)):
+            raise ValueError(
+                f"The paint function for {mat_name!r} must return finite colours with shape "
+                f"({len(s)}, 3) or ({len(s)}, 4). It returned shape {color.shape}"
+            )
+        if color.shape[1] == 4 and material_spec["alpha_mode"] == "opaque":
+            raise ValueError(
+                f"The paint function for {mat_name!r} returned 4-channel RGBA colours, "
+                f"but material {mat_name!r} has alpha_mode='opaque'. "
+                "Set alpha_mode='mask' or alpha_mode='blend' on the material"
+            )
+        color = np.clip(color, 0.0, 1.0)
+        shaded = color.copy()
+        shaded[:, :3] *= (1 - painter["shadow"] * s.shade)[:, None]
+        return color, shaded, roughness, metallic, keys
 
     if n > _PAINT_BLOCK:
         picks = np.linspace(0, n - 1, 4096).astype(np.int64)
         try:
-            probe = paint(picks)[0]
+            probe_color, _, probe_rough, probe_metal, probe_keys = paint(picks)
+            probe_channels = probe_color.shape[1]
             blocks = list(pool.map(paint, [slice(at, at + _PAINT_BLOCK) for at in range(0, n, _PAINT_BLOCK)]))
-            if np.abs(np.concatenate([plain for plain, _ in blocks])[picks] - probe).max() < 1e-6:
-                return np.concatenate([dark for _, dark in blocks])
+            if all(b_keys == probe_keys and b_color.shape[1] == probe_channels for b_color, _, _, _, b_keys in blocks):
+                ok = np.abs(np.concatenate([b_color for b_color, _, _, _, _ in blocks])[picks] - probe_color).max() < 1e-6
+                all_rough = None
+                if ok and probe_rough is not None:
+                    all_rough = np.concatenate([b_rough for _, _, b_rough, _, _ in blocks])
+                    ok = np.abs(all_rough[picks] - probe_rough).max() < 1e-6
+                all_metal = None
+                if ok and probe_metal is not None:
+                    all_metal = np.concatenate([b_metal for _, _, _, b_metal, _ in blocks])
+                    ok = np.abs(all_metal[picks] - probe_metal).max() < 1e-6
+                if ok:
+                    return np.concatenate([b_shaded for _, b_shaded, _, _, _ in blocks]), all_rough, all_metal
         except Exception:
             pass
-    return paint(slice(0, n))[1]
+    _, shaded, roughness, metallic, _ = paint(slice(0, n))
+    return shaded, roughness, metallic
 
 
 def _encode_png(pixels: Any) -> bytes:
     np = _numpy()
-    height, width, _ = pixels.shape
+    if pixels.ndim != 3 or pixels.shape[2] not in (3, 4):
+        raise ValueError(f"PNG pixels must have shape (H, W, 3) or (H, W, 4), got {pixels.shape}")
+    height, width, channels = pixels.shape
+    color_type = 2 if channels == 3 else 6
     delta = pixels.copy()
     delta[1:] = pixels[1:] - pixels[:-1]
     rows = np.concatenate([np.full((height, 1), 2, dtype=np.uint8), delta.reshape(height, -1)], axis=1)
@@ -2888,7 +2957,7 @@ def _encode_png(pixels: Any) -> bytes:
     def chunk(kind: bytes, data: bytes) -> bytes:
         return len(data).to_bytes(4, "big") + kind + data + zlib.crc32(kind + data).to_bytes(4, "big")
 
-    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, 2, 0, 0, 0])
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + bytes([8, color_type, 0, 0, 0])
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows.tobytes(), 6)) + chunk(b"IEND", b"")
 
 
@@ -3042,11 +3111,14 @@ class Model(_BuilderMixin):
         """Colour every mesh that uses `material` with a numpy function of position.
 
         The engine unwraps the finished meshes into one picture of `size` by `size` pixels. `fn` receives a
-        `PaintPoints` and returns sRGB colours between 0 and 1 with shape (N, 3). Large pictures call it from
-        several threads with blocks of points. Creases and contact areas
-        then darken by up to `shadow`. `shadow_reach` is the longest shadow distance in model units. The
-        default is 12 percent of the model diagonal. Painting runs when the model is saved, drawn, exported
-        or pushed, and again after a mesh changes.
+        `PaintPoints` and returns either sRGB colours in [0, 1] with shape (N, 3), straight sRGBA colours
+        with shape (N, 4) for materials with `alpha_mode="mask"` or `"blend"`, or a dict with required
+        `"color"` ((N, 3) or (N, 4)) and optional linear `"roughness"` and `"metallic"` 1D arrays of shape
+        (N,) in [0, 1]. Large pictures call `fn` from several threads with blocks of points. Creases and
+        contact areas darken RGB by up to `shadow` and leave alpha, roughness, and metallic unchanged.
+        `shadow_reach` is the longest shadow distance in model units. The default is 12 percent of the model
+        diagonal. Painting runs when the model is saved, drawn, exported, or pushed, and again after a mesh
+        or material changes.
         """
         entry = next((m for m in self._materials if m["name"] == material), None)
         if entry is None:
@@ -3602,23 +3674,46 @@ class Model(_BuilderMixin):
                 texels = take(n, "<u4")
                 table = [take(n, "<u4"), take(n, "<f4"), take(n, "<f4"), take(n, "<f4"), take(t, "<u4", 3),
                          take(v, "<f4", 3), take(v, "<f4", 3), take(v, "<u4"), take(v, "<u4")]
-                color = _paint_colors(entry, table, self._painters[entry["material"]], pool)
+                target = next(m for m in self._materials if m["name"] == entry["material"])
+                color, roughness, metallic = _paint_colors(
+                    entry, table, self._painters[entry["material"]], pool, target
+                )
                 size = entry["size"]
-                pixels = np.empty((size * size, 3), dtype=np.uint8)
-                pixels[:] = np.round(color.mean(axis=0) * 255).astype(np.uint8)
+                channels = color.shape[1]
+                pixels = np.empty((size * size, channels), dtype=np.uint8)
+                if channels == 3:
+                    pixels[:] = np.round(color.mean(axis=0) * 255).astype(np.uint8)
+                else:
+                    pixels[:, :3] = np.round(color[:, :3].mean(axis=0) * 255).astype(np.uint8)
+                    pixels[:, 3] = 0
                 pixels[texels] = np.round(color * 255).astype(np.uint8)
-                encoding.append((entry, pool.submit(_encode_png, pixels.reshape(size, size, 3))))
+                color_png = pool.submit(_encode_png, pixels.reshape(size, size, channels))
+                mr_png = None
+                if roughness is not None or metallic is not None:
+                    if roughness is None:
+                        roughness = np.full(n, np.clip(float(target["roughness"]), 0.0, 1.0), dtype=np.float64)
+                    if metallic is None:
+                        metallic = np.full(n, np.clip(float(target["metallic"]), 0.0, 1.0), dtype=np.float64)
+                    mr_pixels = np.empty((size * size, 3), dtype=np.uint8)
+                    mr_pixels[:, 0] = 255
+                    mr_pixels[:, 1] = np.round(roughness.mean() * 255).astype(np.uint8)
+                    mr_pixels[:, 2] = np.round(metallic.mean() * 255).astype(np.uint8)
+                    mr_pixels[texels, 1] = np.round(roughness * 255).astype(np.uint8)
+                    mr_pixels[texels, 2] = np.round(metallic * 255).astype(np.uint8)
+                    mr_png = pool.submit(_encode_png, mr_pixels.reshape(size, size, 3))
+                encoding.append((entry, target, color_png, mr_png))
                 self.paint_info[entry["material"]] = {
                     "size": size, "charts": entry["charts"], "coverage": round(n / size ** 2, 3),
                     "pixels_per_unit": round(entry["texels_per_m"] * unit, 3), "nodes": entry["nodes"]}
-            for entry, png in encoding:
-                target = next(m for m in self._materials if m["name"] == entry["material"])
+            for entry, target, color_png, mr_png in encoding:
                 painter_cfg = self._painters[entry["material"]]
                 paint_spec: dict[str, Any] = {
                     "size": entry["size"],
                     "layout": entry["layout"],
-                    "png": base64.b64encode(png.result()).decode(),
+                    "png": base64.b64encode(color_png.result()).decode(),
                 }
+                if mr_png is not None:
+                    paint_spec["metallic_roughness_png"] = base64.b64encode(mr_png.result()).decode()
                 if painter_cfg["shadow_exclude"]:
                     paint_spec["shadow_exclude"] = list(painter_cfg["shadow_exclude"])
                 if painter_cfg["shadow_self_only"]:

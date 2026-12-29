@@ -134,7 +134,11 @@ s.render("out/skirt.png")
 print(s.paint_info)
 ```
 
-The function returns sRGB colours between 0 and 1 with shape `(len(s), 3)`. The argument has these members.
+The function returns one of these outputs.
+
+- An sRGB array with shape `(len(s), 3)` and values in `[0, 1]`.
+- A straight sRGBA array with shape `(len(s), 4)` and values in `[0, 1]`. Set `alpha_mode="mask"` or `alpha_mode="blend"` on the material before returning four channels. The renderer and GLB exporter multiply `opacity` by the texture alpha (`opacity * texel.a`).
+- A dict with required `"color"` of shape `(len(s), 3)` or `(len(s), 4)`, plus optional 1D `"roughness"` and `"metallic"` arrays of shape `(len(s),)`. Both `"roughness"` and `"metallic"` use linear values in `[0, 1]`. When a dict includes only one of `"roughness"` or `"metallic"`, the SDK fills the omitted channel from the material's scalar value. A dict with only `"color"` emits no metallic-roughness map.
 
 | Member | Value |
 | --- | --- |
@@ -143,7 +147,7 @@ The function returns sRGB colours between 0 and 1 with shape `(len(s), 3)`. The 
 | `s.on("Head", "Ear.L")` | Mask of the points on those nodes. |
 | `s.interpolate("Tail", values)` | One value or row per vertex of the node, spread over its points. Use the vertex order of `m.node("Tail").vertices()`. |
 
-`shadow` darkens creases and contact areas by up to that share. It is computed for the picture, so large triangles do not smear it. `shadow_reach` sets the longest shadow distance in model units. Pass `shadow_exclude=[...]` to stop specific nodes from casting baked ambient-occlusion shadows onto this material, or set `shadow_self_only=True` so only meshes sharing this material cast shadows onto it. Large pictures are painted in blocks on several threads. A function that measures all of its points, such as `s.pos[:, 1].max()`, still gets them in one call, which is slower. Use fixed numbers where you can. Each material can have its own `shadow_reach` at no extra cost. Painting runs when you save, render, export, sweep, or push the model. It runs again only after a mesh changes. Material borders and part borders do not limit the picture, so several nodes can share one painted material. Metallic and roughness values still come from the material. Use another material for eyes, metal, and other finishes.
+`shadow` darkens creases and contact areas in RGB by up to that share and leaves alpha, roughness, and metallic unchanged. Shadow rays hit triangles without testing texture alpha, so set `shadow=0` or pass `shadow_exclude` for masked foliage cards and cutouts. `shadow` is computed for the picture, so large triangles do not smear it. `shadow_reach` sets the longest shadow distance in model units. Pass `shadow_exclude=[...]` to stop specific nodes from casting baked ambient-occlusion shadows onto this material, or set `shadow_self_only=True` so only meshes sharing this material cast shadows onto it. Large pictures are painted in blocks on several threads. A function that measures all of its points, such as `s.pos[:, 1].max()`, still gets them in one call, which is slower. Use fixed numbers where you can. Each material can have its own `shadow_reach` at no extra cost. Painting runs when you save, render, export, sweep, or push the model, and runs again when a mesh or material changes. Material borders and part borders do not limit the picture, so several nodes can share one painted material. When you bake a metallic-roughness map, editing the material's scalar `metallic` or `roughness` fields in the saved JSON does not change that baked map. Repaint in Python to update it.
 
 Check `paint_info` for the picture scale. A line needs about three pixels to look clean, so raise `size` to 4096 for fine stitching on a large character. Nodes that share one prototype also share its paint.
 
