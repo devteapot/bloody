@@ -2885,7 +2885,187 @@ pub fn render.SkinnedDraw3D.resolved_model(d: render.SkinnedDraw3D, origin: spat
 	}
 }
 
-pub fn render.pbr_material_from_gltf(mat: assets.GltfMaterial, albedo_tex_id: u32) -> render.PbrMaterial {
+@derive(Copy, std.Eq, std.Show)
+pub struct render.GltfMaterialTextures {
+	pub albedo: u32 = 0u32
+	pub normal: u32 = 0u32
+	pub metallic_roughness: u32 = 0u32
+	pub ao: u32 = 0u32
+	pub emissive: u32 = 0u32
+}
+
+priv fn gltf_sampler_mode_tag(mode: gpu_api.SamplerMode) -> u64 {
+	match mode {
+		.LinearRepeat => 0u64,
+		.NearestRepeat => 1u64,
+		.LinearClamp => 2u64,
+		.NearestClamp => 3u64,
+		.ComparisonLessEqual => 4u64,
+	}
+}
+
+/// Resolves a glTF sampler into Bloody's supported `gpu_api.SamplerMode`.
+/// Returns `.None` for unsupported wrap modes (such as `MIRRORED_REPEAT` or mixed S/T wrap)
+/// or mixed nearest and linear mag/min filters.
+pub fn render.gltf_sampler_mode(sampler: assets.GltfSampler) -> Option<gpu_api.SamplerMode> {
+	let repeat = if sampler.wrap_s == 10497u32 && sampler.wrap_t == 10497u32 {
+		true
+	} else if sampler.wrap_s == 33071u32 && sampler.wrap_t == 33071u32 {
+		false
+	} else {
+		return .None
+	}
+	let mag_linear: Option<bool> = match sampler.mag_filter {
+		.None => .None,
+		.Some(9728u32) => .Some(false),
+		.Some(9729u32) => .Some(true),
+		.Some(_) => return .None,
+	}
+	let min_linear: Option<bool> = match sampler.min_filter {
+		.None => .None,
+		.Some(9728u32) | .Some(9984u32) | .Some(9986u32) => .Some(false),
+		.Some(9729u32) | .Some(9985u32) | .Some(9987u32) => .Some(true),
+		.Some(_) => return .None,
+	}
+	let linear = match (mag_linear, min_linear) {
+		(.Some(mg), .Some(mn)) => {
+			if mg != mn { return .None }
+			mg
+		}
+		(.Some(mg), .None) => mg,
+		(.None, .Some(mn)) => mn,
+		(.None, .None) => true,
+	}
+	let mode: gpu_api.SamplerMode = if linear {
+		if repeat { .LinearRepeat } else { .LinearClamp }
+	} else {
+		if repeat { .NearestRepeat } else { .NearestClamp }
+	}
+	.Some(mode)
+}
+
+/// Resolves the sampler mode of `gltf.textures[tex_idx]`, defaulting to `.LinearRepeat` when omitted.
+/// Returns `.None` if the texture or sampler index is out of range or the sampler is unsupported.
+pub fn render.gltf_texture_sampler_mode(gltf: assets.GltfSceneData, tex_idx: u32) -> Option<gpu_api.SamplerMode> {
+	let t = tex_idx.to_u64()
+	if t >= gltf.textures.len() { return .None }
+	match gltf.textures[t].sampler {
+		.None => .Some(.LinearRepeat),
+		.Some(si) => {
+			let s = si.to_u64()
+			if s >= gltf.samplers.len() { return .None }
+			render.gltf_sampler_mode(gltf.samplers[s])
+		}
+	}
+}
+
+priv fn gltf_resolve_material_slot(
+	gltf: assets.GltfSceneData,
+	texture_ids: [u32],
+	tex_idx: Option<u32>,
+	require_linear_repeat: bool,
+) -> Option<u32> {
+	let .Some(ti) = tex_idx else { return .Some(0u32) }
+	let .Some(smode) = render.gltf_texture_sampler_mode(gltf, ti) else { return .None }
+	if require_linear_repeat && smode != .LinearRepeat {
+		return .None
+	}
+	let t = ti.to_u64()
+	if t >= texture_ids.len() { return .None }
+	.Some(texture_ids[t])
+}
+
+/// Maps `mat`'s five texture slots onto per-glTF-texture IDs returned by `render.register_gltf_scene_textures`
+/// or `render.register_gltf_decoded_textures`.
+/// Returns `.None` if any referenced texture uses an unsupported sampler (auxiliary slots require `.LinearRepeat`).
+pub fn render.gltf_material_textures(
+	gltf: assets.GltfSceneData,
+	texture_ids: [u32],
+	mat: assets.GltfMaterial,
+) -> Option<render.GltfMaterialTextures> {
+	let .Some(albedo) = gltf_resolve_material_slot(gltf, texture_ids, mat.base_color_texture, false) else { return .None }
+	let .Some(normal) = gltf_resolve_material_slot(gltf, texture_ids, mat.normal_texture, true) else { return .None }
+	let .Some(mr) = gltf_resolve_material_slot(gltf, texture_ids, mat.metallic_roughness_texture, true) else { return .None }
+	let .Some(ao) = gltf_resolve_material_slot(gltf, texture_ids, mat.occlusion_texture, true) else { return .None }
+	let .Some(emissive) = gltf_resolve_material_slot(gltf, texture_ids, mat.emissive_texture, true) else { return .None }
+	.Some(render.GltfMaterialTextures {
+		albedo: albedo,
+		normal: normal,
+		metallic_roughness: mr,
+		ao: ao,
+		emissive: emissive,
+	})
+}
+
+/// Registers every `gltf.textures` entry using pre-decoded `gltf.images` and each texture's resolved sampler mode.
+/// Deduplicates by `(image_index, sampler_mode)`. Returns `.None` if any texture uses an unsupported sampler.
+pub fn render.register_gltf_decoded_textures(
+	mut scene: render.PbrScene,
+	gltf: assets.GltfSceneData,
+	decoded_images: [Option<assets.TextureData>],
+	image_hashes: [u64],
+) -> Option<Vec<u32>> {
+	let out: Vec<u32> = Vec.with_capacity<u32>(gltf.textures.len())
+	let seen = Map.new<u64, u32>()
+	for ti in 0..gltf.textures.len() {
+		let .Some(smode) = render.gltf_texture_sampler_mode(gltf, ti.to_u32()) else {
+			return .None
+		}
+		let .Some(src) = gltf.textures[ti].source else {
+			out.push(0u32)
+			continue
+		}
+		let img_idx = src.to_u64()
+		if img_idx >= decoded_images.len() {
+			out.push(0u32)
+			continue
+		}
+		let .Some(tex) = decoded_images[img_idx] else {
+			out.push(0u32)
+			continue
+		}
+		let key = (img_idx << 3u64) | gltf_sampler_mode_tag(smode)
+		if seen.lookup(key) is .Some(existing) {
+			out.push(existing)
+		} else {
+			let hash = if img_idx < image_hashes.len() { image_hashes[img_idx] } else { 0u64 }
+			let id = scene.register_hashed_texture_with_sampler(tex.clone(), hash, smode)
+			let _ = seen.insert(key, id)
+			out.push(id)
+		}
+	}
+	.Some(out)
+}
+
+/// Decodes embedded `gltf.images` once and registers each `gltf.textures` entry with its resolved sampler mode.
+/// Returns `.None` if any texture uses an unsupported sampler.
+pub fn render.register_gltf_scene_textures(mut scene: render.PbrScene, gltf: assets.GltfSceneData) -> Option<Vec<u32>> {
+	let decoded: Vec<Option<assets.TextureData>> = Vec.with_capacity<Option<assets.TextureData>>(gltf.images.len())
+	let hashes: Vec<u64> = Vec.with_capacity<u64>(gltf.images.len())
+	for i in 0..gltf.images.len() {
+		let img = gltf.images[i]
+		if img.data.is_empty() {
+			decoded.push(.None)
+			hashes.push(0u64)
+			continue
+		}
+		if assets.decode_image_auto(img.data.view_of()) is .Some(tex) {
+			if validate_texture_data(tex) {
+				hashes.push(render.hash_texture_data(tex))
+				decoded.push(.Some(move tex))
+			} else {
+				decoded.push(.None)
+				hashes.push(0u64)
+			}
+		} else {
+			decoded.push(.None)
+			hashes.push(0u64)
+		}
+	}
+	render.register_gltf_decoded_textures(mut scene, gltf, decoded.view_of(), hashes.view_of())
+}
+
+pub fn render.pbr_material_from_gltf(mat: assets.GltfMaterial, textures: render.GltfMaterialTextures) -> render.PbrMaterial {
 	let alpha_mode = match mat.alpha_mode {
 		.Opaque => render.AlphaMode.Opaque,
 		.Mask => render.AlphaMode.Mask(mat.alpha_cutoff),
@@ -2911,7 +3091,11 @@ pub fn render.pbr_material_from_gltf(mat: assets.GltfMaterial, albedo_tex_id: u3
 			mat.emissive_factor.z * em_scale,
 			1.0f32,
 		),
-		tex_id: albedo_tex_id,
+		tex_id: textures.albedo,
+		normal_tex_id: textures.normal,
+		metallic_roughness_tex_id: textures.metallic_roughness,
+		ao_tex_id: textures.ao,
+		emissive_tex_id: textures.emissive,
 		alpha_mode: alpha_mode,
 		double_sided: mat.double_sided,
 		clearcoat: mat.clearcoat_factor,

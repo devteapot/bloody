@@ -21,6 +21,7 @@ import functools
 import hashlib
 import json
 import math
+import operator
 import os
 import pathlib
 import re
@@ -2797,20 +2798,31 @@ class PaintPoints:
     """Surface points for a paint function. All arrays have one row per picture point."""
 
     def __init__(self, material: str, nodes: list[str], node: Any, pos: Any, normal: Any, shade: Any,
-                 corners: Any, weights: Any, sources: Any, source_counts: list[int]) -> None:
+                 corners: Any, weights: Any, sources: Any, source_counts: list[int],
+                 has_shade: bool = True) -> None:
         self.material = material
         self.nodes = nodes
         #: World rest position in model units, shape (N, 3).
         self.pos = pos
         #: Unit surface direction, shape (N, 3).
         self.normal = normal
-        #: Share of the sky hidden by nearby surfaces, 0 to 1, shape (N,).
-        self.shade = shade
+        self._shade = shade
+        self._has_shade = bool(has_shade)
         self._node = node
         self._corners = corners
         self._weights = weights
         self._sources = sources
         self._source_counts = source_counts
+
+    @property
+    def shade(self) -> Any:
+        """Share of the sky hidden by nearby surfaces, 0 to 1, shape (N,)."""
+        if not self._has_shade:
+            raise ValueError(
+                f"s.shade is unavailable for material {self.material!r} when effective rays == 0. "
+                "Pass rays=64 (or positive shadow) to paint()."
+            )
+        return self._shade
 
     def __len__(self) -> int:
         return len(self.pos)
@@ -2843,6 +2855,7 @@ class PaintPoints:
 
 
 _PAINT_BLOCK = 1 << 17
+_MAX_SHADE_RAYS = 4096
 
 
 _PAINT_DICT_KEYS = frozenset({"color", "roughness", "metallic"})
@@ -2859,9 +2872,16 @@ def _paint_colors(
     tris, b, c, shade, faces, positions, normals, owners, sources = table
     n = len(tris)
     mat_name = entry["material"]
+    has_shade = painter["rays"] > 0
 
     def validate_channel(raw: Any, channel: str, count: int) -> Any:
-        arr = np.asarray(raw, dtype=np.float64)
+        raw_arr = np.asarray(raw)
+        if raw_arr.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(
+                f"The paint function for {mat_name!r} must return real numeric 1D values for {channel!r}, "
+                f"got dtype {raw_arr.dtype}"
+            )
+        arr = np.asarray(raw_arr, dtype=np.float64)
         if arr.ndim != 1 or arr.shape != (count,) or not np.all(np.isfinite(arr)):
             raise ValueError(
                 f"The paint function for {mat_name!r} must return finite 1D values for {channel!r} "
@@ -2877,7 +2897,8 @@ def _paint_colors(
         normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-9)
         s = PaintPoints(mat_name, entry["nodes"], owners[corners[:, 0]],
                         np.einsum("ij,ijk->ik", weights, positions[corners]), normal,
-                        shade[rows].astype(np.float64), corners, weights, sources, entry["node_vertices"])
+                        shade[rows].astype(np.float64), corners, weights, sources, entry["node_vertices"],
+                        has_shade=has_shade)
         result = painter["fn"](s)
         roughness = None
         metallic = None
@@ -2903,7 +2924,13 @@ def _paint_colors(
         else:
             raw_color = result
 
-        color = np.asarray(raw_color, dtype=np.float64)
+        raw_color_arr = np.asarray(raw_color)
+        if raw_color_arr.dtype.kind not in ("i", "u", "f"):
+            raise ValueError(
+                f"The paint function for {mat_name!r} must return real numeric colours, "
+                f"got dtype {raw_color_arr.dtype}"
+            )
+        color = np.asarray(raw_color_arr, dtype=np.float64)
         if color.ndim != 2 or color.shape[0] != len(s) or color.shape[1] not in (3, 4) or not np.all(np.isfinite(color)):
             raise ValueError(
                 f"The paint function for {mat_name!r} must return finite colours with shape "
@@ -2917,7 +2944,8 @@ def _paint_colors(
             )
         color = np.clip(color, 0.0, 1.0)
         shaded = color.copy()
-        shaded[:, :3] *= (1 - painter["shadow"] * s.shade)[:, None]
+        if painter["shadow"] > 0 and has_shade:
+            shaded[:, :3] = np.clip(shaded[:, :3] * (1 - painter["shadow"] * s._shade)[:, None], 0.0, 1.0)
         return color, shaded, roughness, metallic, keys
 
     if n > _PAINT_BLOCK:
@@ -3105,7 +3133,7 @@ class Model(_BuilderMixin):
 
     def paint(
         self, material: str, fn: Callable[[PaintPoints], Any], *, size: int = 2048,
-        shadow: float = 0.5, shadow_reach: float | None = None, rays: int = 64,
+        shadow: float = 0.5, shadow_reach: float | None = None, rays: int | None = None,
         shadow_exclude: Sequence[Any] | None = None, shadow_self_only: bool = False,
     ) -> "Model":
         """Colour every mesh that uses `material` with a numpy function of position.
@@ -3117,12 +3145,28 @@ class Model(_BuilderMixin):
         (N,) in [0, 1]. Large pictures call `fn` from several threads with blocks of points. Creases and
         contact areas darken RGB by up to `shadow` and leave alpha, roughness, and metallic unchanged.
         `shadow_reach` is the longest shadow distance in model units. The default is 12 percent of the model
-        diagonal. Painting runs when the model is saved, drawn, exported, or pushed, and again after a mesh
-        or material changes.
+        diagonal. `rays` sets the ambient-occlusion ray count per texel. When `rays` is `None`, the SDK
+        casts 64 rays if `shadow > 0` and 0 rays if `shadow == 0`. Reading `s.shade` requires a positive
+        ray count, so pass `rays=64` when `shadow=0`. Painting runs when the model is saved, drawn,
+        exported, or pushed, and again after a mesh or material changes.
         """
         entry = next((m for m in self._materials if m["name"] == material), None)
         if entry is None:
             raise KeyError(material)
+        shadow_val = _finite_float(shadow, "shadow")
+        if not 0.0 <= shadow_val <= 1.0:
+            raise ValueError(f"shadow must be in [0, 1], got {shadow!r}")
+        if rays is None:
+            effective_rays = 64 if shadow_val > 0.0 else 0
+        else:
+            if isinstance(rays, bool):
+                raise ValueError(f"rays must be an integer in [0, {_MAX_SHADE_RAYS}], got {rays!r}")
+            try:
+                effective_rays = operator.index(rays)
+            except TypeError as exc:
+                raise ValueError(f"rays must be an integer in [0, {_MAX_SHADE_RAYS}], got {rays!r}") from exc
+            if not 0 <= effective_rays <= _MAX_SHADE_RAYS:
+                raise ValueError(f"rays must be in [0, {_MAX_SHADE_RAYS}], got {rays!r}")
         exclude = [str(getattr(n, "id", n)) for n in (shadow_exclude or ())]
         paint_spec: dict[str, Any] = {"size": int(size)}
         if exclude:
@@ -3132,9 +3176,9 @@ class Model(_BuilderMixin):
         entry["paint"] = paint_spec
         self._painters[material] = {
             "fn": fn,
-            "shadow": _finite_float(shadow, "shadow"),
+            "shadow": shadow_val,
             "reach": None if shadow_reach is None else _finite_float(shadow_reach, "shadow_reach"),
-            "rays": int(rays),
+            "rays": effective_rays,
             "shadow_exclude": exclude,
             "shadow_self_only": bool(shadow_self_only),
         }
@@ -3657,8 +3701,7 @@ class Model(_BuilderMixin):
                 doc.write_text(text, encoding="utf-8")
                 cmd = [binary, "atlas", str(doc), "--out", str(pathlib.Path(tmp) / "atlas.bin")]
                 for name, painter in self._painters.items():
-                    rays = painter["rays"] if painter["shadow"] > 0 else 0
-                    cmd.extend(["--shade", name, str(rays), str((painter["reach"] or 0) * unit)])
+                    cmd.extend(["--shade", name, str(painter["rays"]), str((painter["reach"] or 0) * unit)])
                 atlas = _run_cli_json(cmd)
                 words = np.fromfile(pathlib.Path(tmp) / "atlas.bin", dtype="<u4")
             at = 0

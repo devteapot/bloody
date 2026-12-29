@@ -961,6 +961,15 @@ class FieldAndPaintTests(unittest.TestCase):
             ("metallic scalar", lambda s: {"color": np.ones((len(s), 3)), "metallic": 0.5}, "metallic"),
             ("roughness nan", lambda s: {"color": np.ones((len(s), 3)), "roughness": np.full(len(s), np.nan)}, "roughness"),
             ("metallic inf", lambda s: {"color": np.ones((len(s), 3)), "metallic": np.full(len(s), np.inf)}, "metallic"),
+            ("complex color", lambda s: np.full((len(s), 3), 0.4 + 1j), "real numeric"),
+            ("complex roughness", lambda s: {"color": np.ones((len(s), 3)), "roughness": np.full(len(s), 0.4 + 1j)}, "real numeric"),
+            ("complex metallic infj", lambda s: {"color": np.ones((len(s), 3)), "metallic": np.full(len(s), 0.4 + np.inf * 1j)}, "real numeric"),
+            ("object complex color", lambda s: np.full((len(s), 3), np.complex128(complex(0.4, np.inf)), dtype=object), "real numeric"),
+            ("object complex roughness", lambda s: {"color": np.ones((len(s), 3)), "roughness": np.full(len(s), np.complex128(complex(0.4, np.inf)), dtype=object)}, "real numeric"),
+            ("object complex metallic", lambda s: {"color": np.ones((len(s), 3)), "metallic": np.full(len(s), np.complex128(complex(0.4, np.inf)), dtype=object)}, "real numeric"),
+            ("structured complex color", lambda s: np.full((len(s), 3), (complex(0.4, np.inf),), dtype=[("value", "c16")]), "real numeric"),
+            ("structured complex roughness", lambda s: {"color": np.ones((len(s), 3)), "roughness": np.full(len(s), (complex(0.4, np.inf),), dtype=[("value", "c16")])}, "real numeric"),
+            ("structured complex metallic", lambda s: {"color": np.ones((len(s), 3)), "metallic": np.full(len(s), (complex(0.4, np.inf),), dtype=[("value", "c16")])}, "real numeric"),
         ]
         for label, fn, pattern in bad_cases:
             with self.subTest(label):
@@ -1006,6 +1015,87 @@ class FieldAndPaintTests(unittest.TestCase):
             mm._paint(bin_path=BINARY)
         self.assertEqual(sum(n > (1 << 12) for n in mismatch_calls), 1)
         self.assertNotIn("metallic_roughness_png", mm._materials[0]["paint"])
+
+    def test_paint_rays_default_override_and_zero_ray_shade_guard(self):
+        m = sdk.Model("ShadeGuard")
+        coat = m.material("coat", "#808080")
+        stone = m.material("stone")
+        m.box("Box", (0, 50, 0), (100, 100, 100), coat)
+        m.box("Roof", (0, 115, 0), (160, 20, 160), stone)
+
+        for bad_rays in (-1, True, -0.5, 0.9, "16", 4097):
+            with self.subTest(bad_rays=bad_rays):
+                with self.assertRaisesRegex(ValueError, "rays"):
+                    m.paint("coat", lambda s: np.ones((len(s), 3)), rays=bad_rays)
+        for bad_shadow in (-0.1, 1.01, 2.0):
+            with self.subTest(bad_shadow=bad_shadow):
+                with self.assertRaisesRegex(ValueError, "shadow"):
+                    m.paint("coat", lambda s: np.ones((len(s), 3)), shadow=bad_shadow)
+        # Upper boundary shadow=1.0 and numpy integer rays succeed cleanly.
+        m.paint("coat", lambda s: np.ones((len(s), 3)), size=64, shadow=1.0, rays=np.int64(16))
+        m._paint(bin_path=BINARY)
+        _, rgb_full_shadow = self.decode_png(base64.b64decode(m._materials[0]["paint"]["png"]))
+        self.assertGreaterEqual(int(rgb_full_shadow.min()), 0)
+        self.assertLessEqual(int(rgb_full_shadow.max()), 255)
+
+        real_run = sdk._run_cli_json
+        cmds = []
+
+        def spy_run(cmd, failed_ok=False):
+            cmds.append(list(cmd))
+            return real_run(cmd, failed_ok=failed_ok)
+
+        def last_shade_rays():
+            idx = cmds[-1].index("--shade")
+            self.assertEqual(cmds[-1][idx + 1], "coat")
+            return cmds[-1][idx + 2]
+
+        with patch.object(sdk, "_run_cli_json", side_effect=spy_run):
+            # (a) shadow=0 with default rays=None passes 0 rays and guards s.shade (including in block mode).
+            m.paint("coat", lambda s: np.repeat(s.shade[:, None], 3, axis=1), size=128, shadow=0)
+            with patch.object(sdk, "_PAINT_BLOCK", 1 << 10):
+                with self.assertRaisesRegex(ValueError, "rays=64"):
+                    m._paint(bin_path=BINARY)
+            self.assertEqual(last_shade_rays(), "0")
+
+            # shadow=0.5 with explicit rays=0 passes 0 rays, does not darken RGB, and guards s.shade.
+            m.paint("coat", lambda s: np.full((len(s), 3), (0.8, 0.4, 0.2)), size=64, shadow=0.5, rays=0)
+            m._paint(bin_path=BINARY)
+            self.assertEqual(last_shade_rays(), "0")
+            _, rgb_zero = self.decode_png(base64.b64decode(m._materials[0]["paint"]["png"]))
+            self.assertTrue(np.all(rgb_zero == np.array([204, 102, 51], dtype=np.uint8)))
+            m.paint("coat", lambda s: np.repeat(s.shade[:, None], 3, axis=1), size=64, shadow=0.5, rays=0)
+            with self.assertRaisesRegex(ValueError, "rays=64"):
+                m._paint(bin_path=BINARY)
+
+            # (b) shadow=0 with explicit rays=16 passes 16 rays, exposes non-zero s.shade, and leaves RGB undarkened.
+            shade_max = [0.0]
+
+            def read_shade_exact_rgb(s):
+                shade_max[0] = max(shade_max[0], float(s.shade.max()))
+                return np.full((len(s), 3), (0.8, 0.4, 0.2))
+
+            m.paint("coat", read_shade_exact_rgb, size=128, shadow=0, rays=16)
+            m._paint(bin_path=BINARY)
+            self.assertEqual(last_shade_rays(), "16")
+            self.assertGreater(shade_max[0], 0.2)
+            _, rgb_unshaded = self.decode_png(base64.b64decode(m._materials[0]["paint"]["png"]))
+            self.assertTrue(np.all(rgb_unshaded == np.array([204, 102, 51], dtype=np.uint8)))
+
+            # (c) shadow=0.5 with default rays=None passes 64 rays, computes s.shade, and darkens RGB.
+            shade_max_default = [0.0]
+
+            def read_shade_default(s):
+                shade_max_default[0] = max(shade_max_default[0], float(s.shade.max()))
+                return np.full((len(s), 3), (0.8, 0.4, 0.2))
+
+            m.paint("coat", read_shade_default, size=128, shadow=0.5)
+            m._paint(bin_path=BINARY)
+            self.assertEqual(last_shade_rays(), "64")
+            self.assertGreater(shade_max_default[0], 0.2)
+            _, rgb_shaded = self.decode_png(base64.b64decode(m._materials[0]["paint"]["png"]))
+            self.assertGreater(int(rgb_shaded[:, :, 0].max()) - int(rgb_shaded[:, :, 0].min()), 20)
+            self.assertLess(int(rgb_shaded[:, :, 0].min()), 160)
 
     def test_failed_commands_leave_no_older_output(self):
         binary = str(sdk._resolve_bin())
