@@ -1531,8 +1531,8 @@ const pbrHdrPassIdx = pbrLog.renderPasses.findIndex(
 assert.ok(pbrHdrPassIdx > 0, "PBR HDR main pass must execute after shadow/depth passes");
 const pbrHdrPass = pbrLog.renderPasses[pbrHdrPassIdx];
 assert.ok(
-  pbrHdrPass.indexedDraws.length >= 4,
-  `PBR HDR main pass must draw cube, alpha-masked sprite, and two custom-material cubes, got ${pbrHdrPass.indexedDraws.length} indexed draws`,
+  pbrHdrPass.indexedDraws.length >= 5,
+  `PBR HDR main pass must draw cube, alpha-masked sprite, two opaque custom cubes, and one blended custom quad, got ${pbrHdrPass.indexedDraws.length} indexed draws`,
 );
 
 // Verify M2 custom lit PBR materials share one shader pipeline across two distinct @group(1) uniform buffers.
@@ -1545,6 +1545,10 @@ assert.equal(
   3,
   `expected 3 compiled pipelines (normal, mirrored, double-sided) for 1 custom shader, got ${customMatPipelines.length}`,
 );
+for (const p of customMatPipelines) {
+  assert.equal(p.desc.fragment.targets[0].blend, undefined, "opaque custom pipeline must not enable alpha blending");
+  assert.equal(p.desc.depthStencil.depthWriteEnabled, true, "opaque custom pipeline must enable depth writes");
+}
 
 const customDraws = pbrHdrPass.indexedDraws.filter((d) => d.pipeline?.desc?.fragment?.module === customMatShader);
 assert.equal(customDraws.length, 2, `expected 2 custom-material indexed draws in PBR HDR pass, got ${customDraws.length}`);
@@ -1558,13 +1562,55 @@ assert.ok(
   "custom material pipeline auto layout must include @group(1) @binding(0)",
 );
 
+// Verify static blended custom PBR material compiles 3 alpha-blended pipelines, skips shadow/prepass, and draws in the transparent section.
+const customBlendShaders = pbrLog.shaders.filter((s) => s.code.includes("u_custom_blend"));
+assert.equal(customBlendShaders.length, 1, `expected exactly 1 blended custom shader module, got ${customBlendShaders.length}`);
+const customBlendShader = customBlendShaders[0];
+const customBlendPipelines = pbrLog.renderPipelines.filter((p) => p.desc.fragment?.module === customBlendShader);
+assert.equal(
+  customBlendPipelines.length,
+  3,
+  `expected 3 compiled pipelines (normal, mirrored, double-sided) for blended custom shader, got ${customBlendPipelines.length}`,
+);
+const expectedAlphaBlend = blendStateFromCode(BLEND_ALPHA);
+for (const p of customBlendPipelines) {
+  assert.deepEqual(p.desc.fragment.targets[0].blend, expectedAlphaBlend, "blended custom pipeline must use standard alpha blending");
+  assert.equal(p.desc.depthStencil.depthWriteEnabled, false, "blended custom pipeline must disable depth writes");
+  assert.equal(p.desc.depthStencil.depthCompare, "greater-equal", "blended custom pipeline must keep Reverse-Z depth test");
+}
+const customBlendDraws = pbrHdrPass.indexedDraws.filter((d) => d.pipeline?.desc?.fragment?.module === customBlendShader);
+assert.equal(customBlendDraws.length, 1, `expected 1 blended custom indexed draw in PBR HDR pass, got ${customBlendDraws.length}`);
+assert.equal(
+  customBlendDraws[0].pipeline.desc.primitive.cullMode,
+  "none",
+  "double-sided blended custom draw must bind the double-sided (cullMode='none') blended pipeline",
+);
+assert.equal(
+  pbrHdrPass.indexedDraws[pbrHdrPass.indexedDraws.length - 1],
+  customBlendDraws[0],
+  "blended custom draw must execute in the transparent section after opaque draws",
+);
+for (const dp of pbrDepthOnlyPasses) {
+  assert.ok(
+    dp.indexedDraws.every((d) => d.pipeline?.desc?.fragment?.module !== customBlendShader),
+    "blended custom draw must skip shadow and depth prepass passes",
+  );
+}
+
 const group1Binds = pbrHdrPass.bindGroups.filter((b) => b.index === 1);
-assert.equal(group1Binds.length, 2, `expected 2 @group(1) bind group binds in PBR HDR pass, got ${group1Binds.length}`);
+assert.equal(group1Binds.length, 3, `expected 3 @group(1) bind group binds in PBR HDR pass (2 opaque + 1 blended), got ${group1Binds.length}`);
 const customBg1 = customDraws[0].bindGroups.get(1);
 const customBg2 = customDraws[1].bindGroups.get(1);
-assert.ok(customBg1 && customBg2, "both custom-material draws must bind @group(1)");
-assert.equal(group1Binds[0].bg.id, customBg1.id, "first @group(1) setBindGroup must match first custom draw");
-assert.equal(group1Binds[1].bg.id, customBg2.id, "second @group(1) setBindGroup must match second custom draw");
+const customBlendBg = customBlendDraws[0].bindGroups.get(1);
+assert.ok(customBg1 && customBg2 && customBlendBg, "all custom-material draws must bind @group(1)");
+assert.equal(group1Binds[0].bg.id, customBg1.id, "first @group(1) setBindGroup must match first opaque custom draw");
+assert.equal(group1Binds[1].bg.id, customBg2.id, "second @group(1) setBindGroup must match second opaque custom draw");
+assert.equal(group1Binds[2].bg.id, customBlendBg.id, "third @group(1) setBindGroup must match blended custom draw");
+assert.equal(customBlendBg.layout.ownerId, customBlendDraws[0].pipeline.id, "blended @group(1) bind group must match blended pipeline layout");
+assert.equal(customBlendBg.layout.index, 1, "blended bind group must target group index 1");
+const customBlendEntry = customBlendBg.entries.find((e) => e.binding === 0);
+assert.equal(customBlendEntry?.resource?.buffer?.__kind, "buffer", "blended @group(1) binding 0 must bind a uniform buffer");
+assert.ok(customBlendEntry.resource.buffer.destroyed, "blended custom uniform buffer must be destroyed on teardown");
 assert.notEqual(customBg1.id, customBg2.id, "the two custom-material draws must bind distinct @group(1) bind groups");
 assert.equal(customBg1.layout.ownerId, customDraws[0].pipeline.id, "custom @group(1) bind group 1 must match shared pipeline layout");
 assert.equal(customBg1.layout.index, 1, "custom bind group 1 must target group index 1");

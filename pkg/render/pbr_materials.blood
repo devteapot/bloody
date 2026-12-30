@@ -15,7 +15,16 @@ pub fn render.MaterialShaderHandle.is_valid(h: render.MaterialShaderHandle) -> b
 	h.gen != 0u32
 }
 
-/// Generational handle to a custom opaque or alpha-masked PBR material instance created via
+/// Pipeline blend mode for a compiled custom PBR material shader.
+/// `Opaque` shaders accept `AlphaMode.Opaque` and `AlphaMode.Mask` draws with depth writes enabled.
+/// `Blend` shaders accept `AlphaMode.Blend` draws with alpha blending and depth writes disabled.
+@derive(Copy, bloody_core.CanonicalEq, std.Hash, std.Show, std.Json)
+pub enum render.CustomMaterialBlend {
+	Opaque
+	Blend
+}
+
+/// Generational handle to a custom PBR material instance created via
 /// `render.GpuCache.create_material` or `render.GpuCache.create_material_unbound`.
 @derive(Copy, bloody_core.CanonicalEq, std.Hash, std.Show, std.Json)
 pub struct render.MaterialHandle {
@@ -30,10 +39,11 @@ pub fn render.MaterialHandle.is_valid(h: render.MaterialHandle) -> bool {
 	h.gen != 0u32
 }
 
-/// Encapsulated store of custom PBR material shaders, their opaque render pipelines, and material instances.
+/// Encapsulated store of custom PBR material shaders, their render pipelines, and material instances.
 pub linear struct render.MaterialRegistry {
 	priv shader_gens: Vec<u32>
 	priv shader_alive: Vec<bool>
+	priv shader_blended: Vec<bool>
 	priv shader_ref_counts: Vec<u32>
 	priv shader_slot: Vec<u64>
 	priv shader_free_ids: Vec<u32>
@@ -45,6 +55,7 @@ pub linear struct render.MaterialRegistry {
 
 	priv mat_gens: Vec<u32>
 	priv mat_alive: Vec<bool>
+	priv mat_blended: Vec<bool>
 	priv mat_shader_ids: Vec<u32>
 	priv mat_has_bindings: Vec<bool>
 	priv mat_bg_slot: Vec<u64>
@@ -58,6 +69,7 @@ priv fn material_registry_new() -> render.MaterialRegistry {
 	render.MaterialRegistry {
 		shader_gens: [],
 		shader_alive: [],
+		shader_blended: [],
 		shader_ref_counts: [],
 		shader_slot: [],
 		shader_free_ids: [],
@@ -68,6 +80,7 @@ priv fn material_registry_new() -> render.MaterialRegistry {
 		shader_owners: [],
 		mat_gens: [],
 		mat_alive: [],
+		mat_blended: [],
 		mat_shader_ids: [],
 		mat_has_bindings: [],
 		mat_bg_slot: [],
@@ -146,7 +159,7 @@ priv fn material_registry_bind_pass(
 	has_bindings: bool,
 	bg_slot: u64,
 ) needs { gpu_api.Gpu } {
-	if pipe_kind == 1u32 {
+	if pipe_kind == 1u32 || pipe_kind == 3u32 {
 		gpu_api.Gpu.set_render_pipeline(mut pass, reg.pipes_double_sided[shader_slot])
 	} else if mirrored {
 		gpu_api.Gpu.set_render_pipeline(mut pass, reg.pipes_mirrored[shader_slot])
@@ -419,9 +432,15 @@ priv fn compose_custom_material_wgsl(wgsl: str) -> str fails { gpu_api.Error } {
 	}
 }
 
-/// Compiles a custom opaque or alpha-masked PBR fragment shader and builds its three static
-/// pipelines for front-face, mirrored-scale, and double-sided draws once for sharing across
-/// `MaterialHandle` instances.
+/// Compiles a custom static PBR fragment shader for `blend` mode and builds its three pipelines
+/// for front-face, mirrored-scale, and double-sided draws once for sharing across `MaterialHandle`
+/// instances.
+///
+/// `CustomMaterialBlend.Opaque` builds depth-writing opaque pipelines for `AlphaMode.Opaque` and
+/// `AlphaMode.Mask` draws (ignoring `MaterialOut.alpha` so masked shadow and depth prepasses match
+/// the main pass). `CustomMaterialBlend.Blend` builds standard alpha-blended pipelines with depth
+/// testing enabled and depth writes disabled for `AlphaMode.Blend` draws, outputting
+/// `clamp(mat_out.alpha, 0.0, 1.0)`.
 ///
 /// Trust model: `wgsl` is trusted application shader source spliced directly into the engine PBR
 /// WGSL module. Do not pass untrusted user-supplied strings. Any `@group(N)` attribute where `N`
@@ -447,19 +466,21 @@ priv fn compose_custom_material_wgsl(wgsl: str) -> str fails { gpu_api.Error } {
 pub fn render.GpuCache.create_material_shader(
 	mut cache: render.GpuCache,
 	wgsl: str,
+	blend: render.CustomMaterialBlend,
 ) -> render.MaterialShaderHandle needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let full_wgsl = compose_custom_material_wgsl(wgsl)?
+	let is_blended = blend == .Blend
 
 	let shader = gpu_api.Gpu.compile_shader(.Wgsl, full_wgsl)?
 	errdefer gpu_api.Gpu.destroy_shader(move shader)
 
-	let pipe_normal = pbr_pipeline(shader, "vs_pbr", pbr_mesh_vertex_layout(), .Back, false)?
+	let pipe_normal = pbr_pipeline(shader, "vs_pbr", pbr_mesh_vertex_layout(), .Back, is_blended)?
 	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_normal)
 
-	let pipe_mirrored = pbr_pipeline(shader, "vs_pbr", pbr_mesh_vertex_layout(), .Front, false)?
+	let pipe_mirrored = pbr_pipeline(shader, "vs_pbr", pbr_mesh_vertex_layout(), .Front, is_blended)?
 	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_mirrored)
 
-	let pipe_double_sided = pbr_pipeline(shader, "vs_pbr", pbr_mesh_vertex_layout(), .None, false)?
+	let pipe_double_sided = pbr_pipeline(shader, "vs_pbr", pbr_mesh_vertex_layout(), .None, is_blended)?
 
 	let slot = cache.custom_materials.shaders.len_linear()
 	cache.custom_materials.shaders.push_linear(move shader)
@@ -471,6 +492,7 @@ pub fn render.GpuCache.create_material_shader(
 		.Some(reused_id) => {
 			let idx = reused_id.to_u64()
 			cache.custom_materials.shader_alive[idx] = true
+			cache.custom_materials.shader_blended[idx] = is_blended
 			cache.custom_materials.shader_ref_counts[idx] = 0u32
 			cache.custom_materials.shader_slot[idx] = slot
 			reused_id
@@ -479,6 +501,7 @@ pub fn render.GpuCache.create_material_shader(
 			let new_id = cache.custom_materials.shader_gens.len().to_u32()
 			cache.custom_materials.shader_gens.push(1u32)
 			cache.custom_materials.shader_alive.push(true)
+			cache.custom_materials.shader_blended.push(is_blended)
 			cache.custom_materials.shader_ref_counts.push(0u32)
 			cache.custom_materials.shader_slot.push(slot)
 			new_id
@@ -488,7 +511,7 @@ pub fn render.GpuCache.create_material_shader(
 	render.MaterialShaderHandle { id: id, gen: cache.custom_materials.shader_gens[id.to_u64()] }
 }
 
-/// Creates a custom opaque PBR material instance bound to `shader` with `@group(1)` `bindings`.
+/// Creates a custom PBR material instance bound to `shader` with `@group(1)` `bindings`.
 ///
 /// The renderer always binds `bindings` at `@group(1)` when drawing this material. Use
 /// `create_material_unbound` for custom shaders that declare zero `@group(1)` bindings.
@@ -505,6 +528,7 @@ pub fn render.GpuCache.create_material(
 		fail gpu_api.Error.InvalidHandle
 	}
 	let sid = shader.id.to_u64()
+	let is_blended = cache.custom_materials.shader_blended[sid]
 	cache.custom_materials.shader_ref_counts[sid] = cache.custom_materials.shader_ref_counts[sid] + 1u32
 
 	let bslot = cache.custom_materials.bind_groups.len_linear()
@@ -514,6 +538,7 @@ pub fn render.GpuCache.create_material(
 		.Some(reused_id) => {
 			let idx = reused_id.to_u64()
 			cache.custom_materials.mat_alive[idx] = true
+			cache.custom_materials.mat_blended[idx] = is_blended
 			cache.custom_materials.mat_shader_ids[idx] = shader.id
 			cache.custom_materials.mat_has_bindings[idx] = true
 			cache.custom_materials.mat_bg_slot[idx] = bslot
@@ -523,6 +548,7 @@ pub fn render.GpuCache.create_material(
 			let new_id = cache.custom_materials.mat_gens.len().to_u32()
 			cache.custom_materials.mat_gens.push(1u32)
 			cache.custom_materials.mat_alive.push(true)
+			cache.custom_materials.mat_blended.push(is_blended)
 			cache.custom_materials.mat_shader_ids.push(shader.id)
 			cache.custom_materials.mat_has_bindings.push(true)
 			cache.custom_materials.mat_bg_slot.push(bslot)
@@ -534,7 +560,7 @@ pub fn render.GpuCache.create_material(
 	render.MaterialHandle { id: id, gen: cache.custom_materials.mat_gens[id.to_u64()] }
 }
 
-/// Creates a custom opaque PBR material instance for a `shader` that declares zero `@group(1)`
+/// Creates a custom PBR material instance for a `shader` that declares zero `@group(1)`
 /// bindings. The renderer skips `set_render_bind_group(1, ...)` for draws using this material.
 pub fn render.GpuCache.create_material_unbound(
 	mut cache: render.GpuCache,
@@ -544,12 +570,14 @@ pub fn render.GpuCache.create_material_unbound(
 		fail gpu_api.Error.InvalidHandle
 	}
 	let sid = shader.id.to_u64()
+	let is_blended = cache.custom_materials.shader_blended[sid]
 	cache.custom_materials.shader_ref_counts[sid] = cache.custom_materials.shader_ref_counts[sid] + 1u32
 
 	let id: u32 = match cache.custom_materials.mat_free_ids.try_pop() {
 		.Some(reused_id) => {
 			let idx = reused_id.to_u64()
 			cache.custom_materials.mat_alive[idx] = true
+			cache.custom_materials.mat_blended[idx] = is_blended
 			cache.custom_materials.mat_shader_ids[idx] = shader.id
 			cache.custom_materials.mat_has_bindings[idx] = false
 			cache.custom_materials.mat_bg_slot[idx] = 0u64
@@ -559,6 +587,7 @@ pub fn render.GpuCache.create_material_unbound(
 			let new_id = cache.custom_materials.mat_gens.len().to_u32()
 			cache.custom_materials.mat_gens.push(1u32)
 			cache.custom_materials.mat_alive.push(true)
+			cache.custom_materials.mat_blended.push(is_blended)
 			cache.custom_materials.mat_shader_ids.push(shader.id)
 			cache.custom_materials.mat_has_bindings.push(false)
 			cache.custom_materials.mat_bg_slot.push(0u64)
@@ -606,6 +635,7 @@ pub fn render.GpuCache.destroy_material(
 	}
 
 	cache.custom_materials.mat_alive[idx] = false
+	cache.custom_materials.mat_blended[idx] = false
 	cache.custom_materials.mat_has_bindings[idx] = false
 	cache.custom_materials.mat_gens[idx] = material_next_gen(cache.custom_materials.mat_gens[idx])
 	cache.custom_materials.mat_free_ids.push(h.id)
@@ -613,7 +643,7 @@ pub fn render.GpuCache.destroy_material(
 	true
 }
 
-/// Destroys a compiled custom material shader and its three opaque pipelines.
+/// Destroys a compiled custom material shader and its three pipelines.
 /// Returns `false` if `h` is stale, invalid, or still referenced by any live `MaterialHandle`.
 pub fn render.GpuCache.destroy_material_shader(
 	mut cache: render.GpuCache,
@@ -658,6 +688,7 @@ pub fn render.GpuCache.destroy_material_shader(
 	}
 
 	cache.custom_materials.shader_alive[idx] = false
+	cache.custom_materials.shader_blended[idx] = false
 	cache.custom_materials.shader_gens[idx] = material_next_gen(cache.custom_materials.shader_gens[idx])
 	cache.custom_materials.shader_free_ids.push(h.id)
 	true
