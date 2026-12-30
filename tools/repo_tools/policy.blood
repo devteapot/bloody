@@ -1,0 +1,1059 @@
+namespace repo_tools
+
+@derive(std.Eq, std.Show)
+pub struct repo_tools.PolicyViolation {
+	pub rule: str
+	pub message: str
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct repo_tools.PolicySummary {
+	pub pkg_count: u64 = 0u64
+	pub wasm_root_count: u64 = 0u64
+	pub checked_files: u64 = 0u64
+	pub tracked_oversized_files: u64 = 0u64
+	pub lint_total: u64 = 0u64
+}
+
+pub struct repo_tools.PolicyResult {
+	pub violations: Vec<PolicyViolation>
+	pub summary: PolicySummary
+}
+
+@derive(std.Json)
+pub struct repo_tools.PolicyBaseline {
+	pub max_lines: u64 = 2500u64
+	pub wasm_roots: Vec<str> = []
+	pub rule1_std_sys_exceptions: Map<str, str> = Map.new()
+	pub rule2_missing_caps_or_ffi_exceptions: Map<str, str> = Map.new()
+	pub max_lines_exceptions: Map<str, u64> = Map.new()
+	pub lint_baseline: Map<str, u64> = Map.new()
+}
+
+@derive(std.Json)
+priv struct LintFinding {
+	pub rule: str = "unknown"
+}
+
+@derive(std.Json)
+priv struct LintReport {
+	pub findings: Vec<LintFinding>
+}
+
+@derive(std.Eq, Copy)
+priv enum TokKind {
+	Ident
+	Str
+	Punct
+}
+
+priv struct ManifestTok {
+	pub kind: TokKind
+	pub value: str
+}
+
+pub struct repo_tools.ManifestDep {
+	pub name: str
+	pub allow_ffi: bool
+	pub is_external: bool
+}
+
+pub struct repo_tools.PackageManifest {
+	pub name: str
+	pub entry: Option<str>
+	pub has_caps: bool
+	pub has_ffi: bool
+	pub deps: Vec<ManifestDep>
+	pub test_deps: Vec<ManifestDep>
+	pub manifest_path: str
+}
+
+priv struct PkgRecord {
+	pub manifest: PackageManifest
+	pub root_name: str
+	pub dir_rel: str
+	pub dir_full: str
+}
+
+priv struct WalkedFile {
+	pub full: str
+	pub rel: str
+}
+
+priv fn tokenize_manifest(source: str) -> Vec<ManifestTok> {
+	let tokens: Vec<ManifestTok> = []
+	let n = source.len()
+	loop (i: u64 = 0u64) {
+		if i >= n {
+			break tokens
+		}
+		let ch = source.byte(i)
+		if ch == 32u8 || ch == 9u8 || ch == 13u8 || ch == 10u8 {
+			continue(i + 1u64)
+		}
+		if ch == 47u8 && i + 1u64 < n && source.byte(i + 1u64) == 47u8 {
+			let j = i + 2u64
+			loop (k: u64 = j) {
+				if k < n && source.byte(k) != 10u8 {
+					continue(k + 1u64)
+				}
+				j = k
+				break ()
+			}
+			continue(j)
+		}
+		if ch == 47u8 && i + 1u64 < n && source.byte(i + 1u64) == 42u8 {
+			let j = i + 2u64
+			loop (k: u64 = j, depth: u64 = 1u64) {
+				if k >= n || depth == 0u64 {
+					j = k
+					break ()
+				}
+				if source.byte(k) == 47u8 && k + 1u64 < n && source.byte(k + 1u64) == 42u8 {
+					continue(k + 2u64, depth + 1u64)
+				} else if source.byte(k) == 42u8 && k + 1u64 < n && source.byte(k + 1u64) == 47u8 {
+					continue(k + 2u64, depth - 1u64)
+				} else {
+					continue(k + 1u64, depth)
+				}
+			}
+			continue(j)
+		}
+		if ch == 34u8 {
+			let val = std.bytes.Bytes.new()
+			let j = i + 1u64
+			loop (k: u64 = j) {
+				if k >= n || source.byte(k) == 34u8 {
+					j = k
+					break ()
+				}
+				if source.byte(k) == 92u8 && k + 1u64 < n {
+					val.push_byte(source.byte(k + 1u64))
+					continue(k + 2u64)
+				}
+				val.push_byte(source.byte(k))
+				continue(k + 1u64)
+			}
+			if j < n {
+				j = j + 1u64
+			}
+			tokens.push(ManifestTok { kind: .Str, value: std.text.from_utf8_lossy(val.view_of()) })
+			continue(j)
+		}
+		if ch == 123u8 || ch == 125u8 || ch == 91u8 || ch == 93u8 || ch == 58u8 || ch == 44u8 || ch == 46u8 {
+			tokens.push(ManifestTok { kind: .Punct, value: source[i..i + 1u64].clone() })
+			continue(i + 1u64)
+		}
+		if repo_tools.is_ascii_ident_or_dash(ch) {
+			let start = i
+			let j = i
+			loop (k: u64 = j) {
+				if k < n && repo_tools.is_ascii_ident_or_dash(source.byte(k)) {
+					continue(k + 1u64)
+				}
+				j = k
+				break ()
+			}
+			tokens.push(ManifestTok { kind: .Ident, value: source[start..j].clone() })
+			continue(j)
+		}
+		continue(i + 1u64)
+	}
+}
+
+priv fn tok_is_punct(tokens: [ManifestTok], idx: u64, val: str) -> bool {
+	idx < tokens.len && tokens[idx].kind is .Punct && tokens[idx].value == val
+}
+
+priv fn parse_dep_object(tokens: [ManifestTok], idx: u64) -> (Option<ManifestDep>, u64) {
+	let name: Option<str> = .None
+	let allow_ffi = false
+	let is_external = false
+	let next_idx = loop (i: u64 = idx + 1u64, depth: u64 = 1u64) {
+		if i >= tokens.len || depth == 0u64 {
+			break i
+		}
+		let tok = tokens[i]
+		if tok.kind is .Punct && (tok.value == "{" || tok.value == "[") {
+			continue(i + 1u64, depth + 1u64)
+		}
+		if tok.kind is .Punct && (tok.value == "}" || tok.value == "]") {
+			continue(i + 1u64, depth - 1u64)
+		}
+		if depth == 1u64 && tok.kind is .Ident && tok_is_punct(tokens, i + 1u64, ":") {
+			let key = tok.value
+			if key == "name" && i + 2u64 < tokens.len && tokens[i + 2u64].kind is .Str {
+				name = .Some(tokens[i + 2u64].value.clone())
+				continue(i + 3u64, depth)
+			}
+			if key == "allow_ffi" && i + 2u64 < tokens.len && tokens[i + 2u64].kind is .Ident {
+				allow_ffi = tokens[i + 2u64].value == "true"
+				continue(i + 3u64, depth)
+			}
+			if key == "source" {
+				is_external = true
+				continue(i + 2u64, depth)
+			}
+		}
+		continue(i + 1u64, depth)
+	}
+	let dep: Option<ManifestDep> = match name {
+		.Some(n) => Option.Some(ManifestDep { name: n, allow_ffi, is_external })
+		.None => Option.None
+	}
+	(dep, next_idx)
+}
+
+priv fn parse_deps_array(tokens: [ManifestTok], idx: u64) -> (Vec<ManifestDep>, u64) {
+	let deps: Vec<ManifestDep> = []
+	let next_idx = loop (i: u64 = idx + 1u64, depth: u64 = 1u64) {
+		if i >= tokens.len || depth == 0u64 {
+			break i
+		}
+		let tok = tokens[i]
+		if depth == 1u64 && tok.kind is .Ident && tok.value == "Dep" && tok_is_punct(tokens, i + 1u64, "{") {
+			let parsed = parse_dep_object(tokens, i + 1u64)
+			if parsed.0 is .Some(d) {
+				deps.push(d)
+			}
+			continue(parsed.1, depth)
+		}
+		if tok.kind is .Punct && (tok.value == "[" || tok.value == "{") {
+			continue(i + 1u64, depth + 1u64)
+		}
+		if tok.kind is .Punct && (tok.value == "]" || tok.value == "}") {
+			continue(i + 1u64, depth - 1u64)
+		}
+		continue(i + 1u64, depth)
+	}
+	(deps, next_idx)
+}
+
+priv fn skip_value(tokens: [ManifestTok], idx: u64) -> u64 {
+	let i = idx
+	if i >= tokens.len {
+		return i
+	}
+	if tokens[i].kind is .Punct && tokens[i].value == "." {
+		i = i + 1u64
+		if i < tokens.len && tokens[i].kind is .Ident {
+			i = i + 1u64
+		}
+	} else if tokens[i].kind is .Ident || tokens[i].kind is .Str {
+		i = i + 1u64
+	}
+	if i < tokens.len && tokens[i].kind is .Punct && (tokens[i].value == "{" || tokens[i].value == "[") {
+		loop (k: u64 = i + 1u64, depth: u64 = 1u64) {
+			if k >= tokens.len || depth == 0u64 {
+				i = k
+				break ()
+			}
+			let v = tokens[k].value
+			if tokens[k].kind is .Punct && (v == "{" || v == "[") {
+				continue(k + 1u64, depth + 1u64)
+			} else if tokens[k].kind is .Punct && (v == "}" || v == "]") {
+				continue(k + 1u64, depth - 1u64)
+			} else {
+				continue(k + 1u64, depth)
+			}
+		}
+	}
+	i
+}
+
+pub fn repo_tools.parse_package_manifest(source: str, manifest_path: str) -> PackageManifest fails { ToolError } {
+	let tokens = tokenize_manifest(source)
+	let tv = tokens.view_of()
+	let start = loop (k: u64 = 0u64) {
+		if k >= tv.len {
+			break k
+		}
+		if tv[k].kind is .Ident && tv[k].value == "Package" {
+			break k
+		}
+		continue(k + 1u64)
+	}
+	if start >= tv.len || !tok_is_punct(tv, start + 1u64, "{") {
+		fail ToolError.Failed { msg: "Invalid package manifest (missing Package { ... }): $manifest_path" }
+	}
+	let name: Option<str> = .None
+	let entry: Option<str> = .None
+	let has_caps = false
+	let has_ffi = false
+	let deps: Vec<ManifestDep> = []
+	let test_deps: Vec<ManifestDep> = []
+
+	loop (i: u64 = start + 2u64) {
+		if i >= tv.len {
+			break ()
+		}
+		let tok = tv[i]
+		if tok.kind is .Punct && tok.value == "}" {
+			break ()
+		}
+		if tok.kind is .Punct && tok.value == "," {
+			continue(i + 1u64)
+		}
+		if tok.kind is .Ident && tok_is_punct(tv, i + 1u64, ":") {
+			let key = tok.value
+			let val_idx = i + 2u64
+			if key == "name" && val_idx < tv.len && tv[val_idx].kind is .Str {
+				name = .Some(tv[val_idx].value.clone())
+				continue(val_idx + 1u64)
+			}
+			if key == "entry" && val_idx < tv.len && tv[val_idx].kind is .Str {
+				entry = .Some(tv[val_idx].value.clone())
+				continue(val_idx + 1u64)
+			}
+			if key == "caps" {
+				has_caps = true
+				continue(skip_value(tv, val_idx))
+			}
+			if key == "ffi" {
+				let is_none = tok_is_punct(tv, val_idx, ".") &&
+					val_idx + 1u64 < tv.len &&
+					tv[val_idx + 1u64].kind is .Ident &&
+					tv[val_idx + 1u64].value == "None"
+				has_ffi = !is_none
+				continue(skip_value(tv, val_idx))
+			}
+			if key == "deps" && tok_is_punct(tv, val_idx, "[") {
+				let parsed = parse_deps_array(tv, val_idx)
+				deps = parsed.0
+				continue(parsed.1)
+			}
+			if key == "test_deps" && tok_is_punct(tv, val_idx, "[") {
+				let parsed = parse_deps_array(tv, val_idx)
+				test_deps = parsed.0
+				continue(parsed.1)
+			}
+			continue(skip_value(tv, val_idx))
+		}
+		continue(i + 1u64)
+	}
+
+	let pkg_name = match name {
+		.Some(n) => n
+		.None => fail ToolError.Failed { msg: "Manifest missing package name: $manifest_path" }
+	}
+	PackageManifest {
+		name: pkg_name,
+		entry,
+		has_caps,
+		has_ffi,
+		deps,
+		test_deps,
+		manifest_path: manifest_path.clone(),
+	}
+}
+
+priv fn skip_comment_or_literal(source: str, pos: u64, mut out: std.bytes.Bytes) -> Option<u64> {
+	let n = source.len()
+	let ch = source.byte(pos)
+	if ch == 47u8 && pos + 1u64 < n && source.byte(pos + 1u64) == 47u8 {
+		let j = loop (k: u64 = pos + 2u64) {
+			if k < n && source.byte(k) != 10u8 {
+				continue(k + 1u64)
+			}
+			break k
+		}
+		return .Some(j)
+	}
+	if ch == 47u8 && pos + 1u64 < n && source.byte(pos + 1u64) == 42u8 {
+		let j = loop (k: u64 = pos + 2u64, depth: u64 = 1u64) {
+			if k >= n || depth == 0u64 {
+				break k
+			}
+			if source.byte(k) == 10u8 {
+				out.push_byte(10u8)
+			}
+			if source.byte(k) == 47u8 && k + 1u64 < n && source.byte(k + 1u64) == 42u8 {
+				continue(k + 2u64, depth + 1u64)
+			} else if source.byte(k) == 42u8 && k + 1u64 < n && source.byte(k + 1u64) == 47u8 {
+				continue(k + 2u64, depth - 1u64)
+			} else {
+				continue(k + 1u64, depth)
+			}
+		}
+		return .Some(j)
+	}
+	if ch == 34u8 {
+		let j = loop (k: u64 = pos + 1u64) {
+			if k >= n || source.byte(k) == 34u8 {
+				break k
+			}
+			if source.byte(k) == 10u8 {
+				out.push_byte(10u8)
+			}
+			if source.byte(k) == 92u8 && k + 1u64 < n {
+				if source.byte(k + 1u64) == 10u8 {
+					out.push_byte(10u8)
+				}
+				continue(k + 2u64)
+			}
+			continue(k + 1u64)
+		}
+		return .Some(if j < n { j + 1u64 } else { j })
+	}
+	if ch == 39u8 {
+		let j = loop (k: u64 = pos + 1u64) {
+			if k >= n || source.byte(k) == 39u8 || source.byte(k) == 10u8 {
+				break k
+			}
+			if source.byte(k) == 92u8 && k + 1u64 < n {
+				continue(k + 2u64)
+			}
+			continue(k + 1u64)
+		}
+		return .Some(if j < n && source.byte(j) == 39u8 { j + 1u64 } else { pos + 1u64 })
+	}
+	.None
+}
+
+priv fn skip_test_block(source: str, start_brace: u64, mut out: std.bytes.Bytes) -> u64 {
+	let n = source.len()
+	loop (j: u64 = start_brace + 1u64, depth: u64 = 1u64) {
+		if j >= n || depth == 0u64 {
+			break j
+		}
+		let c = source.byte(j)
+		if c == 10u8 {
+			out.push_byte(10u8)
+			continue(j + 1u64, depth)
+		}
+		if skip_comment_or_literal(source, j, mut out) is .Some(next) {
+			continue(next, depth)
+		}
+		if c == 123u8 {
+			continue(j + 1u64, depth + 1u64)
+		}
+		if c == 125u8 {
+			continue(j + 1u64, depth - 1u64)
+		}
+		continue(j + 1u64, depth)
+	}
+}
+
+pub fn repo_tools.strip_non_code_and_test_blocks(source: str) -> str {
+	let n = source.len()
+	let out = std.bytes.Bytes.with_capacity(n)
+	loop (i: u64 = 0u64, brace_depth: u64 = 0u64) {
+		if i >= n {
+			break ()
+		}
+		let ch = source.byte(i)
+		if ch == 10u8 {
+			out.push_byte(10u8)
+			continue(i + 1u64, brace_depth)
+		}
+		if skip_comment_or_literal(source, i, mut out) is .Some(skipped) {
+			out.push_byte(32u8)
+			continue(skipped, brace_depth)
+		}
+		let prev_is_ident = i > 0u64 && repo_tools.is_ascii_alnum_or_underscore(source.byte(i - 1u64))
+		let next_is_ident = i + 4u64 < n && repo_tools.is_ascii_alnum_or_underscore(source.byte(i + 4u64))
+		if brace_depth == 0u64 && std.text.matches_at(source, i, "test") && !prev_is_ident && !next_is_ident {
+			let j = i + 4u64
+			let nl_count = 0u64
+			loop (k: u64 = j) {
+				if k < n {
+					let b = source.byte(k)
+					if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+						if b == 10u8 {
+							nl_count = nl_count + 1u64
+						}
+						continue(k + 1u64)
+					}
+				}
+				j = k
+				break ()
+			}
+			if j < n && source.byte(j) == 34u8 {
+				j = j + 1u64
+				loop (k: u64 = j) {
+					if k >= n || source.byte(k) == 34u8 {
+						j = k
+						break ()
+					}
+					if source.byte(k) == 10u8 {
+						nl_count = nl_count + 1u64
+					}
+					if source.byte(k) == 92u8 && k + 1u64 < n {
+						continue(k + 2u64)
+					}
+					continue(k + 1u64)
+				}
+				if j < n {
+					j = j + 1u64
+				}
+				loop (k: u64 = j) {
+					if k < n {
+						let b = source.byte(k)
+						if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+							if b == 10u8 {
+								nl_count = nl_count + 1u64
+							}
+							continue(k + 1u64)
+						}
+					}
+					j = k
+					break ()
+				}
+			}
+			if j < n && source.byte(j) == 123u8 {
+				for _ in 0u64..nl_count {
+					out.push_byte(10u8)
+				}
+				let next = skip_test_block(source, j, mut out)
+				continue(next, brace_depth)
+			}
+		}
+		let next_depth = if ch == 123u8 {
+			brace_depth + 1u64
+		} else if ch == 125u8 && brace_depth > 0u64 {
+			brace_depth - 1u64
+		} else {
+			brace_depth
+		}
+		out.push_byte(ch)
+		continue(i + 1u64, next_depth)
+	}
+	std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_test_blood_file(rel: str) -> bool {
+	let base = std.path.file_name_in(.Posix, rel) catch { std.NotFound { .. } => rel.clone() }
+	base == "test.blood" || base == "tests.blood" || base.ends_with("_test.blood") || base.ends_with("_tests.blood")
+}
+
+priv fn has_std_sys_token(line: str) -> bool {
+	let n = line.len()
+	let needle = "std.sys"
+	let m = needle.len()
+	loop (i: u64 = 0u64) {
+		if i + m > n {
+			break false
+		}
+		let found = line.find_from(needle, i) catch { std.NotFound { .. } => break false }
+		let prev_ok = found == 0u64 || !repo_tools.is_ascii_alnum_or_underscore(line.byte(found - 1u64))
+		let after = found + m
+		let next_ok = after >= n || !repo_tools.is_ascii_alnum_or_underscore(line.byte(after))
+		if prev_ok && next_ok {
+			break true
+		}
+		continue(found + 1u64)
+	}
+}
+
+priv fn walk_blood_files_into(dir: str, rel_prefix: str, mut out: Vec<WalkedFile>) needs { std.sys.Fs } fails { ToolError } {
+	let st_res = try std.sys.Fs.stat(dir)
+	match st_res {
+		.Ok(st) => if !(st.kind is .Dir) { return () }
+		.Err(std.sys.IoError { kind: .NotFound, .. }) => return ()
+		.Err(e) => fail ToolError.Failed { msg: "failed to stat '$dir': $e" }
+	}
+	let entries = std.sys.Fs.list(dir) catch {
+		e => fail ToolError.Failed { msg: "failed to list directory '$dir': $e" }
+	}
+	entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+	let flavor = std.path.host_flavor()
+	for entry in entries {
+		let full = std.path.join_in(flavor, dir, entry.name)
+		let rel = if rel_prefix.is_empty() { entry.name.clone() } else { "${rel_prefix}/${entry.name}" }
+		if entry.kind is .Dir {
+			walk_blood_files_into(full, rel, mut out)?
+		} else if entry.kind is .File && entry.name.ends_with(".blood") {
+			out.push(WalkedFile { full, rel })
+		}
+	}
+}
+
+priv fn count_lines(text: str) -> u64 {
+	if text.is_empty() {
+		return 0u64
+	}
+	let count = 0u64
+	for i in 0u64..text.len() {
+		if text.byte(i) == 10u8 {
+			count = count + 1u64
+		}
+	}
+	if text.ends_with("\n") { count } else { count + 1u64 }
+}
+
+priv fn is_generated_blood_file(text: str) -> bool {
+	let lines = text.lines()
+	let limit = if lines.len() < 5u64 { lines.len() } else { 5u64 }
+	for i in 0u64..limit {
+		let low = repo_tools.ascii_lower(lines[i])
+		if low.contains("@generated") || low.contains("code generated") || low.contains("auto-generated") || low.contains("do not edit") {
+			return true
+		}
+	}
+	false
+}
+
+priv fn run_blood_lint(root_dir: str) -> (Map<str, u64>, u64) needs { std.sys.Env, std.sys.Process } fails { ToolError } {
+	let args: Vec<str> = ["lint", "--format=json", "pkg/", "games/"]
+	let env = repo_tools.build_env_with_overrides([], [])
+	let cmd = repo_tools.make_command("blood", args, root_dir, .Some(env), 0u64)
+	let out = std.sys.Process.run_status(cmd) catch {
+		e => fail ToolError.Failed { msg: "Failed to run blood lint: $e" }
+	}
+	let report = std.json.decode<LintReport>(out.stdout) catch {
+		_ => {
+			let detail = repo_tools.format_output_combined(out)
+			let clipped = if detail.len() > 600u64 { detail[0..detail.floor_char_boundary(600u64)].clone() } else { detail }
+			fail ToolError.Failed { msg: "blood lint did not return valid JSON: $clipped" }
+		}
+	}
+	let counts: Map<str, u64> = Map.new()
+	for finding in report.findings {
+		let rule = if finding.rule.is_empty() { "unknown" } else { finding.rule.clone() }
+		let cur = counts.lookup(rule) ?? 0u64
+		counts.insert(move rule, cur + 1u64)
+	}
+	(counts, report.findings.len())
+}
+
+pub fn repo_tools.check_policy(
+	root_dir: str,
+	baseline: PolicyBaseline,
+	lint_override: Option<(Map<str, u64>, u64)>,
+	run_live_lint: bool,
+) -> PolicyResult needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ToolError } {
+	let violations: Vec<PolicyViolation> = []
+	let packages: Map<str, PkgRecord> = Map.new()
+	let pkg_names: Vec<str> = []
+	let pkg_by_dir: Map<str, str> = Map.new()
+	let flavor = std.path.host_flavor()
+
+	let roots: [str; 2] = ["pkg", "games"]
+	for root_name in roots {
+		let root_path = std.path.join_in(flavor, root_dir, root_name)
+		let root_st = try std.sys.Fs.stat(root_path)
+		match root_st {
+			.Ok(st) => if !(st.kind is .Dir) { continue }
+			.Err(std.sys.IoError { kind: .NotFound, .. }) => continue
+			.Err(e) => fail ToolError.Failed { msg: "failed to stat '$root_path': $e" }
+		}
+		let entries = std.sys.Fs.list(root_path) catch {
+			e => fail ToolError.Failed { msg: "failed to list '$root_path': $e" }
+		}
+		entries.sort_by { a, b => std.text.cmp(a.name, b.name) }
+		for entry in entries {
+			if !(entry.kind is .Dir) {
+				continue
+			}
+			let manifest_rel = "${root_name}/${entry.name}/package.blood"
+			let manifest_full = std.path.join_in(flavor, root_dir, manifest_rel)
+			let m_st = try std.sys.Fs.stat(manifest_full)
+			match m_st {
+				.Ok(st) => if !(st.kind is .File) { continue }
+				.Err(std.sys.IoError { kind: .NotFound, .. }) => continue
+				.Err(e) => fail ToolError.Failed { msg: "failed to stat '$manifest_full': $e" }
+			}
+			let src = repo_tools.read_text_file(manifest_full)?
+			let parsed = repo_tools.parse_package_manifest(src, manifest_rel)?
+			let pkg_name = parsed.name.clone()
+			let dir_rel = "${root_name}/${entry.name}"
+			let dir_full = std.path.join_in(flavor, root_path, entry.name)
+			pkg_by_dir.insert(dir_rel.clone(), pkg_name.clone())
+			pkg_names.push(pkg_name.clone())
+			packages.insert(
+				move pkg_name,
+				PkgRecord {
+					manifest: move parsed,
+					root_name: root_name.clone(),
+					dir_rel,
+					dir_full,
+				},
+			)
+		}
+	}
+
+	let pkg_count = 0u64
+	for pname in pkg_names {
+		let pkg = packages.get(pname) catch { std.NotFound { .. } => continue }
+		if pkg.root_name != "pkg" {
+			continue
+		}
+		pkg_count = pkg_count + 1u64
+
+		// Rule 2: Every pkg/*/package.blood must declare caps or ffi.
+		if !pkg.manifest.has_caps && !pkg.manifest.has_ffi && !baseline.rule2_missing_caps_or_ffi_exceptions.contains(pkg.manifest.name) {
+			violations.push(PolicyViolation {
+				rule: "rule2_manifest_caps_or_ffi",
+				message: "${pkg.manifest.manifest_path}: package '${pkg.manifest.name}' must declare top-level 'caps' or 'ffi'",
+			})
+		}
+
+		// Rule 3: No package in pkg/ may depend on studio.
+		for dep in pkg.manifest.deps {
+			if dep.name == "studio" {
+				violations.push(PolicyViolation {
+					rule: "rule3_no_studio_dep",
+					message: "${pkg.manifest.manifest_path}: package '${pkg.manifest.name}' must not depend on 'studio' (deps)",
+				})
+			}
+		}
+		for dep in pkg.manifest.test_deps {
+			if dep.name == "studio" {
+				violations.push(PolicyViolation {
+					rule: "rule3_no_studio_dep",
+					message: "${pkg.manifest.manifest_path}: package '${pkg.manifest.name}' must not depend on 'studio' (test_deps)",
+				})
+			}
+		}
+
+		// Rule 1: Ban std.sys.* in non-test code of domain packages.
+		let rule1_allowed = pkg.manifest.name.ends_with("_native") || baseline.rule1_std_sys_exceptions.contains(pkg.manifest.name)
+		if !rule1_allowed {
+			let files: Vec<WalkedFile> = []
+			walk_blood_files_into(pkg.dir_full, pkg.dir_rel, mut files)?
+			for file in files {
+				if file.rel.ends_with("/package.blood") || is_test_blood_file(file.rel) {
+					continue
+				}
+				let source = repo_tools.read_text_file(file.full)?
+				let stripped = repo_tools.strip_non_code_and_test_blocks(source)
+				let lines = stripped.lines()
+				for idx in 0u64..lines.len() {
+					if has_std_sys_token(lines[idx]) {
+						let line_no = idx + 1u64
+						violations.push(PolicyViolation {
+							rule: "rule1_std_sys",
+							message: "${file.rel}:${line_no}: domain package '${pkg.manifest.name}' must not use std.sys in non-test code",
+						})
+					}
+				}
+			}
+		}
+	}
+
+	// Rule 4: Wasm dependency closures must contain no FFI package except platform_wasm.
+	for root_rel in baseline.wasm_roots {
+		let root_name_opt = pkg_by_dir.lookup(root_rel)
+		let .Some(root_pkg_name) = root_name_opt else {
+			violations.push(PolicyViolation {
+				rule: "rule4_wasm_no_ffi",
+				message: "Configured wasm root '${root_rel}' has no package.blood manifest",
+			})
+			continue
+		}
+		let root_pkg = packages.get(root_pkg_name) catch { std.NotFound { .. } => continue }
+		let visited: Set<str> = Set.new()
+		let _ = visited.insert(root_pkg.manifest.name.clone())
+		let q_dep: Vec<ManifestDep> = []
+		let q_chain: Vec<str> = []
+		for dep in root_pkg.manifest.deps {
+			q_dep.push(ManifestDep { name: dep.name.clone(), allow_ffi: dep.allow_ffi, is_external: dep.is_external })
+			q_chain.push("${root_pkg.manifest.name} -> ${dep.name}")
+		}
+		loop (head: u64 = 0u64) {
+			if head >= q_dep.len() {
+				break ()
+			}
+			let dep_name = q_dep[head].name.clone()
+			let dep_allow_ffi = q_dep[head].allow_ffi
+			let chain = q_chain[head].clone()
+			let has_target = packages.contains(dep_name)
+			if dep_name != "platform_wasm" {
+				if has_target {
+					let target = packages.get(dep_name) catch { std.NotFound { .. } => continue(head + 1u64) }
+					if target.manifest.has_ffi {
+						violations.push(PolicyViolation {
+							rule: "rule4_wasm_no_ffi",
+							message: "${root_rel}: wasm dependency closure includes FFI package '${dep_name}' (${chain})",
+						})
+					}
+				} else if dep_allow_ffi {
+					violations.push(PolicyViolation {
+						rule: "rule4_wasm_no_ffi",
+						message: "${root_rel}: wasm dependency closure includes external FFI dependency '${dep_name}' (${chain})",
+					})
+				}
+			}
+			if has_target && !visited.contains(dep_name) {
+				let _ = visited.insert(dep_name.clone())
+				let target = packages.get(dep_name) catch { std.NotFound { .. } => continue(head + 1u64) }
+				for next_dep in target.manifest.deps {
+					q_dep.push(ManifestDep { name: next_dep.name.clone(), allow_ffi: next_dep.allow_ffi, is_external: next_dep.is_external })
+					q_chain.push("${chain} -> ${next_dep.name}")
+				}
+			}
+			continue(head + 1u64)
+		}
+	}
+
+	// 2,500-line non-growth cap over all non-generated .blood files under pkg/ and games/.
+	let checked_files = 0u64
+	for root_name in roots {
+		let files: Vec<WalkedFile> = []
+		walk_blood_files_into(std.path.join_in(flavor, root_dir, root_name), root_name, mut files)?
+		for file in files {
+			if file.rel.ends_with("/package.blood") {
+				continue
+			}
+			let text = repo_tools.read_text_file(file.full)?
+			if is_generated_blood_file(text) {
+				continue
+			}
+			checked_files = checked_files + 1u64
+			let lines = count_lines(text)
+			let tracked = baseline.max_lines_exceptions.lookup(file.rel)
+			let limit = tracked ?? baseline.max_lines
+			if lines > limit {
+				let kind = match tracked {
+					.Some(v) => "recorded baseline $v"
+					.None => "limit ${baseline.max_lines}"
+				}
+				violations.push(PolicyViolation {
+					rule: "file_line_cap",
+					message: "${file.rel}: $lines lines exceeds $kind",
+				})
+			}
+		}
+	}
+
+	// Lint baseline ratchet.
+	let lint_total = 0u64
+	let lint_data: Option<(Map<str, u64>, u64)> = match lint_override {
+		.Some(pair) => .Some((pair.0.clone(), pair.1))
+		.None => if run_live_lint { .Some(run_blood_lint(root_dir)?) } else { .None }
+	}
+	if lint_data is .Some(pair) {
+		lint_total = pair.1
+		let keys: Vec<str> = []
+		for k in pair.0.keys_view() {
+			keys.push(k.clone())
+		}
+		keys.sort_by { a, b => std.text.cmp(a, b) }
+		for rule in keys {
+			let actual = pair.0.lookup(rule) ?? 0u64
+			let allowed = baseline.lint_baseline.lookup(rule) ?? 0u64
+			if actual > allowed {
+				violations.push(PolicyViolation {
+					rule: "lint_baseline",
+					message: "blood lint rule '$rule' increased to $actual (baseline $allowed)",
+				})
+			}
+		}
+	}
+
+	PolicyResult {
+		violations,
+		summary: PolicySummary {
+			pkg_count,
+			wasm_root_count: baseline.wasm_roots.len(),
+			checked_files,
+			tracked_oversized_files: baseline.max_lines_exceptions.len(),
+			lint_total,
+		},
+	}
+}
+
+priv fn write_synthetic(root_dir: str, rel_path: str, content: str) needs { std.sys.Fs } fails { ToolError } {
+	let flavor = std.path.host_flavor()
+	let full = std.path.join_in(flavor, root_dir, rel_path)
+	let parent = std.path.parent_in(flavor, full) catch { std.NotFound { .. } => root_dir.clone() }
+	std.sys.Fs.make_dir_all(parent) catch {
+		e => fail ToolError.Failed { msg: "mkdir '$parent' failed: $e" }
+	}
+	std.sys.write_text(full, content) catch {
+		e => fail ToolError.Failed { msg: "write '$full' failed: $e" }
+	}
+}
+
+priv fn make_base_synthetic_repo(dir: str) needs { std.sys.Fs } fails { ToolError } {
+	write_synthetic(dir, "pkg/core/package.blood", "Package {\n\tname: \"core\"\n\tcaps: []\n}\n")?
+	write_synthetic(
+		dir,
+		"pkg/core/core.blood",
+		"namespace core;\n// std.sys.Fs in a comment is ignored\npub fn label() -> str { \"std.sys.Fs in string is ignored\" }\ntest \"inline test allows std.sys\" {\n\tlet _ = std.sys.Fs.read_text(\"a\")\n}\ntest {\n\tlet _ = std.sys.Env.var(\"X\")\n}\n",
+	)?
+	write_synthetic(dir, "pkg/core/core_tests.blood", "namespace core;\nfn helper() { let _ = std.sys.Fs.read_text(\"x\") }\n")?
+	write_synthetic(dir, "pkg/studio/package.blood", "Package {\n\tname: \"studio\"\n\tentry: \"studio.main\"\n}\n")?
+	write_synthetic(
+		dir,
+		"pkg/platform_wasm/package.blood",
+		"Package {\n\tname: \"platform_wasm\"\n\tdeps: [\n\t\tDep { name: \"core\" }\n\t]\n\tffi: .Some {\n\t\tvalue: Ffi {\n\t\t\tsymbols: [\"bridge\"]\n\t\t}\n\t}\n}\n",
+	)?
+	write_synthetic(
+		dir,
+		"pkg/wasm_smoke/package.blood",
+		"Package {\n\tname: \"wasm_smoke\"\n\tdeps: [\n\t\tDep { name: \"core\" }\n\t\tDep { name: \"platform_wasm\", allow_ffi: true }\n\t]\n\tffi: .Some {\n\t\tvalue: Ffi {\n\t\t\tsymbols: [\"smoke\"]\n\t\t}\n\t}\n}\n",
+	)?
+	write_synthetic(
+		dir,
+		"games/pong_wasm/package.blood",
+		"Package {\n\tname: \"pong_wasm\"\n\tdeps: [\n\t\tDep { name: \"core\" }\n\t\tDep { name: \"platform_wasm\", allow_ffi: true }\n\t]\n\tffi: Ffi {\n\t\tsymbols: [\"init\"]\n\t}\n}\n",
+	)?
+	write_synthetic(dir, "pkg/core/tracked_big.blood", "namespace core;\n${std.text.repeat("// line\n", 14u64)}")?
+}
+
+priv fn make_base_synthetic_baseline() -> PolicyBaseline {
+	let r1: Map<str, str> = Map.new()
+	r1.insert("studio", "Desktop app")
+	let r2: Map<str, str> = Map.new()
+	r2.insert("studio", "Entry executable")
+	let max_exc: Map<str, u64> = Map.new()
+	max_exc.insert("pkg/core/tracked_big.blood", 15u64)
+	let lint_base: Map<str, u64> = Map.new()
+	lint_base.insert("manual_for_else", 2u64)
+	PolicyBaseline {
+		max_lines: 10u64,
+		wasm_roots: ["games/pong_wasm", "pkg/wasm_smoke", "pkg/platform_wasm"],
+		rule1_std_sys_exceptions: r1,
+		rule2_missing_caps_or_ffi_exceptions: r2,
+		max_lines_exceptions: max_exc,
+		lint_baseline: lint_base,
+	}
+}
+
+priv fn clean_synthetic_lint() -> (Map<str, u64>, u64) {
+	let m: Map<str, u64> = Map.new()
+	m.insert("manual_for_else", 2u64)
+	(m, 2u64)
+}
+
+priv fn assert_has_violation(result: PolicyResult, expected_rule: str, case_name: str) fails { ToolError } {
+	for v in result.violations {
+		if v.rule == expected_rule {
+			return ()
+		}
+	}
+	fail ToolError.Failed { msg: "Self-test '$case_name' expected violation '$expected_rule', got ${result.violations.len()} violation(s)" }
+}
+
+priv fn assert_clean(result: PolicyResult, case_name: str) fails { ToolError } {
+	if !result.violations.is_empty() {
+		fail ToolError.Failed { msg: "Self-test '$case_name' expected 0 violations, got ${result.violations.len()}: ${result.violations[0].message}" }
+	}
+}
+
+pub fn repo_tools.run_policy_self_test() needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { ToolError } {
+	let flavor = std.path.host_flavor()
+	let temp_root = repo_tools.make_temp_dir("bloody-policy-self-test-")?
+	defer repo_tools.remove_tree_quiet(temp_root)
+
+	// 1. Clean baseline passes.
+	let clean_dir = std.path.join_in(flavor, temp_root, "clean")
+	make_base_synthetic_repo(clean_dir)?
+	assert_clean(repo_tools.check_policy(clean_dir, make_base_synthetic_baseline(), .Some(clean_synthetic_lint()), false)?, "clean")?
+
+	// 2. Rule 1: std.sys in domain non-test code fails.
+	let r1_dir = std.path.join_in(flavor, temp_root, "rule1")
+	make_base_synthetic_repo(r1_dir)?
+	write_synthetic(r1_dir, "pkg/core/leak.blood", "namespace core;\npub fn bad() { let _ = std.sys.Fs.read_text(\"x\") }\n")?
+	assert_has_violation(repo_tools.check_policy(r1_dir, make_base_synthetic_baseline(), .Some(clean_synthetic_lint()), false)?, "rule1_std_sys", "rule1_std_sys")?
+
+	// 3. Rule 2: package missing top-level caps and ffi fails.
+	let r2_dir = std.path.join_in(flavor, temp_root, "rule2")
+	make_base_synthetic_repo(r2_dir)?
+	write_synthetic(r2_dir, "pkg/undeclared/package.blood", "Package {\n\tname: \"undeclared\"\n\tdeps: [\n\t\tDep { name: \"core\", caps: [.Fs] }\n\t]\n\tffi: .None\n}\n")?
+	assert_has_violation(repo_tools.check_policy(r2_dir, make_base_synthetic_baseline(), .Some(clean_synthetic_lint()), false)?, "rule2_manifest_caps_or_ffi", "rule2_manifest_caps_or_ffi")?
+
+	// 4. Rule 3: pkg/* depending on studio fails.
+	let r3_dir = std.path.join_in(flavor, temp_root, "rule3")
+	make_base_synthetic_repo(r3_dir)?
+	write_synthetic(r3_dir, "pkg/bad_dep/package.blood", "Package {\n\tname: \"bad_dep\"\n\tcaps: []\n\ttest_deps: [\n\t\tDep { name: \"studio\" }\n\t]\n}\n")?
+	assert_has_violation(repo_tools.check_policy(r3_dir, make_base_synthetic_baseline(), .Some(clean_synthetic_lint()), false)?, "rule3_no_studio_dep", "rule3_no_studio_dep")?
+
+	// 5. Rule 4: transitive FFI dependency in wasm closure fails.
+	let r4_dir = std.path.join_in(flavor, temp_root, "rule4")
+	make_base_synthetic_repo(r4_dir)?
+	write_synthetic(r4_dir, "pkg/gpu_native/package.blood", "Package {\n\tname: \"gpu_native\"\n\tffi: Ffi { symbols: [\"bgn_*\"] }\n}\n")?
+	write_synthetic(r4_dir, "pkg/core/package.blood", "Package {\n\tname: \"core\"\n\tcaps: []\n\tdeps: [\n\t\tDep { name: \"gpu_native\", allow_ffi: true }\n\t]\n}\n")?
+	assert_has_violation(repo_tools.check_policy(r4_dir, make_base_synthetic_baseline(), .Some(clean_synthetic_lint()), false)?, "rule4_wasm_no_ffi", "rule4_wasm_no_ffi")?
+
+	// 6a. File growth cap: new file over max_lines fails.
+	let cap_new_dir = std.path.join_in(flavor, temp_root, "cap_new")
+	make_base_synthetic_repo(cap_new_dir)?
+	write_synthetic(cap_new_dir, "pkg/core/too_big.blood", "namespace core;\n${std.text.repeat("// line\n", 10u64)}")?
+	assert_has_violation(repo_tools.check_policy(cap_new_dir, make_base_synthetic_baseline(), .Some(clean_synthetic_lint()), false)?, "file_line_cap", "file_line_cap_new")?
+
+	// 6b. File growth cap: tracked oversized file growing by +1 line fails.
+	let cap_grow_dir = std.path.join_in(flavor, temp_root, "cap_grow")
+	make_base_synthetic_repo(cap_grow_dir)?
+	write_synthetic(cap_grow_dir, "pkg/core/tracked_big.blood", "namespace core;\n${std.text.repeat("// line\n", 15u64)}")?
+	assert_has_violation(repo_tools.check_policy(cap_grow_dir, make_base_synthetic_baseline(), .Some(clean_synthetic_lint()), false)?, "file_line_cap", "file_line_cap_growth")?
+
+	// 7a. Lint baseline: existing rule increasing by +1 fails.
+	let inc_lint: Map<str, u64> = Map.new()
+	inc_lint.insert("manual_for_else", 3u64)
+	assert_has_violation(repo_tools.check_policy(clean_dir, make_base_synthetic_baseline(), .Some((inc_lint, 3u64)), false)?, "lint_baseline", "lint_increase")?
+
+	// 7b. Lint baseline: new unbaselined rule fails.
+	let new_lint: Map<str, u64> = Map.new()
+	new_lint.insert("manual_for_else", 2u64)
+	new_lint.insert("unused_local", 1u64)
+	assert_has_violation(repo_tools.check_policy(clean_dir, make_base_synthetic_baseline(), .Some((new_lint, 3u64)), false)?, "lint_baseline", "lint_new_rule")?
+}
+
+pub fn repo_tools.cmd_policy(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+	let self_test = false
+	for arg in args {
+		if arg == "--help" || arg == "-h" {
+			repo_tools.println("usage: repo_tools policy [--self-test]")
+			return 0u8
+		} else if arg == "--self-test" {
+			self_test = true
+		} else {
+			repo_tools.eprintln("policy: unknown argument '$arg'")
+			return 2u8
+		}
+	}
+
+	if self_test {
+		let r = try repo_tools.run_policy_self_test()
+		match r {
+			.Ok(_) => {
+				repo_tools.println("policy self-test: 9 cases passed")
+				return 0u8
+			}
+			.Err(e) => {
+				repo_tools.eprintln("policy self-test: FAILED: ${e.message()}")
+				return 1u8
+			}
+		}
+	}
+
+	let res = try {
+		let root = repo_tools.resolve_repo_root()?
+		let baseline_path = std.path.join_in(std.path.host_flavor(), root, "scripts/policy_baseline.json")
+		let baseline_text = repo_tools.read_text_file(baseline_path)?
+		let baseline = std.json.decode<PolicyBaseline>(baseline_text) catch {
+			e => fail ToolError.Failed { msg: "failed to parse '$baseline_path': $e" }
+		}
+		repo_tools.check_policy(root, baseline, .None, true)?
+	}
+	match res {
+		.Err(e) => {
+			repo_tools.eprintln("policy: FAILED: ${e.message()}")
+			1u8
+		}
+		.Ok(result) => {
+			if !result.violations.is_empty() {
+				for v in result.violations {
+					repo_tools.eprintln("policy[${v.rule}]: ${v.message}")
+				}
+				repo_tools.eprintln("policy: FAILED (${result.violations.len()} violation(s))")
+				return 1u8
+			}
+			let s = result.summary
+			repo_tools.println(
+				"policy: OK (${s.pkg_count} pkg manifests, ${s.wasm_root_count} wasm closures, ${s.checked_files} blood files, ${s.tracked_oversized_files} tracked oversized files, ${s.lint_total} lint findings within baseline)",
+			)
+			0u8
+		}
+	}
+}
+
+test "policy self-test covers all 9 rules and rejects malformed lint JSON" {
+	provide { std.sys.Host } {
+		repo_tools.run_policy_self_test()?
+		let bad_lint = try std.json.decode<LintReport>("{}")
+		assert(bad_lint.is_err())
+	}
+}

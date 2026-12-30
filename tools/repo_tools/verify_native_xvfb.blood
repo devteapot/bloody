@@ -1,0 +1,783 @@
+namespace repo_tools
+
+// Minimal C helper compiled into the temporary directory on Linux to drive live X11
+// XResizeWindow via dlopen("libX11.so.6") with zero Python or libx11-dev header dependency.
+const X11_RESIZE_C_SRC: str = r#"#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE
+#include <dlfcn.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+typedef void *(*fn_XOpenDisplay)(const char *);
+typedef unsigned long (*fn_XDefaultRootWindow)(void *);
+typedef int (*fn_XQueryTree)(void *, unsigned long, unsigned long *, unsigned long *, unsigned long **, unsigned int *);
+typedef int (*fn_XGetGeometry)(void *, unsigned long, unsigned long *, int *, int *, unsigned int *, unsigned int *, unsigned int *, unsigned int *);
+typedef int (*fn_XResizeWindow)(void *, unsigned long, unsigned int, unsigned int);
+typedef int (*fn_XSync)(void *, int);
+typedef int (*fn_XFree)(void *);
+typedef int (*fn_XCloseDisplay)(void *);
+
+static double mono_sec(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 4) return 1;
+    const char *dpy_name = getenv("DISPLAY");
+    if (!dpy_name || !dpy_name[0]) {
+        puts("NO_DISPLAY");
+        fflush(stdout);
+        return 2;
+    }
+    unsigned int target_w = (unsigned int)strtoul(argv[1], NULL, 10);
+    unsigned int target_h = (unsigned int)strtoul(argv[2], NULL, 10);
+    double deadline = mono_sec() + strtod(argv[3], NULL);
+
+    void *lib = dlopen("libX11.so.6", RTLD_LAZY);
+    if (!lib) lib = dlopen("libX11.so", RTLD_LAZY);
+    if (!lib) {
+        puts("NO_LIBX11");
+        fflush(stdout);
+        return 3;
+    }
+    fn_XOpenDisplay pXOpenDisplay = (fn_XOpenDisplay)dlsym(lib, "XOpenDisplay");
+    fn_XDefaultRootWindow pXDefaultRootWindow = (fn_XDefaultRootWindow)dlsym(lib, "XDefaultRootWindow");
+    fn_XQueryTree pXQueryTree = (fn_XQueryTree)dlsym(lib, "XQueryTree");
+    fn_XGetGeometry pXGetGeometry = (fn_XGetGeometry)dlsym(lib, "XGetGeometry");
+    fn_XResizeWindow pXResizeWindow = (fn_XResizeWindow)dlsym(lib, "XResizeWindow");
+    fn_XSync pXSync = (fn_XSync)dlsym(lib, "XSync");
+    fn_XFree pXFree = (fn_XFree)dlsym(lib, "XFree");
+    fn_XCloseDisplay pXCloseDisplay = (fn_XCloseDisplay)dlsym(lib, "XCloseDisplay");
+    if (!pXOpenDisplay || !pXDefaultRootWindow || !pXQueryTree || !pXGetGeometry || !pXResizeWindow || !pXSync || !pXFree || !pXCloseDisplay) {
+        puts("MISSING_X11_SYMBOLS");
+        fflush(stdout);
+        return 3;
+    }
+    void *dpy = pXOpenDisplay(dpy_name);
+    if (!dpy) {
+        puts("OPEN_DISPLAY_FAILED");
+        fflush(stdout);
+        return 4;
+    }
+    unsigned long root = pXDefaultRootWindow(dpy);
+    unsigned long resized = 0;
+    while (mono_sec() < deadline) {
+        unsigned long r_out = 0, p_out = 0;
+        unsigned long *children = NULL;
+        unsigned int nchildren = 0;
+        if (pXQueryTree(dpy, root, &r_out, &p_out, &children, &nchildren) && nchildren > 0) {
+            for (unsigned int i = 0; i < nchildren; i++) {
+                unsigned long gr = 0;
+                int gx = 0, gy = 0;
+                unsigned int gw = 0, gh = 0, gbw = 0, gdepth = 0;
+                if (pXGetGeometry(dpy, children[i], &gr, &gx, &gy, &gw, &gh, &gbw, &gdepth)) {
+                    if (gw >= 100 && gh >= 100) {
+                        pXResizeWindow(dpy, children[i], target_w, target_h);
+                        pXSync(dpy, 0);
+                        resized = children[i];
+                        break;
+                    }
+                }
+            }
+            if (children) pXFree(children);
+        }
+        if (resized) {
+            printf("RESIZED %ux%u\n", target_w, target_h);
+            fflush(stdout);
+            pXCloseDisplay(dpy);
+            return 0;
+        }
+        struct timespec req;
+        req.tv_sec = 0;
+        req.tv_nsec = 20000000L;
+        nanosleep(&req, NULL);
+    }
+    puts("WINDOW_NOT_FOUND");
+    fflush(stdout);
+    pXCloseDisplay(dpy);
+    return 5;
+}
+"#
+
+priv struct XvfbTool {
+	pub kind: str
+	pub path: str
+}
+
+@derive(std.Json)
+priv struct ResizeReport {
+	pub stdout: str
+	pub x11_resized: bool
+	pub target: str
+	pub resizer_status: i32
+	pub resizer_note: str
+}
+
+@derive(std.Json)
+priv struct OversizedReport {
+	pub exit_code: u8
+	pub detail: str
+}
+
+@derive(std.Json)
+priv struct XvfbStarterSummary {
+	pub status: str
+	pub mode: str
+	pub runner: str
+	pub display: str
+	pub normal: str
+	pub resize: ResizeReport
+	pub oversized: OversizedReport
+	pub oversized_resize: ResizeReport
+}
+
+priv fn find_executable_with_fallbacks(name: str, extra: [str]) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+	if std.sys.which(name, .BinaryOnly) is .Some(p) {
+		return .Some(p)
+	}
+	for cand in extra {
+		if std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false } {
+			return .Some(cand.clone())
+		}
+	}
+	.None
+}
+
+priv fn discover_xvfb_tool() -> Option<XvfbTool> needs { std.sys.Env, std.sys.Fs } {
+	if find_executable_with_fallbacks("xvfb-run", ["/usr/bin/xvfb-run", "/usr/local/bin/xvfb-run"]) is .Some(p) {
+		return .Some(XvfbTool { kind: "xvfb-run", path: p })
+	}
+	if find_executable_with_fallbacks("Xvfb", ["/usr/bin/Xvfb", "/usr/local/bin/Xvfb", "/usr/X11R6/bin/Xvfb"]) is .Some(p) {
+		return .Some(XvfbTool { kind: "xvfb", path: p })
+	}
+	.None
+}
+
+priv fn pick_free_display() -> u64 needs { std.sys.Fs } fails { ToolError } {
+	for n in 99u64..=199u64 {
+		let lock_file = "/tmp/.X${n}-lock"
+		let sock_file = "/tmp/.X11-unix/X${n}"
+		let has_lock = std.sys.Fs.exists(lock_file) catch { std.sys.IoError { .. } => false }
+		let has_sock = std.sys.Fs.exists(sock_file) catch { std.sys.IoError { .. } => false }
+		if !has_lock && !has_sock {
+			return n
+		}
+	}
+	fail ToolError.Failed { msg: "No free Xvfb display number found in :99..:199" }
+}
+
+priv fn build_x11_env(display_opt: Option<str>) -> Vec<str> needs { std.sys.Env } {
+	match display_opt {
+		.Some(d) => repo_tools.build_env_with_overrides([("DISPLAY", d.clone())], ["WAYLAND_DISPLAY"])
+		.None => repo_tools.build_env_with_overrides([], ["WAYLAND_DISPLAY"])
+	}
+}
+
+priv fn exec_under_xvfb_raw(
+	tool: XvfbTool,
+	direct_display: Option<str>,
+	program: str,
+	args: Vec<str>,
+	cwd: str,
+	timeout_ms: u64,
+) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { ToolError } {
+	let timeout_ns = timeout_ms * 1000000u64
+	if tool.kind == "xvfb-run" {
+		let full_args: Vec<str> = ["-a", "-s", "-screen 0 1024x768x24", program.clone()]
+		for a in args {
+			full_args.push(a.clone())
+		}
+		let cmd = repo_tools.make_command(tool.path, full_args, cwd, .Some(build_x11_env(.None)), timeout_ns)
+		return std.sys.Process.run_status(cmd) catch {
+			e => fail ToolError.Failed { msg: "Xvfb execution failed: $e" }
+		}
+	}
+	let cmd = repo_tools.make_command(program, args, cwd, .Some(build_x11_env(direct_display)), timeout_ns)
+	std.sys.Process.run_status(cmd) catch {
+		e => fail ToolError.Failed { msg: "Xvfb execution failed: $e" }
+	}
+}
+
+priv fn run_under_xvfb(
+	tool: XvfbTool,
+	direct_display: Option<str>,
+	program: str,
+	args: Vec<str>,
+	cwd: str,
+	timeout_ms: u64,
+) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { ToolError } {
+	let out = exec_under_xvfb_raw(tool, direct_display, program, args, cwd, timeout_ms)?
+	if out.timed_out {
+		fail ToolError.Failed { msg: "Desktop launch timed out after ${timeout_ms}ms:\n${repo_tools.format_output_combined(out)}" }
+	}
+	match out.status {
+		.Code { code: 0u8 } => out
+		.Signal { number } => fail ToolError.Failed { msg: "Desktop launch crashed with signal $number (expected exit 0, zero SIGABRT):\n${repo_tools.format_output_combined(out)}" }
+		.Code { code } => fail ToolError.Failed { msg: "Desktop launch exited with code $code:\n${repo_tools.format_output_combined(out)}" }
+		.Unknown => fail ToolError.Failed { msg: "Desktop launch ended with unknown status:\n${repo_tools.format_output_combined(out)}" }
+	}
+}
+
+priv fn parse_key_u64(text: str, key_eq: str) -> Option<u64> {
+	let pos = text.find(key_eq) catch { std.NotFound { .. } => return .None }
+	let start = pos + key_eq.len()
+	let end = loop (k: u64 = start) {
+		if k < text.len() && text.byte(k) >= 48u8 && text.byte(k) <= 57u8 { continue(k + 1u64) }
+		break k
+	}
+	if end == start {
+		return .None
+	}
+	let v = std.num.parse_u64(text[start..end].clone()) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+	.Some(v)
+}
+
+priv fn stop_xvfb_gracefully(move proc: std.sys.IoChild) needs { std.sys.Process } {
+	let pid = proc.pid().to_u64()
+	let kill_res = try std.sys.Process.kill(pid, 15i32)
+	if kill_res.is_ok() {
+		// Wait up to 1.5s for Xvfb to unlink its display lock and socket cleanly.
+		let exited: Option<std.sys.Exit> = proc.wait_within(1500000000u64) catch { std.sys.IoError { .. } => .None }
+		if exited is .Some(_) {
+			let _ = proc.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+			return ()
+		}
+	}
+	proc.abort()
+}
+
+priv fn compile_x11_resizer(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ToolError } {
+	let flavor = std.path.host_flavor()
+	let src_path = std.path.join_in(flavor, dir, "x11_resize.c")
+	let bin_path = std.path.join_in(flavor, dir, "x11_resize")
+	std.sys.write_text(src_path, X11_RESIZE_C_SRC) catch {
+		e => fail ToolError.Failed { msg: "failed to write '$src_path': $e" }
+	}
+	let cc = std.sys.Env.var_non_empty("BLOOD_CC") ?? (std.sys.Env.var_non_empty("CC") ?? "cc")
+	let _ = repo_tools.run_cmd_ok(cc, ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", src_path, "-ldl", "-o", bin_path.clone()], dir, .None, 30000000000u64)?
+	bin_path
+}
+
+priv fn drain_child_pipes(mut child: std.sys.IoChild, mut stdout_buf: std.bytes.Bytes, mut stderr_buf: std.bytes.Bytes) {
+	loop (step: u64 = 0u64) {
+		if step > 10000u64 { break () }
+		let r1 = child.read_stdout_within(mut stdout_buf, 1000000u64) catch { std.sys.IoError { .. } => 0u64 }
+		let r2 = child.read_stderr_within(mut stderr_buf, 1000000u64) catch { std.sys.IoError { .. } => 0u64 }
+		if r1 == 0u64 && r2 == 0u64 { break () }
+		continue(step + 1u64)
+	}
+}
+
+priv fn run_starter_resize_in_current_display(
+	bin_path: str,
+	resizer_bin: str,
+	cwd: str,
+	timeout_ms: u64,
+	target_w: u64,
+	target_h: u64,
+	expect_oversized: bool,
+) -> ResizeReport needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ToolError } {
+	let env = build_x11_env(std.sys.Env.var_non_empty("DISPLAY"))
+	let max_frames = 24u64
+	let app_args: Vec<str> = [
+		"run",
+		"--frames",
+		"$max_frames",
+		"--frame-delay-ms",
+		"25",
+		"--require-window",
+		"--width",
+		"640",
+		"--height",
+		"480",
+	]
+	let app_cmd = repo_tools.make_command(bin_path, app_args, cwd, .Some(env.clone()), 0u64)
+	let app_child = std.sys.spawn_io(app_cmd, std.sys.SpawnOptions.piped()) catch {
+		e => fail ToolError.Failed { msg: "Resize test (${target_w}x${target_h}) failed to launch binary: $e" }
+	}
+	let resizer_cmd = repo_tools.make_command(resizer_bin, ["$target_w", "$target_h", "5.0"], cwd, .Some(env), 0u64)
+	let resizer_child = std.sys.spawn_io(resizer_cmd, std.sys.SpawnOptions.piped()) catch {
+		e => {
+			app_child.abort()
+			fail ToolError.Failed { msg: "Resize test (${target_w}x${target_h}) failed to launch X11 resizer: $e" }
+		}
+	}
+
+	let app_out = std.bytes.Bytes.new()
+	let app_err = std.bytes.Bytes.new()
+	let res_out = std.bytes.Bytes.new()
+	let res_err = std.bytes.Bytes.new()
+	let deadline = std.sys.Clock.now() + timeout_ms * 1000000u64
+	let app_exit: Option<std.sys.Exit> = .None
+	let res_exit: Option<std.sys.Exit> = .None
+	let timed_out = false
+
+	loop (iter: u64 = 0u64) {
+		let _ = app_child.read_stdout_within(mut app_out, 5000000u64) catch { std.sys.IoError { .. } => 0u64 }
+		let _ = app_child.read_stderr_within(mut app_err, 2000000u64) catch { std.sys.IoError { .. } => 0u64 }
+		if res_exit is .None {
+			let _ = resizer_child.read_stdout_within(mut res_out, 2000000u64) catch { std.sys.IoError { .. } => 0u64 }
+			let _ = resizer_child.read_stderr_within(mut res_err, 2000000u64) catch { std.sys.IoError { .. } => 0u64 }
+			let re = resizer_child.try_wait() catch { std.sys.IoError { .. } => .None }
+			if re is .Some(ex) {
+				res_exit = .Some(ex)
+			}
+		}
+		let ae = app_child.try_wait() catch { std.sys.IoError { .. } => .None }
+		if ae is .Some(ex) {
+			app_exit = .Some(ex)
+			break ()
+		}
+		if std.sys.Clock.now() >= deadline {
+			timed_out = true
+			break ()
+		}
+		std.sys.Clock.sleep(std.time.Duration { ns: 10000000i64 })
+		continue(iter + 1u64)
+	}
+
+	if timed_out {
+		app_child.abort()
+		resizer_child.abort()
+		let s_out = std.text.from_utf8_lossy(app_out.view_of())
+		let s_err = std.text.from_utf8_lossy(app_err.view_of())
+		fail ToolError.Failed { msg: "Resize test (${target_w}x${target_h}) timed out after ${timeout_ms}ms:\n$s_out\n$s_err" }
+	}
+
+	drain_child_pipes(mut app_child, mut app_out, mut app_err)
+	let final_app_exit = match app_exit {
+		.Some(ex) => {
+			let _ = app_child.close_exit() catch { std.sys.IoError { .. } => ex }
+			ex
+		}
+		.None => app_child.close_exit() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+	}
+
+	if res_exit is .None {
+		let waited = resizer_child.wait_within(1500000000u64) catch { std.sys.IoError { .. } => .None }
+		if waited is .Some(ex) {
+			res_exit = .Some(ex)
+		}
+	}
+	drain_child_pipes(mut resizer_child, mut res_out, mut res_err)
+	let final_res_exit = match res_exit {
+		.Some(ex) => {
+			let _ = resizer_child.close_exit() catch { std.sys.IoError { .. } => ex }
+			ex
+		}
+		.None => {
+			resizer_child.abort()
+			std.sys.Exit.Unknown
+		}
+	}
+
+	let stdout_s = std.text.from_utf8_lossy(app_out.view_of()).trim()
+	let stderr_s = std.text.from_utf8_lossy(app_err.view_of()).trim()
+	let resizer_note = "${std.text.from_utf8_lossy(res_out.view_of())}${std.text.from_utf8_lossy(res_err.view_of())}".trim()
+
+	match final_app_exit {
+		.Code { code: 0u8 } => ()
+		.Signal { number } => fail ToolError.Failed { msg: "Resize test (${target_w}x${target_h}) crashed with signal $number:\n$stdout_s\n$stderr_s" }
+		.Code { code } => fail ToolError.Failed { msg: "Resize test (${target_w}x${target_h}) exited with code $code:\n$stdout_s\n$stderr_s" }
+		.Unknown => fail ToolError.Failed { msg: "Resize test (${target_w}x${target_h}) exited with unknown status:\n$stdout_s\n$stderr_s" }
+	}
+
+	if !stdout_s.contains("wgpu_errors=0") {
+		fail ToolError.Failed { msg: "Resize test (${target_w}x${target_h}) expected wgpu_errors=0, got:\n$stdout_s" }
+	}
+
+	let resizer_ok = final_res_exit is .Code { code: 0u8 }
+	let resizer_code: i32 = match final_res_exit {
+		.Code { code } => code.to_i32()
+		.Signal { number } => -number.to_i32()
+		.Unknown => -1i32
+	}
+	let expected_token = "RESIZED ${target_w}x${target_h}"
+	if !resizer_ok || !resizer_note.contains(expected_token) {
+		fail ToolError.Failed { msg: "Resize test (${target_w}x${target_h}) failed: X11 resize helper status=$resizer_code, out='$resizer_note'; app output:\n$stdout_s" }
+	}
+
+	let frames_val = parse_key_u64(stdout_s, "frames=")
+	if !(frames_val is .Some(fv) && fv <= max_frames) {
+		fail ToolError.Failed { msg: "Resize test (${target_w}x${target_h}) exceeded frame bound $max_frames, got:\n$stdout_s" }
+	}
+	if !stdout_s.contains("size=${target_w}x${target_h}") {
+		fail ToolError.Failed { msg: "Resize test issued X11 resize to ${target_w}x${target_h}, but app reported:\n$stdout_s" }
+	}
+	if expect_oversized {
+		let rf = parse_key_u64(stdout_s, "resize_failures=")
+		if !(rf is .Some(v) && v >= 1u64) {
+			fail ToolError.Failed { msg: "Oversized resize test expected resize_failures>=1 after X11 resize to ${target_w}x${target_h}, got:\n$stdout_s" }
+		}
+	} else {
+		let rs = parse_key_u64(stdout_s, "resizes=")
+		if !(rs is .Some(v) && v >= 1u64) {
+			fail ToolError.Failed { msg: "Resize test expected resizes>=1 after X11 resize, got:\n$stdout_s" }
+		}
+	}
+
+	ResizeReport {
+		stdout: stdout_s,
+		x11_resized: true,
+		target: "${target_w}x${target_h}",
+		resizer_status: resizer_code,
+		resizer_note,
+	}
+}
+
+priv fn run_starter_resize_check(
+	tool: XvfbTool,
+	direct_display: Option<str>,
+	bin_path: str,
+	resizer_bin: str,
+	cwd: str,
+	timeout_ms: u64,
+	target_w: u64,
+	target_h: u64,
+	expect_oversized: bool,
+) -> ResizeReport needs { std.sys.Env, std.sys.Process, std.sys.Clock } fails { ToolError } {
+	if tool.kind == "xvfb-run" {
+		let self_bin = std.sys.Process.self_path() catch {
+			e => fail ToolError.Failed { msg: "failed to locate self binary for xvfb-run child: $e" }
+		}
+		let child_args: Vec<str> = [
+			"verify-native-xvfb",
+			"--_resize-child",
+			"--bin",
+			bin_path.clone(),
+			"--resizer-bin",
+			resizer_bin.clone(),
+			"--cwd",
+			cwd.clone(),
+			"--timeout-ms",
+			"$timeout_ms",
+			"--target-width",
+			"$target_w",
+			"--target-height",
+			"$target_h",
+		]
+		if expect_oversized {
+			child_args.push("--expect-oversized")
+		}
+		let out = run_under_xvfb(tool, .None, self_bin, child_args, cwd, timeout_ms + 5000u64)?
+		return std.json.decode<ResizeReport>(out.stdout.trim()) catch {
+			e => fail ToolError.Failed { msg: "failed to decode resize child JSON: $e\n${out.stdout}" }
+		}
+	}
+	let patch = std.sys.EnvPatch.new().set("DISPLAY", direct_display ?? ":99") catch {
+		std.Malformed { .. } => std.sys.EnvPatch.new()
+	}
+	provide { std.sys.Env.Overlay(move patch) } {
+		run_starter_resize_in_current_display(bin_path, resizer_bin, cwd, timeout_ms, target_w, target_h, expect_oversized)?
+	}
+}
+
+priv fn run_oversized_startup_check(
+	tool: XvfbTool,
+	direct_display: Option<str>,
+	bin_path: str,
+	cwd: str,
+	timeout_ms: u64,
+) -> OversizedReport needs { std.sys.Env, std.sys.Process } fails { ToolError } {
+	let out = exec_under_xvfb_raw(
+		tool,
+		direct_display,
+		bin_path,
+		["run", "--frames", "4", "--require-window", "--width", "8193", "--height", "64"],
+		cwd,
+		timeout_ms,
+	)?
+	let combined = repo_tools.format_output_combined(out)
+	match out.status {
+		.Signal { number } => fail ToolError.Failed { msg: "Oversized startup (--width 8193 --height 64) crashed with signal $number (expected clean non-abort error exit):\n$combined" }
+		.Code { code: 0u8 } => fail ToolError.Failed { msg: "Oversized startup (--width 8193 --height 64) unexpectedly succeeded with exit 0:\n$combined" }
+		.Code { code } => {
+			if code >= 128u8 {
+				fail ToolError.Failed { msg: "Oversized startup (--width 8193 --height 64) aborted with signal-derived exit code $code (expected clean non-abort error exit):\n$combined" }
+			}
+			OversizedReport { exit_code: code, detail: combined }
+		}
+		.Unknown => fail ToolError.Failed { msg: "Oversized startup (--width 8193 --height 64) ended with unknown status:\n$combined" }
+	}
+}
+
+priv fn xvfb_usage() -> str {
+	"usage: repo_tools verify-native-xvfb [--require] [--mode starter|platform-test|bin] [--frames N] [--timeout-ms MS] [--bin PATH -- ARGS...]\n  --require            Fail with exit code 1 instead of skipping when neither xvfb-run nor Xvfb is available\n  --mode starter       Build templates/starter game_native and verify launch, resize, and oversized startup under Xvfb (default)\n  --mode platform-test Run `blood test platform_native` under Xvfb\n  --bin PATH           Run an existing native binary under Xvfb (pass arguments after --)\n  --frames N           Frames to execute in starter mode (default 12)\n  --timeout-ms MS      Subprocess timeout in milliseconds (default 30000)"
+}
+
+pub fn repo_tools.cmd_verify_native_xvfb(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+	let require_xvfb = false
+	let mode = "starter"
+	let frames = 12u64
+	let timeout_ms = 30000u64
+	let custom_bin: Option<str> = .None
+	let resizer_bin_arg: Option<str> = .None
+	let resize_child = false
+	let child_cwd_opt: Option<str> = .None
+	let target_w = 700u64
+	let target_h = 510u64
+	let expect_oversized = false
+	let bin_args: Vec<str> = []
+
+	let parse_res = try {
+		loop (i: u64 = 0u64) {
+			if i >= args.len { break () }
+			let arg = args[i]
+			if arg == "--" {
+				for j in (i + 1u64)..args.len { bin_args.push(args[j].clone()) }
+				break ()
+			} else if arg == "-h" || arg == "--help" {
+				repo_tools.println(xvfb_usage())
+				return 0u8
+			} else if arg == "--require" {
+				require_xvfb = true
+				continue(i + 1u64)
+			} else if arg == "--_resize-child" {
+				resize_child = true
+				continue(i + 1u64)
+			} else if arg == "--expect-oversized" {
+				expect_oversized = true
+				continue(i + 1u64)
+			} else if arg == "--target-width" && i + 1u64 < args.len {
+				target_w = std.num.parse_u64(args[i + 1u64]) catch { _ => fail ToolError.Failed { msg: "invalid --target-width" } }
+				continue(i + 2u64)
+			} else if arg == "--target-height" && i + 1u64 < args.len {
+				target_h = std.num.parse_u64(args[i + 1u64]) catch { _ => fail ToolError.Failed { msg: "invalid --target-height" } }
+				continue(i + 2u64)
+			} else if arg == "--cwd" && i + 1u64 < args.len {
+				child_cwd_opt = .Some(repo_tools.resolve_abs_path(args[i + 1u64])?)
+				continue(i + 2u64)
+			} else if arg == "--resizer-bin" && i + 1u64 < args.len {
+				resizer_bin_arg = .Some(repo_tools.resolve_abs_path(args[i + 1u64])?)
+				continue(i + 2u64)
+			} else if arg == "--mode" && i + 1u64 < args.len {
+				mode = args[i + 1u64].clone()
+				continue(i + 2u64)
+			} else if arg.starts_with("--mode=") {
+				mode = arg[7..arg.len()].clone()
+				continue(i + 1u64)
+			} else if arg == "--bin" && i + 1u64 < args.len {
+				if !resize_child { mode = "bin" }
+				custom_bin = .Some(repo_tools.resolve_abs_path(args[i + 1u64])?)
+				continue(i + 2u64)
+			} else if arg.starts_with("--bin=") {
+				if !resize_child { mode = "bin" }
+				custom_bin = .Some(repo_tools.resolve_abs_path(arg[6..arg.len()].clone())?)
+				continue(i + 1u64)
+			} else if arg == "--frames" && i + 1u64 < args.len {
+				frames = std.num.parse_u64(args[i + 1u64]) catch { _ => fail ToolError.Failed { msg: "invalid --frames" } }
+				continue(i + 2u64)
+			} else if arg.starts_with("--frames=") {
+				frames = std.num.parse_u64(arg[9..arg.len()].clone()) catch { _ => fail ToolError.Failed { msg: "invalid --frames" } }
+				continue(i + 1u64)
+			} else if arg == "--timeout-ms" && i + 1u64 < args.len {
+				timeout_ms = std.num.parse_u64(args[i + 1u64]) catch { _ => fail ToolError.Failed { msg: "invalid --timeout-ms" } }
+				continue(i + 2u64)
+			} else if arg.starts_with("--timeout-ms=") {
+				timeout_ms = std.num.parse_u64(arg[13..arg.len()].clone()) catch { _ => fail ToolError.Failed { msg: "invalid --timeout-ms" } }
+				continue(i + 1u64)
+			} else {
+				fail ToolError.Failed { msg: "Unknown argument: $arg" }
+			}
+		}
+		if frames == 0u64 { fail ToolError.Failed { msg: "--frames must be a positive integer" } }
+		if timeout_ms == 0u64 { fail ToolError.Failed { msg: "--timeout-ms must be a positive integer" } }
+		if !resize_child && mode != "starter" && mode != "platform-test" && mode != "bin" {
+			fail ToolError.Failed { msg: "Invalid --mode '$mode' (expected starter, platform-test, or bin)" }
+		}
+		if (mode == "bin" || resize_child) && (custom_bin is .None) {
+			fail ToolError.Failed { msg: "--mode bin requires --bin <path>" }
+		}
+	}
+	if parse_res is .Err(e) {
+		repo_tools.eprintln("verify_native_xvfb: FAILED (${e.message()})")
+		return 1u8
+	}
+
+	if resize_child {
+		let r = try {
+			let bin_p = custom_bin ?? ""
+			let resizer_p = resizer_bin_arg ?? ""
+			let cwd = child_cwd_opt ?? repo_tools.resolve_repo_root()?
+			run_starter_resize_in_current_display(bin_p, resizer_p, cwd, timeout_ms, target_w, target_h, expect_oversized)?
+		}
+		match r {
+			.Ok(rep) => {
+				repo_tools.println(std.json.encode<ResizeReport>(rep))
+				return 0u8
+			}
+			.Err(e) => {
+				repo_tools.eprintln("verify_native_xvfb: FAILED (${e.message()})")
+				return 1u8
+			}
+		}
+	}
+
+	if !(std.os.target() is .Linux) {
+		let msg = "Xvfb verification applies only to Linux"
+		if require_xvfb {
+			repo_tools.eprintln("verify_native_xvfb: FAILED ($msg)")
+			return 1u8
+		}
+		repo_tools.println("verify_native_xvfb: SKIP ($msg)")
+		return 0u8
+	}
+
+	let tool_opt = discover_xvfb_tool()
+	let .Some(xvfb_tool) = tool_opt else {
+		let msg = "neither xvfb-run nor Xvfb found in PATH or /usr/bin (install xvfb or xorg-x11-server-Xvfb; pass --require to fail)"
+		if require_xvfb {
+			repo_tools.eprintln("verify_native_xvfb: FAILED ($msg)")
+			return 1u8
+		}
+		repo_tools.println("verify_native_xvfb: SKIP ($msg)")
+		return 0u8
+	}
+
+	let run_res = try {
+		let repo_root = repo_tools.resolve_repo_root()?
+		let direct_display: Option<str> = .None
+		let direct_proc: Option<std.sys.IoChild> = if xvfb_tool.kind == "xvfb" {
+			let dnum = pick_free_display()?
+			let disp = ":$dnum"
+			let sock_path = "/tmp/.X11-unix/X$dnum"
+			let xvfb_cmd = repo_tools.make_command(xvfb_tool.path, [disp.clone(), "-screen", "0", "1024x768x24", "-nolisten", "tcp", "-noreset"], "", .None, 0u64)
+			let proc = std.sys.spawn_io(xvfb_cmd, std.sys.SpawnOptions.piped()) catch {
+				e => fail ToolError.Failed { msg: "failed to spawn Xvfb: $e" }
+			}
+			let ready_deadline = std.sys.Clock.now() + 5000000000u64
+			let ready = false
+			loop (step: u64 = 0u64) {
+				if std.sys.Fs.exists(sock_path) catch { std.sys.IoError { .. } => false } {
+					ready = true
+					break ()
+				}
+				let pw = proc.try_wait() catch { std.sys.IoError { .. } => .None }
+				if pw is .Some(_) {
+					break ()
+				}
+				if std.sys.Clock.now() >= ready_deadline {
+					break ()
+				}
+				std.sys.Clock.sleep(std.time.Duration { ns: 25000000i64 })
+				continue(step + 1u64)
+			}
+			if !ready {
+				proc.abort()
+				fail ToolError.Failed { msg: "Timed out waiting for Xvfb socket $sock_path" }
+			}
+			direct_display = .Some(disp)
+			Option.Some(move proc)
+		} else {
+			Option.None
+		}
+		defer {
+			match move direct_proc {
+				.Some(p) => stop_xvfb_gracefully(move p)
+				.None => ()
+			}
+		}
+
+		if mode == "platform-test" {
+			let t_ms = if timeout_ms > 120000u64 { timeout_ms } else { 120000u64 }
+			let out = run_under_xvfb(xvfb_tool, direct_display, "blood", ["test", "platform_native"], repo_root, t_ms)?
+			repo_tools.println("verify_native_xvfb: OK (mode=platform-test, runner=${xvfb_tool.kind}, exit=0)")
+			let trimmed = out.stdout.trim()
+			if !trimmed.is_empty() { repo_tools.println(trimmed) }
+			return 0u8
+		}
+
+		if mode == "bin" {
+			let cbin = custom_bin ?? ""
+			let out = run_under_xvfb(xvfb_tool, direct_display, cbin, bin_args, repo_root, timeout_ms)?
+			repo_tools.println("verify_native_xvfb: OK (mode=bin, runner=${xvfb_tool.kind}, binary=$cbin, exit=0)")
+			let trimmed = out.stdout.trim()
+			if !trimmed.is_empty() { repo_tools.println(trimmed) }
+			return 0u8
+		}
+
+		// mode == "starter"
+		let flavor = std.path.host_flavor()
+		let starter_src = std.path.join_in(flavor, repo_root, "templates/starter")
+		if !(std.sys.Fs.exists(starter_src) catch { std.sys.IoError { .. } => false }) {
+			fail ToolError.Failed { msg: "Starter template not found at $starter_src" }
+		}
+		let rev = repo_tools.run_git_ok(["rev-parse", "HEAD"], repo_root)?.trim()
+		let repo_url = repo_tools.path_to_file_url(repo_root)
+		let temp_dir = repo_tools.make_temp_dir("bloody-xvfb-native-")?
+		defer repo_tools.remove_tree_quiet(temp_dir)
+
+		repo_tools.copy_tree_filtered(starter_src, temp_dir)?
+		repo_tools.rewrite_starter_git_sources(temp_dir, repo_url, rev)?
+		let local_env = repo_tools.build_env_with_overrides([("BLOOD_PKG_ALLOW_LOCAL", "1")], [])
+		let _ = repo_tools.run_cmd_ok("blood", ["pkg", "lock"], temp_dir, .Some(local_env.clone()), 120000000000u64)?
+		let _ = repo_tools.run_cmd_ok("blood", ["pkg", "fetch"], temp_dir, .Some(local_env.clone()), 120000000000u64)?
+
+		let target_dir = std.path.join_in(flavor, temp_dir, "target")
+		std.sys.Fs.make_dir_all(target_dir) catch {
+			e => fail ToolError.Failed { msg: "failed to create '$target_dir': $e" }
+		}
+		let bin_path = std.path.join_in(flavor, target_dir, "game_native")
+		let _ = repo_tools.run_cmd_ok("blood", ["build", "game_native.main", "-o", bin_path.clone()], temp_dir, .Some(local_env), 120000000000u64)?
+		let resizer_bin = compile_x11_resizer(target_dir)?
+
+		// Case 1: Normal windowed launch + presentation (640x480).
+		let normal_res = run_under_xvfb(
+			xvfb_tool,
+			direct_display,
+			bin_path,
+			["run", "--frames", "$frames", "--require-window", "--width", "640", "--height", "480"],
+			temp_dir,
+			timeout_ms,
+		)?
+		let normal_out = normal_res.stdout.trim()
+		if !normal_out.contains("wgpu_errors=0") || !normal_out.contains("size=640x480") {
+			fail ToolError.Failed { msg: "Expected wgpu_errors=0 and size=640x480 in normal launch output, got:\n$normal_out" }
+		}
+
+		// Case 2: Live X11 window resize (640x480 -> 700x510).
+		let resize_rep = run_starter_resize_check(xvfb_tool, direct_display, bin_path, resizer_bin, temp_dir, timeout_ms, 700u64, 510u64, false)?
+
+		// Case 3: Oversized startup (--width 8193 --height 64).
+		let oversized_rep = run_oversized_startup_check(xvfb_tool, direct_display, bin_path, temp_dir, timeout_ms)?
+
+		// Case 4: Live X11 oversized resize (640x480 -> 8193x64).
+		let oversized_resize_rep = run_starter_resize_check(xvfb_tool, direct_display, bin_path, resizer_bin, temp_dir, timeout_ms, 8193u64, 64u64, true)?
+
+		let summary = XvfbStarterSummary {
+			status: "OK",
+			mode: "starter",
+			runner: xvfb_tool.kind,
+			display: direct_display ?? "xvfb-run -a",
+			normal: normal_out,
+			resize: resize_rep,
+			oversized: oversized_rep,
+			oversized_resize: oversized_resize_rep,
+		}
+		let encoded = std.json.encode<XvfbStarterSummary>(summary)
+		let pretty = std.json.format_pretty(encoded) catch { std.json.Bad { .. } => encoded }
+		repo_tools.println(pretty)
+	}
+	match run_res {
+		.Ok(_) => 0u8
+		.Err(e) => {
+			repo_tools.eprintln("verify_native_xvfb: FAILED (${e.message()})")
+			1u8
+		}
+	}
+}
+
+test "verify_native_xvfb x11 resizer compiles cleanly on Linux" {
+	provide { std.sys.Host } {
+		assert(X11_RESIZE_C_SRC.contains("XResizeWindow"))
+		if std.os.target() is .Linux {
+			let tmp = repo_tools.make_temp_dir("bloody-x11-resizer-test-")?
+			defer repo_tools.remove_tree_quiet(tmp)
+			let bin = compile_x11_resizer(tmp)?
+			assert(std.sys.Fs.exists(bin)?)
+		}
+	}
+}

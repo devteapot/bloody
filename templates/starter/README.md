@@ -54,19 +54,19 @@ blood build game_native.main -o target/game_native
 
 ```sh
 blood build game_wasm --release --target wasm32-unknown-unknown --emit cdylib -o web/starter.wasm
-node /path/to/bloody/scripts/sync-wasm-web.mjs --consumer . --out web/bloody
-node /path/to/bloody/scripts/sync-wasm-web.mjs --consumer . --out web/bloody --verify
+(cd /path/to/bloody && blood run repo_tools.main -- sync-wasm-web --consumer "$OLDPWD" --out "$OLDPWD/web/bloody")
+(cd /path/to/bloody && blood run repo_tools.main -- sync-wasm-web --consumer "$OLDPWD" --out "$OLDPWD/web/bloody" --verify)
 ```
 
-`scripts/sync-wasm-web.mjs` copies the five modules from `pkg/platform_wasm/web/`, verifies that the Bloody checkout `HEAD` matches the `rev` pinned in `pkg/*/package.blood`, and writes `web/bloody/bloody-web-manifest.json` with SHA-256 hashes. Update the two import map entries in `web/index.html` to `./bloody/bloody_webhost.js` and `./bloody/bloody_webaudio.js`, or serve Bloody's `pkg/platform_wasm/web/` directory directly. Then serve the workspace over HTTP and open `web/index.html` in a WebGPU-capable browser.
+`repo_tools sync-wasm-web` copies the five modules from `pkg/platform_wasm/web/`, verifies that the Bloody checkout `HEAD` matches the `rev` pinned in `pkg/*/package.blood`, and writes `web/bloody/bloody-web-manifest.json` with SHA-256 hashes. Update the two import map entries in `web/index.html` to `./bloody/bloody_webhost.js` and `./bloody/bloody_webaudio.js`, or serve Bloody's `pkg/platform_wasm/web/` directory directly. Then serve the workspace over HTTP and open `web/index.html` in a WebGPU-capable browser.
 
 ## Verify against a local Bloody checkout
 
-Run the local verification script from this directory to test `.Git` resolution, unit tests, Wasm ABI exports, and `scripts/sync-wasm-web.mjs` in a temporary copy without creating a `package.lock` file in the template:
+Run the local verification script from this directory to test `.Git` resolution, unit tests, Wasm ABI exports (`web/host.mjs`), and `repo_tools sync-wasm-web` in a temporary copy without creating a `package.lock` file in the template:
 
 ```sh
-node scripts/verify_local.mjs --bloody /path/to/bloody
-node scripts/verify_local.mjs --bloody /path/to/bloody --native
+blood run scripts/verify_local.blood -- --bloody /path/to/bloody
+blood run scripts/verify_local.blood -- --bloody /path/to/bloody --native
 ```
 
 ## Look up Bloody APIs
@@ -74,7 +74,7 @@ node scripts/verify_local.mjs --bloody /path/to/bloody --native
 From a Bloody checkout, search public symbols, signatures, and doc comments before writing game code:
 
 ```sh
-node scripts/api-search.mjs "Draw2D" --pkg render
-node scripts/api-search.mjs "InputFrame" --pkg input
-node scripts/api-search.mjs "drain_ended" --pkg platform_wasm
+blood run repo_tools.main -- api-search "Draw2D" --pkg render
+blood run repo_tools.main -- api-search "InputFrame" --pkg input
+blood run repo_tools.main -- api-search "drain_ended" --pkg platform_wasm
 ```

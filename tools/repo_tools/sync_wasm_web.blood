@@ -1,0 +1,749 @@
+namespace repo_tools
+
+const SYNC_MANIFEST_FILENAME: str = "bloody-web-manifest.json"
+const SYNC_WEB_SUBDIR: str = "pkg/platform_wasm/web"
+
+@derive(std.Json)
+priv struct ManifestFileEntry {
+	pub sha256: str
+}
+
+@derive(std.Json)
+priv struct WebRuntimeManifest {
+	pub source_rev: str
+	pub dirty: bool
+	pub files: Map<str, ManifestFileEntry>
+}
+
+@derive(std.Json)
+priv struct SyncStatusOutput {
+	pub status: str
+	pub out: str
+	pub source_rev: str
+	pub dirty: bool
+	pub files: u64
+}
+
+priv struct GitState {
+	pub rev: str
+	pub dirty: bool
+	pub dirty_lines: Vec<str>
+}
+
+priv struct ParsedGitDep {
+	pub manifest_path: str
+	pub dep_url: str
+	pub norm_url: str
+	pub dep_rev: str
+	pub dep_path: str
+}
+
+priv fn runtime_file_names() -> [str; 5] {
+	[
+		"bloody_webassets.js",
+		"bloody_webaudio.js",
+		"bloody_webgpu.js",
+		"bloody_webhost.js",
+		"bloody_webinput.js",
+	]
+}
+
+priv fn sync_usage() -> str {
+	"usage: repo_tools sync-wasm-web --out <dir> [--bloody <dir>] [--consumer <dir>] [--allow-dirty] [--verify]\n\nOptions:\n  --out <dir>       Destination directory for browser runtime modules and manifest (required)\n  --bloody <dir>    Bloody repository root (default: repository containing this tool)\n  --consumer <dir>  Consumer workspace root whose pinned Bloody .Git rev must match\n  --allow-dirty     Allow syncing from or verifying a dirty Bloody git worktree\n  --verify          Verify <out> matches bloody-web-manifest.json without writing\n  -h, --help        Show this help message and exit"
+}
+
+priv fn read_git_state(repo_root: str) -> GitState needs { std.sys.Process } fails { ToolError } {
+	let rev = repo_tools.run_git_ok(["rev-parse", "HEAD"], repo_root)?.trim()
+	if !repo_tools.is_hex_sha(rev, 40u64, false) {
+		fail ToolError.Failed { msg: "Unexpected git HEAD commit SHA in $repo_root: $rev" }
+	}
+	let status_out = repo_tools.run_git_ok(["status", "--porcelain", "--untracked-files=normal"], repo_root)?
+	let dirty_lines: Vec<str> = []
+	for line in status_out.lines() {
+		let t = line.trim_end()
+		if !t.is_empty() {
+			dirty_lines.push(t)
+		}
+	}
+	GitState {
+		rev,
+		dirty: !dirty_lines.is_empty(),
+		dirty_lines,
+	}
+}
+
+priv fn strip_line_comments_keeping_strings(text: str) -> str {
+	let n = text.len()
+	let out = std.bytes.Bytes.with_capacity(n)
+	loop (i: u64 = 0u64) {
+		if i >= n { break () }
+		let b = text.byte(i)
+		if b == 34u8 {
+			out.push_byte(b)
+			let j = loop (k: u64 = i + 1u64) {
+				if k >= n { break k }
+				let c = text.byte(k)
+				out.push_byte(c)
+				if c == 92u8 && k + 1u64 < n {
+					out.push_byte(text.byte(k + 1u64))
+					continue(k + 2u64)
+				}
+				if c == 34u8 { break k + 1u64 }
+				continue(k + 1u64)
+			}
+			continue(j)
+		}
+		if b == 47u8 && i + 1u64 < n && text.byte(i + 1u64) == 47u8 {
+			let j = loop (k: u64 = i + 2u64) {
+				if k < n && text.byte(k) != 10u8 { continue(k + 1u64) }
+				break k
+			}
+			continue(j)
+		}
+		out.push_byte(b)
+		continue(i + 1u64)
+	}
+	std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn match_glob_star(pattern: str, name: str) -> bool {
+	let plen = pattern.len()
+	let nlen = name.len()
+	loop (pi: u64 = 0u64, ni: u64 = 0u64, star_p: Option<u64> = .None, star_n: u64 = 0u64) {
+		if ni < nlen && pi < plen && pattern.byte(pi) == name.byte(ni) {
+			continue(pi + 1u64, ni + 1u64, star_p, star_n)
+		}
+		if pi < plen && pattern.byte(pi) == 42u8 {
+			continue(pi + 1u64, ni, .Some(pi), ni)
+		}
+		if star_p is .Some(sp) {
+			if ni < nlen {
+				continue(sp + 1u64, star_n + 1u64, .Some(sp), star_n + 1u64)
+			}
+		}
+		let final_p = loop (k: u64 = pi) {
+			if k < plen && pattern.byte(k) == 42u8 { continue(k + 1u64) }
+			break k
+		}
+		break final_p == plen && ni == nlen
+	}
+}
+
+priv fn stat_kind_optional(p: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { ToolError } {
+	let res = try std.sys.Fs.stat(p)
+	match res {
+		.Ok(st) => Option.Some(st.kind)
+		.Err(std.sys.IoError { kind: .NotFound, .. }) => Option.None
+		.Err(std.sys.IoError { kind: .NotDir, .. }) => Option.None
+		.Err(e) => fail ToolError.Failed { msg: "failed to stat '$p': $e" }
+	}
+}
+
+priv fn is_dir_path_checked(p: str) -> bool needs { std.sys.Fs } fails { ToolError } {
+	match stat_kind_optional(p)? {
+		.Some(k) => k is .Dir
+		.None => false
+	}
+}
+
+priv fn is_file_path_checked(p: str) -> bool needs { std.sys.Fs } fails { ToolError } {
+	match stat_kind_optional(p)? {
+		.Some(k) => k is .File
+		.None => false
+	}
+}
+
+priv fn collect_subdirs_recursive(root_dir: str, mut visited: Set<str>, mut out_dirs: Vec<str>) needs { std.sys.Fs } fails { ToolError } {
+	let real_res = try std.sys.Fs.resolve(root_dir)
+	let real = match real_res {
+		.Ok(r) => r.clone()
+		.Err(std.sys.IoError { kind: .NotFound, .. }) => return ()
+		.Err(e) => fail ToolError.Failed { msg: "failed to resolve '$root_dir': $e" }
+	}
+	if visited.contains(real) {
+		return ()
+	}
+	let _ = visited.insert(real)
+	out_dirs.push(root_dir.clone())
+	let entries = std.sys.Fs.list(root_dir) catch {
+		e => fail ToolError.Failed { msg: "failed to list directory '$root_dir': $e" }
+	}
+	let flavor = std.path.host_flavor()
+	for entry in entries {
+		if !(entry.kind is .Dir) {
+			continue
+		}
+		if entry.name == ".git" || entry.name == "target" || entry.name == "node_modules" {
+			continue
+		}
+		collect_subdirs_recursive(std.path.join_in(flavor, root_dir, entry.name), mut visited, mut out_dirs)?
+	}
+}
+
+priv fn expand_workspace_member_pattern(base_dir: str, member_pattern: str, mut found: Set<str>) needs { std.sys.Fs } fails { ToolError } {
+	let flavor = std.path.host_flavor()
+	let raw_segs = member_pattern.split("/")
+	let dirs: Vec<str> = [base_dir.clone()]
+	for seg in raw_segs {
+		if seg.is_empty() {
+			continue
+		}
+		let next_dirs: Vec<str> = []
+		if seg == "**" {
+			let visited: Set<str> = Set.new()
+			for dir in dirs {
+				if is_dir_path_checked(dir)? {
+					collect_subdirs_recursive(dir, mut visited, mut next_dirs)?
+				}
+			}
+		} else if seg.contains("*") {
+			for dir in dirs {
+				if !is_dir_path_checked(dir)? { continue }
+				let entries = std.sys.Fs.list(dir) catch {
+					e => fail ToolError.Failed { msg: "failed to list directory '$dir': $e" }
+				}
+				for entry in entries {
+					if entry.kind is .Dir && match_glob_star(seg, entry.name) {
+						next_dirs.push(std.path.join_in(flavor, dir, entry.name))
+					}
+				}
+			}
+		} else {
+			for dir in dirs {
+				if !is_dir_path_checked(dir)? { continue }
+				let cand = std.path.join_in(flavor, dir, seg)
+				if is_dir_path_checked(cand)? {
+					next_dirs.push(cand)
+				}
+			}
+		}
+		dirs = next_dirs
+	}
+	for dir in dirs {
+		let manifest_path = std.path.join_in(flavor, dir, "package.blood")
+		if is_file_path_checked(manifest_path)? {
+			let abs_p = std.sys.Fs.resolve(manifest_path) catch { std.sys.IoError { .. } => manifest_path }
+			let _ = found.insert(abs_p)
+		}
+	}
+}
+
+priv fn collect_consumer_manifests(consumer_dir: str) -> Vec<str> needs { std.sys.Fs } fails { ToolError } {
+	let flavor = std.path.host_flavor()
+	let found: Set<str> = Set.new()
+	let ws_path = std.path.join_in(flavor, consumer_dir, "workspace.blood")
+	if is_file_path_checked(ws_path)? {
+		let raw = repo_tools.read_text_file(ws_path)?
+		let ws_text = strip_line_comments_keeping_strings(raw)
+		let m_res = try ws_text.find("members")
+		if m_res is .Ok(m_idx) {
+			let lb_res = try ws_text.find_from("[", m_idx)
+			if lb_res is .Ok(lb) {
+				let rb_res = try ws_text.find_from("]", lb)
+				if rb_res is .Ok(rb) {
+					let inner = ws_text[lb + 1u64..rb].clone()
+					loop (i: u64 = 0u64) {
+						let q1 = inner.find_from("\"", i) catch { std.NotFound { .. } => break () }
+						let q2 = inner.find_from("\"", q1 + 1u64) catch { std.NotFound { .. } => break () }
+						let pat = inner[q1 + 1u64..q2].clone()
+						if !pat.is_empty() {
+							expand_workspace_member_pattern(consumer_dir, pat, mut found)?
+						}
+						continue(q2 + 1u64)
+					}
+					let out: Vec<str> = []
+					for item in found.items_view() { out.push(item.clone()) }
+					out.sort_by { a, b => std.text.cmp(a, b) }
+					return out
+				}
+			}
+		}
+	}
+
+	let root_manifest = std.path.join_in(flavor, consumer_dir, "package.blood")
+	if is_file_path_checked(root_manifest)? {
+		let abs_p = std.sys.Fs.resolve(root_manifest) catch { std.sys.IoError { .. } => root_manifest }
+		let _ = found.insert(abs_p)
+	}
+	let pkg_dir = std.path.join_in(flavor, consumer_dir, "pkg")
+	if is_dir_path_checked(pkg_dir)? {
+		let entries = std.sys.Fs.list(pkg_dir) catch {
+			e => fail ToolError.Failed { msg: "failed to list directory '$pkg_dir': $e" }
+		}
+		for entry in entries {
+			if !(entry.kind is .Dir) { continue }
+			let mp = std.path.join_in(flavor, std.path.join_in(flavor, pkg_dir, entry.name), "package.blood")
+			if is_file_path_checked(mp)? {
+				let abs_p = std.sys.Fs.resolve(mp) catch { std.sys.IoError { .. } => mp }
+				let _ = found.insert(abs_p)
+			}
+		}
+	}
+	let out: Vec<str> = []
+	for item in found.items_view() { out.push(item.clone()) }
+	out.sort_by { a, b => std.text.cmp(a, b) }
+	out
+}
+
+priv fn strip_git_suffix_ci(s: str) -> str {
+	let low = repo_tools.ascii_lower(s)
+	if low.ends_with(".git") && s.len() >= 4u64 {
+		s[0..s.len() - 4u64].clone()
+	} else {
+		s.clone()
+	}
+}
+
+priv fn normalize_git_url(raw_url: str) -> str needs { std.sys.Fs } {
+	let trimmed = repo_tools.trim_trailing_slashes(raw_url.trim())
+	if trimmed.is_empty() {
+		return ""
+	}
+	if trimmed.starts_with("file://") {
+		let p = repo_tools.file_url_to_path(trimmed)
+		let resolved = std.sys.Fs.resolve(p) catch { std.sys.IoError { .. } => return trimmed }
+		return repo_tools.trim_trailing_slashes(repo_tools.path_to_file_url(resolved))
+	}
+	let low = repo_tools.ascii_lower(trimmed)
+	if low.starts_with("git@") {
+		let col_res = try trimmed.find(":")
+		if col_res is .Ok(col) {
+			let host = repo_tools.ascii_lower(trimmed[4..col].clone())
+			let rest = repo_tools.ascii_lower(strip_git_suffix_ci(trimmed[col + 1u64..trimmed.len()].clone()))
+			return "https://${host}/${rest}"
+		}
+	}
+	repo_tools.ascii_lower(strip_git_suffix_ci(trimmed))
+}
+
+priv fn repo_base_name_from_url(raw_url: str) -> str needs { std.sys.Fs } {
+	let norm = normalize_git_url(raw_url)
+	if norm.is_empty() {
+		return ""
+	}
+	let last_sep = 0u64
+	let has_sep = false
+	for i in 0u64..norm.len() {
+		let b = norm.byte(i)
+		if b == 47u8 || b == 58u8 {
+			last_sep = i
+			has_sep = true
+		}
+	}
+	if has_sep { norm[last_sep + 1u64..norm.len()].clone() } else { norm }
+}
+
+priv fn collect_repo_identity_urls(repo_root: str) -> Set<str> needs { std.sys.Fs, std.sys.Process } {
+	let urls: Set<str> = Set.new()
+	if repo_root.is_empty() || !(std.sys.Fs.exists(repo_root) catch { std.sys.IoError { .. } => false }) {
+		return urls
+	}
+	let resolved = std.sys.Fs.resolve(repo_root) catch { std.sys.IoError { .. } => repo_root.clone() }
+	let _ = urls.insert(normalize_git_url(repo_tools.path_to_file_url(resolved)))
+	let cmd = repo_tools.make_command("git", ["remote", "-v"], repo_root, .None, 0u64)
+	let git_res = try std.sys.Process.run_status(cmd)
+	if git_res is .Ok(out) {
+		if out.status is .Code { code: 0u8 } {
+			for line in out.stdout.lines() {
+				let parts = line.trim().split("\t")
+				if parts.len() >= 2u64 {
+					let right = parts[1].trim()
+					let sp = right.find(" ") catch { std.NotFound { .. } => right.len() }
+					let url = right[0..sp].trim()
+					if !url.is_empty() {
+						let _ = urls.insert(normalize_git_url(url))
+					}
+				}
+			}
+		}
+	}
+	urls
+}
+
+priv fn read_consumer_bloody_rev(consumer_dir: str, bloody_root: str) -> str needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+	if !is_dir_path_checked(consumer_dir)? {
+		fail ToolError.Failed { msg: "Consumer directory does not exist: $consumer_dir" }
+	}
+	let manifests = collect_consumer_manifests(consumer_dir)?
+	if manifests.is_empty() {
+		fail ToolError.Failed { msg: "No package.blood files found in consumer $consumer_dir (checked package.blood and pkg/*/package.blood)" }
+	}
+	let repo_identity_urls = collect_repo_identity_urls(bloody_root)
+	let parsed_deps: Vec<ParsedGitDep> = []
+
+	for manifest_path in manifests {
+		let raw = repo_tools.read_text_file(manifest_path)?
+		let text = strip_line_comments_keeping_strings(raw)
+		let n = text.len()
+		loop (i: u64 = 0u64) {
+			let pos = text.find_from(".Git", i) catch { std.NotFound { .. } => break () }
+			let j = pos + 4u64
+			loop (k: u64 = j) {
+				if k < n && (text.byte(k) == 32u8 || text.byte(k) == 9u8 || text.byte(k) == 10u8 || text.byte(k) == 13u8) {
+					continue(k + 1u64)
+				}
+				j = k
+				break ()
+			}
+			if j < n && text.byte(j) == 123u8 {
+				let close = text.find_from("}", j + 1u64) catch { std.NotFound { .. } => n }
+				if close < n {
+					let body = text[j + 1u64..close].clone()
+					let dep_url = repo_tools.extract_quoted_field(body, "url") ?? ""
+					let dep_rev = repo_tools.extract_quoted_field(body, "rev") ?? ""
+					let dep_path = repo_tools.extract_quoted_field(body, "path") ?? ""
+					let norm_url = normalize_git_url(dep_url)
+					parsed_deps.push(ParsedGitDep {
+						manifest_path: manifest_path.clone(),
+						dep_url,
+						norm_url,
+						dep_rev,
+						dep_path,
+					})
+					continue(close + 1u64)
+				}
+			}
+			continue(pos + 4u64)
+		}
+	}
+
+	let matched_urls: Set<str> = Set.new()
+	for dep in parsed_deps {
+		if dep.norm_url.is_empty() { continue }
+		if repo_identity_urls.contains(dep.norm_url) || repo_base_name_from_url(dep.dep_url) == "bloody" {
+			let _ = matched_urls.insert(dep.norm_url.clone())
+		}
+	}
+	if matched_urls.len() == 0u64 {
+		for dep in parsed_deps {
+			if dep.dep_path == "pkg/platform_wasm" && !dep.norm_url.is_empty() {
+				let _ = matched_urls.insert(dep.norm_url.clone())
+			}
+		}
+	}
+
+	let revs: Map<str, Vec<str>> = Map.new()
+	let rev_keys: Vec<str> = []
+	for dep in parsed_deps {
+		if dep.norm_url.is_empty() || !matched_urls.contains(dep.norm_url) {
+			continue
+		}
+		if dep.dep_rev.is_empty() {
+			let label = if !dep.dep_path.is_empty() { dep.dep_path } else { dep.dep_url }
+			fail ToolError.Failed { msg: "Bloody .Git dependency ($label) in ${dep.manifest_path} is missing a pinned rev" }
+		}
+		let rel = std.path.relative(consumer_dir, dep.manifest_path)
+		let rel_name = if rel.is_empty() { "package.blood" } else { rel }
+		let cur = revs.lookup(dep.dep_rev) ?? []
+		if !revs.contains(dep.dep_rev) {
+			rev_keys.push(dep.dep_rev.clone())
+		}
+		if !cur.contains(rel_name) {
+			cur.push(rel_name)
+		}
+		revs.insert(dep.dep_rev.clone(), move cur)
+	}
+
+	if rev_keys.is_empty() {
+		fail ToolError.Failed { msg: "No Bloody .Git dependency with a pinned rev found in $consumer_dir" }
+	}
+	if rev_keys.len() > 1u64 {
+		let parts: Vec<str> = []
+		for r in rev_keys {
+			let files = revs.lookup(r) ?? []
+			parts.push("$r (${std.text.join(files, ", ")})")
+		}
+		fail ToolError.Failed { msg: "Consumer $consumer_dir pins multiple Bloody revisions: ${std.text.join(parts, "; ")}" }
+	}
+	rev_keys[0].clone()
+}
+
+priv fn assert_not_symlink_file(target_path: str) needs { std.sys.Fs } fails { ToolError } {
+	let res = try std.sys.Fs.lstat(target_path)
+	match res {
+		.Err(_) => ()
+		.Ok(st) => {
+			if st.kind is .Symlink {
+				fail ToolError.Failed { msg: "Refusing to follow symlink at destination path: $target_path" }
+			}
+			if !(st.kind is .File) {
+				fail ToolError.Failed { msg: "Destination path is not a regular file: $target_path" }
+			}
+		}
+	}
+}
+
+priv fn write_file_atomically_no_symlink(dst_path: str, bytes: [u8]) needs { std.sys.Fs } fails { ToolError } {
+	assert_not_symlink_file(dst_path)?
+	std.sys.Fs.write_atomic(dst_path, bytes) catch {
+		e => fail ToolError.Failed { msg: "failed to write '$dst_path': $e" }
+	}
+}
+
+priv fn assert_clean_or_allowed(git_state: GitState, bloody_root: str, allow_dirty: bool) fails { ToolError } {
+	if git_state.dirty && !allow_dirty {
+		let sample_n = if git_state.dirty_lines.len() < 5u64 { git_state.dirty_lines.len() } else { 5u64 }
+		let sample: Vec<str> = []
+		for i in 0u64..sample_n {
+			sample.push(git_state.dirty_lines[i].clone())
+		}
+		let extra = if git_state.dirty_lines.len() > 5u64 { " (+${git_state.dirty_lines.len() - 5u64} more)" } else { "" }
+		fail ToolError.Failed { msg: "Refusing to use dirty Bloody worktree at $bloody_root (${std.text.join(sample, ", ")}$extra). Commit or stash changes, or pass --allow-dirty." }
+	}
+}
+
+priv fn do_sync_runtime(out_dir: str, bloody_root: str, consumer_dir: Option<str>, allow_dirty: bool) -> SyncStatusOutput needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+	let flavor = std.path.host_flavor()
+	let src_dir = std.path.join_in(flavor, bloody_root, SYNC_WEB_SUBDIR)
+	if !is_dir_path_checked(src_dir)? {
+		fail ToolError.Failed { msg: "Bloody web runtime directory not found: $src_dir" }
+	}
+	let names = runtime_file_names()
+	for name in names {
+		let src_path = std.path.join_in(flavor, src_dir, name)
+		if !is_file_path_checked(src_path)? {
+			fail ToolError.Failed { msg: "Missing Bloody browser runtime module: $src_path" }
+		}
+	}
+	let git_state = read_git_state(bloody_root)?
+	assert_clean_or_allowed(git_state, bloody_root, allow_dirty)?
+
+	if consumer_dir is .Some(cdir) {
+		let consumer_rev = read_consumer_bloody_rev(cdir, bloody_root)?
+		if consumer_rev != git_state.rev {
+			fail ToolError.Failed { msg: "Revision mismatch: consumer $cdir pins Bloody $consumer_rev, but Bloody checkout $bloody_root is at ${git_state.rev}." }
+		}
+	}
+
+	std.sys.Fs.make_dir_all(out_dir) catch {
+		e => fail ToolError.Failed { msg: "failed to create '$out_dir': $e" }
+	}
+
+	let files_map: Map<str, ManifestFileEntry> = Map.new()
+	for name in names {
+		let src_path = std.path.join_in(flavor, src_dir, name)
+		let dst_path = std.path.join_in(flavor, out_dir, name)
+		let buf = std.sys.Fs.read(src_path) catch {
+			e => fail ToolError.Failed { msg: "failed to read '$src_path': $e" }
+		}
+		write_file_atomically_no_symlink(dst_path, buf.view_of())?
+		files_map.insert(name.clone(), ManifestFileEntry { sha256: repo_tools.sha256_bytes_hex(buf.view_of()) })
+	}
+
+	let manifest = WebRuntimeManifest {
+		source_rev: git_state.rev.clone(),
+		dirty: git_state.dirty,
+		files: files_map,
+	}
+	let encoded = std.json.encode<WebRuntimeManifest>(manifest)
+	let pretty = std.json.format_pretty(encoded) catch { std.json.Bad { .. } => encoded }
+	let manifest_path = std.path.join_in(flavor, out_dir, SYNC_MANIFEST_FILENAME)
+	write_file_atomically_no_symlink(manifest_path, std.bytes.of_str("$pretty\n").view_of())?
+
+	SyncStatusOutput {
+		status: "SYNCED",
+		out: out_dir.clone(),
+		source_rev: git_state.rev,
+		dirty: git_state.dirty,
+		files: 5u64,
+	}
+}
+
+priv fn do_verify_runtime(
+	out_dir: str,
+	bloody_root: str,
+	bloody_explicit: bool,
+	consumer_dir: Option<str>,
+	allow_dirty: bool,
+) -> SyncStatusOutput needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+	let flavor = std.path.host_flavor()
+	let manifest_path = std.path.join_in(flavor, out_dir, SYNC_MANIFEST_FILENAME)
+	assert_not_symlink_file(manifest_path)?
+	if !is_file_path_checked(manifest_path)? {
+		fail ToolError.Failed { msg: "Missing manifest: $manifest_path" }
+	}
+	let raw = repo_tools.read_text_file(manifest_path)?
+	let manifest = std.json.decode<WebRuntimeManifest>(raw) catch {
+		e => fail ToolError.Failed { msg: "Invalid JSON in $manifest_path: $e" }
+	}
+	if !repo_tools.is_hex_sha(manifest.source_rev, 40u64, false) {
+		fail ToolError.Failed { msg: "Manifest $manifest_path has invalid source_rev: ${manifest.source_rev}" }
+	}
+	if manifest.dirty && !allow_dirty {
+		fail ToolError.Failed { msg: "Manifest $manifest_path was synced from a dirty Bloody worktree. Re-sync from a clean checkout or pass --allow-dirty." }
+	}
+
+	let expected_names = runtime_file_names()
+	if manifest.files.len() != 5u64 {
+		fail ToolError.Failed { msg: "Manifest $manifest_path file count mismatch: expected 5, found ${manifest.files.len()}" }
+	}
+	for name in expected_names {
+		let entry_opt = manifest.files.lookup(name)
+		let .Some(entry) = entry_opt else {
+			fail ToolError.Failed { msg: "Manifest $manifest_path is missing file entry '$name'" }
+		}
+		if !repo_tools.is_hex_sha(entry.sha256, 64u64, true) {
+			fail ToolError.Failed { msg: "Manifest $manifest_path has invalid sha256 for $name" }
+		}
+		let file_path = std.path.join_in(flavor, out_dir, name)
+		assert_not_symlink_file(file_path)?
+		if !is_file_path_checked(file_path)? {
+			fail ToolError.Failed { msg: "Missing synced browser runtime module: $file_path" }
+		}
+		let actual_hash = repo_tools.sha256_file_hex(file_path)?
+		if actual_hash != entry.sha256 {
+			fail ToolError.Failed { msg: "SHA-256 mismatch for $file_path: expected ${entry.sha256}, got $actual_hash" }
+		}
+	}
+
+	if consumer_dir is .Some(cdir) {
+		let consumer_rev = read_consumer_bloody_rev(cdir, bloody_root)?
+		if consumer_rev != manifest.source_rev {
+			fail ToolError.Failed { msg: "Revision mismatch: consumer $cdir pins Bloody $consumer_rev, but manifest $manifest_path was synced from ${manifest.source_rev}." }
+		}
+	}
+
+	if bloody_explicit {
+		let src_dir = std.path.join_in(flavor, bloody_root, SYNC_WEB_SUBDIR)
+		if !is_dir_path_checked(src_dir)? {
+			fail ToolError.Failed { msg: "Bloody web runtime directory not found: $src_dir" }
+		}
+		let git_state = read_git_state(bloody_root)?
+		assert_clean_or_allowed(git_state, bloody_root, allow_dirty)?
+		if git_state.rev != manifest.source_rev {
+			fail ToolError.Failed { msg: "Revision mismatch: Bloody checkout $bloody_root is at ${git_state.rev}, but manifest $manifest_path was synced from ${manifest.source_rev}." }
+		}
+		for name in expected_names {
+			let src_path = std.path.join_in(flavor, src_dir, name)
+			if !is_file_path_checked(src_path)? {
+				fail ToolError.Failed { msg: "Missing Bloody browser runtime module: $src_path" }
+			}
+			let src_hash = repo_tools.sha256_file_hex(src_path)?
+			let mhash = match manifest.files.lookup(name) {
+				.Some(entry) => entry.sha256
+				.None => ""
+			}
+			if src_hash != mhash {
+				fail ToolError.Failed { msg: "Source drift for $name: $src_path has sha256 $src_hash, manifest has $mhash" }
+			}
+		}
+	}
+
+	SyncStatusOutput {
+		status: "VERIFIED",
+		out: out_dir.clone(),
+		source_rev: manifest.source_rev,
+		dirty: manifest.dirty,
+		files: 5u64,
+	}
+}
+
+priv fn require_opt_val(flag: str, args: [str], next_idx: u64) -> str fails { ToolError } {
+	if next_idx >= args.len || args[next_idx].is_empty() || args[next_idx].starts_with("-") {
+		fail ToolError.Failed { msg: "Missing value for $flag (use $flag=<value> for values starting with '-')" }
+	}
+	args[next_idx].clone()
+}
+
+pub fn repo_tools.cmd_sync_wasm_web(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+	let res = try {
+		let out_dir_opt: Option<str> = .None
+		let bloody_root = repo_tools.resolve_repo_root()?
+		let bloody_explicit = false
+		let consumer_dir_opt: Option<str> = .None
+		let allow_dirty = false
+		let verify = false
+		let show_help = false
+
+		loop (i: u64 = 0u64) {
+			if i >= args.len { break () }
+			let arg = args[i]
+			if arg == "-h" || arg == "--help" {
+				show_help = true
+				continue(i + 1u64)
+			} else if arg == "--out" {
+				let v = require_opt_val("--out", args, i + 1u64)?
+				out_dir_opt = .Some(repo_tools.resolve_abs_path(v)?)
+				continue(i + 2u64)
+			} else if arg.starts_with("--out=") {
+				let v = arg[6..arg.len()].clone()
+				if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --out" } }
+				out_dir_opt = .Some(repo_tools.resolve_abs_path(v)?)
+				continue(i + 1u64)
+			} else if arg == "--bloody" {
+				let v = require_opt_val("--bloody", args, i + 1u64)?
+				bloody_root = repo_tools.resolve_abs_path(v)?
+				bloody_explicit = true
+				continue(i + 2u64)
+			} else if arg.starts_with("--bloody=") {
+				let v = arg[9..arg.len()].clone()
+				if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --bloody" } }
+				bloody_root = repo_tools.resolve_abs_path(v)?
+				bloody_explicit = true
+				continue(i + 1u64)
+			} else if arg == "--consumer" {
+				let v = require_opt_val("--consumer", args, i + 1u64)?
+				consumer_dir_opt = .Some(repo_tools.resolve_abs_path(v)?)
+				continue(i + 2u64)
+			} else if arg.starts_with("--consumer=") {
+				let v = arg[11..arg.len()].clone()
+				if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --consumer" } }
+				consumer_dir_opt = .Some(repo_tools.resolve_abs_path(v)?)
+				continue(i + 1u64)
+			} else if arg == "--allow-dirty" {
+				allow_dirty = true
+				continue(i + 1u64)
+			} else if arg == "--verify" {
+				verify = true
+				continue(i + 1u64)
+			} else {
+				fail ToolError.Failed { msg: "Unknown argument: $arg" }
+			}
+		}
+
+		if show_help {
+			repo_tools.println(sync_usage())
+			return 0u8
+		}
+		let .Some(out_dir) = out_dir_opt else {
+			fail ToolError.Failed { msg: "Missing required option --out <dir>" }
+		}
+		if verify {
+			do_verify_runtime(out_dir, bloody_root, bloody_explicit, consumer_dir_opt, allow_dirty)?
+		} else {
+			do_sync_runtime(out_dir, bloody_root, consumer_dir_opt, allow_dirty)?
+		}
+	}
+	match res {
+		.Err(e) => {
+			repo_tools.eprintln("sync-wasm-web: FAILED: ${e.message()}")
+			1u8
+		}
+		.Ok(status_out) => {
+			repo_tools.println(std.json.encode<SyncStatusOutput>(status_out))
+			0u8
+		}
+	}
+}
+
+test "sync_wasm_web syncs, verifies, rejects missing dirty field, and parses file://localhost URLs" {
+	provide { std.sys.Host } {
+		assert(repo_tools.file_url_to_path("file://localhost/tmp/bloody") == "/tmp/bloody")
+		assert(repo_tools.file_url_to_path("file:///tmp/bloody") == "/tmp/bloody")
+		let root = repo_tools.resolve_repo_root()?
+		let tmp = repo_tools.make_temp_dir("bloody-sync-test-")?
+		defer repo_tools.remove_tree_quiet(tmp)
+		let synced = do_sync_runtime(tmp, root, .None, true)?
+		assert(synced.status == "SYNCED" && synced.files == 5u64)
+		let verified = do_verify_runtime(tmp, root, true, .None, true)?
+		assert(verified.status == "VERIFIED" && verified.source_rev == synced.source_rev)
+
+		// Deleting "dirty" from manifest must fail verification.
+		let flavor = std.path.host_flavor()
+		let mpath = std.path.join_in(flavor, tmp, SYNC_MANIFEST_FILENAME)
+		let bad_json = "{\"source_rev\":\"${synced.source_rev}\",\"files\":{}}"
+		std.sys.write_text(mpath, bad_json)?
+		let bad_res = try do_verify_runtime(tmp, root, false, .None, true)
+		assert(bad_res.is_err())
+	}
+}

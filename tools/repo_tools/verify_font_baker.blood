@@ -1,0 +1,264 @@
+namespace repo_tools
+
+const NOTO_SANS_PATH: str = "/usr/share/fonts/google-noto-vf/NotoSans[wght].ttf"
+
+priv struct EmbeddedBsdf {
+	pub bytes: Vec<u8>
+	pub sha256: str
+	pub width: u32
+	pub height: u32
+	pub glyph_count: u32
+}
+
+priv fn read_u32_le(bytes: [u8], off: u64) -> u32 {
+	bytes[off].to_u32() |
+		(bytes[off + 1u64].to_u32() << 8u32) |
+		(bytes[off + 2u64].to_u32() << 16u32) |
+		(bytes[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn is_positive_finite_f32_bits(bits: u32) -> bool {
+	let sign = (bits >> 31u32) & 1u32
+	let exp = (bits >> 23u32) & 255u32
+	let frac = bits & 8388607u32
+	sign == 0u32 && exp < 255u32 && (exp > 0u32 || frac > 0u32)
+}
+
+priv fn extract_line_after_prefix(source: str, prefix: str) -> Option<str> {
+	for line in source.lines() {
+		let trimmed = line.trim_end()
+		if trimmed.starts_with(prefix) {
+			return .Some(trimmed[prefix.len()..trimmed.len()].clone())
+		}
+	}
+	.None
+}
+
+priv fn extract_const_str_value(source: str, prefix: str) -> Option<str> {
+	let pos = source.find(prefix) catch { std.NotFound { .. } => return .None }
+	let start = pos + prefix.len()
+	let end = source.find_from("\"", start) catch { std.NotFound { .. } => return .None }
+	.Some(source[start..end].clone())
+}
+
+priv fn parse_generated_font_blood(source: str) -> EmbeddedBsdf fails { ToolError } {
+	if !source.starts_with("// @generated") {
+		fail ToolError.Failed { msg: "default_font_data.blood must start with // @generated" }
+	}
+	let comment_sha = match extract_line_after_prefix(source, "// bsdf-sha256: ") {
+		.Some(s) if repo_tools.is_hex_sha(s, 64u64, true) => s
+		_ => fail ToolError.Failed { msg: "default_font_data.blood missing // bsdf-sha256 header" }
+	}
+	let const_sha = match extract_const_str_value(source, "pub const render.DEFAULT_FONT_SDF_SHA256: str = \"") {
+		.Some(s) if repo_tools.is_hex_sha(s, 64u64, true) => s
+		_ => fail ToolError.Failed { msg: "default_font_data.blood missing DEFAULT_FONT_SDF_SHA256 constant" }
+	}
+	let b64 = match extract_const_str_value(source, "priv const DEFAULT_FONT_BSDF_B64: str = \"") {
+		.Some(s) if !s.is_empty() => s
+		_ => fail ToolError.Failed { msg: "default_font_data.blood missing DEFAULT_FONT_BSDF_B64 payload" }
+	}
+
+	let bytes = std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard) catch {
+		_ => fail ToolError.Failed { msg: "failed to decode DEFAULT_FONT_BSDF_B64 base64 payload" }
+	}
+	let actual_sha = repo_tools.sha256_bytes_hex(bytes.view_of())
+	if comment_sha != const_sha {
+		fail ToolError.Failed { msg: "header comment SHA-256 ($comment_sha) must match DEFAULT_FONT_SDF_SHA256 ($const_sha)" }
+	}
+	if actual_sha != const_sha {
+		fail ToolError.Failed { msg: "decoded BSDF payload SHA-256 ($actual_sha) must match DEFAULT_FONT_SDF_SHA256 ($const_sha)" }
+	}
+
+	let bv = bytes.view_of()
+	if bv.len < 44u64 {
+		fail ToolError.Failed { msg: "BSDF payload shorter than 44-byte header" }
+	}
+	if bv[0] != 66u8 || bv[1] != 83u8 || bv[2] != 68u8 || bv[3] != 70u8 {
+		fail ToolError.Failed { msg: "BSDF magic mismatch" }
+	}
+	let version = read_u32_le(bv, 4u64)
+	let width = read_u32_le(bv, 8u64)
+	let height = read_u32_le(bv, 12u64)
+	let spread_bits = read_u32_le(bv, 16u64)
+	let pixel_size_bits = read_u32_le(bv, 20u64)
+	let glyph_count = read_u32_le(bv, 36u64)
+	let kerning_count = read_u32_le(bv, 40u64)
+
+	if version != 1u32 {
+		fail ToolError.Failed { msg: "expected BSDF version 1, got $version" }
+	}
+	if width == 0u32 || height == 0u32 {
+		fail ToolError.Failed { msg: "expected non-zero atlas dimensions" }
+	}
+	if !is_positive_finite_f32_bits(spread_bits) {
+		fail ToolError.Failed { msg: "expected positive finite spread" }
+	}
+	if !is_positive_finite_f32_bits(pixel_size_bits) {
+		fail ToolError.Failed { msg: "expected positive finite pixel_size" }
+	}
+	if glyph_count != 95u32 {
+		fail ToolError.Failed { msg: "expected 95 ASCII glyphs (32..126), got $glyph_count" }
+	}
+	let expected_len = 44u64 + glyph_count.to_u64() * 40u64 + kerning_count.to_u64() * 12u64 + width.to_u64() * height.to_u64()
+	if bv.len != expected_len {
+		fail ToolError.Failed { msg: "BSDF byte length mismatch: ${bv.len} vs $expected_len" }
+	}
+
+	EmbeddedBsdf {
+		bytes,
+		sha256: actual_sha,
+		width,
+		height,
+		glyph_count,
+	}
+}
+
+priv fn bytes_equal(a: [u8], b: [u8]) -> bool {
+	if a.len != b.len {
+		return false
+	}
+	for i in 0u64..a.len {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	true
+}
+
+priv fn split_whitespace_nonempty(s: str) -> Vec<str> {
+	let out: Vec<str> = []
+	let n = s.len()
+	loop (i: u64 = 0u64) {
+		if i >= n { break out }
+		let b = s.byte(i)
+		if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { continue(i + 1u64) }
+		let start = i
+		let j = loop (k: u64 = i) {
+			if k < n {
+				let c = s.byte(k)
+				if c != 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { continue(k + 1u64) }
+			}
+			break k
+		}
+		out.push(s[start..j].clone())
+		continue(j)
+	}
+}
+
+priv fn tool_succeeds(program: str, args: Vec<str>) -> bool needs { std.sys.Process } {
+	let cmd = repo_tools.make_command(program, args, "", .None, 0u64)
+	match try std.sys.Process.run_status(cmd) {
+		.Ok(out) => out.status is .Code { code: 0u8 }
+		.Err(_) => false
+	}
+}
+
+pub fn repo_tools.cmd_verify_font_baker(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+	for arg in args {
+		if arg == "-h" || arg == "--help" {
+			repo_tools.println("usage: repo_tools verify-font-baker")
+			return 0u8
+		}
+		repo_tools.eprintln("verify-font-baker: unknown argument '$arg'")
+		return 2u8
+	}
+
+	let res = try {
+		let flavor = std.path.host_flavor()
+		let root = repo_tools.resolve_repo_root()?
+		let baker_src = std.path.join_in(flavor, root, "tools/bake_font/bake_font.c")
+		let generated_blood = std.path.join_in(flavor, root, "pkg/render/default_font_data.blood")
+
+		if !(std.sys.Fs.exists(baker_src) catch { std.sys.IoError { .. } => false }) {
+			fail ToolError.Failed { msg: "missing baker source: $baker_src" }
+		}
+		if !(std.sys.Fs.exists(generated_blood) catch { std.sys.IoError { .. } => false }) {
+			fail ToolError.Failed { msg: "missing generated font data: $generated_blood" }
+		}
+
+		let generated_src = repo_tools.read_text_file(generated_blood)?
+		let embedded = parse_generated_font_blood(generated_src)?
+		repo_tools.println("ok   embedded BSDF verified (${embedded.width}x${embedded.height}, ${embedded.glyph_count} glyphs, ${embedded.bytes.len()} bytes, sha256=${embedded.sha256})")
+
+		if !tool_succeeds("cc", ["--version"]) {
+			repo_tools.println("skip native re-bake check: 'cc' not found")
+			return 0u8
+		}
+		let pkg_cfg_cmd = repo_tools.make_command("pkg-config", ["--cflags", "--libs", "freetype2"], "", .None, 0u64)
+		let pkg_cfg_res = try std.sys.Process.run_status(pkg_cfg_cmd)
+		let .Ok(pkg_cfg) = pkg_cfg_res else {
+			repo_tools.println("skip native re-bake check: 'freetype2' pkg-config not found")
+			return 0u8
+		}
+		if !(pkg_cfg.status is .Code { code: 0u8 }) {
+			repo_tools.println("skip native re-bake check: 'freetype2' pkg-config not found")
+			return 0u8
+		}
+		if !(std.sys.Fs.exists(NOTO_SANS_PATH) catch { std.sys.IoError { .. } => false }) {
+			repo_tools.println("skip native re-bake check: $NOTO_SANS_PATH not found")
+			return 0u8
+		}
+
+		let ft_flags = split_whitespace_nonempty(pkg_cfg.stdout.trim())
+		let tmp_dir = repo_tools.make_temp_dir("bloody-bake-font-")?
+		defer repo_tools.remove_tree_quiet(tmp_dir)
+
+		let bin_path = std.path.join_in(flavor, tmp_dir, "bake_font")
+		let compile_args: Vec<str> = ["-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", baker_src]
+		for f in ft_flags {
+			compile_args.push(f.clone())
+		}
+		compile_args.push("-lm")
+		compile_args.push("-o")
+		compile_args.push(bin_path.clone())
+
+		let _ = repo_tools.run_cmd_ok("cc", compile_args, "", .None, 0u64)?
+		repo_tools.println("ok   compiled tools/bake_font/bake_font.c with -std=c11 -Wall -Wextra -Werror")
+
+		let out1 = std.path.join_in(flavor, tmp_dir, "noto_run1.bsdf")
+		let out2 = std.path.join_in(flavor, tmp_dir, "noto_run2.bsdf")
+		let _ = repo_tools.run_cmd_ok(bin_path, ["--input", NOTO_SANS_PATH, "--size", "28", "--spread", "3", "--out", out1.clone()], "", .None, 0u64)?
+		let _ = repo_tools.run_cmd_ok(bin_path, ["--input", NOTO_SANS_PATH, "--size", "28", "--spread", "3", "--out", out2.clone()], "", .None, 0u64)?
+
+		let bytes1 = std.sys.Fs.read(out1) catch { e => fail ToolError.Failed { msg: "failed to read '$out1': $e" } }
+		let bytes2 = std.sys.Fs.read(out2) catch { e => fail ToolError.Failed { msg: "failed to read '$out2': $e" } }
+		let sha1 = repo_tools.sha256_bytes_hex(bytes1.view_of())
+		let sha2 = repo_tools.sha256_bytes_hex(bytes2.view_of())
+		if sha1 != sha2 || !bytes_equal(bytes1.view_of(), bytes2.view_of()) {
+			fail ToolError.Failed { msg: "non-deterministic bake output: run1=$sha1 run2=$sha2" }
+		}
+		repo_tools.println("ok   deterministic re-bake verified (sha256=$sha1)")
+
+		if sha1 != embedded.sha256 || !bytes_equal(bytes1.view_of(), embedded.bytes.view_of()) {
+			fail ToolError.Failed { msg: "re-baked SHA-256 ($sha1) does not match golden render.default_font_sdf_bytes() (${embedded.sha256})" }
+		}
+		repo_tools.println("ok   re-baked Noto Sans BSDF matches golden render.default_font_sdf_bytes() byte-for-byte")
+
+		let bad_out = std.path.join_in(flavor, tmp_dir, "oversized.bsdf")
+		let bad_w_cmd = repo_tools.make_command(bin_path, ["--input", NOTO_SANS_PATH, "--size", "28", "--spread", "3", "--width", "8193", "--height", "128", "--out", bad_out.clone()], "", .None, 0u64)
+		let bad_w = std.sys.Process.run_status(bad_w_cmd) catch { e => fail ToolError.Failed { msg: "failed to run oversized width check: $e" } }
+		if bad_w.status is .Code { code: 0u8 } {
+			fail ToolError.Failed { msg: "expected --width 8193 to fail with non-zero exit code" }
+		}
+		if !bad_w.stderr.contains("8192") {
+			fail ToolError.Failed { msg: "expected max-dim error mentioning 8192, got: ${bad_w.stderr}" }
+		}
+
+		let bad_h_cmd = repo_tools.make_command(bin_path, ["--input", NOTO_SANS_PATH, "--size", "28", "--spread", "3", "--width", "128", "--height", "8193", "--out", bad_out], "", .None, 0u64)
+		let bad_h = std.sys.Process.run_status(bad_h_cmd) catch { e => fail ToolError.Failed { msg: "failed to run oversized height check: $e" } }
+		if bad_h.status is .Code { code: 0u8 } {
+			fail ToolError.Failed { msg: "expected --height 8193 to fail with non-zero exit code" }
+		}
+		if !bad_h.stderr.contains("8192") {
+			fail ToolError.Failed { msg: "expected max-dim error mentioning 8192, got: ${bad_h.stderr}" }
+		}
+		repo_tools.println("ok   rejected oversized atlas dimensions (> 8192)")
+	}
+	match res {
+		.Ok(_) => 0u8
+		.Err(e) => {
+			repo_tools.eprintln("verify_font_baker: FAILED: ${e.message()}")
+			1u8
+		}
+	}
+}

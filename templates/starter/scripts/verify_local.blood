@@ -1,0 +1,453 @@
+// Verifies the starter template in an isolated temporary copy with `.Git` dependencies
+// pointed at a local Bloody checkout (defaulting to the parent repository when run in-tree).
+// Run from templates/starter or the Bloody repo root:
+//   blood run scripts/verify_local.blood -- [--bloody <repo>] [--rev <sha>] [--native] [--keep-temp]
+
+@derive(std.Show)
+enum VerifyError {
+	Failed { pub msg: str }
+}
+
+fn VerifyError.message(e: VerifyError) -> str {
+	match e {
+		.Failed { msg } => msg.clone()
+	}
+}
+
+@derive(std.Json)
+struct ManifestFileEntry {
+	pub sha256: str = ""
+}
+
+@derive(std.Json)
+struct WebManifest {
+	pub source_rev: str = ""
+	pub dirty: bool = false
+	pub files: Map<str, ManifestFileEntry> = Map.new()
+}
+
+@derive(std.Json)
+struct WebSyncSummary {
+	pub sourceRev: str
+	pub dirty: bool
+	pub files: u64
+	pub consumerChecked: bool
+}
+
+@derive(std.Json)
+struct VerifySummary {
+	pub status: str
+	pub rev: str
+	pub webSync: WebSyncSummary
+	@std.Json(raw)
+	pub wasm: str
+	pub native: Option<str>
+}
+
+fn println_out(msg: str) needs { std.sys.Stdio } {
+	let line = "$msg\n"
+	let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+}
+
+fn usage() -> str {
+	"usage: blood run scripts/verify_local.blood -- [--bloody <repo>] [--rev <sha>] [--native] [--keep-temp]\n  --bloody <repo>  Path to local Bloody checkout (default: ../.. from templates/starter)\n  --rev <sha>      Git commit SHA to pin (default: HEAD of --bloody)\n  --native         Also build game_native.main and run headless GPU verification\n  --keep-temp      Preserve temporary verification directory on disk"
+}
+
+fn resolve_abs(p: str) -> str needs { std.sys.Fs } fails { VerifyError } {
+	let flavor = std.path.host_flavor()
+	let combined = if std.path.is_abs_in(flavor, p) {
+		p.clone()
+	} else {
+		let cwd = std.sys.Fs.resolve(".") catch { e => fail VerifyError.Failed { msg: "failed to resolve cwd: $e" } }
+		std.path.join_in(flavor, cwd, p)
+	}
+	let norm = std.path.normalize_in(flavor, combined)
+	std.sys.Fs.resolve(norm) catch { _ => norm }
+}
+
+fn hex_upper(n: u8) -> u8 {
+	if n < 10u8 { 48u8 + n } else { 55u8 + n }
+}
+
+fn path_to_file_url(abs_path: str) -> str {
+	let bytes = std.bytes.of_str(abs_path)
+	let out = std.bytes.Bytes.with_capacity(bytes.len() + 16u64)
+	out.push_str("file://")
+	if bytes.len() == 0u64 || bytes[0u64] != 47u8 {
+		out.push_byte(47u8)
+	}
+	for b in bytes {
+		let safe = (b >= 65u8 && b <= 90u8) ||
+			(b >= 97u8 && b <= 122u8) ||
+			(b >= 48u8 && b <= 57u8) ||
+			b == 47u8 || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8 || b == 58u8
+		if safe {
+			out.push_byte(b)
+		} else {
+			out.push_byte(37u8)
+			out.push_byte(hex_upper((b >> 4u8) & 15u8))
+			out.push_byte(hex_upper(b & 15u8))
+		}
+	}
+	std.text.from_utf8_lossy(out.view_of())
+}
+
+fn is_ident_byte(b: u8) -> bool {
+	(b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+fn extract_quoted_field(body: str, key: str) -> Option<str> {
+	let n = body.len()
+	let klen = key.len()
+	loop (i: u64 = 0u64) {
+		if i + klen >= n { break Option.None }
+		let prev_ok = i == 0u64 || !is_ident_byte(body.byte(i - 1u64))
+		if prev_ok && std.text.matches_at(body, i, key) {
+			let after = i + klen
+			let next_ok = after >= n || !is_ident_byte(body.byte(after))
+			if next_ok {
+				let p = after
+				loop (k: u64 = p) {
+					if k < n && (body.byte(k) == 32u8 || body.byte(k) == 9u8 || body.byte(k) == 10u8 || body.byte(k) == 13u8) {
+						continue(k + 1u64)
+					}
+					p = k
+					break ()
+				}
+				if p < n && body.byte(p) == 58u8 {
+					p = p + 1u64
+					loop (k: u64 = p) {
+						if k < n && (body.byte(k) == 32u8 || body.byte(k) == 9u8 || body.byte(k) == 10u8 || body.byte(k) == 13u8) {
+							continue(k + 1u64)
+						}
+						p = k
+						break ()
+					}
+					if p < n && body.byte(p) == 34u8 {
+						let start = p + 1u64
+						let end = body.find_from("\"", start) catch { _ => n }
+						if end < n {
+							break Option.Some(body[start..end].clone())
+						}
+					}
+				}
+			}
+		}
+		continue(i + 1u64)
+	}
+}
+
+fn rewrite_git_blocks(text: str, repo_url: str, rev: str) -> str {
+	let out = std.text.with_capacity(text.len() + 64u64)
+	let n = text.len()
+	loop (i: u64 = 0u64) {
+		if i >= n { break out }
+		if std.text.matches_at(text, i, ".Git") {
+			let j = i + 4u64
+			loop (k: u64 = j) {
+				if k < n && (text.byte(k) == 32u8 || text.byte(k) == 9u8 || text.byte(k) == 10u8 || text.byte(k) == 13u8) {
+					continue(k + 1u64)
+				}
+				j = k
+				break ()
+			}
+			if j < n && text.byte(j) == 123u8 {
+				let close = text.find_from("}", j + 1u64) catch { _ => n }
+				if close < n {
+					let body = text[j + 1u64..close].clone()
+					if extract_quoted_field(body, "path") is .Some(pv) {
+						out.push(".Git { url: \"${repo_url}\", rev: \"${rev}\", path: \"${pv}\" }")
+						continue(close + 1u64)
+					}
+				}
+			}
+		}
+		let dec = std.text.decode_char(text, i)
+		let next_i = i + dec.len
+		out.push(text[i..next_i].clone())
+		continue(next_i)
+	}
+}
+
+fn build_env_with_pair(key: str, val: str) -> Vec<str> needs { std.sys.Env } {
+	let vars = std.sys.Env.vars()
+	let out: Vec<str> = []
+	for p in vars {
+		if p.0 != key && p.0 != "BLOOD_TOOLCHAIN_ACTIVE" {
+			out.push("${p.0}=${p.1}")
+		}
+	}
+	out.push("$key=$val")
+	out
+}
+
+fn build_clean_blood_env() -> Vec<str> needs { std.sys.Env } {
+	let vars = std.sys.Env.vars()
+	let out: Vec<str> = []
+	for p in vars {
+		if p.0 != "BLOOD_TOOLCHAIN_ACTIVE" {
+			out.push("${p.0}=${p.1}")
+		}
+	}
+	out
+}
+
+fn run_cmd(program: str, args: Vec<str>, cwd: str, env_opt: Option<Vec<str>>) -> str needs { std.sys.Process } fails { VerifyError } {
+	let cmd = std.sys.Command {
+		program: program.clone(),
+		args: args.clone(),
+		cwd: cwd.clone(),
+		env: env_opt.clone(),
+		stdout: std.sys.Stream.Capture,
+		stderr: std.sys.Stream.Capture,
+		timeout_ns: 0u64,
+	}
+	let out = std.sys.Process.run_status(cmd) catch {
+		e => fail VerifyError.Failed { msg: "Failed to spawn $program ${std.text.join(args, " ")}: $e" }
+	}
+	match out.status {
+		.Code { code: 0u8 } => out.stdout.trim()
+		.Code { code } => {
+			let a = out.stdout.trim()
+			let b = out.stderr.trim()
+			let detail = if !a.is_empty() && !b.is_empty() { "$a\n$b" } else if !a.is_empty() { a } else { b }
+			fail VerifyError.Failed { msg: "$program ${std.text.join(args, " ")} failed (exit $code):\n$detail" }
+		}
+		.Signal { number } => fail VerifyError.Failed { msg: "$program terminated by signal $number" }
+		.Unknown => fail VerifyError.Failed { msg: "$program ended with unknown status" }
+	}
+}
+
+fn copy_starter_tree(src_dir: str, dst_dir: str) needs { std.sys.Fs } fails { VerifyError } {
+	let flavor = std.path.host_flavor()
+	std.sys.Fs.make_dir_all(dst_dir) catch {
+		e => fail VerifyError.Failed { msg: "failed to create '$dst_dir': $e" }
+	}
+	let entries = std.sys.Fs.list(src_dir) catch {
+		e => fail VerifyError.Failed { msg: "failed to list '$src_dir': $e" }
+	}
+	for entry in entries {
+		if entry.name == "target" || entry.name == "package.lock" || entry.name == ".git" {
+			continue
+		}
+		let s = std.path.join_in(flavor, src_dir, entry.name)
+		let d = std.path.join_in(flavor, dst_dir, entry.name)
+		if entry.kind is .Dir {
+			copy_starter_tree(s, d)?
+		} else if entry.kind is .File {
+			let _ = std.sys.Fs.copy_file(s, d) catch {
+				e => fail VerifyError.Failed { msg: "failed to copy '$s': $e" }
+			}
+		}
+	}
+}
+
+fn rewrite_starter_manifests(starter_dir: str, repo_url: str, rev: str) needs { std.sys.Fs } fails { VerifyError } {
+	let flavor = std.path.host_flavor()
+	let pkg_root = std.path.join_in(flavor, starter_dir, "pkg")
+	let entries = std.sys.Fs.list(pkg_root) catch {
+		e => fail VerifyError.Failed { msg: "failed to list '$pkg_root': $e" }
+	}
+	for entry in entries {
+		if !(entry.kind is .Dir) { continue }
+		let mp = std.path.join_in(flavor, std.path.join_in(flavor, pkg_root, entry.name), "package.blood")
+		if !(std.sys.Fs.exists(mp) catch { _ => false }) { continue }
+		let before = std.sys.Fs.read_text(mp) catch {
+			std.sys.IoError { .. } => fail VerifyError.Failed { msg: "failed to read '$mp'" }
+			std.Malformed { .. } => fail VerifyError.Failed { msg: "invalid UTF-8 in '$mp'" }
+		}
+		let after = rewrite_git_blocks(before, repo_url, rev)
+		std.sys.write_text(mp, after) catch {
+			e => fail VerifyError.Failed { msg: "failed to write '$mp': $e" }
+		}
+	}
+}
+
+fn make_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { VerifyError } {
+	let flavor = std.path.host_flavor()
+	let base = std.sys.temp_dir_for(flavor)
+	let pid = std.sys.Process.pid()
+	let now = std.sys.Clock.now()
+	for attempt in 0u64..128u64 {
+		let cand = std.path.join_in(flavor, base, "${prefix}${pid}-${now}-${attempt}")
+		let r = try std.sys.Fs.create_dir_mode(cand, 448u32)
+		if r.is_ok() {
+			return cand
+		}
+	}
+	fail VerifyError.Failed { msg: "failed to create temp dir" }
+}
+
+fn detect_starter_root() -> str needs { std.sys.Fs } fails { VerifyError } {
+	let flavor = std.path.host_flavor()
+	let cwd = std.sys.Fs.resolve(".") catch {
+		e => fail VerifyError.Failed { msg: "failed to resolve cwd: $e" }
+	}
+	if std.sys.Fs.exists(std.path.join_in(flavor, cwd, "pkg/game_sim/package.blood")) catch { _ => false } {
+		return cwd
+	}
+	let in_repo = std.path.join_in(flavor, cwd, "templates/starter")
+	if std.sys.Fs.exists(std.path.join_in(flavor, in_repo, "pkg/game_sim/package.blood")) catch { _ => false } {
+		return in_repo
+	}
+	fail VerifyError.Failed { msg: "Could not locate templates/starter from '$cwd' (run from templates/starter or Bloody repo root)" }
+}
+
+fn run_sync_wasm_web(bloody_root: str, sync_args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { VerifyError } {
+	let flavor = std.path.host_flavor()
+	let cached_bin = std.path.join_in(flavor, bloody_root, "target/repo_tools")
+	if std.sys.Fs.exists(cached_bin) catch { _ => false } {
+		let args: Vec<str> = ["sync-wasm-web"]
+		for a in sync_args { args.push(a.clone()) }
+		let _ = run_cmd(cached_bin, args, bloody_root, .None)?
+		return ()
+	}
+	let args: Vec<str> = ["run", "repo_tools.main", "--", "sync-wasm-web"]
+	for a in sync_args { args.push(a.clone()) }
+	let _ = run_cmd("blood", args, bloody_root, .Some(build_clean_blood_env()))?
+}
+
+pub fn main() -> u8 {
+	provide { std.sys.Host } {
+		let args = std.os.args()
+		let res = try {
+			let starter_root = detect_starter_root()?
+			let flavor = std.path.host_flavor()
+			let bloody_root = resolve_abs(std.path.join_in(flavor, starter_root, "../.."))?
+			let arg_rev: Option<str> = .None
+			let build_native = false
+			let keep_temp = false
+
+			loop (i: u64 = 0u64) {
+				if i >= args.len() { break () }
+				let arg = args[i]
+				if arg == "-h" || arg == "--help" {
+					println_out(usage())
+					return 0u8
+				} else if arg == "--bloody" && i + 1u64 < args.len() {
+					bloody_root = resolve_abs(args[i + 1u64])?
+					continue(i + 2u64)
+				} else if arg.starts_with("--bloody=") {
+					bloody_root = resolve_abs(arg[9..arg.len()].clone())?
+					continue(i + 1u64)
+				} else if arg == "--rev" && i + 1u64 < args.len() {
+					arg_rev = .Some(args[i + 1u64].clone())
+					continue(i + 2u64)
+				} else if arg.starts_with("--rev=") {
+					arg_rev = .Some(arg[6..arg.len()].clone())
+					continue(i + 1u64)
+				} else if arg == "--native" {
+					build_native = true
+					continue(i + 1u64)
+				} else if arg == "--keep-temp" {
+					keep_temp = true
+					continue(i + 1u64)
+				} else {
+					fail VerifyError.Failed { msg: "Unknown argument: $arg" }
+				}
+			}
+
+			let head_rev = run_cmd("git", ["rev-parse", "--verify", "HEAD^{commit}"], bloody_root, .None)?
+			let rev = match arg_rev {
+				.Some(r) => run_cmd("git", ["rev-parse", "--verify", "${r}^{commit}"], bloody_root, .None)?
+				.None => head_rev.clone()
+			}
+			let repo_url = path_to_file_url(bloody_root)
+
+			let temp_dir = make_temp_dir("bloody-starter-verify-")?
+			defer {
+				if !keep_temp {
+					let _ = try std.sys.Fs.remove_tree(temp_dir)
+				} else {
+					std.sys.Stdio.eprintln("Preserved temp directory: $temp_dir")
+				}
+			}
+
+			copy_starter_tree(starter_root, temp_dir)?
+			rewrite_starter_manifests(temp_dir, repo_url, rev)?
+
+			let synced_web_dir = std.path.join_in(flavor, temp_dir, "web/bloody")
+			let dirty_out = run_cmd("git", ["status", "--porcelain", "--untracked-files=normal"], bloody_root, .None)?
+			let runtime_source_root = if rev != head_rev || !dirty_out.is_empty() {
+				let clone_dir = std.path.join_in(flavor, temp_dir, ".bloody-pinned-checkout")
+				let _ = run_cmd("git", ["clone", "--no-checkout", "--shared", bloody_root.clone(), clone_dir.clone()], temp_dir, .None)?
+				let _ = run_cmd("git", ["checkout", "--detach", rev.clone()], clone_dir, .None)?
+				clone_dir
+			} else {
+				bloody_root.clone()
+			}
+
+			run_sync_wasm_web(bloody_root, ["--bloody", runtime_source_root.clone(), "--out", synced_web_dir.clone(), "--consumer", temp_dir.clone()])?
+			run_sync_wasm_web(bloody_root, ["--bloody", runtime_source_root, "--out", synced_web_dir.clone(), "--consumer", temp_dir.clone(), "--verify"])?
+
+			let manifest_path = std.path.join_in(flavor, synced_web_dir, "bloody-web-manifest.json")
+			let manifest_text = std.sys.Fs.read_text(manifest_path) catch {
+				std.sys.IoError { .. } => fail VerifyError.Failed { msg: "failed to read '$manifest_path'" }
+				std.Malformed { .. } => fail VerifyError.Failed { msg: "invalid UTF-8 in '$manifest_path'" }
+			}
+			let manifest = std.json.decode<WebManifest>(manifest_text) catch {
+				e => fail VerifyError.Failed { msg: "invalid JSON in '$manifest_path': $e" }
+			}
+			if manifest.source_rev != rev {
+				fail VerifyError.Failed { msg: "manifest source_rev (${manifest.source_rev}) does not match pinned Bloody revision ($rev)" }
+			}
+			if manifest.files.len() != 5u64 {
+				fail VerifyError.Failed { msg: "manifest must list all 5 browser runtime modules, got ${manifest.files.len()}" }
+			}
+
+			let local_env = build_env_with_pair("BLOOD_PKG_ALLOW_LOCAL", "1")
+			let _ = run_cmd("blood", ["pkg", "lock"], temp_dir, .Some(local_env.clone()))?
+			let _ = run_cmd("blood", ["pkg", "fetch"], temp_dir, .Some(local_env.clone()))?
+			let _ = run_cmd("blood", ["check"], temp_dir, .Some(local_env.clone()))?
+			let _ = run_cmd("blood", ["test", "game_sim"], temp_dir, .Some(local_env.clone()))?
+
+			let target_dir = std.path.join_in(flavor, temp_dir, "target")
+			std.sys.Fs.make_dir_all(target_dir) catch {
+				e => fail VerifyError.Failed { msg: "failed to create '$target_dir': $e" }
+			}
+			let wasm_out = std.path.join_in(flavor, target_dir, "starter.wasm")
+			let _ = run_cmd(
+				"blood",
+				["build", "game_wasm", "--release", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", wasm_out.clone()],
+				temp_dir,
+				.Some(local_env.clone()),
+			)?
+
+			let host_mjs = std.path.join_in(flavor, temp_dir, "web/host.mjs")
+			let wasm_json = run_cmd("node", [host_mjs, wasm_out, synced_web_dir], temp_dir, .None)?
+
+			let native_summary: Option<str> = if build_native {
+				let native_out = std.path.join_in(flavor, target_dir, "game_native")
+				let _ = run_cmd("blood", ["build", "game_native.main", "-o", native_out.clone()], temp_dir, .Some(local_env))?
+				Option.Some(run_cmd(native_out, ["headless", "-", "20"], temp_dir, .None)?)
+			} else {
+				Option.None
+			}
+
+			let short_rev = if rev.len() > 12u64 { rev[0..12].clone() } else { rev.clone() }
+			let short_src = if manifest.source_rev.len() > 12u64 { manifest.source_rev[0..12].clone() } else { manifest.source_rev.clone() }
+			let summary = VerifySummary {
+				status: "OK",
+				rev: short_rev,
+				webSync: WebSyncSummary {
+					sourceRev: short_src,
+					dirty: manifest.dirty,
+					files: manifest.files.len(),
+					consumerChecked: true,
+				},
+				wasm: wasm_json,
+				native: native_summary,
+			}
+			let encoded = std.json.encode<VerifySummary>(summary)
+			let pretty = std.json.format_pretty(encoded) catch { _ => encoded }
+			println_out(pretty)
+		}
+		match res {
+			.Ok(_) => 0u8
+			.Err(e) => {
+				std.sys.Stdio.eprintln("starter verify_local: FAILED: ${e.message()}")
+				1u8
+			}
+		}
+	}
+}

@@ -1,18 +1,18 @@
 ---
 name: bloody-api-search
-description: "Search Bloody public APIs with scripts/api-search.mjs and diff world.snapshot JSON files with inspect_cli state-diff and state-diff-live. Use when looking up Bloody symbols, signatures, and docs or comparing ECS world state snapshots."
+description: "Search Bloody public APIs with repo_tools api-search and diff world.snapshot JSON files with inspect_cli state-diff and state-diff-live. Use when looking up Bloody symbols, signatures, and docs or comparing ECS world state snapshots."
 ---
 
 # Bloody API search and state diff
 
-Use `scripts/api-search.mjs` to query public Blood symbols without reading every source file. Use `inspect_cli state-diff` and `inspect_cli state-diff-live` to compare `world.snapshot` JSON documents deterministically.
+Use `repo_tools api-search` to query public Blood symbols without reading every source file. Use `inspect_cli state-diff` and `inspect_cli state-diff-live` to compare `world.snapshot` JSON documents deterministically.
 
 ## Search public APIs
 
-Run `scripts/api-search.mjs` from the workspace root. The script runs `blood map --sig --docs --json`, ranks matches across symbol name, package, signature, and doc comments, and resolves declaration line numbers for the returned entries.
+Run `repo_tools api-search` from the workspace root. It runs `blood map --sig --docs --json`, ranks matches across symbol name, package, signature, and doc comments, and resolves declaration line numbers for the returned entries.
 
 ```sh
-node scripts/api-search.mjs "<query>" [--pkg <name>] [--kind <kind>] [--limit <n>] [--json]
+blood run repo_tools.main -- api-search "<query>" [--pkg <name>] [--kind <kind>] [--limit <n>] [--json]
 ```
 
 | Flag | Behavior |
@@ -26,10 +26,10 @@ node scripts/api-search.mjs "<query>" [--pkg <name>] [--kind <kind>] [--limit <n
 Examples:
 
 ```sh
-node scripts/api-search.mjs "BusDucker" --pkg audio_api --json
-node scripts/api-search.mjs "viewport ray" --pkg camera --limit 5
-node scripts/api-search.mjs "RpcServer" --kind struct
-node scripts/api-search.mjs --self-test
+blood run repo_tools.main -- api-search "BusDucker" --pkg audio_api --json
+blood run repo_tools.main -- api-search "viewport ray" --pkg camera --limit 5
+blood run repo_tools.main -- api-search "RpcServer" --kind struct
+blood run repo_tools.main -- api-search --self-test
 ```
 
 ## Diff world snapshots

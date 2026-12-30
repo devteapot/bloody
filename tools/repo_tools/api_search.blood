@@ -1,0 +1,765 @@
+namespace repo_tools
+
+const API_SEARCH_DEFAULT_LIMIT: u64 = 20u64
+
+@derive(std.Json)
+pub struct repo_tools.MapSigEntry {
+	pub name: str = ""
+	pub file: str = ""
+	pub module: str = ""
+	pub kind: str = ""
+	pub sig: str = ""
+	pub doc: str = ""
+	pub callers: i64 = 0i64
+	pub line: Option<u64> = .None
+}
+
+@derive(std.Json)
+pub struct repo_tools.MapReport {
+	pub sigs: Vec<MapSigEntry> = []
+}
+
+@derive(std.Json)
+pub struct repo_tools.SearchHit {
+	pub package: str
+	pub name: str
+	pub kind: str
+	pub signature: str
+	pub file: str
+	pub line: Option<u64>
+	pub doc: str
+	pub callers: i64
+}
+
+@derive(std.Json)
+pub struct repo_tools.SearchOutput {
+	pub query: str
+	pub package: Option<str>
+	pub total: u64
+	pub results: Vec<SearchHit>
+}
+
+priv struct ScoredHit {
+	pub score: i64
+	pub package: str
+	pub name: str
+	pub kind: str
+	pub signature: str
+	pub file: str
+	pub line: Option<u64>
+	pub doc: str
+	pub callers: i64
+}
+
+pub fn repo_tools.extract_package(entry: MapSigEntry) -> str {
+	if entry.module.starts_with("pkg/") {
+		return entry.module[4..entry.module.len()].clone()
+	}
+	if !entry.module.is_empty() {
+		return entry.module.clone()
+	}
+	let dot = entry.name.find(".") catch { std.NotFound { .. } => return "" }
+	if dot > 0u64 {
+		entry.name[0..dot].clone()
+	} else {
+		""
+	}
+}
+
+priv fn normalize_pkg_filter(pkg: Option<str>) -> Option<str> {
+	match pkg {
+		.None => .None
+		.Some(raw) => {
+			if raw.is_empty() {
+				return .None
+			}
+			let t = repo_tools.trim_trailing_slashes(raw)
+			let stripped = t.strip_prefix("pkg/") catch { std.NotFound { .. } => t }
+			if stripped.is_empty() { .None } else { .Some(stripped) }
+		}
+	}
+}
+
+priv fn kind_weight(kind: str) -> i64 {
+	if kind == "struct" || kind == "enum" || kind == "trait" || kind == "service" || kind == "type" {
+		30i64
+	} else if kind == "fn" || kind == "const" || kind == "layer" {
+		20i64
+	} else if kind == "impl" {
+		-50i64
+	} else if kind == "test" {
+		-120i64
+	} else {
+		0i64
+	}
+}
+
+priv fn split_ws_tokens(s: str) -> Vec<str> {
+	let out: Vec<str> = []
+	let n = s.len()
+	loop (i: u64 = 0u64) {
+		if i >= n {
+			break out
+		}
+		let b = s.byte(i)
+		if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+			continue(i + 1u64)
+		}
+		let start = i
+		let j = loop (k: u64 = i) {
+			if k < n {
+				let c = s.byte(k)
+				if c != 32u8 && c != 9u8 && c != 13u8 && c != 10u8 {
+					continue(k + 1u64)
+				}
+			}
+			break k
+		}
+		out.push(s[start..j].clone())
+		continue(j)
+	}
+}
+
+priv fn split_query_tokens(s: str) -> Vec<str> {
+	let out: Vec<str> = []
+	let n = s.len()
+	loop (i: u64 = 0u64) {
+		if i >= n {
+			break out
+		}
+		let b = s.byte(i)
+		if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 || b == 47u8 {
+			continue(i + 1u64)
+		}
+		let start = i
+		let j = loop (k: u64 = i) {
+			if k < n {
+				let c = s.byte(k)
+				if c != 32u8 && c != 9u8 && c != 13u8 && c != 10u8 && c != 47u8 {
+					continue(k + 1u64)
+				}
+			}
+			break k
+		}
+		out.push(s[start..j].clone())
+		continue(j)
+	}
+}
+
+priv fn split_name_segments(s: str) -> Vec<str> {
+	let out: Vec<str> = []
+	let n = s.len()
+	loop (i: u64 = 0u64) {
+		if i >= n {
+			break out
+		}
+		let b = s.byte(i)
+		if b == 46u8 || b == 95u8 {
+			continue(i + 1u64)
+		}
+		let start = i
+		let j = loop (k: u64 = i) {
+			if k < n {
+				let c = s.byte(k)
+				if c != 46u8 && c != 95u8 {
+					continue(k + 1u64)
+				}
+			}
+			break k
+		}
+		out.push(s[start..j].clone())
+		continue(j)
+	}
+}
+
+priv fn is_decl_boundary_after(line: str, pos: u64) -> bool {
+	if pos >= line.len() {
+		return true
+	}
+	let b = line.byte(pos)
+	b == 40u8 || b == 60u8 || b == 58u8 || b == 123u8 || b == 32u8 || b == 9u8 || b == 13u8 || !repo_tools.is_ascii_alnum_or_underscore(b)
+}
+
+priv fn line_matches_tokens(line: str, tokens: [str]) -> bool {
+	if tokens.len == 0u64 {
+		return false
+	}
+	let n = line.len()
+	let pos = 0u64
+	loop (k: u64 = pos) {
+		if k < n && (line.byte(k) == 32u8 || line.byte(k) == 9u8) {
+			continue(k + 1u64)
+		}
+		pos = k
+		break ()
+	}
+	for ti in 0u64..tokens.len {
+		let tok = tokens[ti]
+		if ti > 0u64 {
+			let ws_start = pos
+			loop (k: u64 = pos) {
+				if k < n && (line.byte(k) == 32u8 || line.byte(k) == 9u8) {
+					continue(k + 1u64)
+				}
+				pos = k
+				break ()
+			}
+			if pos == ws_start {
+				return false
+			}
+		}
+		if !std.text.matches_at(line, pos, tok) {
+			return false
+		}
+		pos = pos + tok.len()
+	}
+	is_decl_boundary_after(line, pos)
+}
+
+priv fn line_matches_decl_kind(line: str, kind: str, cand: str) -> bool {
+	let n = line.len()
+	let pos = 0u64
+	loop (k: u64 = pos) {
+		if k < n && (line.byte(k) == 32u8 || line.byte(k) == 9u8) {
+			continue(k + 1u64)
+		}
+		pos = k
+		break ()
+	}
+	let prefixes: [str; 3] = ["pub", "priv", "linear"]
+	for pref in prefixes {
+		if std.text.matches_at(line, pos, pref) {
+			let after = pos + pref.len()
+			if after < n && (line.byte(after) == 32u8 || line.byte(after) == 9u8) {
+				pos = after
+				loop (k: u64 = pos) {
+					if k < n && (line.byte(k) == 32u8 || line.byte(k) == 9u8) {
+						continue(k + 1u64)
+					}
+					pos = k
+					break ()
+				}
+			}
+		}
+	}
+	if !std.text.matches_at(line, pos, kind) {
+		return false
+	}
+	pos = pos + kind.len()
+	let ws_start = pos
+	loop (k: u64 = pos) {
+		if k < n && (line.byte(k) == 32u8 || line.byte(k) == 9u8) {
+			continue(k + 1u64)
+		}
+		pos = k
+		break ()
+	}
+	if pos == ws_start || !std.text.matches_at(line, pos, cand) {
+		return false
+	}
+	is_decl_boundary_after(line, pos + cand.len())
+}
+
+priv fn header_prefix_of_sig(sig: str) -> str {
+	let n = sig.len()
+	let end = loop (i: u64 = 0u64) {
+		if i >= n {
+			break n
+		}
+		let b = sig.byte(i)
+		if b == 40u8 || b == 58u8 || b == 60u8 || b == 123u8 || b == 61u8 {
+			break i
+		}
+		continue(i + 1u64)
+	}
+	sig[0..end].trim()
+}
+
+priv fn resolve_line(root_dir: Option<str>, item: ScoredHit, mut cache: Map<str, Option<Vec<str>>>) -> Option<u64> needs { std.sys.Fs } {
+	let .Some(root) = root_dir else { return .None }
+	let file = item.file
+	let name = item.name
+	let kind = item.kind
+	let sig = item.signature
+	if file.is_empty() {
+		return .None
+	}
+	let lines_opt = match cache.lookup(file) {
+		.Some(cached) => cached
+		.None => {
+			let abs_path = std.path.join_in(std.path.host_flavor(), root, file)
+			let loaded: Option<Vec<str>> = try {
+				let text = std.sys.Fs.read_text(abs_path)?
+				text.lines()
+			}
+			cache.insert(file.clone(), loaded.clone())
+			loaded
+		}
+	}
+	let .Some(lines) = lines_opt else { return .None }
+
+	let header = header_prefix_of_sig(sig.trim())
+	if !header.is_empty() {
+		let htoks = split_ws_tokens(header)
+		for i in 0u64..lines.len() {
+			if line_matches_tokens(lines[i], htoks.view_of()) {
+				return .Some(i + 1u64)
+			}
+		}
+	}
+
+	if !kind.is_empty() && kind != "impl" && !name.is_empty() {
+		let cands: Vec<str> = [name.clone()]
+		let first_dot = name.find(".") catch { std.NotFound { .. } => name.len() }
+		if first_dot < name.len() {
+			let unqual = name[first_dot + 1u64..name.len()].clone()
+			if !unqual.is_empty() && !cands.contains(unqual) {
+				cands.push(unqual)
+			}
+		}
+		let last_dot = std.text.rfind(name, ".") catch { std.NotFound { .. } => name.len() }
+		if last_dot < name.len() {
+			let short_n = name[last_dot + 1u64..name.len()].clone()
+			if !short_n.is_empty() && !cands.contains(short_n) {
+				cands.push(short_n)
+			}
+		}
+		for cand in cands {
+			for i in 0u64..lines.len() {
+				if line_matches_decl_kind(lines[i], kind, cand) {
+					return .Some(i + 1u64)
+				}
+			}
+		}
+	}
+	.None
+}
+
+pub fn repo_tools.search_symbols(
+	report: MapReport,
+	query: str,
+	pkg_opt: Option<str>,
+	kind_opt: Option<str>,
+	limit_in: u64,
+	root_dir: Option<str>,
+) -> SearchOutput needs { std.sys.Fs } {
+	let raw_query = repo_tools.ascii_lower(query.trim())
+	let tokens = split_query_tokens(raw_query)
+	let pkg_filter = normalize_pkg_filter(pkg_opt)
+	let kind_filter: Option<str> = match kind_opt {
+		.Some(k) if !k.trim().is_empty() => Option.Some(repo_tools.ascii_lower(k.trim()))
+		_ => Option.None
+	}
+	let limit = if limit_in > 0u64 { limit_in } else { API_SEARCH_DEFAULT_LIMIT }
+
+	let scored: Vec<ScoredHit> = []
+	for entry in report.sigs {
+		if entry.name.is_empty() {
+			continue
+		}
+		let pkg = repo_tools.extract_package(entry)
+		if pkg_filter is .Some(pf) {
+			let mod_clean = repo_tools.trim_trailing_slashes(entry.module)
+			if pkg != pf && mod_clean != pf && mod_clean != "pkg/${pf}" {
+				continue
+			}
+		}
+		if kind_filter is .Some(kf) {
+			if repo_tools.ascii_lower(entry.kind) != kf {
+				continue
+			}
+		}
+
+		let name_lower = repo_tools.ascii_lower(entry.name)
+		let last_dot = std.text.rfind(entry.name, ".") catch { std.NotFound { .. } => entry.name.len() }
+		let first_dot = entry.name.find(".") catch { std.NotFound { .. } => entry.name.len() }
+		let short_lower = if last_dot < entry.name.len() {
+			repo_tools.ascii_lower(entry.name[last_dot + 1u64..entry.name.len()].clone())
+		} else {
+			name_lower.clone()
+		}
+		let unqual_lower = if first_dot < entry.name.len() {
+			repo_tools.ascii_lower(entry.name[first_dot + 1u64..entry.name.len()].clone())
+		} else {
+			name_lower.clone()
+		}
+		let pkg_lower = repo_tools.ascii_lower(pkg)
+		let sig_lower = repo_tools.ascii_lower(entry.sig)
+		let doc_lower = repo_tools.ascii_lower(entry.doc)
+		let file_lower = repo_tools.ascii_lower(entry.file)
+
+		let all_match = for tok in tokens {
+			if !name_lower.contains(tok) &&
+				!pkg_lower.contains(tok) &&
+				!sig_lower.contains(tok) &&
+				!doc_lower.contains(tok) &&
+				!file_lower.contains(tok)
+			{
+				break false
+			}
+		} else {
+			true
+		}
+		if !all_match {
+			continue
+		}
+
+		let score = kind_weight(entry.kind)
+		if !raw_query.is_empty() {
+			if name_lower == raw_query {
+				score = score + 1200i64
+			} else if unqual_lower == raw_query {
+				score = score + 1100i64
+			} else if short_lower == raw_query {
+				score = score + 1000i64
+			} else if unqual_lower.starts_with(raw_query) || short_lower.starts_with(raw_query) {
+				score = score + 600i64
+			} else if name_lower.starts_with(raw_query) {
+				score = score + 500i64
+			} else if short_lower.contains(raw_query) || unqual_lower.contains(raw_query) {
+				score = score + 320i64
+			} else if name_lower.contains(raw_query) {
+				score = score + 260i64
+			}
+			if sig_lower.contains(raw_query) {
+				score = score + 140i64
+			}
+			if doc_lower.contains(raw_query) {
+				score = score + 80i64
+			}
+		}
+
+		let name_segments = split_name_segments(name_lower)
+		for tok in tokens {
+			if name_segments.contains(tok) {
+				score = score + 150i64
+			} else if name_lower.contains(tok) {
+				score = score + 100i64
+			}
+			if pkg_lower == tok {
+				score = score + 80i64
+			} else if pkg_lower.contains(tok) {
+				score = score + 50i64
+			}
+			if sig_lower.contains(tok) {
+				score = score + 40i64
+			}
+			if doc_lower.contains(tok) {
+				score = score + 25i64
+			}
+		}
+
+		scored.push(ScoredHit {
+			score,
+			package: pkg,
+			name: entry.name.clone(),
+			kind: entry.kind.clone(),
+			signature: entry.sig.clone(),
+			file: entry.file.clone(),
+			line: entry.line,
+			doc: entry.doc.clone(),
+			callers: entry.callers,
+		})
+	}
+
+	scored.sort_by { a, b =>
+		if b.score != a.score {
+			b.score.cmp(a.score)
+		} else if b.callers != a.callers {
+			b.callers.cmp(a.callers)
+		} else {
+			let nc = std.text.cmp(a.name, b.name)
+			if nc is .Equal { std.text.cmp(a.file, b.file) } else { nc }
+		}
+	}
+
+	let total = scored.len()
+	let take = if limit < total { limit } else { total }
+	let file_cache: Map<str, Option<Vec<str>>> = Map.new()
+	let results: Vec<SearchHit> = []
+	for i in 0u64..take {
+		let item = scored[i]
+		let line = match item.line {
+			.Some(l) => Option.Some(l)
+			.None => resolve_line(root_dir, item, mut file_cache)
+		}
+		results.push(SearchHit {
+			package: item.package.clone(),
+			name: item.name.clone(),
+			kind: item.kind.clone(),
+			signature: item.signature.clone(),
+			file: item.file.clone(),
+			line,
+			doc: item.doc.clone(),
+			callers: item.callers,
+		})
+	}
+
+	SearchOutput {
+		query: query.trim(),
+		package: pkg_filter,
+		total,
+		results,
+	}
+}
+
+priv fn format_human_search(output: SearchOutput) -> str {
+	if output.results.is_empty() {
+		return "no matches for '${output.query}'"
+	}
+	let lines: Vec<str> = []
+	for r in output.results {
+		let loc = match r.line {
+			.Some(l) => "${r.file}:$l"
+			.None => r.file.clone()
+		}
+		lines.push("${r.name} [${r.kind}] ($loc, callers: ${r.callers})")
+		if !r.signature.is_empty() {
+			lines.push("  ${r.signature}")
+		}
+		if !r.doc.is_empty() {
+			lines.push("  ${r.doc}")
+		}
+	}
+	if output.total > output.results.len() {
+		lines.push("... showing ${output.results.len()} of ${output.total} matches")
+	}
+	std.text.join(lines, "\n")
+}
+
+priv fn resolve_map_target(root_dir: str, pkg_opt: Option<str>) -> str needs { std.sys.Fs } fails { ToolError } {
+	let .Some(pkg) = pkg_opt else { return "pkg/" }
+	let cleaned = repo_tools.trim_trailing_slashes(pkg)
+	let flavor = std.path.host_flavor()
+	let direct = std.path.join_in(flavor, root_dir, cleaned)
+	if std.sys.Fs.exists(direct) catch { std.sys.IoError { .. } => false } {
+		return cleaned
+	}
+	let under_pkg = std.path.join_in(flavor, "pkg", cleaned)
+	if std.sys.Fs.exists(std.path.join_in(flavor, root_dir, under_pkg)) catch { std.sys.IoError { .. } => false } {
+		return under_pkg
+	}
+	fail ToolError.Failed { msg: "unknown package '$pkg' (expected a directory under pkg/ or workspace root)" }
+}
+
+priv fn api_search_usage() -> str {
+	"usage: repo_tools api-search <query> [--pkg <name>] [--kind <kind>] [--limit <n>] [--json]\n       repo_tools api-search --self-test\n\nSearches Bloody public APIs via `blood map --sig --docs --json`.\n\nOptions:\n  --pkg <name>    Restrict search to one package (e.g. audio_api or pkg/camera)\n  --kind <kind>   Filter by symbol kind (fn, struct, enum, trait, service, const, layer, impl)\n  --limit <n>     Maximum results to return (default 20)\n  --json          Emit machine-readable JSON\n  --self-test     Run built-in ranking and filtering checks\n  -h, --help      Show this help text"
+}
+
+pub fn repo_tools.run_api_search_self_test() -> u64 needs { std.sys.Fs } fails { ToolError } {
+	let sample = MapReport {
+		sigs: [
+			MapSigEntry {
+				name: "audio_api.CanonicalEq_for_BusDucker",
+				file: "pkg/audio_api/helpers.blood",
+				module: "pkg/audio_api",
+				kind: "impl",
+				sig: "impl ecs.CanonicalEq for audio_api.BusDucker",
+				callers: 0i64,
+			},
+			MapSigEntry {
+				name: "audio_api.BusDucker.set_target",
+				file: "pkg/audio_api/helpers.blood",
+				module: "pkg/audio_api",
+				kind: "fn",
+				sig: "pub fn audio_api.BusDucker.set_target(mut d: audio_api.BusDucker, bus: u32, base_gain: f32, ducked_gain: f32) -> bool",
+				doc: "Adds a target bus, or replaces its gains when it is already a target.",
+				callers: 1i64,
+			},
+			MapSigEntry {
+				name: "audio_api.BusDucker",
+				file: "pkg/audio_api/helpers.blood",
+				module: "pkg/audio_api",
+				kind: "struct",
+				sig: "pub struct audio_api.BusDucker",
+				doc: "Lowers the gain of target buses while audio plays on a priority bus, then restores it.",
+				callers: 3i64,
+			},
+			MapSigEntry {
+				name: "audio_api.BusDucker.new",
+				file: "pkg/audio_api/helpers.blood",
+				module: "pkg/audio_api",
+				kind: "fn",
+				sig: "pub fn audio_api.BusDucker.new(priority_bus: u32, attack_sec: f32, release_sec: f32) -> audio_api.BusDucker",
+				callers: 4i64,
+			},
+			MapSigEntry {
+				name: "camera.ActiveCamera.viewport_to_world_ray",
+				file: "pkg/camera/camera.blood",
+				module: "pkg/camera",
+				kind: "fn",
+				sig: "pub fn camera.ActiveCamera.viewport_to_world_ray(cam: camera.ActiveCamera, target_aspect: f32, nx: f32, ny: f32) -> (spatial.Vec3, spatial.Vec3)",
+				doc: "Unprojects normalized target coordinates into a 3D picking ray.",
+				callers: 2i64,
+			},
+			MapSigEntry {
+				name: "audio_api.VoiceQueue.tick",
+				file: "pkg/audio_api/helpers.blood",
+				module: "pkg/audio_api",
+				kind: "fn",
+				sig: "pub fn audio_api.VoiceQueue.tick(mut q: audio_api.VoiceQueue) -> Vec<u32> needs { audio_api.Audio }",
+				doc: "Advances queued voices and mentions ducking priority in docs.",
+				callers: 5i64,
+			},
+		],
+	}
+
+	let exact = repo_tools.search_symbols(sample, "BusDucker", .Some("audio_api"), .None, 10u64, .None)
+	if exact.total != 4u64 || exact.results[0].name != "audio_api.BusDucker" || exact.results[0].package != "audio_api" || exact.results[0].kind != "struct" || exact.results[0].callers != 3i64 || exact.results[exact.results.len() - 1u64].kind != "impl" {
+		fail ToolError.Failed { msg: "exact BusDucker ranking check failed" }
+	}
+
+	let tie = repo_tools.search_symbols(sample, "BusDucker", .None, .None, 3u64, .None)
+	if tie.total != 4u64 || tie.results.len() != 3u64 || tie.results[0].name != "audio_api.BusDucker" || tie.results[1].name != "audio_api.BusDucker.new" || tie.results[2].name != "audio_api.BusDucker.set_target" {
+		fail ToolError.Failed { msg: "tie-break ranking check failed" }
+	}
+
+	let multi = repo_tools.search_symbols(sample, "picking ray camera", .None, .None, 5u64, .None)
+	if multi.total != 1u64 || multi.results[0].name != "camera.ActiveCamera.viewport_to_world_ray" || multi.results[0].package != "camera" {
+		fail ToolError.Failed { msg: "multi-token search check failed" }
+	}
+
+	let pkg_filt = repo_tools.search_symbols(sample, "picking ray", .Some("audio_api"), .None, 5u64, .None)
+	if pkg_filt.total != 0u64 {
+		fail ToolError.Failed { msg: "package filter check failed" }
+	}
+
+	let kind_filt = repo_tools.search_symbols(sample, "BusDucker", .Some("audio_api"), .Some("fn"), 20u64, .None)
+	if kind_filt.total != 2u64 || kind_filt.results[0].kind != "fn" || kind_filt.results[1].kind != "fn" {
+		fail ToolError.Failed { msg: "kind filter check failed" }
+	}
+
+	let doc_match = repo_tools.search_symbols(sample, "ducking priority", .Some("audio_api"), .None, 20u64, .None)
+	if doc_match.total != 1u64 || doc_match.results[0].name != "audio_api.VoiceQueue.tick" {
+		fail ToolError.Failed { msg: "doc match check failed" }
+	}
+
+	6u64
+}
+
+pub fn repo_tools.cmd_api_search(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+	let query_parts: Vec<str> = []
+	let pkg_opt: Option<str> = .None
+	let kind_opt: Option<str> = .None
+	let limit = API_SEARCH_DEFAULT_LIMIT
+	let as_json = false
+	let self_test = false
+	let help = false
+
+	let parse_res = try {
+		loop (i: u64 = 0u64) {
+			if i >= args.len {
+				break ()
+			}
+			let arg = args[i]
+			if arg == "-h" || arg == "--help" {
+				help = true
+				continue(i + 1u64)
+			} else if arg == "--json" {
+				as_json = true
+				continue(i + 1u64)
+			} else if arg == "--self-test" {
+				self_test = true
+				continue(i + 1u64)
+			} else if arg == "--pkg" {
+				if i + 1u64 >= args.len { fail ToolError.Failed { msg: "missing value for --pkg" } }
+				pkg_opt = .Some(args[i + 1u64].clone())
+				continue(i + 2u64)
+			} else if arg.starts_with("--pkg=") {
+				pkg_opt = .Some(arg[6..arg.len()].clone())
+				continue(i + 1u64)
+			} else if arg == "--kind" {
+				if i + 1u64 >= args.len { fail ToolError.Failed { msg: "missing value for --kind" } }
+				kind_opt = .Some(args[i + 1u64].clone())
+				continue(i + 2u64)
+			} else if arg.starts_with("--kind=") {
+				kind_opt = .Some(arg[7..arg.len()].clone())
+				continue(i + 1u64)
+			} else if arg == "--limit" {
+				if i + 1u64 >= args.len { fail ToolError.Failed { msg: "missing value for --limit" } }
+				let v = std.num.parse_u64(args[i + 1u64]) catch { _ => fail ToolError.Failed { msg: "invalid --limit '${args[i + 1u64]}' (expected positive integer)" } }
+				if v == 0u64 { fail ToolError.Failed { msg: "invalid --limit '0' (expected positive integer)" } }
+				limit = v
+				continue(i + 2u64)
+			} else if arg.starts_with("--limit=") {
+				let raw = arg[8..arg.len()].clone()
+				let v = std.num.parse_u64(raw) catch { _ => fail ToolError.Failed { msg: "invalid --limit '$raw' (expected positive integer)" } }
+				if v == 0u64 { fail ToolError.Failed { msg: "invalid --limit '0' (expected positive integer)" } }
+				limit = v
+				continue(i + 1u64)
+			} else if arg == "--" {
+				for j in (i + 1u64)..args.len {
+					query_parts.push(args[j].clone())
+				}
+				break ()
+			} else if arg.starts_with("-") {
+				fail ToolError.Failed { msg: "unknown flag '$arg'" }
+			} else {
+				query_parts.push(arg.clone())
+				continue(i + 1u64)
+			}
+		}
+	}
+	if parse_res is .Err(e) {
+		repo_tools.eprintln("error: ${e.message()}")
+		return 1u8
+	}
+	if help {
+		repo_tools.println(api_search_usage())
+		return 0u8
+	}
+	if self_test {
+		let r = try repo_tools.run_api_search_self_test()
+		match r {
+			.Ok(checks) => {
+				repo_tools.println("api-search self-test passed ($checks checks)")
+				return 0u8
+			}
+			.Err(e) => {
+				repo_tools.eprintln("error: ${e.message()}")
+				return 1u8
+			}
+		}
+	}
+
+	let query = std.text.join(query_parts, " ").trim()
+	if query.is_empty() {
+		repo_tools.eprintln("error: missing search query\n${api_search_usage()}")
+		return 1u8
+	}
+
+	let run_res = try {
+		let root = repo_tools.resolve_repo_root()?
+		let target_path = resolve_map_target(root, pkg_opt)?
+		let map_args: Vec<str> = ["map", "--sig", "--docs", "--json", target_path]
+		let env = repo_tools.build_env_with_overrides([], [])
+		let stdout = repo_tools.run_cmd_ok("blood", map_args, root, .Some(env), 0u64)?
+		let report = std.json.decode<MapReport>(stdout) catch {
+			e => fail ToolError.Failed { msg: "blood map returned invalid JSON: $e" }
+		}
+		repo_tools.search_symbols(report, query, pkg_opt, kind_opt, limit, .Some(root))
+	}
+	match run_res {
+		.Err(e) => {
+			repo_tools.eprintln("error: ${e.message()}")
+			1u8
+		}
+		.Ok(output) => {
+			if as_json {
+				let encoded = std.json.encode<SearchOutput>(output)
+				let pretty = std.json.format_pretty(encoded) catch { std.json.Bad { .. } => encoded }
+				repo_tools.println(pretty)
+			} else {
+				repo_tools.println(format_human_search(output))
+			}
+			0u8
+		}
+	}
+}
+
+test "api_search self-test passes all 6 ranking checks" {
+	provide { std.sys.MemFs } {
+		let checks = repo_tools.run_api_search_self_test()?
+		assert(checks == 6u64)
+	}
+}

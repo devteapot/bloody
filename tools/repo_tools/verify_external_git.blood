@@ -1,0 +1,106 @@
+namespace repo_tools
+
+priv fn read_workspace_toolchain(repo_root: str) -> str needs { std.sys.Fs } fails { ToolError } {
+	let ws_path = std.path.join_in(std.path.host_flavor(), repo_root, "workspace.blood")
+	let text = repo_tools.read_text_file(ws_path)?
+	let val = repo_tools.extract_quoted_field(text, "toolchain")
+	match val {
+		.Some(tc) => tc
+		.None => fail ToolError.Failed { msg: "Could not find toolchain in $ws_path" }
+	}
+}
+
+pub fn repo_tools.cmd_verify_external_git(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+	let res = try {
+		let arg_rev: Option<str> = .None
+		let arg_url: Option<str> = .None
+		let offline = false
+		loop (i: u64 = 0u64) {
+			if i >= args.len { break () }
+			let arg = args[i]
+			if arg == "-h" || arg == "--help" {
+				repo_tools.println("usage: repo_tools verify-external-git [--offline] [--rev <sha>] [--url <url>]")
+				return 0u8
+			} else if arg == "--offline" {
+				offline = true
+				continue(i + 1u64)
+			} else if arg == "--rev" && i + 1u64 < args.len {
+				arg_rev = .Some(args[i + 1u64].clone())
+				continue(i + 2u64)
+			} else if arg.starts_with("--rev=") {
+				arg_rev = .Some(arg[6..arg.len()].clone())
+				continue(i + 1u64)
+			} else if arg == "--url" && i + 1u64 < args.len {
+				arg_url = .Some(args[i + 1u64].clone())
+				continue(i + 2u64)
+			} else if arg.starts_with("--url=") {
+				arg_url = .Some(arg[6..arg.len()].clone())
+				continue(i + 1u64)
+			} else {
+				fail ToolError.Failed { msg: "Unknown argument: $arg" }
+			}
+		}
+
+		let repo_root = repo_tools.resolve_repo_root()?
+		let rev = match arg_rev {
+			.Some(r) => r
+			.None => repo_tools.run_git_ok(["rev-parse", "HEAD"], repo_root)?.trim()
+		}
+		let repo_url = match arg_url {
+			.Some(u) => u
+			.None => repo_tools.path_to_file_url(repo_root)
+		}
+		let toolchain = read_workspace_toolchain(repo_root)?
+
+		let flavor = std.path.host_flavor()
+		let temp_dir = repo_tools.make_temp_dir("bloody-ext-git-")?
+		defer repo_tools.remove_tree_quiet(temp_dir)
+
+		let consumer_dir = std.path.join_in(flavor, temp_dir, "consumer")
+		std.sys.Fs.make_dir_all(consumer_dir) catch {
+			e => fail ToolError.Failed { msg: "failed to create '$consumer_dir': $e" }
+		}
+
+		std.sys.write_text(
+			std.path.join_in(flavor, temp_dir, "workspace.blood"),
+			"Workspace { members: [\"consumer\"], toolchain: \"$toolchain\" }\n",
+		) catch {
+			e => fail ToolError.Failed { msg: "failed to write workspace.blood: $e" }
+		}
+
+		let pkg_manifest = "Package {\n\tname: \"ext_git_consumer\"\n\tcaps: []\n\tdeps: [\n\t\tDep { name: \"spatial\", source: .Git { url: \"$repo_url\", rev: \"$rev\", path: \"pkg/spatial\" } }\n\t\tDep { name: \"ecs\", source: .Git { url: \"$repo_url\", rev: \"$rev\", path: \"pkg/ecs\" } }\n\t\tDep { name: \"nav\", source: .Git { url: \"$repo_url\", rev: \"$rev\", path: \"pkg/nav\" } }\n\t]\n}\n"
+		std.sys.write_text(std.path.join_in(flavor, consumer_dir, "package.blood"), pkg_manifest) catch {
+			e => fail ToolError.Failed { msg: "failed to write package.blood: $e" }
+		}
+
+		let lib_src = "namespace ext_git_consumer\n\npub fn verify_zero_cap_apis() -> bool {\n\tlet pos = spatial.WorldPos.new(10.0, 2.0, -4.0)\n\tlet es = ecs.Entities.new()\n\tlet e = es.spawn()\n\tlet alive = es.is_alive(e)\n\tlet blocked: Vec<bool> = [false, false, false, false]\n\tlet mesh = nav.NavMesh.from_grid(2u64, 2u64, 4.0f32, blocked.view_of())\n\tlet agents = nav.NavAgent.Columns.new()\n\tagents.insert(e, nav.NavAgent { px: 1.0f32, pz: 1.0f32, goal_x: 6.0f32, goal_z: 6.0f32 }, 0u64)\n\tprovide { nav.CrowdAvoidKern.Serial } {\n\t\tnav.step_crowd(mut agents, 2.0f32, 0.05f32, 1u64)\n\t}\n\talive && pos.x > 0.0 && mesh.polys.len() > 0u64 && agents.len() == 1u64\n}\n"
+		std.sys.write_text(std.path.join_in(flavor, consumer_dir, "lib.blood"), lib_src) catch {
+			e => fail ToolError.Failed { msg: "failed to write lib.blood: $e" }
+		}
+
+		let local_env = repo_tools.build_env_with_overrides([("BLOOD_PKG_ALLOW_LOCAL", "1")], [])
+		let lock_args: Vec<str> = ["pkg", "lock"]
+		let fetch_args: Vec<str> = ["pkg", "fetch"]
+		if offline && !repo_url.starts_with("file://") {
+			lock_args.push("--offline")
+			fetch_args.push("--offline")
+		}
+
+		let _ = repo_tools.run_cmd_ok("blood", lock_args, temp_dir, .Some(local_env.clone()), 0u64)?
+		let _ = repo_tools.run_cmd_ok("blood", fetch_args, temp_dir, .Some(local_env.clone()), 0u64)?
+		let _ = repo_tools.run_cmd_ok("blood", ["check"], temp_dir, .Some(local_env), 0u64)?
+
+		let short_rev = if rev.len() > 12u64 { rev[0..12].clone() } else { rev }
+		"verify_external_git: OK ($short_rev, deps: spatial, ecs, nav)"
+	}
+	match res {
+		.Ok(msg) => {
+			repo_tools.println(msg)
+			0u8
+		}
+		.Err(e) => {
+			repo_tools.eprintln("verify_external_git: FAILED: ${e.message()}")
+			1u8
+		}
+	}
+}
