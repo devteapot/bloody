@@ -39,6 +39,18 @@ test "pack_web CLI parsing validates required options, assets, and flags" {
 			"--wasm", "a.wasm", "--entry", "main.mjs", "--out", "out.html",
 			"--asset", "dup=one.bin", "--asset=dup=two.bin",
 		])).is_err())
+		assert((try repo_tools.parse_pack_web_args([
+			"--wasm", "a.wasm", "--entry", "main.mjs", "--out", "out.html",
+			"--asset", "./data/info.txt=one.bin", "--asset=data/a/../info.txt=two.bin",
+		])).is_err())
+		assert((try repo_tools.parse_pack_web_args([
+			"--wasm", "a.wasm", "--entry", "main.mjs", "--out", "out.html",
+			"--asset", "../escape.txt=one.bin",
+		])).is_err())
+		assert((try repo_tools.parse_pack_web_args([
+			"--wasm", "a.wasm", "--entry", "main.mjs", "--out", "out.html",
+			"--asset", "https://example.com/a.bin=one.bin",
+		])).is_err())
 
 		// Unknown argument must fail.
 		assert((try repo_tools.parse_pack_web_args([
@@ -313,5 +325,216 @@ test "pack_web Node.js DecompressionStream round-trip matches raw wasm, runtime 
 			30_000_000_000u64,
 		)?
 		assert(out.trim() == "ROUNDTRIP_OK")
+	}
+}
+
+test "pack_web refuses symlink destinations and output coinciding with input files" {
+	provide { std.sys.Host } {
+		let root = repo_tools.resolve_repo_root()?
+		let tmp = repo_tools.make_temp_dir("bloody-pack-web-safety-")?
+		defer repo_tools.remove_tree_quiet(tmp)
+		let flavor = std.path.host_flavor()
+
+		let wasm_path = std.path.join_in(flavor, tmp, "app.wasm")
+		let entry_path = std.path.join_in(flavor, tmp, "entry.mjs")
+		let asset_path = std.path.join_in(flavor, tmp, "info.txt")
+		let target_path = std.path.join_in(flavor, tmp, "target.html")
+		let link_path = std.path.join_in(flavor, tmp, "link.html")
+
+		std.sys.Fs.write_atomic(wasm_path, std.bytes.of_str("WASM_SENTINEL").view_of())?
+		std.sys.write_text(entry_path, "export default function() {}\n")?
+		std.sys.write_text(asset_path, "ASSET_SENTINEL")?
+		std.sys.write_text(target_path, "DO_NOT_OVERWRITE")?
+		let _ = repo_tools.run_cmd_ok("ln", ["-s", target_path.clone(), link_path.clone()], tmp, .None, 10_000_000_000u64)?
+
+		// CLI parse + pack through a symlink destination must fail and leave target unchanged.
+		let parsed_link = repo_tools.parse_pack_web_args([
+			"--wasm", wasm_path.clone(),
+			"--entry", entry_path.clone(),
+			"--out", link_path.clone(),
+			"--bloody", root.clone(),
+		])?
+		match parsed_link {
+			.Help => assert(false)
+			.Run { options } => {
+				assert((try repo_tools.pack_web_bundle(options)).is_err())
+			}
+		}
+		assert(repo_tools.read_text_file(target_path)? == "DO_NOT_OVERWRITE")
+
+		// --out coinciding with --wasm, --entry, or an --asset file must fail and preserve inputs.
+		let bad_outs: [str; 3] = [wasm_path.clone(), entry_path.clone(), asset_path.clone()]
+		for bad_out in bad_outs {
+			let parsed_bad = repo_tools.parse_pack_web_args([
+				"--wasm", wasm_path.clone(),
+				"--entry", entry_path.clone(),
+				"--asset", "data/info.txt=$asset_path",
+				"--out", bad_out.clone(),
+				"--bloody", root.clone(),
+			])?
+			match parsed_bad {
+				.Help => assert(false)
+				.Run { options } => {
+					assert((try repo_tools.pack_web_bundle(options)).is_err())
+				}
+			}
+		}
+		assert(repo_tools.read_text_file(wasm_path)? == "WASM_SENTINEL")
+		assert(repo_tools.read_text_file(asset_path)? == "ASSET_SENTINEL")
+	}
+}
+
+test "pack_web bootstrap executes imports, canonical asset lookup, strict fetch, cache bypass, and status clear" {
+	provide { std.sys.Host } {
+		let root = repo_tools.resolve_repo_root()?
+		let tmp = repo_tools.make_temp_dir("bloody-pack-web-boot-")?
+		defer repo_tools.remove_tree_quiet(tmp)
+		let flavor = std.path.host_flavor()
+
+		let wasm_path = std.path.join_in(flavor, tmp, "demo.wasm")
+		let entry_path = std.path.join_in(flavor, tmp, "entry.mjs")
+		let info_path = std.path.join_in(flavor, tmp, "info.txt")
+		let out_path = std.path.join_in(flavor, tmp, "boot.html")
+		let harness_path = std.path.join_in(flavor, tmp, "run_boot.mjs")
+
+		std.sys.Fs.write_atomic(wasm_path, std.bytes.of_str("DEMO_WASM_PAYLOAD_12345").view_of())?
+		std.sys.write_text(info_path, "BUNDLED_INFO_PAYLOAD_9876543210")?
+
+		let entry_lines: Vec<str> = [
+			"import\"bloody/webhost\";",
+			"/* lead */import/* mid */{ createBloodyWebHost }/* after */from/* spec */\"bloody/webhost\";",
+			"import { getAssetText, createAssetLoader } from \"bloody/pack\";",
+			"export default async function start(pack) {",
+			"  const tplText = `import(\"bloody/webhost\")`;",
+			"  const dynHost = await import(\"bloody/webhost\");",
+			"  const dynInTpl = `$${typeof (await import(\"bloody/pack\")).wasmBytes}`;",
+			"  const obj = { import(s) { return s; } };",
+			"  const methodRes = obj.import(\"bloody/webhost\");",
+			"  const loader = createAssetLoader();",
+			"  await loader.putCached(\"data/info.txt\", new Uint8Array([42]));",
+			"  const loadedDirect = new TextDecoder().decode(await loader.loadBytes(\"data/info.txt\"));",
+			"  const loadedDotDot = new TextDecoder().decode(await loader.loadBytes(\"./data/a/../info.txt\"));",
+			"  const fDirect = await (await fetch(\"./data/info.txt\")).text();",
+			"  const fDotDot = await (await fetch(\"./data/a/../info.txt\")).text();",
+			"  const fUrl = await (await fetch(new URL(\"./data/info.txt\", document.baseURI))).text();",
+			"  const fReq = await (await fetch(new Request(new URL(\"./data/info.txt\", document.baseURI)))).text();",
+			"  const fWasm = await (await fetch(\"./demo.wasm\")).text();",
+			"  const fHead = await fetch(\"./demo.wasm\", { method: \"HEAD\" });",
+			"  const fHeadBody = await fHead.text();",
+			"  const fOtherWasm = await (await fetch(\"./other.wasm\")).text();",
+			"  const fCrossWasm = await (await fetch(\"https://other.example/demo.wasm\")).text();",
+			"  const fCrossAsset = await (await fetch(\"https://other.example/data/info.txt\")).text();",
+			"  const fPostInit = await (await fetch(\"./data/info.txt\", { method: \"POST\", body: \"x\" })).text();",
+			"  const fPostReq = await (await fetch(new Request(new URL(\"./data/info.txt\", document.baseURI), { method: \"POST\" }))).text();",
+			"  globalThis.__BOOT_RESULT__ = {",
+			"    hasCreateHost: typeof createBloodyWebHost === \"function\" && typeof dynHost.createBloodyWebHost === \"function\",",
+			"    tplText,",
+			"    dynInTpl,",
+			"    methodRes,",
+			"    assetTextDirect: getAssetText(\"./data/a/../info.txt\"),",
+			"    loadedDirect,",
+			"    loadedDotDot,",
+			"    fDirect, fDotDot, fUrl, fReq, fWasm,",
+			"    fHeadCt: fHead.headers.get(\"content-type\"),",
+			"    fHeadBody,",
+			"    fOtherWasm, fCrossWasm, fCrossAsset, fPostInit, fPostReq,",
+			"  };",
+			"}",
+		]
+		std.sys.write_text(entry_path, std.text.join(entry_lines, "\n"))?
+
+		let opts = PackWebOptions {
+			wasm_path,
+			entry_path,
+			out_path: out_path.clone(),
+			bloody_root: root,
+			title: "Boot Test",
+			assets: [PackAssetSpec { name: "./data/a/../info.txt", path: info_path }],
+			json_output: false,
+		}
+		let _ = repo_tools.pack_web_bundle(opts)?
+
+		let harness_lines: Vec<str> = [
+			"import assert from \"node:assert/strict\";",
+			"import fs from \"node:fs\";",
+			"import path from \"node:path\";",
+			"import { pathToFileURL } from \"node:url\";",
+			"const [htmlPath, scratchDir] = process.argv.slice(2);",
+			"const html = fs.readFileSync(htmlPath, \"utf8\");",
+			"const bundleMatch = html.match(/<script id=\"bloody-bundle\" type=\"application\\/json\">([\\s\\S]*?)<\\/script>/);",
+			"const modMatch = html.match(/<script type=\"module\">([\\s\\S]*?)<\\/script>/);",
+			"assert.ok(bundleMatch && modMatch);",
+			"const statusEl = { textContent: \"Loading...\" };",
+			"const canvasEl = { id: \"game\", width: 800, height: 600 };",
+			"globalThis.document = {",
+			"  baseURI: \"https://app.local/dir/boot.html\",",
+			"  getElementById(id) {",
+			"    if (id === \"bloody-bundle\") return { textContent: bundleMatch[1] };",
+			"    if (id === \"status\") return statusEl;",
+			"    if (id === \"game\") return canvasEl;",
+			"    return null;",
+			"  },",
+			"};",
+			"let blobSeq = 0;",
+			"URL.createObjectURL = (blob) => {",
+			"  const p = path.join(scratchDir, \"mod_\" + (++blobSeq) + \".mjs\");",
+			"  fs.writeFileSync(p, blob.__rawText);",
+			"  return pathToFileURL(p).href;",
+			"};",
+			"const OrigBlob = globalThis.Blob;",
+			"globalThis.Blob = class TestBlob extends OrigBlob {",
+			"  constructor(parts, opts) {",
+			"    super(parts, opts);",
+			"    if (opts && opts.type === \"text/javascript\") this.__rawText = parts.join(\"\");",
+			"  }",
+			"};",
+			"const fallbackCalls = [];",
+			"globalThis.fetch = async (input, init) => {",
+			"  const url = typeof input === \"string\" ? input : (input instanceof URL ? input.href : input.url);",
+			"  const method = String((init && init.method) || (input && input.method) || \"GET\").toUpperCase();",
+			"  fallbackCalls.push(method + \" \" + url);",
+			"  return new Response(\"ORIG:\" + method + \":\" + url, { status: 200 });",
+			"};",
+			"const bootFile = path.join(scratchDir, \"boot_runner.mjs\");",
+			"const script = modMatch[1].replace(\"boot().catch(\", \"globalThis.__BOOT_DONE__ = boot().catch(\");",
+			"fs.writeFileSync(bootFile, script);",
+			"await import(pathToFileURL(bootFile).href);",
+			"await globalThis.__BOOT_DONE__;",
+			"const r = globalThis.__BOOT_RESULT__;",
+			"assert.ok(r, \"entry default export did not run\");",
+			"assert.equal(r.hasCreateHost, true);",
+			"assert.equal(r.tplText, 'import(\"bloody/webhost\")', \"template literal text must not be rewritten\");",
+			"assert.equal(r.dynInTpl, \"object\", \"dynamic import inside template expression must be rewritten\");",
+			"assert.equal(r.methodRes, \"bloody/webhost\", \"method call obj.import must not be rewritten\");",
+			"const expectedInfo = \"BUNDLED_INFO_PAYLOAD_9876543210\";",
+			"assert.equal(r.assetTextDirect, expectedInfo);",
+			"assert.equal(r.loadedDirect, expectedInfo, \"bundled asset must bypass stale cache\");",
+			"assert.equal(r.loadedDotDot, expectedInfo);",
+			"assert.equal(r.fDirect, expectedInfo);",
+			"assert.equal(r.fDotDot, expectedInfo);",
+			"assert.equal(r.fUrl, expectedInfo);",
+			"assert.equal(r.fReq, expectedInfo);",
+			"assert.equal(r.fWasm, \"DEMO_WASM_PAYLOAD_12345\");",
+			"assert.equal(r.fHeadCt, \"application/wasm\");",
+			"assert.equal(r.fHeadBody, \"\");",
+			"assert.equal(r.fOtherWasm, \"ORIG:GET:./other.wasm\");",
+			"assert.equal(r.fCrossWasm, \"ORIG:GET:https://other.example/demo.wasm\");",
+			"assert.equal(r.fCrossAsset, \"ORIG:GET:https://other.example/data/info.txt\");",
+			"assert.equal(r.fPostInit, \"ORIG:POST:./data/info.txt\");",
+			"assert.equal(r.fPostReq, \"ORIG:POST:https://app.local/dir/data/info.txt\");",
+			"assert.equal(fallbackCalls.length, 5);",
+			"assert.equal(statusEl.textContent, \"\", \"placeholder status must clear after boot\");",
+			"console.log(\"BOOT_OK\");",
+		]
+		std.sys.write_text(harness_path, std.text.join(harness_lines, "\n"))?
+
+		let out = repo_tools.run_cmd_ok(
+			"node",
+			[harness_path, out_path, tmp.clone()],
+			tmp,
+			.None,
+			30_000_000_000u64,
+		)?
+		assert(out.trim() == "BOOT_OK")
 	}
 }

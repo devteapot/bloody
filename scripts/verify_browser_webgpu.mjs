@@ -442,7 +442,8 @@ function hasNonBlankCapture(capture) {
     Number(capture.width || 0) > 0 &&
     Number(capture.height || 0) > 0 &&
     Number(capture.nonZeroAlphaPixels || 0) > 0 &&
-    Number(capture.nonBlankPixels || 0) > 0
+    Number(capture.nonBlankPixels || 0) > 0 &&
+    Number(capture.distinctColors || 0) >= 2
   );
 }
 
@@ -508,6 +509,21 @@ async function runSelfTest() {
       })
     ) {
       throw new Error("hasNonBlankCapture must reject uniform opaque-black captures");
+    }
+    if (
+      hasNonBlankCapture({
+        done: true,
+        isPng: true,
+        blobBytes: 256,
+        width: 640,
+        height: 360,
+        nonZeroAlphaPixels: 230400,
+        nonBlankPixels: 230400,
+        distinctColors: 1,
+        error: null,
+      })
+    ) {
+      throw new Error("hasNonBlankCapture must reject uniform non-black clear-color captures");
     }
     if (
       !hasNonBlankCapture({

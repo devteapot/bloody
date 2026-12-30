@@ -861,6 +861,7 @@ export class BloodyWebHost {
       onDeviceLost: (err) => {
         if (this.destroyed) return;
         this.pause("gpu-lost");
+        if (this.destroyed) return;
         this._report(err, "gpu");
       },
     }));

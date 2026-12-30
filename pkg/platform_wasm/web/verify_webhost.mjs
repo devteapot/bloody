@@ -1806,6 +1806,35 @@ check("WebGPU uncapturederror and device.lost report phase 'gpu', pause on loss,
     await settle();
     assert.deepEqual(errors2, [], "callbacks after destroy() must be ignored");
     assert.deepEqual(pauses2, [], "device.lost after destroy() must not invoke onPause");
+
+    // 3. Reentrant destroy() inside onPause("gpu-lost") must suppress subsequent onError("gpu").
+    const env3 = createMockGpuEnv();
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice: async () => env3.device }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const errors3 = [];
+    const pauses3 = [];
+    let host3 = null;
+    host3 = await startHost(hostWasm([]), {
+      canvas: env3.canvas,
+      gpu: true,
+      onError: (err, phase) => errors3.push([phase, err, host3.destroyed]),
+      onPause: (reason) => {
+        pauses3.push(reason);
+        if (reason === "gpu-lost") host3.destroy();
+      },
+    });
+    env3.resolveLost({ reason: "destroyed", message: "reentrant teardown" });
+    await settle();
+    assert.deepEqual(pauses3, ["gpu-lost"]);
+    assert.equal(host3.destroyed, true);
+    assert.deepEqual(errors3, [], "onError must not fire after onPause destroys the host");
   } finally {
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
   }

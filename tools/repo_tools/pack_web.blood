@@ -121,6 +121,75 @@ priv fn pack_require_opt_val(flag: str, args: [str], next_idx: u64) -> str fails
 	args[next_idx].clone()
 }
 
+priv fn pack_canonicalize_asset_name(raw: str) -> str fails { ToolError } {
+	if raw.is_empty() {
+		fail ToolError.Failed { msg: "Invalid --asset name: must be non-empty" }
+	}
+	if raw.contains("?") || raw.contains("#") || raw.contains("\\") || raw.contains("://") {
+		fail ToolError.Failed { msg: "Invalid --asset name '$raw': must be a relative asset path without query, fragment, backslash, or scheme" }
+	}
+	let lower = repo_tools.ascii_lower(raw)
+	if lower.starts_with("data:") || lower.starts_with("blob:") || lower.starts_with("javascript:") {
+		fail ToolError.Failed { msg: "Invalid --asset name '$raw': URL schemes are not allowed" }
+	}
+	let stack: Vec<str> = []
+	for seg in raw.split("/") {
+		if seg.is_empty() || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			if stack.is_empty() {
+				fail ToolError.Failed { msg: "Invalid --asset name '$raw': path escapes bundle root" }
+			}
+			let _ = stack.try_pop()
+		} else {
+			stack.push(seg.clone())
+		}
+	}
+	if stack.is_empty() {
+		fail ToolError.Failed { msg: "Invalid --asset name '$raw': resolves to empty path" }
+	}
+	std.text.join(stack, "/")
+}
+
+priv fn pack_resolve_output_path(p: str) -> str needs { std.sys.Fs } fails { ToolError } {
+	if p.is_empty() {
+		fail ToolError.Failed { msg: "Destination path must be non-empty" }
+	}
+	if p.len() > 1u64 && p.byte(p.len() - 1u64) == 47u8 {
+		fail ToolError.Failed { msg: "Destination path must name a file, not a directory: $p" }
+	}
+	let flavor = std.path.host_flavor()
+	let combined = if std.path.is_abs_in(flavor, p) {
+		p.clone()
+	} else {
+		let cwd = std.sys.Fs.resolve(".") catch {
+			e => fail ToolError.Failed { msg: "failed to resolve current directory: $e" }
+		}
+		std.path.join_in(flavor, cwd, p)
+	}
+	let norm = std.path.normalize_in(flavor, combined)
+	let file_name = std.path.file_name_in(flavor, norm) catch {
+		std.NotFound { .. } => fail ToolError.Failed { msg: "Destination path must name a file: $p" }
+	}
+	if file_name.is_empty() || file_name == "." || file_name == ".." {
+		fail ToolError.Failed { msg: "Destination path must name a file: $p" }
+	}
+	let parent_res = try std.path.parent_in(flavor, norm)
+	match parent_res {
+		.Ok(parent) => {
+			if !parent.is_empty() {
+				let resolved_parent = std.sys.Fs.resolve(parent) catch {
+					std.sys.IoError { .. } => return norm
+				}
+				return std.path.join_in(flavor, resolved_parent, file_name)
+			}
+			norm
+		}
+		.Err(_) => norm
+	}
+}
+
 priv fn parse_asset_arg(raw: str) -> PackAssetSpec needs { std.sys.Fs } fails { ToolError } {
 	let eq = raw.find("=") catch {
 		std.NotFound { .. } => fail ToolError.Failed { msg: "Invalid --asset value '$raw': expected <name=path>" }
@@ -128,7 +197,7 @@ priv fn parse_asset_arg(raw: str) -> PackAssetSpec needs { std.sys.Fs } fails { 
 	if eq == 0u64 || eq + 1u64 >= raw.len() {
 		fail ToolError.Failed { msg: "Invalid --asset value '$raw': both name and path must be non-empty" }
 	}
-	let name = raw[0..eq].clone()
+	let name = pack_canonicalize_asset_name(raw[0..eq].clone())?
 	let path_raw = raw[eq + 1u64..raw.len()].clone()
 	let abs_path = repo_tools.resolve_abs_path(path_raw)?
 	PackAssetSpec { name, path: abs_path }
@@ -171,12 +240,12 @@ pub fn repo_tools.parse_pack_web_args(args: [str]) -> PackWebParseResult needs {
 			continue(i + 1u64)
 		} else if arg == "--out" {
 			let v = pack_require_opt_val("--out", args, i + 1u64)?
-			out_opt = .Some(repo_tools.resolve_abs_path(v)?)
+			out_opt = .Some(pack_resolve_output_path(v)?)
 			continue(i + 2u64)
 		} else if arg.starts_with("--out=") {
 			let v = arg[6..arg.len()].clone()
 			if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --out" } }
-			out_opt = .Some(repo_tools.resolve_abs_path(v)?)
+			out_opt = .Some(pack_resolve_output_path(v)?)
 			continue(i + 1u64)
 		} else if arg == "--asset" {
 			let v = pack_require_opt_val("--asset", args, i + 1u64)?
@@ -287,6 +356,18 @@ priv fn pack_assert_not_symlink_file(target_path: str) needs { std.sys.Fs } fail
 			}
 		}
 	}
+}
+
+priv fn pack_assert_output_safe(out_path: str, input_paths: [str]) -> str needs { std.sys.Fs } fails { ToolError } {
+	let resolved_out = pack_resolve_output_path(out_path)?
+	pack_assert_not_symlink_file(resolved_out)?
+	for raw_in in input_paths {
+		let resolved_in = repo_tools.resolve_abs_path(raw_in)?
+		if resolved_out == resolved_in {
+			fail ToolError.Failed { msg: "Refusing to overwrite input file with --out: $resolved_out" }
+		}
+	}
+	resolved_out
 }
 
 priv fn pack_write_atomic_no_symlink(dst_path: str, bytes: [u8]) needs { std.sys.Fs } fails { ToolError } {
@@ -453,6 +534,7 @@ priv fn build_standalone_html(title: str, escaped_bundle_json: str) -> str {
 		"        if (Object.prototype.hasOwnProperty.call(aliasMap, spec)) {",
 		"          return runtimeUrls[aliasMap[spec]] || null;",
 		"        }",
+		"        if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(spec)) return null;",
 		"        const clean = spec.split(\"?\")[0].split(\"#\")[0];",
 		"        const base = clean.slice(clean.lastIndexOf(\"/\") + 1);",
 		"        if (Object.prototype.hasOwnProperty.call(runtimeUrls, base)) {",
@@ -460,24 +542,226 @@ priv fn build_standalone_html(title: str, escaped_bundle_json: str) -> str {
 		"        }",
 		"        return null;",
 		"      };",
-		"      return source.replace(",
-		"        /((?:^|[;\\n])[ \\t]*(?:import|export)\\b[^\"'`;]*?\\bfrom\\s*|(?:^|[;\\n])[ \\t]*import\\s+|\\bimport\\s*\\(\\s*)([\"'])([^\"']+)\\2/g,",
-		"        (full, prefix, quote, spec) => {",
-		"          const target = resolveSpec(spec);",
-		"          return target ? prefix + quote + target + quote : full;",
-		"        },",
-		"      );",
+		"      const REGEX_KW = new Set([\"return\", \"case\", \"throw\", \"in\", \"instanceof\", \"typeof\", \"void\", \"delete\", \"new\", \"yield\", \"await\", \"else\", \"do\", \"of\", \"export\", \"default\"]);",
+		"      const NO_REGEX_PUNCT = new Set([\")\", \"]\", \"++\", \"--\"]);",
+		"      const isIdStart = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36 || c > 127;",
+		"      const isIdCont = (c) => isIdStart(c) || (c >= 48 && c <= 57);",
+		"      const tokens = [];",
+		"      const tplStack = [];",
+		"      const n = source.length;",
+		"      let i = 0;",
+		"      let lineBefore = false;",
+		"      const scanTemplateChunk = (startIdx) => {",
+		"        let k = startIdx;",
+		"        while (k < n) {",
+		"          const ch = source[k];",
+		"          if (ch === \"\\\\\") { k += 2; continue; }",
+		"          if (ch === \"`\") {",
+		"            tokens.push({ type: \"tpl_end\", value: \"`\", start: startIdx, end: k + 1, lineBefore });",
+		"            lineBefore = false;",
+		"            return k + 1;",
+		"          }",
+		"          if (ch === \"$\" && source[k + 1] === \"{\") {",
+		"            tplStack.push(0);",
+		"            tokens.push({ type: \"tpl_open\", value: \"$\" + \"{\", start: k, end: k + 2, lineBefore });",
+		"            lineBefore = false;",
+		"            return k + 2;",
+		"          }",
+		"          k++;",
+		"        }",
+		"        return n;",
+		"      };",
+		"      while (i < n) {",
+		"        const ch = source[i];",
+		"        const code = source.charCodeAt(i);",
+		"        if (ch === \" \" || ch === \"\\t\" || ch === \"\\f\" || ch === \"\\v\") { i++; continue; }",
+		"        if (ch === \"\\n\" || ch === \"\\r\" || code === 0x2028 || code === 0x2029) { lineBefore = true; i++; continue; }",
+		"        if (ch === \"/\" && source[i + 1] === \"/\") {",
+		"          i += 2;",
+		"          while (i < n && source[i] !== \"\\n\" && source[i] !== \"\\r\" && source.charCodeAt(i) !== 0x2028 && source.charCodeAt(i) !== 0x2029) i++;",
+		"          continue;",
+		"        }",
+		"        if (ch === \"/\" && source[i + 1] === \"*\") {",
+		"          i += 2;",
+		"          while (i < n && !(source[i] === \"*\" && source[i + 1] === \"/\")) {",
+		"            if (source[i] === \"\\n\" || source[i] === \"\\r\") lineBefore = true;",
+		"            i++;",
+		"          }",
+		"          i = Math.min(n, i + 2);",
+		"          continue;",
+		"        }",
+		"        if (ch === \"'\" || ch === \"\\\"\") {",
+		"          const quote = ch;",
+		"          const start = i;",
+		"          i++;",
+		"          let val = \"\";",
+		"          while (i < n && source[i] !== quote) {",
+		"            if (source[i] === \"\\\\\" && i + 1 < n) { val += source[i + 1]; i += 2; continue; }",
+		"            val += source[i];",
+		"            i++;",
+		"          }",
+		"          if (i < n) i++;",
+		"          tokens.push({ type: \"str\", value: val, quote, start, end: i, lineBefore });",
+		"          lineBefore = false;",
+		"          continue;",
+		"        }",
+		"        if (ch === \"`\") {",
+		"          i = scanTemplateChunk(i + 1);",
+		"          continue;",
+		"        }",
+		"        if (ch === \"}\" && tplStack.length > 0 && tplStack[tplStack.length - 1] === 0) {",
+		"          tplStack.pop();",
+		"          tokens.push({ type: \"tpl_close\", value: \"}\", start: i, end: i + 1, lineBefore });",
+		"          lineBefore = false;",
+		"          i = scanTemplateChunk(i + 1);",
+		"          continue;",
+		"        }",
+		"        if (ch === \"/\") {",
+		"          const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null;",
+		"          const allowRegex = !prev || prev.type === \"tpl_open\" || (prev.type === \"id\" && REGEX_KW.has(prev.value)) || (prev.type === \"punct\" && !NO_REGEX_PUNCT.has(prev.value));",
+		"          if (allowRegex) {",
+		"            const start = i;",
+		"            i++;",
+		"            let inClass = false;",
+		"            while (i < n) {",
+		"              if (source[i] === \"\\\\\") { i += 2; continue; }",
+		"              if (source[i] === \"[\") { inClass = true; i++; continue; }",
+		"              if (source[i] === \"]\") { inClass = false; i++; continue; }",
+		"              if (source[i] === \"/\" && !inClass) { i++; break; }",
+		"              if (source[i] === \"\\n\" || source[i] === \"\\r\") break;",
+		"              i++;",
+		"            }",
+		"            while (i < n && isIdCont(source.charCodeAt(i))) i++;",
+		"            tokens.push({ type: \"regex\", value: source.slice(start, i), start, end: i, lineBefore });",
+		"            lineBefore = false;",
+		"            continue;",
+		"          }",
+		"        }",
+		"        if (isIdStart(code)) {",
+		"          const start = i;",
+		"          i++;",
+		"          while (i < n && isIdCont(source.charCodeAt(i))) i++;",
+		"          tokens.push({ type: \"id\", value: source.slice(start, i), start, end: i, lineBefore });",
+		"          lineBefore = false;",
+		"          continue;",
+		"        }",
+		"        if (code >= 48 && code <= 57) {",
+		"          const start = i;",
+		"          i++;",
+		"          while (i < n && (isIdCont(source.charCodeAt(i)) || source[i] === \".\")) i++;",
+		"          tokens.push({ type: \"num\", value: source.slice(start, i), start, end: i, lineBefore });",
+		"          lineBefore = false;",
+		"          continue;",
+		"        }",
+		"        const two = source.slice(i, i + 2);",
+		"        let val = ch;",
+		"        if (two === \"?.\" && !(source.charCodeAt(i + 2) >= 48 && source.charCodeAt(i + 2) <= 57)) {",
+		"          val = \"?.\";",
+		"        } else if (two === \"++\" || two === \"--\" || two === \"=>\") {",
+		"          val = two;",
+		"        }",
+		"        if (val === \"{\" && tplStack.length > 0) tplStack[tplStack.length - 1]++;",
+		"        else if (val === \"}\" && tplStack.length > 0) tplStack[tplStack.length - 1]--;",
+		"        tokens.push({ type: \"punct\", value: val, start: i, end: i + val.length, lineBefore });",
+		"        lineBefore = false;",
+		"        i += val.length;",
+		"      }",
+		"      const edits = [];",
+		"      const queueRewrite = (strTok) => {",
+		"        const target = resolveSpec(strTok.value);",
+		"        if (target) edits.push({ start: strTok.start, end: strTok.end, text: strTok.quote + target + strTok.quote });",
+		"      };",
+		"      const isPropAccess = (idx) => idx > 0 && tokens[idx - 1].type === \"punct\" && (tokens[idx - 1].value === \".\" || tokens[idx - 1].value === \"?.\");",
+		"      let parenDepth = 0;",
+		"      let bracketDepth = 0;",
+		"      let braceDepth = 0;",
+		"      let tplDepth = 0;",
+		"      for (let ti = 0; ti < tokens.length; ti++) {",
+		"        const tok = tokens[ti];",
+		"        if (tok.type === \"tpl_open\") { tplDepth++; continue; }",
+		"        if (tok.type === \"tpl_close\") { if (tplDepth > 0) tplDepth--; continue; }",
+		"        if (tok.type === \"punct\") {",
+		"          if (tok.value === \"(\") parenDepth++;",
+		"          else if (tok.value === \")\" && parenDepth > 0) parenDepth--;",
+		"          else if (tok.value === \"[\") bracketDepth++;",
+		"          else if (tok.value === \"]\" && bracketDepth > 0) bracketDepth--;",
+		"          else if (tok.value === \"{\") braceDepth++;",
+		"          else if (tok.value === \"}\" && braceDepth > 0) braceDepth--;",
+		"          continue;",
+		"        }",
+		"        if (tok.type !== \"id\" || isPropAccess(ti)) continue;",
+		"        if (tok.value === \"import\" && ti + 3 < tokens.length && tokens[ti + 1].type === \"punct\" && tokens[ti + 1].value === \"(\" && tokens[ti + 2].type === \"str\" && tokens[ti + 3].type === \"punct\" && (tokens[ti + 3].value === \")\" || tokens[ti + 3].value === \",\")) {",
+		"          queueRewrite(tokens[ti + 2]);",
+		"          continue;",
+		"        }",
+		"        if (parenDepth !== 0 || bracketDepth !== 0 || braceDepth !== 0 || tplDepth !== 0) continue;",
+		"        const atBoundary = ti === 0 || tok.lineBefore || (tokens[ti - 1].type === \"punct\" && (tokens[ti - 1].value === \";\" || tokens[ti - 1].value === \"}\"));",
+		"        if (!atBoundary) continue;",
+		"        if (tok.value === \"import\" && ti + 1 < tokens.length && tokens[ti + 1].type === \"str\") {",
+		"          queueRewrite(tokens[ti + 1]);",
+		"          continue;",
+		"        }",
+		"        if (tok.value === \"import\" || tok.value === \"export\") {",
+		"          const next = tokens[ti + 1];",
+		"          if (!next) continue;",
+		"          if (tok.value === \"import\" && next.type === \"punct\" && (next.value === \"(\" || next.value === \".\")) continue;",
+		"          if (tok.value === \"export\" && !(next.type === \"punct\" && (next.value === \"*\" || next.value === \"{\"))) continue;",
+		"          let clauseBrace = 0;",
+		"          for (let k = ti + 1; k < tokens.length; k++) {",
+		"            const tk = tokens[k];",
+		"            if (clauseBrace === 0 && tk.type === \"id\" && tk.value === \"from\" && k + 1 < tokens.length && tokens[k + 1].type === \"str\") {",
+		"              queueRewrite(tokens[k + 1]);",
+		"              break;",
+		"            }",
+		"            if (clauseBrace === 0 && tk.type === \"id\" && (tk.value === \"import\" || tk.value === \"export\" || tk.value === \"const\" || tk.value === \"let\" || tk.value === \"var\" || tk.value === \"function\" || tk.value === \"class\" || tk.value === \"return\" || tk.value === \"if\" || tk.value === \"for\" || tk.value === \"while\" || tk.value === \"switch\" || tk.value === \"try\" || tk.value === \"throw\")) {",
+		"              break;",
+		"            }",
+		"            if (tk.type === \"punct\") {",
+		"              if (tk.value === \"{\") clauseBrace++;",
+		"              else if (tk.value === \"}\") { if (clauseBrace === 0) break; clauseBrace--; }",
+		"              else if (tk.value === \";\" || tk.value === \"(\" || tk.value === \"[\" || tk.value === \"=\") break;",
+		"            }",
+		"          }",
+		"        }",
+		"      }",
+		"      if (edits.length === 0) return source;",
+		"      let out = \"\";",
+		"      let cursor = 0;",
+		"      for (const e of edits) {",
+		"        out += source.slice(cursor, e.start) + e.text;",
+		"        cursor = e.end;",
+		"      }",
+		"      return out + source.slice(cursor);",
 		"    }",
 		"",
 		"    function makeModuleUrl(code) {",
 		"      return URL.createObjectURL(new Blob([code], { type: \"text/javascript\" }));",
 		"    }",
 		"",
-		"    function normalizeAssetLookup(raw) {",
-		"      let s = String(raw || \"\").split(\"?\")[0].split(\"#\")[0];",
-		"      while (s.startsWith(\"./\")) s = s.slice(2);",
-		"      if (s.startsWith(\"/\")) s = s.slice(1);",
-		"      return s;",
+		"    const baseUri = (typeof document !== \"undefined\" && document && document.baseURI)",
+		"      ? document.baseURI",
+		"      : (typeof location !== \"undefined\" && location && location.href ? location.href : \"https://bloody.invalid/\");",
+		"    const baseUrl = new URL(baseUri);",
+		"",
+		"    function canonicalUrlKey(urlObj) {",
+		"      return urlObj.protocol + \"//\" + urlObj.host + urlObj.pathname;",
+		"    }",
+		"",
+		"    function resolveSameOriginKey(input) {",
+		"      const raw = typeof input === \"string\"",
+		"        ? input",
+		"        : (input instanceof URL ? input.href : (input && typeof input.url === \"string\" ? input.url : \"\"));",
+		"      if (!raw) return null;",
+		"      let parsed;",
+		"      try {",
+		"        parsed = new URL(raw, baseUrl);",
+		"      } catch (_) {",
+		"        return null;",
+		"      }",
+		"      if (parsed.protocol !== baseUrl.protocol || parsed.origin !== baseUrl.origin) {",
+		"        return null;",
+		"      }",
+		"      return canonicalUrlKey(parsed);",
 		"    }",
 		"",
 		"    async function boot() {",
@@ -490,10 +774,16 @@ priv fn build_standalone_html(title: str, escaped_bundle_json: str) -> str {
 		"",
 		"      const runtimeText = new Map(runtimeDecoded);",
 		"      const assets = new Map(assetDecoded);",
-		"      const assetLookup = new Map();",
+		"      const bundledAssetsByUrl = new Map();",
+		"      const bundledFetchByUrl = new Map();",
+		"      bundledFetchByUrl.set(canonicalUrlKey(new URL(bundle.wasm.name, baseUrl)), {",
+		"        bytes: wasmBytes,",
+		"        contentType: \"application/wasm\",",
+		"      });",
 		"      for (const [name, bytes] of assets) {",
-		"        assetLookup.set(name, bytes);",
-		"        assetLookup.set(normalizeAssetLookup(name), bytes);",
+		"        const key = canonicalUrlKey(new URL(name, baseUrl));",
+		"        bundledAssetsByUrl.set(key, bytes);",
+		"        bundledFetchByUrl.set(key, { bytes, contentType: null });",
 		"      }",
 		"",
 		"      const runtimeUrls = {};",
@@ -507,11 +797,15 @@ priv fn build_standalone_html(title: str, escaped_bundle_json: str) -> str {
 		"      runtimeUrls[\"bloody_webhost.js\"] = makeModuleUrl(rewriteImports(hostSrc, runtimeUrls));",
 		"",
 		"      const webAssetsMod = await import(runtimeUrls[\"bloody_webassets.js\"]);",
+		"      const origFetch = typeof globalThis.fetch === \"function\" ? globalThis.fetch.bind(globalThis) : null;",
 		"",
-		"      function findAssetBytes(name) {",
-		"        const direct = assets.get(name);",
-		"        if (direct) return direct;",
-		"        return assetLookup.get(normalizeAssetLookup(name)) || null;",
+		"      function findAssetBytes(input) {",
+		"        if (typeof input === \"string\") {",
+		"          const direct = assets.get(input);",
+		"          if (direct) return direct;",
+		"        }",
+		"        const key = resolveSameOriginKey(input);",
+		"        return key ? (bundledAssetsByUrl.get(key) || null) : null;",
 		"      }",
 		"",
 		"      function getAssetBytes(name) {",
@@ -529,16 +823,19 @@ priv fn build_standalone_html(title: str, escaped_bundle_json: str) -> str {
 		"      }",
 		"",
 		"      function createAssetLoader(options = {}) {",
-		"        const fallbackFetch = options.fetchImpl || (typeof globalThis.fetch === \"function\" ? globalThis.fetch.bind(globalThis) : null);",
-		"        return new webAssetsMod.BloodyWebAssets({",
+		"        const fallbackFetch = options.fetchImpl || origFetch;",
+		"        const loader = new webAssetsMod.BloodyWebAssets({",
 		"          ...options,",
-		"          async fetchImpl(url, init) {",
-		"            const hit = findAssetBytes(url);",
-		"            if (hit) return new Response(hit.slice(), { status: 200 });",
-		"            if (!fallbackFetch) throw new Error(\"Bloody pack: asset not bundled: \" + url);",
-		"            return fallbackFetch(url, init);",
-		"          },",
+		"          fetchImpl: fallbackFetch || undefined,",
 		"        });",
+		"        const origLoadBytes = loader.loadBytes.bind(loader);",
+		"        loader.loadBytes = async (assetPath, loadOpts = {}) => {",
+		"          const resolvedUrl = loader._resolveUrl(assetPath);",
+		"          const hit = findAssetBytes(resolvedUrl);",
+		"          if (hit) return hit.slice();",
+		"          return origLoadBytes(assetPath, loadOpts);",
+		"        };",
+		"        return loader;",
 		"      }",
 		"",
 		"      const packContext = Object.freeze({",
@@ -555,22 +852,20 @@ priv fn build_standalone_html(title: str, escaped_bundle_json: str) -> str {
 		"      });",
 		"      globalThis.__BLOODY_PACK__ = packContext;",
 		"",
-		"      const origFetch = typeof globalThis.fetch === \"function\" ? globalThis.fetch.bind(globalThis) : null;",
-		"      const wasmNorm = normalizeAssetLookup(bundle.wasm.name);",
 		"      globalThis.fetch = async (input, init) => {",
-		"        const urlStr = typeof input === \"string\" ? input : (input instanceof URL ? input.href : (input && input.url ? input.url : \"\"));",
-		"        if (urlStr) {",
-		"          const hit = findAssetBytes(urlStr);",
-		"          if (hit) return new Response(hit.slice(), { status: 200 });",
-		"          const norm = normalizeAssetLookup(urlStr);",
-		"          if (norm === wasmNorm || norm.endsWith(\"/\" + wasmNorm) || (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlStr) && norm.endsWith(\".wasm\"))) {",
-		"            return new Response(wasmBytes.slice(), {",
-		"              status: 200,",
-		"              headers: { \"content-type\": \"application/wasm\" },",
-		"            });",
+		"        const method = String((init && init.method) || (input && typeof input === \"object\" && typeof input.method === \"string\" ? input.method : \"GET\")).toUpperCase();",
+		"        if (method === \"GET\" || method === \"HEAD\") {",
+		"          const key = resolveSameOriginKey(input);",
+		"          const hit = key ? bundledFetchByUrl.get(key) : null;",
+		"          if (hit) {",
+		"            const headers = hit.contentType ? { \"content-type\": hit.contentType } : undefined;",
+		"            return new Response(method === \"HEAD\" ? null : hit.bytes.slice(), { status: 200, headers });",
 		"          }",
 		"        }",
-		"        if (!origFetch) throw new Error(\"Bloody pack: fetch unavailable for \" + urlStr);",
+		"        if (!origFetch) {",
+		"          const urlStr = typeof input === \"string\" ? input : (input instanceof URL ? input.href : (input && input.url ? input.url : \"\"));",
+		"          throw new Error(\"Bloody pack: fetch unavailable for \" + urlStr);",
+		"        }",
 		"        return origFetch(input, init);",
 		"      };",
 		"",
@@ -595,6 +890,10 @@ priv fn build_standalone_html(title: str, escaped_bundle_json: str) -> str {
 		"      if (typeof entryMod.default === \"function\") {",
 		"        await entryMod.default(packContext);",
 		"      }",
+		"      const statusEl = document.getElementById(\"status\");",
+		"      if (statusEl && statusEl.textContent === \"Loading...\") {",
+		"        statusEl.textContent = \"\";",
+		"      }",
 		"    }",
 		"",
 		"    boot().catch((err) => {",
@@ -617,9 +916,11 @@ pub fn repo_tools.pack_web_bundle(opts: PackWebOptions) -> PackWebReport needs {
 		fail ToolError.Failed { msg: "Bloody web runtime directory not found: $web_dir" }
 	}
 
+	let input_paths: Vec<str> = [opts.wasm_path.clone(), opts.entry_path.clone()]
 	let wasm_raw = pack_read_regular_file(opts.wasm_path, "Wasm")?
 	let wasm_name = std.path.file_name_in(flavor, opts.wasm_path) catch { std.NotFound { .. } => "app.wasm" }
-	let (wasm_item, wasm_size) = encode_payload_component("wasm", wasm_name, wasm_raw.view_of())
+	let wasm_canon = pack_canonicalize_asset_name(wasm_name)?
+	let (wasm_item, wasm_size) = encode_payload_component("wasm", wasm_canon, wasm_raw.view_of())
 
 	let entry_raw = pack_read_regular_file(opts.entry_path, "entry JS")?
 	let entry_name = std.path.file_name_in(flavor, opts.entry_path) catch { std.NotFound { .. } => "entry.js" }
@@ -634,6 +935,7 @@ pub fn repo_tools.pack_web_bundle(opts: PackWebOptions) -> PackWebReport needs {
 	let names = pack_runtime_file_names()
 	for name in names {
 		let src_path = std.path.join_in(flavor, web_dir, name)
+		input_paths.push(src_path.clone())
 		let buf = pack_read_regular_file(src_path, "Bloody browser runtime module")?
 		let (item, sz) = encode_payload_component("runtime", name, buf.view_of())
 		total_raw = total_raw + sz.raw_bytes
@@ -643,16 +945,24 @@ pub fn repo_tools.pack_web_bundle(opts: PackWebOptions) -> PackWebReport needs {
 		runtime_sizes.push(sz)
 	}
 
-	let sorted_assets = opts.assets.clone()
-	sorted_assets.sort_by { a, b => std.text.cmp(a.name, b.name) }
+	let canonical_assets: Vec<PackAssetSpec> = []
+	for spec in opts.assets {
+		let canon = pack_canonicalize_asset_name(spec.name)?
+		if canon == wasm_canon {
+			fail ToolError.Failed { msg: "Asset name '${spec.name}' conflicts with Wasm module name '$wasm_canon'" }
+		}
+		canonical_assets.push(PackAssetSpec { name: canon, path: spec.path.clone() })
+	}
+	canonical_assets.sort_by { a, b => std.text.cmp(a.name, b.name) }
 	let seen_names: Set<str> = Set.new()
 	let asset_items: Vec<BundlePayloadItem> = []
 	let asset_sizes: Vec<PackComponentSize> = []
-	for spec in sorted_assets {
+	for spec in canonical_assets {
 		if seen_names.contains(spec.name) {
-			fail ToolError.Failed { msg: "Duplicate --asset name '${spec.name}'" }
+			fail ToolError.Failed { msg: "Conflicting canonical --asset name '${spec.name}'" }
 		}
 		let _ = seen_names.insert(spec.name.clone())
+		input_paths.push(spec.path.clone())
 		let buf = pack_read_regular_file(spec.path, "asset '${spec.name}'")?
 		let (item, sz) = encode_payload_component("asset", spec.name, buf.view_of())
 		total_raw = total_raw + sz.raw_bytes
@@ -661,6 +971,8 @@ pub fn repo_tools.pack_web_bundle(opts: PackWebOptions) -> PackWebReport needs {
 		asset_items.push(item)
 		asset_sizes.push(sz)
 	}
+
+	let safe_out_path = pack_assert_output_safe(opts.out_path, input_paths.view_of())?
 
 	let doc = BundleDocument {
 		format: PACK_BUNDLE_FORMAT,
@@ -675,11 +987,11 @@ pub fn repo_tools.pack_web_bundle(opts: PackWebOptions) -> PackWebReport needs {
 	let escaped_json = escape_json_for_html_script(raw_json)
 	let html = build_standalone_html(opts.title, escaped_json)
 	let html_bytes = std.bytes.of_str(html)
-	pack_write_atomic_no_symlink(opts.out_path, html_bytes.view_of())?
+	pack_write_atomic_no_symlink(safe_out_path, html_bytes.view_of())?
 
 	PackWebReport {
 		status: "PACKED",
-		out: opts.out_path.clone(),
+		out: safe_out_path,
 		title: opts.title.clone(),
 		compression: PACK_COMPRESSION_FORMAT,
 		wasm: wasm_size,
