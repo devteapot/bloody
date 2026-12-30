@@ -1,0 +1,776 @@
+namespace repo_tools
+
+const PACK_WEB_SUBDIR: str = "pkg/platform_wasm/web"
+const PACK_DEFAULT_TITLE: str = "Bloody"
+const PACK_BUNDLE_FORMAT: str = "bloody-web-pack/v1"
+const PACK_COMPRESSION_FORMAT: str = "deflate"
+const PACK_DEFLATE_LEVEL: u8 = 9u8
+
+@derive(std.Eq, std.Show)
+pub struct repo_tools.PackAssetSpec {
+	pub name: str
+	pub path: str
+}
+
+@derive(std.Eq, std.Show)
+pub struct repo_tools.PackWebOptions {
+	pub wasm_path: str
+	pub entry_path: str
+	pub out_path: str
+	pub bloody_root: str
+	pub title: str
+	pub assets: Vec<PackAssetSpec>
+	pub json_output: bool
+}
+
+@derive(std.Eq, std.Show)
+pub enum repo_tools.PackWebParseResult {
+	Help
+	Run { pub options: PackWebOptions }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct repo_tools.PackComponentSize {
+	pub kind: str
+	pub name: str
+	pub raw_bytes: u64
+	pub compressed_bytes: u64
+	pub base64_bytes: u64
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct repo_tools.PackWebReport {
+	pub status: str
+	pub out: str
+	pub title: str
+	pub compression: str
+	pub wasm: PackComponentSize
+	pub runtime: Vec<PackComponentSize>
+	pub entry: PackComponentSize
+	pub assets: Vec<PackComponentSize>
+	pub total_raw_bytes: u64
+	pub total_compressed_bytes: u64
+	pub total_base64_bytes: u64
+	pub html_bytes: u64
+}
+
+@derive(std.Json)
+priv struct BundlePayloadItem {
+	pub name: str
+	pub raw_bytes: u64
+	pub data: str
+}
+
+@derive(std.Json)
+priv struct BundleDocument {
+	pub format: str
+	pub compression: str
+	pub title: str
+	pub wasm: BundlePayloadItem
+	pub runtime: Vec<BundlePayloadItem>
+	pub entry: BundlePayloadItem
+	pub assets: Vec<BundlePayloadItem>
+}
+
+priv fn pack_runtime_file_names() -> [str; 5] {
+	[
+		"bloody_webassets.js",
+		"bloody_webaudio.js",
+		"bloody_webgpu.js",
+		"bloody_webhost.js",
+		"bloody_webinput.js",
+	]
+}
+
+pub fn repo_tools.pack_web_usage() -> str {
+	let lines: Vec<str> = [
+		"usage: repo_tools pack-web --wasm <path> --entry <path> --out <path> [--asset <name=path>]... [--title <text>] [--bloody <dir>] [--json]",
+		"",
+		"Pack a built Wasm module, the 5 Bloody browser runtime JS modules, a game entry JS module,",
+		"and explicit assets into one self-contained standalone HTML file.",
+		"",
+		"Build the Wasm module first (pack-web does not invoke external tools such as wasm-opt):",
+		"  blood build <pkg> --release --opt z --target wasm32-unknown-unknown --emit cdylib -o <out.wasm>",
+		"",
+		"Options:",
+		"  --wasm <path>          Path to an already-built .wasm module (required)",
+		"  --entry <path>         Path to the game entry ES module .js/.mjs file (required)",
+		"  --out <path>           Destination standalone .html file path (required)",
+		"  --asset <name=path>    Embed a named asset file; may be repeated (optional)",
+		"  --title <text>         HTML document <title> (default: \"Bloody\")",
+		"  --bloody <dir>         Bloody repository root (default: repository containing this tool)",
+		"  --json                 Emit the component size report as JSON",
+		"  -h, --help             Show this help message and exit",
+		"",
+		"Runtime unpacking:",
+		"  Payloads are compressed with Blood std.compress.deflate zlib (RFC 1950) + base64",
+		"  and unpacked in the browser with DecompressionStream(\"deflate\").",
+		"  Entry modules can import from \"bloody/webhost\", \"bloody/webaudio\", \"bloody/webgpu\",",
+		"  \"bloody/webinput\", \"bloody/webassets\", relative bloody_web*.js paths, and \"bloody/pack\"",
+		"  (exporting wasmBytes, assets, getAssetBytes, getAssetText, getAssetJson, createAssetLoader, canvas).",
+		"  The unpacked context is also available on globalThis.__BLOODY_PACK__ and passed to",
+		"  an optional default export function.",
+	]
+	std.text.join(lines, "\n")
+}
+
+priv fn pack_require_opt_val(flag: str, args: [str], next_idx: u64) -> str fails { ToolError } {
+	if next_idx >= args.len || args[next_idx].is_empty() || args[next_idx].starts_with("-") {
+		fail ToolError.Failed { msg: "Missing value for $flag (use $flag=<value> for values starting with '-')" }
+	}
+	args[next_idx].clone()
+}
+
+priv fn parse_asset_arg(raw: str) -> PackAssetSpec needs { std.sys.Fs } fails { ToolError } {
+	let eq = raw.find("=") catch {
+		std.NotFound { .. } => fail ToolError.Failed { msg: "Invalid --asset value '$raw': expected <name=path>" }
+	}
+	if eq == 0u64 || eq + 1u64 >= raw.len() {
+		fail ToolError.Failed { msg: "Invalid --asset value '$raw': both name and path must be non-empty" }
+	}
+	let name = raw[0..eq].clone()
+	let path_raw = raw[eq + 1u64..raw.len()].clone()
+	let abs_path = repo_tools.resolve_abs_path(path_raw)?
+	PackAssetSpec { name, path: abs_path }
+}
+
+pub fn repo_tools.parse_pack_web_args(args: [str]) -> PackWebParseResult needs { std.sys.Fs, std.sys.Process } fails { ToolError } {
+	let wasm_opt: Option<str> = .None
+	let entry_opt: Option<str> = .None
+	let out_opt: Option<str> = .None
+	let bloody_root = repo_tools.resolve_repo_root()?
+	let title = PACK_DEFAULT_TITLE
+	let assets: Vec<PackAssetSpec> = []
+	let seen_assets: Set<str> = Set.new()
+	let json_output = false
+	let show_help = false
+
+	loop (i: u64 = 0u64) {
+		if i >= args.len { break () }
+		let arg = args[i]
+		if arg == "-h" || arg == "--help" {
+			show_help = true
+			continue(i + 1u64)
+		} else if arg == "--wasm" {
+			let v = pack_require_opt_val("--wasm", args, i + 1u64)?
+			wasm_opt = .Some(repo_tools.resolve_abs_path(v)?)
+			continue(i + 2u64)
+		} else if arg.starts_with("--wasm=") {
+			let v = arg[7..arg.len()].clone()
+			if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --wasm" } }
+			wasm_opt = .Some(repo_tools.resolve_abs_path(v)?)
+			continue(i + 1u64)
+		} else if arg == "--entry" {
+			let v = pack_require_opt_val("--entry", args, i + 1u64)?
+			entry_opt = .Some(repo_tools.resolve_abs_path(v)?)
+			continue(i + 2u64)
+		} else if arg.starts_with("--entry=") {
+			let v = arg[8..arg.len()].clone()
+			if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --entry" } }
+			entry_opt = .Some(repo_tools.resolve_abs_path(v)?)
+			continue(i + 1u64)
+		} else if arg == "--out" {
+			let v = pack_require_opt_val("--out", args, i + 1u64)?
+			out_opt = .Some(repo_tools.resolve_abs_path(v)?)
+			continue(i + 2u64)
+		} else if arg.starts_with("--out=") {
+			let v = arg[6..arg.len()].clone()
+			if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --out" } }
+			out_opt = .Some(repo_tools.resolve_abs_path(v)?)
+			continue(i + 1u64)
+		} else if arg == "--asset" {
+			let v = pack_require_opt_val("--asset", args, i + 1u64)?
+			let spec = parse_asset_arg(v)?
+			if seen_assets.contains(spec.name) {
+				fail ToolError.Failed { msg: "Duplicate --asset name '${spec.name}'" }
+			}
+			let _ = seen_assets.insert(spec.name.clone())
+			assets.push(spec)
+			continue(i + 2u64)
+		} else if arg.starts_with("--asset=") {
+			let v = arg[8..arg.len()].clone()
+			if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --asset" } }
+			let spec = parse_asset_arg(v)?
+			if seen_assets.contains(spec.name) {
+				fail ToolError.Failed { msg: "Duplicate --asset name '${spec.name}'" }
+			}
+			let _ = seen_assets.insert(spec.name.clone())
+			assets.push(spec)
+			continue(i + 1u64)
+		} else if arg == "--title" {
+			let v = pack_require_opt_val("--title", args, i + 1u64)?
+			title = v
+			continue(i + 2u64)
+		} else if arg.starts_with("--title=") {
+			let v = arg[8..arg.len()].clone()
+			if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --title" } }
+			title = v
+			continue(i + 1u64)
+		} else if arg == "--bloody" {
+			let v = pack_require_opt_val("--bloody", args, i + 1u64)?
+			bloody_root = repo_tools.resolve_abs_path(v)?
+			continue(i + 2u64)
+		} else if arg.starts_with("--bloody=") {
+			let v = arg[9..arg.len()].clone()
+			if v.is_empty() { fail ToolError.Failed { msg: "Missing value for --bloody" } }
+			bloody_root = repo_tools.resolve_abs_path(v)?
+			continue(i + 1u64)
+		} else if arg == "--json" {
+			json_output = true
+			continue(i + 1u64)
+		} else {
+			fail ToolError.Failed { msg: "Unknown argument: $arg" }
+		}
+	}
+
+	if show_help {
+		return PackWebParseResult.Help
+	}
+	let .Some(wasm_path) = wasm_opt else {
+		fail ToolError.Failed { msg: "Missing required option --wasm <path>" }
+	}
+	let .Some(entry_path) = entry_opt else {
+		fail ToolError.Failed { msg: "Missing required option --entry <path>" }
+	}
+	let .Some(out_path) = out_opt else {
+		fail ToolError.Failed { msg: "Missing required option --out <path>" }
+	}
+
+	assets.sort_by { a, b => std.text.cmp(a.name, b.name) }
+	PackWebParseResult.Run {
+		options: PackWebOptions {
+			wasm_path,
+			entry_path,
+			out_path,
+			bloody_root,
+			title,
+			assets,
+			json_output,
+		},
+	}
+}
+
+priv fn pack_stat_kind_optional(p: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { ToolError } {
+	let res = try std.sys.Fs.stat(p)
+	match res {
+		.Ok(st) => Option.Some(st.kind)
+		.Err(std.sys.IoError { kind: .NotFound, .. }) => Option.None
+		.Err(std.sys.IoError { kind: .NotDir, .. }) => Option.None
+		.Err(e) => fail ToolError.Failed { msg: "failed to stat '$p': $e" }
+	}
+}
+
+priv fn pack_is_dir(p: str) -> bool needs { std.sys.Fs } fails { ToolError } {
+	match pack_stat_kind_optional(p)? {
+		.Some(k) => k is .Dir
+		.None => false
+	}
+}
+
+priv fn pack_is_file(p: str) -> bool needs { std.sys.Fs } fails { ToolError } {
+	match pack_stat_kind_optional(p)? {
+		.Some(k) => k is .File
+		.None => false
+	}
+}
+
+priv fn pack_assert_not_symlink_file(target_path: str) needs { std.sys.Fs } fails { ToolError } {
+	let res = try std.sys.Fs.lstat(target_path)
+	match res {
+		.Err(_) => ()
+		.Ok(st) => {
+			if st.kind is .Symlink {
+				fail ToolError.Failed { msg: "Refusing to follow symlink at destination path: $target_path" }
+			}
+			if !(st.kind is .File) {
+				fail ToolError.Failed { msg: "Destination path is not a regular file: $target_path" }
+			}
+		}
+	}
+}
+
+priv fn pack_write_atomic_no_symlink(dst_path: str, bytes: [u8]) needs { std.sys.Fs } fails { ToolError } {
+	pack_assert_not_symlink_file(dst_path)?
+	let flavor = std.path.host_flavor()
+	let parent_res = try std.path.parent_in(flavor, dst_path)
+	if parent_res is .Ok(parent) {
+		if !parent.is_empty() {
+			std.sys.Fs.make_dir_all(parent) catch {
+				e => fail ToolError.Failed { msg: "failed to create parent directory '$parent': $e" }
+			}
+		}
+	}
+	std.sys.Fs.write_atomic(dst_path, bytes) catch {
+		e => fail ToolError.Failed { msg: "failed to write '$dst_path': $e" }
+	}
+}
+
+priv fn pack_read_regular_file(path: str, label: str) -> Vec<u8> needs { std.sys.Fs } fails { ToolError } {
+	if !pack_is_file(path)? {
+		fail ToolError.Failed { msg: "Missing $label file: $path" }
+	}
+	std.sys.Fs.read(path) catch {
+		e => fail ToolError.Failed { msg: "failed to read $label file '$path': $e" }
+	}
+}
+
+priv fn encode_payload_component(kind: str, name: str, raw: [u8]) -> (BundlePayloadItem, PackComponentSize) {
+	let compressed = std.compress.deflate.deflate_zlib_level(raw, PACK_DEFLATE_LEVEL)
+	let b64 = std.enc.base64_str(compressed.view_of(), std.enc.Base64.Standard)
+	let item = BundlePayloadItem {
+		name: name.clone(),
+		raw_bytes: raw.len,
+		data: b64.clone(),
+	}
+	let size = PackComponentSize {
+		kind: kind.clone(),
+		name: name.clone(),
+		raw_bytes: raw.len,
+		compressed_bytes: compressed.len(),
+		base64_bytes: b64.len(),
+	}
+	(item, size)
+}
+
+priv fn escape_html_text(s: str) -> str {
+	let bytes = std.bytes.of_str(s)
+	let out = std.bytes.Bytes.with_capacity(bytes.len() + 16u64)
+	for b in bytes {
+		if b == 38u8 {
+			out.push_str("&amp;")
+		} else if b == 60u8 {
+			out.push_str("&lt;")
+		} else if b == 62u8 {
+			out.push_str("&gt;")
+		} else if b == 34u8 {
+			out.push_str("&quot;")
+		} else if b == 39u8 {
+			out.push_str("&#39;")
+		} else {
+			out.push_byte(b)
+		}
+	}
+	std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn escape_json_for_html_script(json: str) -> str {
+	let bytes = std.bytes.of_str(json)
+	let out = std.bytes.Bytes.with_capacity(bytes.len() + 32u64)
+	for b in bytes {
+		if b == 60u8 {
+			out.push_str("\\u003c")
+		} else if b == 62u8 {
+			out.push_str("\\u003e")
+		} else if b == 38u8 {
+			out.push_str("\\u0026")
+		} else {
+			out.push_byte(b)
+		}
+	}
+	std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn build_standalone_html(title: str, escaped_bundle_json: str) -> str {
+	let escaped_title = escape_html_text(title)
+	let lines: Vec<str> = [
+		"<!doctype html>",
+		"<html lang=\"en\">",
+		"<head>",
+		"  <meta charset=\"utf-8\" />",
+		"  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />",
+		"  <title>${escaped_title}</title>",
+		"  <style>",
+		"    * { box-sizing: border-box; }",
+		"    html, body {",
+		"      margin: 0;",
+		"      width: 100%;",
+		"      height: 100%;",
+		"      background: #0b1120;",
+		"      color: #dbe7ff;",
+		"      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;",
+		"    }",
+		"    body {",
+		"      display: grid;",
+		"      place-items: center;",
+		"    }",
+		"    main {",
+		"      display: grid;",
+		"      gap: 10px;",
+		"      width: min(96vw, 960px);",
+		"    }",
+		"    canvas {",
+		"      width: 100%;",
+		"      aspect-ratio: 16 / 9;",
+		"      display: block;",
+		"      border: 1px solid #2b3f66;",
+		"      border-radius: 6px;",
+		"      background: #070b14;",
+		"    }",
+		"    #status {",
+		"      font-size: 13px;",
+		"      color: #9cb2d8;",
+		"      min-height: 1.2em;",
+		"    }",
+		"  </style>",
+		"</head>",
+		"<body>",
+		"  <main>",
+		"    <canvas id=\"game\" width=\"800\" height=\"600\"></canvas>",
+		"    <div id=\"status\">Loading...</div>",
+		"  </main>",
+		"  <script id=\"bloody-bundle\" type=\"application/json\">${escaped_bundle_json}</script>",
+		"  <script type=\"module\">",
+		"    const bundle = JSON.parse(document.getElementById(\"bloody-bundle\").textContent);",
+		"    const utf8 = new TextDecoder(\"utf-8\");",
+		"",
+		"    function base64ToBytes(b64) {",
+		"      const bin = atob(b64);",
+		"      const out = new Uint8Array(bin.length);",
+		"      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);",
+		"      return out;",
+		"    }",
+		"",
+		"    async function inflateItem(item) {",
+		"      const compressed = base64ToBytes(item.data);",
+		"      const stream = new Blob([compressed]).stream().pipeThrough(new DecompressionStream(bundle.compression));",
+		"      const bytes = new Uint8Array(await new Response(stream).arrayBuffer());",
+		"      if (bytes.byteLength !== item.raw_bytes) {",
+		"        throw new Error(\"Bloody pack: size mismatch unpacking \" + item.name + \" (\" + bytes.byteLength + \" !== \" + item.raw_bytes + \")\");",
+		"      }",
+		"      return bytes;",
+		"    }",
+		"",
+		"    function rewriteImports(source, runtimeUrls) {",
+		"      const aliasMap = {",
+		"        \"bloody/webassets\": \"bloody_webassets.js\",",
+		"        \"bloody/webaudio\": \"bloody_webaudio.js\",",
+		"        \"bloody/webgpu\": \"bloody_webgpu.js\",",
+		"        \"bloody/webhost\": \"bloody_webhost.js\",",
+		"        \"bloody/webinput\": \"bloody_webinput.js\",",
+		"        \"bloody/pack\": \"bloody_pack.js\",",
+		"      };",
+		"      const resolveSpec = (spec) => {",
+		"        if (Object.prototype.hasOwnProperty.call(aliasMap, spec)) {",
+		"          return runtimeUrls[aliasMap[spec]] || null;",
+		"        }",
+		"        const clean = spec.split(\"?\")[0].split(\"#\")[0];",
+		"        const base = clean.slice(clean.lastIndexOf(\"/\") + 1);",
+		"        if (Object.prototype.hasOwnProperty.call(runtimeUrls, base)) {",
+		"          return runtimeUrls[base];",
+		"        }",
+		"        return null;",
+		"      };",
+		"      return source.replace(",
+		"        /((?:^|[;\\n])[ \\t]*(?:import|export)\\b[^\"'`;]*?\\bfrom\\s*|(?:^|[;\\n])[ \\t]*import\\s+|\\bimport\\s*\\(\\s*)([\"'])([^\"']+)\\2/g,",
+		"        (full, prefix, quote, spec) => {",
+		"          const target = resolveSpec(spec);",
+		"          return target ? prefix + quote + target + quote : full;",
+		"        },",
+		"      );",
+		"    }",
+		"",
+		"    function makeModuleUrl(code) {",
+		"      return URL.createObjectURL(new Blob([code], { type: \"text/javascript\" }));",
+		"    }",
+		"",
+		"    function normalizeAssetLookup(raw) {",
+		"      let s = String(raw || \"\").split(\"?\")[0].split(\"#\")[0];",
+		"      while (s.startsWith(\"./\")) s = s.slice(2);",
+		"      if (s.startsWith(\"/\")) s = s.slice(1);",
+		"      return s;",
+		"    }",
+		"",
+		"    async function boot() {",
+		"      const [wasmBytes, runtimeDecoded, entryBytes, assetDecoded] = await Promise.all([",
+		"        inflateItem(bundle.wasm),",
+		"        Promise.all(bundle.runtime.map(async (item) => [item.name, utf8.decode(await inflateItem(item))])),",
+		"        inflateItem(bundle.entry),",
+		"        Promise.all(bundle.assets.map(async (item) => [item.name, await inflateItem(item)])),",
+		"      ]);",
+		"",
+		"      const runtimeText = new Map(runtimeDecoded);",
+		"      const assets = new Map(assetDecoded);",
+		"      const assetLookup = new Map();",
+		"      for (const [name, bytes] of assets) {",
+		"        assetLookup.set(name, bytes);",
+		"        assetLookup.set(normalizeAssetLookup(name), bytes);",
+		"      }",
+		"",
+		"      const runtimeUrls = {};",
+		"      for (const name of [\"bloody_webassets.js\", \"bloody_webaudio.js\", \"bloody_webgpu.js\", \"bloody_webinput.js\"]) {",
+		"        const src = runtimeText.get(name);",
+		"        if (typeof src !== \"string\") throw new Error(\"Bloody pack: missing runtime module \" + name);",
+		"        runtimeUrls[name] = makeModuleUrl(src);",
+		"      }",
+		"      const hostSrc = runtimeText.get(\"bloody_webhost.js\");",
+		"      if (typeof hostSrc !== \"string\") throw new Error(\"Bloody pack: missing runtime module bloody_webhost.js\");",
+		"      runtimeUrls[\"bloody_webhost.js\"] = makeModuleUrl(rewriteImports(hostSrc, runtimeUrls));",
+		"",
+		"      const webAssetsMod = await import(runtimeUrls[\"bloody_webassets.js\"]);",
+		"",
+		"      function findAssetBytes(name) {",
+		"        const direct = assets.get(name);",
+		"        if (direct) return direct;",
+		"        return assetLookup.get(normalizeAssetLookup(name)) || null;",
+		"      }",
+		"",
+		"      function getAssetBytes(name) {",
+		"        const hit = findAssetBytes(name);",
+		"        if (!hit) throw new Error(\"Bloody pack: unknown asset \" + name);",
+		"        return hit.slice();",
+		"      }",
+		"",
+		"      function getAssetText(name) {",
+		"        return utf8.decode(getAssetBytes(name));",
+		"      }",
+		"",
+		"      function getAssetJson(name) {",
+		"        return JSON.parse(getAssetText(name));",
+		"      }",
+		"",
+		"      function createAssetLoader(options = {}) {",
+		"        const fallbackFetch = options.fetchImpl || (typeof globalThis.fetch === \"function\" ? globalThis.fetch.bind(globalThis) : null);",
+		"        return new webAssetsMod.BloodyWebAssets({",
+		"          ...options,",
+		"          async fetchImpl(url, init) {",
+		"            const hit = findAssetBytes(url);",
+		"            if (hit) return new Response(hit.slice(), { status: 200 });",
+		"            if (!fallbackFetch) throw new Error(\"Bloody pack: asset not bundled: \" + url);",
+		"            return fallbackFetch(url, init);",
+		"          },",
+		"        });",
+		"      }",
+		"",
+		"      const packContext = Object.freeze({",
+		"        title: bundle.title,",
+		"        wasmName: bundle.wasm.name,",
+		"        wasmBytes,",
+		"        getWasmBytes: () => wasmBytes.slice(),",
+		"        assets,",
+		"        getAssetBytes,",
+		"        getAssetText,",
+		"        getAssetJson,",
+		"        createAssetLoader,",
+		"        canvas: document.getElementById(\"game\"),",
+		"      });",
+		"      globalThis.__BLOODY_PACK__ = packContext;",
+		"",
+		"      const origFetch = typeof globalThis.fetch === \"function\" ? globalThis.fetch.bind(globalThis) : null;",
+		"      const wasmNorm = normalizeAssetLookup(bundle.wasm.name);",
+		"      globalThis.fetch = async (input, init) => {",
+		"        const urlStr = typeof input === \"string\" ? input : (input instanceof URL ? input.href : (input && input.url ? input.url : \"\"));",
+		"        if (urlStr) {",
+		"          const hit = findAssetBytes(urlStr);",
+		"          if (hit) return new Response(hit.slice(), { status: 200 });",
+		"          const norm = normalizeAssetLookup(urlStr);",
+		"          if (norm === wasmNorm || norm.endsWith(\"/\" + wasmNorm) || (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlStr) && norm.endsWith(\".wasm\"))) {",
+		"            return new Response(wasmBytes.slice(), {",
+		"              status: 200,",
+		"              headers: { \"content-type\": \"application/wasm\" },",
+		"            });",
+		"          }",
+		"        }",
+		"        if (!origFetch) throw new Error(\"Bloody pack: fetch unavailable for \" + urlStr);",
+		"        return origFetch(input, init);",
+		"      };",
+		"",
+		"      runtimeUrls[\"bloody_pack.js\"] = makeModuleUrl(",
+		"        \"const p = globalThis.__BLOODY_PACK__;\\n\" +",
+		"        \"export const title = p.title;\\n\" +",
+		"        \"export const wasmName = p.wasmName;\\n\" +",
+		"        \"export const wasmBytes = p.wasmBytes;\\n\" +",
+		"        \"export const getWasmBytes = p.getWasmBytes;\\n\" +",
+		"        \"export const assets = p.assets;\\n\" +",
+		"        \"export const getAssetBytes = p.getAssetBytes;\\n\" +",
+		"        \"export const getAssetText = p.getAssetText;\\n\" +",
+		"        \"export const getAssetJson = p.getAssetJson;\\n\" +",
+		"        \"export const createAssetLoader = p.createAssetLoader;\\n\" +",
+		"        \"export const canvas = p.canvas;\\n\" +",
+		"        \"export default p;\\n\"",
+		"      );",
+		"",
+		"      const entryCode = rewriteImports(utf8.decode(entryBytes), runtimeUrls);",
+		"      const entryUrl = makeModuleUrl(entryCode);",
+		"      const entryMod = await import(entryUrl);",
+		"      if (typeof entryMod.default === \"function\") {",
+		"        await entryMod.default(packContext);",
+		"      }",
+		"    }",
+		"",
+		"    boot().catch((err) => {",
+		"      const statusEl = document.getElementById(\"status\");",
+		"      if (statusEl) statusEl.textContent = \"Boot failed: \" + (err && err.message ? err.message : String(err));",
+		"      console.error(\"Bloody pack boot failed:\", err);",
+		"    });",
+		"  </script>",
+		"</body>",
+		"</html>",
+		"",
+	]
+	std.text.join(lines, "\n")
+}
+
+pub fn repo_tools.pack_web_bundle(opts: PackWebOptions) -> PackWebReport needs { std.sys.Fs } fails { ToolError } {
+	let flavor = std.path.host_flavor()
+	let web_dir = std.path.join_in(flavor, opts.bloody_root, PACK_WEB_SUBDIR)
+	if !pack_is_dir(web_dir)? {
+		fail ToolError.Failed { msg: "Bloody web runtime directory not found: $web_dir" }
+	}
+
+	let wasm_raw = pack_read_regular_file(opts.wasm_path, "Wasm")?
+	let wasm_name = std.path.file_name_in(flavor, opts.wasm_path) catch { std.NotFound { .. } => "app.wasm" }
+	let (wasm_item, wasm_size) = encode_payload_component("wasm", wasm_name, wasm_raw.view_of())
+
+	let entry_raw = pack_read_regular_file(opts.entry_path, "entry JS")?
+	let entry_name = std.path.file_name_in(flavor, opts.entry_path) catch { std.NotFound { .. } => "entry.js" }
+	let (entry_item, entry_size) = encode_payload_component("entry", entry_name, entry_raw.view_of())
+
+	let runtime_items: Vec<BundlePayloadItem> = []
+	let runtime_sizes: Vec<PackComponentSize> = []
+	let total_raw = wasm_size.raw_bytes + entry_size.raw_bytes
+	let total_compressed = wasm_size.compressed_bytes + entry_size.compressed_bytes
+	let total_base64 = wasm_size.base64_bytes + entry_size.base64_bytes
+
+	let names = pack_runtime_file_names()
+	for name in names {
+		let src_path = std.path.join_in(flavor, web_dir, name)
+		let buf = pack_read_regular_file(src_path, "Bloody browser runtime module")?
+		let (item, sz) = encode_payload_component("runtime", name, buf.view_of())
+		total_raw = total_raw + sz.raw_bytes
+		total_compressed = total_compressed + sz.compressed_bytes
+		total_base64 = total_base64 + sz.base64_bytes
+		runtime_items.push(item)
+		runtime_sizes.push(sz)
+	}
+
+	let sorted_assets = opts.assets.clone()
+	sorted_assets.sort_by { a, b => std.text.cmp(a.name, b.name) }
+	let seen_names: Set<str> = Set.new()
+	let asset_items: Vec<BundlePayloadItem> = []
+	let asset_sizes: Vec<PackComponentSize> = []
+	for spec in sorted_assets {
+		if seen_names.contains(spec.name) {
+			fail ToolError.Failed { msg: "Duplicate --asset name '${spec.name}'" }
+		}
+		let _ = seen_names.insert(spec.name.clone())
+		let buf = pack_read_regular_file(spec.path, "asset '${spec.name}'")?
+		let (item, sz) = encode_payload_component("asset", spec.name, buf.view_of())
+		total_raw = total_raw + sz.raw_bytes
+		total_compressed = total_compressed + sz.compressed_bytes
+		total_base64 = total_base64 + sz.base64_bytes
+		asset_items.push(item)
+		asset_sizes.push(sz)
+	}
+
+	let doc = BundleDocument {
+		format: PACK_BUNDLE_FORMAT,
+		compression: PACK_COMPRESSION_FORMAT,
+		title: opts.title.clone(),
+		wasm: wasm_item,
+		runtime: runtime_items,
+		entry: entry_item,
+		assets: asset_items,
+	}
+	let raw_json = std.json.encode<BundleDocument>(doc)
+	let escaped_json = escape_json_for_html_script(raw_json)
+	let html = build_standalone_html(opts.title, escaped_json)
+	let html_bytes = std.bytes.of_str(html)
+	pack_write_atomic_no_symlink(opts.out_path, html_bytes.view_of())?
+
+	PackWebReport {
+		status: "PACKED",
+		out: opts.out_path.clone(),
+		title: opts.title.clone(),
+		compression: PACK_COMPRESSION_FORMAT,
+		wasm: wasm_size,
+		runtime: runtime_sizes,
+		entry: entry_size,
+		assets: asset_sizes,
+		total_raw_bytes: total_raw,
+		total_compressed_bytes: total_compressed,
+		total_base64_bytes: total_base64,
+		html_bytes: html_bytes.len(),
+	}
+}
+
+priv fn pack_pad_right(s: str, width: u64) -> str {
+	if s.len() >= width {
+		return s.clone()
+	}
+	let out = std.text.with_capacity(width)
+	out.push(s)
+	for _ in s.len()..width {
+		out.push(" ")
+	}
+	out
+}
+
+priv fn pack_pad_left(s: str, width: u64) -> str {
+	if s.len() >= width {
+		return s.clone()
+	}
+	let out = std.text.with_capacity(width)
+	for _ in s.len()..width {
+		out.push(" ")
+	}
+	out.push(s)
+	out
+}
+
+priv fn pack_format_report_row(label: str, raw_b: u64, comp_b: u64, b64_b: u64) -> str {
+	"  ${pack_pad_right(label, 34u64)} ${pack_pad_left("${raw_b}", 10u64)} ${pack_pad_left("${comp_b}", 10u64)} ${pack_pad_left("${b64_b}", 10u64)}"
+}
+
+pub fn repo_tools.format_pack_web_report(report: PackWebReport) -> str {
+	let lines: Vec<str> = [
+		"pack-web: wrote ${report.out} (${report.html_bytes} bytes)",
+		"  compression: ${report.compression} (RFC 1950 zlib -> DecompressionStream(\"${report.compression}\"))",
+		"  ${pack_pad_right("component", 34u64)} ${pack_pad_left("raw", 10u64)} ${pack_pad_left("deflate", 10u64)} ${pack_pad_left("base64", 10u64)}",
+		pack_format_report_row("wasm: ${report.wasm.name}", report.wasm.raw_bytes, report.wasm.compressed_bytes, report.wasm.base64_bytes),
+	]
+	for item in report.runtime {
+		lines.push(pack_format_report_row("runtime: ${item.name}", item.raw_bytes, item.compressed_bytes, item.base64_bytes))
+	}
+	lines.push(pack_format_report_row("entry: ${report.entry.name}", report.entry.raw_bytes, report.entry.compressed_bytes, report.entry.base64_bytes))
+	for item in report.assets {
+		lines.push(pack_format_report_row("asset: ${item.name}", item.raw_bytes, item.compressed_bytes, item.base64_bytes))
+	}
+	lines.push(pack_format_report_row("total payload", report.total_raw_bytes, report.total_compressed_bytes, report.total_base64_bytes))
+	lines.push("  ${pack_pad_right("final html", 56u64)} ${pack_pad_left("${report.html_bytes}", 10u64)}")
+	std.text.join(lines, "\n")
+}
+
+pub fn repo_tools.cmd_pack_web(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+	let parsed_res = try repo_tools.parse_pack_web_args(args)
+	let parsed = match parsed_res {
+		.Err(e) => {
+			repo_tools.eprintln("pack-web: FAILED: ${e.message()}")
+			return 1u8
+		}
+		.Ok(v) => v
+	}
+	match parsed {
+		.Help => {
+			repo_tools.println(repo_tools.pack_web_usage())
+			0u8
+		}
+		.Run { options } => {
+			let json_output = options.json_output
+			let pack_res = try repo_tools.pack_web_bundle(options)
+			match pack_res {
+				.Err(e) => {
+					repo_tools.eprintln("pack-web: FAILED: ${e.message()}")
+					1u8
+				}
+				.Ok(report) => {
+					if json_output {
+						repo_tools.println(std.json.encode<PackWebReport>(report))
+					} else {
+						repo_tools.println(repo_tools.format_pack_web_report(report))
+					}
+					0u8
+				}
+			}
+		}
+	}
+}
