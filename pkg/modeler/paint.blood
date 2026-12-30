@@ -14,6 +14,9 @@ pub struct modeler.Picture {
 	pub metallic_roughness_png: Vec<u8> = []
 	pub metallic_roughness_image: Option<assets.TextureData> = .None
 	pub metallic_roughness_image_hash: u64 = 0u64
+	pub normal_png: Vec<u8> = []
+	pub normal_image: Option<assets.TextureData> = .None
+	pub normal_image_hash: u64 = 0u64
 }
 
 @derive(Copy)
@@ -469,6 +472,36 @@ priv fn unwrap_material(mut meshes: Vec<modeler.EvaluatedMesh>, parts: Vec<Paint
 	.Some(modeler.Picture { size: size, layout: "$hash", charts: charts.len(), density: density })
 }
 
+priv fn decode_aux_paint_png(
+	name: str,
+	label: str,
+	raw_b64: str,
+	has_base_png: bool,
+	layout_matches: bool,
+	size: u32,
+	mut issues: Vec<modeler.AuditCheck>,
+) -> (Vec<u8>, Option<assets.TextureData>, u64) {
+	if raw_b64.is_empty() {
+		return ([], .None, 0u64)
+	}
+	if !has_base_png {
+		issues.push(modeler.rig_error("paint_png","Material ${name} cannot have a ${label} PNG without a base-color PNG"))
+		return ([], .None, 0u64)
+	}
+	if !layout_matches {
+		return ([], .None, 0u64)
+	}
+	let png_bytes = assets.decode_base64(std.bytes.of_str(raw_b64).view_of()) ?? []
+	let decoded = assets.decode_png_rgba8(png_bytes.view_of())
+	let valid = if decoded is .Some(image) { image.width == size && image.height == size } else { false }
+	if valid {
+		let hash = if decoded is .Some(image) { render.hash_texture_data(image) } else { 0u64 }
+		return (move png_bytes, move decoded, hash)
+	}
+	issues.push(modeler.rig_error("paint_png","Material ${name} needs an 8-bit ${label} PNG of ${size} by ${size} pixels"))
+	([], .None, 0u64)
+}
+
 priv fn evaluate_pictures(mut meshes: Vec<modeler.EvaluatedMesh>, nodes: Vec<modeler.EvaluatedNode>, mut materials: Vec<modeler.ModelMaterial>, mut issues: Vec<modeler.AuditCheck>) -> Vec<Option<modeler.Picture>> {
 	let out: Vec<Option<modeler.Picture>> = []
 	for i in 0..materials.len() {
@@ -492,8 +525,10 @@ priv fn evaluate_pictures(mut meshes: Vec<modeler.EvaluatedMesh>, nodes: Vec<mod
 			out.push(.None)
 			continue
 		}
-		if !spec.png.is_empty() {
-			if spec.layout != picture.layout {
+		let has_base_png = !spec.png.is_empty()
+		let layout_matches = spec.layout == picture.layout
+		if has_base_png {
+			if !layout_matches {
 				issues.push(modeler.rig_error("paint_stale","The meshes of material ${name} changed after it was painted. Paint it again."))
 			} else {
 				picture.png = assets.decode_base64(std.bytes.of_str(spec.png).view_of()) ?? []
@@ -506,27 +541,18 @@ priv fn evaluate_pictures(mut meshes: Vec<modeler.EvaluatedMesh>, nodes: Vec<mod
 				}
 			}
 		}
-		if !spec.metallic_roughness_png.is_empty() {
-			if spec.png.is_empty() {
-				issues.push(modeler.rig_error("paint_png","Material ${name} cannot have a metallic-roughness PNG without a base-color PNG"))
-			} else if spec.layout == picture.layout {
-				let mr_png = assets.decode_base64(std.bytes.of_str(spec.metallic_roughness_png).view_of()) ?? []
-				let mr_image = assets.decode_png_rgba8(mr_png.view_of())
-				let mr_valid = if mr_image is .Some(image) { image.width == spec.size && image.height == spec.size } else { false }
-				if mr_valid {
-					if mr_image is .Some(image) {
-						picture.metallic_roughness_image_hash = render.hash_texture_data(image)
-					}
-					picture.metallic_roughness_png = move mr_png
-					picture.metallic_roughness_image = move mr_image
-				} else {
-					picture.metallic_roughness_png = []
-					picture.metallic_roughness_image = .None
-					picture.metallic_roughness_image_hash = 0u64
-					issues.push(modeler.rig_error("paint_png","Material ${name} needs an 8-bit metallic-roughness PNG of ${spec.size} by ${spec.size} pixels"))
-				}
-			}
-		}
+		let (mr_png, mr_image, mr_hash) = decode_aux_paint_png(
+			name,"metallic-roughness",spec.metallic_roughness_png,has_base_png,layout_matches,spec.size,mut issues,
+		)
+		picture.metallic_roughness_png = move mr_png
+		picture.metallic_roughness_image = move mr_image
+		picture.metallic_roughness_image_hash = mr_hash
+		let (normal_png, normal_image, normal_hash) = decode_aux_paint_png(
+			name,"normal",spec.normal_png,has_base_png,layout_matches,spec.size,mut issues,
+		)
+		picture.normal_png = move normal_png
+		picture.normal_image = move normal_image
+		picture.normal_image_hash = normal_hash
 		out.push(.Some(move picture))
 	}
 	out
@@ -539,6 +565,8 @@ pub struct modeler.PaintTable {
 	pub layout: str
 	pub charts: u64
 	pub density: f32
+	/// Number of pass-1 texels whose centres lie inside a triangle.
+	pub solid_count: u64 = 0u64
 	/// Texel index (row * size + column), triangle and weights of its second and third corner.
 	pub texels: Vec<u32> = []
 	pub texel_tris: Vec<u32> = []
@@ -547,6 +575,8 @@ pub struct modeler.PaintTable {
 	pub tris: Vec<u32> = []
 	pub positions: Vec<spatial.Vec3> = []
 	pub normals: Vec<spatial.Vec3> = []
+	/// Packed pixel coordinates `(v.u * size, v.v * size)` matching `positions` and `normals`.
+	pub uvs: Vec<spatial.Vec2> = []
 	/// Index into `node_ids`.
 	pub vertex_nodes: Vec<u32> = []
 	pub vertex_sources: Vec<u32> = []
@@ -672,31 +702,38 @@ priv fn rasterize(mut table: modeler.PaintTable, uvs: Vec<spatial.Vec2>) -> Vec<
 		let a = uvs[table.tris[t*3u64].to_u64()]
 		let b = uvs[table.tris[t*3u64+1u64].to_u64()]
 		let c = uvs[table.tris[t*3u64+2u64].to_u64()]
-		let det = (b.x-a.x)*(c.y-a.y)-(c.x-a.x)*(b.y-a.y)
-		if std.f32.abs(det) < 1e-9f32 { continue }
+		let ax = a.x.to_f64()
+		let ay = a.y.to_f64()
+		let abx = b.x.to_f64() - ax
+		let aby = b.y.to_f64() - ay
+		let acx = c.x.to_f64() - ax
+		let acy = c.y.to_f64() - ay
+		let det = abx * acy - acx * aby
+		if std.f64.abs(det) < 1e-9 { continue }
 		let x0 = std.num.max(0i32,std.f32.floor(std.f32.min(a.x,std.f32.min(b.x,c.x))-0.5f32).to_i32())
 		let x1 = std.num.min(size-1i32,std.f32.ceil(std.f32.max(a.x,std.f32.max(b.x,c.x))-0.5f32).to_i32())
 		let y0 = std.num.max(0i32,std.f32.floor(std.f32.min(a.y,std.f32.min(b.y,c.y))-0.5f32).to_i32())
 		let y1 = std.num.min(size-1i32,std.f32.ceil(std.f32.max(a.y,std.f32.max(b.y,c.y))-0.5f32).to_i32())
 		for y in y0..=y1 {
 			for x in x0..=x1 {
-				let px = x.to_f32()+0.5f32-a.x
-				let py = y.to_f32()+0.5f32-a.y
-				let u = (px*(c.y-a.y)-(c.x-a.x)*py)/det
-				let v = ((b.x-a.x)*py-px*(b.y-a.y))/det
-				if u < -0.0001f32 || v < -0.0001f32 || u+v > 1.0001f32 { continue }
+				let px = x.to_f64() + 0.5 - ax
+				let py = y.to_f64() + 0.5 - ay
+				let u = (px * acy - acx * py) / det
+				let v = (abx * py - px * aby) / det
+				if u < -0.0001 || v < -0.0001 || u + v > 1.0001 { continue }
 				let at = (y*size+x).to_u64()
 				if owner[at] != NO_TEXEL { continue }
 				owner[at] = table.texels.len().to_u32()
 				table.texels.push(at.to_u32())
 				table.texel_tris.push(t.to_u32())
-				table.weight_b.push(u)
-				table.weight_c.push(v)
+				table.weight_b.push(u.to_f32())
+				table.weight_c.push(v.to_f32())
 			}
 		}
 	}
 	// Pass 2: conservative coverage for thin charts and sharp tips whose triangles touch a texel square without covering its centre.
 	let solid_count = table.texels.len()
+	table.solid_count = solid_count
 	let pass2_dist: Vec<f32> = []
 	for t in 0..tri_count {
 		let a = uvs[table.tris[t*3u64].to_u64()]
@@ -1059,6 +1096,7 @@ priv fn paint_table(sc: modeler.EvaluatedScene, index: u64, rays: u32, reach: f3
 		}
 		for k in part.mesh.indices { table.tris.push(base+k) }
 	}
+	table.uvs = uvs.clone()
 	let owner = rasterize(mut table,uvs)
 	table.shade = if rays > 0u32 && reach > 0.0f32 { texel_shade(table,owner.view_of(),rays,reach,tree) } else { zeros(table.texels.len()) }
 	grow_gutter(mut table,mut owner)

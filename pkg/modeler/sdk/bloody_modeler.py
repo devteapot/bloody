@@ -2858,7 +2858,7 @@ _PAINT_BLOCK = 1 << 17
 _MAX_SHADE_RAYS = 4096
 
 
-_PAINT_DICT_KEYS = frozenset({"color", "roughness", "metallic"})
+_PAINT_DICT_KEYS = frozenset({"color", "roughness", "metallic", "height"})
 
 
 def _paint_colors(
@@ -2867,14 +2867,15 @@ def _paint_colors(
     painter: dict[str, Any],
     pool: Any,
     material_spec: dict[str, Any],
-) -> tuple[Any, Any | None, Any | None]:
+    pixels_per_unit: float = 1.0,
+) -> tuple[Any, Any | None, Any | None, Any | None]:
     np = _numpy()
     tris, b, c, shade, faces, positions, normals, owners, sources = table
     n = len(tris)
     mat_name = entry["material"]
     has_shade = painter["rays"] > 0
 
-    def validate_channel(raw: Any, channel: str, count: int) -> Any:
+    def validate_channel(raw: Any, channel: str, count: int, *, clip_unit: bool = True) -> Any:
         raw_arr = np.asarray(raw)
         if raw_arr.dtype.kind not in ("i", "u", "f"):
             raise ValueError(
@@ -2887,9 +2888,9 @@ def _paint_colors(
                 f"The paint function for {mat_name!r} must return finite 1D values for {channel!r} "
                 f"with shape ({count},). It returned shape {arr.shape}"
             )
-        return np.clip(arr, 0.0, 1.0)
+        return np.clip(arr, 0.0, 1.0) if clip_unit else arr
 
-    def paint(rows: Any) -> tuple[Any, Any, Any | None, Any | None, frozenset[Any] | None]:
+    def paint(rows: Any) -> tuple[Any, Any, dict[str, Any], frozenset[Any] | None]:
         corners = faces[tris[rows]]
         wb, wc = b[rows].astype(np.float64), c[rows].astype(np.float64)
         weights = np.stack([1 - wb - wc, wb, wc], axis=1)
@@ -2900,8 +2901,7 @@ def _paint_colors(
                         shade[rows].astype(np.float64), corners, weights, sources, entry["node_vertices"],
                         has_shade=has_shade)
         result = painter["fn"](s)
-        roughness = None
-        metallic = None
+        extra_channels: dict[str, Any] = {}
         keys: frozenset[Any] | None = None
         if isinstance(result, dict):
             keys = frozenset(result.keys())
@@ -2910,17 +2910,18 @@ def _paint_colors(
                 bad = ", ".join(repr(k) for k in unknown)
                 raise ValueError(
                     f"The paint function for {mat_name!r} returned unknown key(s) {bad}. "
-                    "Valid keys are 'color', 'roughness', 'metallic'"
+                    "Valid keys are 'color', 'roughness', 'metallic', 'height'"
                 )
             if "color" not in result:
                 raise ValueError(
                     f"The paint function for {mat_name!r} returned a dict without required key 'color'"
                 )
             raw_color = result["color"]
-            if "roughness" in result:
-                roughness = validate_channel(result["roughness"], "roughness", len(s))
-            if "metallic" in result:
-                metallic = validate_channel(result["metallic"], "metallic", len(s))
+            for channel, clip_unit in (("roughness", True), ("metallic", True), ("height", False)):
+                if channel in result:
+                    extra_channels[channel] = validate_channel(
+                        result[channel], channel, len(s), clip_unit=clip_unit
+                    )
         else:
             raw_color = result
 
@@ -2946,30 +2947,220 @@ def _paint_colors(
         shaded = color.copy()
         if painter["shadow"] > 0 and has_shade:
             shaded[:, :3] = np.clip(shaded[:, :3] * (1 - painter["shadow"] * s._shade)[:, None], 0.0, 1.0)
-        return color, shaded, roughness, metallic, keys
+        return color, shaded, extra_channels, keys
 
     if n > _PAINT_BLOCK:
         picks = np.linspace(0, n - 1, 4096).astype(np.int64)
         try:
-            probe_color, _, probe_rough, probe_metal, probe_keys = paint(picks)
+            probe_color, _, probe_extra, probe_keys = paint(picks)
             probe_channels = probe_color.shape[1]
             blocks = list(pool.map(paint, [slice(at, at + _PAINT_BLOCK) for at in range(0, n, _PAINT_BLOCK)]))
-            if all(b_keys == probe_keys and b_color.shape[1] == probe_channels for b_color, _, _, _, b_keys in blocks):
-                ok = np.abs(np.concatenate([b_color for b_color, _, _, _, _ in blocks])[picks] - probe_color).max() < 1e-6
-                all_rough = None
-                if ok and probe_rough is not None:
-                    all_rough = np.concatenate([b_rough for _, _, b_rough, _, _ in blocks])
-                    ok = np.abs(all_rough[picks] - probe_rough).max() < 1e-6
-                all_metal = None
-                if ok and probe_metal is not None:
-                    all_metal = np.concatenate([b_metal for _, _, _, b_metal, _ in blocks])
-                    ok = np.abs(all_metal[picks] - probe_metal).max() < 1e-6
+            if all(b_keys == probe_keys and b_color.shape[1] == probe_channels for b_color, _, _, b_keys in blocks):
+                blk_ids = picks // _PAINT_BLOCK
+                blk_offs = picks % _PAINT_BLOCK
+
+                def gather_picks(arrays: list[Any]) -> Any:
+                    out = np.empty((len(picks), *arrays[0].shape[1:]), dtype=arrays[0].dtype)
+                    for bi, arr in enumerate(arrays):
+                        mask = blk_ids == bi
+                        if np.any(mask):
+                            out[mask] = arr[blk_offs[mask]]
+                    return out
+
+                with np.errstate(all="ignore"):
+                    color_diff = float(np.abs(gather_picks([b_color for b_color, _, _, _ in blocks]) - probe_color).max())
+                    ok = np.isfinite(color_diff) and color_diff < 1e-6
+                    height_scale = max(float(pixels_per_unit), 1e-12)
+                    for channel, probe_val in probe_extra.items():
+                        if not ok:
+                            break
+                        sampled = gather_picks([b_extra[channel] for _, _, b_extra, _ in blocks])
+                        diff = float(np.abs(sampled - probe_val).max())
+                        ok = np.isfinite(diff) and (
+                            (diff * height_scale < 1e-6) if channel == "height" else (diff < 1e-6)
+                        )
                 if ok:
-                    return np.concatenate([b_shaded for _, b_shaded, _, _, _ in blocks]), all_rough, all_metal
+                    merged_extra = {
+                        channel: np.concatenate([b_extra[channel] for _, _, b_extra, _ in blocks])
+                        for channel in probe_extra
+                    }
+                    return (
+                        np.concatenate([b_shaded for _, b_shaded, _, _ in blocks]),
+                        merged_extra.get("roughness"),
+                        merged_extra.get("metallic"),
+                        merged_extra.get("height"),
+                    )
         except Exception:
             pass
-    _, shaded, roughness, metallic, _ = paint(slice(0, n))
-    return shaded, roughness, metallic
+    _, shaded, extra, _ = paint(slice(0, n))
+    return shaded, extra.get("roughness"), extra.get("metallic"), extra.get("height")
+
+
+def _bake_paint_normals(
+    size: int,
+    texels: Any,
+    solid_count: int,
+    tris: Any,
+    wb: Any,
+    wc: Any,
+    faces: Any,
+    positions: Any,
+    normals: Any,
+    uvs: Any,
+    height: Any,
+) -> Any:
+    np = _numpy()
+    normal_pixels = np.empty((size, size, 3), dtype=np.uint8)
+    normal_pixels[:, :, 0] = 128
+    normal_pixels[:, :, 1] = 128
+    normal_pixels[:, :, 2] = 255
+    solid_n = min(int(solid_count), len(texels))
+    if solid_n <= 0:
+        return normal_pixels
+
+    solid_mask = np.zeros((size, size), dtype=bool)
+    grid_h = np.zeros((size, size), dtype=np.float64)
+    solid_texels = texels[:solid_n]
+    solid_sx = (solid_texels % size).astype(np.int64)
+    solid_sy = (solid_texels // size).astype(np.int64)
+    solid_mask[solid_sy, solid_sx] = True
+    grid_h[solid_sy, solid_sx] = np.asarray(height[:solid_n], dtype=np.float64)
+
+    chunk = max(int(_PAINT_BLOCK), 1)
+    for start in range(0, solid_n, chunk):
+        end = min(start + chunk, solid_n)
+        sl = slice(start, end)
+        sx = solid_sx[sl]
+        sy = solid_sy[sl]
+        h_c = np.asarray(height[sl], dtype=np.float64)
+
+        sx_l = np.maximum(sx - 1, 0)
+        sx_r = np.minimum(sx + 1, size - 1)
+        has_l = (sx > 0) & solid_mask[sy, sx_l]
+        has_r = (sx + 1 < size) & solid_mask[sy, sx_r]
+        h_l = grid_h[sy, sx_l]
+        h_r = grid_h[sy, sx_r]
+
+        sy_u = np.maximum(sy - 1, 0)
+        sy_d = np.minimum(sy + 1, size - 1)
+        has_u = (sy > 0) & solid_mask[sy_u, sx]
+        has_d = (sy + 1 < size) & solid_mask[sy_d, sx]
+        h_u = grid_h[sy_u, sx]
+        h_d = grid_h[sy_d, sx]
+
+        with np.errstate(all="ignore"):
+            dh_dx = np.where(
+                has_l & has_r,
+                0.5 * (h_r - h_l),
+                np.where(has_r, h_r - h_c, np.where(has_l, h_c - h_l, 0.0)),
+            )
+            dh_dy = np.where(
+                has_u & has_d,
+                0.5 * (h_d - h_u),
+                np.where(has_d, h_d - h_c, np.where(has_u, h_c - h_u, 0.0)),
+            )
+
+            corners = faces[tris[sl]]
+            p0 = positions[corners[:, 0]].astype(np.float64)
+            p1 = positions[corners[:, 1]].astype(np.float64)
+            p2 = positions[corners[:, 2]].astype(np.float64)
+            uv0 = uvs[corners[:, 0]].astype(np.float64)
+            uv1 = uvs[corners[:, 1]].astype(np.float64)
+            uv2 = uvs[corners[:, 2]].astype(np.float64)
+            e1 = p1 - p0
+            e2 = p2 - p0
+            d1 = uv1 - uv0
+            d2 = uv2 - uv0
+
+            wb_s = wb[sl].astype(np.float64)
+            wc_s = wc[sl].astype(np.float64)
+            wa_s = 1.0 - wb_s - wc_s
+            n = (
+                wa_s[:, None] * normals[corners[:, 0]].astype(np.float64)
+                + wb_s[:, None] * normals[corners[:, 1]].astype(np.float64)
+                + wc_s[:, None] * normals[corners[:, 2]].astype(np.float64)
+            )
+            n_len = np.linalg.norm(n, axis=1)
+            n = n / np.maximum(n_len, 1e-12)[:, None]
+
+            e2xn = np.cross(e2, n)
+            nxe1 = np.cross(n, e1)
+            det = np.einsum("ij,ij->i", e1, e2xn)
+            e_scale = np.linalg.norm(e1, axis=1) * np.linalg.norm(e2, axis=1)
+            valid = (n_len >= 1e-12) & np.isfinite(det) & (np.abs(det) > 1e-12 * np.maximum(e_scale, 1e-30))
+            safe_det = np.where(valid, det, 1.0)[:, None]
+            gu = (d1[:, 0:1] * e2xn + d2[:, 0:1] * nxe1) / safe_det
+            gv = (d1[:, 1:2] * e2xn + d2[:, 1:2] * nxe1) / safe_det
+            g_scale = np.maximum(np.linalg.norm(gu, axis=1), np.linalg.norm(gv, axis=1))
+            valid &= np.isfinite(g_scale)
+
+            raw_sx = -g_scale * dh_dx
+            raw_sy = g_scale * dh_dy
+            valid &= np.isfinite(raw_sx) & np.isfinite(raw_sy)
+            sx_n = np.where(valid, raw_sx, 0.0)
+            sy_n = np.where(valid, raw_sy, 0.0)
+            peak = np.maximum(np.maximum(np.abs(sx_n), np.abs(sy_n)), 1.0)
+            ux = sx_n / peak
+            uy = sy_n / peak
+            uz = 1.0 / peak
+            inv_len = 1.0 / np.sqrt(ux * ux + uy * uy + uz * uz)
+            nx = ux * inv_len
+            ny = uy * inv_len
+            nz = uz * inv_len
+
+            r_u8 = np.floor(np.clip(nx * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+            g_u8 = np.floor(np.clip(ny * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+            b_u8 = np.maximum(
+                np.floor(np.clip(nz * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8),
+                np.uint8(128),
+            )
+        normal_pixels[sy, sx, 0] = r_u8
+        normal_pixels[sy, sx, 1] = g_u8
+        normal_pixels[sy, sx, 2] = b_u8
+
+    total_n = len(texels)
+    for start in range(solid_n, total_n, chunk):
+        end = min(start + chunk, total_n)
+        sl = slice(start, end)
+        rest_corners = faces[tris[sl]]
+        wb_r = wb[sl].astype(np.float64)
+        wc_r = wc[sl].astype(np.float64)
+        wa_r = 1.0 - wb_r - wc_r
+        uv_rest = (
+            wa_r[:, None] * uvs[rest_corners[:, 0]].astype(np.float64)
+            + wb_r[:, None] * uvs[rest_corners[:, 1]].astype(np.float64)
+            + wc_r[:, None] * uvs[rest_corners[:, 2]].astype(np.float64)
+        )
+        cx = np.clip(np.floor(uv_rest[:, 0]).astype(np.int64), 0, size - 1)
+        cy = np.clip(np.floor(uv_rest[:, 1]).astype(np.int64), 0, size - 1)
+        matched = np.zeros(len(cx), dtype=bool)
+        src_x = np.zeros(len(cx), dtype=np.int64)
+        src_y = np.zeros(len(cx), dtype=np.int64)
+        for dx, dy in (
+            (0, 0), (1, 0), (-1, 0), (0, 1), (0, -1),
+            (1, 1), (-1, 1), (1, -1), (-1, -1),
+        ):
+            missing = ~matched
+            if not np.any(missing):
+                break
+            nx_i = cx[missing] + dx
+            ny_i = cy[missing] + dy
+            in_bounds = (nx_i >= 0) & (nx_i < size) & (ny_i >= 0) & (ny_i < size)
+            hit = np.zeros(len(nx_i), dtype=bool)
+            if np.any(in_bounds):
+                hit[in_bounds] = solid_mask[ny_i[in_bounds], nx_i[in_bounds]]
+            if np.any(hit):
+                miss_idx = np.flatnonzero(missing)[hit]
+                matched[miss_idx] = True
+                src_x[miss_idx] = nx_i[hit]
+                src_y[miss_idx] = ny_i[hit]
+        if np.any(matched):
+            rest_texels = texels[sl][matched]
+            rx = (rest_texels % size).astype(np.int64)
+            ry = (rest_texels // size).astype(np.int64)
+            normal_pixels[ry, rx] = normal_pixels[src_y[matched], src_x[matched]]
+
+    return normal_pixels
 
 
 def _encode_png(pixels: Any) -> bytes:
@@ -3139,15 +3330,17 @@ class Model(_BuilderMixin):
         """Colour every mesh that uses `material` with a numpy function of position.
 
         The engine unwraps the finished meshes into one picture of `size` by `size` pixels. `fn` receives a
-        `PaintPoints` and returns either sRGB colours in [0, 1] with shape (N, 3), straight sRGBA colours
-        with shape (N, 4) for materials with `alpha_mode="mask"` or `"blend"`, or a dict with required
-        `"color"` ((N, 3) or (N, 4)) and optional linear `"roughness"` and `"metallic"` 1D arrays of shape
-        (N,) in [0, 1]. Large pictures call `fn` from several threads with blocks of points. Creases and
-        contact areas darken RGB by up to `shadow` and leave alpha, roughness, and metallic unchanged.
-        `shadow_reach` is the longest shadow distance in model units. The default is 12 percent of the model
-        diagonal. `rays` sets the ambient-occlusion ray count per texel. When `rays` is `None`, the SDK
-        casts 64 rays if `shadow > 0` and 0 rays if `shadow == 0`. Reading `s.shade` requires a positive
-        ray count, so pass `rays=64` when `shadow=0`. Painting runs when the model is saved, drawn,
+        `PaintPoints` and returns sRGB colours in [0, 1] with shape (N, 3), straight sRGBA colours with
+        shape (N, 4) for materials with `alpha_mode="mask"` or `"blend"`, or a dict with required `"color"`
+        ((N, 3) or (N, 4)) and optional 1D arrays of shape (N,) for linear `"roughness"` and `"metallic"` in
+        [0, 1] and unclamped `"height"` in model units (positive raises the surface). When `"height"` is
+        present, the SDK bakes a linear RGB8 `normal_png` in Bloody's PBR tangent frame. Omitting `"height"`
+        emits no normal map. Large pictures call `fn` from several threads with blocks of points. Creases
+        and contact areas darken RGB by up to `shadow` and leave alpha, roughness, metallic, and height
+        unchanged. `shadow_reach` is the longest shadow distance in model units. The default is 12 percent
+        of the model diagonal. `rays` sets the ambient-occlusion ray count per texel. When `rays` is `None`,
+        the SDK casts 64 rays if `shadow > 0` and 0 rays if `shadow == 0`. Reading `s.shade` requires a
+        positive ray count, so pass `rays=64` when `shadow=0`. Painting runs when the model is saved, drawn,
         exported, or pushed, and again after a mesh or material changes.
         """
         entry = next((m for m in self._materials if m["name"] == material), None)
@@ -3717,9 +3910,12 @@ class Model(_BuilderMixin):
                 texels = take(n, "<u4")
                 table = [take(n, "<u4"), take(n, "<f4"), take(n, "<f4"), take(n, "<f4"), take(t, "<u4", 3),
                          take(v, "<f4", 3), take(v, "<f4", 3), take(v, "<u4"), take(v, "<u4")]
+                uvs = take(v, "<f4", 2)
+                solid_count = int(entry["solid_count"])
+                pixels_per_unit = float(entry["texels_per_m"]) * unit
                 target = next(m for m in self._materials if m["name"] == entry["material"])
-                color, roughness, metallic = _paint_colors(
-                    entry, table, self._painters[entry["material"]], pool, target
+                color, roughness, metallic, height = _paint_colors(
+                    entry, table, self._painters[entry["material"]], pool, target, pixels_per_unit
                 )
                 size = entry["size"]
                 channels = color.shape[1]
@@ -3744,11 +3940,18 @@ class Model(_BuilderMixin):
                     mr_pixels[texels, 1] = np.round(roughness * 255).astype(np.uint8)
                     mr_pixels[texels, 2] = np.round(metallic * 255).astype(np.uint8)
                     mr_png = pool.submit(_encode_png, mr_pixels.reshape(size, size, 3))
-                encoding.append((entry, target, color_png, mr_png))
+                normal_png = None
+                if height is not None:
+                    tris, wb, wc, _, faces, positions, normals, _, _ = table
+                    normal_pixels = _bake_paint_normals(
+                        size, texels, solid_count, tris, wb, wc, faces, positions, normals, uvs, height
+                    )
+                    normal_png = pool.submit(_encode_png, normal_pixels)
+                encoding.append((entry, target, color_png, mr_png, normal_png))
                 self.paint_info[entry["material"]] = {
                     "size": size, "charts": entry["charts"], "coverage": round(n / size ** 2, 3),
-                    "pixels_per_unit": round(entry["texels_per_m"] * unit, 3), "nodes": entry["nodes"]}
-            for entry, target, color_png, mr_png in encoding:
+                    "pixels_per_unit": round(pixels_per_unit, 3), "nodes": entry["nodes"]}
+            for entry, target, color_png, mr_png, normal_png in encoding:
                 painter_cfg = self._painters[entry["material"]]
                 paint_spec: dict[str, Any] = {
                     "size": entry["size"],
@@ -3757,6 +3960,8 @@ class Model(_BuilderMixin):
                 }
                 if mr_png is not None:
                     paint_spec["metallic_roughness_png"] = base64.b64encode(mr_png.result()).decode()
+                if normal_png is not None:
+                    paint_spec["normal_png"] = base64.b64encode(normal_png.result()).decode()
                 if painter_cfg["shadow_exclude"]:
                     paint_spec["shadow_exclude"] = list(painter_cfg["shadow_exclude"])
                 if painter_cfg["shadow_self_only"]:

@@ -1016,6 +1016,398 @@ class FieldAndPaintTests(unittest.TestCase):
         self.assertEqual(sum(n > (1 << 12) for n in mismatch_calls), 1)
         self.assertNotIn("metallic_roughness_png", mm._materials[0]["paint"])
 
+    def _decode_fs_pbr_normal(self, rgb_u8, p0, p1, p2, uv0_px, uv1_px, uv2_px, size, n_vec):
+        n = np.asarray(n_vec, dtype=np.float64)
+        n = n / np.linalg.norm(n)
+        ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        u_tan = np.cross(ref, n)
+        u_tan /= np.linalg.norm(u_tan)
+        v_tan = np.cross(u_tan, n)  # cross(u_tan, v_tan) == -n (WebGPU front-facing screen orientation)
+        dp1 = 1.3 * u_tan + 0.4 * v_tan
+        dp2 = -0.2 * u_tan + 0.9 * v_tan
+        basis = np.stack([u_tan, v_tan], axis=0)
+        e_2d = np.column_stack([basis @ (p1 - p0), basis @ (p2 - p0)])
+        d1_n = (uv1_px - uv0_px) / float(size)
+        d2_n = (uv2_px - uv0_px) / float(size)
+        w1 = np.linalg.solve(e_2d, basis @ dp1)
+        w2 = np.linalg.solve(e_2d, basis @ dp2)
+        duv1 = w1[0] * d1_n + w1[1] * d2_n
+        duv2 = w2[0] * d1_n + w2[1] * d2_n
+        dp2perp = np.cross(dp2, n)
+        dp1perp = np.cross(n, dp1)
+        t_vec = -(dp2perp * duv1[0] + dp1perp * duv2[0])
+        b_vec = dp2perp * duv1[1] + dp1perp * duv2[1]
+        invmax = 1.0 / math.sqrt(max(float(np.dot(t_vec, t_vec)), float(np.dot(b_vec, b_vec))))
+        t_n = t_vec * invmax
+        b_n = b_vec * invmax
+        map_n = (np.asarray(rgb_u8, dtype=np.float64) / 255.0) * 2.0 - 1.0
+        out_n = t_n * map_n[0] + b_n * map_n[1] + n * map_n[2]
+        return out_n / np.linalg.norm(out_n)
+
+    def test_paint_height_normals_match_fs_pbr_frame(self):
+        # Part 1: pure-math _bake_paint_normals on a tilted, rotated, sheared UV chart in "m" and "mm".
+        size = 64
+        n_face = np.array([0.35, 0.80, -0.48], dtype=np.float64)
+        n_face /= np.linalg.norm(n_face)
+        ax = np.cross(np.array([0.0, 0.0, 1.0]), n_face)
+        ax /= np.linalg.norm(ax)
+        ay = np.cross(n_face, ax)
+        quad_m = np.array([
+            np.zeros(3),
+            ax,
+            ax + ay,
+            ay,
+        ], dtype=np.float64)
+        # Rotated + anisotropically scaled + sheared chart in pixel coordinates [0, size].
+        uv_quad = np.array([
+            [20.0, 14.0],
+            [48.0, 25.0],
+            [39.0, 46.0],
+            [11.0, 35.0],
+        ], dtype=np.float64)
+        faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
+        normals = np.repeat(n_face[None, :], 4, axis=0).astype(np.float32)
+        grad_world = np.array([0.32, -0.21, 0.27], dtype=np.float64)
+        grad_tan = grad_world - np.dot(grad_world, n_face) * n_face
+        expected_n = (n_face - grad_tan) / np.linalg.norm(n_face - grad_tan)
+
+        texels_l, tris_l, wb_l, wc_l = [], [], [], []
+        for y in range(size):
+            for x in range(size):
+                p = np.array([x + 0.5, y + 0.5])
+                for ti, (i0, i1, i2) in enumerate(faces):
+                    v0, v1, v2 = uv_quad[i0], uv_quad[i1], uv_quad[i2]
+                    mat = np.column_stack([v1 - v0, v2 - v0])
+                    b, c = np.linalg.solve(mat, p - v0)
+                    if b >= 0.0 and c >= 0.0 and b + c <= 1.0:
+                        texels_l.append(y * size + x)
+                        tris_l.append(ti)
+                        wb_l.append(b)
+                        wc_l.append(c)
+                        break
+        texels = np.array(texels_l, dtype=np.uint32)
+        tris = np.array(tris_l, dtype=np.uint32)
+        wb = np.array(wb_l, dtype=np.float32)
+        wc = np.array(wc_l, dtype=np.float32)
+        solid_count = len(texels)
+        self.assertGreater(solid_count, 300)
+
+        baked_by_unit = {}
+        for label, scale in (("m", 1.0), ("mm", 1000.0)):
+            positions = (quad_m * scale).astype(np.float32)
+            corners = faces[tris]
+            wa = 1.0 - wb.astype(np.float64) - wc.astype(np.float64)
+            pos_px = (
+                wa[:, None] * positions[corners[:, 0]].astype(np.float64)
+                + wb.astype(np.float64)[:, None] * positions[corners[:, 1]].astype(np.float64)
+                + wc.astype(np.float64)[:, None] * positions[corners[:, 2]].astype(np.float64)
+            )
+            height = pos_px @ grad_world
+            baked_by_unit[label] = sdk._bake_paint_normals(
+                size, texels, solid_count, tris, wb, wc, faces, positions, normals, uv_quad.astype(np.float32), height
+            )
+
+        np.testing.assert_array_equal(baked_by_unit["m"], baked_by_unit["mm"])
+        covered = np.zeros((size, size), dtype=bool)
+        covered[texels // size, texels % size] = True
+        checked = 0
+        for row in range(solid_count):
+            x, y = int(texels[row] % size), int(texels[row] // size)
+            if 0 < x < size - 1 and 0 < y < size - 1 and covered[y, x - 1] and covered[y, x + 1] and covered[y - 1, x] and covered[y + 1, x]:
+                i0, i1, i2 = faces[tris[row]]
+                decoded = self._decode_fs_pbr_normal(
+                    baked_by_unit["m"][y, x],
+                    quad_m[i0], quad_m[i1], quad_m[i2],
+                    uv_quad[i0], uv_quad[i1], uv_quad[i2],
+                    size, n_face,
+                )
+                self.assertLess(float(np.linalg.norm(decoded - expected_n)), 0.015)
+                checked += 1
+        self.assertGreater(checked, 200)
+
+        # Degenerate fallbacks: solid_count == 0 and zero-area triangle stay flat (128, 128, 255).
+        flat = np.array([128, 128, 255], dtype=np.uint8)
+        empty_n = sdk._bake_paint_normals(
+            16, texels[:0], 0, tris[:0], wb[:0], wc[:0], faces, quad_m.astype(np.float32), normals, uv_quad.astype(np.float32), np.zeros(0)
+        )
+        self.assertTrue(np.all(empty_n == flat))
+        degen_pos = np.zeros((4, 3), dtype=np.float32)
+        degen_n = sdk._bake_paint_normals(
+            size, texels, solid_count, tris, wb, wc, faces, degen_pos, normals, uv_quad.astype(np.float32), np.arange(solid_count, dtype=np.float64)
+        )
+        self.assertTrue(np.all(degen_n == flat))
+
+        # Part 2: end-to-end paint() on a tilted rotated box in both "mm" and "m" units.
+        e2e_normals = {}
+        e2e_capture = {}
+        for units, dim, pos_y in (("mm", 100.0, 60.0), ("m", 0.1, 0.06)):
+            m = sdk.Model(f"Tilt_{units}", units=units)
+            mat = m.material("mat", "#808080")
+            m.box("Box", (0, pos_y, 0), (dim, dim, dim), mat, rot_deg=(28, 37, -19))
+            m.paint(
+                "mat",
+                lambda s: {"color": np.full((len(s), 3), 0.7), "height": s.pos @ grad_world},
+                size=128,
+                shadow=0,
+            )
+            orig_bake = sdk._bake_paint_normals
+
+            def spy_bake(*args, _u=units, _orig=orig_bake):
+                e2e_capture[_u] = args
+                return _orig(*args)
+
+            with patch.object(sdk, "_bake_paint_normals", side_effect=spy_bake):
+                m._paint(bin_path=BINARY)
+            paint_spec = m._materials[0]["paint"]
+            self.assertIn("normal_png", paint_spec)
+            ct, n_rgb = self.decode_png(base64.b64decode(paint_spec["normal_png"]))
+            self.assertEqual(ct, 2)
+            self.assertEqual(n_rgb.shape, (128, 128, 3))
+            e2e_normals[units] = n_rgb
+
+        # Strict unit invariance between "mm" and "m" (allow at most 1 LSB for float32 atlas scaling).
+        self.assertLessEqual(int(np.abs(e2e_normals["mm"].astype(int) - e2e_normals["m"].astype(int)).max()), 1)
+
+        # Decode interior pass-1 texels from the native atlas through fs_pbr and compare to analytic normal.
+        c_size, c_texels, c_solid, c_tris, c_wb, c_wc, c_faces, c_pos, c_norm, c_uvs, _ = e2e_capture["mm"]
+        grid_row = np.full((c_size, c_size), -1, dtype=np.int32)
+        grid_row[c_texels[:c_solid] // c_size, c_texels[:c_solid] % c_size] = np.arange(c_solid, dtype=np.int32)
+        e2e_checked = 0
+        for row in range(c_solid):
+            x, y = int(c_texels[row] % c_size), int(c_texels[row] // c_size)
+            if not (0 < x < c_size - 1 and 0 < y < c_size - 1):
+                continue
+            nb = [grid_row[y, x - 1], grid_row[y, x + 1], grid_row[y - 1, x], grid_row[y + 1, x]]
+            if any(idx < 0 for idx in nb):
+                continue
+            i0, i1, i2 = c_faces[c_tris[row]]
+            n_tri = c_norm[i0].astype(np.float64)
+            n_tri /= np.linalg.norm(n_tri)
+            if any(float(np.dot(n_tri, c_norm[c_faces[c_tris[idx]][0]])) < 0.999 for idx in nb):
+                continue
+            decoded = self._decode_fs_pbr_normal(
+                e2e_normals["mm"][y, x],
+                c_pos[i0].astype(np.float64), c_pos[i1].astype(np.float64), c_pos[i2].astype(np.float64),
+                c_uvs[i0].astype(np.float64), c_uvs[i1].astype(np.float64), c_uvs[i2].astype(np.float64),
+                c_size, n_tri,
+            )
+            gt = grad_world - np.dot(grad_world, n_tri) * n_tri
+            exp = (n_tri - gt) / np.linalg.norm(n_tri - gt)
+            self.assertLess(float(np.linalg.norm(decoded - exp)), 0.02)
+            e2e_checked += 1
+        self.assertGreater(e2e_checked, 200)
+
+    def test_paint_height_validation_gutter_blocks_and_export(self):
+        # 1. Pass-2 and gutter texels copy their exact pass-1 source normal; unmatched slivers stay flat.
+        size = 16
+        positions = np.array([[0, 0, 0], [6, 0, 0], [6, 6, 0], [0, 6, 0]], dtype=np.float32)
+        normals = np.repeat(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), 4, axis=0)
+        uvs = np.array([[4.0, 4.0], [10.0, 4.0], [10.0, 10.0], [4.0, 10.0]], dtype=np.float32)
+        faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
+        pass1_texels, pass1_tris, pass1_wb, pass1_wc, pass1_h = [], [], [], [], []
+        for y in range(4, 10):
+            for x in range(4, 10):
+                u = (x + 0.5 - 4.0) / 6.0
+                v = (y + 0.5 - 4.0) / 6.0
+                pass1_texels.append(y * size + x)
+                if u >= v:
+                    pass1_tris.append(0)
+                    pass1_wb.append(u - v)
+                    pass1_wc.append(v)
+                else:
+                    pass1_tris.append(1)
+                    pass1_wb.append(u)
+                    pass1_wc.append(v - u)
+                pass1_h.append(0.12 * (x - 4) ** 2 - 0.09 * (y - 4) ** 2 + 0.07 * (x - 4) * (y - 4))
+        solid_count = len(pass1_texels)
+        # Gutter texel (3, 4) clamps onto (4, 4) -> (dx=0, dy=0) hit; gutter texel (10, 4) clamps to x=10.0 -> (-1, 0) hit;
+        # isolated sliver at (0, 0) uses a second UV vertex pair far from pass-1 -> stays flat (128, 128, 255).
+        positions_ext = np.vstack([positions, [[0, 0, 0], [1, 0, 0], [0, 1, 0]]]).astype(np.float32)
+        normals_ext = np.vstack([normals, normals[:3]]).astype(np.float32)
+        uvs_ext = np.vstack([uvs, [[0.1, 0.1], [0.2, 0.1], [0.1, 0.2]]]).astype(np.float32)
+        faces_ext = np.vstack([faces, [[4, 5, 6]]]).astype(np.uint32)
+        rest_texels = [4 * size + 3, 4 * size + 10, 0]
+        rest_tris = [0, 0, 2]
+        rest_wb = [0.0, 1.0, 0.1]
+        rest_wc = [0.0, 0.0, 0.1]
+        texels_all = np.array(pass1_texels + rest_texels, dtype=np.uint32)
+        tris_all = np.array(pass1_tris + rest_tris, dtype=np.uint32)
+        wb_all = np.array(pass1_wb + rest_wb, dtype=np.float32)
+        wc_all = np.array(pass1_wc + rest_wc, dtype=np.float32)
+        h_all = np.array(pass1_h + [99.0, -99.0, 5.0], dtype=np.float64)
+        baked = sdk._bake_paint_normals(
+            size, texels_all, solid_count, tris_all, wb_all, wc_all, faces_ext, positions_ext, normals_ext, uvs_ext, h_all
+        )
+        flat = np.array([128, 128, 255], dtype=np.uint8)
+        self.assertFalse(np.array_equal(baked[4, 4], flat))
+        self.assertFalse(np.array_equal(baked[4, 4], baked[4, 9]))
+        np.testing.assert_array_equal(baked[4, 3], baked[4, 4])
+        np.testing.assert_array_equal(baked[4, 10], baked[4, 9])
+        np.testing.assert_array_equal(baked[0, 0], flat)
+        np.testing.assert_array_equal(baked[15, 15], flat)
+
+        # Overflow resilience under strict NumPy errstate:
+        # (a) huge finite slopes (1.5e308, 1.5e308) normalize to a valid unit vector (never (128, 128, 128));
+        # (b) overflowing height differences (1e308 - (-1e308)) cleanly restore flat (128, 128, 255).
+        h_huge = np.zeros(len(texels_all), dtype=np.float64)
+        for idx, tid in enumerate(pass1_texels):
+            x_i, y_i = tid % size, tid // size
+            if x_i == 6 and y_i == 6:
+                h_huge[idx] = 0.0
+            elif x_i == 7 and y_i == 6:
+                h_huge[idx] = 1.5e308
+            elif x_i == 5 and y_i == 6:
+                h_huge[idx] = -1.5e308
+            elif x_i == 6 and y_i == 7:
+                h_huge[idx] = 1.5e308
+            elif x_i == 6 and y_i == 5:
+                h_huge[idx] = -1.5e308
+        h_over = np.zeros(len(texels_all), dtype=np.float64)
+        for idx, tid in enumerate(pass1_texels):
+            x_i, y_i = tid % size, tid // size
+            if x_i == 7 and y_i == 6:
+                h_over[idx] = 1.0e308
+            elif x_i == 5 and y_i == 6:
+                h_over[idx] = -1.0e308
+        with np.errstate(all="raise"):
+            baked_huge = sdk._bake_paint_normals(
+                size, texels_all, solid_count, tris_all, wb_all, wc_all, faces_ext, positions_ext, normals_ext, uvs_ext, h_huge
+            )
+            baked_over = sdk._bake_paint_normals(
+                size, texels_all, solid_count, tris_all, wb_all, wc_all, faces_ext, positions_ext, normals_ext, uvs_ext, h_over
+            )
+        # (6, 6) has h_r - h_l = inf (1.5e308 - (-1.5e308) overflows) -> restores flat (128, 128, 255).
+        np.testing.assert_array_equal(baked_huge[6, 6], flat)
+        # Test finite dh_dx = 1.5e308, dh_dy = 1.5e308 (one-sided at corner (4, 4)): valid unit normal, never (128, 128, 128).
+        h_corner = np.zeros(len(texels_all), dtype=np.float64)
+        for idx, tid in enumerate(pass1_texels):
+            x_i, y_i = tid % size, tid // size
+            if (x_i, y_i) in ((5, 4), (4, 5)):
+                h_corner[idx] = 1.5e308
+        with np.errstate(all="raise"):
+            baked_corner = sdk._bake_paint_normals(
+                size, texels_all, solid_count, tris_all, wb_all, wc_all, faces_ext, positions_ext, normals_ext, uvs_ext, h_corner
+            )
+        np.testing.assert_array_equal(baked_corner[4, 4], np.array([37, 218, 128], dtype=np.uint8))
+        np.testing.assert_array_equal(baked_over[6, 6], flat)
+
+        # 2. End-to-end unclamped heights, constant flat height, omitted height, _plain_dict, shadow invariance, render, GLB.
+        m = sdk.Model("HeightPaint")
+        coat = m.material("coat", "#808080", metallic=0.1, roughness=0.5)
+        stone = m.material("stone")
+        m.box("Box", (0, 50, 0), (100, 100, 100), coat)
+        m.box("Roof", (0, 115, 0), (160, 20, 160), stone)
+
+        m.paint("coat", lambda s: {"color": np.full((len(s), 3), 0.7), "height": -25.0 + 0.3 * s.pos[:, 0]}, size=128, shadow=0.8)
+        m._paint(bin_path=BINARY)
+        spec_shaded = m._materials[0]["paint"]
+        self.assertIn("normal_png", spec_shaded)
+        self.assertNotIn("normal_png", m._plain_dict()["materials"][0]["paint"])
+        n_ct, n_rgb = self.decode_png(base64.b64decode(spec_shaded["normal_png"]))
+        self.assertEqual(n_ct, 2)
+        self.assertEqual(n_rgb.shape, (128, 128, 3))
+        self.assertTrue(np.any(n_rgb != flat))
+
+        # Offset-invariant and shadow-invariant (heights outside [0, 1] are not clipped).
+        m.paint("coat", lambda s: {"color": np.full((len(s), 3), 0.7), "height": 0.3 * s.pos[:, 0]}, size=128, shadow=0.0)
+        m._paint(bin_path=BINARY)
+        self.assertEqual(m._materials[0]["paint"]["normal_png"], spec_shaded["normal_png"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            png_path = Path(tmp) / "height_paint.png"
+            m.render(png_path, size=64, bin_path=BINARY)
+            self.assertTrue(png_path.exists() and png_path.stat().st_size > 100)
+            glb_path = Path(tmp) / "height_paint.glb"
+            res = m.export(glb_path, bin_path=BINARY)
+            self.assertTrue(res["verified"] and res["round_trip_ok"])
+            glb = glb_path.read_bytes()
+            self.assertEqual(glb[:4], b"glTF")
+            json_len = int.from_bytes(glb[12:16], "little")
+            gltf = json.loads(glb[20:20 + json_len].decode("utf-8"))
+            bin_off = 20 + json_len
+            bin_len = int.from_bytes(glb[bin_off:bin_off + 4], "little")
+            bin_buf = glb[bin_off + 8:bin_off + 8 + bin_len]
+            gltf_mat = next(mat for mat in gltf["materials"] if mat["name"] == "coat")
+            self.assertIn("normalTexture", gltf_mat)
+            nt_idx = gltf_mat["normalTexture"]["index"]
+            bv = gltf["bufferViews"][gltf["images"][gltf["textures"][nt_idx]["source"]]["bufferView"]]
+            img_bytes = bin_buf[bv.get("byteOffset", 0):bv.get("byteOffset", 0) + bv["byteLength"]]
+            glb_ct, glb_n_rgb = self.decode_png(img_bytes)
+            self.assertEqual(glb_ct, 2)
+            np.testing.assert_array_equal(glb_n_rgb, n_rgb)
+
+        # Constant height produces flat (128, 128, 255) everywhere.
+        m.paint("coat", lambda s: {"color": np.full((len(s), 3), 0.5), "height": np.full(len(s), -42.5)}, size=64, shadow=0)
+        m._paint(bin_path=BINARY)
+        _, flat_rgb = self.decode_png(base64.b64decode(m._materials[0]["paint"]["normal_png"]))
+        self.assertTrue(np.all(flat_rgb == flat))
+
+        # Omitted height produces no normal_png.
+        for fn in (
+            lambda s: np.full((len(s), 3), 0.5),
+            lambda s: {"color": np.full((len(s), 3), 0.5), "roughness": np.full(len(s), 0.4)},
+        ):
+            m.paint("coat", fn, size=64, shadow=0)
+            m._paint(bin_path=BINARY)
+            self.assertNotIn("normal_png", m._materials[0]["paint"])
+
+        # 3. Validation errors for height and unknown key "normal".
+        bad_cases = [
+            ("unknown normal", lambda s: {"color": np.ones((len(s), 3)), "normal": np.ones((len(s), 3))},
+             r"'color'.*'roughness'.*'metallic'.*'height'"),
+            ("height 2D", lambda s: {"color": np.ones((len(s), 3)), "height": np.ones((len(s), 1))}, "height"),
+            ("height scalar", lambda s: {"color": np.ones((len(s), 3)), "height": 0.5}, "height"),
+            ("height nan", lambda s: {"color": np.ones((len(s), 3)), "height": np.full(len(s), np.nan)}, "height"),
+            ("height inf", lambda s: {"color": np.ones((len(s), 3)), "height": np.full(len(s), np.inf)}, "height"),
+            ("height -inf", lambda s: {"color": np.ones((len(s), 3)), "height": np.full(len(s), -np.inf)}, "height"),
+            ("height complex", lambda s: {"color": np.ones((len(s), 3)), "height": np.full(len(s), 0.2 + 1j)}, "real numeric"),
+            ("height strings", lambda s: {"color": np.ones((len(s), 3)), "height": np.full(len(s), "1.0")}, "real numeric"),
+        ]
+        for label, fn, pattern in bad_cases:
+            with self.subTest(label):
+                m.paint("coat", fn, size=64, shadow=0)
+                with self.assertRaisesRegex(ValueError, pattern):
+                    m._paint(bin_path=BINARY)
+
+        # 4. Block-parallel probe consistency with height (pointwise stays parallel; global falls back in "m" units).
+        def pointwise_height(s):
+            return {"color": np.full((len(s), 3), 0.5), "height": 0.002 * np.sin(s.pos[:, 0] * 60.0)}
+
+        def global_height(s):
+            y = s.pos[:, 1]
+            span = max(float(y.max() - y.min()), 1e-9)
+            return {"color": np.full((len(s), 3), 0.5), "height": 0.005 * (y - y.min()) / span}
+
+        for fn, whole_calls in ((pointwise_height, 0), (global_height, 1)):
+            n_pics = []
+            for block in (1 << 12, 1 << 30):
+                calls = []
+                mb = sdk.Model("HeightBlocks", units="m")
+                mb.sphere("Ball", (0, 0.06, 0), 0.06, mb.material("coat"))
+                mb.paint("coat", lambda s, f=fn: calls.append(len(s)) or f(s), size=256, shadow=0)
+                with patch.object(sdk, "_PAINT_BLOCK", block):
+                    mb._paint(bin_path=BINARY)
+                n_pics.append(mb._materials[0]["paint"]["normal_png"])
+                if block == 1 << 12:
+                    self.assertEqual(sum(n > block for n in calls), whole_calls)
+            self.assertEqual(*n_pics)
+
+        # Huge finite constant height (1.5e308) must not overflow the block probe or retry the full atlas.
+        huge_calls = []
+        mh = sdk.Model("HugeConstHeight", units="mm")
+        mh.box("Cube", (0, 0, 0), (100, 100, 100), mh.material("coat"))
+        mh.paint(
+            "coat",
+            lambda s: huge_calls.append(len(s)) or {"color": np.full((len(s), 3), 0.5), "height": np.full(len(s), 1.5e308)},
+            size=512,
+            shadow=0,
+        )
+        with np.errstate(all="raise"):
+            mh._paint(bin_path=BINARY)
+        self.assertEqual(sum(n > sdk._PAINT_BLOCK for n in huge_calls), 0)
+        _, huge_rgb = self.decode_png(base64.b64decode(mh._materials[0]["paint"]["normal_png"]))
+        self.assertTrue(np.all(huge_rgb == flat))
+
     def test_paint_rays_default_override_and_zero_ray_shade_guard(self):
         m = sdk.Model("ShadeGuard")
         coat = m.material("coat", "#808080")
