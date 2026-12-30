@@ -623,6 +623,7 @@ check("the host integrates end-to-end with BloodyWebAudio drainEvents, ended voi
   win.AudioContext = class {
     constructor() { this.state = "suspended"; this.currentTime = 0; this.destination = {}; }
     async resume() { this.state = "running"; }
+    async suspend() { this.state = "suspended"; }
     createGain() { return node(); }
     createDynamicsCompressor() { return node({ threshold: param(), knee: param(), ratio: param(), attack: param(), release: param() }); }
     createBiquadFilter() { return node({ type: "allpass", frequency: param() }); }
@@ -1553,6 +1554,7 @@ check("P1.2: BloodyWebHost syncs BloodyWebAudio clockSec to real wasm_smoke.wasm
       fakeCtx = this;
     }
     async resume() { this.state = "running"; }
+    async suspend() { this.state = "suspended"; }
     createGain() { return node(); }
     createStereoPanner() { return node({ pan: param() }); }
     createOscillator() { return node({ type: "sine", frequency: param(), start() {}, stop() {} }); }
@@ -1689,6 +1691,123 @@ check("P1.6: real compiled wasm_smoke.wasm indexed multi-slot storage marks dirt
     assert.deepEqual(host.readStorageSlot("world"), pattern(48, 9));
   } finally {
     host.destroy();
+  }
+});
+
+check("WebGPU uncapturederror and device.lost report phase 'gpu', pause on loss, and ignore callbacks after destroy()", async () => {
+  function createMockGpuEnv({ includeRemoveListener = true } = {}) {
+    const target = new FakeTarget();
+    let resolveLost;
+    const lost = new Promise((resolve) => { resolveLost = resolve; });
+    const device = {
+      queue: {
+        writeBuffer() {},
+        writeTexture() {},
+        submit() {},
+      },
+      createCommandEncoder: () => ({ finish: () => ({}) }),
+      addEventListener: target.addEventListener.bind(target),
+      lost,
+    };
+    if (includeRemoveListener) {
+      device.removeEventListener = target.removeEventListener.bind(target);
+    }
+    const canvas = new FakeElement("canvas");
+    canvas.getContext = (kind) => (
+      kind === "webgpu"
+        ? { configure() {}, getCurrentTexture: () => ({ createView: () => ({}) }) }
+        : null
+    );
+    return { target, device, canvas, resolveLost };
+  }
+
+  const prevNav = globalThis.navigator;
+  try {
+    // 1. Live host: uncapturederror reports phase "gpu" without pausing; device.lost pauses loop and reports phase "gpu".
+    const env1 = createMockGpuEnv();
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice: async () => env1.device }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const errors1 = [];
+    const pauses1 = [];
+    let steps1 = 0;
+    const host1 = await startHost(hostWasm([], { step_frame() { steps1++; } }), {
+      canvas: env1.canvas,
+      gpu: true,
+      onError: (err, phase) => errors1.push([phase, err]),
+      onPause: (reason) => pauses1.push(reason),
+    });
+
+    const gpuValidationErr = { name: "GPUValidationError", message: "Invalid bind group layout" };
+    env1.target.fire("uncapturederror", { error: gpuValidationErr });
+    assert.equal(errors1.length, 1);
+    assert.equal(errors1[0][0], "gpu");
+    assert.equal(errors1[0][1], gpuValidationErr);
+    assert.equal(host1.running, true, "uncapturederror must not stop the frame loop");
+    tick();
+    assert.equal(steps1, 1);
+
+    // Fallback when event.error is absent still yields a descriptive Error.
+    env1.target.fire("uncapturederror", {});
+    assert.equal(errors1.length, 2);
+    assert.equal(errors1[1][0], "gpu");
+    assert.ok(errors1[1][1] instanceof Error);
+    assert.match(errors1[1][1].message, /uncaptured error/i);
+
+    // device.lost pauses the frame loop and reports an Error with reason/message under phase "gpu".
+    env1.resolveLost({ reason: "destroyed", message: "GPU process crashed" });
+    await settle();
+    assert.equal(host1.running, false, "device.lost must pause the frame loop");
+    assert.deepEqual(pauses1, ["gpu-lost"]);
+    assert.equal(errors1.length, 3);
+    assert.equal(errors1[2][0], "gpu");
+    assert.ok(errors1[2][1] instanceof Error);
+    assert.match(errors1[2][1].message, /destroyed/);
+    assert.match(errors1[2][1].message, /GPU process crashed/);
+
+    // Subsequent frames and visibility transitions must not resume or execute step_frame.
+    tick();
+    setHidden(true);
+    setHidden(false);
+    tick();
+    assert.equal(host1.running, false);
+    assert.equal(steps1, 1);
+    host1.destroy();
+    assert.equal(env1.target.listenerCount, 0, "destroy() must detach uncapturederror listener");
+
+    // 2. Destroyed host ignores both uncapturederror (even without removeEventListener) and late device.lost.
+    const env2 = createMockGpuEnv({ includeRemoveListener: false });
+    Object.defineProperty(globalThis, "navigator", {
+      value: {
+        gpu: {
+          requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice: async () => env2.device }),
+          getPreferredCanvasFormat: () => "bgra8unorm",
+        },
+      },
+      configurable: true,
+    });
+    const errors2 = [];
+    const pauses2 = [];
+    const host2 = await startHost(hostWasm([]), {
+      canvas: env2.canvas,
+      gpu: true,
+      onError: (err, phase) => errors2.push([phase, err]),
+      onPause: (reason) => pauses2.push(reason),
+    });
+    host2.destroy();
+    env2.target.fire("uncapturederror", { error: new Error("late gpu error") });
+    env2.resolveLost({ reason: "unknown", message: "late device loss" });
+    await settle();
+    assert.deepEqual(errors2, [], "callbacks after destroy() must be ignored");
+    assert.deepEqual(pauses2, [], "device.lost after destroy() must not invoke onPause");
+  } finally {
+    Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
   }
 });
 

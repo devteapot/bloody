@@ -7,6 +7,7 @@
 //   - canvas dimensions > 0
 //   - frame counter advancement
 //   - real WebGPU draw and submission progress (draws > 0 || submits > 0 || cmdBytes > 0)
+//   - non-blank PNG capture from `canvas.toBlob` inside `BloodyWebHost.onFrame`
 // Exits 0 with a clear SKIP message when Playwright is not installed unless `--require` is passed.
 
 import { spawnSync } from "node:child_process";
@@ -181,10 +182,100 @@ function defaultSmokeHtml() {
       submits: 0,
       renderPasses: 0,
       cmdBytes: 0,
+      capture: {
+        done: false,
+        isPng: false,
+        blobBytes: 0,
+        width: 0,
+        height: 0,
+        nonZeroAlphaPixels: 0,
+        nonBlankPixels: 0,
+        distinctColors: 0,
+        error: null,
+      },
       errors: [],
     };
     window.__bloodySmoke = state;
     const canvas = document.getElementById("gpu");
+    let capturePending = true;
+    let captureInFlight = false;
+
+    function captureCurrentFrame(targetCanvas) {
+      capturePending = false;
+      captureInFlight = true;
+      targetCanvas.toBlob(async (blob) => {
+        try {
+          if (!blob || blob.size === 0) {
+            throw new Error("canvas.toBlob produced an empty PNG blob");
+          }
+          const header = new Uint8Array(await blob.slice(0, 8).arrayBuffer());
+          const pngSig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+          const isPng = header.length === 8 && pngSig.every((byte, idx) => header[idx] === byte);
+          if (!isPng) {
+            throw new Error("canvas.toBlob did not return a valid PNG header");
+          }
+          const bitmap = await createImageBitmap(blob);
+          try {
+            const readback = document.createElement("canvas");
+            readback.width = bitmap.width;
+            readback.height = bitmap.height;
+            const ctx2d = readback.getContext("2d", { willReadFrequently: true });
+            if (!ctx2d) {
+              throw new Error("2D canvas context unavailable for PNG decode");
+            }
+            ctx2d.drawImage(bitmap, 0, 0);
+            const { data } = ctx2d.getImageData(0, 0, bitmap.width, bitmap.height);
+            let nonZeroAlphaPixels = 0;
+            let nonBlankPixels = 0;
+            const colors = new Set();
+            for (let i = 0; i < data.length; i += 4) {
+              const r = data[i];
+              const g = data[i + 1];
+              const b = data[i + 2];
+              const a = data[i + 3];
+              if (a > 0) {
+                nonZeroAlphaPixels += 1;
+                if (r !== 0 || g !== 0 || b !== 0) {
+                  nonBlankPixels += 1;
+                }
+              }
+              if (colors.size < 16) {
+                colors.add((((r << 24) | (g << 16) | (b << 8) | a) >>> 0));
+              }
+            }
+            state.capture = {
+              done: true,
+              isPng,
+              blobBytes: blob.size,
+              width: bitmap.width,
+              height: bitmap.height,
+              nonZeroAlphaPixels,
+              nonBlankPixels,
+              distinctColors: colors.size,
+              error: null,
+            };
+          } finally {
+            if (typeof bitmap.close === "function") bitmap.close();
+          }
+        } catch (err) {
+          const msg = err?.message || String(err);
+          state.capture = {
+            done: true,
+            isPng: false,
+            blobBytes: blob ? blob.size : 0,
+            width: 0,
+            height: 0,
+            nonZeroAlphaPixels: 0,
+            nonBlankPixels: 0,
+            distinctColors: 0,
+            error: msg,
+          };
+          state.errors.push("capture: " + msg);
+        } finally {
+          captureInFlight = false;
+        }
+      }, "image/png");
+    }
 
     try {
       const host = await createBloodyWebHost({
@@ -204,6 +295,16 @@ function defaultSmokeHtml() {
           }
           if (activeHost.exports && typeof activeHost.exports.cmd_len === "function") {
             state.cmdBytes += activeHost.exports.cmd_len() >>> 0;
+          }
+          if (
+            capturePending &&
+            !captureInFlight &&
+            activeHost.canvas.width > 0 &&
+            activeHost.canvas.height > 0 &&
+            state.submits > 0 &&
+            (state.draws > 0 || state.renderPasses > 0)
+          ) {
+            captureCurrentFrame(activeHost.canvas);
           }
         },
         onError(err, phase) {
@@ -332,6 +433,19 @@ function hasRealWebGpuWork(report) {
   );
 }
 
+function hasNonBlankCapture(capture) {
+  if (!capture || !capture.done || capture.error || !capture.isPng) {
+    return false;
+  }
+  return (
+    Number(capture.blobBytes || 0) > 0 &&
+    Number(capture.width || 0) > 0 &&
+    Number(capture.height || 0) > 0 &&
+    Number(capture.nonZeroAlphaPixels || 0) > 0 &&
+    Number(capture.nonBlankPixels || 0) > 0
+  );
+}
+
 async function runSelfTest() {
   const srv = await startStaticServer({ wasmPath: null, pagePath: null });
   try {
@@ -342,6 +456,14 @@ async function runSelfTest() {
     const indexBody = await rIndex.text();
     if (!indexBody.includes("state.draws") || !indexBody.includes("state.submits") || !indexBody.includes("state.cmdBytes")) {
       throw new Error("Default smoke page is missing GPU draw/submission instrumentation");
+    }
+    if (
+      !indexBody.includes("toBlob") ||
+      !indexBody.includes("createImageBitmap") ||
+      !indexBody.includes("getImageData") ||
+      !indexBody.includes("state.capture")
+    ) {
+      throw new Error("Default smoke page is missing onFrame canvas.toBlob capture verification");
     }
     const rFavicon = await fetch(`${srv.baseUrl}/favicon.ico`);
     if (rFavicon.status !== 204) {
@@ -357,7 +479,54 @@ async function runSelfTest() {
     if (!hasRealWebGpuWork({ draws: 4, submits: 1, renderPasses: 1, cmdBytes: 1024 })) {
       throw new Error("hasRealWebGpuWork must accept reports with submits, draws, and cmdBytes");
     }
-    console.log("verify_browser_webgpu: self-test OK (static server, /favicon.ico 204, GPU execution gate, MIME headers)");
+    if (
+      hasNonBlankCapture({
+        done: true,
+        isPng: true,
+        blobBytes: 256,
+        width: 640,
+        height: 360,
+        nonZeroAlphaPixels: 0,
+        nonBlankPixels: 0,
+        distinctColors: 1,
+        error: null,
+      })
+    ) {
+      throw new Error("hasNonBlankCapture must reject all-transparent captures");
+    }
+    if (
+      hasNonBlankCapture({
+        done: true,
+        isPng: true,
+        blobBytes: 256,
+        width: 640,
+        height: 360,
+        nonZeroAlphaPixels: 230400,
+        nonBlankPixels: 0,
+        distinctColors: 1,
+        error: null,
+      })
+    ) {
+      throw new Error("hasNonBlankCapture must reject uniform opaque-black captures");
+    }
+    if (
+      !hasNonBlankCapture({
+        done: true,
+        isPng: true,
+        blobBytes: 4096,
+        width: 640,
+        height: 360,
+        nonZeroAlphaPixels: 230400,
+        nonBlankPixels: 8192,
+        distinctColors: 4,
+        error: null,
+      })
+    ) {
+      throw new Error("hasNonBlankCapture must accept valid non-blank PNG captures");
+    }
+    console.log(
+      "verify_browser_webgpu: self-test OK (static server, /favicon.ico 204, GPU execution gate, onFrame capture gate, MIME headers)",
+    );
   } finally {
     await srv.close();
   }
@@ -428,13 +597,15 @@ async function main() {
     await page.goto(`${srv.baseUrl}/index.html`, { waitUntil: "domcontentloaded", timeout: timeoutMs });
 
     await page.waitForFunction(
-      (targetFrames) => {
+      ({ targetFrames, requireCapture }) => {
         const s = window.__bloodySmoke || window.__bloodyStarter;
         if (!s) return false;
         if (s.errors && s.errors.length > 0) return true;
-        return Boolean(s.ready) && s.frames >= targetFrames;
+        if (!Boolean(s.ready) || s.frames < targetFrames) return false;
+        if (requireCapture) return Boolean(s.capture && s.capture.done);
+        return true;
       },
-      minFrames,
+      { targetFrames: minFrames, requireCapture: !pagePath },
       { timeout: timeoutMs },
     );
 
@@ -448,6 +619,7 @@ async function main() {
         submits: Number(s.submits || 0),
         renderPasses: Number(s.renderPasses || 0),
         cmdBytes: Number(s.cmdBytes || 0),
+        capture: s.capture || null,
         errors: Array.isArray(s.errors) ? s.errors : [],
         canvasWidth: canvas ? canvas.width : 0,
         canvasHeight: canvas ? canvas.height : 0,
@@ -474,6 +646,11 @@ async function main() {
         `Expected real WebGPU execution (submits > 0, draws or renderPasses > 0, cmdBytes > 0), got draws=${report.draws}, submits=${report.submits}, renderPasses=${report.renderPasses}, cmdBytes=${report.cmdBytes}`,
       );
     }
+    if (!pagePath && !hasNonBlankCapture(report.capture)) {
+      throw new Error(
+        `Expected non-blank PNG capture from onFrame canvas.toBlob, got ${JSON.stringify(report.capture)}`,
+      );
+    }
 
     console.log(
       JSON.stringify(
@@ -487,6 +664,15 @@ async function main() {
           submits: report.submits,
           renderPasses: report.renderPasses,
           cmdBytes: report.cmdBytes,
+          capture: report.capture
+            ? {
+                blobBytes: report.capture.blobBytes,
+                size: `${report.capture.width}x${report.capture.height}`,
+                nonZeroAlphaPixels: report.capture.nonZeroAlphaPixels,
+                nonBlankPixels: report.capture.nonBlankPixels,
+                distinctColors: report.capture.distinctColors,
+              }
+            : null,
           pageErrors: 0,
           consoleErrors: 0,
         },

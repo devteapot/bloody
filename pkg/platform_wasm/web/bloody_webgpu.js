@@ -262,6 +262,71 @@ export async function requestBloodyWebGpuDevice(adapter) {
     : adapter.requestDevice();
 }
 
+function normalizeWebGpuUncapturedError(event) {
+  const gpuErr = event && event.error !== undefined ? event.error : null;
+  if (gpuErr instanceof Error) return gpuErr;
+  if (gpuErr && typeof gpuErr === "object" && typeof gpuErr.message === "string") {
+    return gpuErr;
+  }
+  if (typeof gpuErr === "string" && gpuErr.length > 0) {
+    return new Error(`Bloody WebGPU: uncaptured error: ${gpuErr}`);
+  }
+  return new Error("Bloody WebGPU: uncaptured error");
+}
+
+function formatWebGpuDeviceLostError(info) {
+  const reason = info && typeof info.reason === "string" && info.reason ? info.reason : "unknown";
+  const message = info && typeof info.message === "string" ? info.message.trim() : "";
+  const detail = message ? `${reason}: ${message}` : reason;
+  const err = new Error(`Bloody WebGPU: device lost (${detail})`);
+  err.reason = reason;
+  return err;
+}
+
+/**
+ * Attaches `uncapturederror` and `device.lost` handlers to a WebGPU device.
+ * Tolerates minimal mock devices that omit `addEventListener`, `removeEventListener`, or `lost`.
+ * Returns a cleanup function that detaches listeners and ignores late callbacks.
+ */
+export function attachWebGpuDeviceErrorHandlers(
+  device,
+  { onUncapturedError = null, onDeviceLost = null } = {},
+) {
+  let active = true;
+  const cleanups = [];
+
+  if (device && typeof device.addEventListener === "function" && typeof onUncapturedError === "function") {
+    const handleUncaptured = (event) => {
+      if (!active) return;
+      onUncapturedError(normalizeWebGpuUncapturedError(event), event);
+    };
+    device.addEventListener("uncapturederror", handleUncaptured);
+    if (typeof device.removeEventListener === "function") {
+      cleanups.push(() => device.removeEventListener("uncapturederror", handleUncaptured));
+    }
+  }
+
+  if (device && device.lost && typeof device.lost.then === "function" && typeof onDeviceLost === "function") {
+    device.lost.then(
+      (info) => {
+        if (!active) return;
+        onDeviceLost(formatWebGpuDeviceLostError(info), info);
+      },
+      (err) => {
+        if (!active) return;
+        const wrapped = err instanceof Error ? err : new Error(`Bloody WebGPU: device lost (${String(err)})`);
+        onDeviceLost(wrapped, null);
+      },
+    );
+  }
+
+  return () => {
+    if (!active) return;
+    active = false;
+    for (const fn of cleanups.splice(0)) fn();
+  };
+}
+
 function vertexFormatFromCode(code) {
   switch (code) {
     case 0: return "float32x2";
@@ -768,12 +833,15 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
             }
             if (typeof device.queue.onSubmittedWorkDone === "function") {
               const submittedFenceId = fenceId;
-              Promise.resolve(device.queue.onSubmittedWorkDone()).then(() => {
-                if (submittedFenceId > stats.lastCompletedFenceId) {
-                  stats.lastCompletedFenceId = submittedFenceId;
-                  if (onFenceCompleted) onFenceCompleted(submittedFenceId);
-                }
-              });
+              Promise.resolve(device.queue.onSubmittedWorkDone()).then(
+                () => {
+                  if (submittedFenceId > stats.lastCompletedFenceId) {
+                    stats.lastCompletedFenceId = submittedFenceId;
+                    if (onFenceCompleted) onFenceCompleted(submittedFenceId);
+                  }
+                },
+                () => {},
+              );
             }
           }
           break;

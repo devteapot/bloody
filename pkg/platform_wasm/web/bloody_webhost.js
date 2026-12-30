@@ -4,7 +4,11 @@ import {
   createFrameLoop,
   setCursorStyle,
 } from "./bloody_webinput.js";
-import { createBloodyWebGpuExecutor, requestBloodyWebGpuDevice } from "./bloody_webgpu.js";
+import {
+  attachWebGpuDeviceErrorHandlers,
+  createBloodyWebGpuExecutor,
+  requestBloodyWebGpuDevice,
+} from "./bloody_webgpu.js";
 
 // Browsers accept different events as a user gesture. Touch, for example, counts at touchend.
 const GESTURE_EVENTS = ["pointerdown", "pointerup", "touchend", "keydown"];
@@ -628,8 +632,9 @@ function normalizeSlotConfigs(options) {
  *   to write as-is.
  * - `pauseOnBlur`: also pause while the window has no focus. A hidden page always pauses.
  * - `onPause(reason)`, `onResume(reason)`: run when the frame loop stops and starts again.
- * - `onError(error, phase)`: receives "storage-load", "storage-flush", "audio", and "frame" errors.
- *   Defaults to `console.error`. A "frame" error pauses the loop with the reason "error".
+ * - `onError(error, phase)`: receives "storage-load", "storage-flush", "audio", "gpu", and "frame" errors.
+ *   Defaults to `console.error`. A "frame" error pauses the loop with the reason "error", and a
+ *   WebGPU device loss pauses the loop with the reason "gpu-lost".
  *
  * Required Wasm exports: all entries in `REQUIRED_WASM_EXPORTS`.
  * Optional Wasm exports: `init`, `step_frame`, `cmd_ptr`, `cmd_len`, `bloody_wasm_cursor_get`,
@@ -833,10 +838,12 @@ export class BloodyWebHost {
       throw new Error("BloodyWebHost: WebGPU is not supported in this browser");
     }
     const adapter = await nav.gpu.requestAdapter();
+    this._checkAlive();
     if (!adapter) {
       throw new Error("BloodyWebHost: no WebGPU adapter available");
     }
     const device = await requestBloodyWebGpuDevice(adapter);
+    this._checkAlive();
     const ctx = this.canvas.getContext("webgpu");
     if (!ctx) {
       throw new Error('BloodyWebHost: canvas.getContext("webgpu") returned null');
@@ -846,6 +853,17 @@ export class BloodyWebHost {
     this.device = device;
     this.gpuContext = ctx;
     this.gpuFormat = format;
+    this._cleanups.push(attachWebGpuDeviceErrorHandlers(device, {
+      onUncapturedError: (err) => {
+        if (this.destroyed) return;
+        this._report(err, "gpu");
+      },
+      onDeviceLost: (err) => {
+        if (this.destroyed) return;
+        this.pause("gpu-lost");
+        this._report(err, "gpu");
+      },
+    }));
     this.gpu = createBloodyWebGpuExecutor(device, ctx, format, {
       onFenceCompleted: (fenceId) => {
         if (this.destroyed || !this.exports) return;
@@ -867,7 +885,7 @@ export class BloodyWebHost {
 
   _drainGpu() {
     const { exports, gpu } = this;
-    if (!gpu || typeof exports.cmd_ptr !== "function" || typeof exports.cmd_len !== "function") return;
+    if (!gpu || this._pauseReasons.has("gpu-lost") || typeof exports.cmd_ptr !== "function" || typeof exports.cmd_len !== "function") return;
     const ptr = exports.cmd_ptr() >>> 0;
     const len = exports.cmd_len() >>> 0;
     if (len > 0) gpu.execute(exports.memory, ptr, len);
