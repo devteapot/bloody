@@ -84,44 +84,73 @@ priv fn send_line_token(cli: agent_native.RpcClient, id: u64, method: str, param
 	std.sys.Net.send(cli.fd, "${std.json.encode(agent.RpcRequest { id: id, method: method.clone(), params_json: js(params), auth_token: token.clone() })}\n")?
 }
 
-/// Polls the host and reads one response off `cli` through `take_response`. `cli` must be non-blocking.
-priv fn pump_line(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: agent_native.RpcClient) -> agent.RpcResponse needs { std.sys.Net, std.test.Asserts } {
+priv const EVENTS_WAIT_DEADLINE_MS: u64 = 5000u64
+
+priv fn events_poll_yield(mut idle: u32) needs { std.sys.Clock } {
+	idle += 1u32
+	if idle >= 8u32 {
+		std.time.sleep(std.time.millis(1i64))
+	}
+}
+
+/// Polls the server for `window_ms` and asserts that `cli` receives no response and stays healthy.
+priv fn assert_no_response_for(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: agent_native.RpcClient, window_ms: u64) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } {
 	let tick: u64 = 0u64
-	for _ in 0u32..200000u32 {
+	let quiet = std.time.Timer.start()
+	let idle: u32 = 0u32
+	while quiet.elapsed_ms() < window_ms {
+		let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
+		assert(cli.take_response().is_none() && !cli.broken)
+		events_poll_yield(mut idle)
+	}
+}
+
+/// Polls the host and reads one response off `cli` through `take_response`. `cli` must be non-blocking.
+priv fn pump_line(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: agent_native.RpcClient) -> agent.RpcResponse needs { std.sys.Net, std.sys.Clock, std.test.Asserts } {
+	let tick: u64 = 0u64
+	let timer = std.time.Timer.start()
+	let idle: u32 = 0u32
+	while timer.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 		let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
 		let got = cli.take_response()
 		match move got {
 			Option.Some(resp) => return resp,
 			Option.None => assert(!cli.broken),
 		}
+		events_poll_yield(mut idle)
 	}
 	assert(false)
 	agent.RpcResponse { id: 0u64, ok: false }
 }
 
 /// Polls the host until `waiting_peer_count` reaches `want`.
-priv fn pump_waiting(mut srv: agent_native.RpcServer, mut w: EventWorld, want: u64) needs { std.sys.Net, std.test.Asserts } {
+priv fn pump_waiting(mut srv: agent_native.RpcServer, mut w: EventWorld, want: u64) needs { std.sys.Net, std.sys.Clock, std.test.Asserts } {
 	let tick: u64 = 0u64
-	for _ in 0u32..4096u32 {
+	let timer = std.time.Timer.start()
+	let idle: u32 = 0u32
+	while timer.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 		let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
 		if srv.waiting_peer_count() == want {
 			return
 		}
+		events_poll_yield(mut idle)
 	}
 	assert(false)
 }
 
-priv fn host_ask(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: agent_native.RpcClient, method: str, params: str) -> agent.RpcResponse needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn host_ask(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: agent_native.RpcClient, method: str, params: str) -> agent.RpcResponse needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
 	send_line(cli, 5u64, method, params)?
 	host_line(mut srv, mut w, mut cli)?
 }
 
-priv fn host_line(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: agent_native.RpcClient) -> agent.RpcResponse needs { std.sys.Net, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn host_line(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: agent_native.RpcClient) -> agent.RpcResponse needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
 	std.sys.Net.set_nonblocking(cli.fd, true)?
 	let tick: u64 = 0u64
-	for _ in 0u32..200000u32 {
+	let timer = std.time.Timer.start()
+	let idle: u32 = 0u32
+	while timer.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 		let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
-		let _ = std.sys.Net.recv_upto(cli.fd, mut cli.recv_buf, 65536u64) catch {
+		let n = std.sys.Net.recv_upto(cli.fd, mut cli.recv_buf, 65536u64) catch {
 			err => {
 				assert(is_would_block(err))
 				0u64
@@ -134,24 +163,32 @@ priv fn host_line(mut srv: agent_native.RpcServer, mut w: EventWorld, mut cli: a
 			cli.recv_buf.consume(nl + 1u64)
 			return std.json.decode<agent.RpcResponse>(line)?
 		}
+		if n == 0u64 {
+			events_poll_yield(mut idle)
+		} else {
+			idle = 0u32
+		}
 	}
 	assert(false)
 	agent.RpcResponse { id: 0u64, ok: false }
 }
 
-priv fn take_ready_response(mut cli: agent_native.RpcClient) -> agent.RpcResponse needs { std.sys.Net, std.test.Asserts } {
-	for _ in 0u32..200000u32 {
+priv fn take_ready_response(mut cli: agent_native.RpcClient) -> agent.RpcResponse needs { std.sys.Net, std.sys.Clock, std.test.Asserts } {
+	let timer = std.time.Timer.start()
+	let idle: u32 = 0u32
+	while timer.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 		if cli.take_response() is .Some(resp) {
 			return resp
 		}
 		assert(!cli.broken)
+		events_poll_yield(mut idle)
 	}
 	assert(false)
 	agent.RpcResponse { id: 0u64, ok: false }
 }
 
 test "RpcServer generates distinct random instance IDs and monotonic peer_ids" {
-	provide { std.sys.Net.Live, std.sys.Random.Live } {
+	provide { std.sys.Net.Live, std.sys.Random.Live, std.sys.Clock.Live } {
 		let one = agent_native.RpcServer.bind_loopback(0u16, "One")?
 		defer agent_native.RpcServer.close(move one)
 		let two = agent_native.RpcServer.bind_loopback(0u16, "Two")?
@@ -165,9 +202,12 @@ test "RpcServer generates distinct random instance IDs and monotonic peer_ids" {
 		let b_slot = Vec.new_linear<agent_native.RpcClient>()
 		defer b_slot.drain_with { move c => agent_native.RpcClient.close(move c) }
 		b_slot.push_linear(agent_native.RpcClient.connect_loopback(one.port)?)
-		for _ in 0u32..4096u32 {
+		let t_conn = std.time.Timer.start()
+		let idle_conn: u32 = 0u32
+		while t_conn.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = one.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
 			if one.peers.len() == 2u64 { break }
+			events_poll_yield(mut idle_conn)
 		}
 		assert(one.peers.len() == 2u64)
 		let id0 = one.peers[0].peer_id
@@ -175,15 +215,21 @@ test "RpcServer generates distinct random instance IDs and monotonic peer_ids" {
 		assert(id0 == 1u64 && id1 == 2u64)
 		let closed = std.mem.replace(mut b_slot, Vec.new_linear<agent_native.RpcClient>())
 		closed.drain_with { move c => agent_native.RpcClient.close(move c) }
-		for _ in 0u32..4096u32 {
+		let t_drop = std.time.Timer.start()
+		let idle_drop: u32 = 0u32
+		while t_drop.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = one.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
 			if one.peers.len() == 1u64 { break }
+			events_poll_yield(mut idle_drop)
 		}
 		let c = agent_native.RpcClient.connect_loopback(one.port)?
 		defer agent_native.RpcClient.close(move c)
-		for _ in 0u32..4096u32 {
+		let t_reconn = std.time.Timer.start()
+		let idle_reconn: u32 = 0u32
+		while t_reconn.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = one.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
 			if one.peers.len() == 2u64 { break }
+			events_poll_yield(mut idle_reconn)
 		}
 		assert(one.peers[0].peer_id == 1u64 && one.peers[1].peer_id == 3u64)
 		let active = one.active_peer_ids()
@@ -192,7 +238,7 @@ test "RpcServer generates distinct random instance IDs and monotonic peer_ids" {
 }
 
 test "a host without scenes answers events.next for the keys that it has" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "Plain")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = event_world()
@@ -206,9 +252,11 @@ test "a host without scenes answers events.next for the keys that it has" {
 
 		send_line(b, 5u64, "events.next", after(keys, at))?
 		assert(host_ask(mut srv, mut w, mut a, "world.entities", "{}")?.ok)
-		while srv.waiting_peer_count() == 0u64 {
+		let t_w1 = std.time.Timer.start()
+		while srv.waiting_peer_count() == 0u64 && t_w1.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			assert(host_ask(mut srv, mut w, mut a, "studio.status", "{}")?.ok)
 		}
+		assert(srv.waiting_peer_count() == 1u64)
 		assert(host_ask(mut srv, mut w, mut a, "studio.pause", "{}")?.ok)
 		at = done<agent_native.EventsNextResult>(host_line(mut srv, mut w, mut b)?)?
 		assert(at.changed == ["play"])
@@ -222,9 +270,11 @@ test "a host without scenes answers events.next for the keys that it has" {
 		at = done<agent_native.EventsNextResult>(host_ask(mut srv, mut w, mut b, "events.next", after(keys, at))?)?
 		assert(at.changed == ["plugins", "viewport"])
 		send_line(b, 5u64, "events.next", after(keys, at))?
-		while srv.waiting_peer_count() == 0u64 {
+		let t_w2 = std.time.Timer.start()
+		while srv.waiting_peer_count() == 0u64 && t_w2.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			assert(host_ask(mut srv, mut w, mut a, "studio.status", "{}")?.ok)
 		}
+		assert(srv.waiting_peer_count() == 1u64)
 		srv.set_media_catalog(assets.MediaCatalog.default_engine_catalog())
 		assert(done<agent_native.EventsNextResult>(host_line(mut srv, mut w, mut b)?)?.changed == ["media"])
 
@@ -236,7 +286,7 @@ test "a host without scenes answers events.next for the keys that it has" {
 }
 
 test "events.next detects ABA play transitions on a non-scene host while no client is waiting" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "Plain")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = event_world()
@@ -257,7 +307,7 @@ test "events.next detects ABA play transitions on a non-scene host while no clie
 }
 
 test "poll_app_with wakes events.next waiters in the same poll after sim.step and studio.plugin_event" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "AppPollEvents")?
 		defer agent_native.RpcServer.close(move srv)
 		let app = event_app()
@@ -276,33 +326,42 @@ test "poll_app_with wakes events.next waiters in the same poll after sim.step an
 		let keys = "['entities','table:bodies','plugins']"
 		let base_id = b.send("events.next", js("{'keys':${keys}}"))
 		let base_resp = agent.RpcResponse { id: 0u64, ok: false }
-		for _ in 0u32..200000u32 {
+		let t_base = std.time.Timer.start()
+		let idle_base: u32 = 0u32
+		while t_base.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => {} }
 			if b.take_response() is .Some(r) {
 				base_resp = r
 				break
 			}
+			events_poll_yield(mut idle_base)
 		}
 		assert(base_resp.ok && base_resp.id == base_id)
 		let baseline = done<agent_native.EventsNextResult>(base_resp)?
 
 		let wait_step_id = b.send("events.next", after(keys, baseline))
-		for _ in 0u32..200000u32 {
+		let t_ws = std.time.Timer.start()
+		let idle_ws: u32 = 0u32
+		while t_ws.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => {} }
 			if srv.waiting_peer_count() == 1u64 { break }
+			events_poll_yield(mut idle_ws)
 		}
 		assert(srv.waiting_peer_count() == 1u64)
 
 		let step_id = a.send("sim.step", js("{'ticks':1}"))
 		let callback_ticks: u64 = 0u64
 		let step_handled: u64 = 0u64
-		for _ in 0u32..200000u32 {
+		let t_step = std.time.Timer.start()
+		let idle_step: u32 = 0u32
+		while t_step.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let (h, pend) = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => { callback_ticks += 1u64 } }
 			if lp.clock.tick == 1u64 {
 				step_handled = h
 				assert(srv.waiting_peer_count() == 0u64 && pend == 0u64)
 				break
 			}
+			events_poll_yield(mut idle_step)
 		}
 		assert(lp.clock.tick == 1u64 && callback_ticks == 1u64 && step_handled == 2u64 && srv.waiting_peer_count() == 0u64)
 		let step_resp = take_ready_response(mut a)
@@ -313,22 +372,28 @@ test "poll_app_with wakes events.next waiters in the same poll after sim.step an
 		assert(after_step.changed == ["table:bodies", "plugins"])
 
 		let wait_ev_id = b.send("events.next", after(keys, after_step))
-		for _ in 0u32..200000u32 {
+		let t_wev = std.time.Timer.start()
+		let idle_wev: u32 = 0u32
+		while t_wev.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => {} }
 			if srv.waiting_peer_count() == 1u64 { break }
+			events_poll_yield(mut idle_wev)
 		}
 		assert(srv.waiting_peer_count() == 1u64)
 
 		let live_before = app.world.entities.live_count
 		let pev_id = a.send("studio.plugin_event", js("{'plugin_id':'*','event':{'Command':{'command_id':'go','params_json':'{}'}}}"))
 		let pev_handled: u64 = 0u64
-		for _ in 0u32..200000u32 {
+		let t_pev = std.time.Timer.start()
+		let idle_pev: u32 = 0u32
+		while t_pev.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let (h, pend) = srv.poll_app_with(mut lp, mut app, 0u64) { mut _a, _t, _dt => {} }
 			if app.world.entities.live_count > live_before {
 				pev_handled = h
 				assert(srv.waiting_peer_count() == 0u64 && pend == 0u64)
 				break
 			}
+			events_poll_yield(mut idle_pev)
 		}
 		assert(app.world.entities.live_count == live_before + 1u64 && pev_handled == 2u64 && srv.waiting_peer_count() == 0u64)
 		let pev_resp = take_ready_response(mut a)
@@ -339,7 +404,7 @@ test "poll_app_with wakes events.next waiters in the same poll after sim.step an
 		assert(after_pev.changed == ["entities"])
 	}
 
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "BridgePollEvents")?
 		defer agent_native.RpcServer.close(move srv)
 		let app = RpcBridgeApp {
@@ -358,20 +423,26 @@ test "poll_app_with wakes events.next waiters in the same poll after sim.step an
 
 		let base_id = b.send("events.next", js("{'keys':['plugins']}"))
 		let base_resp = agent.RpcResponse { id: 0u64, ok: false }
-		for _ in 0u32..200000u32 {
+		let t_b2 = std.time.Timer.start()
+		let idle_b2: u32 = 0u32
+		while t_b2.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = srv.poll_with_app(mut lp, mut app, 0u64)
 			if b.take_response() is .Some(r) {
 				base_resp = r
 				break
 			}
+			events_poll_yield(mut idle_b2)
 		}
 		assert(base_resp.ok && base_resp.id == base_id)
 		let baseline = done<agent_native.EventsNextResult>(base_resp)?
 
 		let wait_id = b.send("events.next", after("['plugins']", baseline))
-		for _ in 0u32..200000u32 {
+		let t_w2 = std.time.Timer.start()
+		let idle_w2: u32 = 0u32
+		while t_w2.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = srv.poll_with_app(mut lp, mut app, 0u64)
 			if srv.waiting_peer_count() == 1u64 { break }
+			events_poll_yield(mut idle_w2)
 		}
 		assert(srv.waiting_peer_count() == 1u64)
 
@@ -381,13 +452,16 @@ test "poll_app_with wakes events.next waiters in the same poll after sim.step an
 		})
 		let req_id = a.send("studio.plugin_event", ev_p)
 		let handled: u64 = 0u64
-		for _ in 0u32..200000u32 {
+		let t_h2 = std.time.Timer.start()
+		let idle_h2: u32 = 0u32
+		while t_h2.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let (h, pend) = srv.poll_with_app(mut lp, mut app, 0u64)
 			if !app.demo.enabled {
 				handled = h
 				assert(srv.waiting_peer_count() == 0u64 && pend == 0u64)
 				break
 			}
+			events_poll_yield(mut idle_h2)
 		}
 		assert(!app.demo.enabled && handled == 2u64 && srv.waiting_peer_count() == 0u64)
 		let req_resp = take_ready_response(mut a)
@@ -399,7 +473,7 @@ test "poll_app_with wakes events.next waiters in the same poll after sim.step an
 }
 
 test "rejected unknown-field write does not wake table events.next waiters" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "NoWake")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = event_world()
@@ -414,9 +488,12 @@ test "rejected unknown-field write does not wake table events.next waiters" {
 
 		let first = done<agent_native.EventsNextResult>(host_ask(mut srv, mut w, mut b, "events.next", "{'keys':['table:bodies']}")?)?
 		send_line(b, 6u64, "events.next", after("['table:bodies']", first))?
-		for _ in 0u32..256u32 {
+		let t_wait = std.time.Timer.start()
+		let idle_wait: u32 = 0u32
+		while t_wait.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = srv.poll_once(mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
 			if srv.waiting_peer_count() == 1u64 { break }
+			events_poll_yield(mut idle_wait)
 		}
 		assert(srv.waiting_peer_count() == 1u64)
 
@@ -429,7 +506,7 @@ test "rejected unknown-field write does not wake table events.next waiters" {
 }
 
 test "events.next supersedes an idle parked wait when an authorized events.next queues behind it" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "Supersede")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = event_world()
@@ -468,7 +545,7 @@ test "events.next supersedes an idle parked wait when an authorized events.next 
 }
 
 test "events.next answers a parked wait's real changed keys before considering a queued supersede" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "SupersedePriority")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = event_world()
@@ -499,7 +576,7 @@ test "events.next answers a parked wait's real changed keys before considering a
 }
 
 test "events.next without the bearer token does not supersede a parked wait" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "SupersedeAuth")?
 		defer agent_native.RpcServer.close(move srv)
 		srv.set_bearer_token("secret-token")
@@ -515,11 +592,7 @@ test "events.next without the bearer token does not supersede a parked wait" {
 
 		// An unauthorized events.next queues behind the parked wait but must not supersede it.
 		send_line(b, 3u64, "events.next", after("['play']", baseline))?
-		let tick: u64 = 0u64
-		for _ in 0u32..256u32 {
-			let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
-			assert(b.take_response().is_none() && !b.broken)
-		}
+		assert_no_response_for(mut srv, mut w, mut b, 50u64)
 		assert(srv.waiting_peer_count() == 1u64)
 
 		// The parked wait still answers a real change, and the queued unauthorized request gets
@@ -534,7 +607,7 @@ test "events.next without the bearer token does not supersede a parked wait" {
 }
 
 test "a non-events.next request queued behind a parked wait stays queued until a watched key changes" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "SupersedeQueue")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = event_world()
@@ -549,11 +622,7 @@ test "a non-events.next request queued behind a parked wait stays queued until a
 
 		// A studio.status request queues behind the parked wait and must not supersede it.
 		send_line(b, 3u64, "studio.status", "{}")?
-		let tick: u64 = 0u64
-		for _ in 0u32..256u32 {
-			let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
-			assert(b.take_response().is_none() && !b.broken)
-		}
+		assert_no_response_for(mut srv, mut w, mut b, 50u64)
 		assert(srv.waiting_peer_count() == 1u64)
 
 		// Once play changes, the wait answers first and the queued status request follows.
@@ -569,7 +638,7 @@ test "a non-events.next request queued behind a parked wait stays queued until a
 }
 
 test "events.next does not supersede a parked wait after EOF and finish_poll closes the peer" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "EofNoSupersede")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = event_world()
@@ -592,10 +661,13 @@ test "events.next does not supersede a parked wait after EOF and finish_poll clo
 		std.sys.Net.shutdown_write(b.fd)?
 		let tick: u64 = 0u64
 		let peers_before = srv.peers.len()
-		for _ in 0u32..4096u32 {
+		let t_eof1 = std.time.Timer.start()
+		let idle_eof1: u32 = 0u32
+		while t_eof1.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			let _ = srv.poll_once(mut w, mut tick, 0u64) { mut _w, move _c, mut _t => {} }
 			if srv.peers.len() < peers_before { break }
 			assert(b.take_response().is_none() && !b.broken)
+			events_poll_yield(mut idle_eof1)
 		}
 		assert(srv.peers.len() < peers_before)
 		assert(srv.waiting_peer_count() == 0u64)
@@ -604,7 +676,7 @@ test "events.next does not supersede a parked wait after EOF and finish_poll clo
 }
 
 test "events.next does not answer a wait that parked while open after the peer reads EOF" {
-	provide { std.sys.Net.Live, std.sys.Random.Fixed } {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
 		let srv = agent_native.RpcServer.bind_loopback(0u16, "EofParkedWait")?
 		defer agent_native.RpcServer.close(move srv)
 		let w = event_world()
@@ -622,9 +694,12 @@ test "events.next does not answer a wait that parked while open after the peer r
 
 		// The client sends nothing more. The server reads EOF on the parked connection.
 		std.sys.Net.shutdown_write(b.fd)?
-		for _ in 0u32..4096u32 {
+		let t_eof2 = std.time.Timer.start()
+		let idle_eof2: u32 = 0u32
+		while t_eof2.elapsed_ms() < EVENTS_WAIT_DEADLINE_MS {
 			srv.start_poll()
 			if srv.peers.len() == 1u64 && srv.peers[0].at_eof { break }
+			events_poll_yield(mut idle_eof2)
 		}
 		assert(srv.peers.len() == 1u64 && srv.peers[0].at_eof)
 

@@ -1,0 +1,281 @@
+namespace scene_native
+
+/// Files on disk that no longer match `SceneSet`. The caller must load the scenes again.
+@derive(std.Eq, std.Show, std.Json)
+pub struct scene_native.DiskChanged {
+	pub paths: Vec<str>
+}
+
+/// The file at `path` could not be read, written or removed.
+/// `not_restored` lists earlier files of the same edit that could not be put back.
+@derive(std.Eq, std.Show)
+pub struct scene_native.DiskFailed {
+	pub path: str
+	pub kind: std.sys.IoKind
+	pub not_restored: Vec<str>
+}
+
+/// Applies `changes` together: to the entity files under `root`, then to `set` and `w`.
+/// It adds one entry to `history`, clears redo, and returns what changed, including the IDs of new entities.
+/// `before` rows are compared with the files as they were before the edit, so an edit can change a row only once.
+/// On any failure `history`, `set`, `w` and the files stay as they were.
+pub fn scene_native.edit<W: ecs.Reflect + std.Clone + std.Storable>(
+	mut history: scene.History,
+	mut set: scene.SceneSet,
+	mut w: W,
+	root: str,
+	changes: [scene.Change],
+	tick: u64,
+) -> Vec<scene.Delta> needs { std.sys.Fs, std.sys.Random } fails { scene.Refused, scene_native.DiskChanged, scene_native.DiskFailed } {
+	let seed: u64 = 0u64
+	let has_spawn = false
+	for change in changes {
+		if change is scene.Change.Spawn { .. } {
+			has_spawn = true
+			break
+		}
+	}
+	if has_spawn {
+		let drawn = std.sys.Random.bytes(8u64) catch {
+			std.os.Errno { .. } => {
+				let problems: Vec<scene.Problem> = []
+				for change in changes {
+					if change is scene.Change.Spawn { scene: name, .. } {
+						problems.push(scene.Problem { scene: name.clone(), file: "", cause: "no random bytes are available for a new ID" })
+					}
+				}
+				fail scene.Refused { problems: move problems }
+			}
+		}
+		for b in drawn {
+			seed = (seed << 8u64) | b.to_u64()
+		}
+	}
+	let plan = scene.plan_edit(set, w, changes, seed)
+	run_edit_plan(mut history, mut set, mut w, root, move plan, tick)?
+}
+
+/// Reverts the newest entry of `history` and returns what changed, or `.None` if there is nothing to undo.
+/// `scene.Refused` means that later edits conflict with the entry. The entry is then dropped.
+/// After any other failure the entry stays. No failure changes `set`, `w` or the files.
+pub fn scene_native.undo<W: ecs.Reflect + std.Clone + std.Storable>(
+	mut history: scene.History,
+	mut set: scene.SceneSet,
+	mut w: W,
+	root: str,
+	tick: u64,
+) -> Option<Vec<scene.Delta>> needs { std.sys.Fs } fails { scene.Refused, scene_native.DiskChanged, scene_native.DiskFailed } {
+	let .Some(plan) = scene.plan_undo(history, set, w) else { return .None }
+	try {
+		.Some(run_edit_plan(mut history, mut set, mut w, root, move plan, tick)?)
+	} catch {
+		scene.Refused { problems } => {
+			history.drop_refused_undo()
+			fail scene.Refused { problems: problems.clone() }
+		}
+		_ => ?
+	}
+}
+
+/// Applies the newest undone entry again, with the rules of `scene_native.undo`.
+/// After a refusal it also drops the entries that build on the refused one.
+pub fn scene_native.redo<W: ecs.Reflect + std.Clone + std.Storable>(
+	mut history: scene.History,
+	mut set: scene.SceneSet,
+	mut w: W,
+	root: str,
+	tick: u64,
+) -> Option<Vec<scene.Delta>> needs { std.sys.Fs } fails { scene.Refused, scene_native.DiskChanged, scene_native.DiskFailed } {
+	let .Some(plan) = scene.plan_redo(history, set, w) else { return .None }
+	try {
+		.Some(run_edit_plan(mut history, mut set, mut w, root, move plan, tick)?)
+	} catch {
+		scene.Refused { problems } => {
+			history.drop_refused_redo()
+			fail scene.Refused { problems: problems.clone() }
+		}
+		_ => ?
+	}
+}
+
+priv fn run_edit_plan<W: ecs.Reflect + std.Clone + std.Storable>(
+	mut history: scene.History,
+	mut set: scene.SceneSet,
+	mut w: W,
+	root: str,
+	move plan: scene.EditPlan,
+	tick: u64,
+) -> Vec<scene.Delta> needs { std.sys.Fs } fails { scene.Refused, scene_native.DiskChanged, scene_native.DiskFailed } {
+	check_disk(set, root, plan.disk_check)?
+	let staged = plan.stage(history, set, w, tick)?
+	if !staged.writes.is_empty() {
+		check_disk(set, root, staged.disk_check)?
+		write_files(root, staged.writes)?
+	}
+	staged.commit(mut history, mut set, mut w) catch {
+		scene.EditError.StaleStage { .. } => fail scene.Refused {
+			problems: [scene.Problem { scene: "", file: "", cause: "staged edit is stale: scene set or history changed before commit" }],
+		}
+	}
+}
+
+priv fn check_disk(
+	set: scene.SceneSet,
+	root: str,
+	check: scene.DiskCheck,
+) needs { std.sys.Fs } fails { scene_native.DiskChanged, scene_native.DiskFailed } {
+	let paths: Vec<str> = []
+	for at in check.full_scenes {
+		check_scene_disk(set.scenes[at], root, mut paths)?
+	}
+	for file in check.files {
+		let path = "${root}/${file.scene}/${file.file}"
+		let found = read_optional(path) catch {
+			std.sys.IoError { kind, .. } => fail scene_native.DiskFailed { path: path, kind: kind, not_restored: [] }
+		}
+		if found != file.before {
+			paths.push(path)
+		}
+	}
+	if !paths.is_empty() {
+		fail scene_native.DiskChanged { paths: move paths }
+	}
+}
+
+priv fn check_scene_disk(
+	loaded: scene.LoadedScene,
+	root: str,
+	mut paths: Vec<str>,
+) needs { std.sys.Fs } fails { scene_native.DiskFailed } {
+	let dir = "${root}/${loaded.name}"
+	let expected = Map.new<str, Vec<u8>>()
+	for item in loaded.entities {
+		expected.insert(scene.file_name(item.id), item.bytes.clone())
+	}
+	let entries = try {
+		std.sys.Fs.list(dir)?
+	} catch {
+		std.sys.IoError { kind, .. } => {
+			if kind is std.sys.IoKind.NotFound {
+				if loaded.entities.is_empty() {
+					paths.push(dir)
+				} else {
+					let missing: Vec<str> = [scene.file_name(item.id) for item in loaded.entities]
+					missing.sort()
+					for name in missing {
+						paths.push("${dir}/${name}")
+					}
+				}
+				return ()
+			}
+			fail scene_native.DiskFailed { path: dir, kind: kind, not_restored: [] }
+		}
+	}
+	let visible: Vec<std.sys.DirEntry> = []
+	for entry in entries {
+		if !entry.name.starts_with(".") {
+			visible.push(entry.clone())
+		}
+	}
+	visible.sort_by { a, b => a.name.cmp(b.name) }
+	let seen = Set.new<str>()
+	for entry in visible {
+		let _ = seen.insert(entry.name.clone())
+		let path = "${dir}/${entry.name}"
+		if entry.kind != std.sys.FileKind.File {
+			paths.push(path)
+			continue
+		}
+		let found = read_optional(path) catch {
+			std.sys.IoError { kind, .. } => fail scene_native.DiskFailed { path: path, kind: kind, not_restored: [] }
+		}
+		if found != expected.lookup(entry.name) {
+			paths.push(path)
+		}
+	}
+	let missing: Vec<str> = []
+	for item in loaded.entities {
+		let name = scene.file_name(item.id)
+		if !seen.contains(name) {
+			missing.push(name)
+		}
+	}
+	missing.sort()
+	for name in missing {
+		paths.push("${dir}/${name}")
+	}
+}
+
+priv fn read_optional(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+	let meta = try {
+		std.sys.Fs.lstat(path)?
+	} catch {
+		std.sys.IoError { kind, .. } => {
+			if kind is std.sys.IoKind.NotFound {
+				return .None
+			}
+			fail std.sys.IoError { kind: kind, path: path.clone() }
+		}
+	}
+	if meta.kind != std.sys.FileKind.File {
+		let kind = if meta.kind == std.sys.FileKind.Dir { std.sys.IoKind.IsDir } else { std.sys.IoKind.Invalid }
+		fail std.sys.IoError { kind: kind, path: path.clone() }
+	}
+	try {
+		.Some(std.sys.Fs.read(path)?)
+	} catch {
+		std.sys.IoError { kind, .. } => {
+			if kind is std.sys.IoKind.NotFound {
+				.None
+			} else {
+				fail std.sys.IoError { kind: kind, path: path.clone() }
+			}
+		}
+	}
+}
+
+priv fn write_files(root: str, writes: [scene.FileWrite]) needs { std.sys.Fs } fails { scene_native.DiskFailed } {
+	for i in 0..writes.len() {
+		let path = "${root}/${writes[i].scene}/${writes[i].file}"
+		try {
+			put_file(path, writes[i].after)?
+		} catch {
+			std.sys.IoError { kind, .. } => {
+				let not_restored: Vec<str> = []
+				let stopped = false
+				for back in 1..=i {
+					let earlier = writes[i - back]
+					let earlier_path = "${root}/${earlier.scene}/${earlier.file}"
+					if !stopped {
+						let restored = try {
+							if read_optional(earlier_path)? == earlier.after {
+								put_file(earlier_path, earlier.before)?
+								true
+							} else {
+								false
+							}
+						} catch {
+							std.sys.IoError { .. } => false,
+						}
+						if restored {
+							continue
+						}
+						stopped = true
+					}
+					if !not_restored.contains(earlier_path) {
+						not_restored.push(earlier_path.clone())
+					}
+				}
+				fail scene_native.DiskFailed { path: path, kind: kind, not_restored: move not_restored }
+			}
+		}
+	}
+}
+
+priv fn put_file(path: str, bytes: Option<Vec<u8>>) needs { std.sys.Fs } fails { std.sys.IoError } {
+	if bytes is .Some(content) {
+		std.sys.Fs.write_atomic(path, content)?
+	} else {
+		std.sys.Fs.remove(path)?
+	}
+}

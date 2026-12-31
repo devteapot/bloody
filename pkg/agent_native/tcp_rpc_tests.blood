@@ -1,0 +1,1554 @@
+namespace agent_native
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+priv struct StudioTestComp {
+	pub x: i32
+	pub y: i32
+}
+
+@derive(ecs.World)
+priv struct StudioTestWorld {
+	pub entities: ecs.Entities
+	pub items: ecs.Dense<StudioTestComp>
+}
+
+priv const RPC_WAIT_DEADLINE_MS: u64 = 5000u64
+
+priv fn rpc_poll_yield(mut idle: u32) needs { std.sys.Clock } {
+	idle += 1u32
+	if idle >= 8u32 {
+		std.time.sleep(std.time.millis(1i64))
+	}
+}
+
+priv fn recv_line_polling_server(
+	mut srv: agent_native.RpcServer,
+	mut w: StudioTestWorld,
+	mut tick: u64,
+	fd: std.os.Fd,
+	mut buf: std.bytes.Bytes,
+) -> str needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, std.Malformed } {
+	let timer = std.time.Timer.start()
+	let idle: u32 = 0u32
+	while timer.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+		let _ = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+		let got_any = false
+		loop {
+			let n: i64 = try {
+				let got = std.sys.Net.recv_upto(fd, mut buf, 65536u64)?
+				if got == 0u64 { -1i64 } else { got.to_i64() }
+			} catch {
+				err => if is_would_block(err) { 0i64 } else { fail err },
+			}
+			if n > 0i64 { got_any = true }
+			if n <= 0i64 { break }
+		}
+		let len = buf.len()
+		let nl = std.bytes.find_byte(buf, 0u64, len, '\n')
+		if nl < len {
+			let end = if nl > 0u64 && buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+			let span = std.bytes.Span { off: 0u32, len: end.to_u32() }
+			let line = std.bytes.to_str(buf.view_span(span))?
+			buf.consume(nl + 1u64)
+			return line
+		}
+		if got_any {
+			idle = 0u32
+		} else {
+			rpc_poll_yield(mut idle)
+		}
+	}
+	assert(false)
+	""
+}
+
+test "agent_native live non-blocking TCP JSON-RPC server and client attach" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "TestGame")?
+		defer agent_native.RpcServer.close(move srv)
+		let port = srv.port
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let tick: u64 = 10u64
+
+		let cli = agent_native.RpcClient.connect_loopback(port)?
+		defer agent_native.RpcClient.close(move cli)
+		std.sys.Net.set_nonblocking(cli.fd, true)?
+
+		let _ = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+
+		let req1 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "world.spawn", params_json: "{}" })}\n"
+		std.sys.Net.send(cli.fd, req1)?
+		let got_resp1 = std.bytes.Bytes.new()
+		let s1 = recv_line_polling_server(mut srv, mut w, mut tick, cli.fd, mut got_resp1)?
+		assert(srv.requests_served == 1u64)
+		assert(w.entities.live_count == 1u64)
+		let r1 = std.json.decode<agent.RpcResponse>(s1)?
+		assert(r1.ok)
+		let tx1 = std.json.decode<agent.TxResult>(r1.result_json)?
+		let .Some(e0) = tx1.spawned else { assert(false); return () }
+
+		let set_p = std.json.encode(agent.SetByNameParams { table_name: "items", entity: e0, json: "{\"x\":42,\"y\":99}" })
+		let req2 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "world.set_by_name", params_json: set_p })}\n"
+		let insp_p = std.json.encode(agent.EntityParam { entity: e0 })
+		let req3 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "studio.inspect_entity", params_json: insp_p })}\n"
+		let step_p = std.json.encode(agent.StepParams { ticks: 5u64 })
+		let req4 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 4u64, method: "sim.step", params_json: step_p })}\n"
+		std.sys.Net.send(cli.fd, "${req2}${req3}${req4}")?
+		let t2 = std.time.Timer.start()
+		let idle2: u32 = 0u32
+		while t2.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move ctrl, mut t =>
+				match ctrl {
+					agent.ControlAction.Step { ticks } => { t = t + ticks }
+					agent.ControlAction.InjectInput { .. } => {}
+				}
+			}
+			if srv.requests_served >= 4u64 { break }
+			rpc_poll_yield(mut idle2)
+		}
+		assert(srv.requests_served == 4u64)
+		assert(tick == 15u64)
+		assert(ecs.Reflect.get_json(w, 0u64, e0) == .Some("{\"x\":42,\"y\":99}"))
+		let status = srv.studio_status(w, tick, 0u64)
+		assert(status.tx_count == 2u64 && status.undo_depth == 0u64 && status.redo_depth == 0u64)
+	}
+}
+
+test "agent_native RpcServer supports configurable bind address, bearer token auth, and studio.viewport_frame streaming" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind("0.0.0.0", 0u16, "SecureGame")?
+		defer agent_native.RpcServer.close(move srv)
+		assert(srv.listen_addr == "0.0.0.0")
+		srv.set_bearer_token("secret-token-42")
+		let fake_png: Vec<u8> = [
+			137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8,
+			0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8, 82u8,
+			0u8, 0u8, 1u8, 64u8, 0u8, 0u8, 0u8, 180u8,
+		]
+		srv.publish_preview_png("test.viewport", 320u32, 180u32, fake_png.view_of())
+
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let tick: u64 = 1u64
+		let cli = agent_native.RpcClient.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: srv.port }, .None)?
+		defer agent_native.RpcClient.close(move cli)
+		std.sys.Net.set_nonblocking(cli.fd, true)?
+		let rx = std.bytes.Bytes.new()
+
+		let bad_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.viewport_frame" })}\n"
+		std.sys.Net.send(cli.fd, bad_req)?
+		let line1 = recv_line_polling_server(mut srv, mut w, mut tick, cli.fd, mut rx)?
+		let r1 = std.json.decode<agent.RpcResponse>(line1)?
+		assert(!r1.ok && r1.error == "unauthorized")
+
+		let ok_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.viewport_frame", auth_token: "Bearer secret-token-42" })}\n"
+		std.sys.Net.send(cli.fd, ok_req)?
+		let line2 = recv_line_polling_server(mut srv, mut w, mut tick, cli.fd, mut rx)?
+		let r2 = std.json.decode<agent.RpcResponse>(line2)?
+		assert(r2.ok)
+		let frame = std.json.decode<agent.ViewportFrameResult>(r2.result_json)?
+		assert(frame.has_frame && frame.format == "png" && frame.width == 320u32 && frame.height == 180u32 && frame.seq == 1u64)
+		let decoded = std.enc.base64_decode_vec(frame.data_b64, std.enc.Base64.Standard)?
+		assert(decoded == fake_png)
+	}
+}
+
+test "agent_native studio.media_catalog RPC serves MediaCatalog with bearer auth" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "MediaStudioGame")?
+		defer agent_native.RpcServer.close(move srv)
+		assert(srv.media_catalog.entries.is_empty())
+
+		let catalog = assets.MediaCatalog.default_engine_catalog()
+		srv.set_media_catalog(catalog)
+		srv.set_bearer_token("media-secret")
+
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let tick: u64 = 1u64
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+		cli.set_nonblocking()?
+
+		let unauth_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.media_catalog" })}\n"
+		std.sys.Net.send(cli.fd, unauth_req)?
+		let unauth_ans: Option<agent.RpcResponse> = .None
+		let t_unauth = std.time.Timer.start()
+		let idle_unauth: u32 = 0u32
+		while t_unauth.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_once(mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
+			unauth_ans = cli.take_response()
+			if unauth_ans.is_some() { break }
+			rpc_poll_yield(mut idle_unauth)
+		}
+		let .Some(r1) = unauth_ans else { assert(false); return () }
+		assert(!r1.ok && r1.error == "unauthorized")
+
+		cli.set_bearer_token("media-secret")
+		assert(cli.take_response().is_none() && !cli.broken)
+		let id = cli.send("studio.media_catalog", "{}")
+		let answer: Option<agent.RpcResponse> = .None
+		let t_ans = std.time.Timer.start()
+		let idle_ans: u32 = 0u32
+		while t_ans.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_once(mut w, mut tick, 16000u64) { mut _w, move _c, mut _t => {} }
+			answer = cli.take_response()
+			if answer.is_some() { break }
+			rpc_poll_yield(mut idle_ans)
+		}
+		let .Some(resp) = answer else { assert(false); return () }
+		assert(resp.ok && resp.id == id && srv.requests_served == 2u64)
+		let fetched = std.json.decode<assets.MediaCatalog>(resp.result_json)?
+		assert(fetched == catalog)
+		assert(fetched.count_by_kind(assets.MediaKind.Model) >= 4u64)
+		assert(fetched.count_by_kind(assets.MediaKind.Audio) >= 3u64)
+		assert(fetched.count_by_kind(assets.MediaKind.Video) >= 1u64)
+	}
+}
+
+@derive(Copy)
+priv struct RpcBridgePlugin {
+	pub gain: f32
+	pub enabled: bool
+	pub commands_seen: u64
+	pub fixed_steps: u64
+	pub last_item_x: i32
+}
+
+impl plugin.Plugin for RpcBridgePlugin {
+	fn meta(_p: RpcBridgePlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "bridge.demo", name: "Bridge Demo", version: "1.0" }
+	}
+	fn init(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut p: RpcBridgePlugin, mut ctx: plugin.PluginCtx) {
+		p.fixed_steps += 1u64
+		let ents = ctx.world_entities()
+		if !ents.is_empty() {
+			if ctx.world_get<StudioTestComp>("items", ents[0]) is .Some(c) {
+				p.last_item_x = c.x
+			}
+		}
+	}
+	fn update(mut p: RpcBridgePlugin, mut ctx: plugin.PluginCtx) {
+		let ents = ctx.world_entities()
+		if !ents.is_empty() {
+			if ctx.world_get<StudioTestComp>("items", ents[0]) is .Some(c) {
+				p.last_item_x = c.x
+			}
+		}
+	}
+	fn post_update(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: RpcBridgePlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(p: RpcBridgePlugin, _query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: "bridge.demo",
+			name: "Bridge Demo",
+			version: "1.0",
+			slot: agent.StudioSlot.DockPanel { dock: "right" },
+			widgets: [
+				agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: p.enabled },
+				agent.StudioWidget.Metric { label: "commands", value: "${p.commands_seen}", status: "ok" },
+			],
+		})
+	}
+	fn on_studio_event(mut p: RpcBridgePlugin, ev: agent.StudioEvent, mut _ctx: plugin.PluginCtx) -> bool {
+		match ev {
+			agent.StudioEvent.WidgetChanged { widget_id, value_json } => {
+				if widget_id == "enabled" {
+					p.enabled = value_json == "true"
+					p.commands_seen += 1u64
+					true
+				} else { false }
+			}
+			_ => false,
+		}
+	}
+	fn shutdown(mut _p: RpcBridgePlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct RpcBridgeApp {
+	@plugin.App(kind: "world")
+	pub world: StudioTestWorld
+
+	@plugin.App(order: "10")
+	pub demo: RpcBridgePlugin
+}
+
+test "agent_native RpcServer.poll_with_app mutates app.world directly, advances sim.step in lockstep with FixedClock, and refreshes paused WorldView" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "LivePluginGame")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let e0 = w.entities.spawn()
+		w.items.insert(e0, StudioTestComp { x: 10, y: 20 }, 0u64)
+
+		let app = RpcBridgeApp {
+			world: w,
+			demo: RpcBridgePlugin { gain: 1.0f32, enabled: true, commands_seen: 0u64, fixed_steps: 0u64, last_item_x: 0 },
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let pause_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.pause" })}\n"
+		let set_p = std.json.encode(agent.SetByNameParams { table_name: "items", entity: e0, json: "{\"x\":77,\"y\":99}" })
+		let set_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "world.set_by_name", params_json: set_p })}\n"
+		let step_p = std.json.encode(agent.StepParams { ticks: 2u64 })
+		let step_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "sim.step", params_json: step_p })}\n"
+		let ev_p = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "bridge.demo",
+			event: agent.StudioEvent.WidgetChanged { widget_id: "enabled", value_json: "false" },
+		})
+		let ev_req = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 4u64, method: "studio.plugin_event", params_json: ev_p })}\n"
+		std.sys.Net.send(cli.fd, "${pause_req}${set_req}${step_req}${ev_req}")?
+
+		let t_app = std.time.Timer.start()
+		let idle_app: u32 = 0u32
+		while t_app.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 4u64 { break }
+			rpc_poll_yield(mut idle_app)
+		}
+		assert(srv.requests_served >= 4u64)
+		assert(srv.paused && lp.ctx.paused)
+		assert(ecs.Reflect.get_json(app, 0u64, e0) == .Some("{\"x\":77,\"y\":99}"))
+		assert(app.demo.last_item_x == 77)
+		assert(app.demo.fixed_steps == 2u64 && lp.clock.tick == 2u64 && lp.ctx.tick == 2u64)
+		assert(!app.demo.enabled && app.demo.commands_seen == 1u64)
+
+		lp.ctx.paused = false
+		let s = lp.step_frame(mut app, 1.0f32 / 60.0f32 + 0.0001f32, input.InputFrame.empty(3u64), input.HidKeys.empty())
+		assert(s == 1u32 && lp.clock.tick == 3u64 && lp.ctx.tick == 3u64)
+
+		assert(srv.extensions.contributions.len() == 1u64)
+		assert(srv.extensions.contributions[0].widgets[0] == agent.StudioWidget.Toggle { id: "enabled", label: "Enabled", value: false })
+	}
+}
+
+priv fn read_line_from_buf_within(
+	fd: std.os.Fd,
+	mut buf: std.bytes.Bytes,
+	deadline_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+	std.sys.Net.set_nonblocking(fd, true)?
+	let scan_from: u64 = 0u64
+	let timer = std.time.Timer.start()
+	let idle: u32 = 0u32
+	loop {
+		let len = buf.len()
+		let nl = std.bytes.find_byte(buf, scan_from, len, '\n')
+		if nl < len {
+			let end = if nl > 0u64 && buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+			let span = std.bytes.Span { off: 0u32, len: end.to_u32() }
+			let s = std.bytes.to_str(buf.view_span(span))?
+			buf.consume(nl + 1u64)
+			return s
+		}
+		scan_from = len
+		if timer.elapsed_ms() >= deadline_ms {
+			fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: "read_line_from_buf" }
+		}
+		let got_opt: Option<u64> = try {
+			.Some(std.sys.Net.recv_upto(fd, mut buf, 65536u64)?)
+		} catch {
+			err => if is_would_block(err) { .None } else { fail err },
+		}
+		match got_opt {
+			.Some(n) => {
+				if n == 0u64 { return "" }
+				idle = 0u32
+			}
+			.None => rpc_poll_yield(mut idle),
+		}
+	}
+}
+
+priv fn read_line_from_buf(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+	read_line_from_buf_within(fd, mut buf, RPC_WAIT_DEADLINE_MS)?
+}
+
+test "rpc_large_frame_roundtrip" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "LargeFrameGame")?
+		defer agent_native.RpcServer.close(move srv)
+
+		let payload_len: u64 = 3000000u64
+		let payload: Vec<u8> = Vec.with_capacity<u8>(payload_len)
+		for i in 0u64..payload_len {
+			payload.push(((i * 31u64 + 17u64) & 255u64).to_u8())
+		}
+		srv.publish_preview_png("large.viewport", 1024u32, 1024u32, payload.view_of())
+
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let tick: u64 = 1u64
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let t_peer = std.time.Timer.start()
+		let idle_peer: u32 = 0u32
+		while t_peer.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.peers.len() == 1u64 { break }
+			rpc_poll_yield(mut idle_peer)
+		}
+		assert(srv.peers.len() == 1u64)
+
+		let r1 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.viewport_frame", params_json: "{}" })}\n"
+		let r2 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.viewport_frame", params_json: "{}" })}\n"
+		let r3 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "studio.viewport_frame", params_json: "{}" })}\n"
+		std.sys.Net.send(cli.fd, "${r1}${r2}${r3}")?
+
+		std.sys.Net.set_nonblocking(cli.fd, true)?
+		let recv_buf = std.bytes.Bytes.with_capacity(4194304u64)
+		let scan_from: u64 = 0u64
+		let decoded_count: u64 = 0u64
+		let last_pending: u64 = 1u64
+
+		let t_large = std.time.Timer.start()
+		let idle_large: u32 = 0u32
+		while t_large.elapsed_ms() < 15000u64 {
+			let prev_len = recv_buf.len()
+			let prev_decoded = decoded_count
+			let (_, pend) = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			assert(srv.peers.len() == 1u64)
+			last_pending = pend
+
+			loop {
+				let n: i64 = try {
+					let got = std.sys.Net.recv_upto(cli.fd, mut recv_buf, 262144u64)?
+					if got == 0u64 { -1i64 } else { got.to_i64() }
+				} catch {
+					err => if is_would_block(err) { 0i64 } else { -1i64 },
+				}
+				if n <= 0i64 { break }
+			}
+
+			loop {
+				let len = recv_buf.len()
+				let nl = std.bytes.find_byte(recv_buf, scan_from, len, '\n')
+				if nl == len {
+					scan_from = len
+					break
+				}
+				let end = if nl > 0u64 && recv_buf.view_of()[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+				let span = std.bytes.Span { off: 0u32, len: end.to_u32() }
+				let line = std.bytes.to_str(recv_buf.view_span(span))?
+				recv_buf.consume(nl + 1u64)
+				scan_from = 0u64
+
+				let resp = std.json.decode<agent.RpcResponse>(line)?
+				decoded_count += 1u64
+				assert(resp.ok && resp.id == decoded_count)
+				let vf = std.json.decode<agent.ViewportFrameResult>(resp.result_json)?
+				assert(vf.has_frame && !vf.unchanged && vf.format == "png" && vf.width == 1024u32 && vf.height == 1024u32 && vf.seq == 1u64)
+				let raw = std.enc.base64_decode_vec(vf.data_b64, std.enc.Base64.Standard)?
+				assert(raw.len() == payload_len)
+				assert(raw == payload)
+			}
+
+			if decoded_count == 3u64 && last_pending == 0u64 && srv.requests_served == 3u64 {
+				break
+			}
+			if recv_buf.len() == prev_len && decoded_count == prev_decoded {
+				rpc_poll_yield(mut idle_large)
+			} else {
+				idle_large = 0u32
+			}
+		}
+
+		assert(decoded_count == 3u64)
+		assert(srv.requests_served == 3u64)
+		assert(last_pending == 0u64)
+		assert(srv.pending_out_bytes() == 0u64)
+		assert(srv.peers.len() == 1u64)
+	}
+}
+
+test "rpc_peer_removal_keeps_buffers" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "MultiPeerGame")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let tick: u64 = 7u64
+
+		let c0 = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move c0)
+		let c1_slot = Vec.new_linear<agent_native.RpcClient>()
+		defer c1_slot.drain_with { move c => agent_native.RpcClient.close(move c) }
+		c1_slot.push_linear(agent_native.RpcClient.connect_loopback(srv.port)?)
+		let c2 = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move c2)
+		let c3 = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move c3)
+		let c4 = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move c4)
+
+		let t_p5 = std.time.Timer.start()
+		let idle_p5: u32 = 0u32
+		while t_p5.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.peers.len() == 5u64 { break }
+			rpc_poll_yield(mut idle_p5)
+		}
+		assert(srv.peers.len() == 5u64)
+
+		let l0 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 10u64, method: "studio.status", params_json: "{}" })}\n"
+		let l1 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 11u64, method: "studio.status", params_json: "{}" })}\n"
+		let l2 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 12u64, method: "studio.status", params_json: "{}" })}\n"
+		let l3 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 13u64, method: "studio.status", params_json: "{}" })}\n"
+		let l4 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 14u64, method: "studio.status", params_json: "{}" })}\n"
+
+		let s0 = l0.len() / 2u64
+		let s1 = l1.len() / 2u64
+		let s2 = l2.len() / 2u64
+		let s3 = l3.len() / 2u64
+		let s4 = l4.len() / 2u64
+
+		std.sys.Net.send(c0.fd, l0[0u64..s0])?
+		std.sys.Net.send(c1_slot[0].fd, l1[0u64..s1])?
+		std.sys.Net.send(c2.fd, l2[0u64..s2])?
+		std.sys.Net.send(c3.fd, l3[0u64..s3])?
+		std.sys.Net.send(c4.fd, l4[0u64..s4])?
+
+		let t_in = std.time.Timer.start()
+		let idle_in: u32 = 0u32
+		while t_in.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.peers[0].inbox.len() == s0
+				&& srv.peers[1].inbox.len() == s1
+				&& srv.peers[2].inbox.len() == s2
+				&& srv.peers[3].inbox.len() == s3
+				&& srv.peers[4].inbox.len() == s4
+			{
+				break
+			}
+			rpc_poll_yield(mut idle_in)
+		}
+		assert(srv.peers.len() == 5u64)
+		assert(srv.requests_served == 0u64)
+
+		let c1_closing = std.mem.replace(mut c1_slot, Vec.new_linear<agent_native.RpcClient>())
+		c1_closing.drain_with { move c => agent_native.RpcClient.close(move c) }
+		let t_p4 = std.time.Timer.start()
+		let idle_p4: u32 = 0u32
+		while t_p4.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.peers.len() == 4u64 { break }
+			rpc_poll_yield(mut idle_p4)
+		}
+		assert(srv.peers.len() == 4u64)
+
+		std.sys.Net.send(c0.fd, l0[s0..l0.len()])?
+		std.sys.Net.send(c2.fd, l2[s2..l2.len()])?
+		std.sys.Net.send(c3.fd, l3[s3..l3.len()])?
+		std.sys.Net.send(c4.fd, l4[s4..l4.len()])?
+
+		let t_done = std.time.Timer.start()
+		let idle_done: u32 = 0u32
+		while t_done.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let (_, pend) = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served == 4u64 && pend == 0u64 { break }
+			rpc_poll_yield(mut idle_done)
+		}
+		assert(srv.requests_served == 4u64)
+		assert(srv.peers.len() == 4u64)
+
+		let b0 = std.bytes.Bytes.with_capacity(512u64)
+		let b2 = std.bytes.Bytes.with_capacity(512u64)
+		let b3 = std.bytes.Bytes.with_capacity(512u64)
+		let b4 = std.bytes.Bytes.with_capacity(512u64)
+		let r0 = std.json.decode<agent.RpcResponse>(read_line_from_buf(c0.fd, mut b0)?)?
+		let r2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(c2.fd, mut b2)?)?
+		let r3 = std.json.decode<agent.RpcResponse>(read_line_from_buf(c3.fd, mut b3)?)?
+		let r4 = std.json.decode<agent.RpcResponse>(read_line_from_buf(c4.fd, mut b4)?)?
+		assert(r0.ok && r0.id == 10u64)
+		assert(r2.ok && r2.id == 12u64)
+		assert(r3.ok && r3.id == 13u64)
+		assert(r4.ok && r4.id == 14u64)
+	}
+}
+
+test "since_seq_unchanged" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "SinceSeqGame")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let tick: u64 = 1u64
+
+		let png1: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 1u8, 2u8, 3u8, 4u8]
+		srv.publish_preview_png("modeler.viewport", 16u32, 16u32, png1.view_of())
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let req1 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "studio.viewport_frame", params_json: std.json.encode(agent.ViewportFrameParams { since_seq: 0u64 }) })}\n"
+		let req2 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "studio.viewport_frame", params_json: std.json.encode(agent.ViewportFrameParams { since_seq: 1u64 }) })}\n"
+		let req3 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 3u64, method: "studio.plugin_preview", params_json: std.json.encode(agent.PluginPreviewParams { image_key: "modeler.viewport", since_seq: 0u64 }) })}\n"
+		let req4 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 4u64, method: "studio.plugin_preview", params_json: std.json.encode(agent.PluginPreviewParams { image_key: "modeler.viewport", since_seq: 1u64 }) })}\n"
+		std.sys.Net.send(cli.fd, "${req1}${req2}${req3}${req4}")?
+
+		let t_s1 = std.time.Timer.start()
+		let idle_s1: u32 = 0u32
+		while t_s1.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let (_, pend) = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 4u64 && pend == 0u64 { break }
+			rpc_poll_yield(mut idle_s1)
+		}
+		assert(srv.requests_served == 4u64)
+
+		let rx = std.bytes.Bytes.with_capacity(1024u64)
+		let r1 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r3 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r4 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(r1.ok && r2.ok && r3.ok && r4.ok)
+
+		let vf1 = std.json.decode<agent.ViewportFrameResult>(r1.result_json)?
+		assert(vf1.has_frame && !vf1.unchanged && vf1.seq == 1u64 && !vf1.data_b64.is_empty())
+		let vf2 = std.json.decode<agent.ViewportFrameResult>(r2.result_json)?
+		assert(vf2.has_frame && vf2.unchanged && vf2.seq == 1u64 && vf2.data_b64.is_empty())
+
+		let pp1 = std.json.decode<agent.PluginPreviewResult>(r3.result_json)?
+		assert(pp1.has_image && !pp1.unchanged && pp1.seq == 1u64 && !pp1.data_b64.is_empty())
+		let pp2 = std.json.decode<agent.PluginPreviewResult>(r4.result_json)?
+		assert(pp2.has_image && pp2.unchanged && pp2.seq == 1u64 && pp2.data_b64.is_empty())
+
+		let png2: Vec<u8> = [137u8, 80u8, 78u8, 71u8, 9u8, 8u8, 7u8, 6u8]
+		srv.publish_preview_png("modeler.viewport", 16u32, 16u32, png2.view_of())
+		let req5 = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 5u64, method: "studio.viewport_frame", params_json: std.json.encode(agent.ViewportFrameParams { since_seq: 1u64 }) })}\n"
+		std.sys.Net.send(cli.fd, req5)?
+		let t_s2 = std.time.Timer.start()
+		let idle_s2: u32 = 0u32
+		while t_s2.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let (_, pend) = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			if srv.requests_served >= 5u64 && pend == 0u64 { break }
+			rpc_poll_yield(mut idle_s2)
+		}
+		let r5 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(r5.ok)
+		let vf5 = std.json.decode<agent.ViewportFrameResult>(r5.result_json)?
+		assert(vf5.has_frame && !vf5.unchanged && vf5.seq == 2u64 && !vf5.data_b64.is_empty())
+		assert(std.enc.base64_decode_vec(vf5.data_b64, std.enc.Base64.Standard)? == png2)
+	}
+}
+
+priv fn make_padded_ok_response(id: u64, target_len: u64) -> str {
+	let base = agent.ok_response(id, "{}")
+	let pad = if target_len > base.len() { target_len - base.len() } else { 0u64 }
+	"${base}${" ".repeat(pad)}"
+}
+
+priv fn wait_accept(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError } {
+	let timer = std.time.Timer.start()
+	let idle: u32 = 0u32
+	while timer.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+		let accepted: Option<std.os.Fd> = try {
+			.Some(std.sys.Net.accept_nonblocking(listener)?)
+		} catch {
+			err => if is_would_block(err) { .None } else { fail err },
+		}
+		match move accepted {
+			.Some(fd) => return move fd,
+			.None => rpc_poll_yield(mut idle),
+		}
+	}
+	assert(false)
+	std.sys.Net.accept_nonblocking(listener)?
+}
+
+test "RpcClient enforces response cap before decoding regardless of chunking" {
+	provide { std.sys.Net.Live, std.sys.Clock.Live } {
+		let max_resp: u64 = 128u64
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+		defer std.sys.Net.close_quiet(move listener)
+		std.sys.Net.set_nonblocking(listener, true)?
+		let port = std.sys.Net.local_port(listener)?
+
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			cli.set_nonblocking()?
+			let line = make_padded_ok_response(1u64, max_resp)
+			assert(line.len() == max_resp)
+			std.sys.Net.send(peer, "${line}\n")?
+			let t_c1 = std.time.Timer.start()
+			let idle_c1: u32 = 0u32
+			while t_c1.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none())
+				if cli.broken { break }
+				rpc_poll_yield(mut idle_c1)
+			}
+			assert(cli.broken)
+		}
+
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			cli.set_nonblocking()?
+			let line = make_padded_ok_response(2u64, max_resp + 16u64)
+			let split = max_resp - 20u64
+			std.sys.Net.send(peer, line[0u64..split])?
+			let t_c2a = std.time.Timer.start()
+			let idle_c2a: u32 = 0u32
+			while t_c2a.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none() && !cli.broken)
+				if cli.recv_buf.len() == split { break }
+				rpc_poll_yield(mut idle_c2a)
+			}
+			assert(cli.recv_buf.len() == split && !cli.broken)
+			std.sys.Net.send(peer, "${line[split..line.len()]}\n")?
+			let t_c2b = std.time.Timer.start()
+			let idle_c2b: u32 = 0u32
+			while t_c2b.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none())
+				if cli.broken { break }
+				rpc_poll_yield(mut idle_c2b)
+			}
+			assert(cli.broken)
+		}
+
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			cli.set_nonblocking()?
+			let line = make_padded_ok_response(3u64, max_resp)
+			std.sys.Net.send(peer, line)?
+			let t_c3 = std.time.Timer.start()
+			let idle_c3: u32 = 0u32
+			while t_c3.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none())
+				if cli.broken { break }
+				rpc_poll_yield(mut idle_c3)
+			}
+			assert(cli.broken)
+		}
+
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			cli.set_nonblocking()?
+			let line_ok = make_padded_ok_response(4u64, max_resp - 1u64)
+			assert(line_ok.len() == max_resp - 1u64)
+			std.sys.Net.send(peer, "${line_ok}\n")?
+			let got_single: Option<agent.RpcResponse> = .None
+			let t_c4a = std.time.Timer.start()
+			let idle_c4a: u32 = 0u32
+			while t_c4a.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+				got_single = take_response_with_limit(mut cli, max_resp)
+				if got_single.is_some() { break }
+				rpc_poll_yield(mut idle_c4a)
+			}
+			assert(!cli.broken && (got_single ?? agent.RpcResponse { id: 0u64, ok: false }).id == 4u64)
+
+			let line_frag = make_padded_ok_response(5u64, max_resp - 1u64)
+			std.sys.Net.send(peer, line_frag)?
+			let t_c4b = std.time.Timer.start()
+			let idle_c4b: u32 = 0u32
+			while t_c4b.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+				let res = take_response_with_limit(mut cli, max_resp)
+				assert(res.is_none() && !cli.broken)
+				if cli.recv_buf.len() == max_resp - 1u64 { break }
+				rpc_poll_yield(mut idle_c4b)
+			}
+			std.sys.Net.send(peer, "\n")?
+			let got_frag: Option<agent.RpcResponse> = .None
+			let t_c4c = std.time.Timer.start()
+			let idle_c4c: u32 = 0u32
+			while t_c4c.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+				got_frag = take_response_with_limit(mut cli, max_resp)
+				if got_frag.is_some() { break }
+				rpc_poll_yield(mut idle_c4c)
+			}
+			assert(!cli.broken && (got_frag ?? agent.RpcResponse { id: 0u64, ok: false }).id == 5u64)
+
+			let c1 = make_padded_ok_response(6u64, max_resp - 10u64)
+			let c2 = make_padded_ok_response(7u64, max_resp - 10u64)
+			assert(c1.len() + c2.len() + 2u64 > max_resp)
+			std.sys.Net.send(peer, "${c1}\n${c2}\n")?
+			let r6: Option<agent.RpcResponse> = .None
+			let t_c4d = std.time.Timer.start()
+			let idle_c4d: u32 = 0u32
+			while t_c4d.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+				r6 = take_response_with_limit(mut cli, max_resp)
+				if r6.is_some() { break }
+				rpc_poll_yield(mut idle_c4d)
+			}
+			let r7: Option<agent.RpcResponse> = .None
+			let t_c4e = std.time.Timer.start()
+			let idle_c4e: u32 = 0u32
+			while t_c4e.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+				r7 = take_response_with_limit(mut cli, max_resp)
+				if r7.is_some() { break }
+				rpc_poll_yield(mut idle_c4e)
+			}
+			assert(!cli.broken)
+			assert((r6 ?? agent.RpcResponse { id: 0u64, ok: false }).id == 6u64)
+			assert((r7 ?? agent.RpcResponse { id: 0u64, ok: false }).id == 7u64)
+		}
+	}
+}
+
+test "poll_with_app refuses oversized sim.step without integer overflow" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "OverflowGuard")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let app = RpcBridgeApp {
+			world: w,
+			demo: RpcBridgePlugin { gain: 1.0f32, enabled: true, commands_seen: 0u64, fixed_steps: 0u64, last_item_x: 0 },
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+		lp.step_fixed_n(mut app, 1u64)
+		assert(lp.ctx.tick == 1u64)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+		let bad_step = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "sim.step", params_json: "{\"ticks\":18446744073709551615}" })}\n"
+		std.sys.Net.send(cli.fd, bad_step)?
+		let t_ovf = std.time.Timer.start()
+		let idle_ovf: u32 = 0u32
+		while t_ovf.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 1u64 && pend == 0u64 { break }
+			rpc_poll_yield(mut idle_ovf)
+		}
+		assert(srv.requests_served == 1u64 && lp.ctx.tick == 1u64)
+		let rx = std.bytes.Bytes.with_capacity(512u64)
+		let resp = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(!resp.ok && resp.error == "bad_params")
+	}
+}
+
+priv fn resolve_rpc_err(host: str, port: u16) -> Option<std.sys.DnsError> needs { std.sys.Dns } {
+	try {
+		let _ = agent_native.resolve_rpc(host, port)?
+		Option.None
+	} catch {
+		err => Option.Some(err),
+	}
+}
+
+test "agent_native resolve_rpc answers localhost and literals without DNS, resolves names in order, and rejects malformed hosts" {
+	provide { std.sys.Dns.Memory } {
+		// localhost answers both loopback families with no table entry, so no DNS call runs.
+		let local = agent_native.resolve_rpc("localhost", 7777u16)?
+		assert(local.len() == 2u64)
+		assert(local[0] == std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 7777u16 })
+		assert(local[1] == std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 7777u16, scope_id: 0u32 })
+
+		// Numeric IPv4 and IPv6 literals parse directly, again with no table entry.
+		assert(agent_native.resolve_rpc("127.0.0.1", 80u16)? == [std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 80u16 }])
+		assert(agent_native.resolve_rpc("::1", 80u16)? == [std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 80u16, scope_id: 0u32 }])
+		let tailscale = agent_native.resolve_rpc("100.94.70.9", 80u16)?
+		assert(tailscale.len() == 1u64 && tailscale[0].text() == "100.94.70.9:80")
+		let ula = agent_native.resolve_rpc("fd7a::1", 443u16)?
+		assert(ula.len() == 1u64 && ula[0].text() == "[fd7a::1]:443")
+
+		// A seeded name resolves through DNS, keeping the table's address order.
+		std.sys.DnsTable.set("game.example", ["10.0.0.5", "fd7a::5", "10.0.0.6"])
+		let resolved = agent_native.resolve_rpc("game.example", 9000u16)?
+		assert(resolved.len() == 3u64)
+		assert(resolved[0].text() == "10.0.0.5:9000")
+		assert(resolved[1].text() == "[fd7a::5]:9000")
+		assert(resolved[2].text() == "10.0.0.6:9000")
+
+		// A missing name is NotFound; a resolver error propagates unchanged.
+		assert(resolve_rpc_err("missing.example", 80u16) == Option.Some(std.sys.DnsError.NotFound { host: "missing.example" }))
+		std.sys.DnsTable.set_error("down.example", std.sys.DnsError.TemporaryFailure { host: "down.example" })
+		assert(resolve_rpc_err("down.example", 80u16) == Option.Some(std.sys.DnsError.TemporaryFailure { host: "down.example" }))
+
+		// Addresses the resolver returns that are not IP literals map to ServerFailure.
+		std.sys.DnsTable.set("broken.example", ["not-an-ip"])
+		assert(resolve_rpc_err("broken.example", 80u16) == Option.Some(std.sys.DnsError.ServerFailure { host: "broken.example" }))
+
+		// Malformed numeric shapes, empty, star, and bracketed forms fail InvalidHost without
+		// touching DNS: with an empty table a resolver call would answer NotFound instead.
+		for bad in ["10.0.0.300", "192.168.1", "::ggg", "", "*", "[::1]", "127.0.0.1]"] {
+			assert(resolve_rpc_err(bad, 80u16) == Option.Some(std.sys.DnsError.InvalidHost { host: bad.clone() }))
+		}
+	}
+}
+
+test "agent_native RpcServer.bind accepts bare IP literals and rejects hostnames, localhost, star, and brackets" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let v4 = agent_native.RpcServer.bind("127.0.0.1", 0u16, "BindV4")?
+		defer agent_native.RpcServer.close(move v4)
+		assert(v4.listen_addr == "127.0.0.1")
+		assert(v4.endpoint() == "127.0.0.1:${v4.port}")
+
+		let any = agent_native.RpcServer.bind("0.0.0.0", 0u16, "BindAny")?
+		defer agent_native.RpcServer.close(move any)
+		assert(any.listen_addr == "0.0.0.0")
+
+		// IPv6 loopback binds where the host supports it; the pure helpers are checked below either way.
+		let v6_ok = try {
+			let s = agent_native.RpcServer.bind("::1", 0u16, "BindV6")?
+			agent_native.RpcServer.close(move s)
+			true
+		} catch {
+			std.sys.IoError { .. } => false,
+		}
+		if v6_ok {
+			let v6 = agent_native.RpcServer.bind("::1", 0u16, "BindV6")?
+			defer agent_native.RpcServer.close(move v6)
+			assert(v6.listen_addr == "::1")
+			assert(v6.endpoint() == "[::1]:${v6.port}")
+		}
+
+		for bad in ["localhost", "*", "[::1]", "game.example", "10.0.0.300", ""] {
+			let bound = try {
+				let s = agent_native.RpcServer.bind(bad, 0u16, "BadBind")?
+				agent_native.RpcServer.close(move s)
+				true
+			} catch {
+				std.sys.IoError { .. } => false,
+			}
+			assert(!bound)
+			let parsed = try {
+				let _ = agent_native.parse_bind_ip(bad)?
+				true
+			} catch {
+				std.sys.IoError { .. } => false,
+			}
+			assert(!parsed)
+		}
+
+		assert(agent_native.parse_bind_ip("127.0.0.1")? == std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
+		assert(agent_native.parse_bind_ip("::1")? == std.sys.IpAddr.V6(std.sys.Ipv6Addr.LOCALHOST))
+	}
+}
+
+test "agent_native check_bind_policy allows loopback without a token and gates other binds on BLOODY_RPC_TOKEN" {
+	for host in ["127.0.0.1", "127.0.1.1", "::1", "::ffff:127.0.0.1"] {
+		assert(agent_native.check_bind_policy(host, "").is_ok())
+		assert(agent_native.is_loopback_ip(agent_native.parse_bind_ip(host)?))
+	}
+	for host in ["0.0.0.0", "::", "100.94.70.9", "::ffff:0.0.0.0", "::ffff:100.94.70.9"] {
+		assert(!agent_native.is_loopback_ip(agent_native.parse_bind_ip(host)?))
+		let msg = agent_native.check_bind_policy(host, "").err() ?? ""
+		assert(msg.contains("BLOODY_RPC_TOKEN"))
+		assert(msg.contains("tailscale serve --tcp"))
+		assert(msg.contains("ssh -L"))
+		assert(agent_native.check_bind_policy(host, "secret-token").is_ok())
+	}
+	for bad in ["localhost", "*", "[::1]", "game.example"] {
+		let msg = agent_native.check_bind_policy(bad, "secret-token").err() ?? ""
+		assert(msg.contains("--host expects an IPv4 or IPv6 literal"))
+	}
+	assert(agent_native.format_endpoint("127.0.0.1", 7777u16) == "127.0.0.1:7777")
+	assert(agent_native.format_endpoint("::1", 7777u16) == "[::1]:7777")
+}
+
+test "agent_native RpcDial dials a live loopback listener without blocking and completes an RPC call" {
+	provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "DialGame")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let tick: u64 = 1u64
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: srv.port }
+
+		let dial = agent_native.RpcDial.start(addr)?
+		// step answers promptly on every call, whether the dial is still pending or ready.
+		let state = dial.step()
+		assert(state is agent_native.RpcDialState.Pending || state is agent_native.RpcDialState.Ready)
+		let t_dial = std.time.Timer.start()
+		let idle_dial: u32 = 0u32
+		while state is agent_native.RpcDialState.Pending && t_dial.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			state = dial.step()
+			if state is agent_native.RpcDialState.Pending {
+				rpc_poll_yield(mut idle_dial)
+			}
+		}
+		assert(state is agent_native.RpcDialState.Ready)
+
+		let cli = dial.into_client()
+		defer agent_native.RpcClient.close(move cli)
+		cli.set_nonblocking()?
+		let id = cli.send("studio.status", "{}")
+		let answer: Option<agent.RpcResponse> = .None
+		let t_resp = std.time.Timer.start()
+		let idle_resp: u32 = 0u32
+		while t_resp.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = srv.poll_once(mut w, mut tick, 16667u64) { mut _w, move _c, mut _t => {} }
+			answer = cli.take_response()
+			if answer.is_some() { break }
+			rpc_poll_yield(mut idle_resp)
+		}
+		let .Some(resp) = answer else { assert(false); return () }
+		assert(resp.ok && resp.id == id)
+		assert(cli.bytes_received > 0u64)
+	}
+}
+
+test "agent_native RpcDial stays Pending across steps until readiness and cancel releases a pending dial" {
+	provide { std.sys.Net.Live, std.sys.Poll.Test } {
+		// Connect to a loopback listener under Poll.Test (which reports no readiness until
+		// injected) and register the socket as an in-progress dial without relying on OS
+		// listen-backlog overflow behavior.
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1i32 })?
+		defer std.sys.Net.close_quiet(move listener)
+		let port = std.sys.Net.local_port(listener)?
+		let dial_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+
+		let dial = match std.sys.Net.connect_start(dial_addr)? {
+			std.os.TcpConnectStart.InProgress { fd } => register_in_progress_dial(move fd)?,
+			std.os.TcpConnectStart.Connected { fd } => register_in_progress_dial(move fd)?,
+		}
+
+		// Poll.Test injects no readiness, so step must answer Pending on every call, never
+		// Ready speculatively.
+		for _ in 0u32..3u32 {
+			let state = dial.step()
+			assert(state is agent_native.RpcDialState.Pending)
+		}
+
+		// Cancel releases the pending dial: deregisters the socket, closes the poller,
+		// and closes the socket.
+		agent_native.RpcDial.cancel(move dial)
+	}
+}
+
+test "agent_native RpcClient counts every received byte in bytes_received, even mid-frame" {
+	provide { std.sys.Net.Live, std.sys.Clock.Live } {
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+		defer std.sys.Net.close_quiet(move listener)
+		std.sys.Net.set_nonblocking(listener, true)?
+		let port = std.sys.Net.local_port(listener)?
+		let cli = agent_native.RpcClient.connect_loopback(port)?
+		defer agent_native.RpcClient.close(move cli)
+		let peer = wait_accept(listener)?
+		defer std.sys.Net.close_quiet(move peer)
+		cli.set_nonblocking()?
+		assert(cli.bytes_received == 0u64)
+
+		let line = agent.ok_response(1u64, "{}")
+		let half = line.len() / 2u64
+		std.sys.Net.send(peer, line[0u64..half])?
+		// The first chunk is counted before any complete response exists.
+		let t_b1 = std.time.Timer.start()
+		let idle_b1: u32 = 0u32
+		while t_b1.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let _ = cli.take_response()
+			if cli.bytes_received > 0u64 { break }
+			rpc_poll_yield(mut idle_b1)
+		}
+		assert(cli.bytes_received > 0u64 && cli.bytes_received <= half)
+		assert(cli.take_response().is_none() && !cli.broken)
+
+		std.sys.Net.send(peer, "${line[half..line.len()]}\n")?
+		let got: Option<agent.RpcResponse> = .None
+		let t_b2 = std.time.Timer.start()
+		let idle_b2: u32 = 0u32
+		while t_b2.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			got = cli.take_response()
+			if got.is_some() { break }
+			rpc_poll_yield(mut idle_b2)
+		}
+		assert(got.is_some() && !cli.broken)
+		// Every byte on the wire was counted exactly once.
+		assert(cli.bytes_received == line.len() + 1u64)
+	}
+}
+
+test "poll_with_app applies sim.input and RpcClient.call returns ID-0 server errors" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "InputAndErr")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() }
+		let app = RpcBridgeApp {
+			world: w,
+			demo: RpcBridgePlugin { gain: 1.0f32, enabled: true, commands_seen: 0u64, fixed_steps: 0u64, last_item_x: 0 },
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+		let inp = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 1u64, method: "sim.input", params_json: "{\"frame\":{\"axis_y\":2.0,\"action_bits\":5},\"hold_ticks\":1}" })}\n"
+		let stp = "${std.json.encode(agent.RpcRequest { jsonrpc: "2.0", id: 2u64, method: "sim.step", params_json: "{\"ticks\":1}" })}\n"
+		std.sys.Net.send(cli.fd, "${inp}${stp}")?
+		let t_inp = std.time.Timer.start()
+		let idle_inp: u32 = 0u32
+		while t_inp.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 2u64 && pend == 0u64 { break }
+			rpc_poll_yield(mut idle_inp)
+		}
+		assert(lp.ctx.input.axis_y == 2.0f32 && lp.ctx.input.action_bits == 5u64)
+		let rx = std.bytes.Bytes.with_capacity(512u64)
+		let resp = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(resp.ok && resp.result_json == "{\"queued_tick\":1,\"hold_ticks\":1}")
+		let step_resp = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(step_resp.ok && std.json.decode<agent.StepResult>(step_resp.result_json)? == agent.StepResult { ticks_run: 1u64, matched: true })
+
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4i32 })?
+		defer std.sys.Net.close_quiet(move listener)
+		std.sys.Net.set_nonblocking(listener, true)?
+		let err_port = std.sys.Net.local_port(listener)?
+		let c2 = agent_native.RpcClient.connect_loopback(err_port)?
+		defer agent_native.RpcClient.close(move c2)
+		let peer = wait_accept(listener)?
+		defer std.sys.Net.close_quiet(move peer)
+		std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":0,\"ok\":false,\"result_json\":\"\",\"error\":\"request_too_large\"}\n")?
+		let .Some(r0) = c2.call("scene.edit", "{}") else { assert(false); return () }
+		assert(!r0.ok && r0.id == 0u64 && r0.error == "request_too_large")
+	}
+}
+
+@derive(Copy, std.Eq, std.Show, std.Json, bind.Pack)
+priv struct StudioTestGravity {
+	pub x: f64
+	pub y: f64
+}
+
+@derive(ecs.World)
+priv struct StudioResourceWorld {
+	pub entities: ecs.Entities
+	pub items: ecs.Dense<StudioTestComp>
+	@ecs.World(kind: "resource")
+	pub gravity: ecs.Resource<StudioTestGravity>
+}
+
+test "studio.inspect_entity skips singleton resource tables for live, empty, dead, and invalid entities" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "ResourceInspect")?
+		defer agent_native.RpcServer.close(move srv)
+		let w = StudioResourceWorld {
+			entities: ecs.Entities.new(),
+			items: ecs.Dense.new<StudioTestComp>(),
+			gravity: ecs.Resource.new(StudioTestGravity { x: 3.0, y: 4.0 }, 1u64),
+		}
+		let populated = w.entities.spawn()
+		w.items.insert(populated, StudioTestComp { x: 7, y: 9 }, 1u64)
+		let empty = w.entities.spawn()
+		let dead = bloody_core.Entity { index: 77u32, gen: 3u32 }
+
+		let pop_rows = entity_rows(w, populated)
+		assert(pop_rows.len() == 1u64 && pop_rows[0].table_name == "items" && pop_rows[0].json_value == "{\"x\":7,\"y\":9}")
+		assert(entity_rows(w, empty).is_empty())
+		assert(entity_rows(w, dead).is_empty())
+		assert(entity_rows(w, bloody_core.ENTITY_INVALID).is_empty())
+
+		for (idx, ent) in [(0u64, populated), (1u64, empty), (2u64, dead), (3u64, bloody_core.ENTITY_INVALID)] {
+			let req = agent.RpcRequest {
+				id: idx + 1u64,
+				method: "studio.inspect_entity",
+				params_json: std.json.encode(agent.EntityParam { entity: ent }),
+			}
+			let out = srv.dispatch_studio_or_agent(mut w, req, 1u64, 0u64)
+			let resp = std.json.decode<agent.RpcResponse>(out.response_json)?
+			assert(resp.ok)
+			let rows = std.json.decode<Vec<agent_native.EntityRowJson>>(resp.result_json)?
+			if idx == 0u64 {
+				assert(rows.len() == 1u64 && rows[0].table_name == "items")
+			} else {
+				assert(rows.is_empty())
+			}
+		}
+	}
+}
+
+test "RpcClient.call_for_world breaks connection on id=0 ok=true or mismatched/stale response id" {
+	provide { std.sys.Net.Live, std.sys.Clock.Live } {
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8i32 })?
+		defer std.sys.Net.close_quiet(move listener)
+		std.sys.Net.set_nonblocking(listener, true)?
+		let port = std.sys.Net.local_port(listener)?
+
+		// id == 0 && ok == true must break connection and return None.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			std.sys.Net.send(peer, "{\"jsonrpc\":\"2.0\",\"id\":0,\"ok\":true,\"result_json\":\"{}\",\"error\":\"\"}\n")?
+			assert(cli.call("studio.status", "{}").is_none())
+			assert(cli.broken)
+		}
+
+		// Stale resp.id < id must break connection immediately instead of retrying.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			std.sys.Net.send(peer, "${agent.ok_response(1u64, "{}")}\n")?
+			let .Some(r1) = cli.call("studio.status", "{}") else { assert(false); return () }
+			assert(r1.ok && r1.id == 1u64 && !cli.broken)
+			std.sys.Net.send(peer, "${agent.ok_response(1u64, "{}")}\n${agent.ok_response(2u64, "{}")}\n")?
+			assert(cli.call("studio.status", "{}").is_none())
+			assert(cli.broken)
+		}
+
+		// Future resp.id > id must break connection and return None.
+		if true {
+			let cli = agent_native.RpcClient.connect_loopback(port)?
+			defer agent_native.RpcClient.close(move cli)
+			let peer = wait_accept(listener)?
+			defer std.sys.Net.close_quiet(move peer)
+			std.sys.Net.send(peer, "${agent.ok_response(99u64, "{}")}\n")?
+			assert(cli.call("studio.status", "{}").is_none())
+			assert(cli.broken)
+		}
+	}
+}
+
+@derive(Copy)
+priv struct PipelineOrderPlugin {
+	pub armed: bool = false
+	pub armed_before_step: bool = false
+	pub paused_during_step: bool = false
+	pub paused_on_event: bool = false
+	pub saw_space_pressed: bool = false
+	pub saw_text_non_empty: bool = false
+	pub axis_sum: f32 = 0.0f32
+	pub steps: u64 = 0u64
+}
+
+impl plugin.Plugin for PipelineOrderPlugin {
+	fn meta(_p: PipelineOrderPlugin) -> plugin.PluginMeta {
+		plugin.PluginMeta { id: "pipe.order", name: "Pipeline Order", version: "1.0" }
+	}
+	fn init(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn fixed_update(mut p: PipelineOrderPlugin, mut ctx: plugin.PluginCtx) {
+		if p.steps == 0u64 {
+			p.armed_before_step = p.armed
+			p.paused_during_step = ctx.paused
+		}
+		if ctx.input.is_hid_pressed(input.HID_SPACE) {
+			p.saw_space_pressed = true
+		}
+		if !ctx.input.text_utf8.is_empty() {
+			p.saw_text_non_empty = true
+		}
+		p.steps += 1u64
+		p.axis_sum += ctx.input.axis_y
+		let _ = ctx.world_spawn()
+	}
+	fn update(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn post_update(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
+	fn extract(_p: PipelineOrderPlugin, mut _rw: render.RenderWorld) {}
+	fn studio_view(p: PipelineOrderPlugin, query: agent.StudioQuery) -> Option<agent.StudioContribution> {
+		.Some(agent.StudioContribution {
+			id: "pipe.order",
+			name: "Pipeline Order",
+			widgets: [
+				agent.StudioWidget.Toggle { id: "armed", label: "Armed", value: p.armed },
+				agent.StudioWidget.Toggle { id: "paused", label: "Paused", value: query.paused },
+			],
+		})
+	}
+	fn on_studio_event(mut p: PipelineOrderPlugin, ev: agent.StudioEvent, mut ctx: plugin.PluginCtx) -> bool {
+		if ev is agent.StudioEvent.Command { command_id, .. } {
+			if command_id == "arm" {
+				p.armed = true
+				p.paused_on_event = ctx.paused
+				return true
+			}
+			if command_id == "spawn_arm" {
+				p.armed = true
+				p.paused_on_event = ctx.paused
+				let _ = ctx.world_spawn()
+				return true
+			}
+		}
+		false
+	}
+	fn shutdown(mut _p: PipelineOrderPlugin, mut _ctx: plugin.PluginCtx) {}
+}
+
+@derive(plugin.App)
+priv struct PipelineOrderApp {
+	@plugin.App(kind: "world")
+	pub world: StudioTestWorld
+
+	@plugin.App(order: "10")
+	pub pipe: PipelineOrderPlugin
+}
+
+test "poll_app_with executes pipelined sim.step, sim.input, studio.status, and world.entities in order" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "PipelineGame")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = PipelineOrderApp {
+			world: StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() },
+			pipe: PipelineOrderPlugin {},
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let arm_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "pipe.order",
+			event: agent.StudioEvent.Command { command_id: "arm", params_json: "{}" },
+		})
+		let reqs: Vec<str> = [
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.pause" }),
+			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.plugin_event", params_json: arm_ev }),
+			std.json.encode(agent.RpcRequest { id: 3u64, method: "sim.input", params_json: "{\"frame\":{\"axis_y\":2.0},\"hold_ticks\":2}" }),
+			std.json.encode(agent.RpcRequest { id: 4u64, method: "sim.step", params_json: "{\"ticks\":2}" }),
+			std.json.encode(agent.RpcRequest { id: 5u64, method: "studio.status" }),
+			std.json.encode(agent.RpcRequest { id: 6u64, method: "world.entities" }),
+			std.json.encode(agent.RpcRequest { id: 7u64, method: "sim.input", params_json: "{\"frame\":{\"axis_y\":5.0},\"hold_ticks\":1}" }),
+			std.json.encode(agent.RpcRequest { id: 8u64, method: "sim.step", params_json: "{\"ticks\":1}" }),
+			std.json.encode(agent.RpcRequest { id: 9u64, method: "studio.status" }),
+			std.json.encode(agent.RpcRequest { id: 10u64, method: "world.entities" }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+
+		let cb_steps: u64 = 0u64
+		let t_pipe = std.time.Timer.start()
+		let idle_pipe: u32 = 0u32
+		while t_pipe.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let (_, pend) = srv.poll_app_with(mut lp, mut app, 16000u64) { mut _a, _t, _dt =>
+				cb_steps += 1u64
+			}
+			if srv.requests_served >= 10u64 && pend == 0u64 { break }
+			rpc_poll_yield(mut idle_pipe)
+		}
+		assert(srv.requests_served == 10u64 && cb_steps == 3u64)
+		assert(app.pipe.armed_before_step && app.pipe.paused_during_step)
+		assert(app.pipe.steps == 3u64 && std.f32.abs(app.pipe.axis_sum - 9.0f32) < 0.001f32)
+
+		let rx = std.bytes.Bytes.with_capacity(2048u64)
+		let resps: Vec<agent.RpcResponse> = []
+		for _ in 0u64..10u64 {
+			let r = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+			assert(r.ok)
+			resps.push(r)
+		}
+		let st1 = std.json.decode<agent_native.StudioStatus>(resps[4].result_json)?
+		let ents1 = std.json.decode<agent.EntitiesResult>(resps[5].result_json)?
+		assert(st1.tick == 2u64 && st1.paused && st1.entity_count == 2u64 && ents1.entities.len() == 2u64 && ents1.total_count == 2u64)
+
+		let st2 = std.json.decode<agent_native.StudioStatus>(resps[8].result_json)?
+		let ents2 = std.json.decode<agent.EntitiesResult>(resps[9].result_json)?
+		assert(st2.tick == 3u64 && st2.paused && st2.entity_count == 3u64 && ents2.entities.len() == 3u64 && ents2.total_count == 3u64)
+	}
+}
+
+test "poll_app_with drains plugin_event and refreshes contributions for pipelined pause, status, entities, and contributions" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "PipelinePluginOrder")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = PipelineOrderApp {
+			world: StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() },
+			pipe: PipelineOrderPlugin {},
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let spawn_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "pipe.order",
+			event: agent.StudioEvent.Command { command_id: "spawn_arm", params_json: "{}" },
+		})
+		let reqs: Vec<str> = [
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.pause" }),
+			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.plugin_event", params_json: spawn_ev }),
+			std.json.encode(agent.RpcRequest { id: 3u64, method: "studio.status" }),
+			std.json.encode(agent.RpcRequest { id: 4u64, method: "world.entities" }),
+			std.json.encode(agent.RpcRequest { id: 5u64, method: "studio.contributions" }),
+			std.json.encode(agent.RpcRequest { id: 6u64, method: "studio.resume" }),
+			std.json.encode(agent.RpcRequest { id: 7u64, method: "studio.contributions" }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+
+		let t_pl = std.time.Timer.start()
+		let idle_pl: u32 = 0u32
+		while t_pl.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 7u64 && pend == 0u64 { break }
+			rpc_poll_yield(mut idle_pl)
+		}
+		assert(srv.requests_served == 7u64)
+		assert(app.pipe.armed && app.pipe.paused_on_event && !srv.paused && !lp.ctx.paused)
+
+		let rx = std.bytes.Bytes.with_capacity(4096u64)
+		let resps: Vec<agent.RpcResponse> = []
+		for _ in 0u64..7u64 {
+			let r = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+			assert(r.ok)
+			resps.push(r)
+		}
+		let st = std.json.decode<agent_native.StudioStatus>(resps[2].result_json)?
+		let ents = std.json.decode<agent.EntitiesResult>(resps[3].result_json)?
+		let contribs_paused = std.json.decode<Vec<agent.StudioContribution>>(resps[4].result_json)?
+		let contribs_resumed = std.json.decode<Vec<agent.StudioContribution>>(resps[6].result_json)?
+
+		assert(st.paused && st.entity_count == 1u64 && ents.entities.len() == 1u64 && ents.total_count == 1u64)
+		assert(contribs_paused.len() == 1u64)
+		assert(contribs_paused[0].widgets[0] == agent.StudioWidget.Toggle { id: "armed", label: "Armed", value: true })
+		assert(contribs_paused[0].widgets[1] == agent.StudioWidget.Toggle { id: "paused", label: "Paused", value: true })
+		assert(contribs_resumed.len() == 1u64)
+		assert(contribs_resumed[0].widgets[0] == agent.StudioWidget.Toggle { id: "armed", label: "Armed", value: true })
+		assert(contribs_resumed[0].widgets[1] == agent.StudioWidget.Toggle { id: "paused", label: "Paused", value: false })
+	}
+}
+
+test "poll_app_with reports not_handled for rejected or unknown named plugin events and succeeds for handled events and wildcard broadcasts" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "PluginEventStatus")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = PipelineOrderApp {
+			world: StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() },
+			pipe: PipelineOrderPlugin {},
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+
+		let rejected_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "pipe.order",
+			event: agent.StudioEvent.Command { command_id: "bogus", params_json: "{}" },
+		})
+		let unknown_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "missing.plugin",
+			event: agent.StudioEvent.Command { command_id: "arm", params_json: "{}" },
+		})
+		let handled_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "pipe.order",
+			event: agent.StudioEvent.Command { command_id: "arm", params_json: "{}" },
+		})
+		let wild_unhandled_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "*",
+			event: agent.StudioEvent.PlayStateChanged { paused: true, tick: 0u64 },
+		})
+		let wild_handled_ev = std.json.encode(agent.PluginEventEnvelope {
+			plugin_id: "*",
+			event: agent.StudioEvent.Command { command_id: "arm", params_json: "{}" },
+		})
+		let reqs: Vec<str> = [
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.plugin_event", params_json: rejected_ev }),
+			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.plugin_event", params_json: unknown_ev }),
+			std.json.encode(agent.RpcRequest { id: 3u64, method: "studio.plugin_event", params_json: "not json" }),
+			std.json.encode(agent.RpcRequest { id: 4u64, method: "studio.plugin_event", params_json: handled_ev }),
+			std.json.encode(agent.RpcRequest { id: 5u64, method: "studio.plugin_event", params_json: wild_unhandled_ev }),
+			std.json.encode(agent.RpcRequest { id: 6u64, method: "studio.plugin_event", params_json: wild_handled_ev }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+
+		let t_ev = std.time.Timer.start()
+		let idle_ev: u32 = 0u32
+		while t_ev.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 6u64 && pend == 0u64 { break }
+			rpc_poll_yield(mut idle_ev)
+		}
+		assert(srv.requests_served == 6u64 && app.pipe.armed)
+
+		let rx = std.bytes.Bytes.with_capacity(4096u64)
+		let r1 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r3 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r4 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r5 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r6 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+
+		assert(!r1.ok && r1.error == "not_handled")
+		assert(!r2.ok && r2.error == "not_handled")
+		assert(!r3.ok && r3.error == "bad_plugin_event_params")
+		assert(r4.ok && std.json.decode<agent.PluginEventResult>(r4.result_json)? == agent.PluginEventResult { handled: 1u64, plugin_id: "pipe.order" })
+		assert(r5.ok && std.json.decode<agent.PluginEventResult>(r5.result_json)? == agent.PluginEventResult { handled: 0u64, plugin_id: "*" })
+		assert(r6.ok && std.json.decode<agent.PluginEventResult>(r6.result_json)? == agent.PluginEventResult { handled: 1u64, plugin_id: "*" })
+	}
+}
+
+test "poll_with_app clears pending accumulated input when RPC pauses and resumes within one poll" {
+	provide { std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Live } {
+		let srv = agent_native.RpcServer.bind_loopback(0u16, "RpcPauseClearsPending")?
+		defer agent_native.RpcServer.close(move srv)
+		let app = PipelineOrderApp {
+			world: StudioTestWorld { entities: ecs.Entities.new(), items: ecs.Dense.new<StudioTestComp>() },
+			pipe: PipelineOrderPlugin {},
+		}
+		let lp = plugin.AppLoop.new(60u32)
+		assert(lp.startup(mut app).ok)
+
+		// Queue transient input on a zero-tick half-frame.
+		let half_dt = 0.5f32 / 60.0f32
+		let f1 = input.InputFrame.empty(0u64)
+		f1.append_text("old")
+		f1.hid_pressed.set(input.HID_SPACE)
+		let steps0 = lp.step_frame_with(mut app, half_dt, f1, input.HidKeys.empty()) { _, _, _ => () }
+		assert(steps0 == 0u32)
+
+		let cli = agent_native.RpcClient.connect_loopback(srv.port)?
+		defer agent_native.RpcClient.close(move cli)
+		let reqs: Vec<str> = [
+			std.json.encode(agent.RpcRequest { id: 1u64, method: "studio.pause", params_json: "{}" }),
+			std.json.encode(agent.RpcRequest { id: 2u64, method: "studio.resume", params_json: "{}" }),
+		]
+		std.sys.Net.send(cli.fd, "${std.text.join(reqs, "\n")}\n")?
+		let t_inp = std.time.Timer.start()
+		let idle_inp: u32 = 0u32
+		while t_inp.elapsed_ms() < RPC_WAIT_DEADLINE_MS {
+			let (_, pend) = srv.poll_with_app(mut lp, mut app, 16000u64)
+			if srv.requests_served >= 2u64 && pend == 0u64 { break }
+			rpc_poll_yield(mut idle_inp)
+		}
+		assert(srv.requests_served == 2u64 && !lp.ctx.paused)
+		let rx = std.bytes.Bytes.with_capacity(1024u64)
+		let r1 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		let r2 = std.json.decode<agent.RpcResponse>(read_line_from_buf(cli.fd, mut rx)?)?
+		assert(r1.ok && r2.ok)
+
+		// Next half-frame triggers a fixed tick; cleared pending input must not leak "old" or Space.
+		let steps1 = lp.step_frame_with(mut app, half_dt, input.InputFrame.empty(0u64), input.HidKeys.empty()) { _, _, _ => () }
+		assert(steps1 == 1u32)
+		assert(app.pipe.steps == 1u64)
+		assert(!app.pipe.saw_space_pressed && !app.pipe.saw_text_non_empty)
+	}
+}
+
+test "read_line_from_buf enforces nonblocking deadline on silent socket" {
+	provide { std.sys.Net.Live, std.sys.Clock.Live } {
+		let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0u16 }
+		let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4i32 })?
+		defer std.sys.Net.close_quiet(move listener)
+		std.sys.Net.set_nonblocking(listener, true)?
+		let port = std.sys.Net.local_port(listener)?
+
+		let cli = agent_native.RpcClient.connect_loopback(port)?
+		defer agent_native.RpcClient.close(move cli)
+		let peer = wait_accept(listener)?
+		defer std.sys.Net.close_quiet(move peer)
+
+		let rx = std.bytes.Bytes.with_capacity(64u64)
+		let t = std.time.Timer.start()
+		let timed_out = try {
+			let _ = read_line_from_buf_within(cli.fd, mut rx, 40u64)?
+			false
+		} catch {
+			std.sys.IoError { kind, .. } => kind is std.sys.IoKind.TimedOut,
+			std.Malformed { .. } => false,
+		}
+		assert(timed_out && t.elapsed_ms() < 2000u64)
+	}
+}

@@ -393,7 +393,7 @@ Games expose the `serve` command by calling `scene_native.serve` with a `scene_n
 
 ## Studio multi-client behavior
 
-Run `/tmp/bloody_studio attach [target] [--host <host>] [--port <port>]` to connect Bloody Studio to a server. The default target is `127.0.0.1:7777`. The positional target accepts these forms: `7777`, `100.94.70.9`, `100.94.70.9:7777`, `dev-box`, `dev-box:7777`, `[fd7a::1]:7777`, `fd7a::1`. Studio reads `BLOODY_RPC_TOKEN` from the environment. There is no `--token` flag. Studio ignores `BLOODY_RPC_HOST` and `BLOODY_RPC_PORT` so `studio attach 7777` never silently connects to another machine. Multiple Studio windows and `inspect_cli` agents can attach to the same server concurrently. Pass `--out <file.png>` to render a PNG image of Studio with the first entity selected and exit without opening a window.
+Run `/tmp/bloody_studio attach [target] [--host <host>] [--port <port>]` to connect Bloody Studio to a server. The default target is `127.0.0.1:7777`. The positional target accepts these forms: `7777`, `100.94.70.9`, `100.94.70.9:7777`, `dev-box`, `dev-box:7777`, `[fd7a::1]:7777`, `fd7a::1`. Studio reads `BLOODY_RPC_TOKEN` from the environment. There is no `--token` flag. Studio ignores `BLOODY_RPC_HOST` and `BLOODY_RPC_PORT` so `studio attach 7777` never silently connects to another machine. Multiple Studio windows and `inspect_cli` agents can attach to the same server concurrently. Pass `--out <file.png>` to render a PNG image of Studio with the first entity selected and exit without opening a window. When a headless fallback writes a default PNG without `--out`, Studio writes under `$TMPDIR/bloody-proofs/` when `TMPDIR` is set and under `bloody-proofs/` otherwise.
 
 ### Connections and synchronization
 

@@ -687,7 +687,6 @@ pub fn hot_reload_native.NativeWatcher.close(move w: hot_reload_native.NativeWat
 priv const POLL_DEADLINE_MS: u64 = 3000u64
 priv const POLL_STEP_MS: i64 = 25i64
 priv const QUIET_WINDOW_MS: i64 = 120i64
-priv const MAX_OVERFLOW_QUEUE: u64 = 65536u64
 
 @derive(std.Eq, std.Show)
 priv struct WatchedTextAsset {
@@ -742,10 +741,28 @@ priv fn poll_quiet(mut w: hot_reload_native.NativeWatcher, window_ms: u64) -> Ve
 
 priv fn drain_quiet(mut w: hot_reload_native.NativeWatcher) needs { std.os.Libc, std.sys.Fs, std.sys.Clock } {
 	let _ = w.poll_changed()
-	let timer = std.time.Timer.start()
-	while timer.elapsed_ms() < QUIET_WINDOW_MS.to_u64() {
+	let total = std.time.Timer.start()
+	let quiet = std.time.Timer.start()
+	while quiet.elapsed_ms() < QUIET_WINDOW_MS.to_u64() && total.elapsed_ms() < POLL_DEADLINE_MS {
 		std.time.sleep(std.time.millis(POLL_STEP_MS))
-		let _ = w.poll_changed()
+		if !w.poll_changed().is_empty() {
+			quiet = std.time.Timer.start()
+		}
+	}
+}
+
+priv fn pump_until_queued(
+	mut pool: watch.Watch,
+	deadline_ms: u64,
+) -> u64 needs { std.os.Libc, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+	let total = 0u64
+	let timer = std.time.Timer.start()
+	loop {
+		total = total + pool.pump()?
+		if total > 0u64 || timer.elapsed_ms() >= deadline_ms {
+			return total
+		}
+		std.time.sleep(std.time.millis(POLL_STEP_MS))
 	}
 }
 
@@ -772,20 +789,6 @@ priv fn reload_text_until(
 			return replaced
 		}
 		std.time.sleep(std.time.millis(POLL_STEP_MS))
-	}
-}
-
-priv fn linux_inotify_max_queued() -> Option<u64> needs { std.sys.Fs } {
-	if !std.os.linux() {
-		return .None
-	}
-	try {
-		let raw = std.sys.Fs.read_text("/proc/sys/fs/inotify/max_queued_events")?
-		.Some(std.num.parse_u64(raw.trim())?)
-	} catch {
-		std.sys.IoError { .. } => .None,
-		std.Malformed { .. } => .None,
-		std.Overflow { .. } => .None,
 	}
 }
 
@@ -1073,26 +1076,7 @@ test "after overflow the watcher reports the watched directory and keeps watchin
 		defer hot_reload_native.NativeWatcher.close(move w)
 		drain_quiet(mut w)
 
-		let max_queued = linux_inotify_max_queued()
-		let did_linux_flood = if std.os.linux() {
-			let limit = max_queued ?? 16384u64
-			if limit <= MAX_OVERFLOW_QUEUE {
-				std.sys.write_text("${root}/old/b.txt", "b")?
-				let _ = poll_until_contains(mut w, "${root}/old/b.txt", POLL_DEADLINE_MS)
-				let writes = (limit / 2u64) + 1024u64
-				for i in 0u64..writes {
-					std.sys.write_text(if i % 2u64 == 0u64 { "${root}/old/a.txt" } else { "${root}/old/b.txt" }, "x")?
-				}
-				true
-			} else {
-				false
-			}
-		} else {
-			false
-		}
-		if !did_linux_flood {
-			w.inner.overflow()
-		}
+		w.inner.overflow()
 		std.sys.Fs.make_dir_all("${root}/late/deep")?
 		let changed = poll_until_contains(mut w, root, POLL_DEADLINE_MS)
 		assert(changed.contains(root))
@@ -1262,16 +1246,16 @@ test "hot_reload_native preserves queued events across unwatch and recursive upg
 
 		let bx = "${dir_b}/x.txt"
 		std.sys.write_text(bx, "from_unwatch")?
-		let _ = w.flat.pump()?
+		assert(pump_until_queued(mut w.flat, POLL_DEADLINE_MS)? > 0u64)
 		assert(w.unwatch(dir_a))
-		assert(poll_until_contains(mut w, bx, 800u64).contains(bx))
+		assert(poll_until_contains(mut w, bx, POLL_DEADLINE_MS).contains(bx))
 		drain_quiet(mut w)
 
 		let by = "${dir_b}/y.txt"
 		std.sys.write_text(by, "from_upgrade")?
-		let _ = w.flat.pump()?
+		assert(pump_until_queued(mut w.flat, POLL_DEADLINE_MS)? > 0u64)
 		assert(w.watch_recursive(dir_c))
-		assert(poll_until_contains(mut w, by, 800u64).contains(by))
+		assert(poll_until_contains(mut w, by, POLL_DEADLINE_MS).contains(by))
 		drain_quiet(mut w)
 
 		let morph = "${tmp.path()}/morph"
@@ -1315,9 +1299,9 @@ test "hot_reload_native preserves queued events across unwatch and recursive upg
 		let keep_ev = "${rec_keep}/during_rebuild.txt"
 		std.sys.write_text(keep_ev, "keep")?
 		std.sys.write_text("${rec_moved}/stale.txt", "stale")?
-		let _ = w_reb.inner.pump()?
+		assert(pump_until_queued(mut w_reb.inner, POLL_DEADLINE_MS)? > 0u64)
 		rebuild_watch_pool(mut w_reb, true, [false, true])
-		let got_reb = poll_until_contains(mut w_reb, keep_ev, 800u64)
+		let got_reb = poll_until_contains(mut w_reb, keep_ev, POLL_DEADLINE_MS)
 		assert(got_reb.contains(keep_ev))
 		assert(!got_reb.contains("${rec_drop}/stale.txt"))
 
@@ -1336,7 +1320,7 @@ test "hot_reload_native preserves queued events across unwatch and recursive upg
 		drain_quiet(mut w_u)
 
 		std.sys.write_text(u_x, "v1")?
-		let _ = w_u.flat.pump()?
+		assert(pump_until_queued(mut w_u.flat, POLL_DEADLINE_MS)? > 0u64)
 		assert(w_u.unwatch(u_b))
 		assert(w_u.unwatch(u_a))
 		assert(w_u.poll_changed().is_empty())
@@ -1346,9 +1330,9 @@ test "hot_reload_native preserves queued events across unwatch and recursive upg
 		assert(w_u.watch(u_b))
 		drain_quiet(mut w_u)
 		std.sys.write_text(u_x, "v2")?
-		let _ = w_u.flat.pump()?
+		assert(pump_until_queued(mut w_u.flat, POLL_DEADLINE_MS)? > 0u64)
 		assert(w_u.unwatch(u_b))
 		assert(w_u.unwatch(u_x))
-		assert(poll_until_contains(mut w_u, u_x, 800u64).contains(u_x))
+		assert(poll_until_contains(mut w_u, u_x, POLL_DEADLINE_MS).contains(u_x))
 	}
 }

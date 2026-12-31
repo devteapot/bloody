@@ -16,7 +16,7 @@ pub enum scene.Change {
 	/// `before` is `.None` if the entity must not have a row in `table` yet.
 	SetRow { scene: str, id: str, table: str, before: Option<str>, row: str }
 	RemoveRow { scene: str, id: str, table: str, before: str }
-	/// Creates an entity whose ID is `prefix`, a hyphen and eight random hex digits.
+	/// Creates an entity whose ID is `prefix`, a hyphen and eight hex digits derived from the caller's seed.
 	Spawn { scene: str, prefix: str, rows: Vec<scene.Row> }
 	/// Also deletes every descendant in the scene's `ecs.ChildOf` tables.
 	Delete { scene: str, id: str }
@@ -35,19 +35,159 @@ pub struct scene.Delta {
 
 /// Returns the path of the changed file under the directory that holds the scenes.
 pub fn scene.Delta.path(delta: scene.Delta) -> str {
-	"${delta.scene}/${file_name(delta.id)}"
+	"${delta.scene}/${scene.file_name(delta.id)}"
 }
 
 /// The edits that one client can undo and redo. The last entry of each list is the next one to use.
 /// An entry holds the deltas that were applied last, so an entry in `redo` describes the undo.
-@derive(std.Eq, std.Show)
+@derive(std.Show)
 pub struct scene.History {
 	pub undo: Vec<Vec<scene.Delta>> = []
 	pub redo: Vec<Vec<scene.Delta>> = []
+	pub rev: u64 = 0u64
+	pub instance_id: u64 = 0u64
+}
+
+impl std.Eq for scene.History {
+	fn eq(a: scene.History, b: scene.History) -> bool {
+		a.undo == b.undo && a.redo == b.redo
+	}
+}
+
+/// Error returned when committing a `StagedEdit` whose `SceneSet`, `History`, or world changed since staging.
+@derive(Copy, std.Eq, std.Show)
+pub enum scene.EditError {
+	StaleStage {
+		expected_set_rev: u64
+		actual_set_rev: u64
+		expected_history_rev: u64
+		actual_history_rev: u64
+	}
 }
 
 pub fn scene.History.new() -> scene.History {
-	scene.History {}
+	scene.History { instance_id: next_instance_id() }
+}
+
+priv fn hash_u64(mut h: std.hash.Blake3, v: u64) {
+	let buf: Vec<u8> = [
+		(v & 255u64).to_u8(),
+		((v >> 8u64) & 255u64).to_u8(),
+		((v >> 16u64) & 255u64).to_u8(),
+		((v >> 24u64) & 255u64).to_u8(),
+		((v >> 32u64) & 255u64).to_u8(),
+		((v >> 40u64) & 255u64).to_u8(),
+		((v >> 48u64) & 255u64).to_u8(),
+		((v >> 56u64) & 255u64).to_u8(),
+	]
+	h.update(buf.view_of())
+}
+
+priv fn hash_bytes(mut h: std.hash.Blake3, bytes: [u8]) {
+	hash_u64(mut h, bytes.len())
+	h.update(bytes)
+}
+
+priv fn hash_str(mut h: std.hash.Blake3, s: str) {
+	let bytes = std.bytes.of_str(s)
+	hash_bytes(mut h, bytes.view_of())
+}
+
+priv fn hash_opt_str(mut h: std.hash.Blake3, opt: Option<str>) {
+	match opt {
+		.None => {
+			let tag: Vec<u8> = [0u8]
+			h.update(tag.view_of())
+		}
+		.Some(s) => {
+			let tag: Vec<u8> = [1u8]
+			h.update(tag.view_of())
+			hash_str(mut h, s)
+		}
+	}
+}
+
+priv fn hash_hash32(mut h: std.hash.Blake3, digest: [u8; 32]) {
+	let buf = Vec.with_capacity<u8>(32u64)
+	for k in 0u64..32u64 {
+		buf.push(digest[k])
+	}
+	h.update(buf.view_of())
+}
+
+priv fn world_write_fingerprint<W: ecs.Reflect>(w: W) -> Vec<u64> {
+	let tc = ecs.Reflect.table_count(w)
+	let out = Vec.with_capacity<u64>(tc * 2u64 + 1u64)
+	out.push(ecs.Reflect.entities_write_seq(w))
+	for ti in 0u64..tc {
+		out.push(ecs.Reflect.table_epoch(w, ti))
+		out.push(ecs.Reflect.table_write_seq(w, ti))
+	}
+	out
+}
+
+priv fn world_content_hash<W: ecs.Reflect>(w: W) -> [u8; 32] {
+	let h = std.hash.Blake3.new()
+	hash_str(mut h, ecs.Reflect.snapshot_json(w))
+	hash_u64(mut h, ecs.Reflect.entities_write_seq(w))
+	let tc = ecs.Reflect.table_count(w)
+	hash_u64(mut h, tc)
+	for ti in 0u64..tc {
+		hash_u64(mut h, ecs.Reflect.table_epoch(w, ti))
+		hash_u64(mut h, ecs.Reflect.table_write_seq(w, ti))
+		hash_hash32(mut h, ecs.Reflect.table_state_hash(w, ti))
+	}
+	h.finish()
+}
+
+priv fn scene_set_content_hash(set: scene.SceneSet) -> [u8; 32] {
+	let h = std.hash.Blake3.new()
+	hash_u64(mut h, set.scenes.len())
+	for si in 0u64..set.scenes.len() {
+		let loaded = set.scenes[si]
+		hash_u64(mut h, si)
+		hash_str(mut h, loaded.name)
+		hash_u64(mut h, loaded.entities.len())
+		for fi in 0u64..loaded.entities.len() {
+			let item = loaded.entities[fi]
+			hash_u64(mut h, fi)
+			hash_str(mut h, item.id)
+			hash_str(mut h, scene.file_name(item.id))
+			hash_u64(mut h, item.entity.index.to_u64())
+			hash_u64(mut h, item.entity.gen.to_u64())
+			hash_bytes(mut h, item.bytes.view_of())
+		}
+	}
+	h.finish()
+}
+
+priv fn hash_delta_stack(mut h: std.hash.Blake3, stack: [Vec<scene.Delta>]) {
+	hash_u64(mut h, stack.len())
+	for entry in stack {
+		hash_u64(mut h, entry.len())
+		for d in entry {
+			hash_str(mut h, d.scene)
+			hash_str(mut h, d.id)
+			hash_opt_str(mut h, d.table)
+			hash_opt_str(mut h, d.before)
+			hash_opt_str(mut h, d.after)
+		}
+	}
+}
+
+priv fn history_content_hash(history: scene.History) -> [u8; 32] {
+	let h = std.hash.Blake3.new()
+	hash_delta_stack(mut h, history.undo)
+	hash_delta_stack(mut h, history.redo)
+	h.finish()
+}
+
+priv fn scene_names_of(set: scene.SceneSet) -> Vec<str> {
+	let out = Vec.with_capacity<str>(set.scenes.len())
+	for s in set.scenes {
+		out.push(s.name.clone())
+	}
+	out
 }
 
 priv fn entry_missing_scenes(entry: [scene.Delta], set: scene.SceneSet) -> Vec<str> {
@@ -80,6 +220,8 @@ pub fn scene.History.next_redo_missing(history: scene.History, set: scene.SceneS
 
 /// Removes every undo and redo entry touching `name`, plus later redo entries that depend on dropped multi-scene entries.
 pub fn scene.History.invalidate_scene(mut history: scene.History, name: str) {
+	let prev_undo = history.undo.len()
+	let prev_redo = history.redo.len()
 	history.undo = [entry.clone() for entry in history.undo if !entry.any({ d => d.scene == name })]
 	let lost: Vec<scene.Delta> = []
 	let kept: Vec<Vec<scene.Delta>> = []
@@ -95,37 +237,119 @@ pub fn scene.History.invalidate_scene(mut history: scene.History, name: str) {
 	}
 	kept.reverse()
 	history.redo = move kept
+	if history.undo.len() != prev_undo || history.redo.len() != prev_redo {
+		if history.instance_id == 0u64 {
+			history.instance_id = next_instance_id()
+		}
+		history.rev += 1u64
+	}
 }
 
-/// Files on disk that no longer match `SceneSet`. The caller must load the scenes again.
-@derive(std.Eq, std.Show, std.Json)
-pub struct scene.DiskChanged {
-	pub paths: Vec<str>
+/// Drops the newest undo entry after a refused undo attempt.
+pub fn scene.History.drop_refused_undo(mut history: scene.History) {
+	if !history.undo.is_empty() {
+		history.undo.truncate(history.undo.len() - 1u64)
+		if history.instance_id == 0u64 {
+			history.instance_id = next_instance_id()
+		}
+		history.rev += 1u64
+	}
 }
 
-/// The file at `path` could not be read, written or removed.
-/// `not_restored` lists earlier files of the same edit that could not be put back.
+/// Drops the newest redo entry and any later redo entries that build on it after a refused redo attempt.
+pub fn scene.History.drop_refused_redo(mut history: scene.History) {
+	if history.redo.is_empty() {
+		return ()
+	}
+	let last = history.redo.len() - 1u64
+	let entry = history.redo[last].clone()
+	history.redo.truncate(last)
+	drop_dependents(mut history.redo, entry)
+	if history.instance_id == 0u64 {
+		history.instance_id = next_instance_id()
+	}
+	history.rev += 1u64
+}
+
+/// Expected on-disk content of one entity file before applying an edit.
 @derive(std.Eq, std.Show)
-pub struct scene.DiskFailed {
-	pub path: str
-	pub kind: std.sys.IoKind
-	pub not_restored: Vec<str>
+pub struct scene.FileExpectation {
+	pub scene: str
+	pub file: str
+	pub before: Option<Vec<u8>>
 }
 
-/// Applies `changes` together: to the entity files under `root`, then to `set` and `w`.
-/// It adds one entry to `history`, clears redo, and returns what changed, including the IDs of new entities.
-/// `before` rows are compared with the files as they were before the edit, so an edit can change a row only once.
-/// On any failure `history`, `set`, `w` and the files stay as they were.
-pub fn scene.edit<W: ecs.Reflect + std.Clone>(
-	mut history: scene.History,
-	mut set: scene.SceneSet,
-	mut w: W,
-	root: str,
+/// Describes which loaded scenes and individual files must match disk before writing an edit.
+@derive(std.Eq, std.Show)
+pub struct scene.DiskCheck {
+	/// Indices into `SceneSet.scenes` whose entire directory must match disk.
+	pub full_scenes: Vec<u64> = []
+	/// Individual files outside `full_scenes` whose bytes must match `before`.
+	pub files: Vec<scene.FileExpectation> = []
+}
+
+/// One atomic file write or removal in the crash-safe write order for a staged edit.
+@derive(std.Eq, std.Show)
+pub struct scene.FileWrite {
+	pub scene: str
+	pub file: str
+	pub before: Option<Vec<u8>>
+	pub after: Option<Vec<u8>>
+}
+
+@derive(Copy, std.Eq, std.Show)
+priv enum scene.EditKind {
+	Edit
+	Undo
+	Redo
+}
+
+/// A planned scene edit ready for optional disk conflict checks and staging.
+pub struct scene.EditPlan {
+	priv plan: scene.Plan
+	priv kind: scene.EditKind
+	priv expected_set_id: u64
+	priv expected_set_rev: u64
+	priv expected_set_hash: [u8; 32]
+	priv expected_scene_names: Vec<str>
+	priv expected_history_id: Option<u64>
+	priv expected_history_rev: Option<u64>
+	priv expected_history_hash: Option<[u8; 32]>
+	priv expected_world_seqs: Vec<u64>
+	priv expected_world_hash: [u8; 32]
+	pub disk_check: scene.DiskCheck
+}
+
+/// A validated, staged edit holding the next world, updated scenes, and ordered file writes.
+/// Nothing in the caller's `SceneSet`, world, or `History` changes until `commit` is called.
+pub struct scene.StagedEdit<W> {
+	priv next_world: Option<W>
+	priv staged: Vec<scene.StagedScene>
+	priv deltas: Vec<scene.Delta>
+	priv kind: scene.EditKind
+	priv expected_set_id: u64
+	priv expected_set_rev: u64
+	priv expected_set_hash: [u8; 32]
+	priv expected_scene_names: Vec<str>
+	priv expected_history_id: u64
+	priv expected_history_rev: u64
+	priv expected_history_hash: [u8; 32]
+	priv expected_world_seqs: Vec<u64>
+	priv expected_world_hash: [u8; 32]
+	pub writes: Vec<scene.FileWrite>
+	pub disk_check: scene.DiskCheck
+}
+
+/// Plans `changes` against `set` and `w` using `seed` to generate IDs for any `Spawn` changes.
+pub fn scene.plan_edit<W: ecs.Reflect>(
+	set: scene.SceneSet,
+	w: W,
 	changes: [scene.Change],
-	tick: u64,
-) -> Vec<scene.Delta> needs { std.sys.Fs, std.sys.Random } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
+	seed: u64,
+) -> scene.EditPlan {
 	let plan = scene.Plan {}
 	let deletes: Vec<(str, str)> = []
+	let rng = std.rand.seeded(seed)
 	for change in changes {
 		match change {
 			scene.Change.SetRow { scene: name, id, table, before, row } => {
@@ -139,7 +363,7 @@ pub fn scene.edit<W: ecs.Reflect + std.Clone>(
 				plan_delta(set, mut plan, scene.Delta { scene: name.clone(), id: id.clone(), table: .Some(table.clone()), before: .Some(before.clone()), after: .None })
 			}
 			scene.Change.Spawn { scene: name, prefix, rows } => {
-				plan_spawn(set, mut plan, name, prefix, rows)
+				plan_spawn(set, mut plan, name, prefix, rows, mut rng)
 			}
 			scene.Change.Delete { scene: name, id } => {
 				deletes.push((name.clone(), id.clone()))
@@ -147,79 +371,349 @@ pub fn scene.edit<W: ecs.Reflect + std.Clone>(
 		}
 	}
 	plan_deletes(set, mut plan, w, deletes)
-	let deltas = apply(mut set, mut w, root, move plan, tick, true)?
-	if !deltas.is_empty() {
-		history.undo.push(deltas.clone())
-		history.redo.clear()
+	let disk_check = compute_disk_check(w, set, plan)
+	let world_seqs = world_write_fingerprint(w)
+	let world_hash = world_content_hash(w)
+	let set_hash = scene_set_content_hash(set)
+	let scene_names = scene_names_of(set)
+	scene.EditPlan {
+		plan: move plan,
+		kind: scene.EditKind.Edit,
+		expected_set_id: set.instance_id,
+		expected_set_rev: set.rev,
+		expected_set_hash: set_hash,
+		expected_scene_names: move scene_names,
+		expected_history_id: .None,
+		expected_history_rev: .None,
+		expected_history_hash: .None,
+		expected_world_seqs: move world_seqs,
+		expected_world_hash: world_hash,
+		disk_check: move disk_check,
+	}
+}
+
+/// Plans reverting the newest entry of `history.undo`, or returns `.None` if undo is empty.
+pub fn scene.plan_undo<W: ecs.Reflect>(
+	history: scene.History,
+	set: scene.SceneSet,
+	w: W,
+) -> Option<scene.EditPlan> {
+	plan_revert(history.undo, history.instance_id, history.rev, history_content_hash(history), set, w, scene.EditKind.Undo)
+}
+
+/// Plans re-applying the newest entry of `history.redo`, or returns `.None` if redo is empty.
+pub fn scene.plan_redo<W: ecs.Reflect>(
+	history: scene.History,
+	set: scene.SceneSet,
+	w: W,
+) -> Option<scene.EditPlan> {
+	plan_revert(history.redo, history.instance_id, history.rev, history_content_hash(history), set, w, scene.EditKind.Redo)
+}
+
+priv fn plan_revert<W: ecs.Reflect>(
+	entries: [Vec<scene.Delta>],
+	history_id: u64,
+	history_rev: u64,
+	history_hash: [u8; 32],
+	set: scene.SceneSet,
+	w: W,
+	kind: scene.EditKind,
+) -> Option<scene.EditPlan> {
+	if entries.is_empty() {
+		return .None
+	}
+	let last = entries.len() - 1u64
+	let plan = scene.Plan {}
+	for d in entries[last] {
+		plan_delta(set, mut plan, scene.Delta { scene: d.scene.clone(), id: d.id.clone(), table: d.table.clone(), before: d.after.clone(), after: d.before.clone() })
+	}
+	let disk_check = compute_disk_check(w, set, plan)
+	let world_seqs = world_write_fingerprint(w)
+	let world_hash = world_content_hash(w)
+	let set_hash = scene_set_content_hash(set)
+	let scene_names = scene_names_of(set)
+	.Some(scene.EditPlan {
+		plan: move plan,
+		kind: kind,
+		expected_set_id: set.instance_id,
+		expected_set_rev: set.rev,
+		expected_set_hash: set_hash,
+		expected_scene_names: move scene_names,
+		expected_history_id: .Some(history_id),
+		expected_history_rev: .Some(history_rev),
+		expected_history_hash: .Some(history_hash),
+		expected_world_seqs: move world_seqs,
+		expected_world_hash: world_hash,
+		disk_check: move disk_check,
+	})
+}
+
+/// Validates and stages `edit_plan` against a clone of `w`, computing the crash-safe file write order.
+/// Captures `(set, history, w)` identity and write fingerprints so `StagedEdit.commit` rejects stale commits.
+/// On refusal, `set` and `w` are not modified.
+pub fn scene.EditPlan.stage<W: ecs.Reflect + std.Clone + std.Storable>(
+	move edit_plan: scene.EditPlan,
+	history: scene.History,
+	set: scene.SceneSet,
+	w: W,
+	tick: u64,
+) -> scene.StagedEdit<W> fails { scene.Refused } {
+	let scene_names = scene_names_of(set)
+	let set_hash = scene_set_content_hash(set)
+	if set.instance_id != edit_plan.expected_set_id
+		|| set.rev != edit_plan.expected_set_rev
+		|| set_hash != edit_plan.expected_set_hash
+		|| scene_names != edit_plan.expected_scene_names
+	{
+		fail scene.Refused {
+			problems: [scene.Problem { scene: "", file: "", cause: "scene set changed since edit was planned" }],
+		}
+	}
+	for file in edit_plan.plan.files {
+		if file.scene >= set.scenes.len() || set.scenes[file.scene].name != file.scene_name {
+			fail scene.Refused {
+				problems: [scene.Problem { scene: file.scene_name.clone(), file: "", cause: "scene set changed since edit was planned" }],
+			}
+		}
+	}
+	let history_hash = history_content_hash(history)
+	if edit_plan.expected_history_id is .Some(expected_hid) {
+		if history.instance_id != expected_hid {
+			fail scene.Refused {
+				problems: [scene.Problem { scene: "", file: "", cause: "history changed since edit was planned" }],
+			}
+		}
+	}
+	if edit_plan.expected_history_rev is .Some(expected_hrev) {
+		if history.rev != expected_hrev {
+			fail scene.Refused {
+				problems: [scene.Problem { scene: "", file: "", cause: "history changed since edit was planned" }],
+			}
+		}
+	}
+	if edit_plan.expected_history_hash is .Some(expected_hhash) {
+		if history_hash != expected_hhash {
+			fail scene.Refused {
+				problems: [scene.Problem { scene: "", file: "", cause: "history changed since edit was planned" }],
+			}
+		}
+	}
+	let world_seqs = world_write_fingerprint(w)
+	let world_hash = world_content_hash(w)
+	if world_seqs != edit_plan.expected_world_seqs || world_hash != edit_plan.expected_world_hash {
+		fail scene.Refused {
+			problems: [scene.Problem { scene: "", file: "", cause: "world changed since edit was planned" }],
+		}
+	}
+	let plan = move edit_plan.plan
+	let kind = edit_plan.kind
+	let disk_check = move edit_plan.disk_check
+	if plan.files.is_empty() {
+		if !plan.problems.is_empty() {
+			fail scene.Refused { problems: plan.problems.clone() }
+		}
+		return scene.StagedEdit<W> {
+			next_world: .None,
+			staged: [],
+			deltas: move plan.deltas,
+			kind: kind,
+			expected_set_id: set.instance_id,
+			expected_set_rev: set.rev,
+			expected_set_hash: set_hash,
+			expected_scene_names: move scene_names,
+			expected_history_id: history.instance_id,
+			expected_history_rev: history.rev,
+			expected_history_hash: history_hash,
+			expected_world_seqs: move world_seqs,
+			expected_world_hash: world_hash,
+			writes: [],
+			disk_check: move disk_check,
+		}
+	}
+	let tidy = kind is scene.EditKind.Edit
+	let next = w.clone()
+	let staged: Vec<scene.StagedScene> = []
+	for at in 0..set.scenes.len() {
+		let is_edited = false
+		for file in plan.files {
+			is_edited = is_edited || file.scene == at
+		}
+		if is_edited {
+			staged.push(stage_scene(mut next, set.scenes[at], at, mut plan, tick, tidy))
+		}
+	}
+	if !plan.problems.is_empty() {
+		fail scene.Refused { problems: plan.problems.clone() }
+	}
+	let writes = order_writes(w, set, plan, staged)
+	scene.StagedEdit<W> {
+		next_world: .Some(move next),
+		staged: move staged,
+		deltas: move plan.deltas,
+		kind: kind,
+		expected_set_id: set.instance_id,
+		expected_set_rev: set.rev,
+		expected_set_hash: set_hash,
+		expected_scene_names: move scene_names,
+		expected_history_id: history.instance_id,
+		expected_history_rev: history.rev,
+		expected_history_hash: history_hash,
+		expected_world_seqs: move world_seqs,
+		expected_world_hash: world_hash,
+		writes: move writes,
+		disk_check: move disk_check,
+	}
+}
+
+/// Commits a staged edit into `history`, `set`, and `w`, returning the applied deltas.
+/// Fails with `scene.EditError.StaleStage` without modifying `history`, `set`, or `w` if an intervening mutation or instance mismatch occurred.
+pub fn scene.StagedEdit.commit<W: ecs.Reflect>(
+	move staged_edit: scene.StagedEdit<W>,
+	mut history: scene.History,
+	mut set: scene.SceneSet,
+	mut w: W,
+) -> Vec<scene.Delta> fails { scene.EditError } {
+	let slots_ok = for s in staged_edit.staged {
+		if s.at >= set.scenes.len() || set.scenes[s.at].name != s.loaded.name {
+			break false
+		}
+	} else {
+		true
+	}
+	if !slots_ok
+		|| set.instance_id != staged_edit.expected_set_id
+		|| set.rev != staged_edit.expected_set_rev
+		|| scene_set_content_hash(set) != staged_edit.expected_set_hash
+		|| scene_names_of(set) != staged_edit.expected_scene_names
+		|| history.instance_id != staged_edit.expected_history_id
+		|| history.rev != staged_edit.expected_history_rev
+		|| history_content_hash(history) != staged_edit.expected_history_hash
+		|| world_write_fingerprint(w) != staged_edit.expected_world_seqs
+		|| world_content_hash(w) != staged_edit.expected_world_hash
+	{
+		fail scene.EditError.StaleStage {
+			expected_set_rev: staged_edit.expected_set_rev,
+			actual_set_rev: set.rev,
+			expected_history_rev: staged_edit.expected_history_rev,
+			actual_history_rev: history.rev,
+		}
+	}
+	let changed_set = !staged_edit.staged.is_empty() || staged_edit.next_world.is_some()
+	for s in staged_edit.staged {
+		set.scenes[s.at] = s.loaded.clone()
+	}
+	if staged_edit.next_world is .Some(next) {
+		ecs.Reflect.replace_reflected_world(mut w, move next)
+	}
+	if changed_set {
+		if set.instance_id == 0u64 {
+			set.instance_id = next_instance_id()
+		}
+		set.rev += 1u64
+	}
+	let deltas = move staged_edit.deltas
+	match staged_edit.kind {
+		scene.EditKind.Edit => {
+			if !deltas.is_empty() {
+				history.undo.push(deltas.clone())
+				history.redo.clear()
+				if history.instance_id == 0u64 {
+					history.instance_id = next_instance_id()
+				}
+				history.rev += 1u64
+			}
+		}
+		scene.EditKind.Undo => {
+			if !history.undo.is_empty() {
+				history.undo.truncate(history.undo.len() - 1u64)
+			}
+			history.redo.push(deltas.clone())
+			if history.instance_id == 0u64 {
+				history.instance_id = next_instance_id()
+			}
+			history.rev += 1u64
+		}
+		scene.EditKind.Redo => {
+			if !history.redo.is_empty() {
+				history.redo.truncate(history.redo.len() - 1u64)
+			}
+			history.undo.push(deltas.clone())
+			if history.instance_id == 0u64 {
+				history.instance_id = next_instance_id()
+			}
+			history.rev += 1u64
+		}
 	}
 	deltas
 }
 
-/// Reverts the newest entry of `history` and returns what changed, or `.None` if there is nothing to undo.
-/// `scene.Refused` means that later edits conflict with the entry. The entry is then dropped.
-/// After any other failure the entry stays. No failure changes `set`, `w` or the files.
-pub fn scene.undo<W: ecs.Reflect + std.Clone>(
+/// Applies `changes` purely in memory to `set`, `w`, and `history` using `seed` for any spawned IDs.
+/// On refusal, `history`, `set`, and `w` stay unchanged.
+pub fn scene.apply_edit<W: ecs.Reflect + std.Clone + std.Storable>(
 	mut history: scene.History,
 	mut set: scene.SceneSet,
 	mut w: W,
-	root: str,
+	changes: [scene.Change],
 	tick: u64,
-) -> Option<Vec<scene.Delta>> needs { std.sys.Fs } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
-	revert_last(mut history.undo, mut history.redo, mut set, mut w, root, tick)?
+	seed: u64,
+) -> Vec<scene.Delta> fails { scene.Refused } {
+	let plan = scene.plan_edit(set, w, changes, seed)
+	let staged = plan.stage(history, set, w, tick)?
+	staged.commit(mut history, mut set, mut w) catch {
+		scene.EditError.StaleStage { .. } => fail scene.Refused {
+			problems: [scene.Problem { scene: "", file: "", cause: "staged edit is stale: scene set or history changed before commit" }],
+		}
+	}
 }
 
-/// Applies the newest undone entry again, with the rules of `scene.undo`.
-/// After a refusal it also drops the entries that build on the refused one.
-pub fn scene.redo<W: ecs.Reflect + std.Clone>(
+/// Reverts the newest entry of `history` purely in memory.
+/// On refusal, the conflicting entry is dropped from `history.undo` and `set` and `w` stay unchanged.
+pub fn scene.apply_undo<W: ecs.Reflect + std.Clone + std.Storable>(
 	mut history: scene.History,
 	mut set: scene.SceneSet,
 	mut w: W,
-	root: str,
 	tick: u64,
-) -> Option<Vec<scene.Delta>> needs { std.sys.Fs } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
-	if history.redo.is_empty() {
-		return .None
-	}
-	let entry = history.redo[history.redo.len() - 1u64].clone()
-	try {
-		revert_last(mut history.redo, mut history.undo, mut set, mut w, root, tick)?
+) -> Option<Vec<scene.Delta>> fails { scene.Refused } {
+	let .Some(plan) = scene.plan_undo(history, set, w) else { return .None }
+	let staged = try {
+		plan.stage(history, set, w, tick)?
 	} catch {
 		scene.Refused { problems } => {
-			drop_dependents(mut history.redo, entry)
+			history.drop_refused_undo()
 			fail scene.Refused { problems: problems.clone() }
 		}
-		_ => ?
 	}
+	let deltas = staged.commit(mut history, mut set, mut w) catch {
+		scene.EditError.StaleStage { .. } => fail scene.Refused {
+			problems: [scene.Problem { scene: "", file: "", cause: "staged undo is stale: scene set or history changed before commit" }],
+		}
+	}
+	.Some(move deltas)
 }
 
-priv fn revert_last<W: ecs.Reflect + std.Clone>(
-	mut from: Vec<Vec<scene.Delta>>,
-	mut to: Vec<Vec<scene.Delta>>,
+/// Re-applies the newest undone entry of `history` purely in memory.
+/// On refusal, the conflicting entry and any entries building on it are dropped from `history.redo`.
+pub fn scene.apply_redo<W: ecs.Reflect + std.Clone + std.Storable>(
+	mut history: scene.History,
 	mut set: scene.SceneSet,
 	mut w: W,
-	root: str,
 	tick: u64,
-) -> Option<Vec<scene.Delta>> needs { std.sys.Fs } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
-	if from.is_empty() {
-		return .None
-	}
-	let last = from.len() - 1u64
-	let plan = scene.Plan {}
-	for d in from[last] {
-		plan_delta(set, mut plan, scene.Delta { scene: d.scene.clone(), id: d.id.clone(), table: d.table.clone(), before: d.after.clone(), after: d.before.clone() })
-	}
-	let deltas = try {
-		apply(mut set, mut w, root, move plan, tick, false)?
+) -> Option<Vec<scene.Delta>> fails { scene.Refused } {
+	let .Some(plan) = scene.plan_redo(history, set, w) else { return .None }
+	let staged = try {
+		plan.stage(history, set, w, tick)?
 	} catch {
 		scene.Refused { problems } => {
-			from.truncate(last)
+			history.drop_refused_redo()
 			fail scene.Refused { problems: problems.clone() }
 		}
-		_ => ?
 	}
-	from.truncate(last)
-	to.push(deltas.clone())
-	.Some(deltas)
+	let deltas = staged.commit(mut history, mut set, mut w) catch {
+		scene.EditError.StaleStage { .. } => fail scene.Refused {
+			problems: [scene.Problem { scene: "", file: "", cause: "staged redo is stale: scene set or history changed before commit" }],
+		}
+	}
+	.Some(move deltas)
 }
 
 priv fn drop_dependents(mut redo: Vec<Vec<scene.Delta>>, refused: Vec<scene.Delta>) {
@@ -258,6 +752,7 @@ priv fn depends_on(entry: [scene.Delta], lost: [scene.Delta]) -> bool {
 
 priv struct scene.FileEdit {
 	scene: u64
+	scene_name: str
 	id: str
 	before: Option<Vec<u8>>
 	after: Option<Vec<u8>>
@@ -276,7 +771,7 @@ priv fn file_key(at: u64, id: str) -> str {
 }
 
 priv fn refuse(mut problems: Vec<scene.Problem>, scene_name: str, id: str, cause: str) {
-	problems.push(scene.Problem { scene: scene_name.clone(), file: if id.is_empty() { "" } else { file_name(id) }, cause: cause.clone() })
+	problems.push(scene.Problem { scene: scene_name.clone(), file: if id.is_empty() { "" } else { scene.file_name(id) }, cause: cause.clone() })
 }
 
 priv fn find_scene(set: scene.SceneSet, name: str) -> Option<u64> {
@@ -302,7 +797,7 @@ priv fn plan_delta(set: scene.SceneSet, mut plan: scene.Plan, move delta: scene.
 		refuse(mut plan.problems, delta.scene, "", "scene is not loaded")
 		return
 	}
-	if !is_id(delta.id) {
+	if !scene.is_id(delta.id) {
 		refuse(mut plan.problems, delta.scene, delta.id, "entity is not in this scene")
 		return
 	}
@@ -314,7 +809,7 @@ priv fn plan_delta(set: scene.SceneSet, mut plan: scene.Plan, move delta: scene.
 			current = .Some(set.scenes[at].entities[k].bytes.clone())
 		}
 		plan.by_key.insert(key.clone(), plan.files.len())
-		plan.files.push(scene.FileEdit { scene: at, id: delta.id.clone(), before: current.clone(), after: current.clone() })
+		plan.files.push(scene.FileEdit { scene: at, scene_name: delta.scene.clone(), id: delta.id.clone(), before: current.clone(), after: current.clone() })
 	}
 	let i = plan.by_key.lookup(key) ?? 0u64
 	let before = plan.files[i].before.clone()
@@ -356,30 +851,19 @@ priv fn plan_delta(set: scene.SceneSet, mut plan: scene.Plan, move delta: scene.
 	plan.deltas.push(move delta)
 }
 
-priv fn plan_spawn(set: scene.SceneSet, mut plan: scene.Plan, name: str, prefix: str, rows: [scene.Row]) needs { std.sys.Random } {
+priv fn plan_spawn(set: scene.SceneSet, mut plan: scene.Plan, name: str, prefix: str, rows: [scene.Row], mut rng: std.rand.Rng) {
 	let .Some(at) = find_scene(set, name) else {
 		refuse(mut plan.problems, name, "", "scene is not loaded")
 		return
 	}
-	if !is_name(prefix) {
+	if !scene.is_name(prefix) {
 		refuse(mut plan.problems, name, "", "ID prefix `${prefix}` may hold only lowercase letters, digits and hyphens")
 		return
-	}
-	let seed: u64 = 0u64
-	let drawn = std.sys.Random.bytes(8u64) catch {
-		std.os.Errno { .. } => {
-			refuse(mut plan.problems, name, "", "no random bytes are available for a new ID")
-			return
-		}
-	}
-	for b in drawn {
-		seed = (seed << 8u64) | b.to_u64()
 	}
 	let taken = Set.new<str>()
 	for item in set.scenes[at].entities {
 		let _ = taken.insert(item.id.clone())
 	}
-	let rng = std.rand.seeded(seed)
 	let id = random_id(prefix, mut rng)
 	while taken.contains(id) || plan.by_key.contains(file_key(at, id)) {
 		id = random_id(prefix, mut rng)
@@ -490,43 +974,153 @@ priv struct scene.StagedScene {
 	parent_tables: Vec<ParentTable>
 }
 
-priv fn apply<W: ecs.Reflect + std.Clone>(
-	mut set: scene.SceneSet,
-	mut w: W,
-	root: str,
-	move plan: scene.Plan,
-	tick: u64,
-	tidy: bool,
-) -> Vec<scene.Delta> needs { std.sys.Fs } fails { scene.Refused, scene.DiskChanged, scene.DiskFailed } {
-	check_disk(w, set, root, plan)?
-	if plan.files.is_empty() {
-		if !plan.problems.is_empty() {
-			fail scene.Refused { problems: plan.problems.clone() }
+priv fn scene_needs_full_check<W: ecs.Reflect>(w: W, plan: scene.Plan, at: u64) -> bool {
+	for file in plan.files {
+		if file.scene != at {
+			continue
 		}
-		return plan.deltas.clone()
+		if file.before.is_some() && file.after.is_none() {
+			return true
+		}
+		if file.after is .Some(bytes) {
+			for table in file.tables {
+				if is_parent_table(w, table) && file_row(bytes, file.id, table).is_some() {
+					return true
+				}
+			}
+			if file.before.is_none() {
+				let ignored: Vec<str> = []
+				for row in read_entity(bytes, file.id, mut ignored) {
+					if is_parent_table(w, row.0) {
+						return true
+					}
+				}
+			}
+		}
 	}
-	let next = w.clone()
-	let staged: Vec<scene.StagedScene> = []
+	false
+}
+
+priv fn compute_disk_check<W: ecs.Reflect>(w: W, set: scene.SceneSet, plan: scene.Plan) -> scene.DiskCheck {
+	let full_scenes: Vec<u64> = []
+	let full_set = Set.new<u64>()
 	for at in 0..set.scenes.len() {
-		let is_edited = false
-		for file in plan.files {
-			is_edited = is_edited || file.scene == at
-		}
-		if is_edited {
-			staged.push(stage_scene(mut next, set.scenes[at], at, mut plan, tick, tidy))
+		if scene_needs_full_check(w, plan, at) {
+			full_scenes.push(at)
+			let _ = full_set.insert(at)
 		}
 	}
-	if !plan.problems.is_empty() {
-		fail scene.Refused { problems: plan.problems.clone() }
+	let files: Vec<scene.FileExpectation> = []
+	for file in plan.files {
+		if full_set.contains(file.scene) {
+			continue
+		}
+		files.push(scene.FileExpectation {
+			scene: set.scenes[file.scene].name.clone(),
+			file: scene.file_name(file.id),
+			before: file.before.clone(),
+		})
 	}
-	let writes = order_writes(w, set, root, plan, staged)
-	check_disk(w, set, root, plan)?
-	write_files(writes)?
-	for s in staged {
-		set.scenes[s.at] = s.loaded.clone()
+	scene.DiskCheck { full_scenes: move full_scenes, files: move files }
+}
+
+priv fn order_writes<W: ecs.Reflect>(w: W, set: scene.SceneSet, plan: scene.Plan, staged: [scene.StagedScene]) -> Vec<scene.FileWrite> {
+	let waits = find_waits(plan, staged)
+	let writes: Vec<scene.FileWrite> = []
+	let on_disk: Vec<Option<Vec<u8>>> = [f.before.clone() for f in plan.files]
+	let started: Vec<bool> = [false for _ in plan.files]
+	let done: Vec<bool> = [false for _ in plan.files]
+	let reduced: Vec<bool> = [false for _ in plan.files]
+	for start in 0..plan.files.len() {
+		if started[start] {
+			continue
+		}
+		started[start] = true
+		let path: Vec<u64> = [start]
+		let next: Vec<u64> = [0u64]
+		while !path.is_empty() {
+			let top = path.len() - 1u64
+			let i = path[top]
+			if next[top] == waits[i].len() {
+				writes.push(scene.FileWrite {
+					scene: set.scenes[plan.files[i].scene].name.clone(),
+					file: scene.file_name(plan.files[i].id),
+					before: on_disk[i].clone(),
+					after: plan.files[i].after.clone(),
+				})
+				done[i] = true
+				path.truncate(top)
+				next.truncate(top)
+				continue
+			}
+			let j = waits[i][next[top]]
+			next[top] += 1u64
+			if !started[j] {
+				started[j] = true
+				path.push(j)
+				next.push(0u64)
+			} else if !done[j] && !reduced[j] {
+				let rest: Option<Vec<u8>> = .Some(unchanged_rows(w, plan.files[j]))
+				writes.push(scene.FileWrite {
+					scene: set.scenes[plan.files[j].scene].name.clone(),
+					file: scene.file_name(plan.files[j].id),
+					before: on_disk[j].clone(),
+					after: rest.clone(),
+				})
+				on_disk[j] = rest
+				reduced[j] = true
+			}
+		}
 	}
-	w = move next
-	plan.deltas.clone()
+	writes
+}
+
+priv fn find_waits(plan: scene.Plan, staged: [scene.StagedScene]) -> Vec<Vec<u64>> {
+	let waits: Vec<Vec<u64>> = [[] for _ in plan.files]
+	for i in 0..plan.files.len() {
+		let at = plan.files[i].scene
+		let is_kept = plan.files[i].before.is_some() && plan.files[i].after.is_some()
+		for id in refs_in(text_of(plan.files[i].after ?? [])) {
+			if plan.by_key.lookup(file_key(at, id)) is .Some(j) {
+				if j != i && plan.files[j].before.is_none() {
+					waits[i].push(j)
+				}
+			}
+		}
+		for id in refs_in(text_of(plan.files[i].before ?? [])) {
+			if plan.by_key.lookup(file_key(at, id)) is .Some(j) {
+				if j != i && plan.files[j].after.is_none() {
+					waits[j].push(i)
+				}
+			}
+		}
+		for s in staged {
+			for pt in s.parent_tables {
+				if s.at != at || !is_kept || !plan.files[i].tables.contains(pt.table) {
+					continue
+				}
+				let ups = pt.parents.lookup(plan.files[i].id) ?? []
+				while !ups.is_empty() {
+					if plan.by_key.lookup(file_key(at, ups[0])) is .Some(j) {
+						waits[i].push(j)
+					}
+					ups = pt.parents.lookup(ups[0]) ?? []
+				}
+			}
+		}
+	}
+	waits
+}
+
+priv fn unchanged_rows<W: ecs.Reflect>(w: W, file: scene.FileEdit) -> Vec<u8> {
+	let ignored: Vec<str> = []
+	let rows: Vec<(str, str)> = []
+	if file.before is .Some(bytes) && file.after.is_some() {
+		rows = read_entity(bytes, file.id, mut ignored)
+		rows.retain { row => !file.tables.contains(row.0) || (refs_in(row.1).is_empty() && !is_relation_table(w, row.0)) }
+	}
+	let text = entity_text(file.id, rows)
+	std.text.into_bytes(move text).into_vec()
 }
 
 priv fn stage_scene<W: ecs.Reflect>(
@@ -617,7 +1211,7 @@ priv fn stage_scene<W: ecs.Reflect>(
 }
 
 priv fn sort_by_file(mut entities: Vec<scene.SceneEntity>) {
-	entities.sort_by { a, b => file_name(a.id).cmp(file_name(b.id)) }
+	entities.sort_by { a, b => scene.file_name(a.id).cmp(scene.file_name(b.id)) }
 }
 
 priv fn tidy_rows<W: ecs.Reflect>(w: W, scene_name: str, at: u64, entities: [scene.SceneEntity], mut plan: scene.Plan) {
