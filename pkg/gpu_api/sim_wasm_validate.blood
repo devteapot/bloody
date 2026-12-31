@@ -1,0 +1,691 @@
+// Three-layer GPU validation boundary (frozen):
+//
+// 1. Native (`gpu_native_shim.c`): validates C memory and FFI bounds, dead or
+//    foreign handles, confirmed `wgpu-native` abort guards, `wgpuQueueSubmit`
+//    fatal guards, shim-transformed invariants, and descriptor translation.
+//    Other WebGPU spec checks go through `wgpu-native` error scopes.
+//
+// 2. `Gpu.Wasm`: validates wire-protocol framing and checked payload lengths,
+//    known ABI usage bitmasks, dead, foreign, or wrong-pass handles, missing
+//    pipeline or bind group at draw and dispatch, resource slice bounds and
+//    allocation caps, and finite-float WebIDL guards so malformed calls cannot
+//    OOM, throw synchronously in JS, or corrupt the command stream. Browser
+//    WebGPU performs full pipeline, shader, aliasing, and device-limit checks.
+//
+// 3. `Gpu.Sim`: headless unit-test simulator enforcing the same handle,
+//    pass-state, bounds, cap, and shared `sim_wasm_validate` invariants as
+//    `Gpu.Wasm`, with atomic submit (`sim_stats` is unchanged on rejected
+//    work). It is not a WebGPU conformance validator and produces no pixels.
+//
+// Out of scope here (delegated to browser WebGPU and `wgpu-native`):
+// - Per-format storage-texture capability tables.
+// - Per-format texture sample-type and sampler-mode compatibility tables.
+// - Granular texture-descriptor WebGPU rules (cube, 2D-array, MSAA, or
+//   compressed usage combinations) beyond non-zero dimensions, max-dim cap,
+//   valid usage bitmask, valid `mip_levels` (`1..=max_mips`), `sample_count`
+//   (`1` or `4`), `array_layers >= 1`, and compressed base block alignment.
+// - Shader vertex-slot requirements.
+// - Adapter bind-group count limits (`maxBindGroups`).
+
+namespace gpu_api
+
+pub const gpu_api.TEX_VALID_USAGE: u64 = gpu_api.TEX_COPY_SRC | gpu_api.TEX_COPY_DST
+	| gpu_api.TEX_SAMPLED | gpu_api.TEX_STORAGE | gpu_api.TEX_RENDER_ATTACHMENT
+
+pub const gpu_api.BUF_VALID_USAGE: u64 = gpu_api.BUF_MAP_READ | gpu_api.BUF_MAP_WRITE
+	| gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST | gpu_api.BUF_INDEX | gpu_api.BUF_VERTEX
+	| gpu_api.BUF_UNIFORM | gpu_api.BUF_STORAGE | gpu_api.BUF_INDIRECT | gpu_api.BUF_QUERY_RESOLVE
+
+pub const gpu_api.MAX_TIMESTAMP_QUERY_COUNT: u32 = 4096u32
+pub const gpu_api.WASM_MAX_WIRE_PAYLOAD: u64 = 0xFFFF_FFFFu64
+
+pub fn gpu_api.validate_buffer_usage(usage: u64) -> bool {
+	usage != 0u64 && (usage & ~gpu_api.BUF_VALID_USAGE) == 0u64
+}
+
+pub fn gpu_api.f32_is_finite(x: f32) -> bool { std.f32.is_finite(x) }
+
+pub fn gpu_api.validate_viewport_floats(x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) -> bool {
+	gpu_api.f32_is_finite(x) && gpu_api.f32_is_finite(y)
+		&& gpu_api.f32_is_finite(w) && gpu_api.f32_is_finite(h)
+		&& gpu_api.f32_is_finite(min_depth) && gpu_api.f32_is_finite(max_depth)
+}
+
+pub fn gpu_api.validate_clear_color(c: gpu_api.ClearColor) -> bool {
+	gpu_api.f32_is_finite(c.r) && gpu_api.f32_is_finite(c.g)
+		&& gpu_api.f32_is_finite(c.b) && gpu_api.f32_is_finite(c.a)
+}
+
+pub fn gpu_api.validate_depth_bias(db: gpu_api.DepthBiasState) -> bool {
+	gpu_api.f32_is_finite(db.slope_scale) && gpu_api.f32_is_finite(db.clamp)
+}
+
+pub fn gpu_api.checked_wire_add(a: u64, b: u64) -> Option<u64> {
+	if a > gpu_api.WASM_MAX_WIRE_PAYLOAD || b > gpu_api.WASM_MAX_WIRE_PAYLOAD - a { return .None }
+	.Some(a + b)
+}
+
+pub fn gpu_api.checked_wire_add_mul(base: u64, count: u64, stride: u64) -> Option<u64> {
+	if base > gpu_api.WASM_MAX_WIRE_PAYLOAD { return .None }
+	let rem = gpu_api.WASM_MAX_WIRE_PAYLOAD - base
+	if stride > 0u64 && count > rem / stride { return .None }
+	.Some(base + count * stride)
+}
+
+pub fn gpu_api.checked_wire_len(base: u64, extra: u64) -> Option<u32> {
+	match gpu_api.checked_wire_add(base, extra) { .Some(total) => .Some(total.to_u32()), .None => .None }
+}
+
+pub fn gpu_api.checked_wire_len_mul(base: u64, count: u64, stride: u64) -> Option<u32> {
+	match gpu_api.checked_wire_add_mul(base, count, stride) { .Some(total) => .Some(total.to_u32()), .None => .None }
+}
+
+pub fn gpu_api.checked_render_pipeline_wire_len(
+	color_count: u64, vb_attr_counts: Vec<u64>, bgl_count: u64, vs_len: u64, fs_len: u64,
+) -> Option<u32> {
+	let Some(total) = gpu_api.checked_wire_add_mul(72u64, color_count, 8u64) else { return .None }
+	for i in 0..vb_attr_counts.len() {
+		let Some(t1) = gpu_api.checked_wire_add(total, 12u64) else { return .None }
+		let Some(t2) = gpu_api.checked_wire_add_mul(t1, vb_attr_counts[i], 12u64) else { return .None }
+		total = t2
+	}
+	let Some(total) = gpu_api.checked_wire_add_mul(total, bgl_count, 4u64) else { return .None }
+	let Some(total) = gpu_api.checked_wire_add(total, vs_len) else { return .None }
+	let Some(total) = gpu_api.checked_wire_add(total, fs_len) else { return .None }
+	.Some(total.to_u32())
+}
+
+pub fn gpu_api.checked_render_pipeline_desc_wire_len(desc: gpu_api.RenderPipelineDesc, vs_len: u64, fs_len: u64) -> Option<u32> {
+	let attrs: Vec<u64> = Vec.with_capacity<u64>(desc.vertex_buffers.len())
+	for vi in 0..desc.vertex_buffers.len() { attrs.push(desc.vertex_buffers[vi].attributes.len()) }
+	gpu_api.checked_render_pipeline_wire_len(desc.color_targets.len(), attrs, desc.bind_group_layouts.len(), vs_len, fs_len)
+}
+
+pub fn gpu_api.checked_compute_pipeline_wire_len(bgl_count: u64, entry_len: u64) -> Option<u32> {
+	let Some(total) = gpu_api.checked_wire_add_mul(16u64, bgl_count, 4u64) else { return .None }
+	gpu_api.checked_wire_len(total, entry_len)
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.SimBufferInfo {
+	pub usage: u64
+	pub size: u64
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.SimTextureInfo {
+	pub width: u32
+	pub height: u32
+	pub format: gpu_api.TextureFormat
+	pub usage: u64
+	pub dimension: gpu_api.TextureDimension
+	pub sample_count: u32
+	pub mip_levels: u32 = 1u32
+	pub array_layers: u32 = 1u32
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub struct gpu_api.BgBindEntry {
+	pub binding: u32
+	pub kind: u32
+	pub handle: u64
+	pub issuer: u64
+	pub device_gen: u64
+	pub offset: u64
+	pub size: u64
+}
+
+pub struct gpu_api.ValidatedBindGroup {
+	pub tex_ids: Vec<u64>
+	pub buf_ids: Vec<u64>
+	pub eff_sizes: Vec<u64>
+}
+
+pub struct gpu_api.RenderPipelineSignature {
+	pub color_formats: Vec<gpu_api.TextureFormat>
+	pub depth_format: Option<gpu_api.TextureFormat>
+	pub sample_count: u32
+	pub depth_write_enabled: bool
+}
+
+pub struct gpu_api.PassAttachmentSignature {
+	pub color_formats: Vec<gpu_api.TextureFormat>
+	pub depth_format: Option<gpu_api.TextureFormat>
+	pub sample_count: u32
+	pub depth_read_only: bool
+}
+
+pub struct gpu_api.ValidatedRenderPass {
+	pub ref_tokens: Vec<u64>
+	pub sig: gpu_api.PassAttachmentSignature
+}
+
+pub fn gpu_api.canonical_bgl_desc(desc: gpu_api.BindGroupLayoutDesc) -> gpu_api.BindGroupLayoutDesc {
+	let entries = desc.entries.clone()
+	entries.sort_by { a, b => a.binding.cmp(b.binding) }
+	gpu_api.BindGroupLayoutDesc { entries: move entries }
+}
+
+pub fn gpu_api.render_pipeline_signature(desc: gpu_api.RenderPipelineDesc) -> gpu_api.RenderPipelineSignature {
+	let color_formats: Vec<gpu_api.TextureFormat> = Vec.with_capacity<gpu_api.TextureFormat>(desc.color_targets.len())
+	for ci in 0..desc.color_targets.len() { color_formats.push(desc.color_targets[ci].format) }
+	gpu_api.RenderPipelineSignature {
+		color_formats: move color_formats,
+		depth_format: desc.depth_format,
+		sample_count: desc.sample_count,
+		depth_write_enabled: desc.depth_format.is_some() && desc.depth_write,
+	}
+}
+
+pub fn gpu_api.validate_pipeline_for_pass(pipe_sig: gpu_api.RenderPipelineSignature, pass_sig: gpu_api.PassAttachmentSignature) -> bool {
+	if pipe_sig.color_formats.len() != pass_sig.color_formats.len()
+		|| pipe_sig.depth_format != pass_sig.depth_format
+		|| (pass_sig.depth_read_only && pipe_sig.depth_write_enabled)
+		|| pipe_sig.sample_count != pass_sig.sample_count
+	{
+		return false
+	}
+	for i in 0..pipe_sig.color_formats.len() {
+		if pipe_sig.color_formats[i] != pass_sig.color_formats[i] { return false }
+	}
+	true
+}
+
+pub fn gpu_api.validate_bound_bind_groups(
+	req_layouts: Vec<gpu_api.BindGroupLayoutDesc>,
+	bound_bgs: Map<u32, u64>,
+	bg_layout_descs: Map<u64, gpu_api.BindGroupLayoutDesc>,
+) -> bool {
+	for gi in 0..req_layouts.len() {
+		let expected = req_layouts[gi]
+		if bound_bgs.lookup(gi.to_u32()) is .Some(bg_id) {
+			let Some(actual_desc) = bg_layout_descs.lookup(bg_id) else { return false }
+			if actual_desc != expected { return false }
+		} else if !expected.entries.is_empty() {
+			return false
+		}
+	}
+	true
+}
+
+pub fn gpu_api.validate_wasm_pipe_bind_groups(
+	pipe_id: u64,
+	pipe_layouts: Map<u64, Vec<gpu_api.BindGroupLayoutDesc>>,
+	bound_bgs: Map<u32, u64>,
+	bg_layout_descs: Map<u64, gpu_api.BindGroupLayoutDesc>,
+) -> bool {
+	let Some(req_layouts) = pipe_layouts.lookup(pipe_id) else { return false }
+	gpu_api.validate_bound_bind_groups(req_layouts, bound_bgs, bg_layout_descs)
+}
+
+pub fn gpu_api.validate_write_buffer(info: gpu_api.SimBufferInfo, offset: u64, data_len: u64) -> bool {
+	(info.usage & gpu_api.BUF_COPY_DST) != 0u64 && offset <= info.size && data_len <= info.size - offset
+}
+
+pub fn gpu_api.validate_readback(info: gpu_api.SimBufferInfo, offset: u64, len: u64) -> bool {
+	(info.usage & gpu_api.BUF_MAP_READ) != 0u64 && len > 0u64 && offset <= info.size && len <= info.size - offset
+}
+
+pub fn gpu_api.resolve_buffer_slice_size(info: gpu_api.SimBufferInfo, offset: u64, size: u64) -> Option<u64> {
+	if offset > info.size { return .None }
+	let eff = if size == 0u64 { info.size - offset } else { size }
+	if eff == 0u64 || eff > info.size - offset { return .None }
+	.Some(eff)
+}
+
+pub fn gpu_api.resolve_bind_group_buffer_size_for_kind(
+	kind: gpu_api.BindingLayoutKind, info: gpu_api.SimBufferInfo, offset: u64, size: u64,
+) -> Option<u64> {
+	let (req_usage, is_storage) = match kind {
+		gpu_api.BindingLayoutKind.UniformBuffer => (gpu_api.BUF_UNIFORM, false),
+		gpu_api.BindingLayoutKind.StorageBufferReadOnly | gpu_api.BindingLayoutKind.StorageBufferReadWrite => (gpu_api.BUF_STORAGE, true),
+		_ => return .None,
+	}
+	if (info.usage & req_usage) == 0u64 || (offset % 256u64) != 0u64 { return .None }
+	let Some(eff_size) = gpu_api.resolve_buffer_slice_size(info, offset, size) else { return .None }
+	if is_storage && (eff_size % 4u64) != 0u64 { return .None }
+	.Some(eff_size)
+}
+
+priv fn bg_mismatch_err(mismatch_as_bad_state: bool, msg: str) -> gpu_api.Error {
+	if mismatch_as_bad_state { gpu_api.Error.BadState } else { gpu_api.Error.DeviceError(msg.clone()) }
+}
+
+pub fn gpu_api.validate_bind_group_entries(
+	issuer: u64, device_gen: u64, layout: gpu_api.BindGroupLayoutDesc, entries: Vec<gpu_api.BgBindEntry>,
+	buffer_infos: Map<u64, gpu_api.SimBufferInfo>, tex_infos: Map<u64, gpu_api.SimTextureInfo>,
+	reject_tex_id: u64, mismatch_as_bad_state: bool,
+) -> Result<gpu_api.ValidatedBindGroup, gpu_api.Error> {
+	let seen = Set.new<u32>()
+	let tex_ids: Vec<u64> = Vec.new<u64>()
+	let buf_ids: Vec<u64> = Vec.new<u64>()
+	let eff_sizes: Vec<u64> = Vec.with_capacity<u64>(entries.len())
+	for ei in 0..entries.len() {
+		let e = entries[ei]
+		if seen.contains(e.binding) {
+			return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group has duplicate binding ${e.binding}"))
+		}
+		let _ = seen.insert(e.binding)
+		let matched: Option<gpu_api.BindGroupLayoutEntry> = .None
+		for li in 0..layout.entries.len() {
+			if layout.entries[li].binding == e.binding { matched = .Some(layout.entries[li]); break }
+		}
+		let .Some(le) = matched else {
+			return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group binding ${e.binding} not present in bind group layout"))
+		}
+		match le.kind {
+			gpu_api.BindingLayoutKind.UniformBuffer | gpu_api.BindingLayoutKind.StorageBufferReadOnly | gpu_api.BindingLayoutKind.StorageBufferReadWrite => {
+				if e.kind != gpu_api.WASM_BG_KIND_BUFFER {
+					return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group binding ${e.binding} expects buffer"))
+				}
+				if e.issuer != issuer || e.device_gen != device_gen { return .Err(gpu_api.Error.InvalidHandle) }
+				let Some(binfo) = buffer_infos.lookup(e.handle) else { return .Err(gpu_api.Error.InvalidHandle) }
+				let Some(eff_size) = gpu_api.resolve_bind_group_buffer_size_for_kind(le.kind, binfo, e.offset, e.size) else {
+					return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group binding ${e.binding} buffer usage, alignment, or bounds invalid"))
+				}
+				if !buf_ids.contains(e.handle) { buf_ids.push(e.handle) }
+				eff_sizes.push(eff_size)
+			}
+			gpu_api.BindingLayoutKind.Texture { view_dimension, multisampled, .. } => {
+				if e.kind != gpu_api.WASM_BG_KIND_TEXTURE {
+					return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group binding ${e.binding} expects texture"))
+				}
+				if e.issuer != issuer || e.device_gen != device_gen || (reject_tex_id != 0u64 && e.handle == reject_tex_id) {
+					return .Err(gpu_api.Error.InvalidHandle)
+				}
+				let Some(tinfo) = tex_infos.lookup(e.handle) else { return .Err(gpu_api.Error.InvalidHandle) }
+				if (tinfo.usage & gpu_api.TEX_SAMPLED) == 0u64 {
+					return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group binding ${e.binding} texture lacks TEX_SAMPLED usage"))
+				}
+				if tinfo.dimension != view_dimension {
+					return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group binding ${e.binding} texture view_dimension mismatch"))
+				}
+				if (tinfo.sample_count > 1u32) != multisampled {
+					return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group binding ${e.binding} texture multisampled mismatch"))
+				}
+				if !tex_ids.contains(e.handle) { tex_ids.push(e.handle) }
+				eff_sizes.push(0u64)
+			}
+			gpu_api.BindingLayoutKind.Sampler { .. } => {
+				if e.kind != gpu_api.WASM_BG_KIND_SAMPLER {
+					return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group binding ${e.binding} expects sampler"))
+				}
+				if e.handle > 4u64 {
+					return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group binding ${e.binding} sampler mode out of range"))
+				}
+				eff_sizes.push(e.size)
+			}
+		}
+	}
+	for li in 0..layout.entries.len() {
+		let req = layout.entries[li].binding
+		if !seen.contains(req) {
+			return .Err(bg_mismatch_err(mismatch_as_bad_state, "bind group missing required binding ${req}"))
+		}
+	}
+	.Ok(gpu_api.ValidatedBindGroup { tex_ids: move tex_ids, buf_ids: move buf_ids, eff_sizes: move eff_sizes })
+}
+
+pub fn gpu_api.validate_vertex_buffer_slice(info: gpu_api.SimBufferInfo, offset: u64, size: u64) -> bool {
+	(info.usage & gpu_api.BUF_VERTEX) != 0u64 && (offset % 4u64) == 0u64
+		&& gpu_api.resolve_buffer_slice_size(info, offset, size).is_some()
+}
+
+pub fn gpu_api.index_format_bytes(format: gpu_api.IndexFormat) -> u64 {
+	match format { .Uint16 => 2u64, .Uint32 => 4u64 }
+}
+
+pub fn gpu_api.validate_index_buffer_slice(info: gpu_api.SimBufferInfo, format: gpu_api.IndexFormat, offset: u64, size: u64) -> bool {
+	let align = gpu_api.index_format_bytes(format)
+	(info.usage & gpu_api.BUF_INDEX) != 0u64 && (offset % align) == 0u64
+		&& gpu_api.resolve_buffer_slice_size(info, offset, size).is_some()
+}
+
+pub fn gpu_api.validate_indexed_draw_range(
+	has_index_buf: bool, index_elem_bytes: u64, index_slice_bytes: u64, indices: u32, first_index: u32,
+) -> bool {
+	if !has_index_buf || index_elem_bytes == 0u64 { return false }
+	let max_indices = index_slice_bytes / index_elem_bytes
+	let first = first_index.to_u64()
+	first <= max_indices && indices.to_u64() <= max_indices - first
+}
+
+pub fn gpu_api.validate_indirect_buffer_range(info: gpu_api.SimBufferInfo, offset: u64, min_bytes: u64) -> bool {
+	(info.usage & gpu_api.BUF_INDIRECT) != 0u64 && (offset % 4u64) == 0u64
+		&& offset <= info.size && min_bytes <= info.size - offset
+}
+
+pub fn gpu_api.validate_buffer_copy_bounds(src_size: u64, src_off: u64, dst_size: u64, dst_off: u64, len: u64) -> bool {
+	src_off <= src_size && len <= src_size - src_off && dst_off <= dst_size && len <= dst_size - dst_off
+}
+
+pub fn gpu_api.validate_copy_buffer(
+	src: gpu_api.SimBufferInfo, src_off: u64, dst: gpu_api.SimBufferInfo, dst_off: u64, len: u64,
+) -> bool {
+	(src.usage & gpu_api.BUF_COPY_SRC) != 0u64 && (dst.usage & gpu_api.BUF_COPY_DST) != 0u64
+		&& (src_off % 4u64) == 0u64 && (dst_off % 4u64) == 0u64 && (len % 4u64) == 0u64
+		&& gpu_api.validate_buffer_copy_bounds(src.size, src_off, dst.size, dst_off, len)
+}
+
+pub fn gpu_api.format_is_depth(fmt: gpu_api.TextureFormat) -> bool {
+	match fmt { .Depth32Float | .Depth24PlusStencil8 => true, _ => false }
+}
+
+pub fn gpu_api.format_block_dim(fmt: gpu_api.TextureFormat) -> (u32, u32) {
+	match fmt {
+		.Bc1RgbaUnorm | .Bc3RgbaUnorm | .Bc4RUnorm | .Bc5RgUnorm
+			| .Bc7RgbaUnorm | .Etc2Rgb8Unorm | .Astc4x4Unorm => (4u32, 4u32),
+		.Rgba8Unorm | .Bgra8Unorm | .Depth32Float | .Rgba16Float
+			| .Rgba8UnormSrgb | .Bgra8UnormSrgb | .R8Unorm | .Rg8Unorm
+			| .R32Float | .Rgba32Float | .Depth24PlusStencil8 => (1u32, 1u32),
+	}
+}
+
+pub fn gpu_api.format_block_bytes(fmt: gpu_api.TextureFormat) -> u64 {
+	match fmt {
+		.R8Unorm => 1u64,
+		.Rg8Unorm => 2u64,
+		.Rgba8Unorm | .Bgra8Unorm | .Rgba8UnormSrgb | .Bgra8UnormSrgb
+			| .R32Float | .Depth32Float | .Depth24PlusStencil8 => 4u64,
+		.Rgba16Float | .Bc1RgbaUnorm | .Bc4RUnorm | .Etc2Rgb8Unorm => 8u64,
+		.Rgba32Float | .Bc3RgbaUnorm | .Bc5RgUnorm | .Bc7RgbaUnorm | .Astc4x4Unorm => 16u64,
+	}
+}
+
+pub fn gpu_api.texture_max_mip_levels(width: u32, height: u32) -> u32 {
+	let dim = if width > height { width } else { height }
+	if dim == 0u32 { return 0u32 }
+	let levels = 1u32
+	let cur = dim
+	while cur > 1u32 { cur = cur >> 1u32; levels += 1u32 }
+	levels
+}
+
+pub fn gpu_api.validate_texture_params(
+	width: u32, height: u32, array_layers: u32, format: gpu_api.TextureFormat,
+	usage: u64, mip_levels: u32, sample_count: u32, max_dim: u32,
+) -> bool {
+	if width == 0u32 || height == 0u32 || width > max_dim || height > max_dim
+		|| array_layers == 0u32 || usage == 0u64 || (usage & ~gpu_api.TEX_VALID_USAGE) != 0u64
+		|| (sample_count != 1u32 && sample_count != 4u32)
+	{
+		return false
+	}
+	let max_mips = gpu_api.texture_max_mip_levels(width, height)
+	if mip_levels == 0u32 || mip_levels > max_mips { return false }
+	let (bw, bh) = gpu_api.format_block_dim(format)
+	if (bw > 1u32 || bh > 1u32) && ((width % bw) != 0u32 || (height % bh) != 0u32) { return false }
+	true
+}
+
+pub fn gpu_api.validate_texture_desc(desc: gpu_api.TextureDesc, max_dim: u32) -> bool {
+	gpu_api.validate_texture_params(desc.width, desc.height, 1u32, desc.format, desc.usage, desc.mip_levels, desc.sample_count, max_dim)
+}
+
+pub fn gpu_api.validate_texture_array_desc(desc: gpu_api.TextureArrayDesc, max_dim: u32) -> bool {
+	gpu_api.validate_texture_params(
+		desc.width, desc.height, desc.array_layers, desc.format, desc.usage, desc.mip_levels, desc.sample_count, max_dim,
+	)
+}
+
+pub fn gpu_api.tex_mip_dim(base: u32, mip: u32) -> u32 {
+	if mip >= 32u32 { 1u32 } else { let d = base >> mip; if d == 0u32 { 1u32 } else { d } }
+}
+
+priv fn tex_mip_phys_dim(mip_dim: u32, block_dim: u32) -> u64 {
+	let md = mip_dim.to_u64()
+	let bd = block_dim.to_u64()
+	((md + bd - 1u64) / bd) * bd
+}
+
+priv fn rect_in_bounds(x: u32, y: u32, w: u32, h: u32, pw: u64, ph: u64) -> bool {
+	x.to_u64() <= pw && w.to_u64() <= pw - x.to_u64()
+		&& y.to_u64() <= ph && h.to_u64() <= ph - y.to_u64()
+}
+
+priv fn checked_strided_bytes(blocks_y: u64, min_row_bytes: u64, bytes_per_row: u32) -> Option<u64> {
+	if blocks_y <= 1u64 { return .Some(min_row_bytes) }
+	if bytes_per_row == 0u32 { return .None }
+	let stride = bytes_per_row.to_u64()
+	let stride_rows = blocks_y - 1u64
+	if stride_rows > (0xFFFF_FFFF_FFFF_FFFFu64 - min_row_bytes) / stride { return .None }
+	.Some(stride_rows * stride + min_row_bytes)
+}
+
+pub fn gpu_api.validate_copy_tex_to_tex_region(
+	src: gpu_api.SimTextureInfo, src_mip: u32, src_x: u32, src_y: u32,
+	dst: gpu_api.SimTextureInfo, dst_mip: u32, dst_x: u32, dst_y: u32,
+	width: u32, height: u32,
+) -> bool {
+	if width == 0u32 || height == 0u32 || src.format != dst.format || src.sample_count != dst.sample_count
+		|| (src.usage & gpu_api.TEX_COPY_SRC) == 0u64 || (dst.usage & gpu_api.TEX_COPY_DST) == 0u64
+		|| src_mip >= src.mip_levels || dst_mip >= dst.mip_levels
+	{
+		return false
+	}
+	let src_w = gpu_api.tex_mip_dim(src.width, src_mip)
+	let src_h = gpu_api.tex_mip_dim(src.height, src_mip)
+	let dst_w = gpu_api.tex_mip_dim(dst.width, dst_mip)
+	let dst_h = gpu_api.tex_mip_dim(dst.height, dst_mip)
+	let (bw, bh) = gpu_api.format_block_dim(src.format)
+	if (bw > 1u32 || bh > 1u32)
+		&& (src_x % bw != 0u32 || src_y % bh != 0u32 || dst_x % bw != 0u32 || dst_y % bh != 0u32
+			|| width % bw != 0u32 || height % bh != 0u32)
+	{
+		return false
+	}
+	if (src.sample_count > 1u32 || gpu_api.format_is_depth(src.format))
+		&& (src_x != 0u32 || src_y != 0u32 || dst_x != 0u32 || dst_y != 0u32
+			|| width != src_w || height != src_h || width != dst_w || height != dst_h)
+	{
+		return false
+	}
+	rect_in_bounds(src_x, src_y, width, height, tex_mip_phys_dim(src_w, bw), tex_mip_phys_dim(src_h, bh))
+		&& rect_in_bounds(dst_x, dst_y, width, height, tex_mip_phys_dim(dst_w, bw), tex_mip_phys_dim(dst_h, bh))
+}
+
+pub fn gpu_api.validate_copy_tex_to_tex(src: gpu_api.SimTextureInfo, dst: gpu_api.SimTextureInfo, width: u32, height: u32) -> bool {
+	gpu_api.validate_copy_tex_to_tex_region(src, 0u32, 0u32, 0u32, dst, 0u32, 0u32, 0u32, width, height)
+}
+
+pub fn gpu_api.validate_buf_tex_copy_region(
+	buf: gpu_api.SimBufferInfo, offset: u64, layout: gpu_api.RowLayout,
+	tex: gpu_api.SimTextureInfo, mip: u32, x: u32, y: u32, w: u32, h: u32, buf_to_tex: bool,
+) -> bool {
+	let req_buf_usage = if buf_to_tex { gpu_api.BUF_COPY_SRC } else { gpu_api.BUF_COPY_DST }
+	let req_tex_usage = if buf_to_tex { gpu_api.TEX_COPY_DST } else { gpu_api.TEX_COPY_SRC }
+	if (buf.usage & req_buf_usage) == 0u64 || (tex.usage & req_tex_usage) == 0u64
+		|| tex.sample_count != 1u32 || w == 0u32 || h == 0u32 || mip >= tex.mip_levels
+		|| tex.format == .Depth24PlusStencil8 || (buf_to_tex && tex.format == .Depth32Float)
+	{
+		return false
+	}
+	let (bw, bh) = gpu_api.format_block_dim(tex.format)
+	if (bw > 1u32 || bh > 1u32) && (x % bw != 0u32 || y % bh != 0u32 || w % bw != 0u32 || h % bh != 0u32) {
+		return false
+	}
+	let mip_w = gpu_api.tex_mip_dim(tex.width, mip)
+	let mip_h = gpu_api.tex_mip_dim(tex.height, mip)
+	if tex.format == .Depth32Float && (x != 0u32 || y != 0u32 || w != mip_w || h != mip_h) { return false }
+	if !rect_in_bounds(x, y, w, h, tex_mip_phys_dim(mip_w, bw), tex_mip_phys_dim(mip_h, bh)) { return false }
+	let bpb = gpu_api.format_block_bytes(tex.format)
+	if (offset % bpb) != 0u64 { return false }
+	let blocks_x = (w.to_u64() + bw.to_u64() - 1u64) / bw.to_u64()
+	let blocks_y = (h.to_u64() + bh.to_u64() - 1u64) / bh.to_u64()
+	if layout.rows_per_image != 0u32 && layout.rows_per_image.to_u64() < blocks_y { return false }
+	let min_row_bytes = blocks_x * bpb
+	if layout.bytes_per_row != 0u32
+		&& (layout.bytes_per_row.to_u64() < min_row_bytes || (layout.bytes_per_row % 256u32) != 0u32)
+	{
+		return false
+	}
+	let Some(req_bytes) = checked_strided_bytes(blocks_y, min_row_bytes, layout.bytes_per_row) else { return false }
+	offset <= buf.size && req_bytes <= buf.size - offset
+}
+
+pub fn gpu_api.validate_copy_buf_to_tex(buf: gpu_api.SimBufferInfo, src_off: u64, layout: gpu_api.RowLayout, tex: gpu_api.SimTextureInfo) -> bool {
+	gpu_api.validate_buf_tex_copy_region(buf, src_off, layout, tex, 0u32, 0u32, 0u32, tex.width, tex.height, true)
+}
+
+pub fn gpu_api.validate_copy_tex_to_buf(tex: gpu_api.SimTextureInfo, buf: gpu_api.SimBufferInfo, layout: gpu_api.RowLayout) -> bool {
+	gpu_api.validate_buf_tex_copy_region(buf, layout.offset, layout, tex, 0u32, 0u32, 0u32, tex.width, tex.height, false)
+}
+
+pub fn gpu_api.validate_write_texture_data(
+	info: gpu_api.SimTextureInfo, mip_level: u32, array_layer: u32,
+	width: u32, height: u32, bytes_per_row: u32, data_len: u64,
+) -> bool {
+	if (info.usage & gpu_api.TEX_COPY_DST) == 0u64 || info.sample_count != 1u32 || gpu_api.format_is_depth(info.format)
+		|| mip_level >= info.mip_levels || array_layer >= info.array_layers
+		|| width == 0u32 || height == 0u32 || bytes_per_row == 0u32
+	{
+		return false
+	}
+	let (bw, bh) = gpu_api.format_block_dim(info.format)
+	let mip_w = gpu_api.tex_mip_dim(info.width, mip_level)
+	let mip_h = gpu_api.tex_mip_dim(info.height, mip_level)
+	if width.to_u64() > tex_mip_phys_dim(mip_w, bw) || height.to_u64() > tex_mip_phys_dim(mip_h, bh) { return false }
+	if (bw > 1u32 || bh > 1u32)
+		&& ((width % bw != 0u32 && width != mip_w) || (height % bh != 0u32 && height != mip_h))
+	{
+		return false
+	}
+	let blocks_x = (width.to_u64() + bw.to_u64() - 1u64) / bw.to_u64()
+	let blocks_y = (height.to_u64() + bh.to_u64() - 1u64) / bh.to_u64()
+	let min_row_bytes = blocks_x * gpu_api.format_block_bytes(info.format)
+	if bytes_per_row.to_u64() < min_row_bytes { return false }
+	let Some(req_bytes) = checked_strided_bytes(blocks_y, min_row_bytes, bytes_per_row) else { return false }
+	data_len >= req_bytes
+}
+
+pub fn gpu_api.validate_write_texture_rgba8(info: gpu_api.SimTextureInfo, width: u32, height: u32, data_len: u64) -> bool {
+	let (bw, bh) = gpu_api.format_block_dim(info.format)
+	if bw != 1u32 || bh != 1u32 || gpu_api.format_is_depth(info.format) || width > 0x3FFF_FFFFu32 { return false }
+	gpu_api.validate_write_texture_data(info, 0u32, 0u32, width, height, width * 4u32, data_len)
+		&& data_len / 4u64 >= width.to_u64() * height.to_u64()
+}
+
+priv fn lookup_color_target(
+	issuer: u64, device_gen: u64, target: gpu_api.TargetRef, tex_infos: Map<u64, gpu_api.SimTextureInfo>,
+) -> Result<(u64, gpu_api.SimTextureInfo), gpu_api.Error> {
+	let tp = gpu_api.target_ref_parts(target)
+	if tp.issuer != issuer || tp.device_gen != device_gen { return .Err(gpu_api.Error.InvalidHandle) }
+	let Some(info) = tex_infos.lookup(tp.raw) else { return .Err(gpu_api.Error.InvalidHandle) }
+	let (bw, bh) = gpu_api.format_block_dim(info.format)
+	if (info.usage & gpu_api.TEX_RENDER_ATTACHMENT) == 0u64 || gpu_api.format_is_depth(info.format) || bw > 1u32 || bh > 1u32 {
+		return .Err(gpu_api.Error.BadState)
+	}
+	.Ok((tp.raw, info))
+}
+
+pub fn gpu_api.validate_render_pass_desc(
+	issuer: u64, device_gen: u64, desc: gpu_api.RenderPassDesc, tex_infos: Map<u64, gpu_api.SimTextureInfo>,
+) -> Result<gpu_api.ValidatedRenderPass, gpu_api.Error> {
+	let count = desc.color_attachments.len()
+	if count > 8u64 || (count == 0u64 && desc.depth_attachment.is_none()) { return .Err(gpu_api.Error.BadState) }
+	let ref_tokens: Vec<u64> = Vec.with_capacity<u64>(count * 2u64 + 1u64)
+	let color_formats: Vec<gpu_api.TextureFormat> = Vec.with_capacity<gpu_api.TextureFormat>(count)
+	let depth_format: Option<gpu_api.TextureFormat> = .None
+	let depth_read_only = false
+	let have_dims = false
+	let pass_w = 0u32
+	let pass_h = 0u32
+	let pass_samples = 0u32
+	for i in 0..count {
+		let att = desc.color_attachments[i]
+		let (raw, cinfo) = match lookup_color_target(issuer, device_gen, att.target, tex_infos) {
+			.Ok(v) => v,
+			.Err(e) => return .Err(e),
+		}
+		if !gpu_api.validate_clear_color(att.clear_color) || ref_tokens.contains(raw) {
+			return .Err(gpu_api.Error.BadState)
+		}
+		if !have_dims {
+			have_dims = true
+			pass_w = cinfo.width
+			pass_h = cinfo.height
+			pass_samples = cinfo.sample_count
+		} else if cinfo.width != pass_w || cinfo.height != pass_h || cinfo.sample_count != pass_samples {
+			return .Err(gpu_api.Error.BadState)
+		}
+		color_formats.push(cinfo.format)
+		ref_tokens.push(raw)
+		if att.resolve_target is .Some(rt) {
+			let (rraw, rinfo) = match lookup_color_target(issuer, device_gen, rt, tex_infos) {
+				.Ok(v) => v,
+				.Err(e) => return .Err(e),
+			}
+			if cinfo.sample_count <= 1u32 || rinfo.sample_count != 1u32 || rinfo.format != cinfo.format
+				|| rinfo.width != cinfo.width || rinfo.height != cinfo.height || ref_tokens.contains(rraw)
+			{
+				return .Err(gpu_api.Error.BadState)
+			}
+			ref_tokens.push(rraw)
+		}
+	}
+	if desc.depth_attachment is .Some(da) {
+		let dtp = gpu_api.target_ref_parts(da.target)
+		if dtp.issuer != issuer || dtp.device_gen != device_gen { return .Err(gpu_api.Error.InvalidHandle) }
+		let Some(dinfo) = tex_infos.lookup(dtp.raw) else { return .Err(gpu_api.Error.InvalidHandle) }
+		if (dinfo.usage & gpu_api.TEX_RENDER_ATTACHMENT) == 0u64 || !gpu_api.format_is_depth(dinfo.format) {
+			return .Err(gpu_api.Error.BadState)
+		}
+		if !have_dims {
+			pass_samples = dinfo.sample_count
+		} else if dinfo.width != pass_w || dinfo.height != pass_h || dinfo.sample_count != pass_samples {
+			return .Err(gpu_api.Error.BadState)
+		}
+		if !da.depth_read_only && (!gpu_api.f32_is_finite(da.clear_depth)
+			|| (da.load_op == .Clear && !(da.clear_depth >= 0.0f32 && da.clear_depth <= 1.0f32)))
+		{
+			return .Err(gpu_api.Error.BadState)
+		}
+		if ref_tokens.contains(dtp.raw) { return .Err(gpu_api.Error.BadState) }
+		depth_format = .Some(dinfo.format)
+		depth_read_only = da.depth_read_only
+		ref_tokens.push(dtp.raw)
+	}
+	.Ok(gpu_api.ValidatedRenderPass {
+		ref_tokens: move ref_tokens,
+		sig: gpu_api.PassAttachmentSignature {
+			color_formats: move color_formats,
+			depth_format: depth_format,
+			sample_count: pass_samples,
+			depth_read_only: depth_read_only,
+		},
+	})
+}
+
+pub fn gpu_api.validate_write_timestamp(query_count: u32, query_index: u32) -> bool { query_index < query_count }
+
+pub fn gpu_api.validate_resolve_timestamps(
+	set_count: u32, first_query: u32, query_count: u32, dst: gpu_api.SimBufferInfo, dst_offset: u64,
+) -> bool {
+	let byte_len = query_count.to_u64() * 8u64
+	first_query <= set_count && query_count <= set_count - first_query
+		&& (dst.usage & gpu_api.BUF_QUERY_RESOLVE) != 0u64 && (dst_offset % 256u64) == 0u64
+		&& dst_offset <= dst.size && byte_len <= dst.size - dst_offset
+}
+
+pub fn gpu_api.effective_swapchain_usage(requested: u64, host: u64) -> u64 {
+	(requested & host) | gpu_api.TEX_RENDER_ATTACHMENT
+}
+
+pub fn gpu_api.wasm_set_swapchain_usage(box_id: u64, usage: u64) {
+	let host = usage | gpu_api.TEX_RENDER_ATTACHMENT
+	let _ = std.hot.with_box_mut<gpu_api.WasmGpuState, u64>(box_id) { mut st =>
+		st.host_swapchain_usage = host
+		let eff = gpu_api.effective_swapchain_usage(st.requested_swapchain_usage, st.host_swapchain_usage)
+		st.swapchain_usage = eff
+		if st.active_swapchain_token != 0u64 {
+			if st.tex_infos.lookup(st.active_swapchain_token) is .Some(info) {
+				st.tex_infos.insert(st.active_swapchain_token, gpu_api.SimTextureInfo {
+					width: info.width, height: info.height, format: info.format, usage: eff,
+					dimension: info.dimension, sample_count: info.sample_count,
+					mip_levels: info.mip_levels, array_layers: info.array_layers,
+				})
+			}
+		}
+		0u64
+	}
+}

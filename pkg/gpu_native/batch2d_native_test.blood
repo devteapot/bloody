@@ -34,7 +34,7 @@ test "gpu_native Batch2DCache renders offscreen RT, samples it via bind_texture_
 			let rt_runs = render.render_2d_to_offscreen_rt(mut cache, rt_tex, rw_rt, mut scratch, 64u32, 64u32)?
 			assert(rt_runs == 1u32)
 
-			cache.bind_texture_slot(250u32, rt_tex)
+			cache.bind_texture_slot(250u32, rt_tex)?
 
 			let final_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 				width: 64u32,
@@ -751,7 +751,7 @@ test "Iteration 2 Engine verification gates on real Metal Gpu.Native: AgX, AO pe
 			s_agx.exposure = 1.0f32
 			s_agx.tonemap = render.TONEMAP_AGX
 			s_agx.agx_power = 1.0f32
-			s_agx.agx_saturation = 1.0f32
+			s_agx.saturation = 1.0f32
 			s_agx.bloom_strength = 0.0f32
 			s_agx.vignette = 0.0f32
 			s_agx.ao_radius = 0.0f32
@@ -1628,6 +1628,250 @@ test "gpu_native encode_2d_overlay preserves vertices across multiple passes in 
 				assert(pixels[right_off] < 15u8 && pixels[right_off + 1u64] > 240u8 && pixels[right_off + 2u64] < 15u8)
 			}
 			assert(gpu_api.Gpu.poll_error().is_none())
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}
+
+
+test "gpu_native C1/C2/C3 unified z-order pass (tilemap+sprite+Draw2D+vfx), custom 2D shader, LayerCache2D premult, and crisp vs smooth SDF" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let cache = render.Batch2DCache.init()?
+			defer render.Batch2DCache.destroy(move cache)
+			let scratch = render.FrameScratch2D.new()
+			let target = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 128u32,
+				height: 128u32,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move target)
+
+			// 1. Mixed C1 z-ordered 2D fixture: tilemap (z=-10 & z=10), sprite (z=0), Draw2D tie triangle (z=0)
+			//    + scissored Draw2D per-vertex colored triangle (z=5), and vfx 2D particles (z=2 & z=15) in ONE pass!
+			let cam = render.Camera2D.new(0.0f32, 0.0f32, 1.0f32, 0.0f32, 128.0f32, 128.0f32)
+			let rw_mix = render.RenderWorld.new()
+			rw_mix.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+
+			// Upload solid green sprite sheet at auto-allocated slot and solid blue tile texture at custom slot.
+			let green_tex = assets.TextureData {
+				width: 16u32, height: 16u32,
+				rgba: {
+					let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+					for _ in 0..(16u64 * 16u64) { px.push(0u8); px.push(255u8); px.push(0u8); px.push(255u8) }
+					px
+				},
+			}
+			let blue_tile_tex = assets.TextureData {
+				width: 16u32, height: 16u32,
+				rgba: {
+					let px: Vec<u8> = Vec.with_capacity<u8>(16u64 * 16u64 * 4u64)
+					for _ in 0..(16u64 * 16u64) { px.push(0u8); px.push(0u8); px.push(255u8); px.push(255u8) }
+					px
+				},
+			}
+			let tile_tid = rw_mix.register_texture_with_sampler(move blue_tile_tex, .NearestClamp)
+			let tset = tilemap.TileSet.new(64.0f32, 1u32, 1u32, tile_tid)
+			let ground_layer = tilemap.Layer.new().with_z_order(-10.0f32)
+			ground_layer.set_tile(-1i32, -1i32, 1u32, 1u64)
+			ground_layer.set_tile(0i32, -1i32, 1u32, 1u64)
+			ground_layer.set_tile(-1i32, 0i32, 1u32, 1u64)
+			ground_layer.set_tile(0i32, 0i32, 1u32, 1u64)
+
+			let lib = sprite.SheetLibrary.new()
+			let sp_slot = lib.alloc_slot()
+			sprite.upload_sheet(mut cache, sp_slot, green_tex, .Nearest)?
+			let sheet = sprite.SpriteSheet {
+				schema: sprite.MANIFEST_SCHEMA,
+				name: "box",
+				image: "box.png",
+				width: 16u32, height: 16u32,
+				filter: .Nearest,
+				frames: [sprite.SpriteFrame {
+					name: "f0",
+					frame: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+					sprite_source_size: sprite.RectI { x: 0i32, y: 0i32, w: 16i32, h: 16i32 },
+					source_size: sprite.SizeI { w: 16i32, h: 16i32 },
+					pivot: sprite.Pivot2D { x: 8.0f32, y: 8.0f32 },
+					duration_ms: 100u32,
+				}],
+				clips: [sprite.SpriteClip { name: "idle", frames: [0u32], looping: true }],
+			}
+			let sid = lib.register(sp_slot, move sheet)?
+			let sp_ents = ecs.Entities.new()
+			let sp_e = sp_ents.spawn()
+			let sp_xf = ecs.Dense.new<sprite.SpriteTransform2D>()
+			let sp_pl = ecs.Dense.new<sprite.SpritePlayer>()
+			// Green sprite covers x in [-32, 32], y in [-32, 32] (center 64x64) at z=0.0.
+			sp_xf.insert(sp_e, sprite.SpriteTransform2D { x: 0.0f32, y: 0.0f32, scale_x: 4.0f32, scale_y: 4.0f32, z_order: 0.0f32 }, 1u64)
+			sp_pl.insert(sp_e, sprite.SpritePlayer.new(sid, 0u32), 1u64)
+
+			// Emit sprite (z=0), then Draw2D red triangle at tie z=0 (must draw ON TOP of green sprite on right half),
+			// then Draw2D yellow triangle at z=5 scissored to top-left quadrant, then tilemap at z=-10 (must stay BEHIND!).
+			sprite.extract_sprites(sp_ents, sp_xf, sp_pl, lib, cam, mut rw_mix)
+
+			let d2 = render.Draw2D.new_camera(cam)
+			d2.set_z_order(0.0f32)
+			d2.triangle(
+				spatial.Vec2.new(0.0f32, -32.0f32),
+				spatial.Vec2.new(32.0f32, -32.0f32),
+				spatial.Vec2.new(32.0f32, 32.0f32),
+				render.Color.rgb(1.0f32, 0.0f32, 0.0f32),
+			)
+			d2.set_z_order(5.0f32)
+			d2.push_clip(-64.0f32, 0.0f32, 64.0f32, 64.0f32)
+			d2.triangle_vertices(
+				render.Vertex2D { x: -48.0f32, y: 0.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 0.0f32) },
+				render.Vertex2D { x: 48.0f32, y: 0.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 0.0f32) },
+				render.Vertex2D { x: 0.0f32, y: 60.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 0.0f32) },
+				render.TEX_WHITE,
+			)
+			d2.pop_clip()
+			d2.flush_into(mut rw_mix)
+
+			// Ground blue tilemap submitted LAST at z=-10 must sort BEHIND everything!
+			tilemap.extract_visible_tiles(ground_layer, tset, cam, mut rw_mix)
+
+			// VFX opaque white particle at center (0, 0) at z=15 must draw IN FRONT of everything!
+			let p_ents = ecs.Entities.new()
+			let ps = vfx.Particle.Columns.new()
+			ps.insert(p_ents.spawn(), vfx.Particle {
+				x: 0.0f32, y: 0.0f32, size_start: 10.0f32, size_end: 10.0f32,
+				r0: 1.0f32, g0: 1.0f32, b0: 1.0f32, a0: 1.0f32,
+				r1: 1.0f32, g1: 1.0f32, b1: 1.0f32, a1: 1.0f32,
+				age: 0.0f32, max_age: 1.0f32, additive: false,
+			}, 1u64)
+			let _ = vfx.extract_particles_2d(ps, cam, 15.0f32, mut rw_mix)
+
+			let px_mix = render.render_2d_offscreen_cached(mut cache, target, rw_mix, mut scratch, 128u32, 128u32)?
+			let mp = px_mix.view_of()
+			// Corner (10, 10): blue ground tilemap (z=-10).
+			assert(pixel_near(mp, 128u64, 10u64, 10u64, 0, 0, 255))
+			// Lower-left inside sprite (44, 80): green sprite (z=0) over blue ground.
+			assert(pixel_near(mp, 128u64, 44u64, 80u64, 0, 255, 0))
+			// Lower-right inside sprite (86, 86): red tie Draw2D triangle (z=0, submitted after sprite) over green sprite.
+			assert(pixel_near(mp, 128u64, 86u64, 86u64, 255, 0, 0))
+			// Upper-left inside scissored yellow triangle (52, 50): yellow (z=5) over green sprite.
+			assert(pixel_near(mp, 128u64, 52u64, 50u64, 255, 255, 0))
+			// Upper-right outside scissor clip (76, 50): clipped! Green sprite shows through instead of yellow.
+			assert(pixel_near(mp, 128u64, 76u64, 50u64, 0, 255, 0))
+			// Exact center (64, 64): white radial-glow VFX particle (z=15) over green/red/yellow (all of which have B=0).
+			let ctr_off = (64u64 * 128u64 + 64u64) * 4u64
+			assert(mp[ctr_off] > 150u8 && mp[ctr_off + 1u64] > 200u8 && mp[ctr_off + 2u64] > 150u8)
+
+			// 2. C2 Custom 2D shader with @group(1) uniform + LayerCache2D premultiplied alpha compositing.
+			let custom_hook = r#"
+struct CustomTint { tint: vec4<f32> }
+@group(1) @binding(0) var<uniform> u_tint: CustomTint;
+fn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> {
+	return vec4<f32>(base.rgb * u_tint.tint.rgb, base.a);
+}
+"#
+			let sh_id = cache.create_shader_2d(render.Shader2DDesc {
+				wgsl_hook: custom_hook,
+				custom_bindings: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+			})?
+			let ubuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move ubuf)
+			let ubytes = std.bytes.Bytes.with_capacity(16u64)
+			ubytes.push_u32_le(std.f32.to_bits(0.25f32))
+			ubytes.push_u32_le(std.f32.to_bits(0.50f32))
+			ubytes.push_u32_le(std.f32.to_bits(1.00f32))
+			ubytes.push_u32_le(std.f32.to_bits(1.00f32))
+			gpu_api.Gpu.write_buffer(mut ubuf, 0u64, ubytes.view_of())
+			let mat_id = cache.create_material_2d_uniform(sh_id, ubuf, 0u64, 16u64)?
+
+			let layer_cache = render.LayerCache2D.create(128u32, 128u32, 620u32, .LinearClamp)?
+			defer render.LayerCache2D.destroy(move layer_cache, mut cache)
+			let lrw = render.LayerCache2D.new_layer_world()
+			// Half-transparent white quad on transparent offscreen target -> premultiplied (0.5, 0.5, 0.5, 0.5).
+			lrw.push_quad(render.Quad2D {
+				cx: -0.5f32, cy: 0.0f32, half_w: 0.45f32, half_h: 0.9f32,
+				color: render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.5f32),
+			})
+			assert(layer_cache.update_if_dirty(mut cache, lrw, mut scratch)?)
+			assert(!layer_cache.update_if_dirty(mut cache, lrw, mut scratch)?)
+			assert(layer_cache.redraw_count == 1u64)
+
+			let rw_c2 = render.RenderWorld.new()
+			// Bright white background: compositing 50% white over 100% white with .Premultiplied stays pure white (255,255,255)
+			// instead of getting a dark 75% grey fringe (191) that straight-alpha compositing would produce!
+			rw_c2.clear_color = gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 }
+			layer_cache.push_fullscreen(mut rw_c2, 0.0f32)
+			rw_c2.push_quad(render.Quad2D {
+				cx: 0.5f32, cy: 0.0f32, half_w: 0.45f32, half_h: 0.9f32,
+				color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+				custom_material: mat_id,
+				z_order: 1.0f32,
+			})
+			let px_c2 = render.render_2d_offscreen_cached(mut cache, target, rw_c2, mut scratch, 128u32, 128u32)?
+			let c2p = px_c2.view_of()
+			// Left side: premultiplied 50% white over white = (255, 255, 255), zero dark fringe!
+			assert(pixel_near(c2p, 128u64, 32u64, 64u64, 255, 255, 255))
+			// Right side: white quad shaded by custom uniform (0.25, 0.50, 1.00) -> (64, 128, 255).
+			assert(pixel_near(c2p, 128u64, 96u64, 64u64, 64, 128, 255))
+
+			// 3. C3 Crisp vs smooth circle and thin 2px ring SDF edges.
+			let rw_c3 = render.RenderWorld.new()
+			rw_c3.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+			let d3 = render.Draw2D.new_viewport(128.0f32, 128.0f32)
+			// Left half: smooth circle (radius 24).
+			d3.set_crisp_edges(false)
+			d3.circle(32.0f32, 32.0f32, 24.0f32, render.Color.rgb(1.0f32, 0.0f32, 0.0f32))
+			// Right half: crisp circle (radius 24, 0px AA binary edge).
+			d3.set_crisp_edges(true)
+			d3.circle(96.0f32, 32.0f32, 24.0f32, render.Color.rgb(1.0f32, 0.0f32, 0.0f32))
+			// Bottom-left: thin 1.5px ring on radius 24; bottom-right: full-thickness smooth ring (thickness == radius).
+			// Plus tiny full-thickness smooth ring (radius = 0.625px -> fw_r > 2.0) at exact pixel center (64.5, 64.5).
+			d3.set_crisp_edges(false)
+			d3.ring(36.0f32, 92.0f32, 24.0f32, 1.5f32, render.Color.rgb(0.0f32, 1.0f32, 0.0f32))
+			d3.ring(96.0f32, 92.0f32, 20.0f32, 20.0f32, render.Color.rgb(0.0f32, 0.0f32, 1.0f32))
+			d3.ring(64.5f32, 64.5f32, 0.625f32, 0.625f32, render.Color.rgb(0.0f32, 0.0f32, 1.0f32))
+			d3.flush_into(mut rw_c3)
+
+			let px_c3 = render.render_2d_offscreen_cached(mut cache, target, rw_c3, mut scratch, 128u32, 128u32)?
+			let c3p = px_c3.view_of()
+			let smooth_mid: u32 = 0u32
+			let smooth_full: u32 = 0u32
+			let crisp_mid: u32 = 0u32
+			let crisp_full: u32 = 0u32
+			for y in 4u64..60u64 {
+				for x in 4u64..60u64 {
+					let r = c3p[(y * 128u64 + x) * 4u64]
+					if r >= 250u8 { smooth_full += 1u32 }
+					else if r >= 10u8 { smooth_mid += 1u32 }
+				}
+				for x in 68u64..124u64 {
+					let r = c3p[(y * 128u64 + x) * 4u64]
+					if r >= 250u8 { crisp_full += 1u32 }
+					else if r >= 10u8 { crisp_mid += 1u32 }
+				}
+			}
+			// Smooth circle has ~1px AA perimeter (non-zero partial pixels, bounded < 260 px, not a blurry 8% halo).
+			assert(smooth_full > 1500u32 && smooth_mid > 20u32 && smooth_mid < 260u32)
+			// Crisp circle has strictly binary edges: ZERO intermediate anti-aliased pixels!
+			assert(crisp_full > 1500u32 && crisp_mid == 0u32)
+			// Thin 1.5px ring renders cleanly at radius ~23px from (36, 92) and stays hollow at center (36, 92).
+			assert(c3p[(92u64 * 128u64 + 36u64) * 4u64 + 1u64] == 0u8)
+			let ring_lit: u32 = 0u32
+			for x in 57u64..63u64 {
+				if c3p[(92u64 * 128u64 + x) * 4u64 + 1u64] > 120u8 {
+					ring_lit += 1u32
+				}
+			}
+			assert(ring_lit >= 1u32 && ring_lit <= 3u32)
+			// R3-10: Full-thickness smooth ring has solid opaque center (full 1.0 coverage, not translucent 0.5),
+			// including tiny rings where fw_r > 2.0 at exact center (64.5, 64.5).
+			assert(pixel_near(c3p, 128u64, 96u64, 92u64, 0, 0, 255))
+			assert(c3p[(92u64 * 128u64 + 96u64) * 4u64 + 2u64] >= 250u8)
+			assert(pixel_near(c3p, 128u64, 64u64, 64u64, 0, 0, 255))
+			assert(c3p[(64u64 * 128u64 + 64u64) * 4u64 + 2u64] >= 250u8)
 		}
 		assert(gpu_native.device_error_count(dev) == 0u32)
 	}

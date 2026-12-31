@@ -171,4 +171,4 @@ fi
 
 echo ""
 echo "Running Blood gpu_native tests..."
-blood test pkg/gpu_native/gpu_native.blood pkg/gpu_native/hardening_tests.blood pkg/gpu_native/batch2d_native_test.blood
+blood test pkg/gpu_native/gpu_native.blood pkg/gpu_native/hardening_tests.blood pkg/gpu_native/batch2d_native_test.blood pkg/gpu_native/pbr_hooks_gpu_test.blood

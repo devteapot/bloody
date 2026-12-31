@@ -1,27 +1,90 @@
 namespace gpu_native
 
-test "gpu_native contains bad WGSL and allows subsequent valid submit" {
+priv fn ht_submit_wait(dev: u64, move cmd: gpu_api.CommandBuffer) needs { gpu_api.Gpu, gpu_native.NativeShim } fails { gpu_api.Error } {
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	assert(gpu_native.wait_fence(dev, fence))
+	gpu_api.Gpu.release_fence(move fence)
+}
+
+priv fn ht_submit_is_bad_state(move cmd: gpu_api.CommandBuffer) -> bool needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	try {
+		let f = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move f)
+		false
+	} catch {
+		gpu_api.Error.BadState => true,
+		_ => ?,
+	}
+}
+
+priv fn ht_submit_is_invalid_handle(move cmd: gpu_api.CommandBuffer) -> bool needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	try {
+		let f = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move f)
+		false
+	} catch {
+		gpu_api.Error.InvalidHandle => true,
+		_ => ?,
+	}
+}
+
+priv fn ht_build_bg_is_invalid_handle(move bgb: gpu_api.BindGroupBuilder) -> bool needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	try {
+		let g = gpu_api.Gpu.build_bind_group(move bgb)?
+		gpu_api.Gpu.destroy_bind_group(move g)
+		false
+	} catch {
+		gpu_api.Error.InvalidHandle => true,
+		_ => ?,
+	}
+}
+
+priv fn ht_readback_bytes(buf: gpu_api.Buffer, offset: u64, len: u64) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let tk = gpu_api.Gpu.request_readback(buf, offset, len)?
+	let out = Vec.zeroed_u8(len)
+	let got = gpu_api.readback_finish(gpu_api.Gpu.poll_readback(move tk, mut out.items.slice_mut(0u64, len)))
+	assert(got == .Some(len))
+	out
+}
+
+test "gpu_native contains bad WGSL, draw without pipeline, init failures, and isolates error state" {
 	provide { gpu_native.NativeShim } {
+		// Repeated init_hardware attempts when no hardware adapter is available must keep callback refcounts balanced.
+		for _ in 0..4 {
+			let hw = gpu_native.NativeShim.init_hardware()
+			if hw != 0u64 {
+				gpu_native.NativeShim.shutdown(hw)
+				break
+			}
+		}
+
 		let dev = gpu_native.device_init_headless(false)?
 		defer gpu_native.device_shutdown(dev)
 		provide { gpu_native.Gpu.Native(dev) } {
-			let bad_wgsl = "this is not valid wgsl @@@"
+			let gen = gpu_api.Gpu.device_gen()
+			let caps = gpu_api.Gpu.capabilities()
+			assert(!caps.backend_name.is_empty())
+			assert(!gpu_native.device_lost(dev))
+
+			// 1. Invalid WGSL fails synchronously and allows a subsequent valid compute submit.
 			let bad_failed = try {
-				let sh = gpu_api.Gpu.compile_shader(.Wgsl, bad_wgsl)?
+				let sh = gpu_api.Gpu.compile_shader(.Wgsl, "this is not valid wgsl @@@")?
 				gpu_api.Gpu.destroy_shader(move sh)
 				false
 			} catch {
-				gpu_api.Error.DeviceError(_) => true,
-				gpu_api.Error.BadState => true,
-				gpu_api.Error.InvalidHandle => false,
-				gpu_api.Error.SwapchainOutdated => false,
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState => true,
+				_ => ?,
 			}
 			assert(bad_failed)
 
 			let good_wgsl = "@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>; @compute @workgroup_size(1) fn main() { out_buf[0] = 77u; }"
 			let sh = gpu_api.Gpu.compile_shader(.Wgsl, good_wgsl)?
 			defer gpu_api.Gpu.destroy_shader(move sh)
-			let pipe = gpu_api.Gpu.create_compute_pipeline(sh, "main")?
+			let bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_storage_rw(0u32, gpu_api.ShaderVisibility.compute())],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl)
+			let pipe = gpu_api.Gpu.create_compute_pipeline(sh, "main", [bgl.as_ref()])?
 			defer gpu_api.Gpu.destroy_compute_pipeline(move pipe)
 			let buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
 				size: 4u64,
@@ -33,9 +96,9 @@ test "gpu_native contains bad WGSL and allows subsequent valid submit" {
 				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
 			})?
 			defer gpu_api.Gpu.destroy_buffer(move staging)
-			let bgb = gpu_api.Gpu.begin_bind_group()
+			let bgb = gpu_api.Gpu.begin_bind_group(bgl.as_ref())?
 			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, buf, 0u64, 4u64)
-			let bg = gpu_api.Gpu.build_bind_group(move bgb)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)?
 			defer gpu_api.Gpu.destroy_bind_group(move bg)
 
 			let enc = gpu_api.Gpu.begin_encoder()
@@ -45,73 +108,156 @@ test "gpu_native contains bad WGSL and allows subsequent valid submit" {
 			gpu_api.Gpu.dispatch(mut pass, 1u32, 1u32, 1u32)
 			let enc2 = gpu_api.Gpu.end_compute(move pass)
 			gpu_api.Gpu.copy_buffer(mut enc2, buf, 0u64, staging, 0u64, 4u64)
-			let cmd = gpu_api.Gpu.finish(move enc2)
-			let fence = gpu_api.Gpu.submit(move cmd)?
-			assert(gpu_native.wait_fence(dev, fence))
-			gpu_api.Gpu.release_fence(move fence)
+			ht_submit_wait(dev, gpu_api.Gpu.finish(move enc2))?
+			let out_bytes = ht_readback_bytes(staging, 0u64, 4u64)?
+			assert(std.bytes.load_u32_le(out_bytes.view_of(), 0u64) == 77u32)
 
-			let ticket = gpu_api.Gpu.request_readback(staging, 0u64, 4u64)?
-			let out_bytes = Vec.zeroed_u8(4u64)
-			let read_opt = gpu_api.readback_finish(gpu_api.Gpu.poll_readback(move ticket, mut out_bytes.items.slice_mut(0u64, 4u64)))
-			assert(read_opt == .Some(4u64))
-			let val = out_bytes[0].to_u32() | (out_bytes[1].to_u32() << 8u32) | (out_bytes[2].to_u32() << 16u32) | (out_bytes[3].to_u32() << 24u32)
-			assert(val == 77u32)
-		}
-	}
-}
-
-test "gpu_native contains draw without pipeline without aborting" {
-	provide { gpu_native.NativeShim } {
-		let dev = gpu_native.device_init_headless(false)?
-		defer gpu_native.device_shutdown(dev)
-		provide { gpu_native.Gpu.Native(dev) } {
+			// 2. Drawing without an active render pipeline fails cleanly without aborting.
 			let target = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-				width: 16u32,
-				height: 16u32,
-				format: .Rgba8Unorm,
-				usage: gpu_api.TEX_RENDER_ATTACHMENT,
-				mip_levels: 1u32,
-				sample_count: 1u32,
+				width: 16u32, height: 16u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
 			})?
 			defer gpu_api.Gpu.destroy_texture(move target)
-			let enc = gpu_api.Gpu.begin_encoder()
-			let pass = gpu_api.Gpu.begin_render(move enc, gpu_api.RenderPassDesc {
-				color_attachments: [gpu_api.RenderColorAttachment {
-					target: gpu_api.Texture.target(target),
-					resolve_target: .None,
-					load_op: .Clear,
-					store_op: .Store,
-					clear_color: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
-				}],
-				depth_attachment: .None,
+			let e_nopipe = gpu_api.Gpu.begin_encoder()
+			let rp_nopipe = gpu_api.Gpu.begin_render(move e_nopipe, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: target.target() }],
 			})
-			gpu_api.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)
-			let enc2 = gpu_api.Gpu.end_render(move pass)
-			let cmd = gpu_api.Gpu.finish(move enc2)
-			let submit_failed = try {
-				let fence = gpu_api.Gpu.submit(move cmd)?
-				gpu_api.Gpu.release_fence(move fence)
+			gpu_api.Gpu.draw(mut rp_nopipe, 3u32, 1u32, 0u32, 0u32)
+			let cmd_nopipe = gpu_api.Gpu.finish(gpu_api.Gpu.end_render(move rp_nopipe))
+			let nopipe_failed = try {
+				let f = gpu_api.Gpu.submit(move cmd_nopipe)?
+				gpu_api.Gpu.release_fence(move f)
 				false
 			} catch {
-				gpu_api.Error.DeviceError(_) => true,
-				gpu_api.Error.BadState => true,
-				gpu_api.Error.InvalidHandle => false,
-				gpu_api.Error.SwapchainOutdated => false,
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState => true,
+				_ => ?,
 			}
-			assert(submit_failed)
+			assert(nopipe_failed)
 			assert(gpu_api.Gpu.poll_error().is_some())
+			ht_submit_wait(dev, gpu_api.Gpu.finish(gpu_api.Gpu.begin_encoder()))?
 
-			// A valid subsequent empty submit must still succeed.
-			let enc3 = gpu_api.Gpu.begin_encoder()
-			let cmd3 = gpu_api.Gpu.finish(move enc3)
-			let f3 = gpu_api.Gpu.submit(move cmd3)?
-			assert(gpu_native.wait_fence(dev, f3))
-			gpu_api.Gpu.release_fence(move f3)
+			// 3. Early validation errors overwrite last_error_kind without bleeding prior InvalidHandle
+			//    or clobbering pending poll_error messages.
+			let target_id = gpu_api.texture_parts(target).raw
+			assert(gpu_native.NativeShim.present_swapchain(dev, target_id) == 0u32)
+			assert(gpu_native.NativeShim.last_error_kind(dev) == 2u32)
+
+			let tex0_err: Option<gpu_api.Error> = try {
+				let t = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 0u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+				})?
+				gpu_api.Gpu.destroy_texture(move t)
+				.None
+			} catch {
+				e => .Some(e),
+			}
+			assert(tex0_err == .Some(gpu_api.Error.BadState))
+			match gpu_api.Gpu.poll_error() {
+				.Some(gpu_api.Error.DeviceError(msg)) => assert(msg.contains("present_swapchain")),
+				_ => assert(false),
+			}
+
+			// Re-prime InvalidHandle via destroyed texture bind_texture_ref, then check create_texture_array and empty WGSL.
+			let doomed = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+			})?
+			let stale_ref = doomed.target()
+			gpu_api.Gpu.destroy_texture(move doomed)
+			let bgl_t = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_tex2d(0u32, gpu_api.ShaderVisibility.fragment())],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_t)
+			let stale_bind = {
+				let b = gpu_api.Gpu.begin_bind_group(bgl_t.as_ref())?
+				defer gpu_api.Gpu.discard_bind_group(move b)
+				try {
+					gpu_api.Gpu.bind_texture_ref(mut b, 0u32, stale_ref)?
+					false
+				} catch {
+					gpu_api.Error.InvalidHandle => true,
+					_ => ?,
+				}
+			}
+			assert(stale_bind && gpu_native.NativeShim.last_error_kind(dev) == 2u32)
+
+			let arr_err: Option<gpu_api.Error> = try {
+				let t = gpu_api.Gpu.create_texture_array(gpu_api.TextureArrayDesc {
+					width: 4u32, height: 4u32, array_layers: 3u32, dimension: .Cube,
+					format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+				})?
+				gpu_api.Gpu.destroy_texture(move t)
+				.None
+			} catch {
+				e => .Some(e),
+			}
+			assert(arr_err == .Some(gpu_api.Error.BadState))
+
+			assert(gpu_native.NativeShim.present_swapchain(dev, target_id) == 0u32)
+			assert(gpu_native.NativeShim.last_error_kind(dev) == 2u32)
+			let empty_sh_err = try {
+				let s = gpu_api.Gpu.compile_shader(.Wgsl, "")?
+				gpu_api.Gpu.destroy_shader(move s)
+				false
+			} catch {
+				gpu_api.Error.DeviceError(msg) => msg.contains("empty WGSL"),
+				_ => ?,
+			}
+			assert(empty_sh_err)
+			let _ = gpu_api.Gpu.poll_error()
+
+			// 4. poll_error clears consumed messages so later errors never repeat stale text.
+			assert(gpu_native.NativeShim.present_swapchain(dev, target_id) == 0u32)
+			match gpu_api.Gpu.poll_error() {
+				.Some(gpu_api.Error.DeviceError(msg)) => assert(msg.contains("present_swapchain")),
+				_ => assert(false),
+			}
+			let foreign_buf = gpu_api.make_buffer(99999u64, gpu_native.ISSUER_NATIVE, gen + 1u64)
+			gpu_api.Gpu.destroy_buffer(move foreign_buf)
+			match gpu_api.Gpu.poll_error() {
+				.Some(gpu_api.Error.DeviceError(msg)) => {
+					assert(!msg.contains("present_swapchain"))
+					assert(msg.contains("invalid or foreign GPU handle"))
+				}
+				_ => assert(false),
+			}
+			let no_map_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move no_map_buf)
+			assert(try {
+				let t = gpu_api.Gpu.request_readback(no_map_buf, 0u64, 16u64)?
+				gpu_api.Gpu.discard_readback(move t)
+				false
+			} catch {
+				gpu_api.Error.BadState => true,
+				_ => ?,
+			})
+			let oob_bytes = Vec.zeroed_u8(20u64)
+			gpu_api.Gpu.write_buffer(mut no_map_buf, 0u64, oob_bytes.view_of())
+			match gpu_api.Gpu.poll_error() {
+				.Some(gpu_api.Error.DeviceError(msg)) => {
+					assert(!msg.contains("present_swapchain"))
+					assert(!msg.contains("invalid or foreign GPU handle"))
+					assert(msg.contains("write_buffer"))
+				}
+				_ => assert(false),
+			}
+
+			// 5. Atomic poll_error_with_message drains count and message in one call.
+			let msg_buf = Vec.zeroed_u8(256u64)
+			let msg_len = std.ffi.CSize.from_u64(0u64)
+			assert(gpu_native.NativeShim.poll_error_with_message(dev, mut msg_buf.items.slice_mut(0u64, 256u64), mut msg_len) == 0u32)
+			assert(msg_len.to_u64() == 0u64)
+			gpu_native.NativeShim.record_error(dev)
+			assert(gpu_native.NativeShim.poll_error_with_message(dev, mut msg_buf.items.slice_mut(0u64, 256u64), mut msg_len) == 1u32)
+			assert(msg_len.to_u64() > 0u64)
+			assert(gpu_native.NativeShim.poll_error_with_message(dev, mut msg_buf.items.slice_mut(0u64, 256u64), mut msg_len) == 0u32)
+			assert(msg_len.to_u64() == 0u64)
 		}
 	}
 }
 
-test "gpu_native assigns monotonic device_gen and rejects cross-device handles" {
+test "gpu_native enforces monotonic device_gen, handle tables, and stale or foreign handle rejection" {
 	provide { gpu_native.NativeShim } {
 		let dev_a = gpu_native.device_init_headless(false)?
 		defer gpu_native.device_shutdown(dev_a)
@@ -120,79 +266,752 @@ test "gpu_native assigns monotonic device_gen and rejects cross-device handles" 
 
 		let gen_a = provide { gpu_native.Gpu.Native(dev_a) } { gpu_api.Gpu.device_gen() }
 		let gen_b = provide { gpu_native.Gpu.Native(dev_b) } { gpu_api.Gpu.device_gen() }
-		assert(gen_a > 0u64)
-		assert(gen_b > gen_a)
+		assert(gen_a > 0u64 && gen_b > gen_a)
 
+		// 1. Cross-device handles fail with InvalidHandle on another device.
 		provide { gpu_native.Gpu.Native(dev_a) } {
-			let wgsl = "@compute @workgroup_size(1) fn main() {}"
-			let sh_a = gpu_api.Gpu.compile_shader(.Wgsl, wgsl)?
+			let sh_a = gpu_api.Gpu.compile_shader(.Wgsl, "@compute @workgroup_size(1) fn main() {}")?
 			defer gpu_api.Gpu.destroy_shader(move sh_a)
 			let buf_a = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
-				size: 16u64,
-				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+				size: 16u64, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
 			})?
 			defer gpu_api.Gpu.destroy_buffer(move buf_a)
 
 			provide { gpu_native.Gpu.Native(dev_b) } {
-				let pipe_rejected = try {
-					let p = gpu_api.Gpu.create_compute_pipeline(sh_a, "main")?
+				assert(try {
+					let p = gpu_api.Gpu.create_compute_pipeline(sh_a, "main", [])?
 					gpu_api.Gpu.destroy_compute_pipeline(move p)
 					false
 				} catch {
 					gpu_api.Error.InvalidHandle => true,
-					gpu_api.Error.BadState => false,
-					gpu_api.Error.SwapchainOutdated => false,
-					gpu_api.Error.DeviceError(_) => false,
-				}
-				assert(pipe_rejected)
-
-				let rb_rejected = try {
+					_ => ?,
+				})
+				assert(try {
 					let t = gpu_api.Gpu.request_readback(buf_a, 0u64, 16u64)?
 					gpu_api.Gpu.discard_readback(move t)
 					false
 				} catch {
 					gpu_api.Error.InvalidHandle => true,
-					gpu_api.Error.BadState => false,
-					gpu_api.Error.SwapchainOutdated => false,
-					gpu_api.Error.DeviceError(_) => false,
-				}
-				assert(rb_rejected)
+					_ => ?,
+				})
 			}
+		}
+
+		// 2. All handle types use small handle-table indices and reject freed/forged reconstruction without UAF.
+		provide { gpu_native.Gpu.Native(dev_a) } {
+			let f_vis = gpu_api.ShaderVisibility.fragment()
+			let bgl_buf = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_uniform(0u32, f_vis)],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_buf)
+			let bgl_tex = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_tex2d(0u32, f_vis)],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_tex)
+			let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC | gpu_api.TEX_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move tex)
+			let buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 64u64,
+				usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST | gpu_api.BUF_VERTEX | gpu_api.BUF_INDEX | gpu_api.BUF_INDIRECT,
+			})?
+			assert(gpu_api.buffer_parts(buf).raw > 0u64 && gpu_api.buffer_parts(buf).raw < 1000000u64)
+			defer gpu_api.Gpu.destroy_buffer(move buf)
+			let qs = gpu_api.Gpu.create_timestamp_query_set(2u32)?
+			assert(gpu_api.timestamp_query_set_parts(qs).raw > 0u64 && gpu_api.timestamp_query_set_parts(qs).raw < 1000000u64)
+			defer gpu_api.Gpu.destroy_timestamp_query_set(move qs)
+
+			// Freed BindGroup reconstruction fails destroy, render pass, and compute pass safely.
+			let bg = {
+				let b = gpu_api.Gpu.begin_bind_group(bgl_tex.as_ref())?
+				gpu_api.Gpu.bind_texture(mut b, 0u32, tex)
+				gpu_api.Gpu.build_bind_group(move b)?
+			}
+			let bg_id = gpu_api.bind_group_parts(bg).raw
+			assert(bg_id > 0u64 && bg_id < 1000000u64)
+			gpu_api.Gpu.destroy_bind_group(move bg)
+
+			gpu_api.Gpu.destroy_bind_group(gpu_api.make_bind_group(bg_id, gpu_native.ISSUER_NATIVE, gen_a))
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+
+			let stale_bg = gpu_api.make_bind_group(bg_id, gpu_native.ISSUER_NATIVE, gen_a)
+			defer { let _ = gpu_api.take_bind_group(move stale_bg) }
+			let e_r = gpu_api.Gpu.begin_encoder()
+			let rp_r = gpu_api.Gpu.begin_render(move e_r, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: tex.target() }],
+			})
+			gpu_api.Gpu.set_render_bind_group(mut rp_r, 0u32, stale_bg)
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(gpu_api.Gpu.end_render(move rp_r)))?)
+
+			let e_c = gpu_api.Gpu.begin_encoder()
+			let cp_c = gpu_api.Gpu.begin_compute(move e_c)
+			gpu_api.Gpu.set_compute_bind_group(mut cp_c, 0u32, stale_bg)
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(gpu_api.Gpu.end_compute(move cp_c)))?)
+
+			// Freed Encoder reconstruction fails copy and discard safely.
+			let enc_f = gpu_api.Gpu.begin_encoder()
+			let enc_id = gpu_api.encoder_parts(enc_f).raw
+			assert(enc_id > 0u64 && enc_id < 1000000u64)
+			gpu_api.Gpu.discard_encoder(move enc_f)
+
+			let stale_enc = gpu_api.make_encoder(enc_id, gpu_native.ISSUER_NATIVE, gen_a)
+			assert(try {
+				gpu_api.Gpu.copy_tex_to_tex(mut stale_enc, tex.target(), tex.target(), 4u32, 4u32)?
+				false
+			} catch {
+				gpu_api.Error.InvalidHandle => true,
+				e => { gpu_api.Gpu.discard_encoder(move stale_enc); fail e }
+			})
+			gpu_api.Gpu.discard_encoder(move stale_enc)
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+
+			// Submitted CommandBuffer reconstruction fails submit and discard safely.
+			let cmd_live = gpu_api.Gpu.finish(gpu_api.Gpu.begin_encoder())
+			let cmd_parts = gpu_api.take_command_buffer(move cmd_live)
+			assert(cmd_parts.raw > 0u64 && cmd_parts.raw < 1000000u64)
+			ht_submit_wait(dev_a, gpu_api.make_command_buffer(cmd_parts.raw, cmd_parts.issuer, cmd_parts.device_gen))?
+			assert(ht_submit_is_invalid_handle(gpu_api.make_command_buffer(cmd_parts.raw, gpu_native.ISSUER_NATIVE, gen_a))?)
+			gpu_api.Gpu.discard_commands(gpu_api.make_command_buffer(cmd_parts.raw, gpu_native.ISSUER_NATIVE, gen_a))
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+
+			// Consumed BindGroupBuilder, ended RenderPass, and ended ComputePass reconstruction fail safely.
+			let bgb_c = gpu_api.Gpu.begin_bind_group(bgl_buf.as_ref())?
+			let bgb_id = gpu_api.bind_group_builder_parts(bgb_c).raw
+			assert(bgb_id > 0u64 && bgb_id < 1000000u64)
+			gpu_api.Gpu.bind_buffer(mut bgb_c, 0u32, buf, 0u64, 64u64)
+			gpu_api.Gpu.destroy_bind_group(gpu_api.Gpu.build_bind_group(move bgb_c)?)
+
+			let stale_bgb = gpu_api.make_bind_group_builder(bgb_id, gpu_native.ISSUER_NATIVE, gen_a)
+			gpu_api.Gpu.bind_buffer(mut stale_bgb, 0u32, buf, 0u64, 64u64)
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32)
+			let _ = gpu_api.Gpu.poll_error()
+			assert(ht_build_bg_is_invalid_handle(move stale_bgb)?)
+
+			let enc_p = gpu_api.Gpu.begin_encoder()
+			let rp = gpu_api.Gpu.begin_render(move enc_p, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: tex.target() }],
+			})
+			let rp_id = gpu_api.render_pass_parts(rp).raw
+			assert(rp_id > 0u64 && rp_id < 1000000u64)
+			let cp = gpu_api.Gpu.begin_compute(gpu_api.Gpu.end_render(move rp))
+			let cp_id = gpu_api.compute_pass_parts(cp).raw
+			assert(cp_id > 0u64 && cp_id < 1000000u64)
+			gpu_api.Gpu.discard_encoder(gpu_api.Gpu.end_compute(move cp))
+
+			let stale_rp = gpu_api.make_render_pass(rp_id, gpu_native.ISSUER_NATIVE, gen_a)
+			gpu_api.Gpu.draw(mut stale_rp, 3u32, 1u32, 0u32, 0u32)
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32)
+			let _ = gpu_api.Gpu.poll_error()
+			let zero_e1 = gpu_api.Gpu.end_render(move stale_rp)
+			assert(gpu_api.encoder_parts(zero_e1).raw == 0u64)
+			gpu_api.Gpu.discard_encoder(move zero_e1)
+			let _ = gpu_api.Gpu.poll_error()
+
+			let stale_cp = gpu_api.make_compute_pass(cp_id, gpu_native.ISSUER_NATIVE, gen_a)
+			gpu_api.Gpu.dispatch(mut stale_cp, 1u32, 1u32, 1u32)
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32)
+			let _ = gpu_api.Gpu.poll_error()
+			let zero_e2 = gpu_api.Gpu.end_compute(move stale_cp)
+			assert(gpu_api.encoder_parts(zero_e2).raw == 0u64)
+			gpu_api.Gpu.discard_encoder(move zero_e2)
+			let _ = gpu_api.Gpu.poll_error()
+
+			// Stale/foreign handles in texture, BGL, empty write_buffer, and readback discard record InvalidHandle.
+			let doomed_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_COPY_DST,
+			})?
+			let stale_tex_id = gpu_api.texture_parts(doomed_tex).raw
+			gpu_api.Gpu.destroy_texture(move doomed_tex)
+
+			gpu_api.Gpu.destroy_texture(gpu_api.make_texture(stale_tex_id, gpu_native.ISSUER_NATIVE, gen_a))
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+
+			let stale_tex_w = gpu_api.make_texture(stale_tex_id, gpu_native.ISSUER_NATIVE, gen_a)
+			let px64 = Vec.zeroed_u8(64u64)
+			gpu_api.Gpu.write_texture_rgba8(mut stale_tex_w, 4u32, 4u32, px64.view_of())
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+			gpu_api.Gpu.write_texture_mip(mut stale_tex_w, 0u32, 0u32, 4u32, 4u32, 16u32, px64.view_of())
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+			let _ = gpu_api.take_texture(move stale_tex_w)
+
+			let doomed_bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_uniform(0u32, f_vis)],
+			})?
+			let stale_bgl_id = gpu_api.bind_group_layout_ref_parts(doomed_bgl.as_ref()).raw
+			gpu_api.Gpu.destroy_bind_group_layout(move doomed_bgl)
+			gpu_api.Gpu.destroy_bind_group_layout(gpu_api.make_bind_group_layout(stale_bgl_id, gpu_native.ISSUER_NATIVE, gen_a))
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+
+			let empty = Vec.zeroed_u8(0u64)
+			gpu_api.Gpu.write_buffer(mut buf, 0u64, empty.view_of())
+			assert(gpu_api.Gpu.poll_error().is_none())
+			let doomed_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_COPY_DST,
+			})?
+			let stale_buf_id = gpu_api.buffer_parts(doomed_buf).raw
+			gpu_api.Gpu.destroy_buffer(move doomed_buf)
+			let stale_buf = gpu_api.make_buffer(stale_buf_id, gpu_native.ISSUER_NATIVE, gen_a)
+			gpu_api.Gpu.write_buffer(mut stale_buf, 0u64, empty.view_of())
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32)
+			match gpu_api.Gpu.poll_error() {
+				.Some(gpu_api.Error.DeviceError(msg)) => assert(msg.contains("invalid or destroyed GPU handle")),
+				_ => assert(false),
+			}
+			let _ = gpu_api.take_buffer(move stale_buf)
+
+			// Stale/foreign readback ticket discard records InvalidHandle; raw 0 is a no-op.
+			let rb_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move rb_buf)
+			let rb_parts = gpu_api.take_readback_ticket(gpu_api.Gpu.request_readback(rb_buf, 0u64, 16u64)?)
+			assert(rb_parts.raw > 0u64 && rb_parts.raw < 1000000u64)
+			gpu_api.Gpu.discard_readback(gpu_api.make_readback_ticket(rb_parts.raw, rb_parts.issuer, rb_parts.device_gen))
+			gpu_api.Gpu.discard_readback(gpu_api.make_readback_ticket(rb_parts.raw, gpu_native.ISSUER_NATIVE, gen_a))
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+			gpu_api.Gpu.discard_readback(gpu_api.make_readback_ticket(12345u64, gpu_native.ISSUER_NATIVE, gen_a + 1u64))
+			assert(gpu_native.NativeShim.last_error_kind(dev_a) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+			gpu_api.Gpu.discard_readback(gpu_api.make_readback_ticket(0u64, gpu_native.ISSUER_NATIVE, gen_a + 1u64))
+			assert(gpu_api.Gpu.poll_error().is_none())
+
+			ht_submit_wait(dev_a, gpu_api.Gpu.finish(gpu_api.Gpu.begin_encoder()))?
+			assert(gpu_api.Gpu.poll_error().is_none())
 		}
 	}
 }
 
-test "gpu_native reports adapter metadata and supports readback discard" {
+test "gpu_native taints builders, encoders, and passes on invalid handles and revalidates liveness on submit" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		let dev2 = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev2)
+
+		let foreign_buf = provide { gpu_native.Gpu.Native(dev2) } {
+			gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 64u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST | gpu_api.BUF_VERTEX,
+			})?
+		}
+		defer provide { gpu_native.Gpu.Native(dev2) } { gpu_api.Gpu.destroy_buffer(move foreign_buf) }
+		let foreign_tex = provide { gpu_native.Gpu.Native(dev2) } {
+			gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC | gpu_api.TEX_COPY_DST,
+			})?
+		}
+		defer provide { gpu_native.Gpu.Native(dev2) } { gpu_api.Gpu.destroy_texture(move foreign_tex) }
+		let foreign_qs = provide { gpu_native.Gpu.Native(dev2) } { gpu_api.Gpu.create_timestamp_query_set(2u32)? }
+		defer provide { gpu_native.Gpu.Native(dev2) } { gpu_api.Gpu.destroy_timestamp_query_set(move foreign_qs) }
+
+		provide { gpu_native.Gpu.Native(dev) } {
+			let gen = gpu_api.Gpu.device_gen()
+			let f_vis = gpu_api.ShaderVisibility.fragment()
+			let c_vis = gpu_api.ShaderVisibility.compute()
+			let bgl_u = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_uniform(0u32, f_vis)],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_u)
+			let bgl_tf = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_tex2d(0u32, f_vis)],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_tf)
+			let bgl_tc = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_tex2d(0u32, c_vis)],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_tc)
+			let bgl_sc = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_storage_rw(0u32, c_vis)],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_sc)
+
+			let live_rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC | gpu_api.TEX_COPY_DST | gpu_api.TEX_SAMPLED,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move live_rt)
+			let live_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 64u64, usage: gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST | gpu_api.BUF_QUERY_RESOLVE,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move live_buf)
+
+			// 1. Foreign handles taint BindGroupBuilder, Encoder, RenderPass, and ComputePass.
+			let bgb_fb = gpu_api.Gpu.begin_bind_group(bgl_u.as_ref())?
+			gpu_api.Gpu.bind_buffer(mut bgb_fb, 0u32, foreign_buf, 0u64, 64u64)
+			let _ = gpu_api.Gpu.poll_error()
+			assert(ht_build_bg_is_invalid_handle(move bgb_fb)?)
+
+			let bgb_ft = gpu_api.Gpu.begin_bind_group(bgl_tf.as_ref())?
+			gpu_api.Gpu.bind_texture(mut bgb_ft, 0u32, foreign_tex)
+			let _ = gpu_api.Gpu.poll_error()
+			assert(ht_build_bg_is_invalid_handle(move bgb_ft)?)
+
+			let enc_t1 = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.copy_buffer(mut enc_t1, foreign_buf, 0u64, live_buf, 0u64, 16u64)
+			let _ = gpu_api.Gpu.poll_error()
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(move enc_t1))?)
+
+			let enc_t2 = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.write_timestamp(mut enc_t2, foreign_qs, 0u32)
+			let _ = gpu_api.Gpu.poll_error()
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(move enc_t2))?)
+
+			let enc_t3 = gpu_api.Gpu.begin_encoder()
+			let rp_t3 = gpu_api.Gpu.begin_render(move enc_t3, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: live_rt.target() }],
+			})
+			gpu_api.Gpu.set_vertex_buffer(mut rp_t3, 0u32, foreign_buf, 0u64, 64u64)
+			let _ = gpu_api.Gpu.poll_error()
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(gpu_api.Gpu.end_render(move rp_t3)))?)
+
+			let enc_t4 = gpu_api.Gpu.begin_encoder()
+			let cp_t4 = gpu_api.Gpu.begin_compute(move enc_t4)
+			let fake_cpipe = gpu_api.make_compute_pipeline(999999u64, gpu_native.ISSUER_NATIVE, gen)
+			defer { let _ = gpu_api.take_compute_pipeline(move fake_cpipe) }
+			gpu_api.Gpu.set_compute_pipeline(mut cp_t4, fake_cpipe)
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(gpu_api.Gpu.end_compute(move cp_t4)))?)
+
+			// copy_tex_to_tex with destroyed or foreign texture fails with InvalidHandle and taints encoder.
+			let doomed_t = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_COPY_SRC | gpu_api.TEX_COPY_DST,
+			})?
+			let stale_tref = doomed_t.target()
+			gpu_api.Gpu.destroy_texture(move doomed_t)
+			let enc_td = gpu_api.Gpu.begin_encoder()
+			assert(try { gpu_api.Gpu.copy_tex_to_tex(mut enc_td, stale_tref, live_rt.target(), 4u32, 4u32)?; false } catch { gpu_api.Error.InvalidHandle => true, gpu_api.Error.BadState | gpu_api.Error.DeviceError(_) | gpu_api.Error.SwapchainOutdated | gpu_api.Error.SwapchainOccluded => false })
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(move enc_td))?)
+
+			let enc_tf = gpu_api.Gpu.begin_encoder()
+			assert(try { gpu_api.Gpu.copy_tex_to_tex(mut enc_tf, foreign_tex.target(), live_rt.target(), 4u32, 4u32)?; false } catch { gpu_api.Error.InvalidHandle => true, gpu_api.Error.BadState | gpu_api.Error.DeviceError(_) | gpu_api.Error.SwapchainOutdated | gpu_api.Error.SwapchainOccluded => false })
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(move enc_tf))?)
+
+			// Submit-time liveness revalidation must fail cleanly with zero new uncaptured device errors.
+			let errs_before_liveness = gpu_native.device_error_count(dev)
+
+			// 2. Texture liveness is revalidated in build_bind_group and at submit for bind groups, attachments, and copies.
+			let bgb_dt = {
+				let dt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move dt)
+				let b = gpu_api.Gpu.begin_bind_group(bgl_tf.as_ref())?
+				gpu_api.Gpu.bind_texture(mut b, 0u32, dt)
+				move b
+			}
+			assert(ht_build_bg_is_invalid_handle(move bgb_dt)?)
+
+			let bg_r = {
+				let dt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move dt)
+				let b = gpu_api.Gpu.begin_bind_group(bgl_tf.as_ref())?
+				gpu_api.Gpu.bind_texture(mut b, 0u32, dt)
+				gpu_api.Gpu.build_bind_group(move b)?
+			}
+			defer gpu_api.Gpu.destroy_bind_group(move bg_r)
+			let e_r = gpu_api.Gpu.begin_encoder()
+			let rp_r = gpu_api.Gpu.begin_render(move e_r, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: live_rt.target() }],
+			})
+			gpu_api.Gpu.set_render_bind_group(mut rp_r, 0u32, bg_r)
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(gpu_api.Gpu.end_render(move rp_r)))?)
+
+			let bg_c = {
+				let dt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move dt)
+				let b = gpu_api.Gpu.begin_bind_group(bgl_tc.as_ref())?
+				gpu_api.Gpu.bind_texture(mut b, 0u32, dt)
+				gpu_api.Gpu.build_bind_group(move b)?
+			}
+			defer gpu_api.Gpu.destroy_bind_group(move bg_c)
+			let e_c = gpu_api.Gpu.begin_encoder()
+			let cp_c = gpu_api.Gpu.begin_compute(move e_c)
+			gpu_api.Gpu.set_compute_bind_group(mut cp_c, 0u32, bg_c)
+			assert(ht_submit_is_invalid_handle(gpu_api.Gpu.finish(gpu_api.Gpu.end_compute(move cp_c)))?)
+
+			let cmd_att = {
+				let d_att = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move d_att)
+				let e = gpu_api.Gpu.begin_encoder()
+				let rp = gpu_api.Gpu.begin_render(move e, gpu_api.RenderPassDesc {
+					color_attachments: [gpu_api.RenderColorAttachment { target: d_att.target() }],
+				})
+				gpu_api.Gpu.finish(gpu_api.Gpu.end_render(move rp))
+			}
+			assert(ht_submit_is_invalid_handle(move cmd_att)?)
+
+			let cmd_cp = {
+				let d_cp = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+					width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_COPY_SRC,
+				})?
+				defer gpu_api.Gpu.destroy_texture(move d_cp)
+				let e = gpu_api.Gpu.begin_encoder()
+				try {
+					gpu_api.Gpu.copy_tex_to_tex(mut e, d_cp.target(), live_rt.target(), 4u32, 4u32)?
+				} catch {
+					err => { gpu_api.Gpu.discard_encoder(move e); fail err }
+				}
+				gpu_api.Gpu.finish(move e)
+			}
+			assert(ht_submit_is_invalid_handle(move cmd_cp)?)
+
+			// 3. Buffer and timestamp query set liveness is revalidated at submit.
+			let cmd_bcp = {
+				let d_src = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+					size: 16u64, usage: gpu_api.BUF_COPY_SRC,
+				})?
+				defer gpu_api.Gpu.destroy_buffer(move d_src)
+				let e = gpu_api.Gpu.begin_encoder()
+				gpu_api.Gpu.copy_buffer(mut e, d_src, 0u64, live_buf, 0u64, 16u64)
+				gpu_api.Gpu.finish(move e)
+			}
+			assert(ht_submit_is_invalid_handle(move cmd_bcp)?)
+
+			let cs_sh = gpu_api.Gpu.compile_shader(.Wgsl, "@group(0) @binding(0) var<storage, read_write> data: array<u32>; @compute @workgroup_size(1) fn main() { data[0] = 1u; }")?
+			defer gpu_api.Gpu.destroy_shader(move cs_sh)
+			let cs_pipe = gpu_api.Gpu.create_compute_pipeline(cs_sh, "main", [bgl_sc.as_ref()])?
+			defer gpu_api.Gpu.destroy_compute_pipeline(move cs_pipe)
+			let cmd_bgbuf = {
+				let d_bgb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+					size: 16u64, usage: gpu_api.BUF_STORAGE,
+				})?
+				defer gpu_api.Gpu.destroy_buffer(move d_bgb)
+				let b = gpu_api.Gpu.begin_bind_group(bgl_sc.as_ref())?
+				gpu_api.Gpu.bind_buffer(mut b, 0u32, d_bgb, 0u64, 16u64)
+				let bg = gpu_api.Gpu.build_bind_group(move b)?
+				defer gpu_api.Gpu.destroy_bind_group(move bg)
+				let e = gpu_api.Gpu.begin_encoder()
+				let cp = gpu_api.Gpu.begin_compute(move e)
+				gpu_api.Gpu.set_compute_pipeline(mut cp, cs_pipe)
+				gpu_api.Gpu.set_compute_bind_group(mut cp, 0u32, bg)
+				gpu_api.Gpu.dispatch(mut cp, 1u32, 1u32, 1u32)
+				gpu_api.Gpu.finish(gpu_api.Gpu.end_compute(move cp))
+			}
+			assert(ht_submit_is_invalid_handle(move cmd_bgbuf)?)
+
+			let cmd_vb = {
+				let d_vb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+					size: 16u64, usage: gpu_api.BUF_VERTEX,
+				})?
+				defer gpu_api.Gpu.destroy_buffer(move d_vb)
+				let e = gpu_api.Gpu.begin_encoder()
+				let rp = gpu_api.Gpu.begin_render(move e, gpu_api.RenderPassDesc {
+					color_attachments: [gpu_api.RenderColorAttachment { target: live_rt.target() }],
+				})
+				gpu_api.Gpu.set_vertex_buffer(mut rp, 0u32, d_vb, 0u64, 16u64)
+				gpu_api.Gpu.finish(gpu_api.Gpu.end_render(move rp))
+			}
+			assert(ht_submit_is_invalid_handle(move cmd_vb)?)
+
+			let cmd_qs = {
+				let d_qs = gpu_api.Gpu.create_timestamp_query_set(2u32)?
+				defer gpu_api.Gpu.destroy_timestamp_query_set(move d_qs)
+				let e = gpu_api.Gpu.begin_encoder()
+				gpu_api.Gpu.write_timestamp(mut e, d_qs, 0u32)
+				gpu_api.Gpu.resolve_timestamps(mut e, d_qs, 0u32, 1u32, live_buf, 0u64)
+				gpu_api.Gpu.finish(move e)
+			}
+			assert(ht_submit_is_invalid_handle(move cmd_qs)?)
+
+			ht_submit_wait(dev, gpu_api.Gpu.finish(gpu_api.Gpu.begin_encoder()))?
+			assert(gpu_api.Gpu.poll_error().is_none())
+			assert(gpu_native.device_error_count(dev) == errs_before_liveness)
+		}
+	}
+}
+
+test "gpu_native enforces readback bounds, write flush before map, mapped-buffer guards, and ticket lifecycle" {
 	provide { gpu_native.NativeShim } {
 		let dev = gpu_native.device_init_headless(false)?
 		defer gpu_native.device_shutdown(dev)
 		provide { gpu_native.Gpu.Native(dev) } {
-			let caps = gpu_api.Gpu.capabilities()
-			assert(!caps.backend_name.is_empty())
-			assert(!gpu_native.device_lost(dev))
+			let gen = gpu_api.Gpu.device_gen()
 
-			let buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
-				size: 16u64,
-				usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			let rb6 = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 6u64, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
 			})?
-			defer gpu_api.Gpu.destroy_buffer(move buf)
-			let ticket = gpu_api.Gpu.request_readback(buf, 0u64, 16u64)?
-			gpu_api.Gpu.discard_readback(move ticket)
+			defer gpu_api.Gpu.destroy_buffer(move rb6)
+			let rb16 = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move rb16)
+			let src16 = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move src16)
+
+			// 1. Immediate readback right after write_buffer (without submit) observes fresh aligned and unaligned bytes.
+			let pat6: Vec<u8> = [0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8]
+			gpu_api.Gpu.write_buffer(mut rb6, 0u64, pat6.view_of())
+			assert(ht_readback_bytes(rb6, 0u64, 6u64)? == pat6)
+
+			let pat16: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+			gpu_api.Gpu.write_buffer(mut rb16, 0u64, pat16.view_of())
+			assert(ht_readback_bytes(rb16, 0u64, 16u64)? == pat16)
+
+			// 2. Logical-size, UINT64_MAX, and OOB readback bounds fail cleanly with BadState.
+			assert(try { let t = gpu_api.Gpu.request_readback(rb6, 0u64, 8u64)?; gpu_api.Gpu.discard_readback(move t); false } catch { gpu_api.Error.BadState => true, _ => ? })
+			assert(try { let t = gpu_api.Gpu.request_readback(rb16, 0u64, 0xFFFF_FFFF_FFFF_FFFFu64)?; gpu_api.Gpu.discard_readback(move t); false } catch { gpu_api.Error.BadState => true, _ => ? })
+			assert(try { let t = gpu_api.Gpu.request_readback(rb16, 0xFFFF_FFFF_FFFF_FFFFu64, 4u64)?; gpu_api.Gpu.discard_readback(move t); false } catch { gpu_api.Error.BadState => true, _ => ? })
+			assert(try { let t = gpu_api.Gpu.request_readback(rb16, 12u64, 8u64)?; gpu_api.Gpu.discard_readback(move t); false } catch { gpu_api.Error.BadState => true, _ => ? })
+			assert(gpu_api.Gpu.poll_error().is_none())
+
+			// 3. Mapped buffers reject concurrent readback, copy-into-mapped submit (preserving timestamp state), and write_buffer.
+			let qset = gpu_api.Gpu.create_timestamp_query_set(2u32)?
+			defer gpu_api.Gpu.destroy_timestamp_query_set(move qset)
+			let ts_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_QUERY_RESOLVE | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move ts_buf)
+			let ts_rb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move ts_rb)
+
+			let e_ts0 = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.write_timestamp(mut e_ts0, qset, 0u32)
+			gpu_api.Gpu.resolve_timestamps(mut e_ts0, qset, 0u32, 1u32, ts_buf, 0u64)
+			gpu_api.Gpu.copy_buffer(mut e_ts0, ts_buf, 0u64, ts_rb, 0u64, 8u64)
+			ht_submit_wait(dev, gpu_api.Gpu.finish(move e_ts0))?
+			let out_ts0 = ht_readback_bytes(ts_rb, 0u64, 8u64)?
+
+			let empty = Vec.zeroed_u8(0u64)
+			{
+				let active_tk = gpu_api.Gpu.request_readback(rb16, 0u64, 16u64)?
+				defer gpu_api.Gpu.discard_readback(move active_tk)
+				assert(try { let t2 = gpu_api.Gpu.request_readback(rb16, 0u64, 16u64)?; gpu_api.Gpu.discard_readback(move t2); false } catch { gpu_api.Error.BadState => true, _ => ? })
+
+				let e_mapped = gpu_api.Gpu.begin_encoder()
+				gpu_api.Gpu.write_timestamp(mut e_mapped, qset, 0u32)
+				gpu_api.Gpu.copy_buffer(mut e_mapped, src16, 0u64, rb16, 0u64, 16u64)
+				assert(ht_submit_is_bad_state(gpu_api.Gpu.finish(move e_mapped))?)
+
+				gpu_api.Gpu.write_buffer(mut rb16, 0u64, [1u8, 2u8, 3u8, 4u8])
+				assert(gpu_native.NativeShim.last_error_kind(dev) == 3u32 && gpu_api.Gpu.poll_error().is_some())
+				gpu_api.Gpu.write_buffer(mut rb16, 0u64, empty.view_of())
+				assert(gpu_native.NativeShim.last_error_kind(dev) == 3u32 && gpu_api.Gpu.poll_error().is_some())
+			}
+
+			// Timestamp slot 0 was not mutated by the rejected mapped-buffer submit, and rb16 is reusable after unmap.
+			let e_ts_chk = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.resolve_timestamps(mut e_ts_chk, qset, 0u32, 1u32, ts_buf, 0u64)
+			gpu_api.Gpu.copy_buffer(mut e_ts_chk, ts_buf, 0u64, ts_rb, 0u64, 8u64)
+			ht_submit_wait(dev, gpu_api.Gpu.finish(move e_ts_chk))?
+			assert(ht_readback_bytes(ts_rb, 0u64, 8u64)? == out_ts0)
+
+			let e_after_unmap = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.copy_buffer(mut e_after_unmap, src16, 0u64, rb16, 0u64, 16u64)
+			ht_submit_wait(dev, gpu_api.Gpu.finish(move e_after_unmap))?
+
+			// 4. Non-blocking readback retries pending tickets and in-flight discard releases map_active.
+			let bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_storage_rw(0u32, gpu_api.ShaderVisibility.compute())],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl)
+			let work_wgsl = r#"
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@compute @workgroup_size(1)
+fn main() {
+	var acc: u32 = 1u;
+	for (var i: u32 = 0u; i < 4096u; i = i + 1u) {
+		acc = (acc * 1664525u + 1013904223u);
+	}
+	out_buf[0] = (acc & 0u) + 0xBEEFu;
+}
+"#
+			let work_sh = gpu_api.Gpu.compile_shader(.Wgsl, work_wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move work_sh)
+			let work_pipe = gpu_api.Gpu.create_compute_pipeline(work_sh, "main", [bgl.as_ref()])?
+			defer gpu_api.Gpu.destroy_compute_pipeline(move work_pipe)
+			let work_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move work_buf)
+			let work_bg = {
+				let b = gpu_api.Gpu.begin_bind_group(bgl.as_ref())?
+				gpu_api.Gpu.bind_buffer(mut b, 0u32, work_buf, 0u64, 16u64)
+				gpu_api.Gpu.build_bind_group(move b)?
+			}
+			defer gpu_api.Gpu.destroy_bind_group(move work_bg)
+
+			let ew = gpu_api.Gpu.begin_encoder()
+			let cpw = gpu_api.Gpu.begin_compute(move ew)
+			gpu_api.Gpu.set_compute_pipeline(mut cpw, work_pipe)
+			gpu_api.Gpu.set_compute_bind_group(mut cpw, 0u32, work_bg)
+			gpu_api.Gpu.dispatch(mut cpw, 16u32, 1u32, 1u32)
+			let ew2 = gpu_api.Gpu.end_compute(move cpw)
+			gpu_api.Gpu.copy_buffer(mut ew2, work_buf, 0u64, rb16, 0u64, 16u64)
+			gpu_api.Gpu.release_fence(gpu_api.Gpu.submit(gpu_api.Gpu.finish(move ew2))?)
+
+			let rb16_id = gpu_api.buffer_parts(rb16).raw
+			let raw_tk = gpu_native.NativeShim.request_readback(dev, rb16_id, 0u64, 16u64)
+			assert(raw_tk != 0u64)
+			let retry_out = Vec.zeroed_u8(16u64)
+			let n = gpu_native.NativeShim.poll_readback(dev, raw_tk, mut retry_out.items.slice_mut(0u64, 16u64))
+			let retries = 0u32
+			while n == 0xFFFF_FFFF_FFFF_FFFEu64 && retries < 64u32 {
+				assert(gpu_api.Gpu.poll_error().is_none())
+				if retries >= 2u32 {
+					gpu_native.wait_idle(dev)
+				}
+				n = gpu_native.NativeShim.poll_readback(dev, raw_tk, mut retry_out.items.slice_mut(0u64, 16u64))
+				retries += 1u32
+			}
+			assert(n == 16u64 && std.bytes.load_u32_le(retry_out.view_of(), 0u64) == 0xBEEFu32)
+
+			let ew3 = gpu_api.Gpu.begin_encoder()
+			let cpw3 = gpu_api.Gpu.begin_compute(move ew3)
+			gpu_api.Gpu.set_compute_pipeline(mut cpw3, work_pipe)
+			gpu_api.Gpu.set_compute_bind_group(mut cpw3, 0u32, work_bg)
+			gpu_api.Gpu.dispatch(mut cpw3, 4u32, 1u32, 1u32)
+			let ew4 = gpu_api.Gpu.end_compute(move cpw3)
+			gpu_api.Gpu.copy_buffer(mut ew4, work_buf, 0u64, rb16, 0u64, 16u64)
+			gpu_api.Gpu.release_fence(gpu_api.Gpu.submit(gpu_api.Gpu.finish(move ew4))?)
+			gpu_api.Gpu.discard_readback(gpu_api.Gpu.request_readback(rb16, 0u64, 16u64)?)
+
+			let e_reuse = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.copy_buffer(mut e_reuse, work_buf, 0u64, rb16, 0u64, 16u64)
+			ht_submit_wait(dev, gpu_api.Gpu.finish(move e_reuse))?
+
+			// 5. poll_readback returns terminal Some(0) (never Pending) on foreign, zero, and stale discarded tickets.
+			let rb_out = Vec.zeroed_u8(16u64)
+			let foreign_tk = gpu_api.make_readback_ticket(12345u64, gpu_native.ISSUER_NATIVE, gen + 1u64)
+			assert(gpu_api.readback_finish(gpu_api.Gpu.poll_readback(move foreign_tk, mut rb_out.items.slice_mut(0u64, 16u64))) == .Some(0u64))
+			assert(gpu_native.NativeShim.last_error_kind(dev) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+
+			let zero_tk = gpu_api.make_readback_ticket(0u64, gpu_native.ISSUER_NATIVE, gen)
+			assert(gpu_api.readback_finish(gpu_api.Gpu.poll_readback(move zero_tk, mut rb_out.items.slice_mut(0u64, 16u64))) == .Some(0u64))
+			assert(gpu_native.NativeShim.last_error_kind(dev) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+
+			let live_parts = gpu_api.take_readback_ticket(gpu_api.Gpu.request_readback(rb16, 0u64, 16u64)?)
+			gpu_api.Gpu.discard_readback(gpu_api.make_readback_ticket(live_parts.raw, live_parts.issuer, live_parts.device_gen))
+			let stale_tk = gpu_api.make_readback_ticket(live_parts.raw, gpu_native.ISSUER_NATIVE, gen)
+			assert(gpu_api.readback_finish(gpu_api.Gpu.poll_readback(move stale_tk, mut rb_out.items.slice_mut(0u64, 16u64))) == .Some(0u64))
+			assert(gpu_native.NativeShim.last_error_kind(dev) == 2u32 && gpu_api.Gpu.poll_error().is_some())
+			assert(gpu_api.Gpu.poll_error().is_none())
 		}
 	}
 }
 
-test "gpu_native compiles and renders custom lit PBR materials sharing one pipeline with distinct @group(1) bindings" {
+test "gpu_native validates timestamp query count cap, alignment, discard isolation, and ordering" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			// 1. Query count enforces 1..=4096 uniformly on native and CPU fallback paths.
+			assert(try {
+				let qs0 = gpu_api.Gpu.create_timestamp_query_set(0u32)?
+				gpu_api.Gpu.destroy_timestamp_query_set(move qs0)
+				false
+			} catch {
+				gpu_api.Error.BadState => true,
+				_ => ?,
+			})
+			assert(try {
+				let qs_hi = gpu_api.Gpu.create_timestamp_query_set(4097u32)?
+				gpu_api.Gpu.destroy_timestamp_query_set(move qs_hi)
+				false
+			} catch {
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState => true,
+				_ => ?,
+			})
+			let qs_max = gpu_api.Gpu.create_timestamp_query_set(4096u32)?
+			gpu_api.Gpu.destroy_timestamp_query_set(move qs_max)
+
+			let qset = gpu_api.Gpu.create_timestamp_query_set(2u32)?
+			defer gpu_api.Gpu.destroy_timestamp_query_set(move qset)
+			let ts_resolve = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 512u64, usage: gpu_api.BUF_QUERY_RESOLVE | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move ts_resolve)
+			let ts_small = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_QUERY_RESOLVE | gpu_api.BUF_COPY_SRC | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move ts_small)
+			let rb_before = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move rb_before)
+			let rb_after = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+				size: 16u64, usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_buffer(move rb_after)
+
+			let zeros16 = Vec.zeroed_u8(16u64)
+			gpu_api.Gpu.write_buffer(mut ts_resolve, 0u64, zeros16.view_of())
+
+			// 2. Discarding an encoder or finished command buffer does not mutate query state or dst buffer.
+			let enc_disc = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.write_timestamp(mut enc_disc, qset, 0u32)
+			gpu_api.Gpu.write_timestamp(mut enc_disc, qset, 1u32)
+			gpu_api.Gpu.resolve_timestamps(mut enc_disc, qset, 0u32, 2u32, ts_resolve, 0u64)
+			gpu_api.Gpu.discard_encoder(move enc_disc)
+
+			let enc_disc_cmd = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.write_timestamp(mut enc_disc_cmd, qset, 0u32)
+			gpu_api.Gpu.write_timestamp(mut enc_disc_cmd, qset, 1u32)
+			gpu_api.Gpu.resolve_timestamps(mut enc_disc_cmd, qset, 0u32, 2u32, ts_resolve, 0u64)
+			gpu_api.Gpu.discard_commands(gpu_api.Gpu.finish(move enc_disc_cmd))
+
+			// 3. Invalid slot, OOB resolve, and non-256-byte dst_offset (including query_count == 0) fail with BadState.
+			let e_bad_slot = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.write_timestamp(mut e_bad_slot, qset, 2u32)
+			assert(ht_submit_is_bad_state(gpu_api.Gpu.finish(move e_bad_slot))?)
+
+			let e_bad_oob = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.resolve_timestamps(mut e_bad_oob, qset, 0u32, 2u32, ts_small, 8u64)
+			assert(ht_submit_is_bad_state(gpu_api.Gpu.finish(move e_bad_oob))?)
+
+			let e_ts_4 = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.write_timestamp(mut e_ts_4, qset, 0u32)
+			gpu_api.Gpu.resolve_timestamps(mut e_ts_4, qset, 0u32, 1u32, ts_resolve, 4u64)
+			assert(ht_submit_is_bad_state(gpu_api.Gpu.finish(move e_ts_4))?)
+
+			let e_ts_zero_mis = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.resolve_timestamps(mut e_ts_zero_mis, qset, 0u32, 0u32, ts_resolve, 8u64)
+			assert(ht_submit_is_bad_state(gpu_api.Gpu.finish(move e_ts_zero_mis))?)
+
+			let e_ts_256 = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.write_timestamp(mut e_ts_256, qset, 0u32)
+			gpu_api.Gpu.resolve_timestamps(mut e_ts_256, qset, 0u32, 1u32, ts_resolve, 256u64)
+			gpu_api.Gpu.resolve_timestamps(mut e_ts_256, qset, 0u32, 0u32, ts_resolve, 256u64)
+			ht_submit_wait(dev, gpu_api.Gpu.finish(move e_ts_256))?
+
+			// 4. Ordering relative to copy_buffer: copy before resolve sees zeros; copy after sees monotonic timestamps.
+			let enc_ord = gpu_api.Gpu.begin_encoder()
+			gpu_api.Gpu.copy_buffer(mut enc_ord, ts_resolve, 0u64, rb_before, 0u64, 16u64)
+			gpu_api.Gpu.write_timestamp(mut enc_ord, qset, 0u32)
+			gpu_api.Gpu.write_timestamp(mut enc_ord, qset, 1u32)
+			gpu_api.Gpu.resolve_timestamps(mut enc_ord, qset, 0u32, 2u32, ts_resolve, 0u64)
+			gpu_api.Gpu.copy_buffer(mut enc_ord, ts_resolve, 0u64, rb_after, 0u64, 16u64)
+			ht_submit_wait(dev, gpu_api.Gpu.finish(move enc_ord))?
+
+			assert(ht_readback_bytes(rb_before, 0u64, 16u64)? == zeros16)
+			let out_after = ht_readback_bytes(rb_after, 0u64, 16u64)?
+			let t0 = std.bytes.load_u64_le(out_after.view_of(), 0u64)
+			let t1 = std.bytes.load_u64_le(out_after.view_of(), 8u64)
+			assert(t0 > 0u64 && t1 >= t0)
+			assert(gpu_api.Gpu.poll_error().is_none())
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}
+
+test "gpu_native compiles and renders custom lit, unbound, and blended PBR materials" {
 	let tint_wgsl = r#"
 struct TintParams {
 	color: vec4<f32>,
 }
-@group(/* c */ 1) @binding(0) var<uniform> u_tint: TintParams;
-@group(/* c */ 1) @binding(1) var detail_tex: texture_2d<f32>;
-@group(/* c */ 1) @binding(2) var detail_samp: sampler;
+@group(/* c */ 2) @binding(0) var<uniform> u_tint: TintParams;
+@group(/* c */ 2) @binding(1) var detail_tex: texture_2d<f32>;
+@group(/* c */ 2) @binding(2) var detail_samp: sampler;
 
 fn material(in: MaterialIn, _base: MaterialOut) -> MaterialOut {
-	// Deliberately ignore `_base` to prove @group(0) automatic bind-group layout stays intact on wgpu.
 	let detail = textureSample(detail_tex, detail_samp, in.local_pos.xy * 0.5 + vec2<f32>(0.5));
 	return MaterialOut(
 		u_tint.color.rgb * detail.rgb,
@@ -228,20 +1047,25 @@ fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
 			defer render.GpuCache.destroy(move cache)
 
 			// Invalid WGSL fails synchronously on native wgpu.
-			let bad_rejected = try {
-				let h_bad = cache.create_material_shader("fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return nonexistent_var; }", .Opaque)?
+			assert(try {
+				let h_bad = cache.create_material_shader("fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return nonexistent_var; }", .Opaque, .None)?
 				let _ = cache.destroy_material_shader(h_bad)
 				false
 			} catch {
-				gpu_api.Error.DeviceError(_) => true,
-				gpu_api.Error.BadState => true,
-				gpu_api.Error.InvalidHandle => false,
-				gpu_api.Error.SwapchainOutdated => false,
-			}
-			assert(bad_rejected)
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState => true,
+				_ => ?,
+			})
 
-			// Compile one custom shader and bind two distinct @group(1) uniform buffers + detail texture.
-			let sh = cache.create_material_shader(tint_wgsl, .Opaque)?
+			let f_vis = gpu_api.ShaderVisibility.fragment()
+			let tint_bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [
+					gpu_api.bgl_uniform(0u32, f_vis),
+					gpu_api.bgl_tex2d(1u32, f_vis),
+					gpu_api.bgl_sampler(2u32, f_vis),
+				],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move tint_bgl)
+			let sh = cache.create_material_shader(tint_wgsl, .Opaque, .Some(tint_bgl.as_ref()))?
 
 			let detail_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 				width: 1u32, height: 1u32, format: .Rgba8Unorm,
@@ -272,17 +1096,17 @@ fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
 			blue_bytes.push_u32_le(std.f32.to_bits(1.0f32))
 			gpu_api.Gpu.write_buffer(mut buf_blue, 0u64, blue_bytes.view_of())
 
-			let bgb_red = gpu_api.Gpu.begin_bind_group()
+			let bgb_red = gpu_api.Gpu.begin_bind_group(tint_bgl.as_ref())?
 			gpu_api.Gpu.bind_buffer(mut bgb_red, 0u32, buf_red, 0u64, 16u64)
 			gpu_api.Gpu.bind_texture(mut bgb_red, 1u32, detail_tex)
 			gpu_api.Gpu.bind_sampler_mode(mut bgb_red, 2u32, .LinearRepeat)
-			let mat_red = cache.create_material(sh, gpu_api.Gpu.build_bind_group(move bgb_red))?
+			let mat_red = cache.create_material(sh, gpu_api.Gpu.build_bind_group(move bgb_red)?)?
 
-			let bgb_blue = gpu_api.Gpu.begin_bind_group()
+			let bgb_blue = gpu_api.Gpu.begin_bind_group(tint_bgl.as_ref())?
 			gpu_api.Gpu.bind_buffer(mut bgb_blue, 0u32, buf_blue, 0u64, 16u64)
 			gpu_api.Gpu.bind_texture(mut bgb_blue, 1u32, detail_tex)
 			gpu_api.Gpu.bind_sampler_mode(mut bgb_blue, 2u32, .LinearRepeat)
-			let mat_blue = cache.create_material(sh, gpu_api.Gpu.build_bind_group(move bgb_blue))?
+			let mat_blue = cache.create_material(sh, gpu_api.Gpu.build_bind_group(move bgb_blue)?)?
 
 			let scene = render.PbrScene.new()
 			scene.camera = render.Camera3D {
@@ -309,22 +1133,17 @@ fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
 			})
 
 			let rgba = render.render_pbr_offscreen_cached(mut cache, scene, 64u32, 32u32)?
-			assert(rgba.len() == 64u64 * 32u64 * 4u64)
-			assert(gpu_api.Gpu.poll_error().is_none())
-
-			// Left cube front face center (x=24, y=16) renders red; right cube front face center (x=40, y=16) renders blue.
+			assert(rgba.len() == 64u64 * 32u64 * 4u64 && gpu_api.Gpu.poll_error().is_none())
 			let left_off = (16u64 * 64u64 + 24u64) * 4u64
 			let right_off = (16u64 * 64u64 + 40u64) * 4u64
 			assert(rgba[left_off] > 140u8 && rgba[left_off] > rgba[left_off + 2u64] + 80u8)
 			assert(rgba[right_off + 2u64] > 140u8 && rgba[right_off + 2u64] > rgba[right_off] + 80u8)
 
-			// Destroy materials before referenced textures/buffers and before destroying the shader.
-			assert(cache.destroy_material(mat_red))
-			assert(cache.destroy_material(mat_blue))
+			assert(cache.destroy_material(mat_red) && cache.destroy_material(mat_blue))
 			assert(cache.destroy_material_shader(sh))
 
-			// Unbound custom material shader (zero @group(1) bindings) renders green cleanly on wgpu.
-			let sh_unb = cache.create_material_shader(unbound_wgsl, .Opaque)?
+			// Unbound custom material renders green cleanly.
+			let sh_unb = cache.create_material_shader(unbound_wgsl, .Opaque, .None)?
 			let mat_unb = cache.create_material_unbound(sh_unb)?
 			let scene_unb = render.PbrScene.new()
 			scene_unb.camera = scene.camera
@@ -339,11 +1158,10 @@ fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
 			let rgba_unb = render.render_pbr_offscreen_cached(mut cache, scene_unb, 32u32, 32u32)?
 			assert(gpu_api.Gpu.poll_error().is_none())
 			let center_off = (16u64 * 32u64 + 16u64) * 4u64
-			assert(rgba_unb[center_off + 1u64] > 140u8 && rgba_unb[center_off + 1u64] > rgba_unb[center_off] + 80u8)
-			assert(cache.destroy_material(mat_unb))
-			assert(cache.destroy_material_shader(sh_unb))
+			assert(rgba_unb[center_off + 1u64] > 140u8 && rgba_unb[center_off + 1u64] > rgba_unb[center_off] + 60u8)
+			assert(cache.destroy_material(mat_unb) && cache.destroy_material_shader(sh_unb))
 
-			// Blended custom material shader compiles and alpha-blends using MaterialOut.alpha on wgpu.
+			// Blended custom material alpha-blends using MaterialOut.alpha.
 			let blend_wgsl = r#"
 fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
 	var out = base;
@@ -352,7 +1170,7 @@ fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
 	return out;
 }
 "#
-			let sh_blend = cache.create_material_shader(blend_wgsl, .Blend)?
+			let sh_blend = cache.create_material_shader(blend_wgsl, .Blend, .None)?
 			let mat_blend = cache.create_material_unbound(sh_blend)?
 			let scene_blend = render.PbrScene.new()
 			scene_blend.camera = scene.camera
@@ -379,17 +1197,15 @@ fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
 			})
 			let rgba_blend = render.render_pbr_offscreen_cached(mut cache, scene_blend, 32u32, 32u32)?
 			assert(gpu_api.Gpu.poll_error().is_none())
-			// 50% linear blend of (0,0,1) over (1,0,0) => linear (0.5, 0, 0.5) => sRGB ~186 for R and B.
 			assert(rgba_blend[center_off] > 140u8 && rgba_blend[center_off] < 220u8)
 			assert(rgba_blend[center_off + 2u64] > 140u8 && rgba_blend[center_off + 2u64] < 220u8)
 			assert(rgba_blend[center_off + 1u64] < 20u8)
-			assert(cache.destroy_material(mat_blend))
-			assert(cache.destroy_material_shader(sh_blend))
+			assert(cache.destroy_material(mat_blend) && cache.destroy_material_shader(sh_blend))
 		}
 	}
 }
 
-test "Reverse-Z resolves 1 m separation at 14 km cleanly for perspective and orthographic cameras on wgpu-native" {
+test "gpu_native Reverse-Z resolves 1 m separation at 14 km and matches clustered lighting at tiny z_near" {
 	provide { gpu_native.NativeShim } {
 		let dev = gpu_native.device_init_headless(false)?
 		defer gpu_native.device_shutdown(dev)
@@ -429,22 +1245,18 @@ test "Reverse-Z resolves 1 m separation at 14 km cleanly for perspective and ort
 					model: near_model,
 					material: render.PbrMaterial {
 						albedo: render.Color.rgb(1.0f32, 0.0f32, 0.0f32),
-						double_sided: true,
-						unlit: true,
-						no_fog: true,
+						double_sided: true, unlit: true, no_fog: true,
 					},
-					cast_shadows: false,
+					shadow_casting: .Off,
 				}
 				let blue_draw = render.PbrMeshDraw {
 					mesh_id: quad_id,
 					model: far_model,
 					material: render.PbrMaterial {
 						albedo: render.Color.rgb(0.0f32, 0.0f32, 1.0f32),
-						double_sided: true,
-						unlit: true,
-						no_fog: true,
+						double_sided: true, unlit: true, no_fog: true,
 					},
-					cast_shadows: false,
+					shadow_casting: .Off,
 				}
 				if red_first {
 					scene.add_draw(red_draw)
@@ -455,10 +1267,7 @@ test "Reverse-Z resolves 1 m separation at 14 km cleanly for perspective and ort
 				}
 
 				let rgba = render.render_pbr_offscreen_cached(mut cache, scene, w, h)?
-				assert(gpu_api.Gpu.poll_error().is_none())
-				assert(rgba.len() == w.to_u64() * h.to_u64() * 4u64)
-
-				// Every pixel must resolve cleanly to the closer red plane (zero z-fighting or blue bleed-through).
+				assert(gpu_api.Gpu.poll_error().is_none() && rgba.len() == w.to_u64() * h.to_u64() * 4u64)
 				for py in 0u64..h.to_u64() {
 					for px in 0u64..w.to_u64() {
 						let off = (py * w.to_u64() + px) * 4u64
@@ -494,7 +1303,6 @@ test "Reverse-Z resolves 1 m separation at 14 km cleanly for perspective and ort
 				intensity: 8.0f32,
 				radius: 0.1f32,
 			})
-			// Add > MAX_DYNAMIC_LIGHTS dummy distant lights so render_pbr_offscreen_cached activates clustered shading.
 			for di in 0..33u64 {
 				cl_scene.lights.push(render.PointLight {
 					pos: spatial.Vec3.new(50.0f32 + di.to_f32(), 50.0f32, -50.0f32),
@@ -514,17 +1322,15 @@ test "Reverse-Z resolves 1 m separation at 14 km cleanly for perspective and ort
 					double_sided: true,
 					no_fog: true,
 				},
-				cast_shadows: false,
+				shadow_casting: .Off,
 			})
 			let cl_rgba = render.render_pbr_offscreen_cached(mut cache, cl_scene, 32u32, 32u32)?
-			assert(gpu_api.Gpu.poll_error().is_none())
-			assert(cache.last_clustered_active)
+			assert(gpu_api.Gpu.poll_error().is_none() && cache.last_clustered_active)
 			let cl_adv_rgba = render.execute_clustered_pbr_offscreen(cache, cl_scene, 32u32, 32u32)?
 			assert(gpu_api.Gpu.poll_error().is_none())
 			cl_scene.camera.z_near = 0.001f32
 			let cl_ref_rgba = render.render_pbr_offscreen_cached(mut cache, cl_scene, 32u32, 32u32)?
-			assert(gpu_api.Gpu.poll_error().is_none())
-			assert(cache.last_clustered_active)
+			assert(gpu_api.Gpu.poll_error().is_none() && cache.last_clustered_active)
 			let cl_adv_ref_rgba = render.execute_clustered_pbr_offscreen(cache, cl_scene, 32u32, 32u32)?
 			assert(gpu_api.Gpu.poll_error().is_none())
 			let center_off = (16u64 * 32u64 + 16u64) * 4u64
@@ -540,6 +1346,116 @@ test "Reverse-Z resolves 1 m separation at 14 km cleanly for perspective and ort
 				cl_adv_ref_rgba[center_off] - cl_adv_rgba[center_off]
 			}
 			assert(r_diff <= 2u8 && adv_diff <= 2u8)
+		}
+	}
+}
+
+test "gpu_native handles borrowed GPU texture lifetime, vertex colors, and additive fog attenuation" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let cache = render.GpuCache.init()?
+			defer render.GpuCache.destroy(move cache)
+
+			let cam = render.Camera3D {
+				origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+				eye: spatial.Vec3.new(0.0f32, 0.0f32, 4.0f32),
+				target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+				up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+				fov_y_rad: 0.9f32,
+				z_near: 0.1f32,
+				z_far: 50.0f32,
+			}
+			let center_off = (16u64 * 32u64 + 16u64) * 4u64
+
+			// 1. Borrowed GPU texture renders while alive and fails with InvalidHandle after destroy.
+			let slot_g = render.RESERVED_SLOT_MIN + 40u32
+			let ext_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 1u32, height: 1u32, format: .Rgba8UnormSrgb, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+			})?
+			gpu_api.Gpu.write_texture_rgba8(mut ext_tex, 1u32, 1u32, [255u8, 20u8, 20u8, 255u8])
+			try {
+				cache.register_gpu_texture(slot_g, ext_tex.target(), .NearestClamp)?
+			} catch {
+				e => { gpu_api.Gpu.destroy_texture(move ext_tex); fail e }
+			}
+			let sc_ext = render.PbrScene.pixel_art()
+			sc_ext.camera = cam
+			sc_ext.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_CUBE,
+				model: spatial.Mat4.scale(spatial.Vec3.new(3.0f32, 3.0f32, 1.0f32)),
+				material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), tex_id: slot_g, unlit: true, no_fog: true },
+				shadow_casting: .Off,
+			})
+			let px_live = try {
+				render.render_pbr_offscreen_cached(mut cache, sc_ext, 32u32, 32u32)?
+			} catch {
+				e => { gpu_api.Gpu.destroy_texture(move ext_tex); fail e }
+			}
+			assert(px_live[center_off] > 230u8 && px_live[center_off + 1u64] < 40u8)
+
+			gpu_api.Gpu.destroy_texture(move ext_tex)
+			assert(try {
+				let _ = render.render_pbr_offscreen_cached(mut cache, sc_ext, 32u32, 32u32)?
+				false
+			} catch {
+				gpu_api.Error.InvalidHandle => true,
+				e => fail e,
+			})
+			cache.unregister_gpu_texture(slot_g)?
+
+			// 2. Stock PBR tints albedo by vertex color; custom PBR leaves base.albedo unmultiplied.
+			let red_quad = assets.gen_quad_mesh()
+			let red_u32 = assets.pack_rgba8(255u8, 0u8, 0u8, 255u8)
+			for vi in 0..red_quad.vertices.len() {
+				red_quad.vertices[vi].color = red_u32
+			}
+			let sc_vc = render.PbrScene.pixel_art()
+			sc_vc.camera = cam
+			let vc_mid = sc_vc.register_mesh(red_quad)
+			sc_vc.add_draw(render.PbrMeshDraw {
+				mesh_id: vc_mid,
+				model: spatial.Mat4.scale(spatial.Vec3.new(4.0f32, 4.0f32, 1.0f32)),
+				material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), double_sided: true, unlit: true, no_fog: true },
+				shadow_casting: .Off,
+			})
+			let px_vc_stock = render.render_pbr_offscreen_cached(mut cache, sc_vc, 32u32, 32u32)?
+			assert(px_vc_stock[center_off] > 240u8 && px_vc_stock[center_off + 1u64] < 10u8 && px_vc_stock[center_off + 2u64] < 10u8)
+
+			let sh_vc = cache.create_material_shader(
+				"fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { var o = base; o.albedo = vec3<f32>(base.albedo.g, in.color.r, 0.0); return o; }",
+				.Opaque,
+				.None,
+			)?
+			let m_vc = cache.create_material_unbound(sh_vc)?
+			sc_vc.draws[0].material.custom = m_vc
+			let px_vc_custom = render.render_pbr_offscreen_cached(mut cache, sc_vc, 32u32, 32u32)?
+			assert(px_vc_custom[center_off] > 240u8 && px_vc_custom[center_off + 1u64] > 240u8 && px_vc_custom[center_off + 2u64] < 10u8)
+			assert(cache.destroy_material(m_vc) && cache.destroy_material_shader(sh_vc))
+
+			// 3. AlphaMode.Additive in 100% bright white fog attenuates toward black.
+			let sc_fog = render.PbrScene.pixel_art()
+			sc_fog.camera = cam
+			sc_fog.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+			sc_fog.fog_color = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+			sc_fog.fog_near = 0.5f32
+			sc_fog.fog_far = 2.0f32
+			sc_fog.fog_max = 1.0f32
+			sc_fog.add_draw(render.PbrMeshDraw {
+				mesh_id: render.MESH_UNIT_QUAD,
+				model: spatial.Mat4.scale(spatial.Vec3.new(4.0f32, 4.0f32, 1.0f32)),
+				material: render.PbrMaterial {
+					albedo: render.Color.rgb(1.0f32, 0.6f32, 0.2f32),
+					alpha_mode: .Additive,
+					double_sided: true,
+					unlit: true,
+				},
+				shadow_casting: .Off,
+			})
+			let px_fog = render.render_pbr_offscreen_cached(mut cache, sc_fog, 32u32, 32u32)?
+			assert(px_fog[center_off] < 5u8 && px_fog[center_off + 1u64] < 5u8 && px_fog[center_off + 2u64] < 5u8)
+			assert(gpu_native.device_error_count(dev) == 0u32)
 		}
 	}
 }

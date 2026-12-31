@@ -1,0 +1,1343 @@
+namespace gpu_native
+
+priv fn hk_v3(x: f32, y: f32, z: f32) -> spatial.Vec3 {
+	spatial.Vec3.new(x, y, z)
+}
+
+priv fn hk_cam(eye: spatial.Vec3, target: spatial.Vec3) -> render.Camera3D {
+	render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: eye,
+		target: target,
+		up: hk_v3(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.8f32,
+		z_near: 0.1f32,
+		z_far: 80.0f32,
+	}
+}
+
+priv fn hk_px_rgb(img: [u8], w: u32, x: u32, y: u32) -> (f32, f32, f32) {
+	let idx = (y.to_u64() * w.to_u64() + x.to_u64()) * 4u64
+	(img[idx].to_f32(), img[idx + 1u64].to_f32(), img[idx + 2u64].to_f32())
+}
+
+priv fn hk_region_rgb(img: [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> (f32, f32, f32) {
+	let sr: f64 = 0.0
+	let sg: f64 = 0.0
+	let sb: f64 = 0.0
+	let cnt: u64 = 0u64
+	for y in y0..y1 {
+		for x in x0..x1 {
+			let (r, g, b) = hk_px_rgb(img, w, x, y)
+			sr += r.to_f64()
+			sg += g.to_f64()
+			sb += b.to_f64()
+			cnt += 1u64
+		}
+	}
+	if cnt == 0u64 { return (0.0f32, 0.0f32, 0.0f32) }
+	let inv = 1.0 / cnt.to_f64()
+	((sr * inv).to_f32(), (sg * inv).to_f32(), (sb * inv).to_f32())
+}
+
+priv fn hk_region_luma(img: [u8], w: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> f32 {
+	let (r, g, b) = hk_region_rgb(img, w, x0, y0, x1, y1)
+	0.2126f32 * r + 0.7152f32 * g + 0.0722f32 * b
+}
+
+priv fn hk_readback_rgba8(tex: gpu_api.Texture, w: u32, h: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bpr = render.checked_align_bpr(w)?
+	let buf_size = bpr.to_u64() * h.to_u64()
+	let rb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: buf_size,
+		usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move rb)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	gpu_api.Gpu.copy_tex_to_buf(mut enc, tex, rb, gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: h })
+	let cmd = gpu_api.Gpu.finish(move enc)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	let ticket = gpu_api.Gpu.request_readback(rb, 0u64, buf_size)?
+	let padded: Vec<u8> = Vec.with_capacity<u8>(buf_size)
+	for _ in 0u64..buf_size { padded.push(0u8) }
+	let read_opt = gpu_api.readback_finish(gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size)))
+	assert(read_opt == .Some(buf_size))
+	render.strip_row_padding(padded, w, h, bpr)
+}
+
+priv fn hk_f16_to_f32(bits: u16) -> f32 {
+	let sign = ((bits >> 15u16) & 1u16).to_u32()
+	let exp = ((bits >> 10u16) & 0x1Fu16).to_u32()
+	let mant = (bits & 0x03FFu16).to_u32()
+	if exp == 0u32 {
+		if mant == 0u32 {
+			return std.f32.from_bits(sign << 31u32)
+		}
+		let v = (mant.to_f32() / 1024.0f32) * std.f32.pow(2.0f32, -14.0f32)
+		return if sign != 0u32 { -v } else { v }
+	}
+	if exp == 31u32 {
+		return 0.0f32
+	}
+	let f_exp = (exp + 112u32) << 23u32
+	let f_mant = mant << 13u32
+	std.f32.from_bits((sign << 31u32) | f_exp | f_mant)
+}
+
+priv const HK_HDR_BOX_WGSL: str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+	var pos = array<vec2<f32>, 6>(
+		vec2<f32>(-0.25, -0.25),
+		vec2<f32>( 0.25, -0.25),
+		vec2<f32>( 0.25,  0.25),
+		vec2<f32>(-0.25, -0.25),
+		vec2<f32>( 0.25,  0.25),
+		vec2<f32>(-0.25,  0.25),
+	);
+	return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	return vec4<f32>(4.0, 0.0, 0.0, 1.0);
+}
+"#
+
+priv const HK_HDR_SOLID_BLUE_WGSL: str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>( 3.0, -1.0),
+		vec2<f32>(-1.0,  3.0),
+	);
+	return vec4<f32>(pos[vid], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main() -> @location(0) vec4<f32> {
+	return vec4<f32>(0.02, 0.04, 0.9, 1.0);
+}
+"#
+
+test "gpu_native E1 composable HDR split contributes to bloom, protects TAA history, and supports composed_hdr_override" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let w = 64u32
+		let h = 64u32
+		let ldr = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: w, height: h, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move ldr)
+
+		let hdr_sh = gpu_api.Gpu.compile_shader(.Wgsl, HK_HDR_BOX_WGSL)?
+		defer gpu_api.Gpu.destroy_shader(move hdr_sh)
+		let hdr_pipe = gpu_api.Gpu.create_render_pipeline(
+			hdr_sh, "vs_main", "fs_main",
+			gpu_api.RenderPipelineDesc {
+				color_targets: [gpu_api.ColorTargetDesc { format: .Rgba16Float, blend: .Opaque }],
+				depth_write: false,
+			},
+		)?
+		defer gpu_api.Gpu.destroy_render_pipeline(move hdr_pipe)
+
+		let sc = render.PbrScene.new()
+		sc.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 5.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+		sc.bloom_strength = 0.9f32
+		sc.bloom_threshold = 1.0f32
+		sc.vignette = 0.0f32
+		sc.taa = render.TaaConfig { enabled: true, blend_factor: 0.1f32 }
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, 0.0f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(0.3f32, 0.3f32, 0.3f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.1f32, 0.1f32, 0.1f32) },
+		})
+
+		// Frame 1: inject bright red HDR square into hdr_frame.hdr_target between encode_pbr_hdr and encode_hdr_post.
+		let enc0 = gpu_api.Gpu.begin_encoder()
+		let (enc1, hdr_frame1) = render.encode_pbr_hdr(mut cache, move enc0, sc, w, h)?
+		let pass_inj = gpu_api.Gpu.begin_render(
+			move enc1,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: hdr_frame1.hdr_target, load_op: .Load, store_op: .Store }],
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass_inj, hdr_pipe)
+		gpu_api.Gpu.draw(mut pass_inj, 6u32, 1u32, 0u32, 0u32)
+		let enc2 = gpu_api.Gpu.end_render(move pass_inj)
+		let enc3 = render.encode_hdr_post(mut cache, move enc2, move hdr_frame1, ldr.target(), .Rgba8Unorm, w, h, .None)?
+		let cmd1 = gpu_api.Gpu.finish(move enc3)
+		let f1 = gpu_api.Gpu.submit(move cmd1)?
+		gpu_api.Gpu.release_fence(move f1)
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+
+		let img1 = hk_readback_rgba8(ldr, w, h)?
+		let (c_r1, c_g1, _) = hk_region_rgb(img1.view_of(), w, 28u32, 28u32, 36u32, 36u32)
+		let (halo_r1, halo_g1, _) = hk_region_rgb(img1.view_of(), w, 42u32, 28u32, 50u32, 36u32)
+		// Injected bright red HDR box is bright red AND blooms red into the surrounding halo!
+		assert(c_r1 > 200.0f32 && c_r1 > c_g1 + 40.0f32)
+		assert(halo_r1 > 15.0f32 && halo_r1 > halo_g1 + 10.0f32)
+
+		// Frame 2: render SAME scene with TAA enabled WITHOUT injecting the red box.
+		// Because TAA history (`taa_curr`) was never overwritten, Frame 2 must have ZERO red contamination!
+		let enc_a = gpu_api.Gpu.begin_encoder()
+		let (enc_b, hdr_frame2) = render.encode_pbr_hdr(mut cache, move enc_a, sc, w, h)?
+		let enc_c = render.encode_hdr_post(mut cache, move enc_b, move hdr_frame2, ldr.target(), .Rgba8Unorm, w, h, .None)?
+		let cmd2 = gpu_api.Gpu.finish(move enc_c)
+		let f2 = gpu_api.Gpu.submit(move cmd2)?
+		gpu_api.Gpu.release_fence(move f2)
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+
+		let img2 = hk_readback_rgba8(ldr, w, h)?
+		let (c_r2, c_g2, _) = hk_region_rgb(img2.view_of(), w, 28u32, 28u32, 36u32, 36u32)
+		let (halo_r2, _, _) = hk_region_rgb(img2.view_of(), w, 42u32, 28u32, 50u32, 36u32)
+		assert(c_r2 < 60.0f32 && std.f32.abs(c_r2 - c_g2) < 12.0f32)
+		assert(halo_r2 < 3.0f32)
+
+		// Test composed_hdr_override: render solid blue into custom HDR texture and feed it to encode_hdr_post.
+		let custom_hdr = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: w, height: h, format: .Rgba16Float,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move custom_hdr)
+		let blue_sh = gpu_api.Gpu.compile_shader(.Wgsl, HK_HDR_SOLID_BLUE_WGSL)?
+		defer gpu_api.Gpu.destroy_shader(move blue_sh)
+		let blue_pipe = gpu_api.Gpu.create_render_pipeline(
+			blue_sh, "vs_main", "fs_main",
+			gpu_api.RenderPipelineDesc {
+				color_targets: [gpu_api.ColorTargetDesc { format: .Rgba16Float, blend: .Opaque }],
+				depth_write: false,
+			},
+		)?
+		defer gpu_api.Gpu.destroy_render_pipeline(move blue_pipe)
+
+		let enc_o0 = gpu_api.Gpu.begin_encoder()
+		let (enc_o1, hdr_frame3) = render.encode_pbr_hdr(mut cache, move enc_o0, sc, w, h)?
+		let pass_b = gpu_api.Gpu.begin_render(
+			move enc_o1,
+			gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: custom_hdr.target() }] },
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass_b, blue_pipe)
+		gpu_api.Gpu.draw(mut pass_b, 3u32, 1u32, 0u32, 0u32)
+		let enc_o2 = gpu_api.Gpu.end_render(move pass_b)
+		let enc_o3 = render.encode_hdr_post(
+			mut cache, move enc_o2, move hdr_frame3, ldr.target(), .Rgba8Unorm, w, h, .Some(custom_hdr.target()),
+		)?
+		let cmd3 = gpu_api.Gpu.finish(move enc_o3)
+		let f3 = gpu_api.Gpu.submit(move cmd3)?
+		gpu_api.Gpu.release_fence(move f3)
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+
+		let img3 = hk_readback_rgba8(ldr, w, h)?
+		let (ov_r, _, ov_b) = hk_region_rgb(img3.view_of(), w, 16u32, 16u32, 48u32, 48u32)
+		assert(ov_b > 160.0f32 && ov_b > ov_r + 100.0f32)
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native A3 post-process WGSL hook transforms LDR + Reverse-Z depth after tonemap and before FXAA" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+			entries: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+		})?
+		defer gpu_api.Gpu.destroy_bind_group_layout(move bgl)
+		let ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move ub)
+		let ubytes = std.bytes.Bytes.with_capacity(16u64)
+		ubytes.push_u32_le(std.f32.to_bits(0.1f32))
+		ubytes.push_u32_le(std.f32.to_bits(0.2f32))
+		ubytes.push_u32_le(std.f32.to_bits(1.0f32))
+		ubytes.push_u32_le(std.f32.to_bits(1.0f32))
+		gpu_api.Gpu.write_buffer(mut ub, 0u64, ubytes.view_of())
+
+		let hook_wgsl = r#"
+@group(2) @binding(0) var<uniform> u_grade: vec4<f32>;
+fn post_process(in: PostHookIn) -> vec4<f32> {
+	if (in.depth > 0.0) {
+		return vec4<f32>(in.color.b * u_grade.r, in.color.g * u_grade.g, in.color.r * u_grade.b, in.color.a);
+	}
+	return in.color;
+}
+"#
+		let hook = cache.create_post_hook(hook_wgsl, .Some(bgl.as_ref()))?
+		let bgb = gpu_api.Gpu.begin_bind_group(bgl.as_ref())?
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ub, 0u64, 16u64)
+		let binding = cache.create_post_hook_bindings(hook, gpu_api.Gpu.build_bind_group(move bgb)?)?
+
+		let sc = render.PbrScene.new()
+		sc.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 4.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+		sc.bloom_strength = 0.0f32
+		sc.vignette = 0.0f32
+		sc.fxaa = true
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.95f32, 0.05f32, 0.05f32), unlit: true },
+		})
+
+		let base_img = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		sc.post_hook = .Some(binding)
+		let hooked_img = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+
+		let (br, _, bb) = hk_region_rgb(base_img.view_of(), 64u32, 26u32, 26u32, 38u32, 38u32)
+		let (hr, _, hb) = hk_region_rgb(hooked_img.view_of(), 64u32, 26u32, 26u32, 38u32, 38u32)
+		let (bg_r, bg_g, bg_b) = hk_region_rgb(hooked_img.view_of(), 64u32, 2u32, 2u32, 8u32, 8u32)
+		assert(br > 150.0f32 && bb < 80.0f32)
+		assert(hb > 150.0f32 && hr < 40.0f32)
+		assert(bg_r < 5.0f32 && bg_g < 5.0f32 && bg_b < 5.0f32)
+
+		assert(cache.destroy_post_hook_bindings(binding))
+		assert(cache.destroy_post_hook(hook))
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native B1 vertex() deforms color, prepass, shadow, and TAA velocity consistently with time and prev_time" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let sh = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			vertex_wgsl: "fn vertex(in: VertexIn) -> VertexOut { return VertexOut(in.position + vec3<f32>(in.time * 1.8, 0.0, 0.0), in.normal); }",
+			wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+			blend: .Opaque,
+		})?
+		let mat = cache.create_material_unbound(sh)?
+
+		let sc = render.PbrScene.new()
+		sc.camera = hk_cam(hk_v3(0.0f32, 3.0f32, 6.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc.sun_dir = hk_v3(0.0f32, 1.0f32, 0.05f32).normalize()
+		sc.sun_intensity = 4.0f32
+		sc.ambient = render.Color.rgb(0.02f32, 0.02f32, 0.02f32)
+		sc.bloom_strength = 0.0f32
+		sc.vignette = 0.0f32
+		sc.shadow_filter = .Hard
+		sc.shadow_bounds_radius = 6.0f32
+		sc.taa = render.TaaConfig { enabled: true }
+
+		// Floor receiver at y = -0.5.
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, -1.0f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(10.0f32, 0.4f32, 10.0f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.9f32, 0.9f32), roughness: 0.9f32 },
+			shadow_casting: .Off,
+			taa_id: 1u64,
+		})
+		// Deforming caster floating above floor.
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(-0.8f32, 1.1f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(0.9f32, 0.9f32, 0.9f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.1f32, 0.1f32), roughness: 0.5f32, custom: mat },
+			taa_id: 2u64,
+		})
+
+		sc.time = 0.0f32
+		let img_t0 = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		sc.time = 1.0f32
+		let img_t1 = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		let vel_bytes = cache.readback_taa_velocity_rgba16f()?
+
+		// At time=0 cube + shadow are on the left; at time=1 both shift symmetrically to the right.
+		let (left_r0, left_g0, _) = hk_region_rgb(img_t0.view_of(), 64u32, 14u32, 14u32, 26u32, 26u32)
+		let (right_r1, right_g1, _) = hk_region_rgb(img_t1.view_of(), 64u32, 38u32, 14u32, 50u32, 26u32)
+		assert(left_r0 > left_g0 + 30.0f32)
+		assert(right_r1 > right_g1 + 30.0f32)
+
+		// Floor shadow moved from left side (t0 dark) to right side (t1 dark, left lit!).
+		let fl_left_t0 = hk_region_luma(img_t0.view_of(), 64u32, 16u32, 36u32, 26u32, 44u32)
+		let fl_left_t1 = hk_region_luma(img_t1.view_of(), 64u32, 16u32, 36u32, 26u32, 44u32)
+		let fl_right_t0 = hk_region_luma(img_t0.view_of(), 64u32, 38u32, 36u32, 48u32, 44u32)
+		let fl_right_t1 = hk_region_luma(img_t1.view_of(), 64u32, 38u32, 36u32, 48u32, 44u32)
+		assert(fl_left_t1 > fl_left_t0 + 25.0f32)
+		assert(fl_right_t0 > fl_right_t1 + 25.0f32)
+
+		// TAA velocity texture records positive +X motion on the deformed cube pixels!
+		let max_vx = 0.0f32
+		for y in 12u32..30u32 {
+			for x in 36u32..54u32 {
+				let off = (y.to_u64() * 64u64 + x.to_u64()) * 8u64
+				let vx = hk_f16_to_f32(std.bytes.load_u16_le(vel_bytes.view_of(), off))
+				let rej = hk_f16_to_f32(std.bytes.load_u16_le(vel_bytes.view_of(), off + 4u64))
+				let alpha = hk_f16_to_f32(std.bytes.load_u16_le(vel_bytes.view_of(), off + 6u64))
+				if alpha > 0.5f32 && rej < 0.5f32 && vx > max_vx {
+					max_vx = vx
+				}
+			}
+		}
+		assert(max_vx > 0.05f32)
+
+		assert(cache.destroy_material(mat) && cache.destroy_material_shader(sh))
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native E8 procedural coverage() clips color, prepass, and shadows identically" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let sh = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			coverage_wgsl: "fn coverage(in: CoverageIn, base_alpha: f32) -> f32 { return select(0.0, 1.0, in.local_pos.x < 0.0); }",
+			blend: .Mask,
+		})?
+		let mat = cache.create_material_unbound(sh)?
+
+		let sc = render.PbrScene.new()
+		sc.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 5.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc.sun_dir = hk_v3(0.0f32, 0.0f32, 1.0f32)
+		sc.sun_intensity = 4.0f32
+		sc.ambient = render.Color.rgb(0.02f32, 0.02f32, 0.02f32)
+		sc.bloom_strength = 0.0f32
+		sc.vignette = 0.0f32
+		sc.shadow_filter = .Hard
+		sc.shadow_bounds_radius = 6.0f32
+
+		// White receiver wall at z = -1.5.
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, 0.0f32, -2.0f32)).mul(spatial.Mat4.scale(hk_v3(8.0f32, 8.0f32, 0.4f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.9f32, 0.9f32), roughness: 0.9f32 },
+			shadow_casting: .Off,
+		})
+		// Masked red quad at z = 0.5, raised slightly in Y so its shadow falls visibly onto the wall below too,
+		// plus its left half (local_pos.x < 0) covers the left side while right half is discarded!
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, 0.0f32, 0.5f32)).mul(spatial.Mat4.scale(hk_v3(2.4f32, 2.4f32, 1.0f32))),
+			material: render.PbrMaterial {
+				albedo: render.Color.rgb(0.95f32, 0.1f32, 0.1f32),
+				alpha_mode: .Mask(0.5f32),
+				double_sided: true,
+				custom: mat,
+			},
+		})
+
+		let img = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		// Left half of center shows red quad; right half shows bright lit white wall (NO quad AND NO shadow!).
+		let (lr, lg, lb) = hk_region_rgb(img.view_of(), 64u32, 16u32, 24u32, 28u32, 40u32)
+		let (rr, rg, rb) = hk_region_rgb(img.view_of(), 64u32, 36u32, 24u32, 48u32, 40u32)
+		assert(lr > lg + 50.0f32 && lr > lb + 50.0f32)
+		assert(rr > 140.0f32 && rg > 140.0f32 && rb > 140.0f32)
+
+		// Now tilt sun from +Y/+Z so the quad casts a shadow lower down on the wall: left shadow dark, right lit!
+		sc.sun_dir = hk_v3(0.0f32, 0.65f32, 0.75f32).normalize()
+		sc.draws[1].model = spatial.Mat4.translation(hk_v3(0.0f32, 1.1f32, 0.2f32)).mul(spatial.Mat4.scale(hk_v3(2.4f32, 1.4f32, 1.0f32)))
+		let img_sh = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		let sh_left = hk_region_luma(img_sh.view_of(), 64u32, 18u32, 38u32, 28u32, 48u32)
+		let sh_right = hk_region_luma(img_sh.view_of(), 64u32, 36u32, 38u32, 46u32, 48u32)
+		assert(sh_right > sh_left + 40.0f32)
+
+		assert(cache.destroy_material(mat) && cache.destroy_material_shader(sh))
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native B6 ShadowFilter.Hard vs Pcss and light_response() cel-banded shading" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let sh_cel = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			light_response_wgsl: render.CEL_LIGHT_RESPONSE_WGSL,
+			blend: .Opaque,
+		})?
+		let mat_cel = cache.create_material_unbound(sh_cel)?
+
+		let sc = render.PbrScene.new()
+		sc.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 4.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc.sun_dir = hk_v3(0.7f32, 0.5f32, 0.5f32).normalize()
+		sc.sun_intensity = 3.5f32
+		sc.ambient = render.Color.rgb(0.05f32, 0.05f32, 0.05f32)
+		sc.bloom_strength = 0.0f32
+		sc.vignette = 0.0f32
+		sc.sun_angular_radius_deg = 8.0f32
+		sc.shadow_bounds_radius = 5.0f32
+
+		// Smooth PBR sphere vs Cel-banded sphere.
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_SPHERE,
+			model: spatial.Mat4.scale(hk_v3(1.1f32, 1.1f32, 1.1f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.85f32, 0.45f32, 0.25f32), roughness: 0.7f32 },
+		})
+		let img_pbr = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		sc.draws[0].material.custom = mat_cel
+		let img_cel = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+
+		// Count distinct luminance levels inside the sphere: cel has crisp bands (far fewer unique levels than smooth PBR).
+		let pbr_levels = Set.new<u32>()
+		let cel_levels = Set.new<u32>()
+		for y in 20u32..44u32 {
+			for x in 20u32..44u32 {
+				let (pr, pg, pb) = hk_px_rgb(img_pbr.view_of(), 64u32, x, y)
+				let (cr, cg, cb) = hk_px_rgb(img_cel.view_of(), 64u32, x, y)
+				pbr_levels.insert(((0.2126f32 * pr + 0.7152f32 * pg + 0.0722f32 * pb) / 4.0f32).to_u32())
+				cel_levels.insert(((0.2126f32 * cr + 0.7152f32 * cg + 0.0722f32 * cb) / 4.0f32).to_u32())
+			}
+		}
+		assert(pbr_levels.len() > cel_levels.len() + 5u64)
+
+		// ShadowFilter.Hard vs .Pcss on a shadow receiver with wide sun angular radius.
+		let sc_sh = render.PbrScene.new()
+		sc_sh.camera = hk_cam(hk_v3(0.0f32, 3.5f32, 5.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc_sh.sun_dir = hk_v3(0.35f32, 0.9f32, 0.25f32).normalize()
+		sc_sh.sun_intensity = 4.0f32
+		sc_sh.ambient = render.Color.rgb(0.02f32, 0.02f32, 0.02f32)
+		sc_sh.bloom_strength = 0.0f32
+		sc_sh.vignette = 0.0f32
+		sc_sh.sun_angular_radius_deg = 12.0f32
+		sc_sh.shadow_bounds_radius = 6.0f32
+		sc_sh.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, -0.5f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(10.0f32, 0.4f32, 10.0f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.9f32, 0.9f32), roughness: 0.9f32 },
+			shadow_casting: .Off,
+		})
+		sc_sh.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(0.8f32, 1.5f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(1.2f32, 1.2f32, 1.2f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.4f32, 0.4f32, 0.4f32) },
+			shadow_casting: .Only,
+		})
+		sc_sh.shadow_filter = .Pcss
+		let img_pcss = render.render_pbr_offscreen_cached(mut cache, sc_sh, 64u32, 64u32)?
+		sc_sh.shadow_filter = .Hard
+		let img_hard = render.render_pbr_offscreen_cached(mut cache, sc_sh, 64u32, 64u32)?
+
+		// Hard shadows have fewer intermediate penumbra pixels than wide-sun PCSS!
+		let mid_pcss: u32 = 0u32
+		let mid_hard: u32 = 0u32
+		for y in 16u32..56u32 {
+			for x in 8u32..56u32 {
+				let (pr, _, _) = hk_px_rgb(img_pcss.view_of(), 64u32, x, y)
+				let (hr, _, _) = hk_px_rgb(img_hard.view_of(), 64u32, x, y)
+				if pr > 45.0f32 && pr < 145.0f32 { mid_pcss += 1u32 }
+				if hr > 45.0f32 && hr < 145.0f32 { mid_hard += 1u32 }
+			}
+		}
+		assert(mid_pcss > mid_hard + 15u32)
+
+		assert(cache.destroy_material(mat_cel) && cache.destroy_material_shader(sh_cel))
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native B2 scene color and depth read samples opaque HDR and Reverse-Z depth with depth_read_only" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let sh_sr = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			wgsl: r#"
+fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
+	var o = base;
+	let sc = sample_scene_color(in.screen_uv).rgb;
+	let sd = sample_scene_depth(in.screen_uv);
+	// Route opaque scene GREEN into RED, and Reverse-Z depth presence into BLUE.
+	o.albedo = vec3<f32>(sc.g, 0.0, select(0.0, 1.0, sd > 0.001));
+	o.emissive = vec3<f32>(0.0);
+	o.alpha = 1.0;
+	return o;
+}
+"#,
+			blend: .Blend,
+			reads_scene: true,
+		})?
+		let mat_sr = cache.create_material_unbound(sh_sr)?
+
+		let sc = render.PbrScene.new()
+		sc.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 4.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+		sc.bloom_strength = 0.0f32
+		sc.vignette = 0.0f32
+
+		// Opaque bright green cube at origin.
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.scale(hk_v3(1.5f32, 1.5f32, 1.5f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.0f32, 0.95f32, 0.0f32), unlit: true },
+		})
+		// Blended scene-reading quad in front of cube (covers center + background edges).
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, 0.0f32, 1.5f32)).mul(spatial.Mat4.scale(hk_v3(4.0f32, 4.0f32, 1.0f32))),
+			material: render.PbrMaterial {
+				albedo: render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+				alpha_mode: .Blend,
+				unlit: true,
+				double_sided: true,
+				custom: mat_sr,
+			},
+		})
+
+		let img = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		// Center overlaps opaque green cube -> high Red (copied opaque green) AND high Blue (non-zero depth), low Green!
+		let (cr, cg, cb) = hk_region_rgb(img.view_of(), 64u32, 26u32, 26u32, 38u32, 38u32)
+		assert(cr > 150.0f32 && cb > 150.0f32 && cg < 30.0f32)
+		// Corner overlaps black sky (zero Reverse-Z depth) -> low Red, low Green, low Blue!
+		let (er, eg, eb) = hk_region_rgb(img.view_of(), 64u32, 2u32, 2u32, 8u32, 8u32)
+		assert(er < 15.0f32 && eg < 15.0f32 && eb < 15.0f32)
+
+		assert(cache.destroy_material(mat_sr) && cache.destroy_material_shader(sh_sr))
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native B3 ClipPlane clip_shadows false vs true and E2a mirrored_across_plane" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let sc = render.PbrScene.new()
+		sc.camera = hk_cam(hk_v3(0.0f32, 2.5f32, 6.0f32), hk_v3(0.0f32, 0.6f32, 0.0f32))
+		sc.sun_dir = hk_v3(-0.75f32, 0.65f32, 0.1f32).normalize()
+		sc.sun_intensity = 4.5f32
+		sc.ambient = render.Color.rgb(0.02f32, 0.02f32, 0.02f32)
+		sc.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+		sc.bloom_strength = 0.0f32
+		sc.vignette = 0.0f32
+		sc.shadow_filter = .Hard
+		sc.shadow_bounds_radius = 6.0f32
+
+		// White floor at y = 0.
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, -0.25f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(10.0f32, 0.5f32, 10.0f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.9f32, 0.9f32), roughness: 0.9f32 },
+			shadow_casting: .Off,
+		})
+		// Floating red block high at y = 2.0 (casts a long shadow to the right on the floor at x > 1.5).
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(-0.5f32, 1.9f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(1.1f32, 1.1f32, 1.1f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.95f32, 0.1f32, 0.1f32), roughness: 0.5f32 },
+		})
+
+		// 1. Unclipped: floating red cube visible in upper-left, dark shadow cast on floor at lower-right.
+		let img_unclip = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		let (top_r0, top_g0, _) = hk_region_rgb(img_unclip.view_of(), 64u32, 22u32, 10u32, 32u32, 22u32)
+		let sh_luma0 = hk_region_luma(img_unclip.view_of(), 64u32, 40u32, 36u32, 52u32, 46u32)
+		assert(top_r0 > top_g0 + 35.0f32)
+
+		// 2. Clip everything above y = 1.0 (keep y <= 1.0: plane = (0, -1, 0, 1.0)) with clip_shadows: false.
+		// Floating cube disappears from color pass, BUT its shadow on the floor REMAINS!
+		sc.clip_plane = .Some(render.ClipPlane {
+			plane: spatial.Vec4 { x: 0.0f32, y: -1.0f32, z: 0.0f32, w: 1.0f32 },
+			clip_shadows: false,
+		})
+		let img_keep_sh = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		let (top_r1, top_g1, _) = hk_region_rgb(img_keep_sh.view_of(), 64u32, 22u32, 10u32, 32u32, 22u32)
+		let sh_luma1 = hk_region_luma(img_keep_sh.view_of(), 64u32, 40u32, 36u32, 52u32, 46u32)
+		assert(top_r1 < 15.0f32 && top_g1 < 15.0f32)
+		assert(std.f32.abs(sh_luma1 - sh_luma0) < 12.0f32)
+
+		// 3. Same clip plane with clip_shadows: true -> shadow caster is clipped too, floor shadow vanishes!
+		sc.clip_plane = .Some(render.ClipPlane {
+			plane: spatial.Vec4 { x: 0.0f32, y: -1.0f32, z: 0.0f32, w: 1.0f32 },
+			clip_shadows: true,
+		})
+		let img_clip_sh = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		let sh_luma2 = hk_region_luma(img_clip_sh.view_of(), 64u32, 40u32, 36u32, 52u32, 46u32)
+		assert(sh_luma2 > sh_luma1 + 40.0f32)
+
+		// 4. E2a mirrored camera across y = 0 renders the floating red cube with valid front-face winding!
+		sc.clip_plane = .Some(render.ClipPlane {
+			plane: spatial.Vec4 { x: 0.0f32, y: 1.0f32, z: 0.0f32, w: -0.01f32 },
+			clip_shadows: false,
+		})
+		sc.camera = sc.camera.mirrored_across_plane(spatial.Vec4 { x: 0.0f32, y: 1.0f32, z: 0.0f32, w: 0.0f32 })
+		let img_mir = render.render_pbr_offscreen_cached(mut cache, sc, 64u32, 64u32)?
+		// Mirrored camera sees the red cube on the horizontally flipped side (+X -> right side of image)!
+		let red_px: u32 = 0u32
+		for y in 0u32..64u32 {
+			for x in 32u32..64u32 {
+				let (r, g, b) = hk_px_rgb(img_mir.view_of(), 64u32, x, y)
+				if r > g + 40.0f32 && r > b + 40.0f32 {
+					red_px += 1u32
+				}
+			}
+		}
+		assert(red_px > 20u32)
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native R2 regressions: uniform coverage() textureSample+clip+TAA, stock masked vertex alpha, billboard shadow proxy, pbr_advanced .Only+vcolor" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		// 1. Finding 3: Custom .Mask coverage() calling textureSample with clip_plane + clip_shadows + TAA.
+		let mask_bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+			entries: [
+				gpu_api.bgl_tex2d(0u32, gpu_api.ShaderVisibility.fragment()),
+				gpu_api.bgl_sampler(1u32, gpu_api.ShaderVisibility.fragment()),
+			],
+		})?
+		defer gpu_api.Gpu.destroy_bind_group_layout(move mask_bgl)
+
+		let mask_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 2u32, height: 1u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move mask_tex)
+		// Left texel alpha=0 (discarded), right texel alpha=255 (kept).
+		gpu_api.Gpu.write_texture_rgba8(mut mask_tex, 2u32, 1u32, [255u8, 255u8, 255u8, 0u8, 255u8, 255u8, 255u8, 255u8])
+
+		let sh_cov = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			bindings_wgsl: "@group(2) @binding(0) var u_mask_tex: texture_2d<f32>;\n@group(2) @binding(1) var u_mask_samp: sampler;",
+			coverage_wgsl: "fn coverage(in: CoverageIn, base_alpha: f32) -> f32 { return base_alpha * textureSample(u_mask_tex, u_mask_samp, in.uv).a; }",
+			blend: .Mask,
+			custom_layout: .Some(mask_bgl.as_ref()),
+		})?
+		let bgb_m = gpu_api.Gpu.begin_bind_group(mask_bgl.as_ref())?
+		gpu_api.Gpu.bind_texture(mut bgb_m, 0u32, mask_tex)
+		gpu_api.Gpu.bind_sampler_mode(mut bgb_m, 1u32, .NearestClamp)
+		let bg_m = gpu_api.Gpu.build_bind_group(move bgb_m)?
+		let mat_cov = cache.create_material(sh_cov, move bg_m)?
+
+		let sc_cov = render.PbrScene.new()
+		sc_cov.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 4.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc_cov.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+		sc_cov.bloom_strength = 0.0f32
+		sc_cov.vignette = 0.0f32
+		sc_cov.taa = render.TaaConfig { enabled: true }
+		sc_cov.clip_plane = .Some(render.ClipPlane {
+			plane: spatial.Vec4 { x: 0.0f32, y: -1.0f32, z: 0.0f32, w: 0.5f32 },
+			clip_shadows: true,
+		})
+		sc_cov.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.scale(hk_v3(3.0f32, 3.0f32, 1.0f32)),
+			material: render.PbrMaterial {
+				albedo: render.Color.rgb(0.0f32, 0.95f32, 0.0f32),
+				alpha_mode: .Mask(0.5f32),
+				double_sided: true,
+				unlit: true,
+				custom: mat_cov,
+			},
+		})
+		let _ = render.render_pbr_offscreen_cached(mut cache, sc_cov, 48u32, 48u32)?
+		let img_cov = render.render_pbr_offscreen_cached(mut cache, sc_cov, 48u32, 48u32)?
+		// Left half discarded by coverage textureSample; bottom-right kept (below clip y <= 0.5); top-right clipped.
+		let (_, lg, _) = hk_region_rgb(img_cov.view_of(), 48u32, 10u32, 28u32, 18u32, 36u32)
+		let (_, rg_bot, _) = hk_region_rgb(img_cov.view_of(), 48u32, 30u32, 28u32, 38u32, 36u32)
+		let (_, rg_top, _) = hk_region_rgb(img_cov.view_of(), 48u32, 30u32, 4u32, 38u32, 10u32)
+		assert(lg < 15.0f32 && rg_bot > 160.0f32 && rg_top < 15.0f32)
+		assert(cache.destroy_material(mat_cov) && cache.destroy_material_shader(sh_cov))
+
+		// 2. Finding 4: Stock masked primitive with Vertex3D.color alpha == 0 is discarded in color, shadow, and velocity.
+		let zero_a_quad = assets.gen_quad_mesh()
+		let red_zero_a = assets.pack_rgba8(255u8, 0u8, 0u8, 0u8)
+		for vi in 0..zero_a_quad.vertices.len() {
+			zero_a_quad.vertices[vi].color = red_zero_a
+		}
+		let sc_va_ref = render.PbrScene.new()
+		sc_va_ref.camera = hk_cam(hk_v3(0.0f32, 4.0f32, 5.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc_va_ref.sun_dir = hk_v3(0.0f32, 1.0f32, 0.1f32).normalize()
+		sc_va_ref.sun_intensity = 4.0f32
+		sc_va_ref.ambient = render.Color.rgb(0.02f32, 0.02f32, 0.02f32)
+		sc_va_ref.bloom_strength = 0.0f32
+		sc_va_ref.vignette = 0.0f32
+		sc_va_ref.shadow_filter = .Hard
+		sc_va_ref.taa = render.TaaConfig { enabled: true }
+		sc_va_ref.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, -0.25f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(8.0f32, 0.5f32, 8.0f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.9f32, 0.9f32), roughness: 0.9f32 },
+			shadow_casting: .Off,
+		})
+		let img_va_ref = render.render_pbr_offscreen_cached(mut cache, sc_va_ref, 48u32, 48u32)?
+		let ref_luma = hk_region_luma(img_va_ref.view_of(), 48u32, 18u32, 18u32, 30u32, 30u32)
+
+		let sc_va = sc_va_ref.clone()
+		let mid_za = sc_va.register_mesh(zero_a_quad)
+		sc_va.add_draw(render.PbrMeshDraw {
+			mesh_id: mid_za,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, 1.2f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(3.0f32, 3.0f32, 1.0f32))),
+			material: render.PbrMaterial {
+				albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+				alpha_mode: .Mask(0.5f32),
+				double_sided: true,
+			},
+			shadow_casting: .On,
+			taa_id: 42u64,
+		})
+		let _ = render.render_pbr_offscreen_cached(mut cache, sc_va, 48u32, 48u32)?
+		sc_va.draws[1].model = spatial.Mat4.translation(hk_v3(0.4f32, 1.2f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(3.0f32, 3.0f32, 1.0f32)))
+		let img_va = render.render_pbr_offscreen_cached(mut cache, sc_va, 48u32, 48u32)?
+		let (vr, vg, vb) = hk_region_rgb(img_va.view_of(), 48u32, 18u32, 18u32, 30u32, 30u32)
+		let va_luma = hk_region_luma(img_va.view_of(), 48u32, 18u32, 18u32, 30u32, 30u32)
+		// Discarded in color (no red tint), shadow (floor stays lit matching reference), and velocity (TAA clean).
+		assert(std.f32.abs(vr - vg) < 12.0f32 && std.f32.abs(vg - vb) < 12.0f32)
+		assert(std.f32.abs(va_luma - ref_luma) < 12.0f32)
+
+		// 3. Finding 5: Standard PBR billboard shadow proxy (unstretched) and visual-only depth_offset.
+		let bb_cam = render.Camera3D {
+			origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+			eye: hk_v3(0.0f32, 6.0f32, 6.0f32),
+			target: hk_v3(0.0f32, 0.5f32, 0.0f32),
+			up: hk_v3(0.0f32, 1.0f32, 0.0f32),
+			fov_y_rad: 0.9f32,
+			ortho_height: 6.0f32,
+			z_near: 0.1f32,
+			z_far: 40.0f32,
+		}
+		let sc_bb = render.PbrScene.new()
+		sc_bb.camera = bb_cam
+		sc_bb.sun_dir = hk_v3(-0.5f32, 0.65f32, 0.55f32).normalize()
+		sc_bb.sun_intensity = 4.5f32
+		sc_bb.ambient = render.Color.rgb(0.02f32, 0.02f32, 0.02f32)
+		sc_bb.bloom_strength = 0.0f32
+		sc_bb.vignette = 0.0f32
+		sc_bb.shadow_filter = .Hard
+		sc_bb.shadow_bounds_radius = 6.0f32
+		// White floor at y = 0.
+		sc_bb.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, -0.25f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(12.0f32, 0.5f32, 12.0f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.9f32, 0.9f32), roughness: 0.9f32 },
+			shadow_casting: .Off,
+		})
+		// Blue occluder slab directly in front of the billboard's true anchor (0, 0, 0), at (0, 0.7, 0.6).
+		sc_bb.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, 0.7f32, 0.6f32)).mul(spatial.Mat4.scale(hk_v3(1.6f32, 1.4f32, 0.2f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.05f32, 0.1f32, 0.95f32), unlit: true },
+			shadow_casting: .Off,
+		})
+		// Pitch-compensated red billboard at (0, 0, 0) with depth_offset = 2.0 (pulls visual in front of blue slab, keeps unstretched shadow at origin!).
+		sc_bb.add_billboard(render.Billboard3D {
+			world_pos: spatial.WorldPos.new(0.0, 0.0, 0.0),
+			width: 1.5f32,
+			height: 1.8f32,
+			pivot_x: 0.5f32,
+			pivot_y: 0.0f32,
+			facing: .CylindricalY,
+			pitch_compensate: true,
+			depth_offset: 2.0f32,
+			shadow_casting: .On,
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.95f32, 0.1f32, 0.1f32), unlit: true, double_sided: true },
+		})
+		let img_bb = render.render_pbr_offscreen_cached(mut cache, sc_bb, 64u32, 64u32)?
+		// Visual: depth_offset pulls the red billboard in front of the blue slab near center!
+		let (br, _, bb_b) = hk_region_rgb(img_bb.view_of(), 64u32, 29u32, 28u32, 35u32, 34u32)
+		assert(br > bb_b + 60.0f32)
+		// Shadow: cast on floor at (+x, -z) from the un-offset, unstretched origin proxy; compare with .Only reference!
+		let sc_bb_ref = sc_bb.clone()
+		sc_bb_ref.billboards[0].pitch_compensate = false
+		sc_bb_ref.billboards[0].depth_offset = 0.0f32
+		sc_bb_ref.billboards[0].shadow_casting = .Only
+		let img_bb_ref = render.render_pbr_offscreen_cached(mut cache, sc_bb_ref, 64u32, 64u32)?
+		let sh_bb = hk_region_luma(img_bb.view_of(), 64u32, 42u32, 24u32, 47u32, 29u32)
+		let sh_ref = hk_region_luma(img_bb_ref.view_of(), 64u32, 42u32, 24u32, 47u32, 29u32)
+		let tip_bb = hk_region_luma(img_bb.view_of(), 64u32, 52u32, 16u32, 57u32, 21u32)
+		let lit_floor = hk_region_luma(img_bb.view_of(), 64u32, 6u32, 32u32, 12u32, 38u32)
+		assert(sh_bb < lit_floor - 40.0f32)
+		assert(std.f32.abs(sh_bb - sh_ref) < 12.0f32)
+		assert(tip_bb > lit_floor - 15.0f32)
+
+		// 4. Finding 10: pbr_advanced clustered & G-buffer skip ShadowCasting.Only draws and multiply Vertex3D.color.
+		let green_quad = assets.gen_quad_mesh()
+		let green_vc = assets.pack_rgba8(0u8, 255u8, 0u8, 255u8)
+		for vi in 0..green_quad.vertices.len() {
+			green_quad.vertices[vi].color = green_vc
+		}
+		let sc_adv = render.PbrScene.new()
+		sc_adv.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 4.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc_adv.sun_dir = hk_v3(0.0f32, 0.0f32, 1.0f32)
+		sc_adv.sun_intensity = 3.0f32
+		sc_adv.ambient = render.Color.rgb(0.4f32, 0.4f32, 0.4f32)
+		let adv_mid = sc_adv.register_mesh(green_quad)
+		// Visible green-vertex-colored quad behind a RED ShadowCasting.Only blocker!
+		sc_adv.add_draw(render.PbrMeshDraw {
+			mesh_id: adv_mid,
+			model: spatial.Mat4.scale(hk_v3(3.0f32, 3.0f32, 1.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), double_sided: true },
+		})
+		sc_adv.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.translation(hk_v3(0.0f32, 0.0f32, 1.0f32)).mul(spatial.Mat4.scale(hk_v3(3.0f32, 3.0f32, 1.0f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 0.0f32, 0.0f32), double_sided: true },
+			shadow_casting: .Only,
+		})
+		let img_cl = render.execute_clustered_pbr_offscreen(cache, sc_adv, 32u32, 32u32)?
+		let (cl_r, cl_g, cl_b) = hk_region_rgb(img_cl.view_of(), 32u32, 12u32, 12u32, 20u32, 20u32)
+		assert(cl_g > cl_r + 80.0f32 && cl_g > cl_b + 80.0f32)
+		let gbuf_out = render.execute_gbuffer_ssao_ssr_offscreen(cache, sc_adv, 32u32, 32u32)?
+		let (gb_r, gb_g, gb_b) = hk_region_rgb(gbuf_out.gbuffer_albedo_rgba.view_of(), 32u32, 12u32, 12u32, 20u32, 20u32)
+		assert(gb_g > gb_r + 120.0f32 && gb_g > gb_b + 120.0f32)
+
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native R2 slice2: light_response textureSample uniformity and morph vertex color" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		// 1. Finding 3: light_response() calling textureSample passes WGSL uniformity on Vulkan/Lavapipe
+		// both for opaque lit draws and for .Mask + clip_plane draws.
+		let ramp_bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+			entries: [
+				gpu_api.bgl_tex2d(0u32, gpu_api.ShaderVisibility.fragment()),
+				gpu_api.bgl_sampler(1u32, gpu_api.ShaderVisibility.fragment()),
+			],
+		})?
+		defer gpu_api.Gpu.destroy_bind_group_layout(move ramp_bgl)
+
+		let ramp_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 2u32, height: 1u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move ramp_tex)
+		// Left texel red, right texel blue.
+		gpu_api.Gpu.write_texture_rgba8(mut ramp_tex, 2u32, 1u32, [255u8, 0u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8])
+
+		let lr_bindings = "@group(2) @binding(0) var u_ramp_tex: texture_2d<f32>;\n@group(2) @binding(1) var u_ramp_samp: sampler;"
+		let lr_wgsl = "fn light_response(in: ShadeIn, lit: ShadeOut) -> vec3<f32> { let ramp = textureSample(u_ramp_tex, u_ramp_samp, in.uv).rgb; return ramp * 2.0 + lit.emissive * 0.0; }"
+
+		let sh_lr_op = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			bindings_wgsl: lr_bindings.clone(),
+			light_response_wgsl: lr_wgsl.clone(),
+			blend: .Opaque,
+			custom_layout: .Some(ramp_bgl.as_ref()),
+		})?
+		let bgb_op = gpu_api.Gpu.begin_bind_group(ramp_bgl.as_ref())?
+		gpu_api.Gpu.bind_texture(mut bgb_op, 0u32, ramp_tex)
+		gpu_api.Gpu.bind_sampler_mode(mut bgb_op, 1u32, .NearestClamp)
+		let mat_lr_op = cache.create_material(sh_lr_op, gpu_api.Gpu.build_bind_group(move bgb_op)?)?
+
+		let sc_lr = render.PbrScene.new()
+		sc_lr.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 4.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc_lr.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+		sc_lr.bloom_strength = 0.0f32
+		sc_lr.vignette = 0.0f32
+		sc_lr.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.scale(hk_v3(3.0f32, 3.0f32, 1.0f32)),
+			material: render.PbrMaterial {
+				albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+				double_sided: true,
+				custom: mat_lr_op,
+			},
+		})
+		let img_lr = render.render_pbr_offscreen_cached(mut cache, sc_lr, 48u32, 48u32)?
+		let (lr_l_r, _, lr_l_b) = hk_region_rgb(img_lr.view_of(), 48u32, 10u32, 18u32, 18u32, 30u32)
+		let (lr_r_r, _, lr_r_b) = hk_region_rgb(img_lr.view_of(), 48u32, 30u32, 18u32, 38u32, 30u32)
+		assert(lr_l_r > lr_l_b + 80.0f32 && lr_r_b > lr_r_r + 80.0f32)
+		assert(cache.destroy_material(mat_lr_op) && cache.destroy_material_shader(sh_lr_op))
+
+		// Also verify clipped + .Mask pipeline with textureSample inside light_response().
+		let sh_lr_mask = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			bindings_wgsl: lr_bindings,
+			light_response_wgsl: lr_wgsl,
+			blend: .Mask,
+			custom_layout: .Some(ramp_bgl.as_ref()),
+		})?
+		let bgb_mk = gpu_api.Gpu.begin_bind_group(ramp_bgl.as_ref())?
+		gpu_api.Gpu.bind_texture(mut bgb_mk, 0u32, ramp_tex)
+		gpu_api.Gpu.bind_sampler_mode(mut bgb_mk, 1u32, .NearestClamp)
+		let mat_lr_mk = cache.create_material(sh_lr_mask, gpu_api.Gpu.build_bind_group(move bgb_mk)?)?
+
+		let sc_lr_mk = render.PbrScene.new()
+		sc_lr_mk.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 4.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc_lr_mk.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+		sc_lr_mk.bloom_strength = 0.0f32
+		sc_lr_mk.vignette = 0.0f32
+		sc_lr_mk.clip_plane = .Some(render.ClipPlane {
+			plane: spatial.Vec4 { x: 0.0f32, y: -1.0f32, z: 0.0f32, w: 0.5f32 },
+			clip_shadows: false,
+		})
+		sc_lr_mk.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.scale(hk_v3(3.0f32, 3.0f32, 1.0f32)),
+			material: render.PbrMaterial {
+				albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+				alpha_mode: .Mask(0.5f32),
+				double_sided: true,
+				custom: mat_lr_mk,
+			},
+		})
+		let img_lr_mk = render.render_pbr_offscreen_cached(mut cache, sc_lr_mk, 48u32, 48u32)?
+		let (mk_l_r, _, mk_l_b) = hk_region_rgb(img_lr_mk.view_of(), 48u32, 10u32, 28u32, 18u32, 36u32)
+		let (mk_r_r, _, mk_r_b) = hk_region_rgb(img_lr_mk.view_of(), 48u32, 30u32, 28u32, 38u32, 36u32)
+		let (mk_t_r, _, mk_t_b) = hk_region_rgb(img_lr_mk.view_of(), 48u32, 10u32, 4u32, 38u32, 10u32)
+		assert(mk_l_r > mk_l_b + 80.0f32 && mk_r_b > mk_r_r + 80.0f32 && mk_t_r < 15.0f32 && mk_t_b < 15.0f32)
+		assert(cache.destroy_material(mat_lr_mk) && cache.destroy_material_shader(sh_lr_mask))
+
+		// 2. Finding 5: Morph shader multiplies @location(3) vertex color into linear albedo.
+		let morph_quad = assets.gen_quad_mesh()
+		let green_vc = assets.pack_rgba8(0u8, 255u8, 0u8, 255u8)
+		let dpos: Vec<spatial.Vec3> = []
+		for vi in 0..morph_quad.vertices.len() {
+			morph_quad.vertices[vi].color = green_vc
+			dpos.push(hk_v3(0.0f32, 0.0f32, 0.25f32))
+		}
+		let prim = assets.GltfPrimitive {
+			mesh: move morph_quad,
+			targets: [assets.GltfMorphTarget { positions: move dpos }],
+		}
+		let mm = render.morph_mesh_from_gltf_primitive(prim)
+		let morph_img = render.render_morph_draws_offscreen(
+			hk_cam(hk_v3(0.0f32, 0.0f32, 4.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32)),
+			[render.MorphDraw3D {
+				mesh: mm,
+				model: spatial.Mat4.scale(hk_v3(3.0f32, 3.0f32, 1.0f32)),
+				material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+				weights: [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32],
+			}],
+			32u32,
+			32u32,
+		)?
+		let (mr, mg, mb) = hk_region_rgb(morph_img.view_of(), 32u32, 12u32, 12u32, 20u32, 20u32)
+		assert(mg > mr + 80.0f32 && mg > mb + 80.0f32)
+
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native R3: encode_hdr_post mismatched target size (upscale + downscale + post_hook depth) and custom vertex prev_instance_index velocity" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		// 1. Finding 3: encode_pbr_hdr at 32x32 -> encode_hdr_post at 64x64 (upscale) AND
+		//    encode_pbr_hdr at 64x64 -> encode_hdr_post at 32x32 (downscale), with bloom, FXAA,
+		//    and a post_hook reading Reverse-Z depth (`in.depth > 0.0` sets blue channel to 1.0).
+		let depth_hook = cache.create_post_hook(
+			"fn post_process(in: PostHookIn) -> vec4<f32> { let b = select(in.color.b, 1.0, in.depth > 0.0); return vec4<f32>(in.color.r, in.color.g, b, in.color.a); }",
+			.None,
+		)?
+
+		let sc_scale = render.PbrScene.new()
+		sc_scale.camera = render.Camera3D {
+			origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+			eye: hk_v3(0.0f32, 0.0f32, 5.0f32),
+			target: hk_v3(0.0f32, 0.0f32, 0.0f32),
+			up: hk_v3(0.0f32, 1.0f32, 0.0f32),
+			fov_y_rad: 0.8f32,
+			ortho_height: 4.0f32,
+			z_near: 0.1f32,
+			z_far: 20.0f32,
+		}
+		sc_scale.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+		sc_scale.bloom_strength = 0.25f32
+		sc_scale.bloom_threshold = 2.0f32
+		sc_scale.vignette = 0.0f32
+		sc_scale.fxaa = true
+		sc_scale.post_hook = .Some(render.PostHookBinding.unbound(depth_hook))
+		// Top-left quadrant (-1, +1): bright red quad.
+		sc_scale.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.translation(hk_v3(-1.0f32, 1.0f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(1.6f32, 1.6f32, 1.0f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.95f32, 0.02f32, 0.02f32), unlit: true, double_sided: true },
+		})
+		// Bottom-right quadrant (+1, -1): bright green quad.
+		sc_scale.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.translation(hk_v3(1.0f32, -1.0f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(1.6f32, 1.6f32, 1.0f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.02f32, 0.95f32, 0.02f32), unlit: true, double_sided: true },
+		})
+
+		// 1a. Upscale: HDR 32x32 -> Target 64x64.
+		let dst_up = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 64u32, height: 64u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move dst_up)
+		let enc_u0 = gpu_api.Gpu.begin_encoder()
+		let (enc_u1, hdr_u) = render.encode_pbr_hdr(mut cache, move enc_u0, sc_scale, 32u32, 32u32)?
+		let enc_u2 = render.encode_hdr_post(mut cache, move enc_u1, move hdr_u, dst_up.target(), .Rgba8Unorm, 64u32, 64u32)?
+		let f_u = gpu_api.Gpu.submit(gpu_api.Gpu.finish(move enc_u2))?
+		gpu_api.Gpu.release_fence(move f_u)
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+
+		let img_up = hk_readback_rgba8(dst_up, 64u32, 64u32)?
+		let (u_tl_r, u_tl_g, u_tl_b) = hk_region_rgb(img_up.view_of(), 64u32, 8u32, 8u32, 24u32, 24u32)
+		let (u_br_r, u_br_g, u_br_b) = hk_region_rgb(img_up.view_of(), 64u32, 40u32, 40u32, 56u32, 56u32)
+		let (u_tr_r, u_tr_g, u_tr_b) = hk_region_rgb(img_up.view_of(), 64u32, 44u32, 8u32, 56u32, 20u32)
+		let (u_bl_r, u_bl_g, u_bl_b) = hk_region_rgb(img_up.view_of(), 64u32, 8u32, 44u32, 20u32, 56u32)
+		assert(u_tl_r > 150.0f32 && u_tl_r > u_tl_g + 80.0f32 && u_tl_b > 220.0f32)
+		assert(u_br_g > 150.0f32 && u_br_g > u_br_r + 80.0f32 && u_br_b > 220.0f32)
+		assert(u_tr_r < 25.0f32 && u_tr_g < 25.0f32 && u_tr_b < 25.0f32)
+		assert(u_bl_r < 25.0f32 && u_bl_g < 25.0f32 && u_bl_b < 25.0f32)
+
+		// 1b. Downscale: HDR 64x64 -> Target 32x32.
+		let dst_dn = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 32u32, height: 32u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move dst_dn)
+		let enc_d0 = gpu_api.Gpu.begin_encoder()
+		let (enc_d1, hdr_d) = render.encode_pbr_hdr(mut cache, move enc_d0, sc_scale, 64u32, 64u32)?
+		let enc_d2 = render.encode_hdr_post(mut cache, move enc_d1, move hdr_d, dst_dn.target(), .Rgba8Unorm, 32u32, 32u32)?
+		let f_d = gpu_api.Gpu.submit(gpu_api.Gpu.finish(move enc_d2))?
+		gpu_api.Gpu.release_fence(move f_d)
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+
+		let img_dn = hk_readback_rgba8(dst_dn, 32u32, 32u32)?
+		let (d_tl_r, d_tl_g, d_tl_b) = hk_region_rgb(img_dn.view_of(), 32u32, 4u32, 4u32, 12u32, 12u32)
+		let (d_br_r, d_br_g, d_br_b) = hk_region_rgb(img_dn.view_of(), 32u32, 20u32, 20u32, 28u32, 28u32)
+		let (d_tr_r, d_tr_g, d_tr_b) = hk_region_rgb(img_dn.view_of(), 32u32, 22u32, 4u32, 28u32, 10u32)
+		assert(d_tl_r > 150.0f32 && d_tl_r > d_tl_g + 80.0f32 && d_tl_b > 220.0f32)
+		assert(d_br_g > 150.0f32 && d_br_g > d_br_r + 80.0f32 && d_br_b > 220.0f32)
+		assert(d_tr_r < 25.0f32 && d_tr_g < 25.0f32 && d_tr_b < 25.0f32)
+		assert(cache.destroy_post_hook(depth_hook))
+
+		// 2. Finding 1: Custom vertex() hook using `in.instance_index` computes accurate previous-frame
+		//    velocity (and preserves TAA history) when an earlier draw disappears.
+		let sh_vi = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			vertex_wgsl: "fn vertex(in: VertexIn) -> VertexOut { return VertexOut(in.position + vec3<f32>(f32(in.instance_index) * 0.6, 0.0, 0.0), in.normal); }",
+			blend: .Opaque,
+		})?
+		let mat_vi = cache.create_material_unbound(sh_vi)?
+
+		let sc_v1 = render.PbrScene.new()
+		sc_v1.camera = render.Camera3D {
+			origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+			eye: hk_v3(0.0f32, 0.0f32, 5.0f32),
+			target: hk_v3(0.0f32, 0.0f32, 0.0f32),
+			up: hk_v3(0.0f32, 1.0f32, 0.0f32),
+			fov_y_rad: 0.8f32,
+			ortho_height: 4.0f32,
+			z_near: 0.1f32,
+			z_far: 20.0f32,
+		}
+		sc_v1.bloom_strength = 0.0f32
+		sc_v1.vignette = 0.0f32
+		sc_v1.taa = render.TaaConfig { enabled: true }
+		// Draw 201 (index 0, far left) and Draw 202 (index 1, shifted +0.6 in X by vertex hook).
+		sc_v1.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.translation(hk_v3(-1.5f32, 0.0f32, 0.0f32)).mul(spatial.Mat4.scale(hk_v3(0.4f32, 0.4f32, 1.0f32))),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.2f32, 0.2f32), double_sided: true, unlit: true, custom: mat_vi },
+			taa_id: 201u64,
+		})
+		sc_v1.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.scale(hk_v3(1.5f32, 1.5f32, 1.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.2f32, 0.8f32, 0.2f32), double_sided: true, unlit: true, custom: mat_vi },
+			taa_id: 202u64,
+		})
+		let _ = render.render_pbr_offscreen_cached(mut cache, sc_v1, 32u32, 32u32)?
+
+		// Frame 2: remove draw 201 so draw 202 shifts from instance_index 1 -> 0.
+		// Its scaled local shift moves by -0.6 * 1.5 = -0.9 in world X (-0.225 in UV X across ortho_width=4.0).
+		let sc_v2 = render.PbrScene.new()
+		sc_v2.camera = sc_v1.camera
+		sc_v2.bloom_strength = 0.0f32
+		sc_v2.vignette = 0.0f32
+		sc_v2.taa = render.TaaConfig { enabled: true }
+		sc_v2.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.scale(hk_v3(1.5f32, 1.5f32, 1.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.2f32, 0.8f32, 0.2f32), double_sided: true, unlit: true, custom: mat_vi },
+			taa_id: 202u64,
+		})
+		let _ = render.render_pbr_offscreen_cached(mut cache, sc_v2, 32u32, 32u32)?
+
+		let vel_bytes = cache.readback_taa_velocity_rgba16f()?
+		let px_off = (16u64 * 32u64 + 16u64) * 8u64
+		let vx = hk_f16_to_f32(std.bytes.load_u16_le(vel_bytes.view_of(), px_off))
+		let vy = hk_f16_to_f32(std.bytes.load_u16_le(vel_bytes.view_of(), px_off + 2u64))
+		let rej = hk_f16_to_f32(std.bytes.load_u16_le(vel_bytes.view_of(), px_off + 4u64))
+		let alpha = hk_f16_to_f32(std.bytes.load_u16_le(vel_bytes.view_of(), px_off + 6u64))
+		assert(alpha > 0.5f32 && rej < 0.5f32)
+		assert(std.f32.abs(vx - (-0.225f32)) < 0.03f32 && std.f32.abs(vy) < 0.03f32)
+
+		assert(cache.destroy_material(mat_vi) && cache.destroy_material_shader(sh_vi))
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}
+
+test "gpu_native R4: bloom derives texel step from textureDimensions(src_tex) for mismatched composed_hdr_override and preserves bloom_anamorphic" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let src_w = 16u32
+		let src_h = 16u32
+		let dst_w = 64u32
+		let dst_h = 64u32
+
+		let ldr_ref = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: dst_w, height: dst_h, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move ldr_ref)
+		let ldr_ov = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: dst_w, height: dst_h, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move ldr_ov)
+		let ldr_ana = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: dst_w, height: dst_h, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move ldr_ana)
+		let override_hdr = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: src_w, height: src_h, format: .Rgba16Float,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move override_hdr)
+
+		let box_sh = gpu_api.Gpu.compile_shader(.Wgsl, HK_HDR_BOX_WGSL)?
+		defer gpu_api.Gpu.destroy_shader(move box_sh)
+		let box_pipe = gpu_api.Gpu.create_render_pipeline(
+			box_sh, "vs_main", "fs_main",
+			gpu_api.RenderPipelineDesc {
+				color_targets: [gpu_api.ColorTargetDesc { format: .Rgba16Float, blend: .Opaque }],
+				depth_write: false,
+			},
+		)?
+		defer gpu_api.Gpu.destroy_render_pipeline(move box_pipe)
+
+		let sc = render.PbrScene.new()
+		sc.camera = hk_cam(hk_v3(0.0f32, 0.0f32, 5.0f32), hk_v3(0.0f32, 0.0f32, 0.0f32))
+		sc.clear_color = render.Color.rgb(0.0f32, 0.0f32, 0.0f32)
+		sc.bloom_strength = 1.0f32
+		sc.bloom_threshold = 0.5f32
+		sc.bloom_knee = 0.1f32
+		sc.bloom_anamorphic = 0.0f32
+		sc.vignette = 0.0f32
+
+		// 1. Reference: native 16x16 HDR frame -> 64x64 destination without composed_hdr_override.
+		let enc_r0 = gpu_api.Gpu.begin_encoder()
+		let (enc_r1, hdr_r) = render.encode_pbr_hdr(mut cache, move enc_r0, sc, src_w, src_h)?
+		let p_rb = gpu_api.Gpu.begin_render(
+			move enc_r1,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: hdr_r.hdr_target }],
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_rb, box_pipe)
+		gpu_api.Gpu.draw(mut p_rb, 6u32, 1u32, 0u32, 0u32)
+		let enc_r2 = gpu_api.Gpu.end_render(move p_rb)
+		let enc_r3 = render.encode_hdr_post(mut cache, move enc_r2, move hdr_r, ldr_ref.target(), .Rgba8Unorm, dst_w, dst_h, .None)?
+		let f_r = gpu_api.Gpu.submit(gpu_api.Gpu.finish(move enc_r3))?
+		gpu_api.Gpu.release_fence(move f_r)
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+
+		// 2. Mismatched composed_hdr_override: 64x64 HDR frame, 16x16 override_hdr -> 64x64 destination.
+		let enc_o0 = gpu_api.Gpu.begin_encoder()
+		let (enc_o1, hdr_o) = render.encode_pbr_hdr(mut cache, move enc_o0, sc, dst_w, dst_h)?
+		let p_ob = gpu_api.Gpu.begin_render(
+			move enc_o1,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: override_hdr.target() }],
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut p_ob, box_pipe)
+		gpu_api.Gpu.draw(mut p_ob, 6u32, 1u32, 0u32, 0u32)
+		let enc_o2 = gpu_api.Gpu.end_render(move p_ob)
+		let enc_o3 = render.encode_hdr_post(
+			mut cache, move enc_o2, move hdr_o, ldr_ov.target(), .Rgba8Unorm, dst_w, dst_h, .Some(override_hdr.target()),
+		)?
+		let f_o = gpu_api.Gpu.submit(gpu_api.Gpu.finish(move enc_o3))?
+		gpu_api.Gpu.release_fence(move f_o)
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+
+		// 3. Same 16x16 composed_hdr_override -> 64x64 destination with bloom_anamorphic = 2.0.
+		sc.bloom_anamorphic = 2.0f32
+		let enc_a0 = gpu_api.Gpu.begin_encoder()
+		let (enc_a1, hdr_a) = render.encode_pbr_hdr(mut cache, move enc_a0, sc, dst_w, dst_h)?
+		let enc_a2 = render.encode_hdr_post(
+			mut cache, move enc_a1, move hdr_a, ldr_ana.target(), .Rgba8Unorm, dst_w, dst_h, .Some(override_hdr.target()),
+		)?
+		let f_a = gpu_api.Gpu.submit(gpu_api.Gpu.finish(move enc_a2))?
+		gpu_api.Gpu.release_fence(move f_a)
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+
+		let img_ref = hk_readback_rgba8(ldr_ref, dst_w, dst_h)?
+		let img_ov = hk_readback_rgba8(ldr_ov, dst_w, dst_h)?
+		let img_ana = hk_readback_rgba8(ldr_ana, dst_w, dst_h)?
+
+		// Override output must match native 16x16 HDR bloom output across the entire 64x64 frame.
+		let max_diff = 0.0f32
+		for y in 0u32..dst_h {
+			for x in 0u32..dst_w {
+				let (r0, g0, b0) = hk_px_rgb(img_ref.view_of(), dst_w, x, y)
+				let (r1, g1, b1) = hk_px_rgb(img_ov.view_of(), dst_w, x, y)
+				let dr = std.f32.abs(r0 - r1)
+				let dg = std.f32.abs(g0 - g1)
+				let db = std.f32.abs(b0 - b1)
+				if dr > max_diff { max_diff = dr }
+				if dg > max_diff { max_diff = dg }
+				if db > max_diff { max_diff = db }
+			}
+		}
+		assert(max_diff <= 1.0f32)
+
+		// Verify active isotropic halo symmetry and horizontal stretch under bloom_anamorphic = 2.0.
+		let (iso_h_r, _, _) = hk_region_rgb(img_ov.view_of(), dst_w, 46u32, 26u32, 58u32, 38u32)
+		let (iso_v_r, _, _) = hk_region_rgb(img_ov.view_of(), dst_w, 26u32, 46u32, 38u32, 58u32)
+		let (ana_h_r, _, _) = hk_region_rgb(img_ana.view_of(), dst_w, 46u32, 26u32, 58u32, 38u32)
+		let (ana_v_r, _, _) = hk_region_rgb(img_ana.view_of(), dst_w, 26u32, 46u32, 38u32, 58u32)
+		assert(iso_h_r > 15.0f32 && std.f32.abs(iso_h_r - iso_v_r) < 5.0f32)
+		assert(ana_h_r > ana_v_r + 15.0f32)
+		assert(gpu_api.Gpu.poll_error().is_none())
+		}
+	}
+}

@@ -25,28 +25,30 @@ uint32_t bgn_adapter_vendor_id(uint64_t dev_h);
 uint32_t bgn_adapter_device_id(uint64_t dev_h);
 uint64_t bgn_adapter_name(uint64_t dev_h, uint8_t *dst, size_t dst_len);
 uint64_t bgn_create_buffer(uint64_t dev_h, uint64_t size, uint64_t usage);
-void bgn_destroy_buffer(uint64_t buf_h);
+void bgn_destroy_buffer(uint64_t dev_h, uint64_t buf_h);
 void bgn_write_buffer(uint64_t dev_h, uint64_t buf_h, uint64_t offset, const uint8_t *data, size_t len);
 uint64_t bgn_compile_shader(uint64_t dev_h, const uint8_t *wgsl, size_t len);
-void bgn_destroy_shader(uint64_t sh_h);
-uint64_t bgn_create_compute_pipeline(uint64_t dev_h, uint64_t sh_h, const uint8_t *entry_ptr, size_t entry_len);
-void bgn_destroy_compute_pipeline(uint64_t pipe_h);
-uint64_t bgn_bg_begin(void);
-void bgn_bg_bind_buffer(uint64_t bg_h, uint32_t binding, uint64_t buf_h, uint64_t offset, uint64_t size);
-uint64_t bgn_bg_build(uint64_t bg_h);
-void bgn_bg_destroy(uint64_t bg_h);
+void bgn_destroy_shader(uint64_t dev_h, uint64_t sh_h);
+uint64_t bgn_create_bind_group_layout(uint64_t dev_h, const uint8_t *entries_bytes, size_t entries_len);
+void bgn_destroy_bind_group_layout(uint64_t dev_h, uint64_t bgl_id);
+uint64_t bgn_create_compute_pipeline(uint64_t dev_h, uint64_t sh_h, const uint8_t *entry_ptr, size_t entry_len, const uint8_t *bgl_ids_bytes, size_t bgl_ids_len);
+void bgn_destroy_compute_pipeline(uint64_t dev_h, uint64_t pipe_h);
+uint64_t bgn_bg_begin(uint64_t dev_h, uint64_t bgl_id);
+void bgn_bg_bind_buffer(uint64_t dev_h, uint64_t bg_h, uint32_t binding, uint64_t buf_h, uint64_t offset, uint64_t size);
+uint64_t bgn_bg_build(uint64_t dev_h, uint64_t bg_h);
+void bgn_bg_destroy(uint64_t dev_h, uint64_t bg_h);
 uint64_t bgn_begin_encoder(uint64_t dev_h);
-void bgn_copy_buffer(uint64_t enc_h, uint64_t src_h, uint64_t src_off, uint64_t dst_h, uint64_t dst_off, uint64_t len);
-uint64_t bgn_begin_compute(uint64_t enc_h);
-void bgn_set_compute_pipeline(uint64_t pass_h, uint64_t pipe_h);
+void bgn_copy_buffer(uint64_t dev_h, uint64_t enc_h, uint64_t src_h, uint64_t src_off, uint64_t dst_h, uint64_t dst_off, uint64_t len);
+uint64_t bgn_begin_compute(uint64_t dev_h, uint64_t enc_h);
+void bgn_set_compute_pipeline(uint64_t dev_h, uint64_t pass_h, uint64_t pipe_h);
 void bgn_set_compute_bind_group(uint64_t dev_h, uint64_t pass_h, uint32_t index, uint64_t bg_h);
-void bgn_dispatch(uint64_t pass_h, uint32_t x, uint32_t y, uint32_t z);
-uint64_t bgn_end_compute(uint64_t pass_h);
-uint64_t bgn_finish_encoder(uint64_t enc_h);
+void bgn_dispatch(uint64_t dev_h, uint64_t pass_h, uint32_t x, uint32_t y, uint32_t z);
+uint64_t bgn_end_compute(uint64_t dev_h, uint64_t pass_h);
+uint64_t bgn_finish_encoder(uint64_t dev_h, uint64_t enc_h);
 uint64_t bgn_submit(uint64_t dev_h, uint64_t cmd_h);
 uint32_t bgn_poll_fence(uint64_t dev_h, uint64_t seq);
 uint64_t bgn_request_readback(uint64_t dev_h, uint64_t buf_h, uint64_t offset, uint64_t size);
-uint64_t bgn_poll_readback(uint64_t rb_h, uint8_t *dst, size_t dst_len);
+uint64_t bgn_poll_readback(uint64_t dev_h, uint64_t rb_h, uint8_t *dst, size_t dst_len);
 
 static const char *backend_name(WGPUBackendType bt) {
     switch (bt) {
@@ -89,8 +91,8 @@ static int run_compute_smoke(uint64_t dev) {
         (uint64_t)(WGPUBufferUsage_MapRead | WGPUBufferUsage_CopyDst));
     if (!storage_buf || !readback_buf) {
         fprintf(stderr, "FAIL: failed to allocate compute buffers\n");
-        if (storage_buf) bgn_destroy_buffer(storage_buf);
-        if (readback_buf) bgn_destroy_buffer(readback_buf);
+        if (storage_buf) bgn_destroy_buffer(dev, storage_buf);
+        if (readback_buf) bgn_destroy_buffer(dev, readback_buf);
         return 1;
     }
 
@@ -106,29 +108,32 @@ static int run_compute_smoke(uint64_t dev) {
         "    }\n"
         "}\n";
 
+    uint32_t bgl_entry[6] = { 0u, 4u, 2u, 0u, 0u, 0u }; /* binding=0, vis=Compute(4), StorageRW(2) */
+    uint64_t bgl = bgn_create_bind_group_layout(dev, (const uint8_t *)bgl_entry, sizeof(bgl_entry));
     uint64_t shader = bgn_compile_shader(dev, (const uint8_t *)wgsl, sizeof(wgsl) - 1);
-    uint64_t pipe = shader ? bgn_create_compute_pipeline(dev, shader, (const uint8_t *)"main", 4) : 0;
-    if (!shader || !pipe) {
+    uint64_t pipe = (shader && bgl) ? bgn_create_compute_pipeline(dev, shader, (const uint8_t *)"main", 4, (const uint8_t *)&bgl, sizeof(bgl)) : 0;
+    if (!bgl || !shader || !pipe) {
         fprintf(stderr, "FAIL: compute shader or pipeline creation failed\n");
-        if (pipe) bgn_destroy_compute_pipeline(pipe);
-        if (shader) bgn_destroy_shader(shader);
-        bgn_destroy_buffer(readback_buf);
-        bgn_destroy_buffer(storage_buf);
+        if (pipe) bgn_destroy_compute_pipeline(dev, pipe);
+        if (shader) bgn_destroy_shader(dev, shader);
+        if (bgl) bgn_destroy_bind_group_layout(dev, bgl);
+        bgn_destroy_buffer(dev, readback_buf);
+        bgn_destroy_buffer(dev, storage_buf);
         return 1;
     }
 
-    uint64_t bgb = bgn_bg_begin();
-    bgn_bg_bind_buffer(bgb, 0, storage_buf, 0, buf_bytes);
-    uint64_t bg = bgn_bg_build(bgb);
+    uint64_t bgb = bgn_bg_begin(dev, bgl);
+    bgn_bg_bind_buffer(dev, bgb, 0, storage_buf, 0, buf_bytes);
+    uint64_t bg = bgn_bg_build(dev, bgb);
 
     uint64_t enc = bgn_begin_encoder(dev);
-    uint64_t pass = bgn_begin_compute(enc);
-    bgn_set_compute_pipeline(pass, pipe);
+    uint64_t pass = bgn_begin_compute(dev, enc);
+    bgn_set_compute_pipeline(dev, pass, pipe);
     bgn_set_compute_bind_group(dev, pass, 0, bg);
-    bgn_dispatch(pass, 1, 1, 1);
-    enc = bgn_end_compute(pass);
-    bgn_copy_buffer(enc, storage_buf, 0, readback_buf, 0, buf_bytes);
-    uint64_t cmd = bgn_finish_encoder(enc);
+    bgn_dispatch(dev, pass, 1, 1, 1);
+    enc = bgn_end_compute(dev, pass);
+    bgn_copy_buffer(dev, enc, storage_buf, 0, readback_buf, 0, buf_bytes);
+    uint64_t cmd = bgn_finish_encoder(dev, enc);
 
     uint64_t fence = bgn_submit(dev, cmd);
     int fence_signaled = 0;
@@ -151,7 +156,7 @@ static int run_compute_smoke(uint64_t dev) {
     uint32_t output[N];
     memset(output, 0, sizeof(output));
     uint64_t rb = bgn_request_readback(dev, readback_buf, 0, buf_bytes);
-    uint64_t copied = rb ? bgn_poll_readback(rb, (uint8_t *)output, sizeof(output)) : 0;
+    uint64_t copied = rb ? bgn_poll_readback(dev, rb, (uint8_t *)output, sizeof(output)) : 0;
     uint32_t errors = bgn_error_count(dev);
 
     int rc = 0;
@@ -170,11 +175,12 @@ static int run_compute_smoke(uint64_t dev) {
         }
     }
 
-    bgn_bg_destroy(bg);
-    bgn_destroy_compute_pipeline(pipe);
-    bgn_destroy_shader(shader);
-    bgn_destroy_buffer(readback_buf);
-    bgn_destroy_buffer(storage_buf);
+    bgn_bg_destroy(dev, bg);
+    bgn_destroy_compute_pipeline(dev, pipe);
+    bgn_destroy_bind_group_layout(dev, bgl);
+    bgn_destroy_shader(dev, shader);
+    bgn_destroy_buffer(dev, readback_buf);
+    bgn_destroy_buffer(dev, storage_buf);
     return rc;
 }
 

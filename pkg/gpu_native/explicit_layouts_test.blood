@@ -1,0 +1,541 @@
+namespace gpu_native
+
+priv fn readback_rgba8_4x4(tex: gpu_api.Texture, w: u32, h: u32) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let rb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: 256u64 * h.to_u64(),
+		usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move rb)
+	let enc = gpu_api.Gpu.begin_encoder()
+	gpu_api.Gpu.copy_tex_to_buf(
+		mut enc,
+		tex,
+		rb,
+		gpu_api.RowLayout { offset: 0u64, bytes_per_row: 256u32, rows_per_image: h },
+	)
+	let cmd = gpu_api.Gpu.finish(move enc)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+	let ticket = gpu_api.Gpu.request_readback(rb, 0u64, 256u64 * h.to_u64())?
+	let padded = Vec.zeroed_u8(256u64 * h.to_u64())
+	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, 256u64 * h.to_u64()))
+	let _ = gpu_api.readback_finish(move poll)
+	let out = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+	for y in 0u64..h.to_u64() {
+		let row = y * 256u64
+		for x in 0u64..(w.to_u64() * 4u64) {
+			out.push(padded[row + x])
+		}
+	}
+	out
+}
+
+priv fn pack_vec4_le(r: f32, g: f32, b: f32, a: f32) -> Vec<u8> {
+	let out = std.bytes.Bytes.with_capacity(16u64)
+	out.push_u32_le(std.f32.to_bits(r))
+	out.push_u32_le(std.f32.to_bits(g))
+	out.push_u32_le(std.f32.to_bits(b))
+	out.push_u32_le(std.f32.to_bits(a))
+	std.bytes.Bytes.into_vec(move out)
+}
+
+test "gpu_native A1 depth-only fragment discard leaves holes in depth buffer and rejects color targets with empty fs_entry" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let depth_discard_wgsl = r#"
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	return vec4<f32>(pos[vi], 0.5, 1.0);
+}
+@fragment fn fs_discard(@builtin(position) clip: vec4<f32>) {
+	if (clip.x >= 4.0) {
+		discard;
+	}
+}
+"#
+			let sample_depth_wgsl = r#"
+@group(0) @binding(0) var dtex: texture_depth_2d;
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	return vec4<f32>(pos[vi], 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) clip: vec4<f32>) -> @location(0) vec4<f32> {
+	let c = vec2<i32>(i32(clip.x), i32(clip.y));
+	let d = textureLoad(dtex, c, 0);
+	return vec4<f32>(d, 0.0, 0.0, 1.0);
+}
+"#
+			let sh_disc = gpu_api.Gpu.compile_shader(.Wgsl, depth_discard_wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move sh_disc)
+			let sh_samp = gpu_api.Gpu.compile_shader(.Wgsl, sample_depth_wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move sh_samp)
+
+			// Reject color_targets.len() > 0 with empty fs_entry.
+			let bad_pipe_rejected = try {
+				let p = gpu_api.Gpu.create_render_pipeline(
+					sh_samp,
+					"vs",
+					"",
+					gpu_api.RenderPipelineDesc {
+						color_targets: [gpu_api.ColorTargetDesc { format: .Rgba8Unorm, blend: .Opaque }],
+					},
+				)?
+				gpu_api.Gpu.destroy_render_pipeline(move p)
+				false
+			} catch {
+				gpu_api.Error.DeviceError(_) | gpu_api.Error.BadState => true,
+				_ => ?,
+			}
+			assert(bad_pipe_rejected)
+
+			// Depth-only pipeline with fragment discard stage (color_targets: [], fs_entry: "fs_discard").
+			let pipe_disc = gpu_api.Gpu.create_render_pipeline(
+				sh_disc,
+				"vs",
+				"fs_discard",
+				gpu_api.RenderPipelineDesc {
+					color_targets: [],
+					depth_format: .Some(.Depth32Float),
+					depth_write: true,
+					depth_compare: .LessEqual,
+				},
+			)?
+			defer gpu_api.Gpu.destroy_render_pipeline(move pipe_disc)
+
+			let bgl_samp = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_tex_depth(0u32, gpu_api.ShaderVisibility.fragment())],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_samp)
+			let pipe_samp = gpu_api.Gpu.create_render_pipeline(
+				sh_samp,
+				"vs",
+				"fs",
+				gpu_api.RenderPipelineDesc {
+					color_targets: [gpu_api.ColorTargetDesc { format: .Rgba8Unorm, blend: .Opaque }],
+					bind_group_layouts: [bgl_samp.as_ref()],
+				},
+			)?
+			defer gpu_api.Gpu.destroy_render_pipeline(move pipe_samp)
+
+			let depth_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 8u32,
+				height: 4u32,
+				format: .Depth32Float,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move depth_tex)
+			let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 8u32,
+				height: 4u32,
+				format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move color_tex)
+
+			let bgb = gpu_api.Gpu.begin_bind_group(bgl_samp.as_ref())?
+			gpu_api.Gpu.bind_texture(mut bgb, 0u32, depth_tex)
+			let bg = gpu_api.Gpu.build_bind_group(move bgb)?
+			defer gpu_api.Gpu.destroy_bind_group(move bg)
+
+			let enc = gpu_api.Gpu.begin_encoder()
+			let dp = gpu_api.Gpu.begin_render(move enc, gpu_api.RenderPassDesc {
+				color_attachments: [],
+				depth_attachment: .Some(gpu_api.RenderDepthAttachment {
+					target: depth_tex.target(),
+					load_op: .Clear,
+					store_op: .Store,
+					clear_depth: 1.0f32,
+				}),
+			})
+			gpu_api.Gpu.set_render_pipeline(mut dp, pipe_disc)
+			gpu_api.Gpu.draw(mut dp, 3u32, 1u32, 0u32, 0u32)
+			let enc2 = gpu_api.Gpu.end_render(move dp)
+
+			let cp = gpu_api.Gpu.begin_render(move enc2, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: color_tex.target() }],
+			})
+			gpu_api.Gpu.set_render_pipeline(mut cp, pipe_samp)
+			gpu_api.Gpu.set_render_bind_group(mut cp, 0u32, bg)
+			gpu_api.Gpu.draw(mut cp, 3u32, 1u32, 0u32, 0u32)
+			let enc3 = gpu_api.Gpu.end_render(move cp)
+
+			let cmd = gpu_api.Gpu.finish(move enc3)
+			let fence = gpu_api.Gpu.submit(move cmd)?
+			gpu_api.Gpu.release_fence(move fence)
+
+			let px = readback_rgba8_4x4(color_tex, 8u32, 4u32)?
+			// Left half (x=1, y=2) wrote depth 0.5 -> ~128. Right half (x=6, y=2) discarded -> kept clear depth 1.0 -> 255.
+			let left_r = px[(2u64 * 8u64 + 1u64) * 4u64]
+			let right_r = px[(2u64 * 8u64 + 6u64) * 4u64]
+			assert(left_r >= 120u8 && left_r <= 136u8)
+			assert(right_r == 255u8)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}
+
+test "gpu_native A2 explicit BindGroupLayout sharing across shaders and B7a validation error text" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let wgsl_both = r#"
+@group(0) @binding(0) var<uniform> c0: vec4<f32>;
+@group(0) @binding(1) var<uniform> c1: vec4<f32>;
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+	var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+	return vec4<f32>(pos[vi], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+	return vec4<f32>(c0.r, c1.g, 0.0, 1.0);
+}
+"#
+			// Deliberately omits reading @binding(1) while sharing the same explicit BindGroupLayout.
+			let wgsl_only0 = r#"
+@group(0) @binding(0) var<uniform> c0: vec4<f32>;
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+	var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+	return vec4<f32>(pos[vi], 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+	return vec4<f32>(c0.r, 0.0, 1.0, 1.0);
+}
+"#
+			let f_vis = gpu_api.ShaderVisibility.fragment()
+			let shared_bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [
+					gpu_api.bgl_uniform(0u32, f_vis),
+					gpu_api.bgl_uniform(1u32, f_vis),
+				],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move shared_bgl)
+
+			let sh_both = gpu_api.Gpu.compile_shader(.Wgsl, wgsl_both)?
+			defer gpu_api.Gpu.destroy_shader(move sh_both)
+			let sh_only0 = gpu_api.Gpu.compile_shader(.Wgsl, wgsl_only0)?
+			defer gpu_api.Gpu.destroy_shader(move sh_only0)
+
+			let pipe_both = gpu_api.Gpu.create_render_pipeline(
+				sh_both, "vs", "fs",
+				gpu_api.RenderPipelineDesc {
+					color_targets: [gpu_api.ColorTargetDesc { format: .Rgba8Unorm, blend: .Opaque }],
+					bind_group_layouts: [shared_bgl.as_ref()],
+				},
+			)?
+			defer gpu_api.Gpu.destroy_render_pipeline(move pipe_both)
+			let pipe_only0 = gpu_api.Gpu.create_render_pipeline(
+				sh_only0, "vs", "fs",
+				gpu_api.RenderPipelineDesc {
+					color_targets: [gpu_api.ColorTargetDesc { format: .Rgba8Unorm, blend: .Opaque }],
+					bind_group_layouts: [shared_bgl.as_ref()],
+				},
+			)?
+			defer gpu_api.Gpu.destroy_render_pipeline(move pipe_only0)
+
+			let u0 = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+			defer gpu_api.Gpu.destroy_buffer(move u0)
+			let u1 = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+			defer gpu_api.Gpu.destroy_buffer(move u1)
+			gpu_api.Gpu.write_buffer(mut u0, 0u64, pack_vec4_le(1.0f32, 0.0f32, 0.0f32, 1.0f32).view_of())
+			gpu_api.Gpu.write_buffer(mut u1, 0u64, pack_vec4_le(0.0f32, 1.0f32, 0.0f32, 1.0f32).view_of())
+
+			let bgb = gpu_api.Gpu.begin_bind_group(shared_bgl.as_ref())?
+			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u0, 0u64, 16u64)
+			gpu_api.Gpu.bind_buffer(mut bgb, 1u32, u1, 0u64, 16u64)
+			let shared_bg = gpu_api.Gpu.build_bind_group(move bgb)?
+			defer gpu_api.Gpu.destroy_bind_group(move shared_bg)
+
+			let rt_a = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move rt_a)
+			let rt_b = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move rt_b)
+
+			let enc = gpu_api.Gpu.begin_encoder()
+			let p1 = gpu_api.Gpu.begin_render(move enc, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: rt_a.target() }],
+			})
+			gpu_api.Gpu.set_render_pipeline(mut p1, pipe_both)
+			gpu_api.Gpu.set_render_bind_group(mut p1, 0u32, shared_bg)
+			gpu_api.Gpu.draw(mut p1, 3u32, 1u32, 0u32, 0u32)
+			let enc2 = gpu_api.Gpu.end_render(move p1)
+
+			let p2 = gpu_api.Gpu.begin_render(move enc2, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: rt_b.target() }],
+			})
+			gpu_api.Gpu.set_render_pipeline(mut p2, pipe_only0)
+			gpu_api.Gpu.set_render_bind_group(mut p2, 0u32, shared_bg)
+			gpu_api.Gpu.draw(mut p2, 3u32, 1u32, 0u32, 0u32)
+			let enc3 = gpu_api.Gpu.end_render(move p2)
+
+			let cmd = gpu_api.Gpu.finish(move enc3)
+			let fence = gpu_api.Gpu.submit(move cmd)?
+			gpu_api.Gpu.release_fence(move fence)
+
+			let px_a = readback_rgba8_4x4(rt_a, 4u32, 4u32)?
+			let px_b = readback_rgba8_4x4(rt_b, 4u32, 4u32)?
+			assert(px_a[0] == 255u8 && px_a[1] == 255u8 && px_a[2] == 0u8 && px_a[3] == 255u8)
+			assert(px_b[0] == 255u8 && px_b[1] == 0u8 && px_b[2] == 255u8 && px_b[3] == 255u8)
+			assert(gpu_native.device_error_count(dev) == 0u32)
+
+			// Incompatible bind group (missing binding 1) fails eagerly with descriptive wgpu validation text.
+			let bad_has_detail = try {
+				let bad_bgb = gpu_api.Gpu.begin_bind_group(shared_bgl.as_ref())?
+				gpu_api.Gpu.bind_buffer(mut bad_bgb, 0u32, u0, 0u64, 16u64)
+				let bad_bg = gpu_api.Gpu.build_bind_group(move bad_bgb)?
+				gpu_api.Gpu.destroy_bind_group(move bad_bg)
+				false
+			} catch {
+				gpu_api.Error.DeviceError(msg) => msg.len() > 20u64 && msg != "build_bind_group failed",
+				_ => ?,
+			}
+			assert(bad_has_detail)
+		}
+	}
+}
+
+test "gpu_native rejects stale destroyed TargetRef and BindGroupLayoutRef with InvalidHandle without UAF" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			let bgl_tex = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_tex2d(0u32, gpu_api.ShaderVisibility.fragment())],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_tex)
+
+			let live_dst = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_DST | gpu_api.TEX_SAMPLED,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move live_dst)
+
+			let doomed = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC | gpu_api.TEX_SAMPLED,
+			})?
+			let stale_ref = doomed.target()
+			gpu_api.Gpu.destroy_texture(move doomed)
+
+			// 1. bind_texture_ref with destroyed TargetRef must fail with InvalidHandle.
+			let bind_stale_rejected = {
+				let bgb = gpu_api.Gpu.begin_bind_group(bgl_tex.as_ref())?
+				defer gpu_api.Gpu.discard_bind_group(move bgb)
+				try {
+					gpu_api.Gpu.bind_texture_ref(mut bgb, 0u32, stale_ref)?
+					false
+				} catch {
+					gpu_api.Error.InvalidHandle => true,
+					_ => ?,
+				}
+			}
+			assert(bind_stale_rejected)
+
+			// 2. copy_tex_to_tex with destroyed TargetRef must fail with InvalidHandle.
+			let copy_stale_rejected = {
+				let enc_cp = gpu_api.Gpu.begin_encoder()
+				defer gpu_api.Gpu.discard_encoder(move enc_cp)
+				try {
+					gpu_api.Gpu.copy_tex_to_tex(mut enc_cp, stale_ref, live_dst.target(), 4u32, 4u32)?
+					false
+				} catch {
+					gpu_api.Error.InvalidHandle => true,
+					_ => ?,
+				}
+			}
+			assert(copy_stale_rejected)
+
+			// 3. Render pass targeting destroyed TargetRef must fail cleanly with InvalidHandle at submit.
+			let enc_rp = gpu_api.Gpu.begin_encoder()
+			let pass = gpu_api.Gpu.begin_render(move enc_rp, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: stale_ref }],
+			})
+			let enc_rp2 = gpu_api.Gpu.end_render(move pass)
+			let cmd_rp = gpu_api.Gpu.finish(move enc_rp2)
+			let rp_stale_rejected = try {
+				let f = gpu_api.Gpu.submit(move cmd_rp)?
+				gpu_api.Gpu.release_fence(move f)
+				false
+			} catch {
+				gpu_api.Error.InvalidHandle => true,
+				_ => ?,
+			}
+			assert(rp_stale_rejected)
+
+			// 4. Destroyed BindGroupLayoutRef must fail with InvalidHandle on begin_bind_group and pipeline creation.
+			let doomed_bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+			})?
+			let stale_bgl = doomed_bgl.as_ref()
+			gpu_api.Gpu.destroy_bind_group_layout(move doomed_bgl)
+
+			let bg_stale_bgl_rejected = try {
+				let b = gpu_api.Gpu.begin_bind_group(stale_bgl)?
+				gpu_api.Gpu.discard_bind_group(move b)
+				false
+			} catch {
+				gpu_api.Error.InvalidHandle => true,
+				_ => ?,
+			}
+			assert(bg_stale_bgl_rejected)
+
+			let sh = gpu_api.Gpu.compile_shader(.Wgsl, "@compute @workgroup_size(1) fn main() {}")?
+			defer gpu_api.Gpu.destroy_shader(move sh)
+			let pipe_stale_bgl_rejected = try {
+				let p = gpu_api.Gpu.create_compute_pipeline(sh, "main", [stale_bgl])?
+				gpu_api.Gpu.destroy_compute_pipeline(move p)
+				false
+			} catch {
+				gpu_api.Error.InvalidHandle => true,
+				_ => ?,
+			}
+			assert(pipe_stale_bgl_rejected)
+		}
+	}
+}
+
+test "gpu_native copy_tex_to_tex and depth_read_only render pass with simultaneous depth sampling" {
+	provide { gpu_native.NativeShim } {
+		let dev = gpu_native.device_init_headless(false)?
+		defer gpu_native.device_shutdown(dev)
+		provide { gpu_native.Gpu.Native(dev) } {
+			// 1. copy_tex_to_tex copies pixels from src to dst.
+			let src = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_COPY_SRC | gpu_api.TEX_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move src)
+			let dst = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_COPY_SRC | gpu_api.TEX_COPY_DST,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move dst)
+
+			let src_px = Vec.with_capacity<u8>(64u64)
+			for _ in 0u64..16u64 {
+				src_px.push(40u8); src_px.push(180u8); src_px.push(220u8); src_px.push(255u8)
+			}
+			gpu_api.Gpu.write_texture_rgba8(mut src, 4u32, 4u32, src_px.view_of())
+
+			let enc_c = gpu_api.Gpu.begin_encoder()
+			try {
+				gpu_api.Gpu.copy_tex_to_tex(mut enc_c, src.target(), dst.target(), 4u32, 4u32)?
+			} catch {
+				e => {
+					gpu_api.Gpu.discard_encoder(move enc_c)
+					fail e
+				}
+			}
+			let cmd_c = gpu_api.Gpu.finish(move enc_c)
+			let fc = gpu_api.Gpu.submit(move cmd_c)?
+			gpu_api.Gpu.release_fence(move fc)
+
+			let dst_px = readback_rgba8_4x4(dst, 4u32, 4u32)?
+			assert(dst_px[0] == 40u8 && dst_px[1] == 180u8 && dst_px[2] == 220u8 && dst_px[3] == 255u8)
+
+			// 2. depth_read_only: true allows depth-testing (depth_write: false) while simultaneously
+			// sampling the SAME depth texture via bind_texture_ref in the same render pass.
+			let ro_wgsl = r#"
+@group(0) @binding(0) var dtex: texture_depth_2d;
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+	var pos = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+	return vec4<f32>(pos[vi], 0.25, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+	let d = textureLoad(dtex, vec2<i32>(1, 1), 0);
+	return vec4<f32>(d, 1.0, 0.0, 1.0);
+}
+"#
+			let sh_ro = gpu_api.Gpu.compile_shader(.Wgsl, ro_wgsl)?
+			defer gpu_api.Gpu.destroy_shader(move sh_ro)
+			let bgl_ro = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+				entries: [gpu_api.bgl_tex_depth(0u32, gpu_api.ShaderVisibility.fragment())],
+			})?
+			defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_ro)
+
+			let pipe_ro = gpu_api.Gpu.create_render_pipeline(
+				sh_ro, "vs", "fs",
+				gpu_api.RenderPipelineDesc {
+					color_targets: [gpu_api.ColorTargetDesc { format: .Rgba8Unorm, blend: .Opaque }],
+					depth_format: .Some(.Depth32Float),
+					depth_write: false,
+					depth_compare: .LessEqual,
+					bind_group_layouts: [bgl_ro.as_ref()],
+				},
+			)?
+			defer gpu_api.Gpu.destroy_render_pipeline(move pipe_ro)
+
+			let depth_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Depth32Float,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move depth_tex)
+			let color_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: 4u32, height: 4u32, format: .Rgba8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_COPY_SRC,
+			})?
+			defer gpu_api.Gpu.destroy_texture(move color_tex)
+
+			let bgb_ro = gpu_api.Gpu.begin_bind_group(bgl_ro.as_ref())?
+			try {
+				gpu_api.Gpu.bind_texture_ref(mut bgb_ro, 0u32, depth_tex.target())?
+			} catch {
+				e => {
+					gpu_api.Gpu.discard_bind_group(move bgb_ro)
+					fail e
+				}
+			}
+			let bg_ro = gpu_api.Gpu.build_bind_group(move bgb_ro)?
+			defer gpu_api.Gpu.destroy_bind_group(move bg_ro)
+
+			let enc_ro = gpu_api.Gpu.begin_encoder()
+			let p_clear = gpu_api.Gpu.begin_render(move enc_ro, gpu_api.RenderPassDesc {
+				color_attachments: [],
+				depth_attachment: .Some(gpu_api.RenderDepthAttachment {
+					target: depth_tex.target(),
+					load_op: .Clear,
+					store_op: .Store,
+					clear_depth: 0.5f32,
+				}),
+			})
+			let enc_ro2 = gpu_api.Gpu.end_render(move p_clear)
+			let p_ro = gpu_api.Gpu.begin_render(move enc_ro2, gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment {
+					target: color_tex.target(),
+					clear_color: gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 },
+				}],
+				depth_attachment: .Some(gpu_api.RenderDepthAttachment {
+					target: depth_tex.target(),
+					depth_read_only: true,
+				}),
+			})
+			gpu_api.Gpu.set_render_pipeline(mut p_ro, pipe_ro)
+			gpu_api.Gpu.set_render_bind_group(mut p_ro, 0u32, bg_ro)
+			gpu_api.Gpu.draw(mut p_ro, 3u32, 1u32, 0u32, 0u32)
+			let enc_ro3 = gpu_api.Gpu.end_render(move p_ro)
+
+			let cmd_ro = gpu_api.Gpu.finish(move enc_ro3)
+			let f_ro = gpu_api.Gpu.submit(move cmd_ro)?
+			gpu_api.Gpu.release_fence(move f_ro)
+
+			let ro_px = readback_rgba8_4x4(color_tex, 4u32, 4u32)?
+			assert(ro_px[0] >= 120u8 && ro_px[0] <= 136u8 && ro_px[1] == 255u8 && ro_px[2] == 0u8)
+		}
+		assert(gpu_native.device_error_count(dev) == 0u32)
+	}
+}
