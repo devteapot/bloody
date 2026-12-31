@@ -1,0 +1,260 @@
+namespace render
+
+/// Token returned by `LayerCache2D.encode_if_dirty` to guard `commit_encoded` against
+/// intervening `invalidate()` or `resize()` calls before submission completes.
+@derive(Copy, std.Eq, std.Show)
+pub struct render.LayerCache2DEncodeToken {
+	pub gen: u64
+	pub encoded: bool
+}
+
+/// Offscreen 2D layer cache for static or infrequently updated 2D geometry (e.g., terrain or water).
+///
+/// Re-renders into its owned `.Rgba8Unorm` texture only when marked dirty via `invalidate()`.
+/// Transparent offscreen targets accumulate premultiplied alpha under `BlendMode.Alpha`, so
+/// `LayerCache2D` always composites with `BlendMode.Premultiplied` to avoid dark alpha fringes.
+pub linear struct render.LayerCache2D {
+	pub texture: gpu_api.Texture
+	pub width: u32
+	pub height: u32
+	pub slot_id: u32
+	pub dirty: bool
+	pub dirty_gen: u64
+	pub redraw_count: u64
+	pub sampler: gpu_api.SamplerMode
+}
+
+/// Allocates a `LayerCache2D` with an offscreen `.Rgba8Unorm` texture bound to `slot_id` on update.
+pub fn render.LayerCache2D.create(
+	width: u32,
+	height: u32,
+	slot_id: u32,
+	sampler: gpu_api.SamplerMode,
+) -> render.LayerCache2D needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if width == 0u32 || height == 0u32 {
+		fail gpu_api.Error.DeviceError("LayerCache2D.create: width and height must be non-zero")
+	}
+	if slot_id < render.RESERVED_SLOT_MIN || slot_id > render.RESERVED_SLOT_MAX {
+		fail gpu_api.Error.DeviceError("LayerCache2D.create: slot_id ${slot_id} must be within reserved range ${render.RESERVED_SLOT_MIN}..=${render.RESERVED_SLOT_MAX}")
+	}
+	if sampler == .ComparisonLessEqual {
+		fail gpu_api.Error.DeviceError("LayerCache2D.create: ComparisonLessEqual sampler is invalid for 2D layers")
+	}
+	let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width,
+		height: height,
+		format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
+	})?
+	render.LayerCache2D {
+		texture: move tex,
+		width: width,
+		height: height,
+		slot_id: slot_id,
+		dirty: true,
+		dirty_gen: 1u64,
+		redraw_count: 0u64,
+		sampler: sampler,
+	}
+}
+
+/// Returns a fresh `RenderWorld` cleared to transparent black `(0, 0, 0, 0)` for offscreen layer rendering.
+pub fn render.LayerCache2D.new_layer_world() -> render.RenderWorld {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+	rw
+}
+
+/// Marks the cached layer dirty so the next `update_if_dirty` / `encode_if_dirty` redraws it.
+pub fn render.LayerCache2D.invalidate(mut layer: render.LayerCache2D) {
+	layer.dirty = true
+	layer.dirty_gen += 1u64
+}
+
+pub fn render.LayerCache2D.is_dirty(layer: render.LayerCache2D) -> bool {
+	layer.dirty
+}
+
+/// Marks a previously encoded layer redraw as committed after `Gpu.submit` succeeds.
+/// Clears `dirty` and increments `redraw_count` only when `token.encoded` is true, the layer
+/// is still dirty, and no intervening `invalidate()` or `resize()` advanced `dirty_gen`.
+pub fn render.LayerCache2D.commit_encoded(
+	mut layer: render.LayerCache2D,
+	token: render.LayerCache2DEncodeToken,
+) {
+	if token.encoded && layer.dirty && token.gen == layer.dirty_gen {
+		layer.dirty = false
+		layer.redraw_count += 1u64
+	}
+}
+
+/// Renders `layer_rw` into the offscreen texture only when `layer.dirty` is true and binds it to
+/// `layer.slot_id` on `cache`. On clean layers, verifies `layer.slot_id` is still bound to
+/// `layer.texture` and re-binds it if evicted without redrawing. Calls `commit_encoded` only
+/// after `Gpu.submit` succeeds, leaving `layer.dirty == true` if submission fails. Returns `true`
+/// if a redraw occurred. Fails with `gpu_api.Error.BadState` if `cache` has unsubmitted encoder
+/// passes; callers with an open encoder must use `encode_if_dirty`.
+pub fn render.LayerCache2D.update_if_dirty(
+	mut layer: render.LayerCache2D,
+	mut cache: render.Batch2DCache,
+	layer_rw: render.RenderWorld,
+	mut scratch: render.FrameScratch2D,
+) -> bool needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if batch_cache_has_pending_frame_work(cache) {
+		fail gpu_api.Error.BadState
+	}
+	if !layer.dirty {
+		if !cache.is_texture_slot_bound_to(layer.slot_id, layer.texture.target(), layer.sampler) {
+			cache.bind_texture_slot_with_sampler(layer.slot_id, layer.texture, layer.sampler)?
+		}
+		return false
+	}
+	cache.release_frame_resources()
+	errdefer cache.release_frame_resources()
+	let enc = gpu_api.Gpu.begin_encoder()
+	let (enc2, token) = layer.encode_if_dirty(mut cache, layer_rw, mut scratch, move enc)?
+	if !token.encoded {
+		gpu_api.Gpu.discard_encoder(move enc2)
+		return false
+	}
+	let cmd = gpu_api.Gpu.finish(move enc2)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+	cache.release_frame_resources()
+	layer.commit_encoded(token)
+	true
+}
+
+/// Encoder-owned variant of `update_if_dirty` for single-submit frame pipelines.
+/// On clean layers, verifies `layer.slot_id` is still bound to `layer.texture` and re-binds it
+/// without redrawing. Leaves `layer.dirty` true until the caller submits the returned encoder and
+/// calls `layer.commit_encoded(token)`, so discarding the encoder or failing submission preserves
+/// dirty state.
+pub fn render.LayerCache2D.encode_if_dirty(
+	mut layer: render.LayerCache2D,
+	mut cache: render.Batch2DCache,
+	layer_rw: render.RenderWorld,
+	mut scratch: render.FrameScratch2D,
+	move enc: gpu_api.Encoder,
+) -> (gpu_api.Encoder, render.LayerCache2DEncodeToken) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !layer.dirty {
+		errdefer gpu_api.Gpu.discard_encoder(move enc)
+		if !cache.is_texture_slot_bound_to(layer.slot_id, layer.texture.target(), layer.sampler) {
+			cache.bind_texture_slot_with_sampler(layer.slot_id, layer.texture, layer.sampler)?
+		}
+		return (move enc, render.LayerCache2DEncodeToken { gen: layer.dirty_gen, encoded: false })
+	}
+	let encoded_gen = layer.dirty_gen
+	let enc2 = render.encode_2d_overlay_offscreen(
+		mut cache, layer.texture.target(), layer_rw, mut scratch, layer.width, layer.height, .Clear, move enc,
+	)?
+	errdefer gpu_api.Gpu.discard_encoder(move enc2)
+	cache.bind_texture_slot_with_sampler(layer.slot_id, layer.texture, layer.sampler)?
+	(move enc2, render.LayerCache2DEncodeToken { gen: encoded_gen, encoded: true })
+}
+
+/// Resizes the offscreen `.Rgba8Unorm` texture owned by `layer`.
+/// Allocates the replacement texture first so any validation or GPU error leaves `layer` and
+/// its current binding in `cache` untouched. On success, unbinds the old texture from `cache`
+/// if still bound to `layer`, swaps and destroys the old texture, updates dimensions, and marks
+/// `layer.dirty = true` while advancing `layer.dirty_gen`.
+pub fn render.LayerCache2D.resize(
+	mut layer: render.LayerCache2D,
+	mut cache: render.Batch2DCache,
+	width: u32,
+	height: u32,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if width == 0u32 || height == 0u32 {
+		fail gpu_api.Error.DeviceError("LayerCache2D.resize: width and height must be non-zero")
+	}
+	let new_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width,
+		height: height,
+		format: .Rgba8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
+	})?
+	let _ = cache.unbind_texture_slot_if_matching(layer.slot_id, layer.texture.target())
+	let old_tex = std.mem.replace(mut layer.texture, move new_tex)
+	batch_cache_retire_texture(mut cache, move old_tex)
+	layer.width = width
+	layer.height = height
+	layer.dirty = true
+	layer.dirty_gen += 1u64
+}
+
+/// Builds one textured composite quad using `BlendMode.Premultiplied` to prevent dark alpha fringes.
+pub fn render.LayerCache2D.composite_quad(
+	layer: render.LayerCache2D,
+	cx: f32,
+	cy: f32,
+	half_w: f32,
+	half_h: f32,
+	z_order: f32,
+	tint: render.Color,
+) -> render.Quad2D {
+	render.Quad2D {
+		cx: cx,
+		cy: cy,
+		half_w: half_w,
+		half_h: half_h,
+		color: tint,
+		shape: render.SHAPE_TEXTURED,
+		texture_id: layer.slot_id,
+		blend_mode: .Premultiplied,
+		z_order: z_order,
+	}
+}
+
+/// Submits a fullscreen `BlendMode.Premultiplied` composite quad for this cached layer at `z_order`.
+pub fn render.LayerCache2D.push_fullscreen(
+	layer: render.LayerCache2D,
+	mut rw: render.RenderWorld,
+	z_order: f32,
+) {
+	rw.push_quad(layer.composite_quad(
+		0.0f32, 0.0f32, 1.0f32, 1.0f32, z_order,
+		render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+	))
+}
+
+/// Submits a world-space `BlendMode.Premultiplied` composite quad projected through `cam` at `z_order`.
+pub fn render.LayerCache2D.push_world_rect(
+	layer: render.LayerCache2D,
+	cam: render.Camera2D,
+	min_x: f32,
+	min_y: f32,
+	max_x: f32,
+	max_y: f32,
+	z_order: f32,
+	mut rw: render.RenderWorld,
+) {
+	let (x0, y0) = cam.world_to_ndc(min_x, max_y)
+	let (x1, y1) = cam.world_to_ndc(max_x, max_y)
+	let (x2, y2) = cam.world_to_ndc(max_x, min_y)
+	let (x3, y3) = cam.world_to_ndc(min_x, min_y)
+	rw.push_quad(render.Quad2D {
+		cx: (x0 + x1 + x2 + x3) * 0.25f32,
+		cy: (y0 + y1 + y2 + y3) * 0.25f32,
+		color: render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 1.0f32),
+		shape: render.SHAPE_TEXTURED,
+		texture_id: layer.slot_id,
+		custom_corners: true,
+		px0: x0, py0: y0,
+		px1: x1, py1: y1,
+		px2: x2, py2: y2,
+		px3: x3, py3: y3,
+		blend_mode: .Premultiplied,
+		z_order: z_order,
+	})
+}
+
+/// Unbinds `layer`'s texture slot from `cache` (only if still bound to `layer`) and destroys the
+/// offscreen GPU texture owned by `layer`.
+pub fn render.LayerCache2D.destroy(
+	move layer: render.LayerCache2D,
+	mut cache: render.Batch2DCache,
+) needs { gpu_api.Gpu } {
+	let render.LayerCache2D { texture, slot_id, .. } = move layer
+	let _ = cache.unbind_texture_slot_if_matching(slot_id, texture.target())
+	batch_cache_retire_texture(mut cache, move texture)
+}

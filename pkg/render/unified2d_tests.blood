@@ -1,0 +1,1662 @@
+namespace render
+
+priv fn u2d_approx(a: f32, b: f32, eps: f32) -> bool {
+	std.f32.abs(a - b) <= eps
+}
+
+priv fn u2d_packed_f32(bytes: [u8], idx: u64) -> f32 {
+	std.f32.from_bits(std.bytes.load_u32_le(bytes, idx * 4u64))
+}
+
+test "C1 unified 2D stream: Draw2D.new_camera, per-vertex triangles, stable O(n log n) z-sort with ties, and ONE-pass batching" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let green = render.Color.rgb(0.0f32, 1.0f32, 0.0f32)
+	let blue = render.Color.rgb(0.0f32, 0.0f32, 1.0f32)
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+
+	let cam = render.Camera2D.new(10.0f32, -5.0f32, 2.0f32, 0.0f32, 200.0f32, 100.0f32)
+	let d = render.Draw2D.new_camera(cam)
+	d.set_z_order(5.0f32)
+	d.push_clip(10.0f32, -5.0f32, 50.0f32, 25.0f32)
+	d.triangle_vertices(
+		render.Vertex2D { x: 10.0f32, y: -5.0f32, u: 0.0f32, v: 0.0f32, color: red },
+		render.Vertex2D { x: 30.0f32, y: -5.0f32, u: 1.0f32, v: 0.0f32, color: green },
+		render.Vertex2D { x: 20.0f32, y: 15.0f32, u: 0.5f32, v: 1.0f32, color: blue },
+		render.TEX_WHITE,
+	)
+	d.pop_clip()
+
+	let rw = render.RenderWorld.new()
+	// Submit intentionally out of z-order: z=10, z=0 (quad A), z=0 (tri tie B), z=-5, plus Draw2D at z=5.
+	rw.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, color: white, z_order: 10.0f32 })
+	rw.push_quad(render.Quad2D { cx: 0.1f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, color: red, z_order: 0.0f32 })
+	rw.push_triangle(render.Triangle2D {
+		a: render.Vertex2D { x: -0.2f32, y: -0.2f32, u: 0.1f32, v: 0.2f32, color: red },
+		b: render.Vertex2D { x: 0.2f32, y: -0.2f32, u: 0.9f32, v: 0.2f32, color: green },
+		c: render.Vertex2D { x: 0.0f32, y: 0.2f32, u: 0.5f32, v: 0.8f32, color: blue },
+		texture_id: render.TEX_WHITE,
+		z_order: 0.0f32,
+	})
+	rw.push_quad(render.Quad2D { cx: -0.1f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, color: blue, z_order: -5.0f32 })
+	d.flush_into(mut rw)
+
+	// Draw2D.flush_into stored triangles directly in rw.triangles_2d with exact per-vertex colors, UVs, scissor, and camera NDC.
+	assert(rw.quads_2d().len() == 3u64 && rw.triangles_2d().len() == 2u64)
+	let cam_tri = rw.triangles_2d()[1]
+	let (ex_ax, ex_ay) = cam.world_to_ndc(10.0f32, -5.0f32)
+	let (ex_cx, ex_cy) = cam.world_to_ndc(20.0f32, 15.0f32)
+	assert(u2d_approx(cam_tri.a.x, ex_ax, 0.0001f32) && u2d_approx(cam_tri.a.y, ex_ay, 0.0001f32))
+	assert(u2d_approx(cam_tri.c.x, ex_cx, 0.0001f32) && u2d_approx(cam_tri.c.y, ex_cy, 0.0001f32))
+	assert(cam_tri.a.color == red && cam_tri.b.color == green && cam_tri.c.color == blue)
+	assert(cam_tri.c.u == 0.5f32 && cam_tri.c.v == 1.0f32)
+	assert(cam_tri.z_order == 5.0f32 && cam_tri.scissor_w > 0u32 && cam_tri.scissor_h > 0u32)
+
+	// Render WITHOUT calling rw.sort_2d_by_z(): Batch2DCache auto-sorts the unified stream in ONE pass.
+	// Expected z order: z=-5 (quad), z=0 (quad A), z=0 (tri tie B), z=5 (scissored cam_tri), z=10 (quad).
+	// Runs: [z=-5 quad + z=0 quad + z=0 tri = 15 verts] -> [z=5 scissored tri = 3 verts] -> [z=10 quad = 6 verts] = 3 runs!
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+		let runs = render.render_2d_swapchain_cached(mut cache, rw, mut scratch)?
+		assert(runs == 3u32 && scratch.last_verts == 24u32)
+
+		// Verify exact vertex packing order in scratch.verts:
+		// Vert 0 (first quad, z=-5) has blue color (0,0,1);
+		// Vert 6 (second quad, z=0) has red color (1,0,0);
+		// Vert 12,13,14 (tri tie B, z=0) has per-vertex red, green, blue colors!
+		// Vert 15,16,17 (scissored cam_tri, z=5) has per-vertex red, green, blue;
+		// Vert 18 (z=10 quad) has white color (1,1,1).
+		let vb = scratch.verts.view_of()
+		assert(u2d_packed_f32(vb, 0u64 * 17u64 + 6u64) == 1.0f32 && u2d_packed_f32(vb, 0u64 * 17u64 + 4u64) == 0.0f32)
+		assert(u2d_packed_f32(vb, 6u64 * 17u64 + 4u64) == 1.0f32 && u2d_packed_f32(vb, 6u64 * 17u64 + 6u64) == 0.0f32)
+		assert(u2d_packed_f32(vb, 12u64 * 17u64 + 4u64) == 1.0f32)
+		assert(u2d_packed_f32(vb, 13u64 * 17u64 + 5u64) == 1.0f32)
+		assert(u2d_packed_f32(vb, 14u64 * 17u64 + 6u64) == 1.0f32)
+		assert(u2d_packed_f32(vb, 18u64 * 17u64 + 4u64) == 1.0f32 && u2d_packed_f32(vb, 18u64 * 17u64 + 5u64) == 1.0f32 && u2d_packed_f32(vb, 18u64 * 17u64 + 6u64) == 1.0f32)
+	}
+	let (draws, submits) = gpu_api.sim_stats(sim_box)
+	assert(draws == 3u64 && submits == 1u64)
+
+	// Verify stable O(n log n) sort over 256 reversed items with duplicate z buckets and NaN last.
+	let big = render.RenderWorld.new()
+	for i in 0u32..256u32 {
+		let z = if i == 10u32 { std.f32.NAN } else { ((255u32 - i) / 4u32).to_f32() }
+		big.push_quad(render.Quad2D { cx: i.to_f32(), color: white, z_order: z })
+	}
+	big.sort_2d_by_z()
+	assert(big.quads_2d().len() == 256u64)
+	assert(big.quads_2d()[255].z_order != big.quads_2d()[255].z_order)
+	for i in 1u64..255u64 {
+		let prev = big.quads_2d()[i - 1u64]
+		let cur = big.quads_2d()[i]
+		assert(prev.z_order <= cur.z_order)
+		if prev.z_order == cur.z_order {
+			assert(prev.cx < cur.cx)
+		}
+	}
+}
+
+test "C2 custom 2D shader materials and LayerCache2D dirty/cached redraw count and Premultiplied composite" {
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let red = render.Color.rgba(1.0f32, 0.2f32, 0.1f32, 0.5f32)
+
+	let hook_plain = r#"
+fn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> {
+	return vec4<f32>(base.bgr, base.a);
+}
+"#
+	let hook_uniform = r#"
+struct Tint2D { factor: vec4<f32> }
+@group(1) @binding(0) var<uniform> tint2d: Tint2D;
+fn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> {
+	return vec4<f32>(base.rgb * tint2d.factor.rgb, base.a);
+}
+"#
+	let wgsl_spliced = render.build_custom_2d_wgsl(hook_uniform)?
+	assert(wgsl_spliced.contains("struct Tint2D") && wgsl_spliced.contains("@group(1) @binding(0)"))
+
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+
+		let sh_plain = cache.create_shader_2d(render.Shader2DDesc { wgsl_hook: hook_plain })?
+		assert(cache.custom_shader_bgl(sh_plain).is_none())
+		let mat_plain = cache.create_material_2d(sh_plain)?
+
+		let sh_uni = cache.create_shader_2d(render.Shader2DDesc {
+			wgsl_hook: hook_uniform,
+			custom_bindings: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+		})?
+		assert(cache.custom_shader_bgl(sh_uni).is_some())
+		let ubuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+			size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_buffer(move ubuf)
+		let mat_uni = cache.create_material_2d_uniform(sh_uni, ubuf, 0u64, 16u64)?
+
+		// Material batching splits runs by custom_material: [default, mat_plain x2, mat_uni, default] = 4 runs.
+		let rw = render.RenderWorld.new()
+		rw.push_quad(render.Quad2D { half_w: 0.2f32, half_h: 0.2f32, color: white })
+		rw.push_quad(render.Quad2D { half_w: 0.2f32, half_h: 0.2f32, color: white, custom_material: mat_plain })
+		rw.push_triangle(render.Triangle2D {
+			a: render.Vertex2D { x: -0.1f32, y: -0.1f32, color: white },
+			b: render.Vertex2D { x: 0.1f32, y: -0.1f32, color: white },
+			c: render.Vertex2D { x: 0.0f32, y: 0.1f32, color: white },
+			custom_material: mat_plain,
+		})
+		rw.push_quad(render.Quad2D { half_w: 0.2f32, half_h: 0.2f32, color: white, custom_material: mat_uni })
+		rw.push_quad(render.Quad2D { half_w: 0.2f32, half_h: 0.2f32, color: white })
+		let runs = render.render_2d_swapchain_cached(mut cache, rw, mut scratch)?
+		assert(runs == 4u32 && scratch.last_verts == 27u32)
+
+		// LayerCache2D: renders only when dirty, skips redraw on cached frames, composites with BlendMode.Premultiplied.
+		let layer = render.LayerCache2D.create(64u32, 64u32, 600u32, .NearestClamp)?
+		defer render.LayerCache2D.destroy(move layer, mut cache)
+		assert(layer.is_dirty() && layer.redraw_count == 0u64)
+
+		let static_rw = render.LayerCache2D.new_layer_world()
+		assert(static_rw.clear_color.a == 0.0f32)
+		static_rw.push_quad(render.Quad2D { half_w: 0.5f32, half_h: 0.5f32, color: red })
+
+		assert(layer.update_if_dirty(mut cache, static_rw, mut scratch)?)
+		assert(!layer.is_dirty() && layer.redraw_count == 1u64)
+		// Second frame without invalidate(): zero GPU redraws.
+		assert(!layer.update_if_dirty(mut cache, static_rw, mut scratch)?)
+		assert(layer.redraw_count == 1u64)
+		// Explicit invalidate() triggers redraw on next update.
+		layer.invalidate()
+		assert(layer.is_dirty())
+		assert(layer.update_if_dirty(mut cache, static_rw, mut scratch)?)
+		assert(!layer.is_dirty() && layer.redraw_count == 2u64)
+
+		let main_rw = render.RenderWorld.new()
+		layer.push_fullscreen(mut main_rw, -5.0f32)
+		assert(main_rw.quads_2d().len() == 1u64)
+		assert(main_rw.quads_2d()[0].texture_id == 600u32)
+		assert(main_rw.quads_2d()[0].blend_mode == .Premultiplied)
+		assert(main_rw.quads_2d()[0].z_order == -5.0f32)
+		assert(render.render_2d_swapchain_cached(mut cache, main_rw, mut scratch)? == 1u32)
+	}
+}
+
+test "C3 crisp_edges flag packing and B7e pixel_font and one-call load_default_font helpers" {
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let d = render.Draw2D.new_viewport(100.0f32, 100.0f32)
+	d.circle(25.0f32, 25.0f32, 10.0f32, white)
+	d.set_crisp_edges(true)
+	d.circle(50.0f32, 50.0f32, 10.0f32, white)
+	d.circle_gradient_radial(75.0f32, 50.0f32, 10.0f32, white, render.Color.rgb(0.0f32, 0.0f32, 1.0f32))
+	assert(!d.quads()[0].crisp_edges && d.quads()[1].crisp_edges && d.quads()[2].crisp_edges)
+
+	let (vbytes, vcount) = render.build_2d_vertex_bytes(d.quads())
+	assert(vcount == 18u32 && vbytes.len() == 18u64 * render.QUAD2D_VERT_STRIDE.to_u64())
+	// Packed shape_flags.w at float offset 11: 0 (smooth/none), 4 (crisp/none), 6 (crisp + GRAD_RADIAL=2).
+	assert(u2d_packed_f32(vbytes.view_of(), 0u64 * 17u64 + 11u64) == 0.0f32)
+	assert(u2d_packed_f32(vbytes.view_of(), 6u64 * 17u64 + 11u64) == 4.0f32)
+	assert(u2d_packed_f32(vbytes.view_of(), 12u64 * 17u64 + 11u64) == 6.0f32)
+
+	// B7e: render.pixel_font() + Batch2DCache.load_default_font / load_pixel_font + RenderWorld.load_default_font.
+	let pf = render.pixel_font()
+	assert(pf.tex_id == render.TEX_FONT && !pf.valid)
+
+	let rw_font = render.RenderWorld.new()
+	let rw_def = rw_font.load_default_font()
+	assert(rw_def.valid && rw_def.is_sdf && rw_def.tex_id == render.TEX_DEFAULT_FONT)
+	assert(rw_font.custom_textures.is_empty())
+	let rw_def2 = rw_font.load_default_font()
+	assert(rw_def2.tex_id == render.TEX_DEFAULT_FONT && rw_font.custom_textures.is_empty())
+	assert(render.resolve_texture_data(rw_font, rw_def.tex_id).width == 256u32)
+	render.push_text_px(mut rw_font, rw_def, 10.0f32, 10.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, "HUD", white, 320.0f32, 180.0f32)
+	assert(rw_font.quads_2d().len() == 3u64 && rw_font.quads_2d()[0].texture_id == render.TEX_DEFAULT_FONT && rw_font.quads_2d()[0].shape == render.SHAPE_SDF_TEXT)
+
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let def_font = cache.load_default_font()?
+		let pix_font = cache.load_pixel_font()
+		assert(def_font.valid && def_font.is_sdf && def_font.tex_id == render.TEX_DEFAULT_FONT)
+		assert(pix_font.tex_id == render.TEX_FONT)
+		// Calling load_default_font again reuses the cached GPU texture without duplicating slots.
+		let tex_count_before = cache.tex_ids.len()
+		let def_font2 = cache.load_default_font()?
+		assert(def_font2.tex_id == render.TEX_DEFAULT_FONT && cache.tex_ids.len() == tex_count_before)
+
+		let rw_hud = render.RenderWorld.new()
+		render.push_text_px(mut rw_hud, def_font, 10.0f32, 10.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, "Hi", white, 320.0f32, 180.0f32)
+		render.push_text_px(mut rw_hud, pix_font, 10.0f32, 40.0f32, 16.0f32, render.TEXT_ALIGN_LEFT, "PX", white, 320.0f32, 180.0f32)
+		let scratch = render.FrameScratch2D.new()
+		assert(render.render_2d_swapchain_cached(mut cache, rw_hud, mut scratch)? == 2u32)
+	}
+}
+
+priv layer SubmitFailGpu(sim_box: u64, fail_submit: bool): gpu_api.Gpu {
+	fn device_gen() -> u64 { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.device_gen() } }
+	fn capabilities() -> gpu_api.Capabilities { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.capabilities() } }
+	fn poll_error() -> Option<gpu_api.Error> { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.poll_error() } }
+	fn configure_swapchain(desc: gpu_api.SwapchainDesc) fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.configure_swapchain(desc)? } }
+	fn acquire_swapchain_texture() -> gpu_api.SwapchainTexture fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.acquire_swapchain_texture()? } }
+	fn present_swapchain_texture(move tex: gpu_api.SwapchainTexture) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.present_swapchain_texture(move tex) } }
+	fn create_buffer(desc: gpu_api.BufferDesc) -> gpu_api.Buffer fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_buffer(desc)? } }
+	fn destroy_buffer(move b: gpu_api.Buffer) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_buffer(move b) } }
+	fn write_buffer(mut b: gpu_api.Buffer, offset: u64, bytes: [u8]) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.write_buffer(mut b, offset, bytes) } }
+	fn create_texture(desc: gpu_api.TextureDesc) -> gpu_api.Texture fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_texture(desc)? } }
+	fn create_texture_array(desc: gpu_api.TextureArrayDesc) -> gpu_api.Texture fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_texture_array(desc)? } }
+	fn destroy_texture(move t: gpu_api.Texture) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_texture(move t) } }
+	fn write_texture_rgba8(mut t: gpu_api.Texture, width: u32, height: u32, rgba: [u8]) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.write_texture_rgba8(mut t, width, height, rgba) } }
+	fn write_texture_mip(mut t: gpu_api.Texture, mip_level: u32, array_layer: u32, width: u32, height: u32, bytes_per_row: u32, data: [u8]) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.write_texture_mip(mut t, mip_level, array_layer, width, height, bytes_per_row, data) } }
+	fn compile_shader(format: gpu_api.ShaderFormat, bytes: [u8]) -> gpu_api.Shader fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.compile_shader(format, bytes)? } }
+	fn destroy_shader(move s: gpu_api.Shader) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_shader(move s) } }
+	fn create_render_pipeline(shader: gpu_api.Shader, vs_entry: str, fs_entry: str, desc: gpu_api.RenderPipelineDesc) -> gpu_api.Pipeline fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_render_pipeline(shader, vs_entry, fs_entry, desc)? } }
+	fn destroy_render_pipeline(move p: gpu_api.Pipeline) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_render_pipeline(move p) } }
+	fn create_compute_pipeline(shader: gpu_api.Shader, entry: str, bind_group_layouts: Vec<gpu_api.BindGroupLayoutRef>) -> gpu_api.ComputePipeline fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_compute_pipeline(shader, entry, bind_group_layouts)? } }
+	fn destroy_compute_pipeline(move p: gpu_api.ComputePipeline) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_compute_pipeline(move p) } }
+	fn create_bind_group_layout(desc: gpu_api.BindGroupLayoutDesc) -> gpu_api.BindGroupLayout fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_bind_group_layout(desc)? } }
+	fn destroy_bind_group_layout(move layout: gpu_api.BindGroupLayout) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_bind_group_layout(move layout) } }
+	fn begin_bind_group(layout: gpu_api.BindGroupLayoutRef) -> gpu_api.BindGroupBuilder fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.begin_bind_group(layout)? } }
+	fn bind_buffer(mut bg: gpu_api.BindGroupBuilder, binding: u32, b: gpu_api.Buffer, offset: u64, size: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.bind_buffer(mut bg, binding, b, offset, size) } }
+	fn bind_texture(mut bg: gpu_api.BindGroupBuilder, binding: u32, t: gpu_api.Texture) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.bind_texture(mut bg, binding, t) } }
+	fn bind_texture_ref(mut bg: gpu_api.BindGroupBuilder, binding: u32, t: gpu_api.TargetRef) fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.bind_texture_ref(mut bg, binding, t)? } }
+	fn bind_sampler(mut bg: gpu_api.BindGroupBuilder, binding: u32, linear_filter: bool) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.bind_sampler(mut bg, binding, linear_filter) } }
+	fn bind_sampler_mode(mut bg: gpu_api.BindGroupBuilder, binding: u32, mode: gpu_api.SamplerMode) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.bind_sampler_mode(mut bg, binding, mode) } }
+	fn build_bind_group(move bg: gpu_api.BindGroupBuilder) -> gpu_api.BindGroup fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.build_bind_group(move bg)? } }
+	fn discard_bind_group(move bg: gpu_api.BindGroupBuilder) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_bind_group(move bg) } }
+	fn destroy_bind_group(move g: gpu_api.BindGroup) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_bind_group(move g) } }
+	fn begin_encoder() -> gpu_api.Encoder { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.begin_encoder() } }
+	fn copy_buffer(mut e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, dst: gpu_api.Buffer, dst_off: u64, len: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.copy_buffer(mut e, src, src_off, dst, dst_off, len) } }
+	fn copy_buf_to_tex(mut e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, layout: gpu_api.RowLayout, dst: gpu_api.Texture) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.copy_buf_to_tex(mut e, src, src_off, layout, dst) } }
+	fn copy_tex_to_buf(mut e: gpu_api.Encoder, src: gpu_api.Texture, dst: gpu_api.Buffer, layout: gpu_api.RowLayout) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.copy_tex_to_buf(mut e, src, dst, layout) } }
+	fn copy_tex_to_tex(mut e: gpu_api.Encoder, src: gpu_api.TargetRef, dst: gpu_api.TargetRef, width: u32, height: u32) fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.copy_tex_to_tex(mut e, src, dst, width, height)? } }
+	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.begin_render(move e, desc) } }
+	fn set_render_pipeline(mut p: gpu_api.RenderPass, pipe: gpu_api.Pipeline) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_render_pipeline(mut p, pipe) } }
+	fn set_render_bind_group(mut p: gpu_api.RenderPass, index: u32, group: gpu_api.BindGroup) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_render_bind_group(mut p, index, group) } }
+	fn set_vertex_buffer(mut p: gpu_api.RenderPass, slot: u32, b: gpu_api.Buffer, offset: u64, size: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_vertex_buffer(mut p, slot, b, offset, size) } }
+	fn set_index_buffer(mut p: gpu_api.RenderPass, b: gpu_api.Buffer, format: gpu_api.IndexFormat, offset: u64, size: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_index_buffer(mut p, b, format, offset, size) } }
+	fn set_viewport(mut p: gpu_api.RenderPass, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_viewport(mut p, x, y, w, h, min_depth, max_depth) } }
+	fn set_scissor(mut p: gpu_api.RenderPass, rect: gpu_api.DeviceBox) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_scissor(mut p, rect) } }
+	fn draw(mut p: gpu_api.RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.draw(mut p, vertices, instances, first_vertex, first_instance) } }
+	fn draw_indexed(mut p: gpu_api.RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.draw_indexed(mut p, indices, instances, first_index, base_vertex, first_instance) } }
+	fn draw_indirect(mut p: gpu_api.RenderPass, indirect_buf: gpu_api.Buffer, indirect_offset: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.draw_indirect(mut p, indirect_buf, indirect_offset) } }
+	fn draw_indexed_indirect(mut p: gpu_api.RenderPass, indirect_buf: gpu_api.Buffer, indirect_offset: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.draw_indexed_indirect(mut p, indirect_buf, indirect_offset) } }
+	fn end_render(move p: gpu_api.RenderPass) -> gpu_api.Encoder { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.end_render(move p) } }
+	fn begin_compute(move e: gpu_api.Encoder) -> gpu_api.ComputePass { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.begin_compute(move e) } }
+	fn set_compute_pipeline(mut p: gpu_api.ComputePass, pipe: gpu_api.ComputePipeline) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_compute_pipeline(mut p, pipe) } }
+	fn set_compute_bind_group(mut p: gpu_api.ComputePass, index: u32, group: gpu_api.BindGroup) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_compute_bind_group(mut p, index, group) } }
+	fn dispatch(mut p: gpu_api.ComputePass, x: u32, y: u32, z: u32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.dispatch(mut p, x, y, z) } }
+	fn end_compute(move p: gpu_api.ComputePass) -> gpu_api.Encoder { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.end_compute(move p) } }
+	fn finish(move e: gpu_api.Encoder) -> gpu_api.CommandBuffer { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.finish(move e) } }
+	fn discard_encoder(move e: gpu_api.Encoder) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_encoder(move e) } }
+	fn discard_commands(move cmd: gpu_api.CommandBuffer) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_commands(move cmd) } }
+	fn submit(move cmd: gpu_api.CommandBuffer) -> gpu_api.Fence fails { gpu_api.Error } {
+		if fail_submit {
+			provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_commands(move cmd) }
+			fail gpu_api.Error.DeviceError("injected submit failure")
+		}
+		provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.submit(move cmd)? }
+	}
+	fn poll_fence(fence: gpu_api.Fence) -> gpu_api.FenceState { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.poll_fence(fence) } }
+	fn release_fence(move fence: gpu_api.Fence) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.release_fence(move fence) } }
+	fn request_readback(b: gpu_api.Buffer, offset: u64, len: u64) -> gpu_api.ReadbackTicket fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.request_readback(b, offset, len)? } }
+	fn poll_readback(move ticket: gpu_api.ReadbackTicket, mut dst: [u8]) -> gpu_api.ReadbackPoll { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.poll_readback(move ticket, mut dst) } }
+	fn discard_readback(move ticket: gpu_api.ReadbackTicket) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_readback(move ticket) } }
+	fn create_timestamp_query_set(count: u32) -> gpu_api.TimestampQuerySet fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_timestamp_query_set(count)? } }
+	fn destroy_timestamp_query_set(move q: gpu_api.TimestampQuerySet) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_timestamp_query_set(move q) } }
+	fn write_timestamp(mut e: gpu_api.Encoder, q: gpu_api.TimestampQuerySet, query_index: u32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.write_timestamp(mut e, q, query_index) } }
+	fn resolve_timestamps(mut e: gpu_api.Encoder, q: gpu_api.TimestampQuerySet, first_query: u32, query_count: u32, dst: gpu_api.Buffer, dst_offset: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.resolve_timestamps(mut e, q, first_query, query_count, dst, dst_offset) } }
+}
+
+test "R3-1 & R3-2: LayerCache2D destroy unbinds safely, resize preserves on error, and encode_if_dirty commits only on submit" {
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	let red = render.Color.rgba(1.0f32, 0.2f32, 0.1f32, 0.5f32)
+	let lrw = render.LayerCache2D.new_layer_world()
+	lrw.push_quad(render.Quad2D { half_w: 0.5f32, half_h: 0.5f32, color: red })
+
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+
+		// 1. Layer A binds slot 610, Layer B replaces slot 610; destroying Layer A must NOT evict Layer B.
+		{
+			let layer_b = render.LayerCache2D.create(64u32, 64u32, 610u32, .LinearClamp)?
+			defer render.LayerCache2D.destroy(move layer_b, mut cache)
+			let target_b = layer_b.texture.target()
+			{
+				let layer_a = render.LayerCache2D.create(32u32, 32u32, 610u32, .NearestClamp)?
+				defer render.LayerCache2D.destroy(move layer_a, mut cache)
+				assert(layer_a.update_if_dirty(mut cache, lrw, mut scratch)?)
+				assert(find_u32_slot(cache.tex_ids, 610u32).is_some())
+				assert(layer_b.update_if_dirty(mut cache, lrw, mut scratch)?)
+			}
+			let slot_after_a_ok = match find_u32_slot(cache.tex_ids, 610u32) {
+				.Some(slot_after_a) => cache.tex_bound_targets[slot_after_a] == .Some(target_b),
+				.None => false,
+			}
+			assert(slot_after_a_ok)
+
+			// 2. Resize rejects 0 dimensions without mutating layer_b or unbinding slot 610.
+			let bad_resize = try {
+				layer_b.resize(mut cache, 0u32, 64u32)?
+				false
+			} catch {
+				gpu_api.Error.DeviceError(_) => true,
+				_ => ?,
+			}
+			assert(bad_resize)
+			assert(layer_b.width == 64u32 && layer_b.height == 64u32 && !layer_b.is_dirty())
+			assert(find_u32_slot(cache.tex_ids, 610u32).is_some())
+
+			// 3. Valid resize unbinds old slot 610, replaces texture, updates size, and marks dirty.
+			layer_b.resize(mut cache, 128u32, 96u32)?
+			assert(layer_b.width == 128u32 && layer_b.height == 96u32 && layer_b.is_dirty())
+			assert(find_u32_slot(cache.tex_ids, 610u32).is_none())
+			assert(layer_b.texture.target() != target_b)
+
+			// 4. encode_if_dirty leaves dirty=true and redraw_count unchanged if encoder is discarded.
+			let before_count = layer_b.redraw_count
+			let enc0 = gpu_api.Gpu.begin_encoder()
+			let (enc1, tok1) = layer_b.encode_if_dirty(mut cache, lrw, mut scratch, move enc0)?
+			assert(tok1.encoded && layer_b.is_dirty() && layer_b.redraw_count == before_count)
+			gpu_api.Gpu.discard_encoder(move enc1)
+			assert(layer_b.is_dirty() && layer_b.redraw_count == before_count)
+
+			// Submitting and calling commit_encoded marks clean and increments redraw_count.
+			let enc2 = gpu_api.Gpu.begin_encoder()
+			let (enc3, tok2) = layer_b.encode_if_dirty(mut cache, lrw, mut scratch, move enc2)?
+			assert(tok2.encoded && layer_b.is_dirty())
+			let cmd = gpu_api.Gpu.finish(move enc3)
+			let fence = gpu_api.Gpu.submit(move cmd)?
+			gpu_api.Gpu.release_fence(move fence)
+			cache.release_frame_resources()
+			layer_b.commit_encoded(tok2)
+			assert(!layer_b.is_dirty() && layer_b.redraw_count == before_count + 1u64)
+		}
+		// Destroying Layer B unbinds slot 610 cleanly (no stale BindGroup left in cache).
+		assert(find_u32_slot(cache.tex_ids, 610u32).is_none())
+
+		// Unconditional unbind_texture_slot removes an active slot and returns false when absent.
+		let rgba: Vec<u8> = [255u8, 255u8, 255u8, 255u8]
+		cache.register_texture(611u32, 1u32, 1u32, rgba.view_of())?
+		assert(cache.unbind_texture_slot(611u32))
+		assert(!cache.unbind_texture_slot(611u32))
+		assert(find_u32_slot(cache.tex_ids, 611u32).is_none())
+	}
+
+	// 5. Failed Gpu.submit in update_if_dirty leaves layer.dirty == true and redraw_count == 0.
+	provide { SubmitFailGpu(sim_box, true) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+		let layer = render.LayerCache2D.create(32u32, 32u32, 612u32, .LinearClamp)?
+		defer render.LayerCache2D.destroy(move layer, mut cache)
+		let failed = try {
+			let _ = layer.update_if_dirty(mut cache, lrw, mut scratch)?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			_ => ?,
+		}
+		assert(failed && layer.is_dirty() && layer.redraw_count == 0u64)
+	}
+}
+
+test "R3-4: Draw2D.new_camera matches Camera2D.world_to_ndc precision at large world coordinates" {
+	let cam = render.Camera2D.new(1_000_000.0f32, 500_000.0f32, 64.0f32, 0.0f32, 1920.0f32, 1080.0f32)
+	let d = render.Draw2D.new_camera(cam)
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+
+	let wx = 1_000_001.0f32
+	let wy = 500_002.0f32
+	let (ex, ey) = cam.world_to_ndc(wx, wy)
+	let (ex1, ey1) = cam.world_to_ndc(wx + 2.0f32, wy + 1.0f32)
+	let (ex2, ey2) = cam.world_to_ndc(wx, wy + 3.0f32)
+
+	d.triangle(
+		spatial.Vec2.new(wx, wy),
+		spatial.Vec2.new(wx + 2.0f32, wy + 1.0f32),
+		spatial.Vec2.new(wx, wy + 3.0f32),
+		white,
+	)
+	d.rect(wx, wy, 2.0f32, 3.0f32, white)
+	assert(d.triangles().len() == 1u64 && d.quads().len() == 1u64)
+
+	let tri = d.triangles()[0]
+	assert(u2d_approx(tri.a.x, ex, 1e-6f32) && u2d_approx(tri.a.y, ey, 1e-6f32))
+	assert(u2d_approx(tri.b.x, ex1, 1e-6f32) && u2d_approx(tri.b.y, ey1, 1e-6f32))
+	assert(u2d_approx(tri.c.x, ex2, 1e-6f32) && u2d_approx(tri.c.y, ey2, 1e-6f32))
+
+	// Check quad left edge (wx) and right edge (wx + 2) match world_to_ndc without float32 cancellation.
+	let q = d.quads()[0]
+	let q_left = if q.custom_corners { q.px3 } else { q.cx - q.half_w }
+	let q_right = if q.custom_corners { q.px1 } else { q.cx + q.half_w }
+	assert(u2d_approx(q_left, ex, 1e-6f32) && u2d_approx(q_right, ex1, 1e-6f32))
+}
+
+priv fn assert_invalid_2d_hook_rejected(
+	mut cache: render.Batch2DCache,
+	hook: str,
+) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let rejected = try {
+		let _ = cache.create_shader_2d(render.Shader2DDesc { wgsl_hook: hook.clone() })?
+		false
+	} catch {
+		gpu_api.Error.DeviceError(_) => true,
+		_ => ?,
+	}
+	assert(rejected)
+}
+
+test "R3-6 & R3-7: custom 2D shader WGSL validation and @group(1) bind group layout compatibility" {
+	let hook_uni = r#"
+// @group(0) in comment is ignored
+struct U { v: vec4<f32> }
+@group(1) @binding(0) var<uniform> u: U;
+fn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> {
+	return vec4<f32>(base.rgb * u.v.rgb, base.a);
+}
+"#
+	let hook_two = r#"
+@group(1) @binding(0) var t1: texture_2d<f32>;
+@group(1) @binding(1) var s1: sampler;
+fn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> {
+	return base * textureSample(t1, s1, in.uv);
+}
+"#
+
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+
+		// R3-7: Every invalid WGSL hook fails with DeviceError before compiling or allocating a shader ID.
+		assert_invalid_2d_hook_rejected(mut cache, "")?
+		assert_invalid_2d_hook_rejected(mut cache, "   // fn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> { return base; }\n")?
+		assert_invalid_2d_hook_rejected(mut cache, "fn helper(x: f32) -> f32 { return x; }")?
+		assert_invalid_2d_hook_rejected(mut cache, "fn shade_2d_extra(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> { return base; }")?
+		assert_invalid_2d_hook_rejected(mut cache, "@group(0) @binding(0) var<uniform> bad0: vec4<f32>;\nfn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> { return base; }")?
+		assert_invalid_2d_hook_rejected(mut cache, "@group(2) @binding(0) var<uniform> bad2: vec4<f32>;\nfn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> { return base; }")?
+		assert_invalid_2d_hook_rejected(mut cache, "@group() @binding(0) var<uniform> badx: vec4<f32>;\nfn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> { return base; }")?
+		// Unterminated /* block comment after fn shade_2d( or nested must be rejected.
+		assert_invalid_2d_hook_rejected(mut cache, "fn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> { return base; } /* unterminated")?
+		assert_invalid_2d_hook_rejected(mut cache, "/* outer /* inner */ fn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> { return base; }")?
+		// WGSL line breaks (CR, VT, FF, NEL U+0085, LS U+2028, PS U+2029) terminate // comments so trailing @group(2) is caught.
+		let breaks: Vec<Vec<u8>> = [
+			[0x0Du8],
+			[0x0Bu8],
+			[0x0Cu8],
+			[0xC2u8, 0x85u8],
+			[0xE2u8, 0x80u8, 0xA8u8],
+			[0xE2u8, 0x80u8, 0xA9u8],
+		]
+		for bi in 0u64..breaks.len() {
+			let buf = std.bytes.Bytes.new()
+			buf.push_str("// ignored")
+			buf.push_bytes(breaks[bi].view_of())
+			buf.push_str("@group(2) @binding(0) var t: texture_2d<f32>;\nfn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> { return base; }")
+			let bad_hook = try { buf.to_str()? } catch { std.Malformed { .. } => { assert(false); "" } }
+			assert_invalid_2d_hook_rejected(mut cache, bad_hook)?
+		}
+		assert(cache.custom_shaders.len_linear() == 0u64)
+
+		// R3-6: Layout compatibility validation on material creation and bind group replacement.
+		let sh_uni = cache.create_shader_2d(render.Shader2DDesc {
+			wgsl_hook: hook_uni,
+			custom_bindings: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+		})?
+		let sh_tex = cache.create_shader_2d(render.Shader2DDesc {
+			wgsl_hook: hook_two.clone(),
+			custom_bindings: [
+				gpu_api.bgl_tex2d(0u32, gpu_api.ShaderVisibility.fragment()),
+				gpu_api.bgl_sampler(1u32, gpu_api.ShaderVisibility.fragment()),
+			],
+		})?
+		// Equivalent canonical layout declared in reverse entry order must be treated as compatible.
+		let sh_tex_rev = cache.create_shader_2d(render.Shader2DDesc {
+			wgsl_hook: hook_two,
+			custom_bindings: [
+				gpu_api.bgl_sampler(1u32, gpu_api.ShaderVisibility.fragment()),
+				gpu_api.bgl_tex2d(0u32, gpu_api.ShaderVisibility.fragment()),
+			],
+		})?
+
+		let ubuf1 = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move ubuf1)
+		let ubuf2 = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move ubuf2)
+		let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: 2u32, height: 2u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED })?
+		defer gpu_api.Gpu.destroy_texture(move tex)
+
+		let mat_uni = cache.create_material_2d_uniform(sh_uni, ubuf1, 0u64, 16u64)?
+
+		// Reject create_material_2d_uniform on a texture+sampler shader.
+		let bad_uni_helper = try {
+			let _ = cache.create_material_2d_uniform(sh_tex, ubuf1, 0u64, 16u64)?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			_ => ?,
+		}
+		assert(bad_uni_helper)
+
+		// Reject creating a material for sh_tex with a bind group built for sh_uni.
+		let bg_for_uni = {
+			let b = cache.begin_material_2d_bind_group(sh_uni)?
+			b.bind_buffer(0u32, ubuf1, 0u64, 16u64)
+			b.build()?
+		}
+		let mats_before = cache.custom_materials.len_linear()
+		let bad_create = try {
+			let _ = cache.create_material_2d_with_bind_group(sh_tex, move bg_for_uni)?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			_ => ?,
+		}
+		assert(bad_create && cache.custom_materials.len_linear() == mats_before)
+
+		// Reject updating mat_uni with a bind group built for sh_tex, preserving mat_uni's working bind group!
+		let bg_for_tex = {
+			let b = cache.begin_material_2d_bind_group(sh_tex)?
+			b.bind_texture(0u32, tex)
+			b.bind_sampler_mode(1u32, .LinearClamp)
+			b.build()?
+		}
+		let bad_update = try {
+			cache.update_material_2d_bind_group(mat_uni, move bg_for_tex)?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			_ => ?,
+		}
+		assert(bad_update)
+
+		// mat_uni must still render cleanly with its preserved bind group!
+		let rw = render.RenderWorld.new()
+		rw.push_quad(render.Quad2D { half_w: 0.3f32, half_h: 0.3f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), custom_material: mat_uni })
+		assert(render.render_2d_swapchain_cached(mut cache, rw, mut scratch)? == 1u32)
+		assert(gpu_api.Gpu.poll_error().is_none())
+
+		// Compatible update succeeds via CustomBindGroup2D.begin_for_shader, and canonical-order match across sh_tex/sh_tex_rev succeeds.
+		let bg_uni2 = {
+			let b = render.CustomBindGroup2D.begin_for_shader(cache, sh_uni)?
+			b.bind_buffer(0u32, ubuf2, 0u64, 16u64)
+			b.build()?
+		}
+		cache.update_material_2d_bind_group(mat_uni, move bg_uni2)?
+		let bg_tex_for_rev = {
+			let b = render.CustomBindGroup2D.begin_for_shader(cache, sh_tex)?
+			b.bind_texture(0u32, tex)
+			b.bind_sampler_mode(1u32, .LinearClamp)
+			b.build()?
+		}
+		let mat_tex_rev = cache.create_material_2d_with_bind_group(sh_tex_rev, move bg_tex_for_rev)?
+		assert(mat_tex_rev > 0u32)
+	}
+}
+
+test "R3-9: render_tui_from_2d renders triangle-only Draw2D submissions and honors z_order and scissor" {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	let d = render.Draw2D.new_ndc()
+	d.triangle(
+		spatial.Vec2.new(-1.0f32, -1.0f32),
+		spatial.Vec2.new(1.0f32, -1.0f32),
+		spatial.Vec2.new(0.0f32, 1.0f32),
+		render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+	)
+	d.flush_into(mut rw)
+	assert(rw.quads_2d().is_empty() && rw.triangles_2d().len() == 1u64)
+	let tui = render.render_tui_from_2d(rw, 16u32, 8u32, false)
+	assert(tui.contains("@"))
+
+	// Scissored 1x1 triangle fills at most 1 bright cell.
+	let rw_sc = render.RenderWorld.new()
+	rw_sc.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	rw_sc.push_triangle(render.Triangle2D {
+		a: render.Vertex2D { x: -1.0f32, y: -1.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+		b: render.Vertex2D { x: 1.0f32, y: -1.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+		c: render.Vertex2D { x: 1.0f32, y: 1.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+		scissor_x: 2u32, scissor_y: 2u32, scissor_w: 1u32, scissor_h: 1u32,
+	})
+	let tui_sc = render.render_tui_from_2d(rw_sc, 5u32, 3u32, false)
+	let bright: u32 = 0u32
+	for ch in tui_sc.chars() {
+		if ch == 64u32 { bright += 1u32 }
+	}
+	assert(bright == 1u32)
+
+	// Z-order interleaving: black triangle at z=5 covers white quad at z=0.
+	let rw_z = render.RenderWorld.new()
+	rw_z.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	rw_z.push_triangle(render.Triangle2D {
+		a: render.Vertex2D { x: -1.0f32, y: -1.0f32, color: render.Color.rgb(0.0f32, 0.0f32, 0.0f32) },
+		b: render.Vertex2D { x: 3.0f32, y: -1.0f32, color: render.Color.rgb(0.0f32, 0.0f32, 0.0f32) },
+		c: render.Vertex2D { x: -1.0f32, y: 3.0f32, color: render.Color.rgb(0.0f32, 0.0f32, 0.0f32) },
+		z_order: 5.0f32,
+	})
+	rw_z.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+		z_order: 0.0f32,
+	})
+	let tui_z = render.render_tui_from_2d(rw_z, 8u32, 4u32, false)
+	assert(!tui_z.contains("@"))
+}
+
+test "R3-R2: Batch2DCache defers replaced bind groups and textures across multi-pass Wasm encoders until release_frame_resources" {
+	let hook_uni = r#"
+struct Tint { v: vec4<f32> }
+@group(1) @binding(0) var<uniform> u_t: Tint;
+fn shade_2d(in: Quad2DIn, base: vec4<f32>) -> vec4<f32> {
+	return vec4<f32>(base.rgb * u_t.v.rgb, base.a);
+}
+"#
+	let px_a: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+	let px_b: Vec<u8> = [0u8, 255u8, 0u8, 255u8]
+
+	let wasm_box = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wasm_box)
+	gpu_api.wasm_state_begin_frame(wasm_box)
+	provide { gpu_api.Gpu.Wasm(wasm_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 32u32, height: 32u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		let sh_id = cache.create_shader_2d(render.Shader2DDesc {
+			wgsl_hook: hook_uni,
+			custom_bindings: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+		})?
+		let ubuf1 = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move ubuf1)
+		let ubuf2 = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move ubuf2)
+		let mat_id = cache.create_material_2d_uniform(sh_id, ubuf1, 0u64, 16u64)?
+		cache.register_texture_with_sampler(520u32, 1u32, 1u32, px_a.view_of(), .NearestClamp)?
+
+		let rw1 = render.RenderWorld.new()
+		rw1.push_quad(render.Quad2D {
+			half_w: 0.4f32, half_h: 0.4f32,
+			color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+			shape: render.SHAPE_TEXTURED, texture_id: 520u32, custom_material: mat_id,
+		})
+
+		let enc0 = gpu_api.Gpu.begin_encoder()
+		let enc1 = render.encode_2d_overlay_offscreen(mut cache, rt.target(), rw1, mut scratch, 32u32, 32u32, .Clear, move enc0)?
+		// Mid-frame replacements before submit: old bind groups and texture must be retired into frame_bgs/frame_textures, not destroyed yet.
+		try {
+			cache.register_texture_with_sampler(520u32, 1u32, 1u32, px_b.view_of(), .LinearClamp)?
+			let bg2 = {
+				let b = render.CustomBindGroup2D.begin_for_shader(cache, sh_id)?
+				b.bind_buffer(0u32, ubuf2, 0u64, 16u64)
+				b.build()?
+			}
+			cache.update_material_2d_bind_group(mat_id, move bg2)?
+		} catch {
+			e => {
+				gpu_api.Gpu.discard_encoder(move enc1)
+				fail e
+			}
+		}
+		assert(cache.frame_bgs.len_linear() == 2u64)
+		assert(cache.frame_textures.len_linear() == 1u64)
+
+		let enc2 = render.encode_2d_overlay_offscreen(mut cache, rt.target(), rw1, mut scratch, 32u32, 32u32, .Load, move enc1)?
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+
+		// Before release_frame_resources, zero DESTROY_BIND_GROUP or DESTROY_TEXTURE ops were emitted into cmd_buf.
+		let (pre_bg_d, pre_tex_d) = std.hot.with_box<gpu_api.WasmGpuState, (u32, u32)>(wasm_box) { st =>
+			let bytes = st.cmd_buf.view_of()
+			let off: u64 = 0u64
+			let bg_d: u32 = 0u32
+			let tex_d: u32 = 0u32
+			while off + 8u64 <= bytes.len() {
+				let op = std.bytes.load_u32_le(bytes, off)
+				let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+				if op == gpu_api.WASM_OP_DESTROY_BIND_GROUP { bg_d += 1u32 }
+				if op == gpu_api.WASM_OP_DESTROY_TEXTURE { tex_d += 1u32 }
+				off += 8u64 + plen
+			}
+			(bg_d, tex_d)
+		}
+		assert(pre_bg_d == 0u32 && pre_tex_d == 0u32)
+
+		cache.release_frame_resources()
+		assert(cache.frame_bgs.len_linear() == 0u64 && cache.frame_textures.len_linear() == 0u64)
+		let (post_bg_d, post_tex_d) = std.hot.with_box<gpu_api.WasmGpuState, (u32, u32)>(wasm_box) { st =>
+			let bytes = st.cmd_buf.view_of()
+			let off: u64 = 0u64
+			let bg_d: u32 = 0u32
+			let tex_d: u32 = 0u32
+			while off + 8u64 <= bytes.len() {
+				let op = std.bytes.load_u32_le(bytes, off)
+				let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+				if op == gpu_api.WASM_OP_DESTROY_BIND_GROUP { bg_d += 1u32 }
+				if op == gpu_api.WASM_OP_DESTROY_TEXTURE { tex_d += 1u32 }
+				off += 8u64 + plen
+			}
+			(bg_d, tex_d)
+		}
+		assert(post_bg_d == 2u32 && post_tex_d == 1u32)
+	}
+}
+
+test "R3-R2: LayerCache2D rejects built-in and non-reserved texture slots" {
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let bad_slots: Vec<u32> = [
+			render.TEX_WHITE,
+			render.TEX_FONT,
+			render.TEX_DEFAULT_FONT,
+			99u32,
+			100u32,
+			render.RESERVED_SLOT_MIN - 1u32,
+			render.RESERVED_SLOT_MAX + 1u32,
+		]
+		for i in 0u64..bad_slots.len() {
+			let rejected = try {
+				let l = render.LayerCache2D.create(16u32, 16u32, bad_slots[i], .LinearClamp)?
+				render.LayerCache2D.destroy(move l, mut cache)
+				false
+			} catch {
+				gpu_api.Error.DeviceError(_) => true,
+				_ => ?,
+			}
+			assert(rejected)
+		}
+		let lo = render.LayerCache2D.create(16u32, 16u32, render.RESERVED_SLOT_MIN, .LinearClamp)?
+		render.LayerCache2D.destroy(move lo, mut cache)
+		let hi = render.LayerCache2D.create(16u32, 16u32, render.RESERVED_SLOT_MAX, .LinearClamp)?
+		render.LayerCache2D.destroy(move hi, mut cache)
+	}
+}
+
+test "R3-R2: Draw2D zero-width/height clip stays empty under camera and transform rotation" {
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let rot_cam = render.Camera2D.new(0.0f32, 0.0f32, 1.0f32, std.f32.PI * 0.25f32, 200.0f32, 200.0f32)
+	let dc = render.Draw2D.new_camera(rot_cam)
+	dc.push_clip(0.0f32, 0.0f32, 0.0f32, 20.0f32)
+	assert(dc.clip_stack.len() == 1u64 && dc.clip_stack[0].x1 <= dc.clip_stack[0].x0)
+	dc.rect(-50.0f32, -50.0f32, 100.0f32, 100.0f32, white)
+	dc.triangle(spatial.Vec2.new(-10.0f32, -10.0f32), spatial.Vec2.new(10.0f32, -10.0f32), spatial.Vec2.new(0.0f32, 10.0f32), white)
+	assert(dc.quads().is_empty() && dc.triangles().is_empty())
+	dc.pop_clip()
+
+	let dv = render.Draw2D.new_viewport(200.0f32, 200.0f32)
+	dv.translate(100.0f32, 100.0f32)
+	dv.rotate(std.f32.PI * 0.25f32)
+	dv.push_clip(0.0f32, 0.0f32, 20.0f32, 0.0f32)
+	assert(dv.clip_stack.len() == 1u64 && dv.clip_stack[0].y1 <= dv.clip_stack[0].y0)
+	dv.rect(-20.0f32, -20.0f32, 40.0f32, 40.0f32, white)
+	assert(dv.quads().is_empty())
+}
+
+test "R3-R2: TUI triangle rasterizer applies top-left fill rule without double-blending shared edges" {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	let half_white = render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+	// Two translucent triangles sharing diagonal (-1,-1) <-> (1,1) across a 10x10 grid.
+	// Single blend of alpha 0.5 white over black yields luma 128 ('='); double blend yields luma 192 ('#').
+	rw.push_triangle(render.Triangle2D.solid(-1.0f32, -1.0f32, 1.0f32, -1.0f32, 1.0f32, 1.0f32, half_white))
+	rw.push_triangle(render.Triangle2D.solid(-1.0f32, -1.0f32, 1.0f32, 1.0f32, -1.0f32, 1.0f32, half_white))
+	let tui = render.render_tui_from_2d(rw, 10u32, 10u32, false)
+	let eq_count: u32 = 0u32
+	for ch in tui.chars() {
+		if ch == 61u32 { eq_count += 1u32 }
+		// No double-blended bright glyphs and no unshaded interior spaces.
+		assert(ch != 35u32 && ch != 37u32 && ch != 64u32 && ch != 32u32)
+	}
+	assert(eq_count == 100u32)
+}
+
+test "R3-R2: TUI 3D preview skips ShadowCasting.Only draws and billboards" {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	rw.camera_3d = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(0.0f32, 0.0f32, 5.0f32),
+		target: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.9f32, z_near: 0.1f32, z_far: 100.0f32,
+	}
+	rw.pbr_draws.push(render.PbrMeshDraw {
+		mesh_id: render.MESH_CUBE,
+		material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+		model: spatial.Mat4.identity(),
+		shadow_casting: .Only,
+	})
+	rw.billboards_3d.push(render.Billboard3D {
+		world_pos: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		width: 2.0f32, height: 2.0f32,
+		shadow_casting: .Only,
+	})
+	let tui_hidden = render.render_tui_from_2d(rw, 16u32, 8u32, false)
+	assert(!tui_hidden.contains("@") && !tui_hidden.contains("#") && !tui_hidden.contains("*"))
+
+	rw.pbr_draws[0].shadow_casting = .On
+	let tui_visible = render.render_tui_from_2d(rw, 16u32, 8u32, false)
+	assert(tui_visible.contains("@"))
+}
+
+priv fn wasm_count_destroy_ops(wasm_box: u64) -> (u32, u32) {
+	std.hot.with_box<gpu_api.WasmGpuState, (u32, u32)>(wasm_box) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let off: u64 = 0u64
+		let bg_d: u32 = 0u32
+		let tex_d: u32 = 0u32
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if op == gpu_api.WASM_OP_DESTROY_BIND_GROUP { bg_d += 1u32 }
+			if op == gpu_api.WASM_OP_DESTROY_TEXTURE { tex_d += 1u32 }
+			off += 8u64 + plen
+		}
+		(bg_d, tex_d)
+	}
+}
+
+test "R3-R3: empty encode_if_dirty sets frame_has_passes and defers texture/bind-group destruction until release_frame_resources" {
+	let wasm_box = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wasm_box)
+	gpu_api.wasm_state_begin_frame(wasm_box)
+	provide { gpu_api.Gpu.Wasm(wasm_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+		let layer = render.LayerCache2D.create(32u32, 32u32, 620u32, .LinearClamp)?
+		defer render.LayerCache2D.destroy(move layer, mut cache)
+
+		// Empty layer clear pass opens a render pass with vcount == 0, leaving vbuf_cursor == 0.
+		let empty_rw = render.LayerCache2D.new_layer_world()
+		let enc0 = gpu_api.Gpu.begin_encoder()
+		let (enc1, tok_empty) = layer.encode_if_dirty(mut cache, empty_rw, mut scratch, move enc0)?
+		assert(tok_empty.encoded && scratch.last_verts == 0u32)
+		assert(cache.vbuf_cursor == 0u64 && cache.frame_has_passes)
+
+		// Resizing layer before submit must defer old texture and bind group instead of destroying them early.
+		try {
+			layer.resize(mut cache, 64u32, 64u32)?
+		} catch {
+			e => {
+				gpu_api.Gpu.discard_encoder(move enc1)
+				fail e
+			}
+		}
+		assert(cache.frame_textures.len_linear() == 1u64)
+		assert(cache.frame_bgs.len_linear() == 1u64)
+
+		let cmd = gpu_api.Gpu.finish(move enc1)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+		let (pre_bg_d, pre_tex_d) = wasm_count_destroy_ops(wasm_box)
+		assert(pre_bg_d == 0u32 && pre_tex_d == 0u32)
+
+		cache.release_frame_resources()
+		assert(!cache.frame_has_passes && cache.vbuf_cursor == 0u64)
+		assert(cache.frame_textures.len_linear() == 0u64 && cache.frame_bgs.len_linear() == 0u64)
+		let (post_bg_d, post_tex_d) = wasm_count_destroy_ops(wasm_box)
+		assert(post_bg_d == 1u32 && post_tex_d == 1u32)
+	}
+}
+
+test "R3-R3: immediate-submit helpers fail with BadState without clobbering pending encoder work on Batch2DCache" {
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 32u32, height: 32u32, format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+		let layer = render.LayerCache2D.create(32u32, 32u32, 621u32, .LinearClamp)?
+		defer render.LayerCache2D.destroy(move layer, mut cache)
+
+		let rw_draw = render.RenderWorld.new()
+		rw_draw.push_quad(render.Quad2D { half_w: 0.4f32, half_h: 0.4f32, color: render.Color.rgb(1.0f32, 0.2f32, 0.2f32) })
+
+		// Case 1: non-empty pending pass on encoder (vbuf_cursor > 0 && frame_has_passes).
+		let cmd1 = {
+			let enc0 = gpu_api.Gpu.begin_encoder()
+			let enc1 = render.encode_2d_overlay_offscreen(mut cache, rt.target(), rw_draw, mut scratch, 32u32, 32u32, .Clear, move enc0)?
+			errdefer gpu_api.Gpu.discard_encoder(move enc1)
+			let cursor_before = cache.vbuf_cursor
+			assert(cursor_before > 0u64 && cache.frame_has_passes)
+
+			let bad_update = try {
+				let _ = layer.update_if_dirty(mut cache, rw_draw, mut scratch)?
+				false
+			} catch {
+				gpu_api.Error.BadState => true,
+				_ => ?,
+			}
+			assert(bad_update && layer.is_dirty() && layer.redraw_count == 0u64)
+
+			let bad_target = try {
+				let _ = render.render_2d_to_target_offscreen(mut cache, rt.target(), rw_draw, mut scratch, 32u32, 32u32)?
+				false
+			} catch {
+				gpu_api.Error.BadState => true,
+				_ => ?,
+			}
+			assert(bad_target)
+
+			let bad_swapchain = try {
+				let _ = render.render_2d_swapchain_cached(mut cache, rw_draw, mut scratch)?
+				false
+			} catch {
+				gpu_api.Error.BadState => true,
+				_ => ?,
+			}
+			assert(bad_swapchain)
+
+			let bad_offscreen = try {
+				let _ = render.render_2d_offscreen_cached(mut cache, rt, rw_draw, mut scratch, 32u32, 32u32)?
+				false
+			} catch {
+				gpu_api.Error.BadState => true,
+				_ => ?,
+			}
+			assert(bad_offscreen)
+
+			// None of the rejected immediate-submit helpers mutated cursor or frame state.
+			assert(cache.vbuf_cursor == cursor_before && cache.frame_has_passes)
+			gpu_api.Gpu.finish(move enc1)
+		}
+		let fence1 = gpu_api.Gpu.submit(move cmd1)?
+		gpu_api.Gpu.release_fence(move fence1)
+		cache.release_frame_resources()
+
+		// Case 2: empty .Clear pass on encoder (vbuf_cursor == 0 && frame_has_passes == true).
+		let empty_rw = render.LayerCache2D.new_layer_world()
+		let cmd3 = {
+			let enc2 = gpu_api.Gpu.begin_encoder()
+			let (enc3, tok_empty2) = layer.encode_if_dirty(mut cache, empty_rw, mut scratch, move enc2)?
+			errdefer gpu_api.Gpu.discard_encoder(move enc3)
+			assert(tok_empty2.encoded && cache.vbuf_cursor == 0u64 && cache.frame_has_passes)
+
+			let bad_update_empty = try {
+				let _ = layer.update_if_dirty(mut cache, rw_draw, mut scratch)?
+				false
+			} catch {
+				gpu_api.Error.BadState => true,
+				_ => ?,
+			}
+			let bad_target_empty = try {
+				let _ = render.render_2d_to_target_offscreen(mut cache, rt.target(), rw_draw, mut scratch, 32u32, 32u32)?
+				false
+			} catch {
+				gpu_api.Error.BadState => true,
+				_ => ?,
+			}
+			assert(bad_update_empty && bad_target_empty && cache.frame_has_passes)
+			gpu_api.Gpu.finish(move enc3)
+		}
+		let fence3 = gpu_api.Gpu.submit(move cmd3)?
+		gpu_api.Gpu.release_fence(move fence3)
+		cache.release_frame_resources()
+
+		// Once released, immediate-submit helpers work again.
+		assert(layer.update_if_dirty(mut cache, rw_draw, mut scratch)?)
+		assert(!layer.is_dirty() && layer.redraw_count == 1u64)
+		assert(render.render_2d_to_target_offscreen(mut cache, rt.target(), rw_draw, mut scratch, 32u32, 32u32)? == 1u32)
+	}
+}
+
+test "R3-R3: shrinking quads_2d or triangles_2d preserves surviving interleaved order_2d" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let green = render.Color.rgb(0.0f32, 1.0f32, 0.0f32)
+	let blue = render.Color.rgb(0.0f32, 0.0f32, 1.0f32)
+
+	let rw = render.RenderWorld.new()
+	rw.push_triangle(render.Triangle2D.solid(-0.5f32, -0.5f32, 0.5f32, -0.5f32, 0.0f32, 0.5f32, red))
+	rw.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.4f32, half_h: 0.4f32, color: green, z_order: 0.0f32 })
+	rw.push_quad(render.Quad2D { cx: 0.2f32, cy: 0.2f32, half_w: 0.1f32, half_h: 0.1f32, color: blue, z_order: 0.0f32 })
+
+	// Drop the last quad (as ui_layout.apply_clip_to_quads does on an empty clip).
+	let _ = rw.pop_quad()
+	assert(rw.quads_2d().len() == 1u64 && rw.triangles_2d().len() == 1u64)
+
+	// Path 1 (batch.blood:build_sorted_2d_order): surviving quad 0 still paints AFTER triangle 0.
+	let ord1 = render.sorted_2d_order(rw)
+	assert(ord1.len() == 2u64)
+	assert(ord1[0].is_tri && ord1[0].index == 0u64)
+	assert(!ord1[1].is_tri && ord1[1].index == 0u64)
+
+	// Path 2 (render.blood:rw_sync_order_2d): pushing another quad compacts order_2d without discarding T0 -> Q0.
+	rw.push_quad(render.Quad2D { cx: -0.2f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, color: blue, z_order: 0.0f32 })
+	let ord2 = render.sorted_2d_order(rw)
+	assert(ord2.len() == 3u64)
+	assert(ord2[0].is_tri && ord2[0].index == 0u64)
+	assert(!ord2[1].is_tri && ord2[1].index == 0u64)
+	assert(!ord2[2].is_tri && ord2[2].index == 1u64)
+
+	// Also verify shrinking triangles_2d while simultaneously appending directly to quads_2d.
+	rw.push_triangle(render.Triangle2D.solid(-0.1f32, -0.1f32, 0.1f32, -0.1f32, 0.0f32, 0.1f32, blue))
+	let _ = rw.pop_triangle()
+	rw.push_quad(render.Quad2D { cx: 0.3f32, cy: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: red, z_order: 0.0f32 })
+	let ord3 = render.sorted_2d_order(rw)
+	assert(ord3.len() == 4u64)
+	assert(ord3[0].is_tri && ord3[0].index == 0u64)
+	assert(!ord3[1].is_tri && ord3[1].index == 0u64)
+	assert(!ord3[2].is_tri && ord3[2].index == 1u64)
+	assert(!ord3[3].is_tri && ord3[3].index == 2u64)
+}
+
+test "R3-R3: TUI axis-aligned quads follow top-left rule with adjacent triangles and quads" {
+	let half_white = render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.5f32)
+
+	// 1. Odd width (9x5): column rx=4 has ndc_x == 0.0. Left quad [-1, 0] + right triangles [0, 1]
+	// must shade every cell exactly once ('='), with no double-blend ('#') and no gap (' ').
+	let rw_lr = render.RenderWorld.new()
+	rw_lr.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	rw_lr.push_quad(render.Quad2D { cx: -0.5f32, cy: 0.0f32, half_w: 0.5f32, half_h: 1.0f32, color: half_white })
+	rw_lr.push_triangle(render.Triangle2D.solid(0.0f32, -1.0f32, 1.0f32, -1.0f32, 1.0f32, 1.0f32, half_white))
+	rw_lr.push_triangle(render.Triangle2D.solid(0.0f32, -1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, half_white))
+	let tui_lr = render.render_tui_from_2d(rw_lr, 9u32, 5u32, false)
+	let eq_lr: u32 = 0u32
+	for ch in tui_lr.chars() {
+		if ch == 61u32 { eq_lr += 1u32 }
+		assert(ch != 35u32 && ch != 37u32 && ch != 64u32 && ch != 32u32)
+	}
+	assert(eq_lr == 45u32)
+
+	// 2. Odd height (5x9): row ry=4 has ndc_y == 0.0. Bottom quad [-1, 0] + top quad [0, 1]
+	// must shade every cell exactly once ('=').
+	let rw_tb = render.RenderWorld.new()
+	rw_tb.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	rw_tb.push_quad(render.Quad2D { cx: 0.0f32, cy: -0.5f32, half_w: 1.0f32, half_h: 0.5f32, color: half_white })
+	rw_tb.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.5f32, half_w: 1.0f32, half_h: 0.5f32, color: half_white })
+	let tui_tb = render.render_tui_from_2d(rw_tb, 5u32, 9u32, false)
+	let eq_tb: u32 = 0u32
+	for ch in tui_tb.chars() {
+		if ch == 61u32 { eq_tb += 1u32 }
+		assert(ch != 35u32 && ch != 37u32 && ch != 64u32 && ch != 32u32)
+	}
+	assert(eq_tb == 45u32)
+}
+
+test "R4-3-1 & R4-3-2: LayerCache2D dirty_gen guards commit_encoded and clean paths re-bind evicted slots" {
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	let lrw = render.LayerCache2D.new_layer_world()
+	lrw.push_quad(render.Quad2D { half_w: 0.4f32, half_h: 0.4f32, color: render.Color.rgb(0.2f32, 0.8f32, 0.4f32) })
+
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.Batch2DCache.init()?
+		defer render.Batch2DCache.destroy(move cache)
+		let scratch = render.FrameScratch2D.new()
+		let layer = render.LayerCache2D.create(32u32, 32u32, 625u32, .NearestClamp)?
+		defer render.LayerCache2D.destroy(move layer, mut cache)
+
+		// 1. Intervening invalidate() between encode_if_dirty and commit_encoded keeps layer dirty.
+		let enc0 = gpu_api.Gpu.begin_encoder()
+		let (enc1, tok_inv) = layer.encode_if_dirty(mut cache, lrw, mut scratch, move enc0)?
+		assert(tok_inv.encoded && tok_inv.gen == layer.dirty_gen)
+		layer.invalidate()
+		assert(layer.dirty_gen == tok_inv.gen + 1u64)
+		let cmd1 = gpu_api.Gpu.finish(move enc1)
+		let f1 = gpu_api.Gpu.submit(move cmd1)?
+		gpu_api.Gpu.release_fence(move f1)
+		cache.release_frame_resources()
+		layer.commit_encoded(tok_inv)
+		assert(layer.is_dirty() && layer.redraw_count == 0u64)
+
+		// 2. Intervening resize() between encode_if_dirty and commit_encoded keeps layer dirty.
+		let enc2 = gpu_api.Gpu.begin_encoder()
+		let (enc3, tok_res) = layer.encode_if_dirty(mut cache, lrw, mut scratch, move enc2)?
+		assert(tok_res.encoded && tok_res.gen == layer.dirty_gen)
+		try {
+			layer.resize(mut cache, 64u32, 64u32)?
+		} catch {
+			e => {
+				gpu_api.Gpu.discard_encoder(move enc3)
+				fail e
+			}
+		}
+		assert(layer.dirty_gen == tok_res.gen + 1u64)
+		let cmd2 = gpu_api.Gpu.finish(move enc3)
+		let f2 = gpu_api.Gpu.submit(move cmd2)?
+		gpu_api.Gpu.release_fence(move f2)
+		cache.release_frame_resources()
+		layer.commit_encoded(tok_res)
+		assert(layer.is_dirty() && layer.redraw_count == 0u64)
+
+		// 3. Matching token commits once; duplicate commit with the same token is a no-op.
+		let enc4 = gpu_api.Gpu.begin_encoder()
+		let (enc5, tok_ok) = layer.encode_if_dirty(mut cache, lrw, mut scratch, move enc4)?
+		assert(tok_ok.encoded && tok_ok.gen == layer.dirty_gen)
+		let cmd3 = gpu_api.Gpu.finish(move enc5)
+		let f3 = gpu_api.Gpu.submit(move cmd3)?
+		gpu_api.Gpu.release_fence(move f3)
+		cache.release_frame_resources()
+		layer.commit_encoded(tok_ok)
+		assert(!layer.is_dirty() && layer.redraw_count == 1u64)
+		layer.commit_encoded(tok_ok)
+		assert(!layer.is_dirty() && layer.redraw_count == 1u64)
+
+		// 4. Clean update_if_dirty re-binds slot after unbind without redrawing.
+		let target_ref = layer.texture.target()
+		assert(cache.is_texture_slot_bound_to(625u32, target_ref, .NearestClamp))
+		assert(!cache.is_texture_slot_bound_to(625u32, target_ref, .LinearClamp))
+		assert(cache.unbind_texture_slot(625u32))
+		assert(!cache.is_texture_slot_bound_to(625u32, target_ref, .NearestClamp))
+		assert(!layer.update_if_dirty(mut cache, lrw, mut scratch)?)
+		assert(layer.redraw_count == 1u64 && cache.is_texture_slot_bound_to(625u32, target_ref, .NearestClamp))
+
+		// 5. Clean encode_if_dirty re-binds slot after another texture overwrites it without redrawing.
+		let other_rgba: Vec<u8> = [255u8, 0u8, 0u8, 255u8]
+		cache.register_texture(625u32, 1u32, 1u32, other_rgba.view_of())?
+		assert(!cache.is_texture_slot_bound_to(625u32, target_ref, .NearestClamp))
+		let enc6 = gpu_api.Gpu.begin_encoder()
+		let (enc7, tok_clean) = layer.encode_if_dirty(mut cache, lrw, mut scratch, move enc6)?
+		gpu_api.Gpu.discard_encoder(move enc7)
+		assert(!tok_clean.encoded && layer.redraw_count == 1u64)
+		assert(cache.is_texture_slot_bound_to(625u32, target_ref, .NearestClamp))
+		layer.commit_encoded(tok_clean)
+		assert(layer.redraw_count == 1u64)
+
+		// 6. Clean update_if_dirty and encode_if_dirty restore layer.sampler when the same texture was rebound with a different sampler.
+		cache.bind_texture_slot(625u32, layer.texture)?
+		assert(cache.is_texture_slot_bound_to(625u32, target_ref, .LinearClamp))
+		assert(!cache.is_texture_slot_bound_to(625u32, target_ref, .NearestClamp))
+		assert(!layer.update_if_dirty(mut cache, lrw, mut scratch)?)
+		assert(layer.redraw_count == 1u64 && cache.is_texture_slot_bound_to(625u32, target_ref, .NearestClamp))
+
+		cache.bind_texture_slot(625u32, layer.texture)?
+		assert(cache.is_texture_slot_bound_to(625u32, target_ref, .LinearClamp))
+		let enc8 = gpu_api.Gpu.begin_encoder()
+		let (enc9, tok_sampler) = layer.encode_if_dirty(mut cache, lrw, mut scratch, move enc8)?
+		gpu_api.Gpu.discard_encoder(move enc9)
+		assert(!tok_sampler.encoded && layer.redraw_count == 1u64)
+		assert(cache.is_texture_slot_bound_to(625u32, target_ref, .NearestClamp))
+	}
+}
+
+test "R4-3-3: RenderWorld 2D quad helpers and SDF glyph emitters sync order_2d after quad pop" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let green = render.Color.rgb(0.0f32, 1.0f32, 0.0f32)
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+
+	// Push quad -> push triangle -> pop quad -> push_circle_2d at equal depth: circle must paint AFTER triangle.
+	let rw = render.RenderWorld.new()
+	rw.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, color: red })
+	rw.push_triangle(render.Triangle2D.solid(-0.5f32, -0.5f32, 0.5f32, -0.5f32, 0.0f32, 0.5f32, green))
+	let _ = rw.pop_quad()
+	rw.push_circle_2d(0.0f32, 0.0f32, 0.3f32, 0.3f32, white)
+	let ord = render.sorted_2d_order(rw)
+	assert(ord.len() == 2u64)
+	assert(ord[0].is_tri && ord[0].index == 0u64)
+	assert(!ord[1].is_tri && ord[1].index == 0u64 && rw.quads_2d()[0].shape == render.SHAPE_CIRCLE)
+
+	// Same sequence for SDF glyph quad emitter via push_text_px.
+	let rw_txt = render.RenderWorld.new()
+	let sdf_font = rw_txt.load_default_font()
+	rw_txt.push_quad(render.Quad2D { cx: 0.0f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, color: red })
+	rw_txt.push_triangle(render.Triangle2D.solid(-0.5f32, -0.5f32, 0.5f32, -0.5f32, 0.0f32, 0.5f32, green))
+	let _ = rw_txt.pop_quad()
+	render.push_text_px(mut rw_txt, sdf_font, 10.0f32, 10.0f32, 20.0f32, render.TEXT_ALIGN_LEFT, "A", white, 320.0f32, 180.0f32)
+	let ord_txt = render.sorted_2d_order(rw_txt)
+	assert(ord_txt.len() == 2u64)
+	assert(ord_txt[0].is_tri && ord_txt[0].index == 0u64)
+	assert(!ord_txt[1].is_tri && ord_txt[1].index == 0u64 && rw_txt.quads_2d()[0].shape == render.SHAPE_SDF_TEXT)
+}
+
+test "R4-3-5: render_tui_2d_with_source_size scales pixel scissors to terminal cells" {
+	let rw = render.RenderWorld.new()
+	rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	// Right-half clip starting at pixel 320 on a 640x360 source rendered into a 48x14 terminal.
+	rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+		scissor_x: 320u32, scissor_y: 0u32, scissor_w: 320u32, scissor_h: 360u32,
+	})
+	let tui = render.render_tui_2d_with_source_size(rw, 48u32, 14u32, 640u32, 360u32, false)
+	let left_half_shaded: u32 = 0u32
+	let right_half_shaded: u32 = 0u32
+	let row_idx: u32 = 0u32
+	let col_idx: u32 = 0u32
+	let in_row = false
+	for ch in tui.chars() {
+		if ch == 10u32 {
+			if in_row { row_idx += 1u32 }
+			in_row = false
+			col_idx = 0u32
+		} else if ch == 124u32 {
+			if !in_row {
+				in_row = true
+				col_idx = 0u32
+			} else {
+				in_row = false
+			}
+		} else if in_row {
+			if ch == 64u32 {
+				if col_idx < 24u32 { left_half_shaded += 1u32 } else { right_half_shaded += 1u32 }
+			}
+			col_idx += 1u32
+		}
+	}
+	assert(left_half_shaded == 0u32)
+	assert(right_half_shaded == 24u32 * 14u32)
+
+	// Triangle with bottom-right quadrant clip (320, 180, 320, 180) on 640x360 into 48x14 terminal.
+	let rw_tri = render.RenderWorld.new()
+	rw_tri.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	rw_tri.push_triangle(render.Triangle2D {
+		a: render.Vertex2D { x: -1.0f32, y: -1.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+		b: render.Vertex2D { x: 3.0f32, y: -1.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+		c: render.Vertex2D { x: -1.0f32, y: 3.0f32, color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) },
+		scissor_x: 320u32, scissor_y: 180u32, scissor_w: 320u32, scissor_h: 180u32,
+	})
+	let tui_tri = render.render_tui_2d_with_source_size(rw_tri, 48u32, 14u32, 640u32, 360u32, false)
+	let quad_shaded: u32 = 0u32
+	for ch in tui_tri.chars() {
+		if ch == 64u32 { quad_shaded += 1u32 }
+	}
+	assert(quad_shaded == 24u32 * 7u32)
+}
+
+test "R5: Draw2D syncs order after clearing or shrinking quads and triangles" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let green = render.Color.rgb(0.0f32, 1.0f32, 0.0f32)
+	let blue = render.Color.rgb(0.0f32, 0.0f32, 1.0f32)
+
+	// Emit quad -> clear d.quads -> emit replacement quad -> flush_into must emit exactly 1 quad.
+	let d = render.Draw2D.new_ndc()
+	d.rect(-0.5f32, -0.5f32, 0.5f32, 0.5f32, red)
+	d.clear_quads()
+	d.rect(0.0f32, 0.0f32, 0.5f32, 0.5f32, green)
+	let rw = render.RenderWorld.new()
+	d.flush_into(mut rw)
+	assert(rw.quads_2d().len() == 1u64)
+	assert(rw.quads_2d()[0].color == green)
+
+	// Clearing d.quads after an interleaved triangle preserves triangle-before-replacement-quad order,
+	// and shrinking d.triangles drops stale triangle order entries.
+	let d2 = render.Draw2D.new_ndc()
+	d2.rect(-0.5f32, -0.5f32, 0.5f32, 0.5f32, red)
+	d2.triangle(spatial.Vec2.new(-0.5f32, -0.5f32), spatial.Vec2.new(0.5f32, -0.5f32), spatial.Vec2.new(0.0f32, 0.5f32), blue)
+	d2.clear_quads()
+	d2.rect(0.0f32, 0.0f32, 0.5f32, 0.5f32, green)
+	let rw2 = render.RenderWorld.new()
+	d2.flush_into(mut rw2)
+	assert(rw2.quads_2d().len() == 1u64 && rw2.triangles_2d().len() == 1u64)
+	let ord2 = render.sorted_2d_order(rw2)
+	assert(ord2.len() == 2u64)
+	assert(ord2[0].is_tri && ord2[0].index == 0u64)
+	assert(!ord2[1].is_tri && ord2[1].index == 0u64)
+
+	// Shrinking d.triangles then emitting a replacement triangle emits only the replacement triangle.
+	let d3 = render.Draw2D.new_ndc()
+	d3.triangle(spatial.Vec2.new(-0.5f32, -0.5f32), spatial.Vec2.new(0.5f32, -0.5f32), spatial.Vec2.new(0.0f32, 0.5f32), red)
+	d3.clear_triangles()
+	d3.triangle(spatial.Vec2.new(-0.2f32, -0.2f32), spatial.Vec2.new(0.2f32, -0.2f32), spatial.Vec2.new(0.0f32, 0.2f32), blue)
+	let rw3 = render.RenderWorld.new()
+	d3.flush_into(mut rw3)
+	assert(rw3.triangles_2d().len() == 1u64)
+	assert(rw3.triangles_2d()[0].a.color == blue)
+}
+
+test "R6: removing or swap-removing earlier 2D quads or triangles preserves surviving equal-depth draw order" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let green = render.Color.rgb(0.0f32, 1.0f32, 0.0f32)
+	let blue = render.Color.rgb(0.0f32, 0.0f32, 1.0f32)
+	let yellow = render.Color.rgb(1.0f32, 1.0f32, 0.0f32)
+
+	// 1. Draw2D: Q0, T0, Q1 at equal depth; removing Q0 at index 0 must leave T0 before Q1.
+	let d = render.Draw2D.new_ndc()
+	d.rect(-0.5f32, -0.5f32, 0.4f32, 0.4f32, red)
+	d.triangle(
+		spatial.Vec2.new(-0.4f32, -0.4f32),
+		spatial.Vec2.new(0.4f32, -0.4f32),
+		spatial.Vec2.new(0.0f32, 0.4f32),
+		green,
+	)
+	d.rect(0.1f32, 0.1f32, 0.4f32, 0.4f32, blue)
+	let _ = d.remove_quad(0u64)?
+
+	let rw1 = render.RenderWorld.new()
+	d.flush_into(mut rw1)
+	assert(rw1.quads_2d().len() == 1u64 && rw1.triangles_2d().len() == 1u64)
+	assert(rw1.quads_2d()[0].color == blue)
+	let ord1 = render.sorted_2d_order(rw1)
+	assert(ord1.len() == 2u64)
+	assert(ord1[0].is_tri && ord1[0].index == 0u64)
+	assert(!ord1[1].is_tri && ord1[1].index == 0u64)
+
+	let vb1 = std.bytes.Bytes.new()
+	let (_, vc1) = render.build_2d_stream_into(rw1, 100.0f32, 100.0f32, mut vb1)
+	assert(vc1 == 9u32)
+	// First 3 vertices are green T0; next 6 vertices are blue Q1.
+	assert(u2d_packed_f32(vb1.view_of(), 0u64 * 17u64 + 5u64) == 1.0f32)
+	assert(u2d_packed_f32(vb1.view_of(), 3u64 * 17u64 + 6u64) == 1.0f32)
+
+	// 2. RenderWorld: Q0, T0, Q1 at equal depth; rw.quads_2d.remove(0) keeps T0 before Q1.
+	let rw2 = render.RenderWorld.new()
+	rw2.push_quad(render.Quad2D { cx: -0.3f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, color: red })
+	rw2.push_triangle(render.Triangle2D.solid(-0.4f32, -0.4f32, 0.4f32, -0.4f32, 0.0f32, 0.4f32, green))
+	rw2.push_quad(render.Quad2D { cx: 0.3f32, cy: 0.0f32, half_w: 0.2f32, half_h: 0.2f32, color: blue })
+	let _ = rw2.remove_quad(0u64)?
+
+	let ord2 = render.sorted_2d_order(rw2)
+	assert(ord2.len() == 2u64)
+	assert(ord2[0].is_tri && ord2[0].index == 0u64)
+	assert(!ord2[1].is_tri && ord2[1].index == 0u64 && rw2.quads_2d()[0].color == blue)
+
+	let vb2 = std.bytes.Bytes.new()
+	let (_, vc2) = render.build_2d_stream_into(rw2, 100.0f32, 100.0f32, mut vb2)
+	assert(vc2 == 9u32)
+	assert(u2d_packed_f32(vb2.view_of(), 0u64 * 17u64 + 5u64) == 1.0f32)
+	assert(u2d_packed_f32(vb2.view_of(), 3u64 * 17u64 + 6u64) == 1.0f32)
+
+	// 3. swap_remove on quads_2d reorders vector slots ([Q2, Q1]), but submit_order preserves T0, Q1, Q2.
+	let rw3 = render.RenderWorld.new()
+	rw3.push_quad(render.Quad2D { cx: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: red })
+	rw3.push_triangle(render.Triangle2D.solid(-0.2f32, -0.2f32, 0.2f32, -0.2f32, 0.0f32, 0.2f32, green))
+	rw3.push_quad(render.Quad2D { cx: 0.1f32, half_w: 0.1f32, half_h: 0.1f32, color: blue })
+	rw3.push_quad(render.Quad2D { cx: 0.2f32, half_w: 0.1f32, half_h: 0.1f32, color: yellow })
+	let _ = rw3.swap_remove_quad(0u64)?
+	assert(rw3.quads_2d()[0].color == yellow && rw3.quads_2d()[1].color == blue)
+	let ord3 = render.sorted_2d_order(rw3)
+	assert(ord3.len() == 3u64)
+	assert(ord3[0].is_tri && ord3[0].index == 0u64)
+	assert(!ord3[1].is_tri && ord3[1].index == 1u64 && rw3.quads_2d()[ord3[1].index].color == blue)
+	assert(!ord3[2].is_tri && ord3[2].index == 0u64 && rw3.quads_2d()[ord3[2].index].color == yellow)
+
+	// 4. Draw2D: Q0, T0, Q1 then d.quads.clear() + new Q2 keeps T0 before Q2.
+	let d4 = render.Draw2D.new_ndc()
+	d4.rect(-0.5f32, -0.5f32, 0.3f32, 0.3f32, red)
+	d4.triangle(
+		spatial.Vec2.new(-0.3f32, -0.3f32),
+		spatial.Vec2.new(0.3f32, -0.3f32),
+		spatial.Vec2.new(0.0f32, 0.3f32),
+		green,
+	)
+	d4.rect(0.2f32, 0.2f32, 0.3f32, 0.3f32, blue)
+	d4.clear_quads()
+	d4.rect(0.0f32, 0.0f32, 0.3f32, 0.3f32, yellow)
+	let rw4 = render.RenderWorld.new()
+	d4.flush_into(mut rw4)
+	let ord4 = render.sorted_2d_order(rw4)
+	assert(ord4.len() == 2u64)
+	assert(ord4[0].is_tri && ord4[0].index == 0u64)
+	assert(!ord4[1].is_tri && ord4[1].index == 0u64 && rw4.quads_2d()[0].color == yellow)
+
+	// 5. Quad2D and Triangle2D equality ignores internal submit_order.
+	let q_template = render.Quad2D { cx: 0.25f32, cy: -0.25f32, half_w: 0.1f32, half_h: 0.1f32, color: blue }
+	let t_template = render.Triangle2D.solid(-0.1f32, -0.1f32, 0.1f32, -0.1f32, 0.0f32, 0.1f32, green)
+	let rw_eq = render.RenderWorld.new()
+	rw_eq.push_quad(q_template)
+	rw_eq.push_triangle(t_template)
+	assert(rw_eq.quads_2d()[0] == q_template)
+	assert(rw_eq.triangles_2d()[0] == t_template)
+}
+
+test "R7: sort_2d_by_z preserves equal-depth order after push_quad and swap_remove_quad" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let green = render.Color.rgb(0.0f32, 1.0f32, 0.0f32)
+	let blue = render.Color.rgb(0.0f32, 0.0f32, 1.0f32)
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+
+	let rw = render.RenderWorld.new()
+	rw.push_quad(render.Quad2D { cx: -0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: red })
+	rw.push_quad(render.Quad2D { cx: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: green })
+	rw.push_quad(render.Quad2D { cx: 0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: blue })
+	let _ = rw.swap_remove_quad(0u64)?
+	rw.push_triangle(render.Triangle2D.solid(-0.2f32, -0.2f32, 0.2f32, -0.2f32, 0.0f32, 0.2f32, white))
+
+	// Before sort_2d_by_z, quads_2d is [Q2(3), Q1(2)] and order is Q1, Q2, T0.
+	let before = render.sorted_2d_order(rw)
+	assert(before.len() == 3u64)
+	assert(!before[0].is_tri && rw.quads_2d()[before[0].index].color == green)
+	assert(!before[1].is_tri && rw.quads_2d()[before[1].index].color == blue)
+	assert(before[2].is_tri && before[2].index == 0u64)
+
+	rw.sort_2d_by_z()
+	let after = render.sorted_2d_order(rw)
+	assert(after.len() == 3u64)
+	assert(!after[0].is_tri && rw.quads_2d()[after[0].index].color == green)
+	assert(!after[1].is_tri && rw.quads_2d()[after[1].index].color == blue)
+	assert(after[2].is_tri && after[2].index == 0u64)
+	assert(rw.quads_2d()[0].color == green && rw.quads_2d()[1].color == blue)
+}
+
+test "R7-R12: Draw2D.push_clip GPU scissor projection, 1/256-px snap, and custom_corners fallback" {
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let cam = render.Camera2D.new(0.0f32, 0.0f32, 1.0f32, 0.0f32, 101.0f32, 101.0f32)
+
+	// 1. Odd-sized camera half-pixel ties follow top-left pixel coverage.
+	let d1 = render.Draw2D.new_camera(cam)
+	d1.push_clip(0.0f32, 0.0f32, 1.0f32, 1.0f32)
+	d1.rect(0.0f32, 0.0f32, 1.0f32, 1.0f32, white)
+	d1.pop_clip()
+	assert(d1.quads().len() == 1u64)
+	let q1 = d1.quads()[0]
+	assert(q1.scissor_x == 50u32 && q1.scissor_y == 49u32 && q1.scissor_w == 1u32 && q1.scissor_h == 1u32)
+
+	// 2. Half-pixel single-pixel clip [0, 0.4] x [0, 10] selects column 50.
+	let d2 = render.Draw2D.new_camera(cam)
+	d2.push_clip(0.0f32, 0.0f32, 0.4f32, 10.0f32)
+	d2.rect(0.0f32, 0.0f32, 1.0f32, 10.0f32, white)
+	d2.pop_clip()
+	assert(d2.quads().len() == 1u64)
+	let q2 = d2.quads()[0]
+	assert(q2.scissor_x == 50u32 && q2.scissor_y == 40u32 && q2.scissor_w == 1u32 && q2.scissor_h == 10u32)
+
+	// 3. 1/256-px snap on odd-sized camera offsets (1.0, 1.001, 1.001952) keeps column 51.
+	let snap_xs: Vec<f32> = [1.0f32, 1.001f32, 1.001952f32]
+	for i in 0u64..snap_xs.len() {
+		let ds = render.Draw2D.new_camera(cam)
+		ds.push_clip(snap_xs[i], 0.0f32, 1.0f32, 1.0f32)
+		ds.rect(snap_xs[i], 0.0f32, 1.0f32, 1.0f32, red)
+		ds.pop_clip()
+		assert(ds.quads().len() == 1u64)
+		let qs = ds.quads()[0]
+		assert(qs.scissor_x == 51u32 && qs.scissor_y == 49u32 && qs.scissor_w == 1u32 && qs.scissor_h == 1u32)
+	}
+
+	// 4. Camera rect whose f32 center/half-width reconstruction drifts falls back to custom_corners.
+	let dc = render.Draw2D.new_camera(cam)
+	dc.push_clip(35.001953125f32, 0.0f32, 1.0f32, 1.0f32)
+	dc.rect(35.001953125f32, 0.0f32, 1.0f32, 1.0f32, red)
+	dc.pop_clip()
+	assert(dc.quads().len() == 1u64)
+	let qc = dc.quads()[0]
+	assert(qc.custom_corners)
+	assert(qc.scissor_x == 85u32 && qc.scissor_y == 49u32 && qc.scissor_w == 1u32 && qc.scissor_h == 1u32)
+
+	// 5. Viewport clips project through draw2d_point_to_ndc on 100x100, 101x101, 1536x864, and 1920x1080 targets.
+	let dims: Vec<u32> = [100u32, 101u32]
+	for i in 0u64..dims.len() {
+		let dim = dims[i]
+		let dv = render.Draw2D.new_viewport(dim.to_f32(), dim.to_f32())
+		dv.push_clip(2.501953125f32, 0.0f32, 1.0f32, 1.0f32)
+		dv.rect(2.501953125f32, 0.0f32, 1.0f32, 1.0f32, red)
+		dv.pop_clip()
+		assert(dv.quads().len() == 1u64)
+		let qv = dv.quads()[0]
+		assert(qv.scissor_x == 2u32 && qv.scissor_y == 0u32 && qv.scissor_w == 1u32 && qv.scissor_h == 1u32)
+	}
+
+	let d_hd = render.Draw2D.new_viewport(1920.0f32, 1080.0f32)
+	d_hd.push_clip(903.0f32, 0.0f32, 1.0f32, 108.0f32)
+	d_hd.rect(903.0f32, 0.0f32, 1.0f32, 108.0f32, red)
+	d_hd.pop_clip()
+	assert(d_hd.quads().len() == 1u64)
+	let q_hd = d_hd.quads()[0]
+	assert(q_hd.scissor_x == 903u32 && q_hd.scissor_y == 0u32 && q_hd.scissor_w == 1u32 && q_hd.scissor_h == 108u32)
+
+	let d_vp = render.Draw2D.new_viewport(1536.0f32, 864.0f32)
+	d_vp.push_clip(166.0f32, 0.0f32, 1.0f32, 96.0f32)
+	d_vp.rect(166.0f32, 0.0f32, 1.0f32, 96.0f32, red)
+	d_vp.pop_clip()
+	assert(d_vp.quads().len() == 1u64 && d_vp.quads()[0].custom_corners)
+	assert(d_vp.quads()[0].scissor_x == 166u32 && d_vp.quads()[0].scissor_w == 1u32 && d_vp.quads()[0].scissor_h == 96u32)
+}
+
+test "R8: equal-depth 2D submit order survives swap_remove before push_triangle, flush_into, and push_triangles" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let green = render.Color.rgb(0.0f32, 1.0f32, 0.0f32)
+	let blue = render.Color.rgb(0.0f32, 0.0f32, 1.0f32)
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let yellow = render.Color.rgb(1.0f32, 1.0f32, 0.0f32)
+	let cyan = render.Color.rgb(0.0f32, 1.0f32, 1.0f32)
+
+	// 1. Exact Finding 1 sequence: Q0, Q1 via push_quad, Q2 direct, swap_remove(0) -> [Q2(0), Q1(2)],
+	// T0 direct, push_triangle(T1) -> order must stay Q1, Q2, T0, T1 before and after sort_2d_by_z.
+	let rw = render.RenderWorld.new()
+	rw.push_quad(render.Quad2D { cx: -0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: red })
+	rw.push_quad(render.Quad2D { cx: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: green })
+	rw.push_quad(render.Quad2D { cx: 0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: blue })
+	let _ = rw.swap_remove_quad(0u64)?
+	rw.push_triangle(render.Triangle2D.solid(-0.2f32, -0.2f32, 0.2f32, -0.2f32, 0.0f32, 0.2f32, white))
+	rw.push_triangle(render.Triangle2D.solid(-0.1f32, -0.1f32, 0.1f32, -0.1f32, 0.0f32, 0.1f32, yellow))
+
+	let before = render.sorted_2d_order(rw)
+	assert(before.len() == 4u64)
+	assert(!before[0].is_tri && rw.quads_2d()[before[0].index].color == green)
+	assert(!before[1].is_tri && rw.quads_2d()[before[1].index].color == blue)
+	assert(before[2].is_tri && rw.triangles_2d()[before[2].index].a.color == white)
+	assert(before[3].is_tri && rw.triangles_2d()[before[3].index].a.color == yellow)
+
+	rw.sort_2d_by_z()
+	let after = render.sorted_2d_order(rw)
+	assert(after.len() == 4u64)
+	assert(!after[0].is_tri && rw.quads_2d()[after[0].index].color == green)
+	assert(!after[1].is_tri && rw.quads_2d()[after[1].index].color == blue)
+	assert(after[2].is_tri && rw.triangles_2d()[after[2].index].a.color == white)
+	assert(after[3].is_tri && rw.triangles_2d()[after[3].index].a.color == yellow)
+
+	// 2. Batch paths (Draw2D.flush_into and push_triangles) stamp displaced unstamped items once up front.
+	let rw2 = render.RenderWorld.new()
+	rw2.push_quad(render.Quad2D { cx: -0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: red })
+	rw2.push_quad(render.Quad2D { cx: 0.0f32, half_w: 0.1f32, half_h: 0.1f32, color: green })
+	rw2.push_quad(render.Quad2D { cx: 0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: blue })
+	let _ = rw2.swap_remove_quad(0u64)?
+	let d = render.Draw2D.new_ndc()
+	d.rect(0.1f32, 0.1f32, 0.2f32, 0.2f32, cyan)
+	d.triangle(spatial.Vec2.new(-0.2f32, -0.2f32), spatial.Vec2.new(0.2f32, -0.2f32), spatial.Vec2.new(0.0f32, 0.2f32), white)
+	d.flush_into(mut rw2)
+	let batch_tris: Vec<render.Triangle2D> = [
+		render.Triangle2D.solid(-0.1f32, -0.1f32, 0.1f32, -0.1f32, 0.0f32, 0.1f32, yellow),
+	]
+	rw2.push_triangles(batch_tris)
+	let ord2 = render.sorted_2d_order(rw2)
+	assert(ord2.len() == 5u64)
+	assert(!ord2[0].is_tri && rw2.quads_2d()[ord2[0].index].color == green)
+	assert(!ord2[1].is_tri && rw2.quads_2d()[ord2[1].index].color == blue)
+	assert(!ord2[2].is_tri && rw2.quads_2d()[ord2[2].index].color == cyan)
+	assert(ord2[3].is_tri && rw2.triangles_2d()[ord2[3].index].a.color == white)
+	assert(ord2[4].is_tri && rw2.triangles_2d()[ord2[4].index].a.color == yellow)
+}
+
+test "R9: encapsulated 2D draw vectors stay O(1) at scale and preserve submit_order across set_quad and removals" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let green = render.Color.rgb(0.0f32, 1.0f32, 0.0f32)
+	let blue = render.Color.rgb(0.0f32, 0.0f32, 1.0f32)
+
+	// 1. set_quad with a freshly constructed Quad2D (submit_order == 0) preserves existing slot order.
+	let rw = render.RenderWorld.new()
+	rw.push_quad(render.Quad2D { cx: -0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: red })
+	rw.push_triangle(render.Triangle2D.solid(-0.2f32, -0.2f32, 0.2f32, -0.2f32, 0.0f32, 0.2f32, green))
+	rw.push_quad(render.Quad2D { cx: 0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: blue })
+	rw.set_quad(0u64, render.Quad2D { cx: -0.4f32, half_w: 0.15f32, half_h: 0.15f32, color: blue })
+	let ord = render.sorted_2d_order(rw)
+	assert(ord.len() == 3u64)
+	assert(!ord[0].is_tri && ord[0].index == 0u64 && rw.quads_2d()[0].cx == -0.4f32)
+	assert(ord[1].is_tri && ord[1].index == 0u64)
+	assert(!ord[2].is_tri && ord[2].index == 1u64)
+
+	// 2. Scale test: 5,000 interleaved quads + 5,000 triangles on RenderWorld and Draw2D stay strictly ordered.
+	let big_rw = render.RenderWorld.new()
+	let count: u64 = 5000u64
+	for i in 0u64..count {
+		let x = (i.to_f32() / count.to_f32()) * 2.0f32 - 1.0f32
+		big_rw.push_quad(render.Quad2D { cx: x, cy: 0.0f32, half_w: 0.001f32, half_h: 0.001f32, color: red })
+		big_rw.push_triangle(render.Triangle2D.solid(x, 0.0f32, x + 0.001f32, 0.0f32, x, 0.001f32, green))
+	}
+	assert(big_rw.quads_2d().len() == count && big_rw.triangles_2d().len() == count)
+	let big_ord = render.sorted_2d_order(big_rw)
+	assert(big_ord.len() == count * 2u64)
+	for i in 0u64..count {
+		let e_q = big_ord[i * 2u64]
+		let e_t = big_ord[i * 2u64 + 1u64]
+		assert(!e_q.is_tri && e_q.index == i)
+		assert(e_t.is_tri && e_t.index == i)
+	}
+
+	let big_d = render.Draw2D.new_ndc()
+	for i in 0u64..count {
+		let x = (i.to_f32() / count.to_f32()) * 2.0f32 - 1.0f32
+		big_d.rect(x, 0.0f32, 0.001f32, 0.001f32, red)
+		big_d.triangle(
+			spatial.Vec2.new(x, 0.0f32),
+			spatial.Vec2.new(x + 0.001f32, 0.0f32),
+			spatial.Vec2.new(x, 0.001f32),
+			green,
+		)
+	}
+	assert(big_d.quads().len() == count && big_d.triangles().len() == count)
+	let flushed = render.RenderWorld.new()
+	big_d.flush_into(mut flushed)
+	assert(big_d.quads().is_empty() && big_d.triangles().is_empty())
+	let flush_ord = render.sorted_2d_order(flushed)
+	assert(flush_ord.len() == count * 2u64)
+	for i in 0u64..count {
+		let e_q = flush_ord[i * 2u64]
+		let e_t = flush_ord[i * 2u64 + 1u64]
+		assert(!e_q.is_tri && e_q.index == i)
+		assert(e_t.is_tri && e_t.index == i)
+	}
+}
+
+test "R10: RenderWorld.set_quad preserves slot submit_order even when copying a quad with foreign submit_order" {
+	let red = render.Color.rgb(1.0f32, 0.0f32, 0.0f32)
+	let green = render.Color.rgb(0.0f32, 1.0f32, 0.0f32)
+	let blue = render.Color.rgb(0.0f32, 0.0f32, 1.0f32)
+
+	let rw = render.RenderWorld.new()
+	rw.push_quad(render.Quad2D { cx: -0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: red })
+	rw.push_triangle(render.Triangle2D.solid(-0.2f32, -0.2f32, 0.2f32, -0.2f32, 0.0f32, 0.2f32, green))
+	rw.push_quad(render.Quad2D { cx: 0.5f32, half_w: 0.1f32, half_h: 0.1f32, color: blue })
+
+	// Replacing Q0 with a copy of Q1 (whose submit_order is non-zero and after T0) must keep Q0, T0, Q1.
+	let q1_copy = rw.quads_2d()[1]
+	rw.set_quad(0u64, q1_copy)
+	let ord = render.sorted_2d_order(rw)
+	assert(ord.len() == 3u64)
+	assert(!ord[0].is_tri && ord[0].index == 0u64 && rw.quads_2d()[0].color == blue)
+	assert(ord[1].is_tri && ord[1].index == 0u64)
+	assert(!ord[2].is_tri && ord[2].index == 1u64 && rw.quads_2d()[1].color == blue)
+
+	let vb = std.bytes.Bytes.new()
+	let (_, vc) = render.build_2d_stream_into(rw, 100.0f32, 100.0f32, mut vb)
+	assert(vc == 15u32)
+	// Vert 0..5: Q0 (blue), Vert 6..8: T0 (green), Vert 9..14: Q1 (blue).
+	assert(u2d_packed_f32(vb.view_of(), 0u64 * 17u64 + 6u64) == 1.0f32)
+	assert(u2d_packed_f32(vb.view_of(), 6u64 * 17u64 + 5u64) == 1.0f32)
+	assert(u2d_packed_f32(vb.view_of(), 9u64 * 17u64 + 6u64) == 1.0f32)
+}

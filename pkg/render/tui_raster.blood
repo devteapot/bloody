@@ -1,0 +1,461 @@
+// Approximate CPU-only low-resolution terminal preview rasterizer for 2D RenderWorld scenes.
+// Prioritizes strict memory and arithmetic safety over pixel-exact GPU shader parity.
+// Callers needing exact WGSL fidelity should use render_2d_offscreen with render_tui_from_rgba.
+namespace render
+
+priv struct TuiTexCache {
+	ids: Vec<u32>
+	textures: Vec<assets.TextureData>
+	samplers: Vec<gpu_api.SamplerMode>
+}
+
+priv fn tui_tex_cache_resolve(mut cache: TuiTexCache, rw: render.RenderWorld, tid: u32) -> u64 {
+	for i in 0u64..cache.ids.len() {
+		if cache.ids[i] == tid {
+			return i
+		}
+	}
+	let idx = cache.ids.len()
+	cache.ids.push(tid)
+	cache.textures.push(render.resolve_texture_data(rw, tid))
+	cache.samplers.push(render.resolve_texture_sampler(rw, tid))
+	idx
+}
+
+priv fn tui_chan_to_u8(v: f32) -> u8 {
+	if !std.f32.is_finite(v) || v <= 0.0f32 {
+		return 0u8
+	}
+	if v >= 1.0f32 {
+		return 255u8
+	}
+	(v * 255.0f32 + 0.5f32).to_u8()
+}
+
+priv fn tui_scale_scissor(coord: u64, dst_dim: u32, src_dim: u32) -> u32 {
+	if dst_dim == 0u32 || src_dim == 0u32 || coord == 0u64 {
+		return 0u32
+	}
+	let src = src_dim.to_u64()
+	if coord >= src {
+		return dst_dim
+	}
+	((coord * dst_dim.to_u64()) / src).to_u32()
+}
+
+priv fn tui_scissor_bounds(sx: u32, sy: u32, sw: u32, sh: u32, w: u32, h: u32, src_w: u32, src_h: u32) -> (u32, u32, u32, u32) {
+	if sw == 0u32 || sh == 0u32 {
+		return (0u32, 0u32, w, h)
+	}
+	let eff_sw = if src_w > 0u32 { src_w } else { w }
+	let eff_sh = if src_h > 0u32 { src_h } else { h }
+	(
+		tui_scale_scissor(sx.to_u64(), w, eff_sw),
+		tui_scale_scissor(sy.to_u64(), h, eff_sh),
+		tui_scale_scissor(sx.to_u64() + sw.to_u64(), w, eff_sw),
+		tui_scale_scissor(sy.to_u64() + sh.to_u64(), h, eff_sh),
+	)
+}
+
+priv fn tui_edge_top_left_inside(ux: f64, uy: f64, vx: f64, vy: f64, px: f64, py: f64) -> bool {
+	let top_left = vy < uy || (vy == uy && vx < ux)
+	let e = if top_left {
+		(vx - ux) * (py - uy) - (vy - uy) * (px - ux)
+	} else {
+		-((ux - vx) * (py - vy) - (uy - vy) * (px - vx))
+	}
+	if top_left { e >= 0.0 } else { e > 0.0 }
+}
+
+priv fn tui_tri_bary(
+	px: f64, py: f64,
+	ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64,
+) -> (bool, f64, f64) {
+	let area2 = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay)
+	if !(std.f64.abs(area2) > 1e-12) {
+		return (false, 0.0, 0.0)
+	}
+	let (x0, y0, x1, y1, x2, y2) = if area2 > 0.0 {
+		(ax, ay, bx, by, cx, cy)
+	} else {
+		(ax, ay, cx, cy, bx, by)
+	}
+	let inside = tui_edge_top_left_inside(x0, y0, x1, y1, px, py)
+		&& tui_edge_top_left_inside(x1, y1, x2, y2, px, py)
+		&& tui_edge_top_left_inside(x2, y2, x0, y0, px, py)
+	if !inside {
+		return (false, 0.0, 0.0)
+	}
+	let inv_a = 1.0 / area2
+	let w0 = std.f64.clamp(((bx - px) * (cy - py) - (cx - px) * (by - py)) * inv_a, 0.0, 1.0)
+	let w1 = std.f64.clamp(((cx - px) * (ay - py) - (ax - px) * (cy - py)) * inv_a, 0.0, 1.0)
+	(true, w1, std.f64.clamp(1.0 - w0 - w1, 0.0, 1.0))
+}
+
+priv fn tui_bary_interp(a: f32, b: f32, c: f32, w1: f64, w2: f64) -> f32 {
+	let a64 = a.to_f64()
+	(a64 + w1 * (b.to_f64() - a64) + w2 * (c.to_f64() - a64)).to_f32()
+}
+
+priv fn tui_blend_ch(src: f32, dst: u8, qa: f32, blend: gpu_api.BlendMode) -> u8 {
+	let df = dst.to_f32()
+	let out = match blend {
+		.Opaque => src * qa,
+		.Alpha => if qa >= 1.0f32 { src } else { src * qa + df * (1.0f32 - qa) },
+		.Premultiplied => src + df * (1.0f32 - qa),
+		.Additive => src * qa + df,
+		.Multiply => df * ((src / 255.0f32) * qa + (1.0f32 - qa)),
+	}
+	if !std.f32.is_finite(out) || out <= 0.0f32 {
+		0u8
+	} else if out >= 255.0f32 {
+		255u8
+	} else {
+		(out + 0.5f32).to_u8()
+	}
+}
+
+priv fn tui_tex_axis_idx(coord: f32, dim: u32, repeat: bool) -> u32 {
+	let cf = if std.f32.is_finite(coord) { coord.to_f64() } else { 0.0 }
+	let norm = if repeat {
+		let w = cf - std.f64.floor(cf)
+		if w >= 1.0 || w < 0.0 { 0.0 } else { w }
+	} else {
+		std.f64.clamp(cf, 0.0, 1.0)
+	}
+	let idx = std.f64.floor(norm * dim.to_f64()).to_i64()
+	if idx <= 0i64 { 0u32 } else if idx >= dim.to_i64() { dim - 1u32 } else { idx.to_u32() }
+}
+
+priv fn tui_sample_tex_rgba(
+	rgba: [u8],
+	tw: u32, th: u32,
+	sampler: gpu_api.SamplerMode,
+	u: f32, v: f32,
+) -> (f32, f32, f32, f32) {
+	if tw == 0u32 || th == 0u32 {
+		return (1.0f32, 1.0f32, 1.0f32, 1.0f32)
+	}
+	if tw.to_u64() * th.to_u64() > rgba.len() / 4u64 {
+		return (1.0f32, 1.0f32, 1.0f32, 1.0f32)
+	}
+	let repeat = sampler == .NearestRepeat || sampler == .LinearRepeat
+	let ix = tui_tex_axis_idx(u, tw, repeat)
+	let iy = tui_tex_axis_idx(v, th, repeat)
+	let off = (iy.to_u64() * tw.to_u64() + ix.to_u64()) * 4u64
+	let inv = 1.0f32 / 255.0f32
+	(
+		rgba[off].to_f32() * inv,
+		rgba[off + 1u64].to_f32() * inv,
+		rgba[off + 2u64].to_f32() * inv,
+		rgba[off + 3u64].to_f32() * inv,
+	)
+}
+
+priv fn tui_sample_cached(cache: TuiTexCache, has_tex: bool, slot: u64, u: f32, v: f32) -> (f32, f32, f32, f32) {
+	if !has_tex {
+		return (1.0f32, 1.0f32, 1.0f32, 1.0f32)
+	}
+	let tex = cache.textures[slot]
+	tui_sample_tex_rgba(tex.rgba.view_of(), tex.width, tex.height, cache.samplers[slot], u, v)
+}
+
+priv fn tui_grad_t(grad_mode: u32, grad_angle: f32, u: f32, v: f32, aspect: f32) -> f32 {
+	if grad_mode == render.GRAD_LINEAR {
+		let inv_a = if aspect > 0.0f32 { 1.0f32 / aspect } else { 1.0f32 }
+		let ext_x = (if aspect > 1.0f32 { aspect } else { 1.0f32 }) * 0.5f32
+		let ext_y = (if inv_a > 1.0f32 { inv_a } else { 1.0f32 }) * 0.5f32
+		let dx = std.f32.cos(grad_angle)
+		let dy = std.f32.sin(grad_angle)
+		let px = (u - 0.5f32) * 2.0f32 * ext_x
+		let py = (v - 0.5f32) * 2.0f32 * ext_y
+		let denom = 2.0f32 * (std.f32.abs(dx) * ext_x + std.f32.abs(dy) * ext_y)
+		let raw = if denom > 0.0f32 { (px * dx + py * dy) / denom + 0.5f32 } else { 0.5f32 }
+		return std.f32.clamp(raw, 0.0f32, 1.0f32)
+	}
+	let px = u * 2.0f32 - 1.0f32
+	let py = v * 2.0f32 - 1.0f32
+	let r = std.f32.clamp(std.f32.sqrt(px * px + py * py), 0.0f32, 1.0f32)
+	std.f32.pow(r, if grad_angle > 0.0f32 { grad_angle } else { 1.0f32 })
+}
+
+priv fn tui_quad_fill(q: render.Quad2D, u: f32, v: f32, aspect: f32) -> (f32, f32, f32, f32) {
+	let grad_mode = q.grad_mode & 3u32
+	if grad_mode == render.GRAD_NONE {
+		return (q.color.r, q.color.g, q.color.b, q.color.a)
+	}
+	let t = tui_grad_t(grad_mode, q.grad_angle, u, v, aspect)
+	if t <= 0.0f32 { return (q.color.r, q.color.g, q.color.b, q.color.a) }
+	if t >= 1.0f32 { return (q.color2.r, q.color2.g, q.color2.b, q.color2.a) }
+	if q.blend_mode == .Premultiplied {
+		return (
+			q.color.r + (q.color2.r - q.color.r) * t,
+			q.color.g + (q.color2.g - q.color.g) * t,
+			q.color.b + (q.color2.b - q.color.b) * t,
+			q.color.a + (q.color2.a - q.color.a) * t,
+		)
+	}
+	let a0 = q.color.a
+	let a1 = q.color2.a
+	let a = a0 + (a1 - a0) * t
+	if a <= 0.0f32 {
+		return (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+	}
+	let inv_a = 1.0f32 / a
+	let r = (q.color.r * a0 + (q.color2.r * a1 - q.color.r * a0) * t) * inv_a
+	let g = (q.color.g * a0 + (q.color2.g * a1 - q.color.g * a0) * t) * inv_a
+	let b = (q.color.b * a0 + (q.color2.b * a1 - q.color.b * a0) * t) * inv_a
+	(r, g, b, a)
+}
+
+priv fn tui_in_ring(r: f32, param: f32, default_th: f32) -> bool {
+	let th = if param <= 0.001f32 { default_th } else { param }
+	let inner_r = std.f32.clamp(1.0f32 - th, 0.0f32, 0.999f32)
+	r <= 1.0f32 && (inner_r <= 0.0f32 || r >= inner_r)
+}
+
+priv fn tui_quad_shape_mask(q: render.Quad2D, u: f32, v: f32, aspect: f32) -> f32 {
+	let px = u * 2.0f32 - 1.0f32
+	let py = v * 2.0f32 - 1.0f32
+	let r = std.f32.sqrt(px * px + py * py)
+	let inside = match q.shape {
+		render.SHAPE_CIRCLE => r <= 1.0f32,
+		render.SHAPE_RING => tui_in_ring(r, q.shape_param, 0.34f32),
+		render.SHAPE_DIAMOND => std.f32.abs(px) + std.f32.abs(py) <= 1.0f32,
+		render.SHAPE_DASHED_RING => tui_in_ring(r, q.shape_param, 0.06f32) && std.f32.sin(std.f32.atan2(py, px) * 14.0f32) >= 0.0f32,
+		render.SHAPE_PIE => {
+			let frac = std.f32.clamp(q.shape_param, 0.0f32, 1.0f32)
+			if frac <= 0.0f32 || r > 1.0f32 { false }
+			else if frac >= 1.0f32 { true }
+			else {
+				let a = frac * 6.2831853f32
+				let in0 = px >= 0.0f32
+				let in1 = px * std.f32.cos(a) + py * std.f32.sin(a) <= 0.0f32
+				if frac <= 0.5f32 { in0 && in1 } else { in0 || in1 }
+			}
+		},
+		render.SHAPE_ROUNDED_RECT => {
+			let inv_a = if aspect > 0.0f32 { 1.0f32 / aspect } else { 1.0f32 }
+			let ex = (if aspect > 1.0f32 { aspect } else { 1.0f32 }) * 0.5f32
+			let ey = (if inv_a > 1.0f32 { inv_a } else { 1.0f32 }) * 0.5f32
+			let radius = std.f32.clamp(q.shape_param, 0.0f32, 0.5f32)
+			let rqx = std.f32.abs((u - 0.5f32) * 2.0f32 * ex) - ex + radius
+			let rqy = std.f32.abs((v - 0.5f32) * 2.0f32 * ey) - ey + radius
+			let mx = if rqx > 0.0f32 { rqx } else { 0.0f32 }
+			let my = if rqy > 0.0f32 { rqy } else { 0.0f32 }
+			let inner = if rqx > rqy { rqx } else { rqy }
+			std.f32.sqrt(mx * mx + my * my) + (if inner < 0.0f32 { inner } else { 0.0f32 }) - radius <= 0.0f32
+		},
+		_ => true,
+	}
+	if inside { 1.0f32 } else { 0.0f32 }
+}
+
+priv fn tui_commit_shaded_pixel(
+	mut rgba: Vec<u8>,
+	off: u64,
+	out_r: f32, out_g: f32, out_b: f32, out_a: f32,
+	discard_shape: bool,
+	blend: gpu_api.BlendMode,
+) {
+	if !std.f32.is_finite(out_r) || !std.f32.is_finite(out_g)
+		|| !std.f32.is_finite(out_b) || !std.f32.is_finite(out_a)
+	{
+		return ()
+	}
+	if blend == .Premultiplied {
+		if !(out_r > 0.0f32 || out_g > 0.0f32 || out_b > 0.0f32 || out_a > 0.0f32) {
+			return ()
+		}
+	} else if (discard_shape && out_a <= 0.002f32) || (!discard_shape && out_a <= 0.0f32 && blend != .Opaque) {
+		return ()
+	}
+	let sr = std.f32.clamp(out_r, 0.0f32, 1.0f32) * 255.0f32
+	let sg = std.f32.clamp(out_g, 0.0f32, 1.0f32) * 255.0f32
+	let sb = std.f32.clamp(out_b, 0.0f32, 1.0f32) * 255.0f32
+	let qa = std.f32.clamp(out_a, 0.0f32, 1.0f32)
+	rgba[off] = tui_blend_ch(sr, rgba[off], qa, blend)
+	rgba[off + 1u64] = tui_blend_ch(sg, rgba[off + 1u64], qa, blend)
+	rgba[off + 2u64] = tui_blend_ch(sb, rgba[off + 2u64], qa, blend)
+	rgba[off + 3u64] = 255u8
+}
+
+priv fn tui_shade_quad_pixel(
+	mut rgba: Vec<u8>,
+	off: u64,
+	q: render.Quad2D,
+	u: f32, v: f32,
+	aspect: f32,
+	has_sdf: bool,
+	has_tex: bool,
+	tex_cache: TuiTexCache,
+	tex_slot: u64,
+) {
+	let (fr, fg, fb, fa) = tui_quad_fill(q, u, v, aspect)
+	if !std.f32.is_finite(fr) || !std.f32.is_finite(fg)
+		|| !std.f32.is_finite(fb) || !std.f32.is_finite(fa)
+	{
+		return ()
+	}
+	let discard_shape = q.shape != render.SHAPE_RECT
+	let (tr, tg, tb, ta, eff_m) = if q.shape == render.SHAPE_SDF_TEXT {
+		let threshold = if std.f32.is_finite(q.shape_param) && q.shape_param > 0.0f32 { q.shape_param } else { 0.5f32 }
+		let dist = tui_sample_cached(tex_cache, has_tex, tex_slot, u, v).3
+		(1.0f32, 1.0f32, 1.0f32, 1.0f32, if dist >= threshold { 1.0f32 } else { 0.0f32 })
+	} else {
+		let mask = if has_sdf { tui_quad_shape_mask(q, u, v, aspect) } else { 1.0f32 }
+		let (r, g, b, a) = tui_sample_cached(tex_cache, has_tex, tex_slot, u, v)
+		(r, g, b, a, mask)
+	}
+	let rgb_scale = if q.blend_mode == .Premultiplied { eff_m } else { 1.0f32 }
+	tui_commit_shaded_pixel(
+		mut rgba, off,
+		fr * tr * rgb_scale, fg * tg * rgb_scale, fb * tb * rgb_scale, fa * ta * eff_m,
+		discard_shape, q.blend_mode,
+	)
+}
+
+priv fn tui_raster_quad_2d(
+	mut rgba: Vec<u8>,
+	rw: render.RenderWorld,
+	mut tex_cache: TuiTexCache,
+	q: render.Quad2D,
+	w: u32, h: u32,
+	src_w: u32, src_h: u32,
+) {
+	let discard_shape = q.shape != render.SHAPE_RECT
+	let grad_mode = q.grad_mode & 3u32
+	let has_grad = grad_mode != render.GRAD_NONE
+	if !std.f32.is_finite(q.color.a) || (has_grad && !std.f32.is_finite(q.color2.a)) {
+		return ()
+	}
+	if q.blend_mode != .Premultiplied {
+		let max_a = if has_grad && q.color2.a > q.color.a { q.color2.a } else { q.color.a }
+		if (discard_shape && max_a <= 0.002f32) || (!discard_shape && max_a <= 0.0f32 && q.blend_mode != .Opaque) {
+			return ()
+		}
+	}
+	let (px0, py0, px1, py1, px2, py2, px3, py3) = if q.custom_corners {
+		(q.px0, q.py0, q.px1, q.py1, q.px2, q.py2, q.px3, q.py3)
+	} else {
+		if !(q.half_w > 0.0f32 && q.half_h > 0.0f32) {
+			return ()
+		}
+		let lo_x = q.cx - q.half_w; let hi_x = q.cx + q.half_w
+		let lo_y = q.cy - q.half_h; let hi_y = q.cy + q.half_h
+		(lo_x, hi_y, hi_x, hi_y, hi_x, lo_y, lo_x, lo_y)
+	}
+	if !std.f32.is_finite(px0) || !std.f32.is_finite(py0)
+		|| !std.f32.is_finite(px1) || !std.f32.is_finite(py1)
+		|| !std.f32.is_finite(px2) || !std.f32.is_finite(py2)
+		|| !std.f32.is_finite(px3) || !std.f32.is_finite(py3)
+	{
+		return ()
+	}
+	let (rx_lo, ry_lo, rx_hi, ry_hi) = tui_scissor_bounds(q.scissor_x, q.scissor_y, q.scissor_w, q.scissor_h, w, h, src_w, src_h)
+	let wf = w.to_f64(); let hf = h.to_f64()
+	let x0 = (px0.to_f64() + 1.0) * 0.5 * wf; let y0 = (py0.to_f64() + 1.0) * 0.5 * hf
+	let x1 = (px1.to_f64() + 1.0) * 0.5 * wf; let y1 = (py1.to_f64() + 1.0) * 0.5 * hf
+	let x2 = (px2.to_f64() + 1.0) * 0.5 * wf; let y2 = (py2.to_f64() + 1.0) * 0.5 * hf
+	let x3 = (px3.to_f64() + 1.0) * 0.5 * wf; let y3 = (py3.to_f64() + 1.0) * 0.5 * hf
+	let min_x = std.f64.min(std.f64.min(x0, x1), std.f64.min(x2, x3))
+	let max_x = std.f64.max(std.f64.max(x0, x1), std.f64.max(x2, x3))
+	let min_y = std.f64.min(std.f64.min(y0, y1), std.f64.min(y2, y3))
+	let max_y = std.f64.max(std.f64.max(y0, y1), std.f64.max(y2, y3))
+	let has_sdf = q.shape == render.SHAPE_CIRCLE || q.shape == render.SHAPE_RING
+		|| q.shape == render.SHAPE_DIAMOND || q.shape == render.SHAPE_DASHED_RING
+		|| q.shape == render.SHAPE_PIE || q.shape == render.SHAPE_ROUNDED_RECT
+	let has_tex = render.quad_uses_texture(q.shape) && q.texture_id != render.TEX_WHITE
+	let need_uv = has_sdf || has_grad || has_tex || q.shape == render.SHAPE_SDF_TEXT
+	let aspect = if has_sdf || grad_mode == render.GRAD_LINEAR { q.resolved_aspect_for_viewport(w.to_f32(), h.to_f32()) } else { 1.0f32 }
+	let tex_slot = if has_tex { tui_tex_cache_resolve(mut tex_cache, rw, q.texture_id) } else { 0u64 }
+
+	for ry in ry_lo..ry_hi {
+		let py = hf - (ry.to_f64() + 0.5)
+		if py >= min_y && py <= max_y {
+			for rx in rx_lo..rx_hi {
+				let px = rx.to_f64() + 0.5
+				if px >= min_x && px <= max_x {
+					let (in_t1, w1a, w2a) = tui_tri_bary(px, py, x3, y3, x2, y2, x1, y1)
+					let (in_t2, w1b, w2b) = if in_t1 { (false, 0.0f64, 0.0f64) } else { tui_tri_bary(px, py, x3, y3, x1, y1, x0, y0) }
+					if in_t1 || in_t2 {
+						let u = if !need_uv { 0.0f32 } else if in_t1 { tui_bary_interp(q.u0, q.u1, q.u1, w1a, w2a) } else { tui_bary_interp(q.u0, q.u1, q.u0, w1b, w2b) }
+						let v = if !need_uv { 0.0f32 } else if in_t1 { tui_bary_interp(q.v1, q.v1, q.v0, w1a, w2a) } else { tui_bary_interp(q.v1, q.v0, q.v0, w1b, w2b) }
+						let off = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
+						tui_shade_quad_pixel(mut rgba, off, q, u, v, aspect, has_sdf, has_tex, tex_cache, tex_slot)
+					}
+				}
+			}
+		}
+	}
+}
+
+priv fn tui_raster_tri_2d(
+	mut rgba: Vec<u8>,
+	rw: render.RenderWorld,
+	mut tex_cache: TuiTexCache,
+	t: render.Triangle2D,
+	w: u32, h: u32,
+	src_w: u32, src_h: u32,
+) {
+	if !std.f32.is_finite(t.a.x) || !std.f32.is_finite(t.a.y)
+		|| !std.f32.is_finite(t.b.x) || !std.f32.is_finite(t.b.y)
+		|| !std.f32.is_finite(t.c.x) || !std.f32.is_finite(t.c.y)
+	{
+		return ()
+	}
+	let wf = w.to_f64(); let hf = h.to_f64()
+	let ax = (t.a.x.to_f64() + 1.0) * 0.5 * wf; let ay = (t.a.y.to_f64() + 1.0) * 0.5 * hf
+	let bx = (t.b.x.to_f64() + 1.0) * 0.5 * wf; let by = (t.b.y.to_f64() + 1.0) * 0.5 * hf
+	let cx = (t.c.x.to_f64() + 1.0) * 0.5 * wf; let cy = (t.c.y.to_f64() + 1.0) * 0.5 * hf
+	let (rx_lo, ry_lo, rx_hi, ry_hi) = tui_scissor_bounds(t.scissor_x, t.scissor_y, t.scissor_w, t.scissor_h, w, h, src_w, src_h)
+	let min_x = std.f64.min(std.f64.min(ax, bx), cx); let max_x = std.f64.max(std.f64.max(ax, bx), cx)
+	let min_y = std.f64.min(std.f64.min(ay, by), cy); let max_y = std.f64.max(std.f64.max(ay, by), cy)
+	let has_tex = t.texture_id != render.TEX_WHITE
+	let tex_slot = if has_tex { tui_tex_cache_resolve(mut tex_cache, rw, t.texture_id) } else { 0u64 }
+
+	for ry in ry_lo..ry_hi {
+		let py = hf - (ry.to_f64() + 0.5)
+		if py >= min_y && py <= max_y {
+			for rx in rx_lo..rx_hi {
+				let px = rx.to_f64() + 0.5
+				if px >= min_x && px <= max_x {
+					let (hit, w1, w2) = tui_tri_bary(px, py, ax, ay, bx, by, cx, cy)
+					if hit {
+						let cr = tui_bary_interp(t.a.color.r, t.b.color.r, t.c.color.r, w1, w2)
+						let cg = tui_bary_interp(t.a.color.g, t.b.color.g, t.c.color.g, w1, w2)
+						let cb = tui_bary_interp(t.a.color.b, t.b.color.b, t.c.color.b, w1, w2)
+						let ca = tui_bary_interp(t.a.color.a, t.b.color.a, t.c.color.a, w1, w2)
+						let (tr, tg, tb, ta) = if has_tex {
+							let u = tui_bary_interp(t.a.u, t.b.u, t.c.u, w1, w2)
+							let v = tui_bary_interp(t.a.v, t.b.v, t.c.v, w1, w2)
+							tui_sample_cached(tex_cache, true, tex_slot, u, v)
+						} else {
+							(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+						}
+						let off = (ry.to_u64() * w.to_u64() + rx.to_u64()) * 4u64
+						tui_commit_shaded_pixel(mut rgba, off, cr * tr, cg * tg, cb * tb, ca * ta, has_tex, t.blend_mode)
+					}
+				}
+			}
+		}
+	}
+}
+
+priv fn tui_raster_2d_world(
+	rw: render.RenderWorld,
+	mut rgba: Vec<u8>,
+	w: u32, h: u32,
+	src_w: u32, src_h: u32,
+) {
+	let tex_cache = TuiTexCache { ids: [], textures: [], samplers: [] }
+	let order = build_sorted_2d_order(rw)
+	for oi in 0u64..order.len() {
+		let entry = order[oi]
+		if entry.is_tri {
+			tui_raster_tri_2d(mut rgba, rw, mut tex_cache, rw.triangles_2d[entry.index], w, h, src_w, src_h)
+		} else {
+			tui_raster_quad_2d(mut rgba, rw, mut tex_cache, rw.quads_2d[entry.index], w, h, src_w, src_h)
+		}
+	}
+}

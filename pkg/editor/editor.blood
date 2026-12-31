@@ -176,7 +176,7 @@ pub fn editor.render_dashboard_text<W: ecs.Reflect>(ed: editor.EditorController,
 			out.push_str("  ${fields[i].table_name}: ${fields[i].json_value}\n")
 		}
 	}
-	out.push_str(render.render_tui_from_2d(rw, 48u32, 14u32, false))
+	out.push_str(render.render_tui_2d_with_source_size(rw, 48u32, 14u32, ed.viewport_width, ed.viewport_height, false))
 	try { out.to_str()? } catch { std.Malformed { .. } => "<editor-render-error>" }
 }
 
@@ -197,10 +197,92 @@ priv fn truncate_ascii(s: str, max_len: u64) -> str {
 	s[0u64..cut].clone()
 }
 
+// Exact screen-space rational bounds for the preview inner rect:
+// inner_x in [-0.505, 0.445] -> [99/400, 289/400] (span 190/400)
+// inner_y in [-0.745, 0.775] -> top-down [45/400, 349/400] (span 304/400)
+priv const PREVIEW_VP_DEN: u64 = 400u64
+priv const PREVIEW_VP_X0_NUM: u64 = 99u64
+priv const PREVIEW_VP_W_NUM: u64 = 190u64
+priv const PREVIEW_VP_Y0_NUM: u64 = 45u64
+priv const PREVIEW_VP_H_NUM: u64 = 304u64
+
+// Maps source coordinate `coord` in `[0, src_dim]` into destination pixels using exact
+// rational arithmetic and rounds with top-left pixel-center coverage `ceil(v - 0.5)`.
+priv fn editor_preview_axis_px(
+	full_dim: u32,
+	src_dim: u32,
+	coord: u64,
+	orig_num: u64,
+	span_num: u64,
+) -> u32 {
+	if full_dim == 0u32 || src_dim == 0u32 {
+		return 0u32
+	}
+	let fd = full_dim.to_u64()
+	let sd = src_dim.to_u64()
+	let c = if coord < sd { coord } else { sd }
+	let p1 = fd * orig_num
+	let q1 = p1 / PREVIEW_VP_DEN
+	let r1 = p1 % PREVIEW_VP_DEN
+	let ps = fd * span_num
+	let q_s = ps / PREVIEW_VP_DEN
+	let r_s = ps % PREVIEW_VP_DEN
+	let p2 = q_s * c
+	let q2 = p2 / sd
+	let r2 = p2 % sd
+	let den = PREVIEW_VP_DEN * sd
+	let rem = r1 * sd + r2 * PREVIEW_VP_DEN + r_s * c
+	let q = q1 + q2 + rem / den
+	let r = rem % den
+	if r * 2u64 > den {
+		q += 1u64
+	}
+	if q > fd { full_dim } else { q.to_u32() }
+}
+
+priv fn editor_map_preview_scissor(
+	src_sx: u32, src_sy: u32, src_sw: u32, src_sh: u32,
+	src_w: u32, src_h: u32,
+	vp_sc_x0: u32, vp_sc_y0: u32, vp_sc_x1: u32, vp_sc_y1: u32,
+	full_w: u32, full_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+	if vp_sc_x1 <= vp_sc_x0 || vp_sc_y1 <= vp_sc_y0 {
+		return .None
+	}
+	if src_sw == 0u32 || src_sh == 0u32 {
+		return .Some((vp_sc_x0, vp_sc_y0, vp_sc_x1 - vp_sc_x0, vp_sc_y1 - vp_sc_y0))
+	}
+	if src_sx >= src_w || src_sy >= src_h {
+		return .None
+	}
+	let sx0 = src_sx.to_u64()
+	let sy0 = src_sy.to_u64()
+	let sx1 = sx0 + src_sw.to_u64()
+	let sy1 = sy0 + src_sh.to_u64()
+	let mx0 = editor_preview_axis_px(full_w, src_w, sx0, PREVIEW_VP_X0_NUM, PREVIEW_VP_W_NUM)
+	let my0 = editor_preview_axis_px(full_h, src_h, sy0, PREVIEW_VP_Y0_NUM, PREVIEW_VP_H_NUM)
+	let mx1 = editor_preview_axis_px(full_w, src_w, sx1, PREVIEW_VP_X0_NUM, PREVIEW_VP_W_NUM)
+	let my1 = editor_preview_axis_px(full_h, src_h, sy1, PREVIEW_VP_Y0_NUM, PREVIEW_VP_H_NUM)
+	let ix0 = if mx0 > vp_sc_x0 { mx0 } else { vp_sc_x0 }
+	let iy0 = if my0 > vp_sc_y0 { my0 } else { vp_sc_y0 }
+	let ix1 = if mx1 < vp_sc_x1 { mx1 } else { vp_sc_x1 }
+	let iy1 = if my1 < vp_sc_y1 { my1 } else { vp_sc_y1 }
+	if ix1 <= ix0 || iy1 <= iy0 {
+		return .None
+	}
+	.Some((ix0, iy0, ix1 - ix0, iy1 - iy0))
+}
+
+/// Builds the editor GUI `RenderWorld` with an embedded preview of `game_rw`.
+/// `src_width` and `src_height` are the source render target pixel dimensions used to remap
+/// `game_rw` scissor rects into the preview viewport (defaulting to `ed.viewport_width` and
+/// `ed.viewport_height` when 0).
 pub fn editor.build_gui_render_world<W: ecs.Reflect>(
 	ed: editor.EditorController,
 	w: W,
 	game_rw: render.RenderWorld,
+	src_width: u32,
+	src_height: u32,
 ) -> render.RenderWorld {
 	let rw = render.RenderWorld.new()
 	rw.clear_color = gpu_api.ClearColor { r: 0.06f32, g: 0.07f32, b: 0.10f32, a: 1.0f32 }
@@ -247,49 +329,126 @@ pub fn editor.build_gui_render_world<W: ecs.Reflect>(
 	let inner_h = vp_h - 0.08f32
 	let inner_cx = inner_x0 + inner_w * 0.5f32
 	let inner_cy = inner_y0 + inner_h * 0.5f32
-	rw.custom_textures = game_rw.custom_textures.clone()
+	rw.copy_textures_from(game_rw)
+	let full_w = if ed.viewport_width > 0u32 { ed.viewport_width } else { 640u32 }
+	let full_h = if ed.viewport_height > 0u32 { ed.viewport_height } else { 360u32 }
+	let full_wf = full_w.to_f32()
+	let full_hf = full_h.to_f32()
+	let src_w = if src_width > 0u32 { src_width } else { full_w }
+	let src_h = if src_height > 0u32 { src_height } else { full_h }
+	let vp_sc_x0 = editor_preview_axis_px(full_w, 1u32, 0u64, PREVIEW_VP_X0_NUM, PREVIEW_VP_W_NUM)
+	let vp_sc_x1 = editor_preview_axis_px(full_w, 1u32, 1u64, PREVIEW_VP_X0_NUM, PREVIEW_VP_W_NUM)
+	let vp_sc_y0 = editor_preview_axis_px(full_h, 1u32, 0u64, PREVIEW_VP_Y0_NUM, PREVIEW_VP_H_NUM)
+	let vp_sc_y1 = editor_preview_axis_px(full_h, 1u32, 1u64, PREVIEW_VP_Y0_NUM, PREVIEW_VP_H_NUM)
 	let sx_vp = inner_w * 0.5f32
 	let sy_vp = inner_h * 0.5f32
-	let vp_aspect = sx_vp / sy_vp
-	for i in 0..game_rw.quads_2d.len() {
-		let q = game_rw.quads_2d[i]
-		if q.custom_corners {
-			let n0x = std.f32.clamp(inner_cx + q.px0 * sx_vp, inner_x0, inner_x0 + inner_w)
-			let n0y = std.f32.clamp(inner_cy + q.py0 * sy_vp, inner_y0, inner_y0 + inner_h)
-			let n1x = std.f32.clamp(inner_cx + q.px1 * sx_vp, inner_x0, inner_x0 + inner_w)
-			let n1y = std.f32.clamp(inner_cy + q.py1 * sy_vp, inner_y0, inner_y0 + inner_h)
-			let n2x = std.f32.clamp(inner_cx + q.px2 * sx_vp, inner_x0, inner_x0 + inner_w)
-			let n2y = std.f32.clamp(inner_cy + q.py2 * sy_vp, inner_y0, inner_y0 + inner_h)
-			let n3x = std.f32.clamp(inner_cx + q.px3 * sx_vp, inner_x0, inner_x0 + inner_w)
-			let n3y = std.f32.clamp(inner_cy + q.py3 * sy_vp, inner_y0, inner_y0 + inner_h)
-			rw.quads_2d.push(render.Quad2D {
-				cx: inner_cx + q.cx * sx_vp, cy: inner_cy + q.cy * sy_vp,
-				half_w: 0.0f32, half_h: 0.0f32,
-				color: q.color, shape: q.shape, texture_id: q.texture_id,
-				u0: q.u0, v0: q.v0, u1: q.u1, v1: q.v1,
-				custom_corners: true,
-				px0: n0x, py0: n0y, px1: n1x, py1: n1y, px2: n2x, py2: n2y, px3: n3x, py3: n3y,
-				blend_mode: q.blend_mode, shape_param: q.shape_param, aspect: q.aspect * vp_aspect,
-				color2: q.color2, grad_mode: q.grad_mode, grad_angle: q.grad_angle,
-			})
+	let order_2d = render.sorted_2d_order(game_rw)
+	for oi in 0u64..order_2d.len() {
+		let entry = order_2d[oi]
+		if entry.is_tri {
+			let t = game_rw.triangles_2d()[entry.index]
+			let ax = inner_cx + t.a.x * sx_vp
+			let ay = inner_cy + t.a.y * sy_vp
+			let bx = inner_cx + t.b.x * sx_vp
+			let by = inner_cy + t.b.y * sy_vp
+			let cx = inner_cx + t.c.x * sx_vp
+			let cy = inner_cy + t.c.y * sy_vp
+			let min_x = std.f32.min(std.f32.min(ax, bx), cx)
+			let max_x = std.f32.max(std.f32.max(ax, bx), cx)
+			let min_y = std.f32.min(std.f32.min(ay, by), cy)
+			let max_y = std.f32.max(std.f32.max(ay, by), cy)
+			if max_x >= inner_x0 && min_x <= inner_x0 + inner_w && max_y >= inner_y0 && min_y <= inner_y0 + inner_h {
+				if editor_map_preview_scissor(
+					t.scissor_x, t.scissor_y, t.scissor_w, t.scissor_h,
+					src_w, src_h, vp_sc_x0, vp_sc_y0, vp_sc_x1, vp_sc_y1, full_w, full_h,
+				) is .Some((sc_x, sc_y, sc_w, sc_h)) {
+					rw.push_triangle(render.Triangle2D {
+						a: render.Vertex2D { x: ax, y: ay, u: t.a.u, v: t.a.v, color: t.a.color },
+						b: render.Vertex2D { x: bx, y: by, u: t.b.u, v: t.b.v, color: t.b.color },
+						c: render.Vertex2D { x: cx, y: cy, u: t.c.u, v: t.c.v, color: t.c.color },
+						texture_id: t.texture_id,
+						blend_mode: t.blend_mode,
+						scissor_x: sc_x,
+						scissor_y: sc_y,
+						scissor_w: sc_w,
+						scissor_h: sc_h,
+						z_order: 0.0f32,
+						custom_material: t.custom_material,
+					})
+				}
+			}
 		} else {
-			let ncx = inner_cx + q.cx * sx_vp
-			let ncy = inner_cy + q.cy * sy_vp
-			let nhw = q.half_w * sx_vp
-			let nhh = q.half_h * sy_vp
-			if ncx + nhw >= inner_x0 && ncx - nhw <= inner_x0 + inner_w && ncy + nhh >= inner_y0 && ncy - nhh <= inner_y0 + inner_h {
-				rw.quads_2d.push(render.Quad2D {
-					cx: ncx, cy: ncy, half_w: nhw, half_h: nhh,
-					color: q.color, shape: q.shape, texture_id: q.texture_id,
-					u0: q.u0, v0: q.v0, u1: q.u1, v1: q.v1,
-					blend_mode: q.blend_mode, shape_param: q.shape_param, aspect: q.aspect * vp_aspect,
-					color2: q.color2, grad_mode: q.grad_mode, grad_angle: q.grad_angle,
-				})
+			let q = game_rw.quads_2d()[entry.index]
+			if q.custom_corners {
+				let n0x = inner_cx + q.px0 * sx_vp
+				let n0y = inner_cy + q.py0 * sy_vp
+				let n1x = inner_cx + q.px1 * sx_vp
+				let n1y = inner_cy + q.py1 * sy_vp
+				let n2x = inner_cx + q.px2 * sx_vp
+				let n2y = inner_cy + q.py2 * sy_vp
+				let n3x = inner_cx + q.px3 * sx_vp
+				let n3y = inner_cy + q.py3 * sy_vp
+				let min_x = std.f32.min(std.f32.min(n0x, n1x), std.f32.min(n2x, n3x))
+				let max_x = std.f32.max(std.f32.max(n0x, n1x), std.f32.max(n2x, n3x))
+				let min_y = std.f32.min(std.f32.min(n0y, n1y), std.f32.min(n2y, n3y))
+				let max_y = std.f32.max(std.f32.max(n0y, n1y), std.f32.max(n2y, n3y))
+				if max_x >= inner_x0 && min_x <= inner_x0 + inner_w && max_y >= inner_y0 && min_y <= inner_y0 + inner_h {
+					if editor_map_preview_scissor(
+						q.scissor_x, q.scissor_y, q.scissor_w, q.scissor_h,
+						src_w, src_h, vp_sc_x0, vp_sc_y0, vp_sc_x1, vp_sc_y1, full_w, full_h,
+					) is .Some((sc_x, sc_y, sc_w, sc_h)) {
+						let pq = render.Quad2D {
+							cx: inner_cx + q.cx * sx_vp, cy: inner_cy + q.cy * sy_vp,
+							half_w: 0.0f32, half_h: 0.0f32,
+							color: q.color, shape: q.shape, texture_id: q.texture_id,
+							u0: q.u0, v0: q.v0, u1: q.u1, v1: q.v1,
+							custom_corners: true,
+							px0: n0x, py0: n0y, px1: n1x, py1: n1y, px2: n2x, py2: n2y, px3: n3x, py3: n3y,
+							blend_mode: q.blend_mode, shape_param: q.shape_param, aspect: 0.0f32,
+							color2: q.color2, grad_mode: q.grad_mode, grad_angle: q.grad_angle,
+							scissor_x: sc_x, scissor_y: sc_y, scissor_w: sc_w, scissor_h: sc_h,
+							crisp_edges: q.crisp_edges,
+							z_order: 0.0f32,
+							custom_material: q.custom_material,
+						}
+						if std.f32.is_finite(q.aspect) && q.aspect > 0.0f32 {
+							pq.aspect = pq.resolved_aspect_for_viewport(full_wf, full_hf)
+						}
+						rw.push_quad(pq)
+					}
+				}
+			} else {
+				let ncx = inner_cx + q.cx * sx_vp
+				let ncy = inner_cy + q.cy * sy_vp
+				let nhw = q.half_w * sx_vp
+				let nhh = q.half_h * sy_vp
+				if ncx + nhw >= inner_x0 && ncx - nhw <= inner_x0 + inner_w && ncy + nhh >= inner_y0 && ncy - nhh <= inner_y0 + inner_h {
+					if editor_map_preview_scissor(
+						q.scissor_x, q.scissor_y, q.scissor_w, q.scissor_h,
+						src_w, src_h, vp_sc_x0, vp_sc_y0, vp_sc_x1, vp_sc_y1, full_w, full_h,
+					) is .Some((sc_x, sc_y, sc_w, sc_h)) {
+						let pq = render.Quad2D {
+							cx: ncx, cy: ncy, half_w: nhw, half_h: nhh,
+							color: q.color, shape: q.shape, texture_id: q.texture_id,
+							u0: q.u0, v0: q.v0, u1: q.u1, v1: q.v1,
+							blend_mode: q.blend_mode, shape_param: q.shape_param, aspect: 0.0f32,
+							color2: q.color2, grad_mode: q.grad_mode, grad_angle: q.grad_angle,
+							scissor_x: sc_x, scissor_y: sc_y, scissor_w: sc_w, scissor_h: sc_h,
+							crisp_edges: q.crisp_edges,
+							z_order: 0.0f32,
+							custom_material: q.custom_material,
+						}
+						if std.f32.is_finite(q.aspect) && q.aspect > 0.0f32 {
+							pq.aspect = pq.resolved_aspect_for_viewport(full_wf, full_hf)
+						}
+						rw.push_quad(pq)
+					}
+				}
 			}
 		}
 	}
 	let draw3d_count = game_rw.pbr_draws.len() + game_rw.skinned_draws.len() + game_rw.billboards_3d.len()
-	rw.push_text_2d(vp_x0 + 0.02f32, 0.822f32, 0.017f32, 0.036f32, "LIVE VIEWPORT  QUADS:${game_rw.quads_2d.len()}  3D:${draw3d_count}", accent)
+	rw.push_text_2d(vp_x0 + 0.02f32, 0.822f32, 0.017f32, 0.036f32, "LIVE VIEWPORT  QUADS:${game_rw.quads_2d().len()}  3D:${draw3d_count}", accent)
 
 	rw.push_panel_2d(-0.52f32, -1.00f32, 0.98f32, 0.22f32, bg_panel, border_col, 0.008f32)
 	rw.push_text_2d(-0.495f32, -0.81f32, 0.018f32, 0.038f32, "CONSOLE  AGENT RPC ACTIVE", accent)
@@ -391,8 +550,8 @@ test "editor executes all mutations as agent transactions" {
 	let game_rw = render.RenderWorld.new()
 	game_rw.hud_lines.push("TICK 12  SCORE 400")
 	game_rw.push_circle_2d(0.0f32, 0.0f32, 0.2f32, 0.2f32, render.Color.rgb(0.2f32, 0.9f32, 0.4f32))
-	let gui_rw = editor.build_gui_render_world(ed, w, game_rw)
-	assert(gui_rw.quads_2d.len() > 40u64)
+	let gui_rw = editor.build_gui_render_world(ed, w, game_rw, ed.viewport_width, ed.viewport_height)
+	assert(gui_rw.quads_2d().len() > 40u64)
 
 	let action = editor.handle_gui_click(mut ed, mut w, -0.88f32, 0.88f32, 7u64)
 	assert(action == "spawn")
@@ -418,4 +577,385 @@ test "handle_gui_click ignores hierarchy rows past the 22 drawn rows" {
 	assert(ed.selected == .Some(ents[21]))
 	assert(editor.handle_gui_click(mut ed, mut w, -0.8f32, -0.90f32, 3u64) == "none")
 	assert(ed.selected == .Some(ents[21]))
+}
+
+test "build_gui_render_world previews triangle-only Draw2D submissions and preserves z-order" {
+	let w = EdTestWorld {
+		entities: ecs.Entities.new(),
+		positions: ecs.Sparse.new<EdPos>(),
+		config: ecs.Resource.new(EdConfig { gravity: -9.8f32 }, 0u64),
+	}
+	let ed = editor.EditorController.new()
+
+	let game_rw = render.RenderWorld.new()
+	let d = render.Draw2D.new_ndc()
+	d.set_z_order(5.0f32)
+	d.triangle(
+		spatial.Vec2.new(-0.5f32, -0.5f32),
+		spatial.Vec2.new(0.5f32, -0.5f32),
+		spatial.Vec2.new(0.0f32, 0.5f32),
+		render.Color.rgb(1.0f32, 0.2f32, 0.1f32),
+	)
+	d.set_z_order(-2.0f32)
+	d.triangle(
+		spatial.Vec2.new(-0.8f32, -0.8f32),
+		spatial.Vec2.new(0.8f32, -0.8f32),
+		spatial.Vec2.new(0.0f32, 0.8f32),
+		render.Color.rgb(0.1f32, 0.2f32, 1.0f32),
+	)
+	d.flush_into(mut game_rw)
+	assert(game_rw.quads_2d().is_empty() && game_rw.triangles_2d().len() == 2u64)
+
+	let gui_rw = editor.build_gui_render_world(ed, w, game_rw, ed.viewport_width, ed.viewport_height)
+	assert(gui_rw.triangles_2d().len() == 2u64)
+	// Lower z_order (-2.0 blue) sorts before higher z_order (5.0 red), and both are mapped inside the viewport.
+	assert(gui_rw.triangles_2d()[0].a.color.b > 0.9f32 && gui_rw.triangles_2d()[1].a.color.r > 0.9f32)
+	assert(gui_rw.triangles_2d()[0].a.x >= -0.51f32 && gui_rw.triangles_2d()[0].b.x <= 0.45f32)
+	assert(gui_rw.triangles_2d()[0].a.y >= -0.75f32 && gui_rw.triangles_2d()[0].c.y <= 0.77f32)
+
+	// Dashboard text TUI preview also renders triangle-only Draw2D submissions.
+	game_rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	let dash = editor.render_dashboard_text(ed, w, game_rw)
+	assert(dash.contains("BLOODY EDITOR"))
+	assert(dash.contains(":") || dash.contains("-") || dash.contains("=") || dash.contains("+") || dash.contains("*") || dash.contains("#") || dash.contains("%") || dash.contains("@"))
+}
+
+test "build_gui_render_world preserves unclamped fullscreen triangles, maps source scissors, and copies reserved textures" {
+	let w = EdTestWorld {
+		entities: ecs.Entities.new(),
+		positions: ecs.Sparse.new<EdPos>(),
+		config: ecs.Resource.new(EdConfig { gravity: -9.8f32 }, 0u64),
+	}
+	let ed = editor.EditorController.new()
+	ed.viewport_width = 640u32
+	ed.viewport_height = 360u32
+
+	let game_rw = render.RenderWorld.new()
+	game_rw.camera_2d = render.Camera2D.new(0.0f32, 0.0f32, 1.0f32, 0.0f32, 100.0f32, 100.0f32)
+	let res_tex = render.resolve_texture_data(game_rw, render.TEX_WHITE)
+	res_tex.rgba[0] = 42u8
+	res_tex.rgba[1] = 84u8
+	res_tex.rgba[2] = 126u8
+	assert(game_rw.register_reserved_texture(render.RESERVED_SLOT_MIN, move res_tex, render.ReservedTextureOptions { sampler: .NearestRepeat }))
+
+	// 1. Fullscreen triangle (-1,-1), (3,-1), (-1,3) with no source scissor: must NOT clamp vertices independently.
+	game_rw.push_triangle(render.Triangle2D.solid(
+		-1.0f32, -1.0f32, 3.0f32, -1.0f32, -1.0f32, 3.0f32,
+		render.Color.rgb(1.0f32, 0.5f32, 0.0f32),
+	))
+	// 2. Fullscreen triangle with source scissor (25, 10, 50, 40) on 100x100 source viewport.
+	let t_sc = render.Triangle2D.solid(
+		-1.0f32, -1.0f32, 3.0f32, -1.0f32, -1.0f32, 3.0f32,
+		render.Color.rgb(0.0f32, 1.0f32, 0.5f32),
+	)
+	t_sc.scissor_x = 25u32
+	t_sc.scissor_y = 10u32
+	t_sc.scissor_w = 50u32
+	t_sc.scissor_h = 40u32
+	game_rw.push_triangle(t_sc)
+	// 3. Triangle with source scissor completely outside source viewport must be culled.
+	let t_out = render.Triangle2D.solid(
+		-1.0f32, -1.0f32, 3.0f32, -1.0f32, -1.0f32, 3.0f32,
+		render.Color.rgb(0.5f32, 0.0f32, 1.0f32),
+	)
+	t_out.scissor_x = 200u32
+	t_out.scissor_y = 0u32
+	t_out.scissor_w = 20u32
+	t_out.scissor_h = 20u32
+	game_rw.push_triangle(t_out)
+
+	let gui_rw = editor.build_gui_render_world(ed, w, game_rw, 100u32, 100u32)
+	assert(gui_rw.triangles_2d().len() == 2u64)
+
+	// Unclamped projected vertices: b.x extends beyond inner_x0 + inner_w (~0.445) and c.y beyond inner_y0 + inner_h (~0.775).
+	let t0 = gui_rw.triangles_2d()[0]
+	assert(t0.b.x > 0.50f32 && t0.c.y > 0.80f32)
+	assert(t0.scissor_w > 0u32 && t0.scissor_h > 0u32)
+	assert(t0.scissor_x + t0.scissor_w <= 640u32 && t0.scissor_y + t0.scissor_h <= 360u32)
+
+	// Source scissor is mapped strictly inside the full preview viewport scissor.
+	let t1 = gui_rw.triangles_2d()[1]
+	assert(t1.scissor_x > t0.scissor_x && t1.scissor_y > t0.scissor_y)
+	assert(t1.scissor_w < t0.scissor_w && t1.scissor_h < t0.scissor_h)
+	assert(t1.scissor_x + t1.scissor_w < t0.scissor_x + t0.scissor_w)
+	assert(t1.scissor_y + t1.scissor_h < t0.scissor_y + t0.scissor_h)
+
+	// Reserved texture data and sampler are preserved in the preview RenderWorld.
+	let copied_tex = render.resolve_texture_data(gui_rw, render.RESERVED_SLOT_MIN)
+	assert(copied_tex.rgba[0] == 42u8 && copied_tex.rgba[1] == 84u8 && copied_tex.rgba[2] == 126u8)
+	assert(render.resolve_texture_sampler(gui_rw, render.RESERVED_SLOT_MIN) == .NearestRepeat)
+}
+
+test "build_gui_render_world maps viewport scissors using source target size and preserves custom_material" {
+	let w = EdTestWorld {
+		entities: ecs.Entities.new(),
+		positions: ecs.Sparse.new<EdPos>(),
+		config: ecs.Resource.new(EdConfig { gravity: -9.8f32 }, 0u64),
+	}
+	let ed = editor.EditorController.new()
+	ed.viewport_width = 640u32
+	ed.viewport_height = 360u32
+
+	// game_rw keeps default Camera2D (1280x720), while Draw2D.new_viewport(640, 360) emits
+	// scissor coordinates in 640x360 target space. Full-target clip must map to 100% of preview.
+	let game_rw = render.RenderWorld.new()
+	let d = render.Draw2D.new_viewport(640.0f32, 360.0f32)
+	d.push_clip(0.0f32, 0.0f32, 640.0f32, 360.0f32)
+	d.triangle(
+		spatial.Vec2.new(0.0f32, 0.0f32),
+		spatial.Vec2.new(640.0f32, 0.0f32),
+		spatial.Vec2.new(320.0f32, 360.0f32),
+		render.Color.rgb(1.0f32, 0.0f32, 0.0f32),
+	)
+	d.pop_clip()
+	d.flush_into(mut game_rw)
+
+	// Reference unclipped triangle plus custom_material on triangle, custom-corner quad, and axis-aligned quad.
+	game_rw.push_triangle(render.Triangle2D {
+		a: render.Vertex2D { x: -0.5f32, y: -0.5f32, color: render.Color.rgb(0.0f32, 1.0f32, 0.0f32) },
+		b: render.Vertex2D { x: 0.5f32, y: -0.5f32, color: render.Color.rgb(0.0f32, 1.0f32, 0.0f32) },
+		c: render.Vertex2D { x: 0.0f32, y: 0.5f32, color: render.Color.rgb(0.0f32, 1.0f32, 0.0f32) },
+		custom_material: 11u32,
+	})
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 0.25f32, half_h: 0.25f32,
+		color: render.Color.rgb(0.2f32, 0.4f32, 0.9f32),
+		custom_material: 22u32,
+	})
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32,
+		color: render.Color.rgb(0.9f32, 0.4f32, 0.2f32),
+		custom_corners: true,
+		px0: -0.2f32, py0: 0.2f32, px1: 0.2f32, py1: 0.2f32, px2: 0.2f32, py2: -0.2f32, px3: -0.2f32, py3: -0.2f32,
+		custom_material: 33u32,
+	})
+
+	let gui_rw = editor.build_gui_render_world(ed, w, game_rw, 640u32, 360u32)
+	assert(gui_rw.triangles_2d().len() == 2u64)
+	let t_full_clip = gui_rw.triangles_2d()[0]
+	let t_unclipped = gui_rw.triangles_2d()[1]
+	assert(t_full_clip.scissor_x == t_unclipped.scissor_x)
+	assert(t_full_clip.scissor_y == t_unclipped.scissor_y)
+	assert(t_full_clip.scissor_w == t_unclipped.scissor_w)
+	assert(t_full_clip.scissor_h == t_unclipped.scissor_h)
+	assert(t_unclipped.custom_material == 11u32)
+
+	let saw_axis_mat = false
+	let saw_corner_mat = false
+	for i in 0u64..gui_rw.quads_2d().len() {
+		let q = gui_rw.quads_2d()[i]
+		if q.custom_material == 22u32 && !q.custom_corners { saw_axis_mat = true }
+		if q.custom_material == 33u32 && q.custom_corners { saw_corner_mat = true }
+	}
+	assert(saw_axis_mat && saw_corner_mat)
+}
+
+test "R4-3-4 & R4-3-5: preview quads recompute explicit aspect in destination pixel space and dashboard TUI scales scissors" {
+	let w = EdTestWorld {
+		entities: ecs.Entities.new(),
+		positions: ecs.Sparse.new<EdPos>(),
+		config: ecs.Resource.new(EdConfig { gravity: -9.8f32 }, 0u64),
+	}
+	let ed = editor.EditorController.new()
+	ed.viewport_width = 640u32
+	ed.viewport_height = 360u32
+
+	let game_rw = render.RenderWorld.new()
+	// Fullscreen square (aspect = 1.0) occupies 304 x 273.6 pixels in the 640x360 editor preview -> aspect ~= 1.1111.
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(1.0f32, 0.5f32, 0.2f32),
+		shape: render.SHAPE_ROUNDED_RECT, shape_param: 0.1f32,
+		aspect: 1.0f32, custom_material: 41u32,
+	})
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32,
+		color: render.Color.rgb(0.2f32, 0.8f32, 0.5f32),
+		shape: render.SHAPE_ROUNDED_RECT, shape_param: 0.1f32,
+		custom_corners: true,
+		px0: -1.0f32, py0: 1.0f32, px1: 1.0f32, py1: 1.0f32,
+		px2: 1.0f32, py2: -1.0f32, px3: -1.0f32, py3: -1.0f32,
+		aspect: 1.0f32, custom_material: 42u32,
+	})
+	// 100x100 px square in a 640x360 source occupies 47.5 x 76.0 px in preview -> aspect = 0.625.
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 100.0f32 / 640.0f32, half_h: 100.0f32 / 360.0f32,
+		color: render.Color.rgb(0.3f32, 0.4f32, 1.0f32),
+		aspect: 1.0f32, custom_material: 43u32,
+	})
+	// Unset aspect (0.0) remains unset (0.0) so batching resolves it dynamically.
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 0.5f32, half_h: 0.5f32,
+		color: render.Color.rgb(0.9f32, 0.9f32, 0.9f32),
+		aspect: 0.0f32, custom_material: 44u32,
+	})
+
+	let gui_rw = editor.build_gui_render_world(ed, w, game_rw, 640u32, 360u32)
+	let expected_full = 304.0f32 / 273.6f32
+	let checked: u32 = 0u32
+	for i in 0u64..gui_rw.quads_2d().len() {
+		let q = gui_rw.quads_2d()[i]
+		if q.custom_material == 41u32 {
+			assert(std.f32.abs(q.aspect - expected_full) < 0.002f32)
+			checked += 1u32
+		} else if q.custom_material == 42u32 {
+			assert(std.f32.abs(q.aspect - expected_full) < 0.002f32)
+			checked += 1u32
+		} else if q.custom_material == 43u32 {
+			assert(std.f32.abs(q.aspect - 0.625f32) < 0.002f32)
+			checked += 1u32
+		} else if q.custom_material == 44u32 {
+			assert(q.aspect == 0.0f32)
+			checked += 1u32
+		}
+	}
+	assert(checked == 4u32)
+
+	// Dashboard text TUI scales source pixel scissors using ed.viewport_width x ed.viewport_height (640x360 -> 48x14).
+	let sc_rw = render.RenderWorld.new()
+	sc_rw.clear_color = gpu_api.ClearColor { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 }
+	sc_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+		scissor_x: 320u32, scissor_y: 0u32, scissor_w: 320u32, scissor_h: 360u32,
+	})
+	let dash = editor.render_dashboard_text(ed, w, sc_rw)
+	let bright: u32 = 0u32
+	for ch in dash.chars() {
+		if ch == 64u32 { bright += 1u32 }
+	}
+	assert(bright == 24u32 * 14u32)
+}
+
+test "R6: preview scissor rounding follows top-left pixel-center coverage on half-pixel ties and boundaries" {
+	let w = EdTestWorld {
+		entities: ecs.Entities.new(),
+		positions: ecs.Sparse.new<EdPos>(),
+		config: ecs.Resource.new(EdConfig { gravity: -9.8f32 }, 0u64),
+	}
+	let ed = editor.EditorController.new()
+	ed.viewport_width = 640u32
+	ed.viewport_height = 360u32
+
+	let game_rw = render.RenderWorld.new()
+	// 1. Source [36, 37) on 640px maps to [175.5, 175.975) in editor preview; must keep covered column 175 -> [175, 176).
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(1.0f32, 0.2f32, 0.2f32),
+		scissor_x: 36u32, scissor_y: 0u32, scissor_w: 1u32, scissor_h: 360u32,
+		custom_material: 51u32,
+	})
+	// 2. Adjacent partition [0, 36) and [36, 640) meet at exact column 175 with no gap or overlap.
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(0.2f32, 1.0f32, 0.2f32),
+		scissor_x: 0u32, scissor_y: 0u32, scissor_w: 36u32, scissor_h: 360u32,
+		custom_material: 52u32,
+	})
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(0.2f32, 0.2f32, 1.0f32),
+		scissor_x: 36u32, scissor_y: 0u32, scissor_w: 604u32, scissor_h: 360u32,
+		custom_material: 53u32,
+	})
+	// 3. Overflowing source scissor [630, 730) clamps to viewport right edge; out-of-bounds [640, 650) is culled.
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(1.0f32, 1.0f32, 0.2f32),
+		scissor_x: 630u32, scissor_y: 0u32, scissor_w: 100u32, scissor_h: 360u32,
+		custom_material: 54u32,
+	})
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(1.0f32, 0.2f32, 1.0f32),
+		scissor_x: 640u32, scissor_y: 0u32, scissor_w: 10u32, scissor_h: 360u32,
+		custom_material: 55u32,
+	})
+
+	// 4. R7: Source rows [25, 26) at 640x360 map to exact [59.5, 60.26) -> [59, 60) preserving row 59.
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(0.2f32, 1.0f32, 1.0f32),
+		scissor_x: 0u32, scissor_y: 25u32, scissor_w: 640u32, scissor_h: 1u32,
+		custom_material: 56u32,
+	})
+	// Adjacent vertical partition [0, 25) and [25, 360) meet at exact row 59 with no gap or overlap.
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(0.5f32, 0.8f32, 0.2f32),
+		scissor_x: 0u32, scissor_y: 0u32, scissor_w: 640u32, scissor_h: 25u32,
+		custom_material: 57u32,
+	})
+	game_rw.push_quad(render.Quad2D {
+		cx: 0.0f32, cy: 0.0f32, half_w: 1.0f32, half_h: 1.0f32,
+		color: render.Color.rgb(0.8f32, 0.5f32, 0.2f32),
+		scissor_x: 0u32, scissor_y: 25u32, scissor_w: 640u32, scissor_h: 335u32,
+		custom_material: 58u32,
+	})
+
+	// Direct exact rational boundary checks on 640x360.
+	assert(editor_preview_axis_px(640u32, 640u32, 36u64, PREVIEW_VP_X0_NUM, PREVIEW_VP_W_NUM) == 175u32)
+	assert(editor_preview_axis_px(640u32, 640u32, 37u64, PREVIEW_VP_X0_NUM, PREVIEW_VP_W_NUM) == 176u32)
+	assert(editor_preview_axis_px(360u32, 360u32, 0u64, PREVIEW_VP_Y0_NUM, PREVIEW_VP_H_NUM) == 40u32)
+	assert(editor_preview_axis_px(360u32, 360u32, 25u64, PREVIEW_VP_Y0_NUM, PREVIEW_VP_H_NUM) == 59u32)
+	assert(editor_preview_axis_px(360u32, 360u32, 26u64, PREVIEW_VP_Y0_NUM, PREVIEW_VP_H_NUM) == 60u32)
+	assert(editor_preview_axis_px(360u32, 360u32, 360u64, PREVIEW_VP_Y0_NUM, PREVIEW_VP_H_NUM) == 314u32)
+
+	let gui_rw = editor.build_gui_render_world(ed, w, game_rw, 640u32, 360u32)
+	let saw_51 = false
+	let saw_52 = false
+	let saw_53 = false
+	let saw_54 = false
+	let saw_55 = false
+	let saw_56 = false
+	let saw_57 = false
+	let saw_58 = false
+	let q52_x: u32 = 0u32
+	let q52_w: u32 = 0u32
+	let q53_x: u32 = 0u32
+	let q53_w: u32 = 0u32
+	let q57_y: u32 = 0u32
+	let q57_h: u32 = 0u32
+	let q58_y: u32 = 0u32
+	let q58_h: u32 = 0u32
+	for i in 0u64..gui_rw.quads_2d().len() {
+		let q = gui_rw.quads_2d()[i]
+		if q.custom_material == 51u32 {
+			saw_51 = true
+			// [175.5, 175.975) -> [175, 176) preserving covered column 175.
+			assert(q.scissor_x == 175u32 && q.scissor_w == 1u32)
+			assert(q.scissor_y == 40u32 && q.scissor_h == 274u32)
+		} else if q.custom_material == 52u32 {
+			saw_52 = true
+			q52_x = q.scissor_x
+			q52_w = q.scissor_w
+		} else if q.custom_material == 53u32 {
+			saw_53 = true
+			q53_x = q.scissor_x
+			q53_w = q.scissor_w
+		} else if q.custom_material == 54u32 {
+			saw_54 = true
+			assert(q.scissor_w > 0u32 && q.scissor_x + q.scissor_w == 462u32)
+		} else if q.custom_material == 55u32 {
+			saw_55 = true
+		} else if q.custom_material == 56u32 {
+			saw_56 = true
+			// [59.5, 60.26) -> [59, 60) preserving covered row 59.
+			assert(q.scissor_x == 158u32 && q.scissor_w == 304u32)
+			assert(q.scissor_y == 59u32 && q.scissor_h == 1u32)
+		} else if q.custom_material == 57u32 {
+			saw_57 = true
+			q57_y = q.scissor_y
+			q57_h = q.scissor_h
+		} else if q.custom_material == 58u32 {
+			saw_58 = true
+			q58_y = q.scissor_y
+			q58_h = q.scissor_h
+		}
+	}
+	assert(saw_51 && saw_52 && saw_53 && saw_54 && !saw_55 && saw_56 && saw_57 && saw_58)
+	assert(q52_x == 158u32 && q52_x + q52_w == 175u32)
+	assert(q53_x == 175u32 && q53_x + q53_w == 462u32)
+	assert(q57_y == 40u32 && q57_y + q57_h == 59u32)
+	assert(q58_y == 59u32 && q58_y + q58_h == 314u32)
 }
