@@ -1,0 +1,567 @@
+namespace render
+
+/// Resolved GPU texture binding: either an owned texture slot in `GpuCache.tex_handles`
+/// or a caller-owned borrowed `gpu_api.TargetRef` registered via `register_gpu_texture`.
+@derive(Copy, std.Eq, std.Show)
+priv enum PbrResolvedTex {
+	OwnedSlot(u64)
+	BorrowedRef(gpu_api.TargetRef)
+}
+
+/// Identity key for the persistent PBR `@group(0)` scene bind group.
+@derive(Copy, std.Eq)
+priv struct PbrSceneBgKey {
+	pub u_pbr_raw: u64
+	pub instance_raw: u64
+	pub instance_cap: u64
+	pub sh_near_raw: u64
+	pub sh_far_raw: u64
+	pub sh_2_raw: u64
+	pub sh_3_raw: u64
+	pub u_lights_raw: u64
+	pub u_lights_cap: u64
+	pub env_cube_raw: u64
+	pub ao_tex_raw: u64
+	pub joint_pal_raw: u64
+	pub joint_pal_cap: u64
+	pub joint_bones_raw: u64
+	pub joint_bones_cap: u64
+	pub u_fog_raw: u64
+	pub cluster_meta_raw: u64
+	pub cluster_entries_raw: u64
+	pub cluster_entries_cap: u64
+	pub cluster_indices_raw: u64
+	pub cluster_indices_cap: u64
+	pub local_shadow_atlas_raw: u64
+	pub local_shadows_raw: u64
+	pub local_shadows_cap: u64
+	pub u_csm4_raw: u64
+}
+
+/// Cache key for a persistent PBR `@group(1)` material bind group.
+@derive(Copy, std.Eq, std.Hash)
+priv struct PbrMatBgKey {
+	pub albedo_raw: u64
+	pub albedo_gen: u64
+	pub normal_raw: u64
+	pub normal_gen: u64
+	pub mr_raw: u64
+	pub mr_gen: u64
+	pub ao_raw: u64
+	pub ao_gen: u64
+	pub emissive_raw: u64
+	pub emissive_gen: u64
+	pub albedo_samp: u8
+	pub mat_env_samp: u8
+}
+
+/// Persistent bind group cache for PBR `@group(0)` scene bindings and `@group(1)` material
+/// texture/sampler bindings, plus lazy stock additive PBR pipelines.
+priv linear struct PbrBgCache {
+	pub scene_bgs: Vec<gpu_api.BindGroup>
+	pub scene_key: Option<PbrSceneBgKey>
+	pub scene_rebuilds: u64 = 0u64
+
+	pub mat_bgs: Vec<gpu_api.BindGroup>
+	pub mat_keys: Vec<PbrMatBgKey>
+	pub mat_tex_ids: Vec<(u32, u32, u32, u32, u32)>
+	pub mat_index: Map<PbrMatBgKey, u64>
+	pub mat_creates: u64 = 0u64
+
+	/// Lazy stock additive PBR pipelines (6 entries: static normal/mirrored/double_sided,
+	/// skinned normal/mirrored/double_sided). Empty until the first stock `AlphaMode.Additive` draw.
+	pub additive_pipes: Vec<gpu_api.Pipeline>
+
+	/// Lazy zero-entry bind group for `@group(1)` when custom shadow/velocity/post-hook pipelines bind `@group(2)`.
+	pub empty_bg: Vec<gpu_api.BindGroup>
+
+	/// Lazy `@group(0)` bind group layout and cached bind group for `reads_scene: true` blended shaders.
+	pub bgl_scene_read: Vec<gpu_api.BindGroupLayout>
+	pub scene_read_bgs: Vec<gpu_api.BindGroup>
+	pub scene_read_key: Option<(PbrSceneBgKey, u64, u64)>
+	pub opaque_hdr_tex: Vec<gpu_api.Texture>
+	pub opaque_hdr_w: u32 = 0u32
+	pub opaque_hdr_h: u32 = 0u32
+}
+
+priv fn pbr_bg_cache_new() -> PbrBgCache {
+	PbrBgCache {
+		scene_bgs: Vec.new_linear<gpu_api.BindGroup>(),
+		scene_key: .None,
+		mat_bgs: Vec.new_linear<gpu_api.BindGroup>(),
+		mat_keys: [],
+		mat_tex_ids: [],
+		mat_index: Map.new<PbrMatBgKey, u64>(),
+		additive_pipes: Vec.new_linear<gpu_api.Pipeline>(),
+		empty_bg: Vec.new_linear<gpu_api.BindGroup>(),
+		bgl_scene_read: Vec.new_linear<gpu_api.BindGroupLayout>(),
+		scene_read_bgs: Vec.new_linear<gpu_api.BindGroup>(),
+		scene_read_key: .None,
+		opaque_hdr_tex: Vec.new_linear<gpu_api.Texture>(),
+	}
+}
+
+priv fn pbr_bg_cache_destroy(move c: PbrBgCache) needs { gpu_api.Gpu } {
+	let PbrBgCache {
+		scene_bgs, mat_bgs, additive_pipes,
+		empty_bg, bgl_scene_read, scene_read_bgs, opaque_hdr_tex, ..
+	} = c
+	opaque_hdr_tex.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	scene_read_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	bgl_scene_read.drain_with { move l => gpu_api.Gpu.destroy_bind_group_layout(move l) }
+	empty_bg.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	additive_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	mat_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	scene_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+}
+
+priv fn pbr_sampler_mode_tag(mode: gpu_api.SamplerMode) -> u8 {
+	match mode {
+		.NearestRepeat => 0u8,
+		.LinearRepeat => 1u8,
+		.LinearClamp => 2u8,
+		.NearestClamp => 3u8,
+		.ComparisonLessEqual => 4u8,
+	}
+}
+
+priv fn pbr_retire_bind_group(mut cache: render.GpuCache, move old_bg: gpu_api.BindGroup) needs { gpu_api.Gpu } {
+	if cache.has_pending_frame {
+		cache.frame_bgs.push_linear(move old_bg)
+	} else {
+		gpu_api.Gpu.destroy_bind_group(move old_bg)
+	}
+}
+
+/// Invalidates and retires every cached `@group(1)` material bind group referencing `tex_id`.
+priv fn pbr_bg_cache_invalidate_tex_id(mut cache: render.GpuCache, tex_id: u32) needs { gpu_api.Gpu } {
+	let i = 0u64
+	while i < cache.pbr_bg_cache.mat_tex_ids.len() {
+		let (t0, t1, t2, t3, t4) = cache.pbr_bg_cache.mat_tex_ids[i]
+		if t0 == tex_id || t1 == tex_id || t2 == tex_id || t3 == tex_id || t4 == tex_id {
+			let removed_key = cache.pbr_bg_cache.mat_keys[i]
+			let _ = cache.pbr_bg_cache.mat_index.remove(removed_key)
+			let last = cache.pbr_bg_cache.mat_bgs.len_linear() - 1u64
+			if i != last {
+				cache.pbr_bg_cache.mat_bgs.swap(i, last)
+				let moved_key = cache.pbr_bg_cache.mat_keys[last]
+				cache.pbr_bg_cache.mat_keys[i] = moved_key
+				cache.pbr_bg_cache.mat_tex_ids[i] = cache.pbr_bg_cache.mat_tex_ids[last]
+				cache.pbr_bg_cache.mat_index.insert(moved_key, i)
+			}
+			let _ = cache.pbr_bg_cache.mat_keys.try_pop()
+			let _ = cache.pbr_bg_cache.mat_tex_ids.try_pop()
+			if cache.pbr_bg_cache.mat_bgs.try_pop() is .Some(old_bg) {
+				pbr_retire_bind_group(mut cache, move old_bg)
+			}
+		} else {
+			i += 1u64
+		}
+	}
+}
+
+/// Ensures the persistent `@group(0)` PBR scene bind group matches the current backing buffers
+/// and render targets. Creates zero bind groups when all resource handles and sizes are unchanged.
+priv fn pbr_scene_bg_ensure(
+	mut cache: render.GpuCache,
+	sh_near_slot: u64,
+	sh_far_slot: u64,
+	sh_2_slot: u64,
+	sh_3_slot: u64,
+	has_env_cube: bool,
+	use_ao: bool,
+	use_local_shadows: bool,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let env_raw = if has_env_cube {
+		gpu_api.texture_parts(cache.ibl_cache.cached_env_cube[0]).raw
+	} else {
+		gpu_api.texture_parts(cache.default_env_cube).raw
+	}
+	let ao_raw = if use_ao {
+		gpu_api.texture_parts(cache.ao_cache.targets[2]).raw
+	} else {
+		gpu_api.texture_parts(cache.default_white_tex).raw
+	}
+	let local_atlas_raw = if use_local_shadows {
+		gpu_api.texture_parts(cache.local_shadow_cache.atlas[0]).raw
+	} else {
+		gpu_api.texture_parts(cache.pbr_pool[0].textures[sh_near_slot]).raw
+	}
+
+	let key = PbrSceneBgKey {
+		u_pbr_raw: gpu_api.buffer_parts(cache.u_pbr_buf).raw,
+		instance_raw: gpu_api.buffer_parts(cache.instance_buf).raw,
+		instance_cap: cache.instance_capacity,
+		sh_near_raw: gpu_api.texture_parts(cache.pbr_pool[0].textures[sh_near_slot]).raw,
+		sh_far_raw: gpu_api.texture_parts(cache.pbr_pool[0].textures[sh_far_slot]).raw,
+		sh_2_raw: gpu_api.texture_parts(cache.pbr_pool[0].textures[sh_2_slot]).raw,
+		sh_3_raw: gpu_api.texture_parts(cache.pbr_pool[0].textures[sh_3_slot]).raw,
+		u_lights_raw: gpu_api.buffer_parts(cache.u_lights_buf).raw,
+		u_lights_cap: cache.u_lights_capacity,
+		env_cube_raw: env_raw,
+		ao_tex_raw: ao_raw,
+		joint_pal_raw: gpu_api.buffer_parts(cache.joint_palette_buf).raw,
+		joint_pal_cap: cache.joint_palette_capacity,
+		joint_bones_raw: gpu_api.buffer_parts(cache.joint_bones_buf).raw,
+		joint_bones_cap: cache.joint_bones_capacity,
+		u_fog_raw: gpu_api.buffer_parts(cache.u_fog_buf).raw,
+		cluster_meta_raw: gpu_api.buffer_parts(cache.cluster_meta_buf).raw,
+		cluster_entries_raw: gpu_api.buffer_parts(cache.cluster_entries_buf).raw,
+		cluster_entries_cap: cache.cluster_entries_capacity,
+		cluster_indices_raw: gpu_api.buffer_parts(cache.cluster_indices_buf).raw,
+		cluster_indices_cap: cache.cluster_indices_capacity,
+		local_shadow_atlas_raw: local_atlas_raw,
+		local_shadows_raw: gpu_api.buffer_parts(cache.local_shadows_buf).raw,
+		local_shadows_cap: cache.local_shadows_capacity,
+		u_csm4_raw: gpu_api.buffer_parts(cache.u_csm4_buf).raw,
+	}
+
+	if !cache.pbr_bg_cache.scene_bgs.is_empty_linear() && cache.pbr_bg_cache.scene_key == .Some(key) {
+		return ()
+	}
+
+	let bgb = gpu_api.Gpu.begin_bind_group(cache.layouts.pbr_scene.as_ref())?
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, cache.u_pbr_buf, 0u64, 352u64)
+	gpu_api.Gpu.bind_buffer(mut bgb, 1u32, cache.instance_buf, 0u64, cache.instance_capacity)
+	gpu_api.Gpu.bind_texture(mut bgb, 4u32, cache.pbr_pool[0].textures[sh_near_slot])
+	gpu_api.Gpu.bind_texture(mut bgb, 5u32, cache.pbr_pool[0].textures[sh_far_slot])
+	gpu_api.Gpu.bind_buffer(mut bgb, 6u32, cache.u_lights_buf, 0u64, cache.u_lights_capacity)
+	if has_env_cube {
+		gpu_api.Gpu.bind_texture(mut bgb, 11u32, cache.ibl_cache.cached_env_cube[0])
+	} else {
+		gpu_api.Gpu.bind_texture(mut bgb, 11u32, cache.default_env_cube)
+	}
+	if use_ao {
+		gpu_api.Gpu.bind_texture(mut bgb, 12u32, cache.ao_cache.targets[2])
+	} else {
+		gpu_api.Gpu.bind_texture(mut bgb, 12u32, cache.default_white_tex)
+	}
+	gpu_api.Gpu.bind_sampler_mode(mut bgb, 13u32, .ComparisonLessEqual)
+	gpu_api.Gpu.bind_buffer(mut bgb, 14u32, cache.joint_palette_buf, 0u64, cache.joint_palette_capacity)
+	gpu_api.Gpu.bind_buffer(mut bgb, 15u32, cache.joint_bones_buf, 0u64, cache.joint_bones_capacity)
+	gpu_api.Gpu.bind_buffer(mut bgb, 17u32, cache.u_fog_buf, 0u64, render.GPU_PBR_FOG_STRIDE)
+	gpu_api.Gpu.bind_buffer(mut bgb, 18u32, cache.cluster_meta_buf, 0u64, render.GPU_PBR_CLUSTER_META_STRIDE)
+	gpu_api.Gpu.bind_buffer(mut bgb, 19u32, cache.cluster_entries_buf, 0u64, cache.cluster_entries_capacity)
+	gpu_api.Gpu.bind_buffer(mut bgb, 20u32, cache.cluster_indices_buf, 0u64, cache.cluster_indices_capacity)
+	gpu_api.Gpu.bind_texture(mut bgb, 21u32, cache.pbr_pool[0].textures[sh_2_slot])
+	gpu_api.Gpu.bind_texture(mut bgb, 22u32, cache.pbr_pool[0].textures[sh_3_slot])
+	if use_local_shadows {
+		gpu_api.Gpu.bind_texture(mut bgb, 23u32, cache.local_shadow_cache.atlas[0])
+	} else {
+		gpu_api.Gpu.bind_texture(mut bgb, 23u32, cache.pbr_pool[0].textures[sh_near_slot])
+	}
+	gpu_api.Gpu.bind_buffer(mut bgb, 24u32, cache.local_shadows_buf, 0u64, cache.local_shadows_capacity)
+	gpu_api.Gpu.bind_buffer(mut bgb, 25u32, cache.u_csm4_buf, 0u64, 336u64)
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)?
+
+	let old_bgs = std.mem.replace(mut cache.pbr_bg_cache.scene_bgs, Vec.new_linear<gpu_api.BindGroup>())
+	old_bgs.drain_with { move old => pbr_retire_bind_group(mut cache, move old) }
+	cache.pbr_bg_cache.scene_bgs.push_linear(move bg)
+	cache.pbr_bg_cache.scene_key = .Some(key)
+	cache.pbr_bg_cache.scene_rebuilds += 1u64
+}
+
+priv fn pbr_resolved_is_borrowed(t: Option<PbrResolvedTex>) -> bool {
+	match t {
+		.Some(.BorrowedRef(_)) => true,
+		_ => false,
+	}
+}
+
+priv fn pbr_bind_resolved_or_default(
+	mut bgb: gpu_api.BindGroupBuilder,
+	binding: u32,
+	cache: render.GpuCache,
+	resolved: Option<PbrResolvedTex>,
+	default_kind: u8,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	match resolved {
+		.Some(.OwnedSlot(s)) => gpu_api.Gpu.bind_texture(mut bgb, binding, cache.tex_handles[s]),
+		.Some(.BorrowedRef(r)) => gpu_api.Gpu.bind_texture_ref(mut bgb, binding, r)?,
+		.None => {
+			if default_kind == 0u8 {
+				gpu_api.Gpu.bind_texture(mut bgb, binding, cache.default_white_tex)
+			} else if default_kind == 1u8 {
+				gpu_api.Gpu.bind_texture(mut bgb, binding, cache.default_normal_tex)
+			} else {
+				gpu_api.Gpu.bind_texture(mut bgb, binding, cache.default_black_tex)
+			}
+		}
+	}
+}
+
+priv fn pbr_owned_tex_identity(
+	cache: render.GpuCache,
+	resolved: Option<PbrResolvedTex>,
+	default_kind: u8,
+) -> (u64, u64) {
+	match resolved {
+		.Some(.OwnedSlot(s)) => (gpu_api.texture_parts(cache.tex_handles[s]).raw, cache.tex_gens[s]),
+		_ => {
+			let raw = if default_kind == 0u8 {
+				gpu_api.texture_parts(cache.default_white_tex).raw
+			} else if default_kind == 1u8 {
+				gpu_api.texture_parts(cache.default_normal_tex).raw
+			} else {
+				gpu_api.texture_parts(cache.default_black_tex).raw
+			}
+			(raw, 0u64)
+		}
+	}
+}
+
+/// Ensures a `@group(1)` material bind group for the resolved textures and samplers of a PBR batch.
+/// Returns `(is_frame_bg, slot_index)`:
+/// - `false`: persistent entry in `cache.pbr_bg_cache.mat_bgs[slot_index]` (zero allocations on cache hit).
+/// - `true`: transient entry in `cache.frame_bgs[slot_index]` (used when any texture is a borrowed
+///   GPU `TargetRef`, so `bind_texture_ref` validates handle liveness on every frame).
+priv fn pbr_mat_bg_ensure(
+	mut cache: render.GpuCache,
+	tex_ids: (u32, u32, u32, u32, u32),
+	albedo: PbrResolvedTex,
+	albedo_samp: gpu_api.SamplerMode,
+	normal: Option<PbrResolvedTex>,
+	mr: Option<PbrResolvedTex>,
+	ao: Option<PbrResolvedTex>,
+	emissive: Option<PbrResolvedTex>,
+	mat_env_samp: gpu_api.SamplerMode,
+) -> (bool, u64) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let has_borrowed = pbr_resolved_is_borrowed(.Some(albedo))
+		|| pbr_resolved_is_borrowed(normal)
+		|| pbr_resolved_is_borrowed(mr)
+		|| pbr_resolved_is_borrowed(ao)
+		|| pbr_resolved_is_borrowed(emissive)
+
+	if has_borrowed {
+		let bgb = gpu_api.Gpu.begin_bind_group(cache.layouts.pbr_material.as_ref())?
+		let bgb_ready = try {
+			pbr_bind_resolved_or_default(mut bgb, 0u32, cache, .Some(albedo), 0u8)?
+			gpu_api.Gpu.bind_sampler_mode(mut bgb, 1u32, albedo_samp)
+			pbr_bind_resolved_or_default(mut bgb, 2u32, cache, normal, 1u8)?
+			pbr_bind_resolved_or_default(mut bgb, 3u32, cache, mr, 0u8)?
+			pbr_bind_resolved_or_default(mut bgb, 4u32, cache, ao, 0u8)?
+			pbr_bind_resolved_or_default(mut bgb, 5u32, cache, emissive, 2u8)?
+			gpu_api.Gpu.bind_sampler_mode(mut bgb, 6u32, mat_env_samp)
+			move bgb
+		} catch {
+			e => {
+				gpu_api.Gpu.discard_bind_group(move bgb)
+				fail e
+			}
+		}
+		let bg = gpu_api.Gpu.build_bind_group(move bgb_ready)?
+		let idx = cache.frame_bgs.len_linear()
+		cache.frame_bgs.push_linear(move bg)
+		return (true, idx)
+	}
+
+	let (a_raw, a_gen) = pbr_owned_tex_identity(cache, .Some(albedo), 0u8)
+	let (n_raw, n_gen) = pbr_owned_tex_identity(cache, normal, 1u8)
+	let (mr_raw, mr_gen) = pbr_owned_tex_identity(cache, mr, 0u8)
+	let (ao_raw, ao_gen) = pbr_owned_tex_identity(cache, ao, 0u8)
+	let (em_raw, em_gen) = pbr_owned_tex_identity(cache, emissive, 2u8)
+	let key = PbrMatBgKey {
+		albedo_raw: a_raw,
+		albedo_gen: a_gen,
+		normal_raw: n_raw,
+		normal_gen: n_gen,
+		mr_raw: mr_raw,
+		mr_gen: mr_gen,
+		ao_raw: ao_raw,
+		ao_gen: ao_gen,
+		emissive_raw: em_raw,
+		emissive_gen: em_gen,
+		albedo_samp: pbr_sampler_mode_tag(albedo_samp),
+		mat_env_samp: pbr_sampler_mode_tag(mat_env_samp),
+	}
+
+	if cache.pbr_bg_cache.mat_index.lookup(key) is .Some(slot) {
+		return (false, slot)
+	}
+
+	let bgb = gpu_api.Gpu.begin_bind_group(cache.layouts.pbr_material.as_ref())?
+	let bgb_ready = try {
+		pbr_bind_resolved_or_default(mut bgb, 0u32, cache, .Some(albedo), 0u8)?
+		gpu_api.Gpu.bind_sampler_mode(mut bgb, 1u32, albedo_samp)
+		pbr_bind_resolved_or_default(mut bgb, 2u32, cache, normal, 1u8)?
+		pbr_bind_resolved_or_default(mut bgb, 3u32, cache, mr, 0u8)?
+		pbr_bind_resolved_or_default(mut bgb, 4u32, cache, ao, 0u8)?
+		pbr_bind_resolved_or_default(mut bgb, 5u32, cache, emissive, 2u8)?
+		gpu_api.Gpu.bind_sampler_mode(mut bgb, 6u32, mat_env_samp)
+		move bgb
+	} catch {
+		e => {
+			gpu_api.Gpu.discard_bind_group(move bgb)
+			fail e
+		}
+	}
+	let bg = gpu_api.Gpu.build_bind_group(move bgb_ready)?
+
+	let slot = cache.pbr_bg_cache.mat_bgs.len_linear()
+	cache.pbr_bg_cache.mat_bgs.push_linear(move bg)
+	cache.pbr_bg_cache.mat_keys.push(key)
+	cache.pbr_bg_cache.mat_tex_ids.push(tex_ids)
+	cache.pbr_bg_cache.mat_index.insert(key, slot)
+	cache.pbr_bg_cache.mat_creates += 1u64
+	(false, slot)
+}
+
+/// Lazily compiles the 6 stock additive PBR pipelines (static and skinned, normal/mirrored/double-sided)
+/// on the first frame that submits a stock `AlphaMode.Additive` draw.
+priv fn pbr_additive_pipes_ensure(mut cache: render.GpuCache) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !cache.pbr_bg_cache.additive_pipes.is_empty_linear() {
+		return ()
+	}
+	let bgls: Vec<gpu_api.BindGroupLayoutRef> = [
+		cache.layouts.pbr_scene.as_ref(),
+		cache.layouts.pbr_material.as_ref(),
+	]
+	let p0 = pbr_pipeline(cache.shader_pbr, "vs_pbr", pbr_mesh_vertex_layout(), .Back, .Additive, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move p0)
+	let p1 = pbr_pipeline(cache.shader_pbr, "vs_pbr", pbr_mesh_vertex_layout(), .Front, .Additive, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move p1)
+	let p2 = pbr_pipeline(cache.shader_pbr, "vs_pbr", pbr_mesh_vertex_layout(), .None, .Additive, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move p2)
+	let p3 = pbr_pipeline(cache.shader_pbr, "vs_pbr_skinned", skinned_mesh_vertex_layout(), .Back, .Additive, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move p3)
+	let p4 = pbr_pipeline(cache.shader_pbr, "vs_pbr_skinned", skinned_mesh_vertex_layout(), .Front, .Additive, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move p4)
+	let p5 = pbr_pipeline(cache.shader_pbr, "vs_pbr_skinned", skinned_mesh_vertex_layout(), .None, .Additive, bgls)?
+
+	cache.pbr_bg_cache.additive_pipes.push_linear(move p0)
+	cache.pbr_bg_cache.additive_pipes.push_linear(move p1)
+	cache.pbr_bg_cache.additive_pipes.push_linear(move p2)
+	cache.pbr_bg_cache.additive_pipes.push_linear(move p3)
+	cache.pbr_bg_cache.additive_pipes.push_linear(move p4)
+	cache.pbr_bg_cache.additive_pipes.push_linear(move p5)
+}
+
+/// Returns the total number of persistent `@group(1)` PBR material bind groups created by `cache`.
+pub fn render.GpuCache.material_bind_group_creates(cache: render.GpuCache) -> u64 {
+	cache.pbr_bg_cache.mat_creates
+}
+
+/// Returns the number of currently cached persistent `@group(1)` PBR material bind groups.
+pub fn render.GpuCache.cached_material_bind_group_count(cache: render.GpuCache) -> u64 {
+	cache.pbr_bg_cache.mat_bgs.len_linear()
+}
+
+/// Returns the number of `@group(0)` PBR scene bind group rebuilds performed by `cache`.
+pub fn render.GpuCache.scene_bind_group_rebuilds(cache: render.GpuCache) -> u64 {
+	cache.pbr_bg_cache.scene_rebuilds
+}
+
+/// Lazily builds the shared empty `@group(1)` bind group when needed for `@group(2)` hooks.
+priv fn pbr_empty_bg_ensure(mut cache: render.GpuCache) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !cache.pbr_bg_cache.empty_bg.is_empty_linear() {
+		return ()
+	}
+	let bgb = gpu_api.Gpu.begin_bind_group(cache.layouts.empty.as_ref())?
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)?
+	cache.pbr_bg_cache.empty_bg.push_linear(move bg)
+}
+
+/// Lazily creates the `@group(0)` scene-read bind group layout (`pbr_scene` + `opaque_hdr_tex`,
+/// `scene_depth_tex`, `scene_read_samp`).
+priv fn pbr_bgl_scene_read_ensure(mut cache: render.GpuCache) -> gpu_api.BindGroupLayoutRef needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.pbr_bg_cache.bgl_scene_read.is_empty_linear() {
+		let bgl = pbr_create_bgl_pbr_scene_read()?
+		cache.pbr_bg_cache.bgl_scene_read.push_linear(move bgl)
+	}
+	cache.pbr_bg_cache.bgl_scene_read[0].as_ref()
+}
+
+/// Lazily allocates or resizes the pooled `opaque_hdr` snapshot texture (`Rgba16Float`,
+/// `TEX_COPY_DST | TEX_SAMPLED`) used for B2 scene-reading blended/additive shaders.
+priv fn pbr_opaque_hdr_ensure(mut cache: render.GpuCache, width: u32, height: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !cache.pbr_bg_cache.opaque_hdr_tex.is_empty_linear()
+		&& cache.pbr_bg_cache.opaque_hdr_w == width
+		&& cache.pbr_bg_cache.opaque_hdr_h == height
+	{
+		return ()
+	}
+	let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width,
+		height: height,
+		format: .Rgba16Float,
+		usage: gpu_api.TEX_COPY_DST | gpu_api.TEX_SAMPLED,
+	})?
+	let old = std.mem.replace(mut cache.pbr_bg_cache.opaque_hdr_tex, Vec.new_linear<gpu_api.Texture>())
+	old.drain_with { move t =>
+		if cache.has_pending_frame {
+			cache.frame_texs.push_linear(move t)
+		} else {
+			gpu_api.Gpu.destroy_texture(move t)
+		}
+	}
+	cache.pbr_bg_cache.opaque_hdr_tex.push_linear(move tex)
+	cache.pbr_bg_cache.opaque_hdr_w = width
+	cache.pbr_bg_cache.opaque_hdr_h = height
+}
+
+/// Ensures the cached `@group(0)` scene-read bind group matching the current scene bindings,
+/// `opaque_hdr_tex`, and `depth_slot`.
+priv fn pbr_scene_read_bg_ensure(
+	mut cache: render.GpuCache,
+	sh_near_slot: u64,
+	sh_far_slot: u64,
+	sh_2_slot: u64,
+	sh_3_slot: u64,
+	depth_slot: u64,
+	has_env_cube: bool,
+	use_ao: bool,
+	use_local_shadows: bool,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bgl_ref = pbr_bgl_scene_read_ensure(mut cache)?
+	let .Some(base_key) = cache.pbr_bg_cache.scene_key else {
+		fail gpu_api.Error.BadState
+	}
+	let opaque_raw = gpu_api.texture_parts(cache.pbr_bg_cache.opaque_hdr_tex[0]).raw
+	let depth_raw = gpu_api.texture_parts(cache.pbr_pool[0].textures[depth_slot]).raw
+	let full_key = (base_key, opaque_raw, depth_raw)
+	if !cache.pbr_bg_cache.scene_read_bgs.is_empty_linear() && cache.pbr_bg_cache.scene_read_key == .Some(full_key) {
+		return ()
+	}
+
+	let bgb = gpu_api.Gpu.begin_bind_group(bgl_ref)?
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, cache.u_pbr_buf, 0u64, 352u64)
+	gpu_api.Gpu.bind_buffer(mut bgb, 1u32, cache.instance_buf, 0u64, cache.instance_capacity)
+	gpu_api.Gpu.bind_texture(mut bgb, 4u32, cache.pbr_pool[0].textures[sh_near_slot])
+	gpu_api.Gpu.bind_texture(mut bgb, 5u32, cache.pbr_pool[0].textures[sh_far_slot])
+	gpu_api.Gpu.bind_buffer(mut bgb, 6u32, cache.u_lights_buf, 0u64, cache.u_lights_capacity)
+	if has_env_cube {
+		gpu_api.Gpu.bind_texture(mut bgb, 11u32, cache.ibl_cache.cached_env_cube[0])
+	} else {
+		gpu_api.Gpu.bind_texture(mut bgb, 11u32, cache.default_env_cube)
+	}
+	if use_ao {
+		gpu_api.Gpu.bind_texture(mut bgb, 12u32, cache.ao_cache.targets[2])
+	} else {
+		gpu_api.Gpu.bind_texture(mut bgb, 12u32, cache.default_white_tex)
+	}
+	gpu_api.Gpu.bind_sampler_mode(mut bgb, 13u32, .ComparisonLessEqual)
+	gpu_api.Gpu.bind_buffer(mut bgb, 14u32, cache.joint_palette_buf, 0u64, cache.joint_palette_capacity)
+	gpu_api.Gpu.bind_buffer(mut bgb, 15u32, cache.joint_bones_buf, 0u64, cache.joint_bones_capacity)
+	gpu_api.Gpu.bind_buffer(mut bgb, 17u32, cache.u_fog_buf, 0u64, render.GPU_PBR_FOG_STRIDE)
+	gpu_api.Gpu.bind_buffer(mut bgb, 18u32, cache.cluster_meta_buf, 0u64, render.GPU_PBR_CLUSTER_META_STRIDE)
+	gpu_api.Gpu.bind_buffer(mut bgb, 19u32, cache.cluster_entries_buf, 0u64, cache.cluster_entries_capacity)
+	gpu_api.Gpu.bind_buffer(mut bgb, 20u32, cache.cluster_indices_buf, 0u64, cache.cluster_indices_capacity)
+	gpu_api.Gpu.bind_texture(mut bgb, 21u32, cache.pbr_pool[0].textures[sh_2_slot])
+	gpu_api.Gpu.bind_texture(mut bgb, 22u32, cache.pbr_pool[0].textures[sh_3_slot])
+	if use_local_shadows {
+		gpu_api.Gpu.bind_texture(mut bgb, 23u32, cache.local_shadow_cache.atlas[0])
+	} else {
+		gpu_api.Gpu.bind_texture(mut bgb, 23u32, cache.pbr_pool[0].textures[sh_near_slot])
+	}
+	gpu_api.Gpu.bind_buffer(mut bgb, 24u32, cache.local_shadows_buf, 0u64, cache.local_shadows_capacity)
+	gpu_api.Gpu.bind_buffer(mut bgb, 25u32, cache.u_csm4_buf, 0u64, 336u64)
+	gpu_api.Gpu.bind_texture(mut bgb, 26u32, cache.pbr_bg_cache.opaque_hdr_tex[0])
+	gpu_api.Gpu.bind_texture(mut bgb, 27u32, cache.pbr_pool[0].textures[depth_slot])
+	gpu_api.Gpu.bind_sampler_mode(mut bgb, 28u32, .LinearClamp)
+	let bg = gpu_api.Gpu.build_bind_group(move bgb)?
+
+	let old_bgs = std.mem.replace(mut cache.pbr_bg_cache.scene_read_bgs, Vec.new_linear<gpu_api.BindGroup>())
+	old_bgs.drain_with { move old => pbr_retire_bind_group(mut cache, move old) }
+	cache.pbr_bg_cache.scene_read_bgs.push_linear(move bg)
+	cache.pbr_bg_cache.scene_read_key = .Some(full_key)
+}

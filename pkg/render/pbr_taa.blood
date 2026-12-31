@@ -4,8 +4,9 @@ namespace render
 /// (`curr_model` + `prev_model` + `skin_info` + `meta_info` + `uv_rect`).
 pub const render.GPU_VELOCITY_INSTANCE_STRIDE: u64 = 176u64
 
-/// Byte size of `VelocityFrameUniforms` (`curr_jittered_vp` + `curr_unjittered_vp` + `prev_unjittered_vp`).
-pub const render.GPU_VELOCITY_FRAME_UNIFORM_SIZE: u64 = 192u64
+/// Byte size of `VelocityFrameUniforms` (`curr_jittered_vp` + `curr_unjittered_vp` +
+/// `prev_unjittered_vp` + `clip_plane` + `time_params`).
+pub const render.GPU_VELOCITY_FRAME_UNIFORM_SIZE: u64 = 224u64
 
 /// Byte size of `TaaUniforms` (`inv_curr_vp` + `prev_vp` + `params` + `jitter` + `curr_eye_pad` + `prev_eye_ortho`).
 pub const render.GPU_TAA_UNIFORM_SIZE: u64 = 192u64
@@ -182,6 +183,7 @@ pub struct render.TaaPrevDraw {
 	pub joint_base: u32
 	pub joint_count: u32
 	pub draw_sig: u64 = 0u64
+	pub instance_index: u32 = 0u32
 }
 
 /// Persistent per-camera temporal history state for TAA reprojection and per-object motion vectors.
@@ -399,13 +401,15 @@ struct VelocityFrameUniforms {
 	curr_jittered_vp: mat4x4<f32>,
 	curr_unjittered_vp: mat4x4<f32>,
 	prev_unjittered_vp: mat4x4<f32>,
+	clip_plane: vec4<f32>,
+	time_params: vec4<f32>,
 }
 
 struct VelocityInstance {
 	curr_model: mat4x4<f32>,
 	prev_model: mat4x4<f32>,
 	skin_info: vec4<f32>, // x=curr_joint_base, y=curr_joint_count, z=prev_joint_base, w=prev_joint_count
-	meta_info: vec4<f32>, // x=has_prev_history (1.0 or 0.0), y=alpha_cutoff, z=base_alpha, w=0.0
+	meta_info: vec4<f32>, // x=has_prev_history (1.0 or 0.0), y=alpha_cutoff, z=base_alpha, w=prev_instance_index
 	uv_rect: vec4<f32>,   // xy=uv_offset (u0, v0), zw=uv_scale (du, dv)
 }
 
@@ -420,14 +424,16 @@ struct VsIn {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
 	@location(2) uv: vec2<f32>,
+	@location(3) color: vec4<f32>,
 }
 
 struct VsInSkinned {
 	@location(0) pos: vec3<f32>,
 	@location(1) normal: vec3<f32>,
 	@location(2) uv: vec2<f32>,
-	@location(3) joints: vec4<u32>,
-	@location(4) weights: vec4<f32>,
+	@location(3) color: vec4<f32>,
+	@location(4) joints: vec4<u32>,
+	@location(5) weights: vec4<f32>,
 }
 
 struct VelOut {
@@ -436,12 +442,15 @@ struct VelOut {
 	@location(1) prev_clip: vec4<f32>,
 	@location(2) uv: vec2<f32>,
 	@location(3) @interpolate(flat) flags_alpha: vec3<f32>, // x=has_prev_history, y=alpha_cutoff, z=base_alpha
+	@location(4) world_pos: vec3<f32>,
+	@location(5) v_alpha: f32,
 }
 
 fn velocity_output(
 	curr_wp: vec4<f32>,
 	prev_wp: vec4<f32>,
 	uv: vec2<f32>,
+	v_alpha: f32,
 	inst: VelocityInstance,
 ) -> VelOut {
 	var out: VelOut;
@@ -450,6 +459,8 @@ fn velocity_output(
 	out.prev_clip = u_vel.prev_unjittered_vp * prev_wp;
 	out.uv = inst.uv_rect.xy + uv * inst.uv_rect.zw;
 	out.flags_alpha = vec3<f32>(inst.meta_info.x, inst.meta_info.y, inst.meta_info.z);
+	out.world_pos = curr_wp.xyz;
+	out.v_alpha = v_alpha;
 	return out;
 }
 
@@ -459,7 +470,7 @@ fn vs_velocity(v: VsIn, @builtin(instance_index) inst_id: u32) -> VelOut {
 	let local = vec4<f32>(v.pos, 1.0);
 	let curr_wp = inst.curr_model * local;
 	let prev_wp = inst.prev_model * local;
-	return velocity_output(curr_wp, prev_wp, v.uv, inst);
+	return velocity_output(curr_wp, prev_wp, v.uv, v.color.a, inst);
 }
 
 @vertex
@@ -487,7 +498,7 @@ fn vs_velocity_skinned(v: VsInSkinned, @builtin(instance_index) inst_id: u32) ->
 		let prev_m = inst.prev_model * s_prev;
 		prev_wp = prev_m * local;
 	}
-	return velocity_output(curr_wp, prev_wp, v.uv, inst);
+	return velocity_output(curr_wp, prev_wp, v.uv, v.color.a, inst);
 }
 
 fn compute_velocity_output(in: VelOut) -> vec4<f32> {
@@ -508,13 +519,15 @@ fn compute_velocity_output(in: VelOut) -> vec4<f32> {
 
 @fragment
 fn fs_velocity(in: VelOut) -> @location(0) vec4<f32> {
+	// __BLOODY_VEL_CLIP_CHECK__
 	return compute_velocity_output(in);
 }
 
 @fragment
 fn fs_velocity_masked(in: VelOut) -> @location(0) vec4<f32> {
 	let texel = textureSample(albedo_tex, albedo_samp, in.uv);
-	let out_alpha = in.flags_alpha.z * texel.a;
+	// __BLOODY_VEL_CLIP_CHECK__
+	let out_alpha = in.flags_alpha.z * texel.a * in.v_alpha;
 	if (in.flags_alpha.y > 0.0 && out_alpha < in.flags_alpha.y) {
 		discard;
 	}
@@ -788,18 +801,30 @@ priv fn taa_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
 	out.push_u32_le(std.f32.to_bits(v))
 }
 
-/// Packs `VelocityFrameUniforms` into its 192-byte little-endian GPU uniform payload.
+/// Packs `VelocityFrameUniforms` into its 224-byte little-endian GPU uniform payload.
 /// `prev_unjittered_vp` must be un-rebased so `prev_unjittered_vp * prev_model * p_local`
 /// matches previous-frame clip space without double origin rebasing.
 pub fn render.pack_velocity_uniforms(
 	curr_jittered_vp: spatial.Mat4,
 	curr_unjittered_vp: spatial.Mat4,
 	prev_unjittered_vp: spatial.Mat4,
+	clip_plane: spatial.Vec4 = spatial.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 },
+	time: f32 = 0.0f32,
+	prev_time: f32 = 0.0f32,
+	clip_enabled: bool = false,
 ) -> Vec<u8> {
 	let u = std.bytes.Bytes.with_capacity(render.GPU_VELOCITY_FRAME_UNIFORM_SIZE)
 	curr_jittered_vp.push_bytes_le(mut u)
 	curr_unjittered_vp.push_bytes_le(mut u)
 	prev_unjittered_vp.push_bytes_le(mut u)
+	taa_push_f32_le(mut u, clip_plane.x)
+	taa_push_f32_le(mut u, clip_plane.y)
+	taa_push_f32_le(mut u, clip_plane.z)
+	taa_push_f32_le(mut u, clip_plane.w)
+	taa_push_f32_le(mut u, time)
+	taa_push_f32_le(mut u, prev_time)
+	taa_push_f32_le(mut u, if clip_enabled { 1.0f32 } else { 0.0f32 })
+	taa_push_f32_le(mut u, 0.0f32)
 	std.bytes.Bytes.into_vec(move u)
 }
 
@@ -814,6 +839,7 @@ pub fn render.push_velocity_instance_full_bytes_le(
 	has_prev_history: bool,
 	alpha_cutoff: f32,
 	base_alpha: f32,
+	prev_instance_index: u32,
 	uv_rect: render.UvRect,
 	mut out: std.bytes.Bytes,
 ) {
@@ -834,7 +860,7 @@ pub fn render.push_velocity_instance_full_bytes_le(
 	taa_push_f32_le(mut out, has_hist)
 	taa_push_f32_le(mut out, cutoff)
 	taa_push_f32_le(mut out, alpha)
-	taa_push_f32_le(mut out, 0.0f32)
+	taa_push_f32_le(mut out, prev_instance_index.to_f32())
 	taa_push_f32_le(mut out, u0)
 	taa_push_f32_le(mut out, v0)
 	taa_push_f32_le(mut out, du)
@@ -907,6 +933,7 @@ priv fn taa_vel_pipeline(
 	fs_entry: str,
 	vlayout: gpu_api.VertexBufferLayout,
 	cull: gpu_api.CullMode,
+	bgl: gpu_api.BindGroupLayoutRef,
 ) -> gpu_api.Pipeline needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	gpu_api.Gpu.create_render_pipeline(
 		shader, vs_entry, fs_entry,
@@ -917,6 +944,7 @@ priv fn taa_vel_pipeline(
 			vertex_buffers: [vlayout.clone()],
 			depth_write: false,
 			depth_compare: .GreaterEqual,
+			bind_group_layouts: [bgl],
 		},
 	)?
 }
@@ -925,6 +953,11 @@ priv fn taa_vel_pipeline(
 /// Allocates zero shaders, pipelines, buffers, or history textures until `taa.enabled` is true.
 priv linear struct TaaGpuCache {
 	pub vel_shaders: Vec<gpu_api.Shader>
+	pub bgl_vel: Vec<gpu_api.BindGroupLayout>
+	pub bgl_vel_skinned: Vec<gpu_api.BindGroupLayout>
+	pub bgl_vel_masked: Vec<gpu_api.BindGroupLayout>
+	pub bgl_vel_skinned_masked: Vec<gpu_api.BindGroupLayout>
+	pub bgl_taa: Vec<gpu_api.BindGroupLayout>
 	pub pipe_velocity: Vec<gpu_api.Pipeline>
 	pub pipe_velocity_mirrored: Vec<gpu_api.Pipeline>
 	pub pipe_velocity_double_sided: Vec<gpu_api.Pipeline>
@@ -955,6 +988,11 @@ priv linear struct TaaGpuCache {
 priv fn taa_cache_new() -> TaaGpuCache {
 	TaaGpuCache {
 		vel_shaders: Vec.new_linear<gpu_api.Shader>(),
+		bgl_vel: Vec.new_linear<gpu_api.BindGroupLayout>(),
+		bgl_vel_skinned: Vec.new_linear<gpu_api.BindGroupLayout>(),
+		bgl_vel_masked: Vec.new_linear<gpu_api.BindGroupLayout>(),
+		bgl_vel_skinned_masked: Vec.new_linear<gpu_api.BindGroupLayout>(),
+		bgl_taa: Vec.new_linear<gpu_api.BindGroupLayout>(),
 		pipe_velocity: Vec.new_linear<gpu_api.Pipeline>(),
 		pipe_velocity_mirrored: Vec.new_linear<gpu_api.Pipeline>(),
 		pipe_velocity_double_sided: Vec.new_linear<gpu_api.Pipeline>(),
@@ -989,32 +1027,43 @@ priv fn taa_cache_ensure(
 		let shader_velocity = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_VELOCITY_WGSL)?
 		errdefer gpu_api.Gpu.destroy_shader(move shader_velocity)
 
-		let p_vel = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity", static_layout, .Back)?
+		let bgl_vel = pbr_create_bgl_vel()?
+		errdefer gpu_api.Gpu.destroy_bind_group_layout(move bgl_vel)
+		let bgl_vel_sk = pbr_create_bgl_vel_skinned()?
+		errdefer gpu_api.Gpu.destroy_bind_group_layout(move bgl_vel_sk)
+		let bgl_vel_mask = pbr_create_bgl_vel_masked()?
+		errdefer gpu_api.Gpu.destroy_bind_group_layout(move bgl_vel_mask)
+		let bgl_vel_sk_mask = pbr_create_bgl_vel_skinned_masked()?
+		errdefer gpu_api.Gpu.destroy_bind_group_layout(move bgl_vel_sk_mask)
+		let bgl_taa = pbr_create_bgl_taa()?
+		errdefer gpu_api.Gpu.destroy_bind_group_layout(move bgl_taa)
+
+		let p_vel = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity", static_layout, .Back, bgl_vel.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel)
-		let p_vel_m = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity", static_layout, .Front)?
+		let p_vel_m = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity", static_layout, .Front, bgl_vel.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_m)
-		let p_vel_d = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity", static_layout, .None)?
+		let p_vel_d = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity", static_layout, .None, bgl_vel.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_d)
 
-		let p_vel_sk = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity", skinned_layout, .Back)?
+		let p_vel_sk = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity", skinned_layout, .Back, bgl_vel_sk.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_sk)
-		let p_vel_sk_m = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity", skinned_layout, .Front)?
+		let p_vel_sk_m = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity", skinned_layout, .Front, bgl_vel_sk.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_sk_m)
-		let p_vel_sk_d = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity", skinned_layout, .None)?
+		let p_vel_sk_d = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity", skinned_layout, .None, bgl_vel_sk.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_sk_d)
 
-		let p_vel_mask = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity_masked", static_layout, .Back)?
+		let p_vel_mask = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity_masked", static_layout, .Back, bgl_vel_mask.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_mask)
-		let p_vel_mask_m = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity_masked", static_layout, .Front)?
+		let p_vel_mask_m = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity_masked", static_layout, .Front, bgl_vel_mask.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_mask_m)
-		let p_vel_mask_d = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity_masked", static_layout, .None)?
+		let p_vel_mask_d = taa_vel_pipeline(shader_velocity, "vs_velocity", "fs_velocity_masked", static_layout, .None, bgl_vel_mask.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_mask_d)
 
-		let p_vel_sk_mask = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity_masked", skinned_layout, .Back)?
+		let p_vel_sk_mask = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity_masked", skinned_layout, .Back, bgl_vel_sk_mask.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_sk_mask)
-		let p_vel_sk_mask_m = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity_masked", skinned_layout, .Front)?
+		let p_vel_sk_mask_m = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity_masked", skinned_layout, .Front, bgl_vel_sk_mask.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_sk_mask_m)
-		let p_vel_sk_mask_d = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity_masked", skinned_layout, .None)?
+		let p_vel_sk_mask_d = taa_vel_pipeline(shader_velocity, "vs_velocity_skinned", "fs_velocity_masked", skinned_layout, .None, bgl_vel_sk_mask.as_ref())?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move p_vel_sk_mask_d)
 
 		let shader_taa = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_TAA_RESOLVE_WGSL)?
@@ -1024,10 +1073,11 @@ priv fn taa_cache_ensure(
 			gpu_api.RenderPipelineDesc {
 				color_targets: [gpu_api.ColorTargetDesc { format: .Rgba16Float, blend: .Opaque }],
 				depth_write: false,
+				bind_group_layouts: [bgl_taa.as_ref()],
 			},
 		)?
 		errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_taa)
-		let u_vel_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 192u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		let u_vel_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 224u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 		errdefer gpu_api.Gpu.destroy_buffer(move u_vel_buf)
 		let u_taa_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 192u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 		errdefer gpu_api.Gpu.destroy_buffer(move u_taa_buf)
@@ -1045,6 +1095,11 @@ priv fn taa_cache_ensure(
 		}
 
 		c.vel_shaders.push_linear(move shader_velocity)
+		c.bgl_vel.push_linear(move bgl_vel)
+		c.bgl_vel_skinned.push_linear(move bgl_vel_sk)
+		c.bgl_vel_masked.push_linear(move bgl_vel_mask)
+		c.bgl_vel_skinned_masked.push_linear(move bgl_vel_sk_mask)
+		c.bgl_taa.push_linear(move bgl_taa)
 		c.pipe_velocity.push_linear(move p_vel)
 		c.pipe_velocity_mirrored.push_linear(move p_vel_m)
 		c.pipe_velocity_double_sided.push_linear(move p_vel_d)
@@ -1076,12 +1131,12 @@ priv fn taa_cache_ensure(
 	if c.w != width || c.h != height || c.targets.len_linear() != 3u64 {
 		let hist_a = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 			width: width, height: height, format: .Rgba16Float,
-			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
 		})?
 		errdefer gpu_api.Gpu.destroy_texture(move hist_a)
 		let hist_b = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
 			width: width, height: height, format: .Rgba16Float,
-			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_SRC,
 		})?
 		errdefer gpu_api.Gpu.destroy_texture(move hist_b)
 		let vel_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
@@ -1133,6 +1188,7 @@ priv fn taa_cache_ensure_vel_instances(mut c: TaaGpuCache, needed: u64) -> () ne
 priv fn taa_cache_destroy(move c: TaaGpuCache) needs { gpu_api.Gpu } {
 	let TaaGpuCache {
 		vel_shaders,
+		bgl_vel, bgl_vel_skinned, bgl_vel_masked, bgl_vel_skinned_masked, bgl_taa,
 		pipe_velocity, pipe_velocity_mirrored, pipe_velocity_double_sided,
 		pipe_velocity_skinned, pipe_velocity_skinned_mirrored, pipe_velocity_skinned_double_sided,
 		pipe_velocity_masked, pipe_velocity_masked_mirrored, pipe_velocity_masked_double_sided,
@@ -1159,6 +1215,11 @@ priv fn taa_cache_destroy(move c: TaaGpuCache) needs { gpu_api.Gpu } {
 	pipe_velocity_double_sided.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
 	pipe_velocity_mirrored.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
 	pipe_velocity.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	bgl_taa.drain_with { move l => gpu_api.Gpu.destroy_bind_group_layout(move l) }
+	bgl_vel_skinned_masked.drain_with { move l => gpu_api.Gpu.destroy_bind_group_layout(move l) }
+	bgl_vel_masked.drain_with { move l => gpu_api.Gpu.destroy_bind_group_layout(move l) }
+	bgl_vel_skinned.drain_with { move l => gpu_api.Gpu.destroy_bind_group_layout(move l) }
+	bgl_vel.drain_with { move l => gpu_api.Gpu.destroy_bind_group_layout(move l) }
 	vel_shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
 }
 
@@ -1214,6 +1275,11 @@ pub fn render.GpuCache.readback_taa_velocity_rgba16f(
 /// Commits staged TAA history and advances the ping-pong index after GPU submission succeeds.
 /// Call this right after `Gpu.submit` when calling `render.encode_pbr_to_target` directly.
 pub fn render.GpuCache.commit_taa_frame(mut cache: render.GpuCache) {
+	if cache.has_pending_scene_time {
+		cache.last_scene_time = cache.pending_scene_time
+		cache.has_last_scene_time = true
+		cache.has_pending_scene_time = false
+	}
 	if !cache.taa_cache.history.has_pending {
 		return ()
 	}
@@ -1233,6 +1299,7 @@ pub fn render.GpuCache.commit_taa_frame(mut cache: render.GpuCache) {
 
 /// Discards staged TAA history and invalidates temporal buffers if a caller discards an encoder.
 pub fn render.GpuCache.discard_pending_taa(mut cache: render.GpuCache) {
+	cache.has_pending_scene_time = false
 	if cache.taa_cache.history.has_pending {
 		cache.taa_cache.history.reset()
 	}
@@ -1274,40 +1341,41 @@ priv fn pbr_taa_lookup_draw(
 	curr_model: spatial.Mat4,
 	curr_joint_base: u32,
 	curr_joint_count: u32,
+	curr_instance_index: u32,
 	curr_origin: spatial.WorldPos,
 	taa_reset: bool,
-) -> (bool, spatial.Mat4, u32, u32) {
+) -> (bool, spatial.Mat4, u32, u32, u32) {
 	if taa_reset {
-		return (false, curr_model, curr_joint_base, curr_joint_count)
+		return (false, curr_model, curr_joint_base, curr_joint_count, curr_instance_index)
 	}
 	if explicit_id != 0u64 {
 		if explicit_ambiguous {
-			return (false, curr_model, curr_joint_base, curr_joint_count)
+			return (false, curr_model, curr_joint_base, curr_joint_count, curr_instance_index)
 		}
 		match cache.taa_cache.history.prev_draws.lookup(explicit_id) {
 			.Some(prev) => {
 				if prev.draw_sig != draw_sig {
-					return (false, curr_model, curr_joint_base, curr_joint_count)
+					return (false, curr_model, curr_joint_base, curr_joint_count, curr_instance_index)
 				}
 				if curr_joint_count > 0u32 && (!cache.taa_cache.history.prev_joints_valid || prev.joint_count != curr_joint_count) {
-					return (false, curr_model, curr_joint_base, curr_joint_count)
+					return (false, curr_model, curr_joint_base, curr_joint_count, curr_instance_index)
 				}
-				(true, prev.model, prev.joint_base, prev.joint_count)
+				(true, prev.model, prev.joint_base, prev.joint_count, prev.instance_index)
 			}
-			.None => (false, curr_model, curr_joint_base, curr_joint_count),
+			.None => (false, curr_model, curr_joint_base, curr_joint_count, curr_instance_index),
 		}
 	} else {
 		if curr_joint_count > 0u32 {
-			return (false, curr_model, curr_joint_base, curr_joint_count)
+			return (false, curr_model, curr_joint_base, curr_joint_count, curr_instance_index)
 		}
 		match cache.taa_cache.history.implicit_prev_draws.lookup(implicit_key) {
 			.Some(prev) => {
 				if prev.draw_sig == draw_sig && render.taa_models_stationary(curr_model, prev.model, curr_origin, cache.taa_cache.history.prev_origin) {
-					return (true, prev.model, 0u32, 0u32)
+					return (true, prev.model, 0u32, 0u32, prev.instance_index)
 				}
-				(false, curr_model, curr_joint_base, curr_joint_count)
+				(false, curr_model, curr_joint_base, curr_joint_count, curr_instance_index)
 			}
-			.None => (false, curr_model, curr_joint_base, curr_joint_count),
+			.None => (false, curr_model, curr_joint_base, curr_joint_count, curr_instance_index),
 		}
 	}
 }
@@ -1324,13 +1392,17 @@ priv fn pbr_upload_taa_buffers(
 	prev_eye_rebased: spatial.Vec3,
 	taa_reset: bool,
 	taa_jitter_ndc: spatial.Vec2,
+	clip_plane: spatial.Vec4,
+	cur_time: f32,
+	prev_time: f32,
+	clip_enabled: bool,
 	vel_instances: [u8],
 ) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	taa_cache_ensure_vel_instances(mut cache.taa_cache, vel_instances.len())?
 	if vel_instances.len() > 0u64 {
 		gpu_api.Gpu.write_buffer(mut cache.taa_cache.vel_inst_bufs[0], 0u64, vel_instances)
 	}
-	let u_vel_bytes = render.pack_velocity_uniforms(render_vp, cam_vp, prev_vp_raw)
+	let u_vel_bytes = render.pack_velocity_uniforms(render_vp, cam_vp, prev_vp_raw, clip_plane, cur_time, prev_time, clip_enabled)
 	gpu_api.Gpu.write_buffer(mut cache.taa_cache.u_vel_bufs[0], 0u64, u_vel_bytes.view_of())
 
 	let inv_curr_vp = cam_vp.inverse() ?? spatial.Mat4.identity()
@@ -1345,27 +1417,29 @@ priv fn pbr_build_taa_bgs(
 	hdr_slot: u64,
 	depth_slot: u64,
 	prev_hist_idx: u64,
-) -> (gpu_api.BindGroup, gpu_api.BindGroup, gpu_api.BindGroup) needs { gpu_api.Gpu } {
-	let bgb_vel = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_buffer(mut bgb_vel, 0u32, cache.taa_cache.u_vel_bufs[0], 0u64, 192u64)
+) -> (gpu_api.BindGroup, gpu_api.BindGroup, gpu_api.BindGroup) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let bgb_vel = gpu_api.Gpu.begin_bind_group(cache.taa_cache.bgl_vel[0].as_ref())?
+	gpu_api.Gpu.bind_buffer(mut bgb_vel, 0u32, cache.taa_cache.u_vel_bufs[0], 0u64, 224u64)
 	gpu_api.Gpu.bind_buffer(mut bgb_vel, 1u32, cache.taa_cache.vel_inst_bufs[0], 0u64, cache.taa_cache.vel_inst_capacity)
-	let bg_vel = gpu_api.Gpu.build_bind_group(move bgb_vel)
+	let bg_vel = gpu_api.Gpu.build_bind_group(move bgb_vel)?
+	errdefer gpu_api.Gpu.destroy_bind_group(move bg_vel)
 
-	let bgb_vel_sk = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_buffer(mut bgb_vel_sk, 0u32, cache.taa_cache.u_vel_bufs[0], 0u64, 192u64)
+	let bgb_vel_sk = gpu_api.Gpu.begin_bind_group(cache.taa_cache.bgl_vel_skinned[0].as_ref())?
+	gpu_api.Gpu.bind_buffer(mut bgb_vel_sk, 0u32, cache.taa_cache.u_vel_bufs[0], 0u64, 224u64)
 	gpu_api.Gpu.bind_buffer(mut bgb_vel_sk, 1u32, cache.taa_cache.vel_inst_bufs[0], 0u64, cache.taa_cache.vel_inst_capacity)
 	gpu_api.Gpu.bind_buffer(mut bgb_vel_sk, 2u32, cache.joint_palette_buf, 0u64, cache.joint_palette_capacity)
 	gpu_api.Gpu.bind_buffer(mut bgb_vel_sk, 3u32, cache.taa_cache.prev_joint_bufs[0], 0u64, cache.taa_cache.prev_joint_capacity)
-	let bg_vel_sk = gpu_api.Gpu.build_bind_group(move bgb_vel_sk)
+	let bg_vel_sk = gpu_api.Gpu.build_bind_group(move bgb_vel_sk)?
+	errdefer gpu_api.Gpu.destroy_bind_group(move bg_vel_sk)
 
-	let bgb_taa = gpu_api.Gpu.begin_bind_group()
+	let bgb_taa = gpu_api.Gpu.begin_bind_group(cache.taa_cache.bgl_taa[0].as_ref())?
 	gpu_api.Gpu.bind_buffer(mut bgb_taa, 0u32, cache.taa_cache.u_taa_bufs[0], 0u64, 192u64)
 	gpu_api.Gpu.bind_texture(mut bgb_taa, 1u32, cache.pbr_pool[0].textures[hdr_slot])
 	gpu_api.Gpu.bind_texture(mut bgb_taa, 2u32, cache.taa_cache.targets[prev_hist_idx])
 	gpu_api.Gpu.bind_texture(mut bgb_taa, 3u32, cache.taa_cache.targets[2])
 	gpu_api.Gpu.bind_texture(mut bgb_taa, 4u32, cache.pbr_pool[0].textures[depth_slot])
 	gpu_api.Gpu.bind_sampler_mode(mut bgb_taa, 5u32, .LinearClamp)
-	let bg_taa = gpu_api.Gpu.build_bind_group(move bgb_taa)
+	let bg_taa = gpu_api.Gpu.build_bind_group(move bgb_taa)?
 
 	(move bg_vel, move bg_vel_sk, move bg_taa)
 }
@@ -1404,9 +1478,10 @@ priv fn pbr_encode_taa_passes(
 	bg_vel_idx: u64,
 	bg_vel_skinned_idx: u64,
 	bg_taa_idx: u64,
+	clipped: bool,
 	mut vel_masked_bgs: Vec<gpu_api.BindGroup>,
 	move enc_in: gpu_api.Encoder,
-) -> gpu_api.Encoder needs { gpu_api.Gpu } {
+) -> gpu_api.Encoder needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let vel_target = cache.taa_cache.targets[2].target()
 	let curr_hist_target = cache.taa_cache.targets[curr_hist_idx].target()
 	let pass_vel = gpu_api.Gpu.begin_render(
@@ -1419,16 +1494,53 @@ priv fn pbr_encode_taa_passes(
 			depth_attachment: .Some(gpu_api.RenderDepthAttachment { target: depth_target, load_op: .Load, store_op: .Store, clear_depth: 0.0f32 }),
 		},
 	)
+	errdefer {
+		let e = gpu_api.Gpu.end_render(move pass_vel)
+		gpu_api.Gpu.discard_encoder(move e)
+	}
 	for bi in 0..batches.len() {
 		let key = batches[bi].key
 		if key.shadow_only || is_blend_pipe_kind(key.pipe_kind) { continue }
 		if key.masked {
-			let bgb_vm = gpu_api.Gpu.begin_bind_group()
-			gpu_api.Gpu.bind_buffer(mut bgb_vm, 0u32, cache.taa_cache.u_vel_bufs[0], 0u64, 192u64)
-			gpu_api.Gpu.bind_buffer(mut bgb_vm, 1u32, cache.taa_cache.vel_inst_bufs[0], 0u64, cache.taa_cache.vel_inst_capacity)
-			if key.skinned {
-				gpu_api.Gpu.bind_buffer(mut bgb_vm, 2u32, cache.joint_palette_buf, 0u64, cache.joint_palette_capacity)
-				gpu_api.Gpu.bind_buffer(mut bgb_vm, 3u32, cache.taa_cache.prev_joint_bufs[0], 0u64, cache.taa_cache.prev_joint_capacity)
+			let bgl_vm = if key.skinned {
+				cache.taa_cache.bgl_vel_skinned_masked[0].as_ref()
+			} else {
+				cache.taa_cache.bgl_vel_masked[0].as_ref()
+			}
+			let bgb_vm = gpu_api.Gpu.begin_bind_group(bgl_vm)?
+			let bgb_vm_ready = try {
+				gpu_api.Gpu.bind_buffer(mut bgb_vm, 0u32, cache.taa_cache.u_vel_bufs[0], 0u64, 224u64)
+				gpu_api.Gpu.bind_buffer(mut bgb_vm, 1u32, cache.taa_cache.vel_inst_bufs[0], 0u64, cache.taa_cache.vel_inst_capacity)
+				if key.skinned {
+					gpu_api.Gpu.bind_buffer(mut bgb_vm, 2u32, cache.joint_palette_buf, 0u64, cache.joint_palette_capacity)
+					gpu_api.Gpu.bind_buffer(mut bgb_vm, 3u32, cache.taa_cache.prev_joint_bufs[0], 0u64, cache.taa_cache.prev_joint_capacity)
+				}
+				pbr_bind_resolved_or_default(mut bgb_vm, 4u32, cache, .Some(batches[bi].albedo_tex), 0u8)?
+				gpu_api.Gpu.bind_sampler_mode(mut bgb_vm, 5u32, batches[bi].albedo_sampler)
+				move bgb_vm
+			} catch {
+				e => {
+					gpu_api.Gpu.discard_bind_group(move bgb_vm)
+					fail e
+				}
+			}
+			if batches[bi].custom_vel_slot is .Some(vslot) {
+				if key.pipe_kind == 1u32 {
+					gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.custom_materials.vel_pipes_d[vslot])
+				} else if key.mirrored {
+					gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.custom_materials.vel_pipes_m[vslot])
+				} else {
+					gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.custom_materials.vel_pipes_n[vslot])
+				}
+				if batches[bi].custom_mat_has_bindings {
+					gpu_api.Gpu.set_render_bind_group(mut pass_vel, 1u32, cache.pbr_bg_cache.empty_bg[0])
+					gpu_api.Gpu.set_render_bind_group(mut pass_vel, 2u32, cache.custom_materials.bind_groups[batches[bi].custom_mat_slot])
+				}
+			} else if clipped {
+				let sub: u64 = if key.pipe_kind == 1u32 { 2u64 } else if key.mirrored { 1u64 } else { 0u64 }
+				let cidx = (if key.skinned { 9u64 } else { 6u64 }) + sub
+				gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.clip_cache.vel_pipes[cidx])
+			} else if key.skinned {
 				if key.pipe_kind == 1u32 {
 					gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.taa_cache.pipe_velocity_skinned_masked_double_sided[0])
 				} else if key.mirrored {
@@ -1443,11 +1555,28 @@ priv fn pbr_encode_taa_passes(
 			} else {
 				gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.taa_cache.pipe_velocity_masked[0])
 			}
-			gpu_api.Gpu.bind_texture(mut bgb_vm, 4u32, cache.tex_handles[batches[bi].albedo_tex_slot])
-			gpu_api.Gpu.bind_sampler_mode(mut bgb_vm, 5u32, batches[bi].albedo_sampler)
 			let bgi = vel_masked_bgs.len_linear()
-			vel_masked_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb_vm))
+			vel_masked_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb_vm_ready)?)
 			pbr_draw_batch(mut pass_vel, cache, batches[bi], vel_masked_bgs[bgi])
+		} else if batches[bi].custom_vel_slot is .Some(vslot) {
+			if key.pipe_kind == 1u32 {
+				gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.custom_materials.vel_pipes_d[vslot])
+			} else if key.mirrored {
+				gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.custom_materials.vel_pipes_m[vslot])
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.custom_materials.vel_pipes_n[vslot])
+			}
+			if batches[bi].custom_mat_has_bindings {
+				gpu_api.Gpu.set_render_bind_group(mut pass_vel, 1u32, cache.pbr_bg_cache.empty_bg[0])
+				gpu_api.Gpu.set_render_bind_group(mut pass_vel, 2u32, cache.custom_materials.bind_groups[batches[bi].custom_mat_slot])
+			}
+			pbr_draw_batch(mut pass_vel, cache, batches[bi], cache.frame_bgs[bg_vel_idx])
+		} else if clipped {
+			let sub: u64 = if key.pipe_kind == 1u32 { 2u64 } else if key.mirrored { 1u64 } else { 0u64 }
+			let cidx = (if key.skinned { 3u64 } else { 0u64 }) + sub
+			gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.clip_cache.vel_pipes[cidx])
+			let bgi = if key.skinned { bg_vel_skinned_idx } else { bg_vel_idx }
+			pbr_draw_batch(mut pass_vel, cache, batches[bi], cache.frame_bgs[bgi])
 		} else if key.skinned {
 			if key.pipe_kind == 1u32 {
 				gpu_api.Gpu.set_render_pipeline(mut pass_vel, cache.taa_cache.pipe_velocity_skinned_double_sided[0])

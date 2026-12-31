@@ -1,0 +1,859 @@
+namespace render
+
+priv fn hooks_f32_at(bytes: [u8], off: u64) -> f32 {
+	std.f32.from_bits(std.bytes.load_u32_le(bytes, off))
+}
+
+priv fn hooks_approx(a: f32, b: f32, tol: f32) -> bool {
+	std.f32.abs(a - b) <= tol
+}
+
+priv fn hooks_vec3_approx(a: spatial.Vec3, b: spatial.Vec3, tol: f32) -> bool {
+	hooks_approx(a.x, b.x, tol) && hooks_approx(a.y, b.y, tol) && hooks_approx(a.z, b.z, tol)
+}
+
+test "E1 composable HDR split, F1b strict decoupling, TAA history protection, composed_hdr_override, and discard" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 32u32, height: 32u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+		let custom_hdr = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 32u32, height: 32u32, format: .Rgba16Float,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move custom_hdr)
+
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.6f32
+		sc.fxaa = true
+		sc.taa = render.TaaConfig { enabled: true }
+		sc.time = 1.5f32
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) },
+		})
+
+		// 1. encode_pbr_hdr runs geometry + TAA resolve and stops BEFORE Bloom/FXAA/LUT (F1b decoupling).
+		let enc0 = gpu_api.Gpu.begin_encoder()
+		let (enc1, hdr_frame) = render.encode_pbr_hdr(mut cache, move enc0, sc, 32u32, 32u32)?
+		assert(cache.has_pending_frame)
+		assert(hdr_frame.width == 32u32 && hdr_frame.height == 32u32)
+		assert(hdr_frame.velocity_target.is_some())
+		// Tonemap, Bloom, AO, and FXAA MUST remain completely uninitialized during encode_pbr_hdr!
+		assert(cache.post_cache.shaders.is_empty_linear())
+		assert(cache.post_cache.pipe_post.is_empty_linear())
+		assert(cache.post_cache.u_post_bufs.is_empty_linear())
+		assert(cache.bloom_cache.shaders.is_empty_linear())
+		assert(cache.bloom_cache.targets.is_empty_linear())
+		assert(cache.ao_cache.shaders.is_empty_linear())
+		assert(cache.ao_cache.targets.is_empty_linear())
+		assert(cache.fxaa_cache.shaders.is_empty_linear())
+		// TAA history target (taa_curr) is distinct from writable hdr_frame.hdr_target!
+		let curr_idx = (pbr_taa_ping(cache) % 2u32).to_u64()
+		let taa_curr_ref = cache.taa_cache.targets[curr_idx].target()
+		assert(hdr_frame.hdr_target != taa_curr_ref)
+		assert(hdr_frame.hdr_target != hdr_frame.depth_target)
+
+		// 2. Finish with encode_hdr_post on the same encoder and single submission.
+		let enc2 = render.encode_hdr_post(
+			mut cache, move enc1, move hdr_frame, rt.target(), .Rgba8Unorm, 32u32, 32u32, .Some(custom_hdr.target()),
+		)?
+		assert(cache.post_cache.shaders.len_linear() == 1u64)
+		assert(cache.bloom_cache.shaders.len_linear() == 1u64)
+		assert(cache.bloom_cache.targets.len_linear() == 5u64)
+		assert(cache.fxaa_cache.shaders.len_linear() == 1u64)
+		let cmd = gpu_api.Gpu.finish(move enc2)
+		let fence = gpu_api.Gpu.submit(move cmd)?
+		gpu_api.Gpu.release_fence(move fence)
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+		assert(!cache.has_pending_frame)
+		assert(cache.has_last_scene_time && hooks_approx(cache.last_scene_time, 1.5f32, 1.0e-6f32))
+
+		// 3. Aborting between encode_pbr_hdr and encode_hdr_post via discard_pbr_hdr_frame resets state and time.
+		sc.time = 9.0f32
+		let enc_abort0 = gpu_api.Gpu.begin_encoder()
+		let (enc_abort1, abort_frame) = render.encode_pbr_hdr(mut cache, move enc_abort0, sc, 32u32, 32u32)?
+		gpu_api.Gpu.discard_encoder(move enc_abort1)
+		render.discard_pbr_hdr_frame(mut cache, move abort_frame)
+		assert(!cache.has_pending_frame)
+		assert(hooks_approx(cache.last_scene_time, 1.5f32, 1.0e-6f32))
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "A3 post-process WGSL hook: lazy pipelines, @group(2) validation, ref-counted lifecycle, and FXAA composition" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		// Zero post-hook GPU objects allocated when unused.
+		assert(cache.post_hook_count() == 0u64 && cache.post_hook_cache.bgl.is_empty_linear())
+		assert(cache.post_hook_cache.pipes.is_empty_linear() && cache.post_hook_cache.ldr_in_tex.is_empty_linear())
+
+		// Reject reserved @group(0) / @group(1) / @group(3).
+		let bad_grp = try {
+			let _ = cache.create_post_hook("@group(0) @binding(0) var<uniform> x: vec4<f32>; fn post_process(in: PostHookIn) -> vec4<f32> { return in.color; }", .None)?
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			e => fail e,
+		}
+		assert(bad_grp)
+
+		// Create unbound post hook -> shader compiles, pipeline remains lazy (0 pipelines created yet).
+		let hook_unb = cache.create_post_hook(
+			"fn post_process(in: PostHookIn) -> vec4<f32> { return vec4<f32>(in.color.bgr, in.color.a); }",
+			.None,
+		)?
+		assert(hook_unb.is_valid() && cache.post_hook_count() == 1u64)
+		assert(cache.post_hook_cache.pipes.is_empty_linear())
+
+		// First render lazily creates the pipeline and ldr_in_tex.
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.0f32
+		sc.fxaa = true
+		sc.post_hook = .Some(render.PostHookBinding.unbound(hook_unb))
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.2f32, 0.2f32) },
+		})
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.post_hook_cache.pipes.len_linear() == 1u64)
+		assert(cache.post_hook_cache.ldr_in_tex.len_linear() == 1u64)
+
+		// Bound @group(2) post hook with ref-counted destruction.
+		let bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+			entries: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+		})?
+		defer gpu_api.Gpu.destroy_bind_group_layout(move bgl)
+		let ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move ub)
+		let hook_b = cache.create_post_hook(
+			"@group(2) @binding(0) var<uniform> u_t: vec4<f32>; fn post_process(in: PostHookIn) -> vec4<f32> { return vec4<f32>(in.color.rgb * u_t.rgb, in.color.a); }",
+			.Some(bgl.as_ref()),
+		)?
+		let bgb = gpu_api.Gpu.begin_bind_group(bgl.as_ref())?
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ub, 0u64, 16u64)
+		let binding = cache.create_post_hook_bindings(hook_b, gpu_api.Gpu.build_bind_group(move bgb)?)?
+		assert(cache.post_hook_binding_count() == 1u64)
+		assert(!cache.destroy_post_hook(hook_b))
+
+		sc.post_hook = .Some(binding)
+		sc.fxaa = false
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.destroy_post_hook_bindings(binding))
+		assert(cache.destroy_post_hook(hook_b))
+		assert(cache.destroy_post_hook(hook_unb))
+		assert(cache.post_hook_count() == 0u64 && cache.post_hook_binding_count() == 0u64)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "B1 vertex(), E8 coverage(), and B6 ShadowFilter.Hard + light_response() validation and lazy pipelines" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		// 1. coverage_wgsl requires CustomMaterialBlend.Mask; discard remains rejected in all hooks.
+		let cov_on_opaque = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				coverage_wgsl: "fn coverage(in: CoverageIn, base_alpha: f32) -> f32 { return base_alpha; }",
+				blend: .Opaque,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(cov_on_opaque)
+
+		let discard_in_mat = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { discard; return base; }",
+				blend: .Mask,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(discard_in_mat)
+
+		// 2. Compile combined vertex + coverage + light_response (.Mask) shader -> depth & velocity variants start empty.
+		let sh_combo = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			vertex_wgsl: "fn vertex(in: VertexIn) -> VertexOut { return VertexOut(in.position + vec3<f32>(sin(in.time) * 0.1, 0.0, 0.0), in.normal); }",
+			coverage_wgsl: "fn coverage(in: CoverageIn, base_alpha: f32) -> f32 { return select(0.0, base_alpha, in.uv.x < 0.5); }",
+			light_response_wgsl: render.CEL_LIGHT_RESPONSE_WGSL,
+			blend: .Mask,
+		})?
+		assert(cache.custom_materials.depth_shaders.is_empty_linear())
+		assert(cache.custom_materials.vel_shaders.is_empty_linear())
+		let mat_combo = cache.create_material_unbound(sh_combo)?
+
+		// CustomMaterialBlend.Mask rejects AlphaMode.Opaque.
+		let sc_bad = render.PbrScene.new()
+		sc_bad.bloom_strength = 0.0f32
+		sc_bad.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), alpha_mode: .Opaque, custom: mat_combo },
+		})
+		let bad_alpha_mode = try {
+			render.render_pbr_to_target(mut cache, sc_bad, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			e => fail e,
+		}
+		assert(bad_alpha_mode)
+
+		// Render with AlphaMode.Mask(0.5) + TAA + ShadowFilter.Hard -> lazily builds depth + velocity variants.
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.0f32
+		sc.shadow_filter = .Hard
+		sc.taa = render.TaaConfig { enabled: true }
+		sc.time = 2.0f32
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.9f32, 0.7f32, 0.5f32), alpha_mode: .Mask(0.5f32), custom: mat_combo },
+		})
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.custom_materials.depth_shaders.len_linear() == 1u64)
+		assert(cache.custom_materials.vel_shaders.len_linear() == 1u64)
+
+		// Verify ShadowFilter.Hard packs shadow_pcss.z == 1.0 and time_params into 352B PbrFrameUniforms.
+		let u_hard = pbr_pack_frame_uniforms_ex(
+			sc, spatial.Mat4.identity(), 0u64, render.ShIrradiance9.zero(), 1.0f32, false, 0.0f32,
+			2.0f32, 1.0f32, spatial.Vec4 { x: 0.0f32, y: 1.0f32, z: 0.0f32, w: -0.5f32 }, true,
+		)
+		assert(u_hard.len() == 352u64)
+		assert(hooks_approx(hooks_f32_at(u_hard.view_of(), 312u64), 1.0f32, 1.0e-6f32))
+		assert(hooks_approx(hooks_f32_at(u_hard.view_of(), 320u64), 2.0f32, 1.0e-6f32))
+		assert(hooks_approx(hooks_f32_at(u_hard.view_of(), 324u64), 1.0f32, 1.0e-6f32))
+		assert(hooks_approx(hooks_f32_at(u_hard.view_of(), 328u64), 1.0f32, 1.0e-6f32))
+		assert(hooks_approx(hooks_f32_at(u_hard.view_of(), 348u64), -0.5f32, 1.0e-6f32))
+
+		assert(cache.destroy_material(mat_combo))
+		assert(cache.destroy_material_shader(sh_combo))
+		assert(cache.custom_materials.depth_shaders.is_empty_linear())
+		assert(cache.custom_materials.vel_shaders.is_empty_linear())
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "B2 scene color and depth read: 2-vs-4 texture budget, blend-only check, and opaque->blended pass split" {
+	let wbox = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wbox)
+	provide { gpu_api.Gpu.Wasm(wbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		// 1. Reject reads_scene on Opaque and Mask.
+		let rej_op = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+				blend: .Opaque,
+				reads_scene: true,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(rej_op)
+
+		// 2. Enforce 2 custom sampled textures when reads_scene: true (3 rejected), 4 when false (5 rejected).
+		let three_tex_wgsl = "@group(2) @binding(0) var t0: texture_2d<f32>;\n@group(2) @binding(1) var t1: texture_2d<f32>;\n@group(2) @binding(2) var t2: texture_2d<f32>;\nfn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }"
+		let rej_3_scene = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				wgsl: three_tex_wgsl,
+				blend: .Blend,
+				reads_scene: true,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(rej_3_scene)
+
+		let five_tex_wgsl = "@group(2) @binding(0) var t0: texture_2d<f32>;\n@group(2) @binding(1) var t1: texture_2d<f32>;\n@group(2) @binding(2) var t2: texture_2d<f32>;\n@group(2) @binding(3) var t3: texture_2d<f32>;\n@group(2) @binding(4) var t4: texture_2d<f32>;\nfn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }"
+		let rej_5_std = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				wgsl: five_tex_wgsl,
+				blend: .Blend,
+				reads_scene: false,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(rej_5_std)
+
+		// 3. Valid reads_scene blended shader splits opaque->blended with copy_tex_to_tex + depth_read_only.
+		let sh_sr = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { var o = base; let bg = sample_scene_color(in.screen_uv).rgb; let d = sample_scene_depth(in.screen_uv); o.albedo = bg * d; return o; }",
+			blend: .Blend,
+			reads_scene: true,
+		})?
+		let mat_sr = cache.create_material_unbound(sh_sr)?
+
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.0f32
+		sc.ao_radius = 0.0f32
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.2f32, 0.9f32, 0.2f32) },
+		})
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.translation(spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgba(1.0f32, 1.0f32, 1.0f32, 0.6f32), alpha_mode: .Blend, custom: mat_sr },
+		})
+
+		gpu_api.wasm_state_begin_frame(wbox)
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.pbr_bg_cache.opaque_hdr_tex.len_linear() == 1u64)
+
+		// Expect copy_tex_to_tex once and 3 color passes (opaque HDR, blended depth_read_only HDR, post).
+		let (copies, color_passes) = std.hot.with_box<gpu_api.WasmGpuState, (u32, u32)>(wbox) { st =>
+			let bytes = st.cmd_buf.view_of()
+			let off = 0u64
+			let cp = 0u32
+			let passes = 0u32
+			while off + 8u64 <= bytes.len() {
+				let op = std.bytes.load_u32_le(bytes, off)
+				let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+				if op == gpu_api.WASM_OP_COPY_TEX_TO_TEX {
+					cp += 1u32
+				} else if op == gpu_api.WASM_OP_BEGIN_RENDER_PASS_FULL && plen >= 4u64 {
+					let ccount = std.bytes.load_u32_le(bytes, off + 8u64)
+					if ccount > 0u32 { passes += 1u32 }
+				}
+				off += 8u64 + plen
+			}
+			(cp, passes)
+		}
+		assert(copies == 1u32)
+		assert(color_passes == 3u32)
+		assert(cache.destroy_material(mat_sr) && cache.destroy_material_shader(sh_sr))
+	}
+}
+
+test "B3 ClipPlane lazy variants and E2a Camera3D.mirrored_across_plane geometry invariants" {
+	// 1. E2a: Horizontal water plane y = 2.0 -> plane (0, 1, 0, -2.0).
+	let cam = render.Camera3D {
+		origin: spatial.WorldPos.new(0.0, 0.0, 0.0),
+		eye: spatial.Vec3.new(1.0f32, 5.0f32, 4.0f32),
+		target: spatial.Vec3.new(0.0f32, 3.0f32, 0.0f32),
+		up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: 0.9f32,
+		z_near: 0.1f32,
+		z_far: 100.0f32,
+	}
+	let water = spatial.Vec4 { x: 0.0f32, y: 2.0f32, z: 0.0f32, w: -4.0f32 } // unnormalized y = 2
+	let mir = cam.mirrored_across_plane(water)
+	assert(hooks_vec3_approx(mir.eye, spatial.Vec3.new(1.0f32, -1.0f32, 4.0f32), 1.0e-5f32))
+	assert(hooks_vec3_approx(mir.target, spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), 1.0e-5f32))
+	assert(hooks_vec3_approx(mir.up, spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32), 1.0e-5f32))
+
+	// View matrix remains right-handed (det == +1 -> preserves triangle winding).
+	let vm = mir.view_matrix()
+	let det = mat4_det3(vm)
+	assert(hooks_approx(det, 1.0f32, 1.0e-4f32))
+
+	// Point on the water plane maps to horizontally flipped X (`px_mir + px_orig == vp_w`) and identical Y.
+	let on_plane = spatial.Vec3.new(0.75f32, 2.0f32, -1.5f32)
+	let .Some(s_orig) = cam.world_to_screen(on_plane, 100.0f32, 100.0f32) else { assert(false); return () }
+	let .Some(s_mir) = mir.world_to_screen(on_plane, 100.0f32, 100.0f32) else { assert(false); return () }
+	assert(hooks_approx(s_orig.x + s_mir.x, 100.0f32, 1.0e-3f32))
+	assert(hooks_approx(s_orig.y, s_mir.y, 1.0e-3f32))
+
+	// Degenerate zero-normal plane returns original camera unchanged.
+	let deg = cam.mirrored_across_plane(spatial.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+	assert(deg == cam)
+
+	// 2. B3: Clipped pipelines compile lazily: 0 when .None, color+prepass only when clip_shadows: false, shadow when true.
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.0f32
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.2f32, 0.2f32) },
+		})
+
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.clip_cache.color_pipes.is_empty_linear())
+		assert(cache.clip_cache.prepass_pipes.is_empty_linear())
+		assert(cache.clip_cache.shadow_pipes.is_empty_linear())
+
+		sc.clip_plane = .Some(render.ClipPlane {
+			plane: spatial.Vec4 { x: 0.0f32, y: 1.0f32, z: 0.0f32, w: 0.0f32 },
+			clip_shadows: false,
+		})
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.clip_cache.color_pipes.len_linear() == 12u64)
+		assert(cache.clip_cache.prepass_pipes.len_linear() == 12u64)
+		assert(cache.clip_cache.shadow_pipes.is_empty_linear())
+
+		sc.clip_plane = .Some(render.ClipPlane {
+			plane: spatial.Vec4 { x: 0.0f32, y: 1.0f32, z: 0.0f32, w: 0.0f32 },
+			clip_shadows: true,
+		})
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.clip_cache.shadow_pipes.len_linear() == 12u64)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "R2 shader regressions: clipped velocity both entry points, vertex-alpha masked shaders, alias and BGL texture budget, lazy post targets" {
+	// 1. compose_stock_velocity_clipped_wgsl must splice clip-plane checks into BOTH fs_velocity and fs_velocity_masked.
+	let vel_clip_wgsl = compose_stock_velocity_clipped_wgsl()?
+	assert(!std.text.contains(vel_clip_wgsl, "// __BLOODY_VEL_CLIP_CHECK__"))
+	let vel_bytes = std.bytes.of_str(vel_clip_wgsl)
+	let masked_marker = std.bytes.of_str("fn fs_velocity_masked")
+	let clip_marker = std.bytes.of_str("u_vel.clip_plane")
+	let .Some(m_pos) = bytes_find_subslice(vel_bytes.view_of(), masked_marker.view_of()) else {
+		assert(false)
+		return ()
+	}
+	assert(bytes_find_subslice(vel_bytes.view_of()[0u64..m_pos], clip_marker.view_of()).is_some())
+	assert(bytes_find_subslice(vel_bytes.view_of()[m_pos..vel_bytes.len()], clip_marker.view_of()).is_some())
+
+	// 2. Stock masked shaders must multiply vertex alpha.
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "return base_alpha * in.color.a;"))
+	assert(std.text.contains(render.SHADER_SHADOW_WGSL, "in.alpha_cutoff.x * texel.a * in.v_alpha"))
+	assert(std.text.contains(SHADER_SHADOW_CLIPPED_WGSL, "in.alpha_cutoff.x * texel.a * in.v_alpha"))
+	assert(std.text.contains(render.SHADER_VELOCITY_WGSL, "in.flags_alpha.z * texel.a * in.v_alpha"))
+
+	// 3. WGSL type alias (`alias T = texture_2d<f32>;`) and BindGroupLayoutDesc texture-budget enforcement.
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let alias_3_wgsl = "alias T = texture_2d<f32>;\nalias U = T;\n@group(2) @binding(0) var t0: T;\n@group(2) @binding(1) var t1: U;\n@group(2) @binding(2) var t2: T;\nfn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }"
+		let rej_alias_sr = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				wgsl: alias_3_wgsl,
+				blend: .Blend,
+				reads_scene: true,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(rej_alias_sr)
+
+		let bgl_3frag_1vert = gpu_api.BindGroupLayoutDesc {
+			entries: [
+				gpu_api.bgl_tex2d(0u32, gpu_api.ShaderVisibility.fragment()),
+				gpu_api.bgl_tex2d(1u32, gpu_api.ShaderVisibility.fragment()),
+				gpu_api.bgl_tex2d(2u32, gpu_api.ShaderVisibility.fragment()),
+				gpu_api.bgl_tex2d(3u32, gpu_api.ShaderVisibility.vertex()),
+			],
+		}
+		let bgl_gpu = gpu_api.Gpu.create_bind_group_layout(bgl_3frag_1vert)?
+		defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_gpu)
+		let rej_bgl_sr = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+				blend: .Blend,
+				reads_scene: true,
+				custom_layout: .Some(bgl_gpu.as_ref()),
+				custom_layout_desc: .Some(bgl_3frag_1vert.clone()),
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(rej_bgl_sr)
+
+		// 3 fragment textures + 1 vertex-only texture fits within the standard 4-texture fragment budget.
+		let ok_sh = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+			blend: .Blend,
+			reads_scene: false,
+			custom_layout: .Some(bgl_gpu.as_ref()),
+			custom_layout_desc: .Some(bgl_3frag_1vert),
+		})?
+		assert(cache.destroy_material_shader(ok_sh))
+
+		// 4. encode_hdr_post with bloom_strength == 0 leaves bloom shaders and targets unallocated.
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+		let sc_nb = render.PbrScene.new()
+		sc_nb.bloom_strength = 0.0f32
+		sc_nb.ao_radius = 0.0f32
+		sc_nb.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) },
+		})
+		render.render_pbr_to_target(mut cache, sc_nb, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.post_cache.shaders.len_linear() == 1u64)
+		assert(cache.bloom_cache.shaders.is_empty_linear() && cache.bloom_cache.targets.is_empty_linear())
+		assert(cache.ao_cache.shaders.is_empty_linear() && cache.ao_cache.targets.is_empty_linear())
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "R2 slice2 regressions: material layout mismatch, stage-aware BGL budget, >32 WGSL alias chain, morph vertex color" {
+	// 1. Finding 5: Morph shader and vertex layout carry @location(3) vertex color.
+	assert(std.text.contains(render.SHADER_PBR_MORPH_WGSL, "@location(3) color: vec4<f32>"))
+	assert(std.text.contains(render.SHADER_PBR_MORPH_WGSL, "out.v_color = v.color;"))
+	assert(std.text.contains(render.SHADER_PBR_MORPH_WGSL, "* in.v_color.rgb"))
+	let morph_layout = adv_mesh_vertex_layout()
+	assert(morph_layout.stride == 36u32 && morph_layout.attributes.len() == 4u64)
+	assert(morph_layout.attributes[3].location == 3u32 && morph_layout.attributes[3].offset == 32u32 && morph_layout.attributes[3].format == .Unorm8x4)
+
+	// 2. Finding 8: WGSL alias chains > 32 hops resolve completely, and cyclic aliases terminate cleanly.
+	let long_chain = std.bytes.Bytes.with_capacity(1024u64)
+	long_chain.push_str("alias A0 = texture_2d<f32>;\n")
+	for ai in 1u32..40u32 {
+		let prev = ai - 1u32
+		long_chain.push_str("alias A${ai} = A${prev};\n")
+	}
+	long_chain.push_str("@group(2) @binding(0) var t0: A39;\n@group(2) @binding(1) var t1: A39;\n@group(2) @binding(2) var t2: A39;\n")
+	let long_chain_str = try { long_chain.to_str()? } catch { _ => fail gpu_api.Error.BadState }
+	assert(count_wgsl_sampled_textures(long_chain_str) == 3u32)
+	assert(count_wgsl_sampled_textures("alias C0 = C1;\nalias C1 = C0;\n@group(2) @binding(0) var c: C0;") == 0u32)
+
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		// Reject > 32-hop aliased 3-texture reads_scene shader via create_material_shader_desc.
+		let rej_chain = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				bindings_wgsl: long_chain_str,
+				wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+				blend: .Blend,
+				reads_scene: true,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(rej_chain)
+
+		// 3. Finding 1: create_material and create_material_unbound reject layout-presence mismatches without bumping refcounts.
+		let bgl_1u = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+			entries: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+		})?
+		defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_1u)
+		let ubuf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+			size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_buffer(move ubuf)
+
+		let sh_no_layout = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+			blend: .Opaque,
+			custom_layout: .None,
+		})?
+		let bgb_bad = gpu_api.Gpu.begin_bind_group(bgl_1u.as_ref())?
+		gpu_api.Gpu.bind_buffer(mut bgb_bad, 0u32, ubuf, 0u64, 16u64)
+		let bg_bad = gpu_api.Gpu.build_bind_group(move bgb_bad)?
+		let rej_bound_on_unbound = try {
+			let _ = cache.create_material(sh_no_layout, move bg_bad)?
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			e => fail e,
+		}
+		assert(rej_bound_on_unbound)
+		assert(cache.custom_materials.shader_ref_counts[sh_no_layout.id.to_u64()] == 0u32)
+		assert(cache.destroy_material_shader(sh_no_layout))
+
+		let sh_with_layout = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			bindings_wgsl: "@group(2) @binding(0) var<uniform> u_p: vec4<f32>;",
+			wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+			blend: .Opaque,
+			custom_layout: .Some(bgl_1u.as_ref()),
+		})?
+		let rej_unbound_on_bound = try {
+			let _ = cache.create_material_unbound(sh_with_layout)?
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			e => fail e,
+		}
+		assert(rej_unbound_on_bound)
+		assert(cache.custom_materials.shader_ref_counts[sh_with_layout.id.to_u64()] == 0u32)
+		assert(cache.destroy_material_shader(sh_with_layout))
+
+		// 4. Finding 4: custom_layout_desc is authoritative for stage-aware sampled texture budget.
+		let bgl_2f_1v_desc = gpu_api.BindGroupLayoutDesc {
+			entries: [
+				gpu_api.bgl_tex2d(0u32, gpu_api.ShaderVisibility.fragment()),
+				gpu_api.bgl_tex2d(1u32, gpu_api.ShaderVisibility.fragment()),
+				gpu_api.bgl_tex2d(2u32, gpu_api.ShaderVisibility.vertex()),
+			],
+		}
+		let bgl_2f_1v = gpu_api.Gpu.create_bind_group_layout(bgl_2f_1v_desc)?
+		defer gpu_api.Gpu.destroy_bind_group_layout(move bgl_2f_1v)
+		let wgsl_3tex_bindings = "@group(2) @binding(0) var t_f0: texture_2d<f32>;\n@group(2) @binding(1) var t_f1: texture_2d<f32>;\n@group(2) @binding(2) var t_v0: texture_2d<f32>;"
+		let ok_stage_sh = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			bindings_wgsl: wgsl_3tex_bindings.clone(),
+			wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+			blend: .Blend,
+			reads_scene: true,
+			custom_layout: .Some(bgl_2f_1v.as_ref()),
+			custom_layout_desc: .Some(bgl_2f_1v_desc),
+		})?
+		assert(cache.destroy_material_shader(ok_stage_sh))
+
+		// Without custom_layout_desc, fallback WGSL count still rejects 3 textures on reads_scene.
+		let rej_fallback = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				bindings_wgsl: wgsl_3tex_bindings,
+				wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+				blend: .Blend,
+				reads_scene: true,
+				custom_layout: .Some(bgl_2f_1v.as_ref()),
+				custom_layout_desc: .None,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(rej_fallback)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "R3 fallback WGSL texture counter ignores non-texture texture_* structs, function-local vars, and non-group2 vars" {
+	// 1. Five function-local `var x: texture_params;` plus module-scope uniform/private `texture_params`
+	// must count as 0 sampled textures and pass validation even with `reads_scene: true`.
+	let local_params_bindings = r#"
+struct texture_params {
+	scale: vec2<f32>,
+	bias: vec2<f32>,
+}
+var<private> priv_params: texture_params;
+@group(2) @binding(0) var<uniform> u_tp: texture_params;
+// comment with stray { brace does not hide module scope
+"#
+	let local_params_mat = r#"
+fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
+	var p0: texture_params;
+	var p1: texture_params;
+	var p2: texture_params;
+	var p3: texture_params;
+	var p4: texture_params;
+	p0.scale = u_tp.scale;
+	p1.scale = p0.scale;
+	p2.scale = p1.scale;
+	p3.scale = p2.scale;
+	p4.scale = p3.scale;
+	var o = base;
+	o.albedo = base.albedo * (p4.scale.x * 0.0 + 1.0);
+	return o;
+}
+"#
+	assert(count_wgsl_sampled_textures("${local_params_bindings}\n${local_params_mat}") == 0u32)
+
+	// 2. All 12 standard WGSL sampled/depth texture types at module-scope @group(2) count as 1 each
+	// (including reversed @binding/@group order), `texture_external` charges 4 slots per WebGPU
+	// binding slot limits, and texture_storage_* / non-@group(2) vars count as 0.
+	let sampled_12_types = [
+		"texture_1d<f32>",
+		"texture_2d<f32>",
+		"texture_2d_array<f32>",
+		"texture_3d<f32>",
+		"texture_cube<f32>",
+		"texture_cube_array<f32>",
+		"texture_multisampled_2d<f32>",
+		"texture_depth_2d",
+		"texture_depth_2d_array",
+		"texture_depth_cube",
+		"texture_depth_cube_array",
+		"texture_depth_multisampled_2d",
+	]
+	for ti in 0u64..sampled_12_types.len() {
+		let ty = sampled_12_types[ti]
+		assert(count_wgsl_sampled_textures("@group(2) @binding(0) var t: ${ty};") == 1u32)
+		assert(count_wgsl_sampled_textures("@binding(0) @group(2) var t: ${ty};") == 1u32)
+		assert(count_wgsl_sampled_textures("var t_no_group: ${ty};") == 0u32)
+	}
+	assert(count_wgsl_sampled_textures("@group(2) @binding(0) var ext: texture_external;") == 4u32)
+	assert(count_wgsl_sampled_textures("@binding(0) @group(2) var ext: texture_external;") == 4u32)
+	assert(count_wgsl_sampled_textures("alias ExtTex = texture_external;\n@group(2) @binding(0) var ext: ExtTex;") == 4u32)
+	assert(count_wgsl_sampled_textures("var ext_no_group: texture_external;") == 0u32)
+	assert(count_wgsl_sampled_textures("@group(2) @binding(0) var st: texture_storage_2d<rgba8unorm, read>;") == 0u32)
+	assert(count_wgsl_sampled_textures("alias TP = texture_params;\n@group(2) @binding(0) var<uniform> u: TP;") == 0u32)
+
+	// 3. End-to-end create_material_shader_desc passes with 5 function-local `var x: texture_params;`
+	// and `custom_layout_desc: .None`.
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+			entries: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+		})?
+		defer gpu_api.Gpu.destroy_bind_group_layout(move bgl)
+
+		let sh = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+			bindings_wgsl: local_params_bindings,
+			wgsl: local_params_mat,
+			blend: .Blend,
+			reads_scene: true,
+			custom_layout: .Some(bgl.as_ref()),
+			custom_layout_desc: .None,
+		})?
+		assert(cache.destroy_material_shader(sh))
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "R4 regressions: texture_external 4-slot budget and destroy_post_hook_bindings owner validation" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		// 1. texture_external charges 4 sampled texture slots (direct and aliased):
+		//    rejected on reads_scene (4 > 2) and rejected with another texture on standard shaders (5 > 4).
+		let rej_ext_scene = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				bindings_wgsl: "alias Ext = texture_external;\n@group(2) @binding(0) var u_ext: Ext;",
+				wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+				blend: .Blend,
+				reads_scene: true,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(rej_ext_scene)
+
+		let rej_ext_plus_2d = try {
+			let _ = cache.create_material_shader_desc(render.CustomMaterialShaderDesc {
+				bindings_wgsl: "@group(2) @binding(0) var u_ext: texture_external;\n@group(2) @binding(1) var u_t: texture_2d<f32>;",
+				wgsl: "fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+				blend: .Blend,
+				reads_scene: false,
+			})?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(_) => true,
+			e => fail e,
+		}
+		assert(rej_ext_plus_2d)
+
+		// 2. destroy_post_hook_bindings validates owning PostHookHandle live generation and bind_hook_ids match
+		//    before destroying the bind group or decrementing hook_ref_counts.
+		let bgl = gpu_api.Gpu.create_bind_group_layout(gpu_api.BindGroupLayoutDesc {
+			entries: [gpu_api.bgl_uniform(0u32, gpu_api.ShaderVisibility.fragment())],
+		})?
+		defer gpu_api.Gpu.destroy_bind_group_layout(move bgl)
+		let ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+			size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_buffer(move ub)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		let hook_wgsl = "@group(2) @binding(0) var<uniform> u_t: vec4<f32>; fn post_process(in: PostHookIn) -> vec4<f32> { return vec4<f32>(in.color.rgb * u_t.rgb, in.color.a); }"
+		let hook1 = cache.create_post_hook(hook_wgsl, .Some(bgl.as_ref()))?
+		let hook2 = cache.create_post_hook(hook_wgsl, .Some(bgl.as_ref()))?
+		let hook_stale = cache.create_post_hook(hook_wgsl, .Some(bgl.as_ref()))?
+		assert(cache.destroy_post_hook(hook_stale))
+
+		let bgb = gpu_api.Gpu.begin_bind_group(bgl.as_ref())?
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ub, 0u64, 16u64)
+		let binding1 = cache.create_post_hook_bindings(hook1, gpu_api.Gpu.build_bind_group(move bgb)?)?
+
+		let bad_invalid = render.PostHookBinding {
+			handle: render.POST_HOOK_HANDLE_INVALID,
+			binding_id: binding1.binding_id,
+			binding_gen: binding1.binding_gen,
+		}
+		let bad_gen = render.PostHookBinding {
+			handle: render.PostHookHandle { id: hook1.id, gen: hook1.gen + 1u32 },
+			binding_id: binding1.binding_id,
+			binding_gen: binding1.binding_gen,
+		}
+		let bad_other = render.PostHookBinding {
+			handle: hook2,
+			binding_id: binding1.binding_id,
+			binding_gen: binding1.binding_gen,
+		}
+		let bad_stale = render.PostHookBinding {
+			handle: hook_stale,
+			binding_id: binding1.binding_id,
+			binding_gen: binding1.binding_gen,
+		}
+		assert(!cache.destroy_post_hook_bindings(bad_invalid))
+		assert(!cache.destroy_post_hook_bindings(bad_gen))
+		assert(!cache.destroy_post_hook_bindings(bad_other))
+		assert(!cache.destroy_post_hook_bindings(bad_stale))
+		assert(cache.post_hook_binding_count() == 1u64)
+		assert(cache.post_hook_cache.hook_ref_counts[hook1.id.to_u64()] == 1u32)
+		assert(!cache.destroy_post_hook(hook1))
+
+		// Owner binding remains intact and usable until destroyed with its true handle.
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.0f32
+		sc.post_hook = .Some(binding1)
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.destroy_post_hook_bindings(binding1))
+		assert(cache.destroy_post_hook(hook1))
+		assert(cache.destroy_post_hook(hook2))
+		assert(cache.post_hook_count() == 0u64 && cache.post_hook_binding_count() == 0u64)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}

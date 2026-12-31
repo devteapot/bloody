@@ -1,0 +1,686 @@
+namespace render
+
+/// Generational handle to a compiled fullscreen post-process WGSL hook created via
+/// `render.GpuCache.create_post_hook`.
+@derive(Copy, bloody_core.CanonicalEq, std.Hash, std.Show, std.Json)
+pub struct render.PostHookHandle {
+	pub id: u32 = 0u32
+	pub gen: u32 = 0u32
+}
+
+/// Sentinel invalid post-process hook handle (`gen == 0`).
+pub const render.POST_HOOK_HANDLE_INVALID: render.PostHookHandle = render.PostHookHandle { id: 0u32, gen: 0u32 }
+
+pub fn render.PostHookHandle.is_valid(h: render.PostHookHandle) -> bool {
+	h.gen != 0u32
+}
+
+/// Scene-level binding of a compiled `PostHookHandle` plus optional `@group(2)` user bindings
+/// registered via `GpuCache.create_post_hook_bindings`.
+@derive(Copy, bloody_core.CanonicalEq, std.Hash, std.Show, std.Json)
+pub struct render.PostHookBinding {
+	pub handle: render.PostHookHandle = render.POST_HOOK_HANDLE_INVALID
+	pub binding_id: u32 = 0u32
+	pub binding_gen: u32 = 0u32
+}
+
+/// Creates a `PostHookBinding` for a post-process hook that declares zero `@group(2)` bindings.
+pub fn render.PostHookBinding.unbound(handle: render.PostHookHandle) -> render.PostHookBinding {
+	render.PostHookBinding { handle: handle, binding_id: 0u32, binding_gen: 0u32 }
+}
+
+pub fn render.PostHookBinding.has_bindings(b: render.PostHookBinding) -> bool {
+	b.binding_gen != 0u32
+}
+
+/// Byte size of `PostHookUniforms` (`inv_view_proj` + 3 `vec4<f32>` = 112 bytes).
+pub const render.GPU_POST_HOOK_UNIFORM_SIZE: u64 = 112u64
+
+pub const render.SHADER_POST_HOOK_WGSL: str = r#"
+struct PostHookUniforms {
+	inv_view_proj: mat4x4<f32>,
+	dims_time: vec4<f32>,        // x=width, y=height, z=time, w=prev_time
+	cam_depth: vec4<f32>,        // x=z_near, y=z_far, z=is_ortho, w=output_linear
+	cam_eye_exposure: vec4<f32>, // xyz=cam_eye, w=exposure
+}
+
+@group(0) @binding(0) var<uniform> u_post_hook: PostHookUniforms;
+@group(0) @binding(1) var ldr_tex: texture_2d<f32>;
+@group(0) @binding(2) var ldr_samp: sampler;
+@group(0) @binding(3) var depth_tex: texture_depth_2d;
+
+struct PostHookOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+struct PostHookIn {
+	color: vec4<f32>,
+	depth: f32,
+	uv: vec2<f32>,
+	dims: vec2<f32>,
+	time: f32,
+	prev_time: f32,
+}
+
+@vertex
+fn vs_post_hook(@builtin(vertex_index) vid: u32) -> PostHookOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: PostHookOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+fn post_hook_srgb_to_linear_ch(c: f32) -> f32 {
+	let x = max(c, 0.0);
+	return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
+}
+
+fn post_hook_srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+	return vec3<f32>(
+		post_hook_srgb_to_linear_ch(c.r),
+		post_hook_srgb_to_linear_ch(c.g),
+		post_hook_srgb_to_linear_ch(c.b),
+	);
+}
+
+// __BLOODY_POST_HOOK_BEGIN__
+fn post_process(in: PostHookIn) -> vec4<f32> {
+	return in.color;
+}
+// __BLOODY_POST_HOOK_END__
+
+@fragment
+fn fs_post_hook(in: PostHookOut) -> @location(0) vec4<f32> {
+	let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
+	let color = textureSampleLevel(ldr_tex, ldr_samp, uv, 0.0);
+	let d_dims = textureDimensions(depth_tex);
+	let d_max = vec2<i32>(max(d_dims, vec2<u32>(1u)) - vec2<u32>(1u));
+	let d_px = clamp(vec2<i32>(uv * vec2<f32>(d_dims)), vec2<i32>(0), d_max);
+	let depth = textureLoad(depth_tex, d_px, 0);
+	let res = post_process(PostHookIn(
+		color,
+		depth,
+		in.uv,
+		u_post_hook.dims_time.xy,
+		u_post_hook.dims_time.z,
+		u_post_hook.dims_time.w,
+	));
+	let clamped = clamp(res, vec4<f32>(0.0), vec4<f32>(1.0));
+	let out_rgb = select(clamped.rgb, post_hook_srgb_to_linear(clamped.rgb), u_post_hook.cam_depth.w > 0.5);
+	return vec4<f32>(out_rgb, clamped.a);
+}
+"#
+
+priv fn post_hook_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Packs `PostHookUniforms` into its 112-byte little-endian GPU uniform payload.
+priv fn pbr_pack_post_hook_uniforms(
+	inv_view_proj: spatial.Mat4,
+	width: u32,
+	height: u32,
+	time: f32,
+	prev_time: f32,
+	z_near: f32,
+	z_far: f32,
+	is_ortho: bool,
+	output_linear: bool,
+	cam_eye: spatial.Vec3,
+	exposure: f32,
+) -> Vec<u8> {
+	let wf = if width == 0u32 { 1.0f32 } else { width.to_f32() }
+	let hf = if height == 0u32 { 1.0f32 } else { height.to_f32() }
+	let t = if std.f32.is_finite(time) { time } else { 0.0f32 }
+	let pt = if std.f32.is_finite(prev_time) { prev_time } else { 0.0f32 }
+	let zn = if std.f32.is_finite(z_near) { z_near } else { 0.1f32 }
+	let zf = if std.f32.is_finite(z_far) { z_far } else { 250.0f32 }
+	let ortho_f = if is_ortho { 1.0f32 } else { 0.0f32 }
+	let lin_f = if output_linear { 1.0f32 } else { 0.0f32 }
+	let ex = if std.f32.is_finite(cam_eye.x) { cam_eye.x } else { 0.0f32 }
+	let ey = if std.f32.is_finite(cam_eye.y) { cam_eye.y } else { 0.0f32 }
+	let ez = if std.f32.is_finite(cam_eye.z) { cam_eye.z } else { 0.0f32 }
+	let exp_v = if std.f32.is_finite(exposure) { exposure } else { 1.0f32 }
+
+	let u = std.bytes.Bytes.with_capacity(render.GPU_POST_HOOK_UNIFORM_SIZE)
+	inv_view_proj.push_bytes_le(mut u)
+	post_hook_push_f32_le(mut u, wf)
+	post_hook_push_f32_le(mut u, hf)
+	post_hook_push_f32_le(mut u, t)
+	post_hook_push_f32_le(mut u, pt)
+	post_hook_push_f32_le(mut u, zn)
+	post_hook_push_f32_le(mut u, zf)
+	post_hook_push_f32_le(mut u, ortho_f)
+	post_hook_push_f32_le(mut u, lin_f)
+	post_hook_push_f32_le(mut u, ex)
+	post_hook_push_f32_le(mut u, ey)
+	post_hook_push_f32_le(mut u, ez)
+	post_hook_push_f32_le(mut u, exp_v)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+/// Lazy registry and GPU cache for optional post-tonemap WGSL hooks.
+/// Allocates zero GPU objects until a caller creates or renders with a post hook.
+priv linear struct PostHookGpuCache {
+	pub bgl: Vec<gpu_api.BindGroupLayout>
+	pub u_bufs: Vec<gpu_api.Buffer>
+	pub ldr_in_tex: Vec<gpu_api.Texture>
+	pub ldr_w: u32 = 0u32
+	pub ldr_h: u32 = 0u32
+
+	pub hook_gens: Vec<u32>
+	pub hook_alive: Vec<bool>
+	pub hook_ref_counts: Vec<u32>
+	pub hook_slot: Vec<u64>
+	pub hook_free_ids: Vec<u32>
+	pub hook_custom_layout: Vec<Option<gpu_api.BindGroupLayoutRef>>
+	pub hook_pipe_rgba8_slot: Vec<Option<u64>>
+	pub hook_pipe_custom_slot: Vec<Option<u64>>
+	pub hook_pipe_custom_fmt: Vec<gpu_api.TextureFormat>
+	pub shaders: Vec<gpu_api.Shader>
+	pub retired_shaders: Vec<gpu_api.Shader>
+	pub shader_owners: Vec<u32>
+	pub pipes: Vec<gpu_api.Pipeline>
+	pub pipe_owners: Vec<(u32, u8)>
+
+	pub bind_gens: Vec<u32>
+	pub bind_alive: Vec<bool>
+	pub bind_hook_ids: Vec<u32>
+	pub bind_bg_slot: Vec<u64>
+	pub bind_free_ids: Vec<u32>
+	pub bind_live_count: u64 = 0u64
+	pub bind_groups: Vec<gpu_api.BindGroup>
+	pub bg_owners: Vec<u32>
+}
+
+priv fn post_hook_cache_new() -> PostHookGpuCache {
+	PostHookGpuCache {
+		bgl: Vec.new_linear<gpu_api.BindGroupLayout>(),
+		u_bufs: Vec.new_linear<gpu_api.Buffer>(),
+		ldr_in_tex: Vec.new_linear<gpu_api.Texture>(),
+		hook_gens: [],
+		hook_alive: [],
+		hook_ref_counts: [],
+		hook_slot: [],
+		hook_free_ids: [],
+		hook_custom_layout: [],
+		hook_pipe_rgba8_slot: [],
+		hook_pipe_custom_slot: [],
+		hook_pipe_custom_fmt: [],
+		shaders: Vec.new_linear<gpu_api.Shader>(),
+		retired_shaders: Vec.new_linear<gpu_api.Shader>(),
+		shader_owners: [],
+		pipes: Vec.new_linear<gpu_api.Pipeline>(),
+		pipe_owners: [],
+		bind_gens: [],
+		bind_alive: [],
+		bind_hook_ids: [],
+		bind_bg_slot: [],
+		bind_free_ids: [],
+		bind_groups: Vec.new_linear<gpu_api.BindGroup>(),
+		bg_owners: [],
+	}
+}
+
+priv fn post_hook_cache_destroy(move c: PostHookGpuCache) needs { gpu_api.Gpu } {
+	let PostHookGpuCache {
+		bgl, u_bufs, ldr_in_tex, shaders, retired_shaders, pipes, bind_groups, ..
+	} = c
+	bind_groups.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+	pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+	retired_shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+	ldr_in_tex.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	u_bufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	bgl.drain_with { move l => gpu_api.Gpu.destroy_bind_group_layout(move l) }
+}
+
+priv fn post_hook_cache_release_retired(mut c: PostHookGpuCache) needs { gpu_api.Gpu } {
+	let old = std.mem.replace(mut c.retired_shaders, Vec.new_linear<gpu_api.Shader>())
+	old.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+}
+
+priv fn post_hook_compose_wgsl(wgsl: str) -> str fails { gpu_api.Error } {
+	if wgsl.is_empty() {
+		fail gpu_api.Error.BadState
+	}
+	validate_custom_material_wgsl_groups(wgsl)?
+	let base = std.bytes.of_str(render.SHADER_POST_HOOK_WGSL)
+	let begin_marker = std.bytes.of_str("// __BLOODY_POST_HOOK_BEGIN__")
+	let end_marker = std.bytes.of_str("// __BLOODY_POST_HOOK_END__")
+	let .Some(begin_pos) = bytes_find_subslice(base.view_of(), begin_marker.view_of()) else {
+		fail gpu_api.Error.DeviceError("missing post hook begin marker in SHADER_POST_HOOK_WGSL")
+	}
+	let .Some(end_start) = bytes_find_subslice(base.view_of(), end_marker.view_of()) else {
+		fail gpu_api.Error.DeviceError("missing post hook end marker in SHADER_POST_HOOK_WGSL")
+	}
+	let end_pos = end_start + end_marker.len()
+	if end_pos < begin_pos || end_pos > base.len() {
+		fail gpu_api.Error.DeviceError("corrupt post hook marker range in SHADER_POST_HOOK_WGSL")
+	}
+	let out = std.bytes.Bytes.with_capacity(base.len() + std.bytes.of_str(wgsl).len() + 2u64)
+	for i in 0..begin_pos {
+		out.push_byte(base[i])
+	}
+	out.push_str(wgsl)
+	out.push_byte(10u8)
+	for i in end_pos..base.len() {
+		out.push_byte(base[i])
+	}
+	try {
+		out.to_str()?
+	} catch {
+		std.Malformed { .. } => fail gpu_api.Error.BadState
+	}
+}
+
+priv fn post_hook_remove_pipe_slot(mut cache: render.GpuCache, pslot: u64) needs { gpu_api.Gpu } {
+	let last = cache.post_hook_cache.pipes.len_linear() - 1u64
+	if pslot != last {
+		cache.post_hook_cache.pipes.swap(pslot, last)
+		let (moved_hid, moved_kind) = cache.post_hook_cache.pipe_owners[last]
+		cache.post_hook_cache.pipe_owners[pslot] = (moved_hid, moved_kind)
+		if moved_kind == 0u8 {
+			cache.post_hook_cache.hook_pipe_rgba8_slot[moved_hid.to_u64()] = .Some(pslot)
+		} else {
+			cache.post_hook_cache.hook_pipe_custom_slot[moved_hid.to_u64()] = .Some(pslot)
+		}
+	}
+	let _ = cache.post_hook_cache.pipe_owners.try_pop()
+	if cache.post_hook_cache.pipes.try_pop() is .Some(old_p) {
+		if cache.has_pending_frame {
+			cache.frame_pipes.push_linear(move old_p)
+		} else {
+			gpu_api.Gpu.destroy_render_pipeline(move old_p)
+		}
+	}
+}
+
+/// Compiles a fullscreen post-tonemap WGSL hook that defines
+/// `fn post_process(in: PostHookIn) -> vec4<f32>`.
+///
+/// The hook runs once after tonemap and before FXAA and 3D LUT grading. Any user bindings must be
+/// placed in `@group(2)` and passed via `custom_layout`; hooks without `@group(2)` bindings pass
+/// `.None` and bind via `render.PostHookBinding.unbound(handle)`. Pipelines are created lazily on
+/// the first frame rendered with the hook.
+pub fn render.GpuCache.create_post_hook(
+	mut cache: render.GpuCache,
+	wgsl: str,
+	custom_layout: Option<gpu_api.BindGroupLayoutRef>,
+) -> render.PostHookHandle needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let full_wgsl = post_hook_compose_wgsl(wgsl)?
+	if cache.post_hook_cache.bgl.is_empty_linear() {
+		let bgl = pbr_create_bgl_post_hook()?
+		cache.post_hook_cache.bgl.push_linear(move bgl)
+	}
+	let shader = gpu_api.Gpu.compile_shader(.Wgsl, full_wgsl)?
+	let slot = cache.post_hook_cache.shaders.len_linear()
+	cache.post_hook_cache.shaders.push_linear(move shader)
+
+	let id: u32 = match cache.post_hook_cache.hook_free_ids.try_pop() {
+		.Some(reused_id) => {
+			let idx = reused_id.to_u64()
+			cache.post_hook_cache.hook_alive[idx] = true
+			cache.post_hook_cache.hook_ref_counts[idx] = 0u32
+			cache.post_hook_cache.hook_slot[idx] = slot
+			cache.post_hook_cache.hook_custom_layout[idx] = custom_layout
+			cache.post_hook_cache.hook_pipe_rgba8_slot[idx] = .None
+			cache.post_hook_cache.hook_pipe_custom_slot[idx] = .None
+			cache.post_hook_cache.hook_pipe_custom_fmt[idx] = .Rgba8Unorm
+			reused_id
+		}
+		.None => {
+			let new_id = cache.post_hook_cache.hook_gens.len().to_u32()
+			cache.post_hook_cache.hook_gens.push(1u32)
+			cache.post_hook_cache.hook_alive.push(true)
+			cache.post_hook_cache.hook_ref_counts.push(0u32)
+			cache.post_hook_cache.hook_slot.push(slot)
+			cache.post_hook_cache.hook_custom_layout.push(custom_layout)
+			cache.post_hook_cache.hook_pipe_rgba8_slot.push(.None)
+			cache.post_hook_cache.hook_pipe_custom_slot.push(.None)
+			cache.post_hook_cache.hook_pipe_custom_fmt.push(.Rgba8Unorm)
+			new_id
+		}
+	}
+	cache.post_hook_cache.shader_owners.push(id)
+	render.PostHookHandle { id: id, gen: cache.post_hook_cache.hook_gens[id.to_u64()] }
+}
+
+/// Attaches a `@group(2)` `BindGroup` to a compiled `PostHookHandle`, returning a `PostHookBinding`
+/// ready for `PbrScene.post_hook`.
+pub fn render.GpuCache.create_post_hook_bindings(
+	mut cache: render.GpuCache,
+	handle: render.PostHookHandle,
+	move bindings: gpu_api.BindGroup,
+) -> render.PostHookBinding needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let idx = handle.id.to_u64()
+	if !handle.is_valid()
+		|| idx >= cache.post_hook_cache.hook_gens.len()
+		|| !cache.post_hook_cache.hook_alive[idx]
+		|| cache.post_hook_cache.hook_gens[idx] != handle.gen
+	{
+		gpu_api.Gpu.destroy_bind_group(move bindings)
+		fail gpu_api.Error.InvalidHandle
+	}
+	if cache.post_hook_cache.hook_custom_layout[idx].is_none() {
+		gpu_api.Gpu.destroy_bind_group(move bindings)
+		fail gpu_api.Error.BadState
+	}
+	cache.post_hook_cache.hook_ref_counts[idx] = cache.post_hook_cache.hook_ref_counts[idx] + 1u32
+	let bslot = cache.post_hook_cache.bind_groups.len_linear()
+	cache.post_hook_cache.bind_groups.push_linear(move bindings)
+
+	let bid: u32 = match cache.post_hook_cache.bind_free_ids.try_pop() {
+		.Some(reused_id) => {
+			let bidx = reused_id.to_u64()
+			cache.post_hook_cache.bind_alive[bidx] = true
+			cache.post_hook_cache.bind_hook_ids[bidx] = handle.id
+			cache.post_hook_cache.bind_bg_slot[bidx] = bslot
+			reused_id
+		}
+		.None => {
+			let new_id = cache.post_hook_cache.bind_gens.len().to_u32()
+			cache.post_hook_cache.bind_gens.push(1u32)
+			cache.post_hook_cache.bind_alive.push(true)
+			cache.post_hook_cache.bind_hook_ids.push(handle.id)
+			cache.post_hook_cache.bind_bg_slot.push(bslot)
+			new_id
+		}
+	}
+	cache.post_hook_cache.bg_owners.push(bid)
+	cache.post_hook_cache.bind_live_count += 1u64
+	render.PostHookBinding {
+		handle: handle,
+		binding_id: bid,
+		binding_gen: cache.post_hook_cache.bind_gens[bid.to_u64()],
+	}
+}
+
+/// Destroys `@group(2)` bindings created via `create_post_hook_bindings`.
+pub fn render.GpuCache.destroy_post_hook_bindings(
+	mut cache: render.GpuCache,
+	binding: render.PostHookBinding,
+) -> bool needs { gpu_api.Gpu } {
+	let h = binding.handle
+	let hidx = h.id.to_u64()
+	if !binding.has_bindings()
+		|| !h.is_valid()
+		|| hidx >= cache.post_hook_cache.hook_gens.len()
+		|| !cache.post_hook_cache.hook_alive[hidx]
+		|| cache.post_hook_cache.hook_gens[hidx] != h.gen
+	{
+		return false
+	}
+	let idx = binding.binding_id.to_u64()
+	if idx >= cache.post_hook_cache.bind_gens.len()
+		|| !cache.post_hook_cache.bind_alive[idx]
+		|| cache.post_hook_cache.bind_gens[idx] != binding.binding_gen
+		|| cache.post_hook_cache.bind_hook_ids[idx] != h.id
+	{
+		return false
+	}
+	let bslot = cache.post_hook_cache.bind_bg_slot[idx]
+	let last = cache.post_hook_cache.bind_groups.len_linear() - 1u64
+	if bslot != last {
+		cache.post_hook_cache.bind_groups.swap(bslot, last)
+		let moved_owner = cache.post_hook_cache.bg_owners[last]
+		cache.post_hook_cache.bg_owners[bslot] = moved_owner
+		cache.post_hook_cache.bind_bg_slot[moved_owner.to_u64()] = bslot
+	}
+	let _ = cache.post_hook_cache.bg_owners.try_pop()
+	if cache.post_hook_cache.bind_groups.try_pop() is .Some(old_bg) {
+		pbr_retire_bind_group(mut cache, move old_bg)
+	}
+	let hid = cache.post_hook_cache.bind_hook_ids[idx].to_u64()
+	if hid < cache.post_hook_cache.hook_ref_counts.len() && cache.post_hook_cache.hook_ref_counts[hid] > 0u32 {
+		cache.post_hook_cache.hook_ref_counts[hid] = cache.post_hook_cache.hook_ref_counts[hid] - 1u32
+	}
+	cache.post_hook_cache.bind_alive[idx] = false
+	cache.post_hook_cache.bind_gens[idx] = material_next_gen(cache.post_hook_cache.bind_gens[idx])
+	cache.post_hook_cache.bind_free_ids.push(binding.binding_id)
+	cache.post_hook_cache.bind_live_count -= 1u64
+	true
+}
+
+/// Destroys a compiled post-process hook and its cached pipelines.
+/// Returns `false` if stale, invalid, or still referenced by any live `PostHookBinding`.
+pub fn render.GpuCache.destroy_post_hook(
+	mut cache: render.GpuCache,
+	handle: render.PostHookHandle,
+) -> bool needs { gpu_api.Gpu } {
+	if !handle.is_valid() {
+		return false
+	}
+	let idx = handle.id.to_u64()
+	if idx >= cache.post_hook_cache.hook_gens.len()
+		|| !cache.post_hook_cache.hook_alive[idx]
+		|| cache.post_hook_cache.hook_gens[idx] != handle.gen
+	{
+		return false
+	}
+	if cache.post_hook_cache.hook_ref_counts[idx] > 0u32 {
+		return false
+	}
+	if cache.post_hook_cache.hook_pipe_rgba8_slot[idx] is .Some(ps) {
+		cache.post_hook_cache.hook_pipe_rgba8_slot[idx] = .None
+		post_hook_remove_pipe_slot(mut cache, ps)
+	}
+	if cache.post_hook_cache.hook_pipe_custom_slot[idx] is .Some(ps) {
+		cache.post_hook_cache.hook_pipe_custom_slot[idx] = .None
+		post_hook_remove_pipe_slot(mut cache, ps)
+	}
+	let sslot = cache.post_hook_cache.hook_slot[idx]
+	let last = cache.post_hook_cache.shaders.len_linear() - 1u64
+	if sslot != last {
+		cache.post_hook_cache.shaders.swap(sslot, last)
+		let moved_owner = cache.post_hook_cache.shader_owners[last]
+		cache.post_hook_cache.shader_owners[sslot] = moved_owner
+		cache.post_hook_cache.hook_slot[moved_owner.to_u64()] = sslot
+	}
+	let _ = cache.post_hook_cache.shader_owners.try_pop()
+	if cache.post_hook_cache.shaders.try_pop() is .Some(s) {
+		if cache.has_pending_frame {
+			cache.post_hook_cache.retired_shaders.push_linear(move s)
+		} else {
+			gpu_api.Gpu.destroy_shader(move s)
+		}
+	}
+	cache.post_hook_cache.hook_alive[idx] = false
+	cache.post_hook_cache.hook_custom_layout[idx] = .None
+	cache.post_hook_cache.hook_gens[idx] = material_next_gen(cache.post_hook_cache.hook_gens[idx])
+	cache.post_hook_cache.hook_free_ids.push(handle.id)
+	true
+}
+
+pub fn render.GpuCache.post_hook_count(cache: render.GpuCache) -> u64 {
+	cache.post_hook_cache.shaders.len_linear()
+}
+
+pub fn render.GpuCache.post_hook_binding_count(cache: render.GpuCache) -> u64 {
+	cache.post_hook_cache.bind_live_count
+}
+
+/// Validates `binding`, lazily ensures the post-hook intermediate texture, uniform buffer,
+/// target-format pipeline, and `@group(0)` bind group, returning
+/// `(pipe_slot, bg0_frame_idx, has_group2, bg2_slot)`.
+priv fn pbr_prepare_post_hook_resources(
+	mut cache: render.GpuCache,
+	binding: render.PostHookBinding,
+	out_format: gpu_api.TextureFormat,
+	output_linear: bool,
+	depth_target: gpu_api.TargetRef,
+	inv_view_proj: spatial.Mat4,
+	width: u32,
+	height: u32,
+	time: f32,
+	prev_time: f32,
+	z_near: f32,
+	z_far: f32,
+	is_ortho: bool,
+	cam_eye: spatial.Vec3,
+	exposure: f32,
+) -> (u64, u64, bool, u64) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let h = binding.handle
+	let hidx = h.id.to_u64()
+	if !h.is_valid()
+		|| hidx >= cache.post_hook_cache.hook_gens.len()
+		|| !cache.post_hook_cache.hook_alive[hidx]
+		|| cache.post_hook_cache.hook_gens[hidx] != h.gen
+	{
+		fail gpu_api.Error.InvalidHandle
+	}
+	let has_layout = cache.post_hook_cache.hook_custom_layout[hidx].is_some()
+	if has_layout != binding.has_bindings() {
+		fail gpu_api.Error.BadState
+	}
+	let bg2_slot = 0u64
+	if binding.has_bindings() {
+		let bidx = binding.binding_id.to_u64()
+		if bidx >= cache.post_hook_cache.bind_gens.len()
+			|| !cache.post_hook_cache.bind_alive[bidx]
+			|| cache.post_hook_cache.bind_gens[bidx] != binding.binding_gen
+			|| cache.post_hook_cache.bind_hook_ids[bidx] != h.id
+		{
+			fail gpu_api.Error.InvalidHandle
+		}
+		bg2_slot = cache.post_hook_cache.bind_bg_slot[bidx]
+		pbr_empty_bg_ensure(mut cache)?
+	}
+
+	if cache.post_hook_cache.u_bufs.is_empty_linear() {
+		let u_post_hook_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+			size: 112u64,
+			usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+		})?
+		cache.post_hook_cache.u_bufs.push_linear(move u_post_hook_buf)
+	}
+	if cache.post_hook_cache.ldr_in_tex.is_empty_linear()
+		|| cache.post_hook_cache.ldr_w != width
+		|| cache.post_hook_cache.ldr_h != height
+	{
+		let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: width,
+			height: height,
+			format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		let old = std.mem.replace(mut cache.post_hook_cache.ldr_in_tex, Vec.new_linear<gpu_api.Texture>())
+		old.drain_with { move t =>
+			if cache.has_pending_frame {
+				cache.frame_texs.push_linear(move t)
+			} else {
+				gpu_api.Gpu.destroy_texture(move t)
+			}
+		}
+		cache.post_hook_cache.ldr_in_tex.push_linear(move tex)
+		cache.post_hook_cache.ldr_w = width
+		cache.post_hook_cache.ldr_h = height
+	}
+
+	let u_bytes = pbr_pack_post_hook_uniforms(
+		inv_view_proj, width, height, time, prev_time, z_near, z_far, is_ortho, output_linear, cam_eye, exposure,
+	)
+	gpu_api.Gpu.write_buffer(mut cache.post_hook_cache.u_bufs[0], 0u64, u_bytes.view_of())
+
+	let bgb = gpu_api.Gpu.begin_bind_group(cache.post_hook_cache.bgl[0].as_ref())?
+	let bgb_ready = try {
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, cache.post_hook_cache.u_bufs[0], 0u64, 112u64)
+		gpu_api.Gpu.bind_texture(mut bgb, 1u32, cache.post_hook_cache.ldr_in_tex[0])
+		gpu_api.Gpu.bind_sampler_mode(mut bgb, 2u32, .LinearClamp)
+		gpu_api.Gpu.bind_texture_ref(mut bgb, 3u32, depth_target)?
+		move bgb
+	} catch {
+		e => {
+			gpu_api.Gpu.discard_bind_group(move bgb)
+			fail e
+		}
+	}
+	let bg0_idx = cache.frame_bgs.len_linear()
+	cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb_ready)?)
+
+	let bgls: Vec<gpu_api.BindGroupLayoutRef> = match cache.post_hook_cache.hook_custom_layout[hidx] {
+		.Some(cl) => [cache.post_hook_cache.bgl[0].as_ref(), cache.layouts.empty.as_ref(), cl],
+		.None => [cache.post_hook_cache.bgl[0].as_ref()],
+	}
+	let sslot = cache.post_hook_cache.hook_slot[hidx]
+	let pipe_slot: u64 = if out_format == .Rgba8Unorm {
+		match cache.post_hook_cache.hook_pipe_rgba8_slot[hidx] {
+			.Some(ps) => ps,
+			.None => {
+				let p = gpu_api.Gpu.create_render_pipeline(
+					cache.post_hook_cache.shaders[sslot], "vs_post_hook", "fs_post_hook",
+					gpu_api.RenderPipelineDesc {
+						color_targets: [gpu_api.ColorTargetDesc { format: .Rgba8Unorm, blend: .Opaque }],
+						depth_write: false,
+						bind_group_layouts: bgls,
+					},
+				)?
+				let ps = cache.post_hook_cache.pipes.len_linear()
+				cache.post_hook_cache.pipes.push_linear(move p)
+				cache.post_hook_cache.pipe_owners.push((h.id, 0u8))
+				cache.post_hook_cache.hook_pipe_rgba8_slot[hidx] = .Some(ps)
+				ps
+			}
+		}
+	} else {
+		let need_build = match cache.post_hook_cache.hook_pipe_custom_slot[hidx] {
+			.Some(_) => cache.post_hook_cache.hook_pipe_custom_fmt[hidx] != out_format,
+			.None => true,
+		}
+		if need_build {
+			let p = gpu_api.Gpu.create_render_pipeline(
+				cache.post_hook_cache.shaders[sslot], "vs_post_hook", "fs_post_hook",
+				gpu_api.RenderPipelineDesc {
+					color_targets: [gpu_api.ColorTargetDesc { format: out_format, blend: .Opaque }],
+					depth_write: false,
+					bind_group_layouts: bgls,
+				},
+			)?
+			if cache.post_hook_cache.hook_pipe_custom_slot[hidx] is .Some(old_ps) {
+				cache.post_hook_cache.hook_pipe_custom_slot[hidx] = .None
+				post_hook_remove_pipe_slot(mut cache, old_ps)
+			}
+			let ps = cache.post_hook_cache.pipes.len_linear()
+			cache.post_hook_cache.pipes.push_linear(move p)
+			cache.post_hook_cache.pipe_owners.push((h.id, 1u8))
+			cache.post_hook_cache.hook_pipe_custom_slot[hidx] = .Some(ps)
+			cache.post_hook_cache.hook_pipe_custom_fmt[hidx] = out_format
+			ps
+		} else {
+			cache.post_hook_cache.hook_pipe_custom_slot[hidx] ?? 0u64
+		}
+	}
+	(pipe_slot, bg0_idx, binding.has_bindings(), bg2_slot)
+}
+
+priv fn post_hook_draw_fullscreen(
+	cache: render.GpuCache,
+	dst: gpu_api.TargetRef,
+	pipe_slot: u64,
+	bg0_idx: u64,
+	has_group2: bool,
+	bg2_slot: u64,
+	move enc_in: gpu_api.Encoder,
+) -> gpu_api.Encoder needs { gpu_api.Gpu } {
+	let pass = gpu_api.Gpu.begin_render(
+		move enc_in,
+		gpu_api.RenderPassDesc {
+			color_attachments: [gpu_api.RenderColorAttachment { target: dst }],
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass, cache.post_hook_cache.pipes[pipe_slot])
+	gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, cache.frame_bgs[bg0_idx])
+	if has_group2 {
+		gpu_api.Gpu.set_render_bind_group(mut pass, 1u32, cache.pbr_bg_cache.empty_bg[0])
+		gpu_api.Gpu.set_render_bind_group(mut pass, 2u32, cache.post_hook_cache.bind_groups[bg2_slot])
+	}
+	gpu_api.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)
+	gpu_api.Gpu.end_render(move pass)
+}

@@ -1,0 +1,1344 @@
+namespace render
+
+/// Post-processing configuration captured during `encode_pbr_hdr` and consumed by `encode_hdr_post`.
+priv struct PbrHdrPostConfig {
+	pub exposure: f32
+	pub bloom_strength: f32
+	pub bloom_threshold: f32
+	pub bloom_knee: f32
+	pub bloom_max: f32
+	pub bloom_tint: render.Color
+	pub bloom_anamorphic: f32
+	pub tonemap: u32
+	pub vignette: f32
+	pub agx_power: f32
+	pub saturation: f32
+	pub fxaa: bool
+	pub post_hook: Option<render.PostHookBinding>
+	pub lut_intensity: f32
+	pub time: f32
+	pub prev_time: f32
+	pub z_near: f32
+	pub z_far: f32
+	pub is_ortho: bool
+	pub cam_eye: spatial.Vec3
+	pub inv_view_proj: spatial.Mat4
+}
+
+/// Linear token representing an in-flight PBR HDR frame produced by `render.encode_pbr_hdr`.
+///
+/// Exposes the writable HDR target, Reverse-Z depth target, optional TAA velocity target,
+/// viewport dimensions, and active (jittered when TAA is enabled) camera matrices so callers can
+/// inject custom HDR passes before calling `render.encode_hdr_post` on the same encoder.
+///
+/// When TAA is enabled, `hdr_target` is a writable copy of the resolved TAA frame so custom HDR
+/// draws never contaminate next frame's TAA history buffer. Call `render.encode_hdr_post` to finish
+/// post-processing, or `render.discard_pbr_hdr_frame` if aborting the frame before submission.
+pub linear struct render.PbrHdrFrame {
+	pub hdr_target: gpu_api.TargetRef
+	pub depth_target: gpu_api.TargetRef
+	pub velocity_target: Option<gpu_api.TargetRef>
+	pub width: u32
+	pub height: u32
+	pub view_matrix: spatial.Mat4
+	pub proj_matrix: spatial.Mat4
+	pub view_proj: spatial.Mat4
+	pub jitter_ndc: spatial.Vec2
+	priv hdr_source_target: gpu_api.TargetRef
+	priv post_cfg: PbrHdrPostConfig
+}
+
+priv fn pbr_resolve_clip_plane(opt: Option<render.ClipPlane>) -> (bool, bool, spatial.Vec4) {
+	let zero = spatial.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+	match opt {
+		.None => (false, false, zero),
+		.Some(cp) => {
+			let p = cp.plane
+			if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y)
+				|| !std.f32.is_finite(p.z) || !std.f32.is_finite(p.w)
+			{
+				return (false, false, zero)
+			}
+			let len2 = p.x * p.x + p.y * p.y + p.z * p.z
+			if !std.f32.is_finite(len2) || len2 <= 1.0e-12f32 {
+				return (false, false, zero)
+			}
+			(true, cp.clip_shadows, p)
+		}
+	}
+}
+
+priv fn pbr_bind_stock_color_pipeline(
+	mut pass: gpu_api.RenderPass,
+	cache: render.GpuCache,
+	key: PbrBatchKey,
+	clipped: bool,
+) needs { gpu_api.Gpu } {
+	if clipped {
+		let sub: u64 = if (key.pipe_kind & 1u32) == 1u32 { 2u64 } else if key.mirrored { 1u64 } else { 0u64 }
+		if is_additive_pipe_kind(key.pipe_kind) {
+			let base: u64 = if key.skinned { 3u64 } else { 0u64 }
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.clip_cache.color_additive_pipes[base + sub])
+		} else {
+			let base: u64 = match (key.skinned, is_blend_pipe_kind(key.pipe_kind)) {
+				(false, false) => 0u64,
+				(false, true) => 3u64,
+				(true, false) => 6u64,
+				(true, true) => 9u64,
+			}
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.clip_cache.color_pipes[base + sub])
+		}
+		return ()
+	}
+	match (key.skinned, key.pipe_kind) {
+		(true, 5u32) => gpu_api.Gpu.set_render_pipeline(mut pass, cache.pbr_bg_cache.additive_pipes[5]),
+		(true, 4u32) => if key.mirrored {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pbr_bg_cache.additive_pipes[4])
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pbr_bg_cache.additive_pipes[3])
+		},
+		(true, 3u32) => gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_skinned_alpha_double_sided),
+		(true, 2u32) => if key.mirrored {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_skinned_alpha_mirrored)
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_skinned_alpha)
+		},
+		(true, 1u32) => gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_skinned_double_sided),
+		(true, _) => if key.mirrored {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_skinned_mirrored)
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_skinned)
+		},
+		(false, 5u32) => gpu_api.Gpu.set_render_pipeline(mut pass, cache.pbr_bg_cache.additive_pipes[2]),
+		(false, 4u32) => if key.mirrored {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pbr_bg_cache.additive_pipes[1])
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pbr_bg_cache.additive_pipes[0])
+		},
+		(false, 3u32) => gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_alpha_double_sided),
+		(false, 2u32) => if key.mirrored {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_alpha_mirrored)
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_alpha)
+		},
+		(false, 1u32) => gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_double_sided),
+		_ => if key.mirrored {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr_mirrored)
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_pbr)
+		},
+	}
+}
+
+priv fn pbr_draw_color_batch(
+	mut pass: gpu_api.RenderPass,
+	cache: render.GpuCache,
+	batch: PbrBatch,
+	clipped: bool,
+) needs { gpu_api.Gpu } {
+	if batch.mat_bg_is_frame {
+		gpu_api.Gpu.set_render_bind_group(mut pass, 1u32, cache.frame_bgs[batch.mat_bg_slot])
+	} else {
+		gpu_api.Gpu.set_render_bind_group(mut pass, 1u32, cache.pbr_bg_cache.mat_bgs[batch.mat_bg_slot])
+	}
+	if batch.has_custom_material {
+		material_registry_bind_pass(
+			mut pass,
+			cache.custom_materials,
+			batch.custom_shader_slot,
+			batch.custom_clip_color_slot,
+			batch.key.pipe_kind,
+			batch.key.mirrored,
+			batch.custom_mat_has_bindings,
+			batch.custom_mat_slot,
+		)
+		pbr_draw_batch_geometry(mut pass, cache, batch)
+		return ()
+	}
+	pbr_bind_stock_color_pipeline(mut pass, cache, batch.key, clipped)
+	pbr_draw_batch_geometry(mut pass, cache, batch)
+}
+
+/// Core HDR pass encoder shared by `encode_pbr_hdr` (`copy_taa_to_hdr = true`) and
+/// `encode_pbr_to_target` (`copy_taa_to_hdr = false`).
+///
+/// Strictly decoupled from Bloom, Tonemap, PostHook, FXAA, and 3D LUT so custom-post Wasm builds
+/// can dead-code strip the stock post-processing stack.
+priv fn pbr_encode_hdr_core(
+	mut cache: render.GpuCache,
+	move enc: gpu_api.Encoder,
+	scene: render.PbrScene,
+	width: u32,
+	height: u32,
+	copy_taa_to_hdr: bool,
+) -> (gpu_api.Encoder, render.PbrHdrFrame) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.has_pending_frame {
+		gpu_api.Gpu.discard_encoder(move enc)
+		fail gpu_api.Error.BadState
+	}
+	let w = if width == 0u32 { 1u32 } else { width }
+	let h = if height == 0u32 { 1u32 } else { height }
+	cache.release_frame_resources()
+	cache.has_pending_frame = true
+
+	let enc_hold = Vec.new_linear<gpu_api.Encoder>()
+	enc_hold.push_linear(move enc)
+	defer enc_hold.drain_with { move e => gpu_api.Gpu.discard_encoder(move e) }
+	errdefer {
+		cache.discard_pending_taa()
+		cache.release_frame_resources()
+	}
+
+	let aspect = w.to_f32() / h.to_f32()
+	let caps = gpu_api.Gpu.capabilities()
+	let shadow_dim = pbr_clamp_shadow_size(scene.shadow_map_size, caps.max_texture_dim)
+	let local_atlas_dim = pbr_clamp_shadow_size(render.LOCAL_SHADOW_ATLAS_DIM, caps.max_texture_dim)
+
+	let want_cascades: u32 = match scene.csm_config {
+		.Some(cfg) => if cfg.cascade_count < 1u32 { 1u32 } else if cfg.cascade_count > 4u32 { 4u32 } else { cfg.cascade_count },
+		.None => 2u32,
+	}
+	pbr_ensure_targets(mut cache, w, h, shadow_dim, want_cascades)?
+
+	let csm4 = compute_scene_csm_cascades_for_viewport_core(
+		scene, aspect, shadow_dim, w, h,
+		cache.owned_meshes.gens.view_of(),
+		cache.owned_meshes.alive.view_of(),
+		cache.owned_meshes.bounding_centers.view_of(),
+		cache.owned_meshes.bounding_radii.view_of(),
+	)
+
+	let (has_env_cube, env_sh, env_intensity, has_sh, max_pmrem_mip) = pbr_ensure_ibl_env(mut cache, scene)?
+	let view_mat = scene.camera.view_matrix()
+	let safe_aspect = if std.f32.is_finite(aspect) && aspect > 0.0f32 { aspect } else { 1.0f32 }
+	let base_proj = if scene.camera.is_orthographic() {
+		let half_h = scene.camera.ortho_height * 0.5f32
+		let half_w = half_h * safe_aspect
+		spatial.Mat4.ortho_rh_reverse_zo(-half_w, half_w, -half_h, half_h, scene.camera.z_near, scene.camera.z_far)
+	} else {
+		spatial.Mat4.perspective_rh_reverse_zo(scene.camera.fov_y_rad, safe_aspect, scene.camera.z_near, scene.camera.z_far)
+	}
+	let cam_vp = base_proj.mul(view_mat)
+
+	let use_taa = scene.taa.enabled
+	let taa_reset = false
+	let taa_jitter_ndc = spatial.Vec2.new(0.0f32, 0.0f32)
+	let active_proj = base_proj
+	let render_vp = cam_vp
+	let prev_vp_raw = cam_vp
+	let prev_vp_rebased = cam_vp
+	let prev_eye_rebased = scene.camera.eye
+	if use_taa {
+		let (r, j, rvp, pvr, pvrb, pe) = pbr_prepare_taa_frame(mut cache, scene, w, h, cam_vp)?
+		taa_reset = r
+		taa_jitter_ndc = j
+		active_proj = render.apply_projection_jitter(base_proj, j)
+		render_vp = rvp
+		prev_vp_raw = pvr
+		prev_vp_rebased = pvrb
+		prev_eye_rebased = pe
+	} else {
+		pbr_taa_reset_disabled(mut cache)
+	}
+
+	let cur_time = if std.f32.is_finite(scene.time) { scene.time } else { 0.0f32 }
+	let prev_time = if !cache.has_last_scene_time || (use_taa && taa_reset) {
+		cur_time
+	} else {
+		cache.last_scene_time
+	}
+	cache.pending_scene_time = cur_time
+	cache.has_pending_scene_time = true
+
+	let (clip_active, clip_shadows, clip_plane_vec) = pbr_resolve_clip_plane(scene.clip_plane)
+	let shadow_clip_active = clip_active && clip_shadows
+	let zero_plane = spatial.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+	let shadow_clip_plane = if shadow_clip_active { clip_plane_vec } else { zero_plane }
+
+	let (light_count, _, local_spot_casters, local_point_casters, ls_count, _) = pbr_prepare_lights_for_frame(
+		mut cache, scene, w, h, taa_jitter_ndc, local_atlas_dim,
+	)?
+	csm4.local_shadow_count = ls_count
+	let use_local_shadows = ls_count > 0u32
+
+	let sh_near_vp = csm4.cascades[0].light_vp
+	let u_sh_near_bytes = pbr_pack_shadow_uniforms(sh_near_vp, shadow_clip_plane, cur_time, prev_time, shadow_clip_active)
+	gpu_api.Gpu.write_buffer(mut cache.u_shadow_near_buf, 0u64, u_sh_near_bytes.view_of())
+
+	if csm4.count >= 2u32 {
+		let sh_far_vp = csm4.cascades[1].light_vp
+		let u_sh_far_bytes = pbr_pack_shadow_uniforms(sh_far_vp, shadow_clip_plane, cur_time, prev_time, shadow_clip_active)
+		gpu_api.Gpu.write_buffer(mut cache.u_shadow_far_buf, 0u64, u_sh_far_bytes.view_of())
+	}
+	if csm4.count >= 3u32 {
+		let sh_c2_vp = csm4.cascades[2].light_vp
+		let u_sh_c2_bytes = pbr_pack_shadow_uniforms(sh_c2_vp, shadow_clip_plane, cur_time, prev_time, shadow_clip_active)
+		gpu_api.Gpu.write_buffer(mut cache.u_shadow_c2_buf, 0u64, u_sh_c2_bytes.view_of())
+	}
+	if csm4.count >= 4u32 {
+		let sh_c3_vp = csm4.cascades[3].light_vp
+		let u_sh_c3_bytes = pbr_pack_shadow_uniforms(sh_c3_vp, shadow_clip_plane, cur_time, prev_time, shadow_clip_active)
+		gpu_api.Gpu.write_buffer(mut cache.u_shadow_c3_buf, 0u64, u_sh_c3_bytes.view_of())
+	}
+	let u_csm4_bytes = render.pack_csm4_uniform_bytes(csm4)
+	gpu_api.Gpu.write_buffer(mut cache.u_csm4_buf, 0u64, u_csm4_bytes.view_of())
+
+	let u_prepass_bytes = pbr_pack_shadow_uniforms(render_vp, clip_plane_vec, cur_time, prev_time, clip_active)
+	gpu_api.Gpu.write_buffer(mut cache.u_prepass_buf, 0u64, u_prepass_bytes.view_of())
+
+	let u_pbr_bytes = pbr_pack_frame_uniforms_ex(
+		scene, render_vp, light_count, env_sh, env_intensity, has_sh, max_pmrem_mip,
+		cur_time, prev_time, clip_plane_vec, clip_active,
+	)
+	gpu_api.Gpu.write_buffer(mut cache.u_pbr_buf, 0u64, u_pbr_bytes.view_of())
+	let u_fog_bytes = render.pack_pbr_fog(scene)
+	gpu_api.Gpu.write_buffer(mut cache.u_fog_buf, 0u64, u_fog_bytes.view_of())
+
+	let use_skybox = scene.draw_skybox && has_env_cube
+	let bg_sky_idx = if use_skybox {
+		pbr_prepare_skybox(mut cache, scene.camera, render_vp, env_intensity)?
+	} else {
+		0u64
+	}
+
+	let use_ao = scene.ao_radius > 0.0f32
+	if use_ao {
+		ao_cache_ensure(mut cache.ao_cache)?
+		ao_cache_ensure_targets(mut cache, w, h)?
+		let u_ao_h = render.pack_ao_uniforms_with_vp(scene.camera, render_vp, w, h, scene.ao_radius, scene.ao_intensity, 1.0f32, 0.0f32)
+		let u_ao_v = render.pack_ao_uniforms_with_vp(scene.camera, render_vp, w, h, scene.ao_radius, scene.ao_intensity, 0.0f32, 1.0f32)
+		gpu_api.Gpu.write_buffer(mut cache.ao_cache.u_ao_bufs[0], 0u64, u_ao_h.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.ao_cache.u_ao_bufs[0], 256u64, u_ao_v.view_of())
+	}
+
+	let sh_near_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.shadow_near) ?? 0u64
+	let sh_far_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.shadow_far) ?? sh_near_slot
+	let sh_2_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.shadow_2) ?? sh_far_slot
+	let sh_3_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.shadow_3) ?? sh_2_slot
+	let hdr_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.hdr) ?? 2u64
+	let depth_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.depth) ?? 3u64
+
+	let curr_hist_idx: u64 = (pbr_taa_ping(cache) % 2u32).to_u64()
+	let prev_hist_idx: u64 = 1u64 - curr_hist_idx
+
+	let bg_ao_idx = 0u64
+	let bg_ao_h_idx = 0u64
+	let bg_ao_v_idx = 0u64
+	if use_ao {
+		bg_ao_idx = cache.frame_bgs.len_linear()
+		let bgb_ao = gpu_api.Gpu.begin_bind_group(cache.ao_cache.bgl_ao[0].as_ref())?
+		gpu_api.Gpu.bind_buffer(mut bgb_ao, 0u32, cache.ao_cache.u_ao_bufs[0], 0u64, 176u64)
+		gpu_api.Gpu.bind_texture(mut bgb_ao, 1u32, cache.pbr_pool[0].textures[depth_slot])
+		cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb_ao)?)
+
+		bg_ao_h_idx = cache.frame_bgs.len_linear()
+		let bgb_ao_h = gpu_api.Gpu.begin_bind_group(cache.ao_cache.bgl_ao_blur[0].as_ref())?
+		gpu_api.Gpu.bind_buffer(mut bgb_ao_h, 0u32, cache.ao_cache.u_ao_bufs[0], 0u64, 176u64)
+		gpu_api.Gpu.bind_texture(mut bgb_ao_h, 1u32, cache.pbr_pool[0].textures[depth_slot])
+		gpu_api.Gpu.bind_texture(mut bgb_ao_h, 2u32, cache.ao_cache.targets[0])
+		cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb_ao_h)?)
+
+		bg_ao_v_idx = cache.frame_bgs.len_linear()
+		let bgb_ao_v = gpu_api.Gpu.begin_bind_group(cache.ao_cache.bgl_ao_blur[0].as_ref())?
+		gpu_api.Gpu.bind_buffer(mut bgb_ao_v, 0u32, cache.ao_cache.u_ao_bufs[0], 256u64, 176u64)
+		gpu_api.Gpu.bind_texture(mut bgb_ao_v, 1u32, cache.pbr_pool[0].textures[depth_slot])
+		gpu_api.Gpu.bind_texture(mut bgb_ao_v, 2u32, cache.ao_cache.targets[1])
+		cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb_ao_v)?)
+	}
+
+	let sh_frusta: Vec<render.Frustum> = []
+	for ci in 0..csm4.count.to_u64() {
+		sh_frusta.push(render.extract_frustum_planes(csm4.cascades[ci].light_vp))
+	}
+	for si in 0..local_spot_casters.len() {
+		sh_frusta.push(render.extract_frustum_planes(local_spot_casters[si].view_proj))
+	}
+	let local_shadow_spheres: Vec<(spatial.Vec3, f32)> = []
+	for pi in 0..local_point_casters.len() {
+		local_shadow_spheres.push((local_point_casters[pi].position, local_point_casters[pi].range))
+	}
+
+	let bases = pbr_upload_palettes(mut cache, scene)?
+	if use_taa {
+		taa_cache_ensure_prev_joints(mut cache.taa_cache, cache.joint_palette_capacity)?
+	}
+	let (batches, culled) = pbr_batches_core(
+		scene, scene.cull_frustum, cam_vp, sh_frusta.view_of(), local_shadow_spheres.view_of(), bases, true,
+		cache.owned_meshes.gens.view_of(),
+		cache.owned_meshes.alive.view_of(),
+		cache.owned_meshes.bounding_centers.view_of(),
+		cache.owned_meshes.bounding_radii.view_of(),
+		cache.custom_materials.mat_gens.view_of(),
+		cache.custom_materials.mat_alive.view_of(),
+		cache.custom_materials.mat_blend.view_of(),
+		true,
+		w,
+		h,
+	)?
+	cache.last_instances_culled = culled
+
+	let seen_skin: Vec<bool> = []
+	for _ in 0..scene.custom_skinned_meshes.len() { seen_skin.push(false) }
+	for bi in 0..batches.len() {
+		let key = batches[bi].key
+		if key.mesh_handle.is_valid() {
+			continue
+		} else if key.skinned {
+			let mesh = key.mesh_id.to_u64()
+			if !seen_skin[mesh] {
+				let _ = pbr_cache_ensure_skinned_mesh(mut cache, key.mesh_id, scene.custom_skinned_meshes[mesh])?
+				seen_skin[mesh] = true
+			}
+		} else {
+			let _ = pbr_cache_ensure_mesh(mut cache, scene.custom_meshes, key.mesh_id)?
+		}
+	}
+
+	let seen_explicit = Set.new<u64>()
+	let dup_explicit = Set.new<u64>()
+	if use_taa {
+		for bi in 0..batches.len() {
+			let key = batches[bi].key
+			if key.shadow_only || is_blend_pipe_kind(key.pipe_kind) {
+				continue
+			}
+			for ii in 0..batches[bi].items.len() {
+				let tid = batches[bi].items[ii].taa_id
+				if tid != 0u64 {
+					if seen_explicit.contains(tid) {
+						dup_explicit.insert(tid)
+					} else {
+						seen_explicit.insert(tid)
+					}
+				}
+			}
+		}
+	}
+
+	let instances = std.bytes.Bytes.with_capacity((scene.draws.len() + scene.skinned_draws.len() + scene.billboards.len()) * render.GPU_PBR_INSTANCE_STRIDE)
+	let vel_instances = std.bytes.Bytes.new()
+	let next_explicit_draws: Map<u64, render.TaaPrevDraw> = Map.new<u64, render.TaaPrevDraw>()
+	let next_implicit_draws: Map<u64, render.TaaPrevDraw> = Map.new<u64, render.TaaPrevDraw>()
+	for bi in 0..batches.len() {
+		let key = batches[bi].key
+		if key.custom_material.is_valid() {
+			let .Some((sid, s_slot, has_bg, bg_slot)) = material_registry_resolve_draw_slots(cache.custom_materials, key.custom_material) else {
+				fail gpu_api.Error.InvalidHandle
+			}
+			let sidx = sid.to_u64()
+			batches[bi].has_custom_material = true
+			batches[bi].custom_shader_id = sid
+			batches[bi].custom_shader_slot = s_slot
+			batches[bi].custom_reads_scene = cache.custom_materials.shader_reads_scene[sidx]
+			batches[bi].custom_has_vertex = cache.custom_materials.shader_has_vertex[sidx]
+			batches[bi].custom_has_coverage = cache.custom_materials.shader_has_coverage[sidx]
+			batches[bi].custom_mat_has_bindings = has_bg
+			batches[bi].custom_mat_slot = bg_slot
+		}
+		if key.mesh_handle.is_valid() {
+			let .Some(oslot) = cache.owned_meshes.resolve_slot(key.mesh_handle) else {
+				fail gpu_api.Error.InvalidHandle
+			}
+			batches[bi].owned_mesh = true
+			batches[bi].slot = oslot
+		} else if key.skinned {
+			batches[bi].slot = match cache_find_u32(cache.skinned_mesh_ids, key.mesh_id) {
+				.Some(idx) => cache.skinned_mesh_slots[idx],
+				.None => fail gpu_api.Error.BadState,
+			}
+		} else {
+			batches[bi].slot = match cache_find_u32(cache.mesh_ids, key.mesh_id) {
+				.Some(idx) => cache.static_slots[idx],
+				.None => fail gpu_api.Error.BadState,
+			}
+		}
+		let geom_tag: u64 = if batches[bi].owned_mesh {
+			cache.owned_meshes.revision_of(key.mesh_handle)
+		} else {
+			cache.mesh_hashes[batches[bi].slot]
+		}
+		batches[bi].first_instance = (instances.len() / render.GPU_PBR_INSTANCE_STRIDE).to_u32()
+		let vel_eligible = !key.shadow_only && !is_blend_pipe_kind(key.pipe_kind)
+		for ii in 0..batches[bi].items.len() {
+			let item = batches[bi].items[ii]
+			let curr_inst_idx = (instances.len() / render.GPU_PBR_INSTANCE_STRIDE).to_u32()
+			pbr_pack_instance(mut instances, item)
+			if use_taa {
+				if vel_eligible {
+					let is_dup = item.taa_id != 0u64 && dup_explicit.contains(item.taa_id)
+					let eff_sig = pbr_taa_mix_geom_sig(item.draw_sig, geom_tag)
+					let (has_prev, prev_m, prev_jb, prev_jc, prev_inst_idx) = pbr_taa_lookup_draw(
+						cache, item.taa_id, is_dup, item.implicit_key, eff_sig,
+						item.model, item.joint_base, item.joint_count, curr_inst_idx,
+						scene.camera.origin, taa_reset,
+					)
+					let rec = render.TaaPrevDraw {
+						model: item.model,
+						joint_base: item.joint_base,
+						joint_count: item.joint_count,
+						draw_sig: eff_sig,
+						instance_index: curr_inst_idx,
+					}
+					if item.taa_id != 0u64 {
+						if !is_dup {
+							next_explicit_draws.insert(item.taa_id, rec)
+						}
+					} else if item.joint_count == 0u32 {
+						next_implicit_draws.insert(item.implicit_key, rec)
+					}
+					render.push_velocity_instance_full_bytes_le(
+						item.model, prev_m, item.joint_base, item.joint_count, prev_jb, prev_jc,
+						has_prev, mat_alpha_cutoff(item.material), item.material.albedo.a, prev_inst_idx,
+						item.material.uv_rect, mut vel_instances,
+					)
+				} else {
+					render.push_velocity_instance_full_bytes_le(
+						item.model, item.model, item.joint_base, item.joint_count, 0u32, 0u32,
+						false, mat_alpha_cutoff(item.material), item.material.albedo.a, curr_inst_idx,
+						item.material.uv_rect, mut vel_instances,
+					)
+				}
+			}
+		}
+	}
+	if instances.len() > cache.instance_capacity {
+		cache.instance_capacity = pbr_grow(mut cache.instance_buf, cache.instance_capacity, instances.len(), gpu_api.BUF_STORAGE)?
+		cache.buffer_allocations += 1u64
+	}
+	if instances.len() > 0u64 {
+		gpu_api.Gpu.write_buffer(mut cache.instance_buf, 0u64, instances.view_of())
+	}
+
+	let bg_vel_idx = 0u64
+	let bg_vel_skinned_idx = 0u64
+	let bg_taa_idx = 0u64
+	if use_taa {
+		pbr_upload_taa_buffers(
+			mut cache, scene, w, h, render_vp, cam_vp, prev_vp_raw, prev_vp_rebased,
+			prev_eye_rebased, taa_reset, taa_jitter_ndc, clip_plane_vec, cur_time, prev_time, clip_active,
+			vel_instances.view_of(),
+		)?
+		let (bg_v, bg_vs, bg_t) = pbr_build_taa_bgs(cache, hdr_slot, depth_slot, prev_hist_idx)?
+		bg_vel_idx = cache.frame_bgs.len_linear()
+		cache.frame_bgs.push_linear(move bg_v)
+		bg_vel_skinned_idx = cache.frame_bgs.len_linear()
+		cache.frame_bgs.push_linear(move bg_vs)
+		bg_taa_idx = cache.frame_bgs.len_linear()
+		cache.frame_bgs.push_linear(move bg_t)
+	}
+
+	let has_masked_shadow = false
+	let has_masked_prepass = false
+	let need_stock_additive = false
+	let has_scene_read_blend = false
+	for bi in 0..batches.len() {
+		let key = batches[bi].key
+		if !key.shadow_only && !batches[bi].has_custom_material && is_additive_pipe_kind(key.pipe_kind) {
+			need_stock_additive = true
+		}
+		if !key.shadow_only && is_blend_pipe_kind(key.pipe_kind) && batches[bi].custom_reads_scene {
+			has_scene_read_blend = true
+		}
+		if key.masked && !is_blend_pipe_kind(key.pipe_kind) {
+			if key.cast_shadows {
+				has_masked_shadow = true
+			}
+			if !key.shadow_only {
+				has_masked_prepass = true
+			}
+		}
+	}
+	if need_stock_additive {
+		if clip_active {
+			clip_ensure_additive_pipes(mut cache)?
+		} else {
+			pbr_additive_pipes_ensure(mut cache)?
+		}
+	}
+	if clip_active {
+		clip_ensure_color_pipes(mut cache)?
+		clip_ensure_prepass_pipes(mut cache)?
+		if shadow_clip_active {
+			clip_ensure_shadow_pipes(mut cache)?
+		}
+		if use_taa {
+			clip_ensure_vel_pipes(mut cache)?
+		}
+	}
+	// Lazily ensure custom shader variants (clipped color, depth/shadow/prepass, and velocity).
+	for bi in 0..batches.len() {
+		if !batches[bi].has_custom_material {
+			continue
+		}
+		let key = batches[bi].key
+		let sid = batches[bi].custom_shader_id
+		if clip_active && !key.shadow_only {
+			batches[bi].custom_clip_color_slot = .Some(custom_material_ensure_clip_color(mut cache, sid)?)
+		}
+		if (batches[bi].custom_has_vertex || batches[bi].custom_has_coverage) && !is_blend_pipe_kind(key.pipe_kind) {
+			let need_unclipped_depth = !clip_active || (!shadow_clip_active && key.cast_shadows)
+			let need_clipped_depth = clip_active && (!key.shadow_only || shadow_clip_active)
+			if need_unclipped_depth {
+				batches[bi].custom_depth_slot = .Some(custom_material_ensure_depth_shader(mut cache, sid, key.masked)?)
+			}
+			if need_clipped_depth {
+				batches[bi].custom_clip_depth_slot = .Some(custom_material_ensure_clip_depth(mut cache, sid, key.masked)?)
+			}
+			if use_taa && !key.shadow_only {
+				batches[bi].custom_vel_slot = .Some(custom_material_ensure_vel(mut cache, sid, key.masked, clip_active)?)
+			}
+		}
+	}
+
+	if use_local_shadows {
+		pbr_ensure_local_shadows(mut cache, local_atlas_dim)?
+		pbr_upload_local_shadow_uniforms(
+			mut cache, local_spot_casters.view_of(), local_point_casters.view_of(),
+			shadow_clip_plane, cur_time, prev_time, shadow_clip_active,
+		)
+	}
+
+	pbr_scene_bg_ensure(
+		mut cache, sh_near_slot, sh_far_slot, sh_2_slot, sh_3_slot,
+		has_env_cube, use_ao, use_local_shadows,
+	)?
+	if has_scene_read_blend {
+		pbr_opaque_hdr_ensure(mut cache, w, h)?
+		pbr_scene_read_bg_ensure(
+			mut cache, sh_near_slot, sh_far_slot, sh_2_slot, sh_3_slot, depth_slot,
+			has_env_cube, use_ao, use_local_shadows,
+		)?
+	}
+
+	pbr_sync_scene_reserved_textures(mut cache, scene.reserved_textures)?
+	let mat_env_samp: gpu_api.SamplerMode = if cache.sampler_linear { .LinearRepeat } else { .NearestRepeat }
+	// Pass 1: resolve all batch textures first so every `pbr_bg_cache_invalidate_tex_id` swap-remove
+	// completes before Pass 2 records persistent `@group(1)` material bind group slot indices.
+	let batch_extra_texs: Vec<(Option<PbrResolvedTex>, Option<PbrResolvedTex>, Option<PbrResolvedTex>, Option<PbrResolvedTex>)> = Vec.with_capacity(batches.len())
+	for bi in 0..batches.len() {
+		let key = batches[bi].key
+		let albedo_samp = pbr_cache_sampler_for_texture(cache, scene, key.tex_id)
+		let atex = pbr_cache_ensure_texture(
+			mut cache, scene.custom_textures, scene.custom_hashes, scene.reserved_textures,
+			key.tex_id, albedo_samp, .Albedo, scene.texture_mip_policy(key.tex_id),
+		)?
+		batches[bi].albedo_tex = atex
+		batches[bi].albedo_sampler = albedo_samp
+		if key.shadow_only {
+			batch_extra_texs.push((.None, .None, .None, .None))
+			continue
+		}
+		let ntex: Option<PbrResolvedTex> = if key.normal_tex_id > 0u32 {
+			.Some(pbr_cache_ensure_texture(
+				mut cache, scene.custom_textures, scene.custom_hashes, scene.reserved_textures,
+				key.normal_tex_id, mat_env_samp, .Normal, scene.texture_mip_policy(key.normal_tex_id),
+			)?)
+		} else { .None }
+		let mrtex: Option<PbrResolvedTex> = if key.mr_tex_id > 0u32 {
+			.Some(pbr_cache_ensure_texture(
+				mut cache, scene.custom_textures, scene.custom_hashes, scene.reserved_textures,
+				key.mr_tex_id, mat_env_samp, .LinearData, scene.texture_mip_policy(key.mr_tex_id),
+			)?)
+		} else { .None }
+		let aotex: Option<PbrResolvedTex> = if key.ao_tex_id > 0u32 {
+			.Some(pbr_cache_ensure_texture(
+				mut cache, scene.custom_textures, scene.custom_hashes, scene.reserved_textures,
+				key.ao_tex_id, mat_env_samp, .LinearData, scene.texture_mip_policy(key.ao_tex_id),
+			)?)
+		} else { .None }
+		let emtex: Option<PbrResolvedTex> = if key.emissive_tex_id > 0u32 {
+			.Some(pbr_cache_ensure_texture(
+				mut cache, scene.custom_textures, scene.custom_hashes, scene.reserved_textures,
+				key.emissive_tex_id, mat_env_samp, .Emissive, scene.texture_mip_policy(key.emissive_tex_id),
+			)?)
+		} else { .None }
+		batch_extra_texs.push((ntex, mrtex, aotex, emtex))
+	}
+	// Pass 2: ensure `@group(1)` material bind groups without any mid-loop invalidations.
+	for bi in 0..batches.len() {
+		let key = batches[bi].key
+		if key.shadow_only {
+			continue
+		}
+		let (ntex, mrtex, aotex, emtex) = batch_extra_texs[bi]
+		let (is_frame_bg, mslot) = pbr_mat_bg_ensure(
+			mut cache,
+			(key.tex_id, key.normal_tex_id, key.mr_tex_id, key.ao_tex_id, key.emissive_tex_id),
+			batches[bi].albedo_tex, batches[bi].albedo_sampler, ntex, mrtex, aotex, emtex, mat_env_samp,
+		)?
+		batches[bi].mat_bg_is_frame = is_frame_bg
+		batches[bi].mat_bg_slot = mslot
+	}
+
+	let sh_near_target = cache.pbr_pool[0].textures[sh_near_slot].target()
+	let sh_far_target = cache.pbr_pool[0].textures[sh_far_slot].target()
+	let sh_2_target = cache.pbr_pool[0].textures[sh_2_slot].target()
+	let sh_3_target = cache.pbr_pool[0].textures[sh_3_slot].target()
+	let hdr_target = cache.pbr_pool[0].textures[hdr_slot].target()
+	let depth_target = cache.pbr_pool[0].textures[depth_slot].target()
+
+	let .Some(enc0) = enc_hold.try_pop() else { fail gpu_api.Error.BadState }
+	let depth_bgs = Vec.new_linear<gpu_api.BindGroup>()
+	let enc_pre = try {
+		let enc1 = pbr_encode_depth_and_masked_pass(cache, batches, cache.u_shadow_near_buf, sh_near_target, has_masked_shadow, 1.0f32, false, shadow_clip_active, mut depth_bgs, move enc0)?
+		let enc2 = if csm4.count >= 2u32 {
+			pbr_encode_depth_and_masked_pass(cache, batches, cache.u_shadow_far_buf, sh_far_target, has_masked_shadow, 1.0f32, false, shadow_clip_active, mut depth_bgs, move enc1)?
+		} else {
+			move enc1
+		}
+		let enc_c2 = if csm4.count >= 3u32 {
+			pbr_encode_depth_and_masked_pass(cache, batches, cache.u_shadow_c2_buf, sh_2_target, has_masked_shadow, 1.0f32, false, shadow_clip_active, mut depth_bgs, move enc2)?
+		} else {
+			move enc2
+		}
+		let enc_c3 = if csm4.count >= 4u32 {
+			pbr_encode_depth_and_masked_pass(cache, batches, cache.u_shadow_c3_buf, sh_3_target, has_masked_shadow, 1.0f32, false, shadow_clip_active, mut depth_bgs, move enc_c2)?
+		} else {
+			move enc_c2
+		}
+		let enc_sh_done = if use_local_shadows {
+			pbr_encode_local_shadow_passes(
+				cache, batches, has_masked_shadow, shadow_clip_active, local_spot_casters, local_point_casters,
+				local_atlas_dim, mut depth_bgs, move enc_c3,
+			)?
+		} else {
+			move enc_c3
+		}
+		pbr_encode_depth_and_masked_pass(cache, batches, cache.u_prepass_buf, depth_target, has_masked_prepass, 0.0f32, true, clip_active, mut depth_bgs, move enc_sh_done)?
+	} catch {
+		e => {
+			depth_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+			fail e
+		}
+	}
+	depth_bgs.drain_with { move bg => cache.frame_bgs.push_linear(move bg) }
+
+	let enc_ao = if use_ao {
+		let ao_raw_target = cache.ao_cache.targets[0].target()
+		let ao_tmp_target = cache.ao_cache.targets[1].target()
+		let ao_target = cache.ao_cache.targets[2].target()
+		let pass_ao = gpu_api.Gpu.begin_render(
+			move enc_pre,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: ao_raw_target, clear_color: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 } }],
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass_ao, cache.ao_cache.pipe_ao[0])
+		gpu_api.Gpu.set_render_bind_group(mut pass_ao, 0u32, cache.frame_bgs[bg_ao_idx])
+		gpu_api.Gpu.draw(mut pass_ao, 3u32, 1u32, 0u32, 0u32)
+		let enc_a1 = gpu_api.Gpu.end_render(move pass_ao)
+
+		let pass_ao_h = gpu_api.Gpu.begin_render(
+			move enc_a1,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: ao_tmp_target, clear_color: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 } }],
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass_ao_h, cache.ao_cache.pipe_ao_blur[0])
+		gpu_api.Gpu.set_render_bind_group(mut pass_ao_h, 0u32, cache.frame_bgs[bg_ao_h_idx])
+		gpu_api.Gpu.draw(mut pass_ao_h, 3u32, 1u32, 0u32, 0u32)
+		let enc_a2 = gpu_api.Gpu.end_render(move pass_ao_h)
+
+		let pass_ao_v = gpu_api.Gpu.begin_render(
+			move enc_a2,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment { target: ao_target, clear_color: gpu_api.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 } }],
+			},
+		)
+		gpu_api.Gpu.set_render_pipeline(mut pass_ao_v, cache.ao_cache.pipe_ao_blur[0])
+		gpu_api.Gpu.set_render_bind_group(mut pass_ao_v, 0u32, cache.frame_bgs[bg_ao_v_idx])
+		gpu_api.Gpu.draw(mut pass_ao_v, 3u32, 1u32, 0u32, 0u32)
+		gpu_api.Gpu.end_render(move pass_ao_v)
+	} else {
+		move enc_pre
+	}
+
+	let enc_pbr = if has_scene_read_blend {
+		// B2 split: Pass 1 renders opaque + masked + skybox, copies HDR snapshot, Pass 2 renders
+		// blended + additive with depth_read_only: true so shaders test and sample scene depth.
+		let pass_op = gpu_api.Gpu.begin_render(
+			move enc_ao,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment {
+					target: hdr_target,
+					clear_color: gpu_api.ClearColor { r: scene.clear_color.r, g: scene.clear_color.g, b: scene.clear_color.b, a: scene.clear_color.a },
+				}],
+				depth_attachment: .Some(gpu_api.RenderDepthAttachment { target: depth_target, load_op: .Load, store_op: .Store, clear_depth: 0.0f32 }),
+			},
+		)
+		let op_bg_bound = false
+		for bi in 0..batches.len() {
+			let key = batches[bi].key
+			if key.shadow_only || is_blend_pipe_kind(key.pipe_kind) { continue }
+			if !op_bg_bound {
+				gpu_api.Gpu.set_render_bind_group(mut pass_op, 0u32, cache.pbr_bg_cache.scene_bgs[0])
+				op_bg_bound = true
+			}
+			pbr_draw_color_batch(mut pass_op, cache, batches[bi], clip_active)
+		}
+		if use_skybox {
+			gpu_api.Gpu.set_render_pipeline(mut pass_op, cache.ibl_cache.sky_pipes[0])
+			gpu_api.Gpu.set_render_bind_group(mut pass_op, 0u32, cache.frame_bgs[bg_sky_idx])
+			gpu_api.Gpu.draw(mut pass_op, 3u32, 1u32, 0u32, 0u32)
+		}
+		let enc_op_done = gpu_api.Gpu.end_render(move pass_op)
+		let enc_copy = try {
+			gpu_api.Gpu.copy_tex_to_tex(mut enc_op_done, hdr_target, cache.pbr_bg_cache.opaque_hdr_tex[0].target(), w, h)?
+			move enc_op_done
+		} catch {
+			e => {
+				gpu_api.Gpu.discard_encoder(move enc_op_done)
+				fail e
+			}
+		}
+
+		let pass_bl = gpu_api.Gpu.begin_render(
+			move enc_copy,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment {
+					target: hdr_target,
+					load_op: .Load,
+					store_op: .Store,
+				}],
+				depth_attachment: .Some(gpu_api.RenderDepthAttachment {
+					target: depth_target,
+					depth_read_only: true,
+				}),
+			},
+		)
+		let bound_bg_kind: u8 = 0u8
+		for bi in 0..batches.len() {
+			let key = batches[bi].key
+			if key.shadow_only || !is_blend_pipe_kind(key.pipe_kind) { continue }
+			let want_kind: u8 = if batches[bi].custom_reads_scene { 2u8 } else { 1u8 }
+			if bound_bg_kind != want_kind {
+				if want_kind == 2u8 {
+					gpu_api.Gpu.set_render_bind_group(mut pass_bl, 0u32, cache.pbr_bg_cache.scene_read_bgs[0])
+				} else {
+					gpu_api.Gpu.set_render_bind_group(mut pass_bl, 0u32, cache.pbr_bg_cache.scene_bgs[0])
+				}
+				bound_bg_kind = want_kind
+			}
+			pbr_draw_color_batch(mut pass_bl, cache, batches[bi], clip_active)
+		}
+		gpu_api.Gpu.end_render(move pass_bl)
+	} else {
+		let pass_pbr = gpu_api.Gpu.begin_render(
+			move enc_ao,
+			gpu_api.RenderPassDesc {
+				color_attachments: [gpu_api.RenderColorAttachment {
+					target: hdr_target,
+					clear_color: gpu_api.ClearColor { r: scene.clear_color.r, g: scene.clear_color.g, b: scene.clear_color.b, a: scene.clear_color.a },
+				}],
+				depth_attachment: .Some(gpu_api.RenderDepthAttachment { target: depth_target, load_op: .Load, store_op: .Store, clear_depth: 0.0f32 }),
+			},
+		)
+		let scene_bg_bound = false
+		let drew_skybox = false
+		for bi in 0..batches.len() {
+			let key = batches[bi].key
+			if key.shadow_only { continue }
+			if use_skybox && !drew_skybox && is_blend_pipe_kind(key.pipe_kind) {
+				gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.ibl_cache.sky_pipes[0])
+				gpu_api.Gpu.set_render_bind_group(mut pass_pbr, 0u32, cache.frame_bgs[bg_sky_idx])
+				gpu_api.Gpu.draw(mut pass_pbr, 3u32, 1u32, 0u32, 0u32)
+				drew_skybox = true
+				scene_bg_bound = false
+			}
+			if !scene_bg_bound {
+				gpu_api.Gpu.set_render_bind_group(mut pass_pbr, 0u32, cache.pbr_bg_cache.scene_bgs[0])
+				scene_bg_bound = true
+			}
+			pbr_draw_color_batch(mut pass_pbr, cache, batches[bi], clip_active)
+		}
+		if use_skybox && !drew_skybox {
+			gpu_api.Gpu.set_render_pipeline(mut pass_pbr, cache.ibl_cache.sky_pipes[0])
+			gpu_api.Gpu.set_render_bind_group(mut pass_pbr, 0u32, cache.frame_bgs[bg_sky_idx])
+			gpu_api.Gpu.draw(mut pass_pbr, 3u32, 1u32, 0u32, 0u32)
+		}
+		gpu_api.Gpu.end_render(move pass_pbr)
+	}
+
+	let enc_done = if use_taa {
+		let vel_masked_bgs = Vec.new_linear<gpu_api.BindGroup>()
+		let e_t = try {
+			pbr_encode_taa_passes(
+				cache, batches, depth_target, curr_hist_idx,
+				bg_vel_idx, bg_vel_skinned_idx, bg_taa_idx, clip_active,
+				mut vel_masked_bgs, move enc_pbr,
+			)?
+		} catch {
+			e => {
+				vel_masked_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
+				fail e
+			}
+		}
+		vel_masked_bgs.drain_with { move bg => cache.frame_bgs.push_linear(move bg) }
+		pbr_stage_taa_frame_full(mut cache, move next_explicit_draws, move next_implicit_draws, cam_vp, w, h, scene.camera)
+		if copy_taa_to_hdr {
+			// Copy resolved TAA frame into writable `hdr_target` so custom HDR passes never
+			// mutate next frame's TAA history (`taa_curr`).
+			let taa_curr_ref = cache.taa_cache.targets[curr_hist_idx].target()
+			try {
+				gpu_api.Gpu.copy_tex_to_tex(mut e_t, taa_curr_ref, hdr_target, w, h)?
+				move e_t
+			} catch {
+				e => {
+					gpu_api.Gpu.discard_encoder(move e_t)
+					fail e
+				}
+			}
+		} else {
+			move e_t
+		}
+	} else {
+		move enc_pbr
+	}
+
+	let hdr_source_target = if use_taa && !copy_taa_to_hdr {
+		cache.taa_cache.targets[curr_hist_idx].target()
+	} else {
+		hdr_target
+	}
+	let vel_target_opt: Option<gpu_api.TargetRef> = if use_taa {
+		.Some(cache.taa_cache.targets[2].target())
+	} else {
+		.None
+	}
+	let inv_vp = render_vp.inverse() ?? spatial.Mat4.identity()
+	let frame = render.PbrHdrFrame {
+		hdr_target: hdr_target,
+		depth_target: depth_target,
+		velocity_target: vel_target_opt,
+		width: w,
+		height: h,
+		view_matrix: view_mat,
+		proj_matrix: active_proj,
+		view_proj: render_vp,
+		jitter_ndc: taa_jitter_ndc,
+		hdr_source_target: hdr_source_target,
+		post_cfg: PbrHdrPostConfig {
+			exposure: scene.exposure,
+			bloom_strength: scene.bloom_strength,
+			bloom_threshold: scene.bloom_threshold,
+			bloom_knee: scene.bloom_knee,
+			bloom_max: scene.bloom_max,
+			bloom_tint: scene.bloom_tint,
+			bloom_anamorphic: scene.bloom_anamorphic,
+			tonemap: scene.tonemap,
+			vignette: scene.vignette,
+			agx_power: scene.agx_power,
+			saturation: scene.saturation,
+			fxaa: scene.fxaa,
+			post_hook: scene.post_hook,
+			lut_intensity: scene.lut_intensity,
+			time: cur_time,
+			prev_time: prev_time,
+			z_near: scene.camera.z_near,
+			z_far: scene.camera.z_far,
+			is_ortho: scene.camera.is_orthographic(),
+			cam_eye: scene.camera.eye,
+			inv_view_proj: inv_vp,
+		},
+	}
+	(move enc_done, move frame)
+}
+
+/// Encodes all PBR HDR geometry passes (shadows, depth prepass, AO, opaque + sky, optional B2
+/// opaque snapshot, blended/additive, and optional TAA velocity + resolve) into `enc`, stopping
+/// right after TAA resolve and before Bloom.
+///
+/// Returns `(enc, hdr_frame)` so callers can encode custom HDR passes (sparks, volumetrics, custom
+/// trails) into `hdr_frame.hdr_target` (or their own HDR texture) before finishing with
+/// `render.encode_hdr_post`. When TAA is enabled, `hdr_frame.hdr_target` is a writable copy of the
+/// resolved TAA buffer so custom passes never contaminate TAA history.
+pub fn render.encode_pbr_hdr(
+	mut cache: render.GpuCache,
+	move enc: gpu_api.Encoder,
+	scene: render.PbrScene,
+	width: u32,
+	height: u32,
+) -> (gpu_api.Encoder, render.PbrHdrFrame) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	pbr_encode_hdr_core(mut cache, move enc, scene, width, height, true)?
+}
+
+/// Consumes an abandoned `PbrHdrFrame`, discarding staged TAA state and releasing transient
+/// frame resources so `cache` is ready for the next frame.
+pub fn render.discard_pbr_hdr_frame(
+	mut cache: render.GpuCache,
+	move hdr_frame: render.PbrHdrFrame,
+) needs { gpu_api.Gpu } {
+	let render.PbrHdrFrame { .. } = hdr_frame
+	cache.discard_pending_taa()
+	cache.release_frame_resources()
+}
+
+priv fn pbr_pack_post_uniforms_cfg(
+	cfg: PbrHdrPostConfig,
+	width: u32,
+	height: u32,
+	output_linear: bool,
+) -> Vec<u8> {
+	let u = std.bytes.Bytes.with_capacity(64u64)
+	post_push_f32_le(mut u, cfg.exposure)
+	post_push_f32_le(mut u, cfg.bloom_strength)
+	post_push_f32_le(mut u, 1.0f32 / (if width == 0u32 { 1.0f32 } else { width.to_f32() }))
+	post_push_f32_le(mut u, 1.0f32 / (if height == 0u32 { 1.0f32 } else { height.to_f32() }))
+	post_push_f32_le(mut u, cfg.tonemap.to_f32())
+	post_push_f32_le(mut u, 0.0f32)
+	post_push_f32_le(mut u, cfg.vignette)
+	post_push_f32_le(mut u, if output_linear { 1.0f32 } else { 0.0f32 })
+	post_push_f32_le(mut u, cfg.agx_power)
+	post_push_f32_le(mut u, cfg.saturation)
+	post_push_f32_le(mut u, cfg.bloom_threshold)
+	post_push_f32_le(mut u, cfg.bloom_knee)
+	post_push_f32_le(mut u, post_sanitize_tint(cfg.bloom_tint.r))
+	post_push_f32_le(mut u, post_sanitize_tint(cfg.bloom_tint.g))
+	post_push_f32_le(mut u, post_sanitize_tint(cfg.bloom_tint.b))
+	post_push_f32_le(mut u, 1.0f32)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+/// Consumes `hdr_frame` and encodes Bloom, exposure, tonemap, optional A3 post-process WGSL hook,
+/// optional FXAA, and optional 3D LUT grading into `enc`, targeting `target` of `target_format`.
+///
+/// Pass `composed_hdr_override: .Some(custom_hdr)` to read from a caller-composited HDR texture
+/// instead of `hdr_frame.hdr_target`, and `lut_3d` to supply an optional 3D LUT without cloning
+/// LUT data during `encode_pbr_hdr`.
+pub fn render.encode_hdr_post(
+	mut cache: render.GpuCache,
+	move enc: gpu_api.Encoder,
+	move hdr_frame: render.PbrHdrFrame,
+	target: gpu_api.TargetRef,
+	target_format: gpu_api.TextureFormat,
+	width: u32,
+	height: u32,
+	composed_hdr_override: Option<gpu_api.TargetRef> = .None,
+	lut_3d: Option<render.Lut3D> = .None,
+) -> gpu_api.Encoder needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let render.PbrHdrFrame {
+		depth_target,
+		hdr_source_target,
+		post_cfg,
+		..
+	} = hdr_frame
+	if !cache.has_pending_frame || cache.pbr_pool.is_empty_linear() {
+		gpu_api.Gpu.discard_encoder(move enc)
+		fail gpu_api.Error.BadState
+	}
+	let enc_hold = Vec.new_linear<gpu_api.Encoder>()
+	enc_hold.push_linear(move enc)
+	defer enc_hold.drain_with { move e => gpu_api.Gpu.discard_encoder(move e) }
+	errdefer {
+		cache.discard_pending_taa()
+		cache.release_frame_resources()
+	}
+
+	let w = if width == 0u32 { 1u32 } else { width }
+	let h = if height == 0u32 { 1u32 } else { height }
+	let src_hdr_ref = match composed_hdr_override {
+		.Some(ov) => ov,
+		.None => hdr_source_target,
+	}
+
+	let use_bloom = post_cfg.bloom_strength > 0.0f32
+	let use_fxaa = post_cfg.fxaa
+	let has_post_hook = post_cfg.post_hook.is_some()
+	let has_lut_requested = post_cfg.lut_intensity > 0.0f32 && lut_3d.is_some()
+	let target_is_srgb = render.texture_format_is_srgb(target_format)
+	let caps = gpu_api.Gpu.capabilities()
+
+	post_cache_ensure(mut cache.post_cache, cache.layouts.post.as_ref())?
+
+	// Resolve final-stage tonemap pipeline when tonemap writes directly to `target`.
+	let post_kind: u8 = if has_post_hook || use_fxaa || has_lut_requested || target_format == .Rgba8Unorm {
+		0u8
+	} else if target_format == caps.swapchain_format {
+		1u8
+	} else {
+		if cache.post_cache.pipe_post_custom.is_empty_linear() || cache.post_cache.pipe_post_custom_format != target_format {
+			let custom_pipe = gpu_api.Gpu.create_render_pipeline(
+				cache.post_cache.shaders[0], "vs_post", "fs_post",
+				gpu_api.RenderPipelineDesc {
+					color_targets: [gpu_api.ColorTargetDesc { format: target_format, blend: .Opaque }],
+					bind_group_layouts: [cache.layouts.post.as_ref()],
+				},
+			)?
+			let old_pipes = std.mem.replace(mut cache.post_cache.pipe_post_custom, Vec.new_linear<gpu_api.Pipeline>())
+			old_pipes.drain_with { move p => cache.frame_pipes.push_linear(move p) }
+			cache.post_cache.pipe_post_custom.push_linear(move custom_pipe)
+			cache.post_cache.pipe_post_custom_format = target_format
+		}
+		2u8
+	}
+
+	// Prepare optional A3 post-process WGSL hook (after tonemap, before FXAA).
+	let hook_pipe_slot: u64 = 0u64
+	let hook_bg0_idx: u64 = 0u64
+	let hook_has_g2 = false
+	let hook_bg2_slot: u64 = 0u64
+	if post_cfg.post_hook is .Some(binding) {
+		let hook_out_fmt: gpu_api.TextureFormat = if use_fxaa || has_lut_requested { .Rgba8Unorm } else { target_format }
+		let hook_out_linear = !use_fxaa && !has_lut_requested && target_is_srgb
+		let (ps, bg0, hg2, bg2) = pbr_prepare_post_hook_resources(
+			mut cache, binding, hook_out_fmt, hook_out_linear, depth_target,
+			post_cfg.inv_view_proj, w, h, post_cfg.time, post_cfg.prev_time,
+			post_cfg.z_near, post_cfg.z_far, post_cfg.is_ortho, post_cfg.cam_eye, post_cfg.exposure,
+		)?
+		hook_pipe_slot = ps
+		hook_bg0_idx = bg0
+		hook_has_g2 = hg2
+		hook_bg2_slot = bg2
+	}
+
+	// Prepare optional post-tonemap LDR FXAA.
+	let fxaa_kind: u8 = 0u8
+	let bg_fxaa_idx: u64 = 0u64
+	if use_fxaa {
+		fxaa_cache_ensure(mut cache.fxaa_cache, w, h)?
+		let u_fx = render.pack_fxaa_ldr_uniforms(w, h, !has_lut_requested && target_is_srgb)
+		gpu_api.Gpu.write_buffer(mut cache.fxaa_cache.u_fxaa_bufs[0], 0u64, u_fx.view_of())
+		let bgb_fx = gpu_api.Gpu.begin_bind_group(cache.fxaa_cache.bgls[0].as_ref())?
+		gpu_api.Gpu.bind_buffer(mut bgb_fx, 0u32, cache.fxaa_cache.u_fxaa_bufs[0], 0u64, 32u64)
+		gpu_api.Gpu.bind_texture(mut bgb_fx, 1u32, cache.fxaa_cache.ldr_tex[0])
+		gpu_api.Gpu.bind_sampler_mode(mut bgb_fx, 2u32, .LinearClamp)
+		bg_fxaa_idx = cache.frame_bgs.len_linear()
+		cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb_fx)?)
+		if has_lut_requested || target_format == .Rgba8Unorm {
+			fxaa_kind = 0u8
+		} else if target_format == cache.fxaa_cache.surface_format {
+			fxaa_kind = 1u8
+		} else {
+			if fxaa_cache_ensure_custom_pipeline(mut cache.fxaa_cache, target_format)? is .Some(old_p) {
+				cache.frame_pipes.push_linear(move old_p)
+			}
+			fxaa_kind = 2u8
+		}
+	}
+
+	// Prepare optional 3D LUT pass.
+	let has_lut = false
+	let lut_pipe_kind: u8 = 0u8
+	let lut_bg_idx: u64 = 0u64
+	if post_cfg.lut_intensity > 0.0f32 {
+		if lut_3d is .Some(lut) {
+			let (k, bi) = pbr_ensure_lut_post_resources(
+				mut cache, lut, post_cfg.lut_intensity, target_format, w, h,
+			)?
+			has_lut = true
+			lut_pipe_kind = k
+			lut_bg_idx = bi
+		}
+	}
+
+	// Prepare Bloom uniforms, lazy targets & bind groups (reading `src_hdr_ref` so custom HDR passes bloom!).
+	let bloom_bg_base = cache.frame_bgs.len_linear()
+	if use_bloom {
+		bloom_cache_ensure(mut cache.bloom_cache)?
+		bloom_cache_ensure_targets(mut cache, w, h)?
+		let bloom_cap = if std.f32.is_finite(post_cfg.bloom_max) && post_cfg.bloom_max >= 0.0f32 { post_cfg.bloom_max } else { 8.0f32 }
+		let anam = post_cfg.bloom_anamorphic
+		let bd0 = render.pbr_pack_bloom_uniforms(post_cfg.exposure, true, post_cfg.bloom_threshold, post_cfg.bloom_knee, bloom_cap, anam)
+		let bd_next = render.pbr_pack_bloom_uniforms(post_cfg.exposure, false, post_cfg.bloom_threshold, post_cfg.bloom_knee, bloom_cap, anam)
+		gpu_api.Gpu.write_buffer(mut cache.bloom_cache.u_bloom_bufs[0], 0u64, bd0.view_of())
+		gpu_api.Gpu.write_buffer(mut cache.bloom_cache.u_bloom_bufs[0], 256u64, bd_next.view_of())
+
+		let bgb0 = gpu_api.Gpu.begin_bind_group(cache.bloom_cache.bgls[0].as_ref())?
+		let bgb0_ready = try {
+			gpu_api.Gpu.bind_buffer(mut bgb0, 0u32, cache.bloom_cache.u_bloom_bufs[0], 0u64, 32u64)
+			gpu_api.Gpu.bind_texture_ref(mut bgb0, 1u32, src_hdr_ref)?
+			gpu_api.Gpu.bind_sampler_mode(mut bgb0, 2u32, .LinearClamp)
+			move bgb0
+		} catch {
+			e => {
+				gpu_api.Gpu.discard_bind_group(move bgb0)
+				fail e
+			}
+		}
+		cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb0_ready)?)
+
+		let bloom_src_idxs: [u64; 8] = [0u64, 1u64, 2u64, 3u64, 4u64, 3u64, 2u64, 1u64]
+		for bi in 0..8u64 {
+			let src_idx = bloom_src_idxs[bi]
+			let bgb = gpu_api.Gpu.begin_bind_group(cache.bloom_cache.bgls[0].as_ref())?
+			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, cache.bloom_cache.u_bloom_bufs[0], 256u64, 32u64)
+			gpu_api.Gpu.bind_texture(mut bgb, 1u32, cache.bloom_cache.targets[src_idx])
+			gpu_api.Gpu.bind_sampler_mode(mut bgb, 2u32, .LinearClamp)
+			cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb)?)
+		}
+	}
+
+	// Prepare Post-Tonemap uniforms & bind group.
+	let post_output_linear = !has_post_hook && !use_fxaa && !has_lut && target_is_srgb
+	let u_post_bytes = pbr_pack_post_uniforms_cfg(post_cfg, w, h, post_output_linear)
+	gpu_api.Gpu.write_buffer(mut cache.post_cache.u_post_bufs[0], 0u64, u_post_bytes.view_of())
+
+	let bg_post_idx = cache.frame_bgs.len_linear()
+	let bgb_post = gpu_api.Gpu.begin_bind_group(cache.layouts.post.as_ref())?
+	let u_post_buf = cache.post_cache.u_post_bufs[0]
+	let bgb_post_ready = try {
+		gpu_api.Gpu.bind_buffer(mut bgb_post, 0u32, u_post_buf, 0u64, 64u64)
+		gpu_api.Gpu.bind_texture_ref(mut bgb_post, 1u32, src_hdr_ref)?
+		gpu_api.Gpu.bind_sampler_mode(mut bgb_post, 2u32, .LinearClamp)
+		if use_bloom {
+			gpu_api.Gpu.bind_texture(mut bgb_post, 3u32, cache.bloom_cache.targets[0])
+		} else {
+			gpu_api.Gpu.bind_texture(mut bgb_post, 3u32, cache.default_black_tex)
+		}
+		move bgb_post
+	} catch {
+		e => {
+			gpu_api.Gpu.discard_bind_group(move bgb_post)
+			fail e
+		}
+	}
+	cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb_post_ready)?)
+
+	let .Some(enc0) = enc_hold.try_pop() else { fail gpu_api.Error.BadState }
+
+	// 1. Optional Bloom pyramid.
+	let enc_bloom = if use_bloom {
+		let b0_target = cache.bloom_cache.targets[0].target()
+		let b1_target = cache.bloom_cache.targets[1].target()
+		let b2_target = cache.bloom_cache.targets[2].target()
+		let b3_target = cache.bloom_cache.targets[3].target()
+		let b4_target = cache.bloom_cache.targets[4].target()
+
+		let p_d0 = gpu_api.Gpu.begin_render(move enc0, gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: b0_target }] })
+		gpu_api.Gpu.set_render_pipeline(mut p_d0, cache.bloom_cache.pipe_down[0])
+		gpu_api.Gpu.set_render_bind_group(mut p_d0, 0u32, cache.frame_bgs[bloom_bg_base])
+		gpu_api.Gpu.draw(mut p_d0, 3u32, 1u32, 0u32, 0u32)
+		let e_d0 = gpu_api.Gpu.end_render(move p_d0)
+
+		let p_d1 = gpu_api.Gpu.begin_render(move e_d0, gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: b1_target }] })
+		gpu_api.Gpu.set_render_pipeline(mut p_d1, cache.bloom_cache.pipe_down[0])
+		gpu_api.Gpu.set_render_bind_group(mut p_d1, 0u32, cache.frame_bgs[bloom_bg_base + 1u64])
+		gpu_api.Gpu.draw(mut p_d1, 3u32, 1u32, 0u32, 0u32)
+		let e_d1 = gpu_api.Gpu.end_render(move p_d1)
+
+		let p_d2 = gpu_api.Gpu.begin_render(move e_d1, gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: b2_target }] })
+		gpu_api.Gpu.set_render_pipeline(mut p_d2, cache.bloom_cache.pipe_down[0])
+		gpu_api.Gpu.set_render_bind_group(mut p_d2, 0u32, cache.frame_bgs[bloom_bg_base + 2u64])
+		gpu_api.Gpu.draw(mut p_d2, 3u32, 1u32, 0u32, 0u32)
+		let e_d2 = gpu_api.Gpu.end_render(move p_d2)
+
+		let p_d3 = gpu_api.Gpu.begin_render(move e_d2, gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: b3_target }] })
+		gpu_api.Gpu.set_render_pipeline(mut p_d3, cache.bloom_cache.pipe_down[0])
+		gpu_api.Gpu.set_render_bind_group(mut p_d3, 0u32, cache.frame_bgs[bloom_bg_base + 3u64])
+		gpu_api.Gpu.draw(mut p_d3, 3u32, 1u32, 0u32, 0u32)
+		let e_d3 = gpu_api.Gpu.end_render(move p_d3)
+
+		let p_d4 = gpu_api.Gpu.begin_render(move e_d3, gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: b4_target }] })
+		gpu_api.Gpu.set_render_pipeline(mut p_d4, cache.bloom_cache.pipe_down[0])
+		gpu_api.Gpu.set_render_bind_group(mut p_d4, 0u32, cache.frame_bgs[bloom_bg_base + 4u64])
+		gpu_api.Gpu.draw(mut p_d4, 3u32, 1u32, 0u32, 0u32)
+		let e_d4 = gpu_api.Gpu.end_render(move p_d4)
+
+		let p_u3 = gpu_api.Gpu.begin_render(move e_d4, gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: b3_target, load_op: .Load }] })
+		gpu_api.Gpu.set_render_pipeline(mut p_u3, cache.bloom_cache.pipe_up[0])
+		gpu_api.Gpu.set_render_bind_group(mut p_u3, 0u32, cache.frame_bgs[bloom_bg_base + 5u64])
+		gpu_api.Gpu.draw(mut p_u3, 3u32, 1u32, 0u32, 0u32)
+		let e_u3 = gpu_api.Gpu.end_render(move p_u3)
+
+		let p_u2 = gpu_api.Gpu.begin_render(move e_u3, gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: b2_target, load_op: .Load }] })
+		gpu_api.Gpu.set_render_pipeline(mut p_u2, cache.bloom_cache.pipe_up[0])
+		gpu_api.Gpu.set_render_bind_group(mut p_u2, 0u32, cache.frame_bgs[bloom_bg_base + 6u64])
+		gpu_api.Gpu.draw(mut p_u2, 3u32, 1u32, 0u32, 0u32)
+		let e_u2 = gpu_api.Gpu.end_render(move p_u2)
+
+		let p_u1 = gpu_api.Gpu.begin_render(move e_u2, gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: b1_target, load_op: .Load }] })
+		gpu_api.Gpu.set_render_pipeline(mut p_u1, cache.bloom_cache.pipe_up[0])
+		gpu_api.Gpu.set_render_bind_group(mut p_u1, 0u32, cache.frame_bgs[bloom_bg_base + 7u64])
+		gpu_api.Gpu.draw(mut p_u1, 3u32, 1u32, 0u32, 0u32)
+		let e_u1 = gpu_api.Gpu.end_render(move p_u1)
+
+		let p_u0 = gpu_api.Gpu.begin_render(move e_u1, gpu_api.RenderPassDesc { color_attachments: [gpu_api.RenderColorAttachment { target: b0_target, load_op: .Load }] })
+		gpu_api.Gpu.set_render_pipeline(mut p_u0, cache.bloom_cache.pipe_up[0])
+		gpu_api.Gpu.set_render_bind_group(mut p_u0, 0u32, cache.frame_bgs[bloom_bg_base + 8u64])
+		gpu_api.Gpu.draw(mut p_u0, 3u32, 1u32, 0u32, 0u32)
+		gpu_api.Gpu.end_render(move p_u0)
+	} else {
+		move enc0
+	}
+
+	// 2. Tonemap -> optional A3 post hook -> optional FXAA -> optional 3D LUT.
+	if !has_post_hook {
+		return pbr_encode_post_fxaa_lut(
+			cache, target, bg_post_idx, post_kind,
+			use_fxaa, fxaa_kind, bg_fxaa_idx,
+			has_lut, lut_pipe_kind, lut_bg_idx,
+			move enc_bloom,
+		)
+	}
+
+	let enc_tm = post_draw_fullscreen(
+		move enc_bloom,
+		cache.post_hook_cache.ldr_in_tex[0].target(),
+		cache.post_cache.pipe_post[0],
+		cache.frame_bgs[bg_post_idx],
+	)
+	if use_fxaa {
+		let enc_hk = post_hook_draw_fullscreen(
+			cache, cache.fxaa_cache.ldr_tex[0].target(),
+			hook_pipe_slot, hook_bg0_idx, hook_has_g2, hook_bg2_slot,
+			move enc_tm,
+		)
+		let enc_fx = if has_lut {
+			post_draw_fullscreen(move enc_hk, cache.lut_cache.post_tex[0].target(), cache.fxaa_cache.pipe_offscreen[0], cache.frame_bgs[bg_fxaa_idx])
+		} else if fxaa_kind == 0u8 {
+			return post_draw_fullscreen(move enc_hk, target, cache.fxaa_cache.pipe_offscreen[0], cache.frame_bgs[bg_fxaa_idx])
+		} else if fxaa_kind == 1u8 {
+			return post_draw_fullscreen(move enc_hk, target, cache.fxaa_cache.pipe_surface[0], cache.frame_bgs[bg_fxaa_idx])
+		} else {
+			return post_draw_fullscreen(move enc_hk, target, cache.fxaa_cache.pipe_custom[0], cache.frame_bgs[bg_fxaa_idx])
+		}
+		if lut_pipe_kind == 0u8 {
+			post_draw_fullscreen(move enc_fx, target, cache.lut_cache.pipe_offscreen[0], cache.frame_bgs[lut_bg_idx])
+		} else if lut_pipe_kind == 1u8 {
+			post_draw_fullscreen(move enc_fx, target, cache.lut_cache.pipe_surface[0], cache.frame_bgs[lut_bg_idx])
+		} else {
+			post_draw_fullscreen(move enc_fx, target, cache.lut_cache.pipe_custom[0], cache.frame_bgs[lut_bg_idx])
+		}
+	} else if has_lut {
+		let enc_hk = post_hook_draw_fullscreen(
+			cache, cache.lut_cache.post_tex[0].target(),
+			hook_pipe_slot, hook_bg0_idx, hook_has_g2, hook_bg2_slot,
+			move enc_tm,
+		)
+		if lut_pipe_kind == 0u8 {
+			post_draw_fullscreen(move enc_hk, target, cache.lut_cache.pipe_offscreen[0], cache.frame_bgs[lut_bg_idx])
+		} else if lut_pipe_kind == 1u8 {
+			post_draw_fullscreen(move enc_hk, target, cache.lut_cache.pipe_surface[0], cache.frame_bgs[lut_bg_idx])
+		} else {
+			post_draw_fullscreen(move enc_hk, target, cache.lut_cache.pipe_custom[0], cache.frame_bgs[lut_bg_idx])
+		}
+	} else {
+		post_hook_draw_fullscreen(
+			cache, target,
+			hook_pipe_slot, hook_bg0_idx, hook_has_g2, hook_bg2_slot,
+			move enc_tm,
+		)
+	}
+}
+
+/// Encodes all PBR passes (shadows, depth prepass, AO, main PBR, skybox, TAA, bloom, post-tonemap,
+/// optional post-process hook, post-tonemap LDR FXAA, and optional LUT) into caller-owned `enc`
+/// targeting `target` of format `target_format`, returning `enc` so callers can compose custom
+/// passes and 2D HUD passes into a single GPU submission.
+///
+/// After submitting the finished command buffer, callers MUST call `cache.commit_taa_frame()` and
+/// `cache.release_frame_resources()`. If submission fails or the encoder is abandoned, callers
+/// MUST call `cache.discard_pending_taa()` and `cache.release_frame_resources()` before the next
+/// `encode_pbr_to_target` call.
+pub fn render.encode_pbr_to_target(
+	mut cache: render.GpuCache,
+	scene: render.PbrScene,
+	target: gpu_api.TargetRef,
+	target_format: gpu_api.TextureFormat,
+	width: u32,
+	height: u32,
+	move enc: gpu_api.Encoder,
+) -> gpu_api.Encoder needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let (enc_hdr, hdr_frame) = pbr_encode_hdr_core(mut cache, move enc, scene, width, height, false)?
+	render.encode_hdr_post(mut cache, move enc_hdr, move hdr_frame, target, target_format, width, height, .None, scene.lut_3d)?
+}

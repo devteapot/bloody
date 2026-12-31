@@ -1,0 +1,463 @@
+namespace render
+
+priv fn foundation_f32_at(bytes: [u8], off: u64) -> f32 {
+	std.f32.from_bits(std.bytes.load_u32_le(bytes, off))
+}
+
+test "A1 shadow-mask cleanup: void masked fragment shader and single depth-only pass per cascade and prepass" {
+	// Masked shadow fragment shader returns void (no dummy color target output).
+	assert(std.text.contains(render.SHADER_SHADOW_WGSL, "fn fs_shadow_masked(in: ShadowMaskOut) {"))
+	assert(!std.text.contains(render.SHADER_SHADOW_WGSL, "-> @location(0) vec4<f32>"))
+
+	let wbox = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wbox)
+	provide { gpu_api.Gpu.Wasm(wbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.0f32
+		sc.ao_radius = 0.0f32
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32), alpha_mode: .Opaque },
+		})
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_UNIT_QUAD,
+			model: spatial.Mat4.translation(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), alpha_mode: .Mask(0.5f32), double_sided: true },
+		})
+
+		gpu_api.wasm_state_begin_frame(wbox)
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+
+		// Expect exactly 3 depth-only render passes (near shadow, far shadow, camera prepass) and 2 color passes (HDR + post).
+		let (depth_only_passes, color_passes) = std.hot.with_box<gpu_api.WasmGpuState, (u32, u32)>(wbox) { st =>
+			let bytes = st.cmd_buf.view_of()
+			let off = 0u64
+			let dp = 0u32
+			let cp = 0u32
+			while off + 8u64 <= bytes.len() {
+				let op = std.bytes.load_u32_le(bytes, off)
+				let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+				if op == gpu_api.WASM_OP_BEGIN_RENDER_PASS_FULL && plen >= 4u64 {
+					let color_count = std.bytes.load_u32_le(bytes, off + 8u64)
+					if color_count == 0u32 { dp += 1u32 } else { cp += 1u32 }
+				}
+				off += 8u64 + plen
+			}
+			(dp, cp)
+		}
+		assert(depth_only_passes == 3u32)
+		assert(color_passes == 2u32)
+	}
+}
+
+test "B7b persistent PBR @group(0)/@group(1) bind-group caching: zero creates on identical frames and invalidation on texture replace" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		let slot_a = render.RESERVED_SLOT_MIN + 30u32
+		let tex_a = assets.TextureData { width: 2u32, height: 2u32, rgba: [200u8, 40u8, 40u8, 255u8, 200u8, 40u8, 40u8, 255u8, 200u8, 40u8, 40u8, 255u8, 200u8, 40u8, 40u8, 255u8] }
+		let tex_b = assets.TextureData { width: 2u32, height: 2u32, rgba: [40u8, 200u8, 40u8, 255u8, 40u8, 200u8, 40u8, 255u8, 40u8, 200u8, 40u8, 255u8, 40u8, 200u8, 40u8, 255u8] }
+		cache.upload_reserved_texture(slot_a, tex_a, render.ReservedTextureOptions { sampler: .NearestClamp })?
+
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.0f32
+		sc.ao_radius = 0.0f32
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), tex_id: slot_a },
+		})
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_SPHERE,
+			model: spatial.Mat4.translation(spatial.Vec3.new(2.0f32, 0.0f32, 0.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32), tex_id: render.TEX_CHECKER },
+		})
+
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		let s_rebuilds_1 = cache.scene_bind_group_rebuilds()
+		let m_creates_1 = cache.material_bind_group_creates()
+		let m_cached_1 = cache.cached_material_bind_group_count()
+		assert(s_rebuilds_1 == 1u64 && m_creates_1 == 2u64 && m_cached_1 == 2u64)
+
+		// Second identical frame creates zero new @group(0) or @group(1) bind groups.
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.scene_bind_group_rebuilds() == s_rebuilds_1)
+		assert(cache.material_bind_group_creates() == m_creates_1)
+		assert(cache.cached_material_bind_group_count() == m_cached_1)
+
+		// Replacing slot_a invalidates ONLY the affected @group(1) bind group; next frame recreates 1 group.
+		cache.upload_reserved_texture(slot_a, tex_b, render.ReservedTextureOptions { sampler: .NearestClamp })?
+		assert(cache.cached_material_bind_group_count() == 1u64)
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.scene_bind_group_rebuilds() == s_rebuilds_1)
+		assert(cache.material_bind_group_creates() == m_creates_1 + 1u64)
+		assert(cache.cached_material_bind_group_count() == 2u64)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "A3 borrowed GPU texture slots, C6 descriptive errors, and F1b lazy AO and Bloom" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		// F1b: AO and Bloom stay uninitialized until ao_radius > 0 or bloom_strength > 0.
+		assert(cache.ao_cache.shaders.is_empty_linear() && cache.bloom_cache.shaders.is_empty_linear())
+		let sc_min = render.PbrScene.new()
+		sc_min.ao_radius = 0.0f32
+		sc_min.bloom_strength = 0.0f32
+		sc_min.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) },
+		})
+		render.render_pbr_to_target(mut cache, sc_min, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.ao_cache.shaders.is_empty_linear() && cache.bloom_cache.shaders.is_empty_linear())
+
+		sc_min.ao_radius = 0.5f32
+		render.render_pbr_to_target(mut cache, sc_min, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.ao_cache.shaders.len_linear() == 1u64 && cache.bloom_cache.shaders.is_empty_linear())
+
+		sc_min.bloom_strength = 0.4f32
+		render.render_pbr_to_target(mut cache, sc_min, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.bloom_cache.shaders.len_linear() == 1u64)
+
+		// A3 + C6: out-of-range slot_id returns descriptive DeviceError naming slot_id and 512..=999.
+		let ext_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		let bad_err = try {
+			cache.register_gpu_texture(42u32, ext_tex.target(), .LinearClamp)?
+			false
+		} catch {
+			gpu_api.Error.DeviceError(msg) => std.text.contains(msg, "42") && std.text.contains(msg, "512..=999"),
+			e => { gpu_api.Gpu.destroy_texture(move ext_tex); fail e }
+		}
+		assert(bad_err)
+
+		// Mutual exclusion: registering a borrowed GPU texture on slot 550 evicts any prior CPU slot.
+		let slot_g = render.RESERVED_SLOT_MIN + 38u32
+		let cpu_tex = assets.TextureData { width: 1u32, height: 1u32, rgba: [255u8, 255u8, 255u8, 255u8] }
+		try {
+			cache.upload_reserved_texture(slot_g, cpu_tex, render.ReservedTextureOptions { sampler: .LinearRepeat })?
+			cache.register_gpu_texture(slot_g, ext_tex.target(), .LinearClamp)?
+		} catch {
+			e => { gpu_api.Gpu.destroy_texture(move ext_tex); fail e }
+		}
+		assert(cache.has_reserved_texture(slot_g) && cache.reserved_texture_sampler(slot_g) == .Some(.LinearClamp))
+
+		// Render with the borrowed GPU texture succeeds, even with ForceEnabled mip policy (no CPU mipgen).
+		let sc_ext = render.PbrScene.new()
+		sc_ext.ao_radius = 0.0f32
+		sc_ext.bloom_strength = 0.0f32
+		sc_ext.set_texture_mip_policy(slot_g, .ForceEnabled)
+		sc_ext.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), tex_id: slot_g, normal_tex_id: slot_g },
+		})
+		try {
+			render.render_pbr_to_target(mut cache, sc_ext, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		} catch {
+			e => { gpu_api.Gpu.destroy_texture(move ext_tex); fail e }
+		}
+
+		// Destroy caller-owned borrowed texture -> subsequent render fails safely with InvalidHandle!
+		gpu_api.Gpu.destroy_texture(move ext_tex)
+		let dead_rejected = try {
+			render.render_pbr_to_target(mut cache, sc_ext, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+			false
+		} catch {
+			gpu_api.Error.InvalidHandle => true,
+			e => fail e,
+		}
+		assert(dead_rejected)
+		cache.unregister_gpu_texture(slot_g)?
+		assert(!cache.has_reserved_texture(slot_g))
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "B4 vertex color 36B static / 68B skinned packing, shifted skin locations, and stock vs custom WGSL" {
+	let col_red = assets.pack_rgba8(255u8, 64u8, 16u8, 128u8)
+	let mesh = assets.MeshData {
+		vertices: [
+			assets.Vertex3D { px: 0.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.0f32, v: 0.0f32, color: col_red },
+			assets.Vertex3D { px: 1.0f32, py: 0.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 1.0f32, v: 0.0f32 },
+			assets.Vertex3D { px: 0.0f32, py: 1.0f32, pz: 0.0f32, nx: 0.0f32, ny: 1.0f32, nz: 0.0f32, u: 0.0f32, v: 1.0f32 },
+		],
+		indices: [0u32, 1u32, 2u32],
+	}
+	let (vb, ib) = render.pack_static_mesh_bytes(mesh)
+	assert(vb.len() == 3u64 * 36u64 && ib.len() == 12u64)
+	assert(std.bytes.load_u32_le(vb.view_of(), 32u64) == col_red)
+	assert(std.bytes.load_u32_le(vb.view_of(), 36u64 + 32u64) == 0xFFFF_FFFFu32)
+
+	let smesh = render.skinned_mesh_from_gltf_primitive(assets.GltfPrimitive { mesh: mesh })
+	assert(smesh.vertices[0].color == col_red && smesh.vertices[1].color == 0xFFFF_FFFFu32)
+	let (svb, _) = render.pack_skinned_mesh(smesh)
+	assert(svb.len() == 3u64 * 68u64)
+	assert(std.bytes.load_u32_le(svb.view_of(), 32u64) == col_red)
+
+	// Skinned vertex layout shifts joints/weights to @location(4)/@location(5); color is @location(3) Unorm8x4.
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "@location(3) color: vec4<f32>,"))
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "@location(4) joints: vec4<u32>,"))
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "@location(5) weights: vec4<f32>,"))
+	assert(std.text.contains(render.SHADER_SHADOW_WGSL, "@location(4) joints: vec4<u32>,"))
+	assert(std.text.contains(render.SHADER_VELOCITY_WGSL, "@location(4) joints: vec4<u32>,"))
+
+	// Stock PBR default material multiplies albedo & alpha by in.color; custom material receives raw base & in.color.
+	let custom_src = compose_custom_material_wgsl("fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { var o = base; o.emissive = in.color.rgb; return o; }")?
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "out.albedo = base.albedo * in.color.rgb;"))
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "out.alpha = base.alpha * in.color.a;"))
+	assert(!std.text.contains(custom_src, "out.albedo = base.albedo * in.color.rgb;"))
+	assert(std.text.contains(custom_src, "o.emissive = in.color.rgb;"))
+}
+
+test "B5d ShadowCasting.Only renders shadows and skips depth prepass and color pass" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.0f32
+		sc.ao_radius = 0.0f32
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) },
+			shadow_casting: .Only,
+		})
+
+		let vp = sc.camera.view_proj(1.0f32)
+		let csm = compute_scene_csm_cpu(sc)
+		let batches = pbr_batches(sc, vp, csm, [])?
+		assert(batches.len() == 1u64 && batches[0].key.shadow_only && batches[0].key.cast_shadows)
+
+		// Near shadow (1) + far shadow (1) + post (1) = 3 draws (0 prepass draws, 0 main PBR draws).
+		let before = gpu_api.sim_stats(gbox).0
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		let draws = gpu_api.sim_stats(gbox).0 - before
+		assert(draws == 3u64)
+		assert(cache.cached_material_bind_group_count() == 0u64)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "E2b AlphaMode.Additive and CustomMaterialBlend.Additive skip shadows/prepass and attenuate fog to black" {
+	// WGSL contract: additive draws attenuate HDR toward black (0, 0, 0), never toward fog_color.
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "let is_additive = (flags & 512u) != 0u;"))
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "if (is_additive) {"))
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "return hdr * (1.0 - fog_t);"))
+
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		// Additive pipelines are compiled lazily on first stock AlphaMode.Additive draw.
+		assert(cache.pbr_bg_cache.additive_pipes.is_empty_linear())
+		let sc = render.PbrScene.new()
+		sc.bloom_strength = 0.0f32
+		sc.ao_radius = 0.0f32
+		sc.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgba(1.0f32, 0.5f32, 0.1f32, 0.8f32), alpha_mode: .Additive },
+			shadow_casting: .On,
+		})
+		let before = gpu_api.sim_stats(gbox).0
+		render.render_pbr_to_target(mut cache, sc, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		// Skips near shadow, far shadow, and depth prepass: 1 PBR draw + 1 post draw = 2 draws.
+		assert(gpu_api.sim_stats(gbox).0 - before == 2u64)
+		assert(cache.pbr_bg_cache.additive_pipes.len_linear() == 6u64)
+
+		// CustomMaterialBlend.Additive accepts .Additive and rejects .Opaque/.Blend.
+		let add_sh = cache.create_material_shader(
+			"fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut { return base; }",
+			.Additive,
+			.None,
+		)?
+		let add_mat = cache.create_material_unbound(add_sh)?
+		let sc_cm = render.PbrScene.new()
+		sc_cm.bloom_strength = 0.0f32
+		sc_cm.ao_radius = 0.0f32
+		sc_cm.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.identity(),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), alpha_mode: .Additive, custom: add_mat },
+		})
+		let before_cm = gpu_api.sim_stats(gbox).0
+		render.render_pbr_to_target(mut cache, sc_cm, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(gpu_api.sim_stats(gbox).0 - before_cm == 2u64)
+
+		sc_cm.draws[0].material.alpha_mode = .Blend
+		let mismatch_rejected = try {
+			render.render_pbr_to_target(mut cache, sc_cm, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			e => fail e,
+		}
+		assert(mismatch_rejected)
+		assert(cache.destroy_material(add_mat) && cache.destroy_material_shader(add_sh))
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "E2c E2e B7d post-processing polish: bloom_tint, bloom_anamorphic, Hill ACES fit, and universal saturation" {
+	// Hill ACES RRT+ODT matrix fit and universal post-tonemap saturation in SHADER_POST_WGSL.
+	assert(std.text.contains(render.SHADER_POST_WGSL, "vec3<f32>(0.59719, 0.07600, 0.02840)"))
+	assert(std.text.contains(render.SHADER_POST_WGSL, "vec3<f32>( 1.60475, -0.10208, -0.00327)"))
+	assert(std.text.contains(render.SHADER_POST_WGSL, "fn apply_saturation(rgb: vec3<f32>, sat: f32) -> vec3<f32>"))
+	assert(std.text.contains(render.SHADER_POST_WGSL, "let mapped = apply_saturation(apply_tonemap(hdr, tm_mode), post.grade.y);"))
+	assert(std.text.contains(render.SHADER_POST_WGSL, "bloom * post.bloom_tint.rgb * post.params.y"))
+
+	// PostUniforms packs saturation at offset 36 and sanitized bloom_tint at offsets 48..60.
+	let sc = render.PbrScene.new()
+	sc.saturation = 1.35f32
+	sc.bloom_tint = render.Color.rgb(1.2f32, -0.5f32, 0.75f32)
+	let pu = render.pbr_pack_post_uniforms(sc, 100u32, 50u32, false)
+	assert(pu.len() == 64u64)
+	assert(std.f32.abs(foundation_f32_at(pu.view_of(), 36u64) - 1.35f32) < 1.0e-6f32)
+	assert(std.f32.abs(foundation_f32_at(pu.view_of(), 48u64) - 1.2f32) < 1.0e-6f32)
+	assert(foundation_f32_at(pu.view_of(), 52u64) == 0.0f32)
+	assert(std.f32.abs(foundation_f32_at(pu.view_of(), 56u64) - 0.75f32) < 1.0e-6f32)
+
+	// Anamorphic bloom stretches horizontal tap scale while leaving vertical scale unchanged.
+	let b_iso = render.pbr_pack_bloom_uniforms(1.0f32, true, 1.0f32, 0.5f32, 8.0f32, 0.0f32)
+	let b_ana = render.pbr_pack_bloom_uniforms(1.0f32, true, 1.0f32, 0.5f32, 8.0f32, 1.0f32)
+	assert(std.f32.abs(foundation_f32_at(b_ana.view_of(), 0u64) - foundation_f32_at(b_iso.view_of(), 0u64) * 3.0f32) < 1.0e-6f32)
+	assert(foundation_f32_at(b_ana.view_of(), 4u64) == foundation_f32_at(b_iso.view_of(), 4u64))
+}
+
+test "R2 regressions: mid-loop mat_bg invalidation, failed upload keeps borrowed slot, unregister range error" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let rt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move rt)
+
+		// 1. Mid-loop pbr_bg_cache_invalidate_tex_id swap-remove must not leave earlier batch mat_bg_slot stale.
+		let tex_a1 = assets.TextureData { width: 1u32, height: 1u32, rgba: [255u8, 0u8, 0u8, 255u8] }
+		let tex_a2 = assets.TextureData { width: 1u32, height: 1u32, rgba: [0u8, 255u8, 0u8, 255u8] }
+		let tex_b = assets.TextureData { width: 1u32, height: 1u32, rgba: [0u8, 0u8, 255u8, 255u8] }
+		let sc1 = render.PbrScene.new()
+		sc1.bloom_strength = 0.0f32
+		sc1.ao_radius = 0.0f32
+		let id_a = sc1.register_texture(tex_a1)
+		let id_b = sc1.register_texture(tex_b.clone())
+		sc1.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(spatial.Vec3.new(-1.0f32, 0.0f32, 0.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), tex_id: id_a },
+		})
+		sc1.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), tex_id: id_b },
+		})
+		render.render_pbr_to_target(mut cache, sc1, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.cached_material_bind_group_count() == 2u64)
+
+		// Frame 2 draws unchanged id_b (formerly mat_bgs[1]) FIRST, then updated id_a (mat_bgs[0]) SECOND.
+		let sc2 = render.PbrScene.new()
+		sc2.bloom_strength = 0.0f32
+		sc2.ao_radius = 0.0f32
+		let id_a2 = sc2.register_texture(tex_a2)
+		let id_b2 = sc2.register_texture(tex_b)
+		assert(id_a2 == id_a && id_b2 == id_b)
+		sc2.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), tex_id: id_b2 },
+		})
+		sc2.add_draw(render.PbrMeshDraw {
+			mesh_id: render.MESH_CUBE,
+			model: spatial.Mat4.translation(spatial.Vec3.new(-1.0f32, 0.0f32, 0.0f32)),
+			material: render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32), tex_id: id_a2 },
+		})
+		render.render_pbr_to_target(mut cache, sc2, rt.target(), .Rgba8Unorm, 16u32, 16u32)?
+		assert(cache.cached_material_bind_group_count() == 2u64)
+
+		// 2. Failed upload_reserved_texture must preserve an existing borrowed GPU texture.
+		let slot_b = render.RESERVED_SLOT_MIN + 77u32
+		let borrowed_tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: 2u32, height: 2u32, format: .Rgba8UnormSrgb, usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		})?
+		defer gpu_api.Gpu.destroy_texture(move borrowed_tex)
+		cache.register_gpu_texture(slot_b, borrowed_tex.target(), .LinearRepeat)?
+		assert(cache.borrowed_gpu_textures.contains(slot_b))
+
+		let huge_w = 16385u32
+		let huge_rgba: Vec<u8> = Vec.with_capacity<u8>(huge_w.to_u64() * 4u64)
+		for _ in 0u64..(huge_w.to_u64() * 4u64) { huge_rgba.push(255u8) }
+		let upload_failed = try {
+			cache.upload_reserved_texture(
+				slot_b,
+				assets.TextureData { width: huge_w, height: 1u32, rgba: move huge_rgba },
+				render.ReservedTextureOptions {},
+			)?
+			false
+		} catch {
+			gpu_api.Error.BadState => true,
+			e => fail e,
+		}
+		assert(upload_failed)
+		assert(cache.borrowed_gpu_textures.contains(slot_b))
+		assert(cache.has_reserved_texture(slot_b))
+		cache.unregister_gpu_texture(slot_b)?
+		assert(!cache.has_reserved_texture(slot_b))
+
+		// 3. unregister_gpu_texture rejects invalid slot IDs outside 512..=999 with descriptive DeviceError.
+		let bad_slots: [u32; 2] = [511u32, 1000u32]
+		let bad_strs: [str; 2] = ["511", "1000"]
+		for si in 0u64..2u64 {
+			let msg = try {
+				cache.unregister_gpu_texture(bad_slots[si])?
+				""
+			} catch {
+				gpu_api.Error.DeviceError(m) => m,
+				e => fail e,
+			}
+			assert(std.text.contains(msg, bad_strs[si]) && std.text.contains(msg, "512..=999"))
+		}
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}

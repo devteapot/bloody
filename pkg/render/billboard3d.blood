@@ -7,6 +7,7 @@ pub enum render.BillboardFacing {
 	CylindricalY
 	CameraPitch
 	FixedPlane
+	Ground
 }
 
 /// Camera-facing 3D billboard quad anchored at an `f64` world-space pivot.
@@ -20,13 +21,15 @@ pub struct render.Billboard3D {
 	pub rot_rad: f32 = 0.0f32
 	pub facing: render.BillboardFacing = .CylindricalY
 	pub pitch_compensate: bool = false
+	pub pixel_snap: bool = false
+	pub depth_offset: f32 = 0.0f32
 	pub material: render.PbrMaterial = render.PbrMaterial {
 		albedo: render.Color { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 },
 		alpha_mode: .Mask(0.5f32),
 		double_sided: true,
 	}
 	pub layer_mask: u32 = 1u32
-	pub cast_shadows: bool = true
+	pub shadow_casting: render.ShadowCasting = .On
 	pub taa_id: u64 = 0u64
 }
 
@@ -42,17 +45,13 @@ priv fn billboard_horiz_right(cam_fwd: spatial.Vec3, cam_right: spatial.Vec3) ->
 	spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
 }
 
-/// Resolves `b` into a camera-relative `render.PbrMeshDraw` using `render.MESH_UNIT_QUAD`.
-///
-/// Subtracts `cam.origin` in `f64`, orients the quad according to `b.facing` and `cam.basis()`,
-/// applies clamped `1 / cos(pitch)` height stretch when `b.pitch_compensate` is enabled on an
-/// orthographic camera (`cos >= 0.5`, max 2.0x), shifts the quad center so `(pivot_x, pivot_y)`
-/// sits at `b.world_pos`, and records the grounded anchor in `sort_anchor` for blend sorting.
-pub fn render.resolve_billboard_draw(b: render.Billboard3D, cam: render.Camera3D) -> render.PbrMeshDraw {
-	let rel = b.world_pos.to_camera_relative(cam.origin)
-	let (cam_fwd, cam_right, cam_up) = cam.basis()
-
-	let (u_axis, v_axis) = match b.facing {
+priv fn billboard_facing_basis(
+	facing: render.BillboardFacing,
+	cam_fwd: spatial.Vec3,
+	cam_right: spatial.Vec3,
+	cam_up: spatial.Vec3,
+) -> (spatial.Vec3, spatial.Vec3) {
+	match facing {
 		.Spherical => (cam_right, cam_up),
 		.CylindricalY => (billboard_horiz_right(cam_fwd, cam_right), spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
 		.CameraPitch => {
@@ -67,34 +66,53 @@ pub fn render.resolve_billboard_draw(b: render.Billboard3D, cam: render.Camera3D
 			(u, v)
 		}
 		.FixedPlane => (spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		.Ground => (spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)),
 	}
+}
 
-	let eff_height = if b.pitch_compensate && cam.is_orthographic() {
-		let sin_p = std.f32.clamp(std.f32.abs(cam_fwd.y), 0.0f32, 1.0f32)
-		let cos_p = std.f32.sqrt(std.f32.max(1.0f32 - sin_p * sin_p, 0.0f32))
-		b.height / std.f32.max(cos_p, 0.5f32)
-	} else {
-		b.height
+priv fn billboard_uses_pitch_stretch(b: render.Billboard3D, cam: render.Camera3D) -> bool {
+	b.pitch_compensate && b.facing != .Ground && cam.is_orthographic()
+}
+
+priv fn billboard_pitch_stretch_k(b: render.Billboard3D, cam: render.Camera3D, cam_fwd: spatial.Vec3) -> f32 {
+	if !billboard_uses_pitch_stretch(b, cam) {
+		return 1.0f32
 	}
+	let sin_p = std.f32.clamp(std.f32.abs(cam_fwd.y), 0.0f32, 1.0f32)
+	let cos_p = std.f32.sqrt(std.f32.max(1.0f32 - sin_p * sin_p, 0.0f32))
+	1.0f32 / std.f32.max(cos_p, 0.5f32)
+}
 
-	let (r_axis, up_axis) = if b.rot_rad != 0.0f32 {
-		let c = std.f32.cos(b.rot_rad)
-		let s = std.f32.sin(b.rot_rad)
+priv fn billboard_effective_depth_offset(b: render.Billboard3D) -> f32 {
+	if std.f32.is_finite(b.depth_offset) { b.depth_offset } else { 0.0f32 }
+}
+
+priv fn billboard_build_quad_draw(
+	b: render.Billboard3D,
+	anchor: spatial.Vec3,
+	u_axis: spatial.Vec3,
+	v_axis: spatial.Vec3,
+	pitch_k: f32,
+	shadow_casting: render.ShadowCasting,
+	taa_id: u64,
+) -> render.PbrMeshDraw {
+	let rot = if std.f32.is_finite(b.rot_rad) { b.rot_rad } else { 0.0f32 }
+	// Rotate in sprite space first, then apply pitch stretch `pitch_k` along `v_axis` (`S_v(k) * R(rot)`).
+	let (c0, c1) = if rot != 0.0f32 {
+		let c = std.f32.cos(rot)
+		let s = std.f32.sin(rot)
 		(
-			u_axis.scale(c).add(v_axis.scale(s)),
-			v_axis.scale(c).sub(u_axis.scale(s)),
+			u_axis.scale(c).add(v_axis.scale(pitch_k * s)).scale(b.width),
+			v_axis.scale(pitch_k * c).sub(u_axis.scale(s)).scale(b.height),
 		)
 	} else {
-		(u_axis, v_axis)
+		(u_axis.scale(b.width), v_axis.scale(pitch_k * b.height))
 	}
-	let n_axis = r_axis.cross(up_axis)
+	let n_axis = u_axis.cross(v_axis)
+	let center = anchor
+		.add(c0.scale(0.5f32 - b.pivot_x))
+		.add(c1.scale(0.5f32 - b.pivot_y))
 
-	let ox = (0.5f32 - b.pivot_x) * b.width
-	let oy = (0.5f32 - b.pivot_y) * eff_height
-	let center = rel.add(r_axis.scale(ox)).add(up_axis.scale(oy))
-
-	let c0 = r_axis.scale(b.width)
-	let c1 = up_axis.scale(eff_height)
 	let model = spatial.Mat4 {
 		m: [
 			c0.x, c0.y, c0.z, 0.0f32,
@@ -103,17 +121,136 @@ pub fn render.resolve_billboard_draw(b: render.Billboard3D, cam: render.Camera3D
 			center.x, center.y, center.z, 1.0f32,
 		],
 	}
+	let bound_r = if pitch_k > 1.0f32 && rot != 0.0f32 { 1.0f32 } else { 0.7071068f32 }
 
 	render.PbrMeshDraw {
 		mesh_id: render.MESH_UNIT_QUAD,
 		material: b.material,
 		model: model,
 		layer_mask: b.layer_mask,
-		bounding_radius: 0.7071068f32,
-		cast_shadows: b.cast_shadows,
+		bounding_radius: bound_r,
+		shadow_casting: shadow_casting,
 		world_pos: b.world_pos,
 		has_world_pos: false,
-		sort_anchor: .Some(rel),
-		taa_id: b.taa_id,
+		sort_anchor: .Some(anchor),
+		taa_id: taa_id,
+	}
+}
+
+/// Resolves `b` into a single camera-relative `render.PbrMeshDraw` using `render.MESH_UNIT_QUAD`,
+/// snapping the visible anchor to the orthographic pixel grid when `b.pixel_snap` is enabled and
+/// `low_res_w > 0 && low_res_h > 0`.
+///
+/// When `b.shadow_casting == .Only`, resolves the unstretched (`k = 1.0`), un-offset shadow caster
+/// quad at the true world anchor.
+pub fn render.billboard_to_mesh_draw_snapped(
+	b: render.Billboard3D,
+	cam: render.Camera3D,
+	low_res_w: u32,
+	low_res_h: u32,
+) -> render.PbrMeshDraw {
+	let rel = b.world_pos.to_camera_relative(cam.origin)
+	let (cam_fwd, cam_right, cam_up) = cam.basis()
+	let (u_axis, v_axis) = billboard_facing_basis(b.facing, cam_fwd, cam_right, cam_up)
+
+	if b.shadow_casting == .Only {
+		return billboard_build_quad_draw(b, rel, u_axis, v_axis, 1.0f32, .Only, 0u64)
+	}
+
+	let pitch_k = billboard_pitch_stretch_k(b, cam, cam_fwd)
+	let depth_off = billboard_effective_depth_offset(b)
+	let snapped_rel = if b.pixel_snap && low_res_w > 0u32 && low_res_h > 0u32 && cam.is_orthographic() {
+		render.snap_billboard_anchor_pixel_grid(rel, cam, low_res_w, low_res_h)
+	} else {
+		rel
+	}
+	let vis_anchor = if depth_off != 0.0f32 {
+		snapped_rel.sub(cam_fwd.scale(depth_off))
+	} else {
+		snapped_rel
+	}
+	billboard_build_quad_draw(b, vis_anchor, u_axis, v_axis, pitch_k, b.shadow_casting, b.taa_id)
+}
+
+/// Resolves `b` into a camera-relative `render.PbrMeshDraw` using `render.MESH_UNIT_QUAD`.
+///
+/// Subtracts `cam.origin` in `f64`, orients the quad according to `b.facing` and `cam.basis()`,
+/// rotates in sprite coordinates before applying clamped `1 / cos(pitch)` vertical stretch when
+/// `b.pitch_compensate` is enabled on an orthographic camera (`cos >= 0.5`, max 2.0x, disabled for
+/// `.Ground`), offsets the visible anchor by `-cam_fwd * b.depth_offset`, pins `(pivot_x, pivot_y)`
+/// at the anchor, and records the anchor in `sort_anchor` for blend sorting.
+pub fn render.resolve_billboard_draw(b: render.Billboard3D, cam: render.Camera3D) -> render.PbrMeshDraw {
+	render.billboard_to_mesh_draw_snapped(b, cam, 0u32, 0u32)
+}
+
+/// Emits one or two `render.PbrMeshDraw`s for `b` into `out`, optionally snapping the visible
+/// anchor to the orthographic pixel grid when `b.pixel_snap` is enabled and
+/// `low_res_w > 0 && low_res_h > 0`.
+///
+/// - When `b.shadow_casting == .Only`, emits only the unstretched (`k = 1.0`), un-offset shadow
+///   caster quad at the true world anchor.
+/// - When `b.shadow_casting == .On` and either upright pitch compensation is active or
+///   `b.depth_offset != 0.0`, emits the visible quad with `shadow_casting: .Off` followed by an
+///   unstretched, un-offset shadow proxy quad at the true world anchor with `shadow_casting: .Only`.
+/// - Otherwise emits a single draw with `b.shadow_casting`.
+pub fn render.billboard_emit_draws_snapped(
+	b: render.Billboard3D,
+	cam: render.Camera3D,
+	low_res_w: u32,
+	low_res_h: u32,
+	mut out: Vec<render.PbrMeshDraw>,
+) {
+	let rel = b.world_pos.to_camera_relative(cam.origin)
+	let (cam_fwd, cam_right, cam_up) = cam.basis()
+	let (u_axis, v_axis) = billboard_facing_basis(b.facing, cam_fwd, cam_right, cam_up)
+
+	if b.shadow_casting == .Only {
+		out.push(billboard_build_quad_draw(b, rel, u_axis, v_axis, 1.0f32, .Only, 0u64))
+		return ()
+	}
+
+	let use_pitch = billboard_uses_pitch_stretch(b, cam)
+	let pitch_k = if use_pitch { billboard_pitch_stretch_k(b, cam, cam_fwd) } else { 1.0f32 }
+	let depth_off = billboard_effective_depth_offset(b)
+	let snapped_rel = if b.pixel_snap && low_res_w > 0u32 && low_res_h > 0u32 && cam.is_orthographic() {
+		render.snap_billboard_anchor_pixel_grid(rel, cam, low_res_w, low_res_h)
+	} else {
+		rel
+	}
+	let vis_anchor = if depth_off != 0.0f32 {
+		snapped_rel.sub(cam_fwd.scale(depth_off))
+	} else {
+		snapped_rel
+	}
+
+	let needs_shadow_proxy = b.shadow_casting == .On && (use_pitch || depth_off != 0.0f32)
+	if needs_shadow_proxy {
+		out.push(billboard_build_quad_draw(b, vis_anchor, u_axis, v_axis, pitch_k, .Off, b.taa_id))
+		out.push(billboard_build_quad_draw(b, rel, u_axis, v_axis, 1.0f32, .Only, 0u64))
+	} else {
+		out.push(billboard_build_quad_draw(b, vis_anchor, u_axis, v_axis, pitch_k, b.shadow_casting, b.taa_id))
+	}
+}
+
+/// Emits one or two `render.PbrMeshDraw`s for `b` into `out` without low-res pixel snapping.
+pub fn render.billboard_emit_draws(
+	b: render.Billboard3D,
+	cam: render.Camera3D,
+	mut out: Vec<render.PbrMeshDraw>,
+) {
+	render.billboard_emit_draws_snapped(b, cam, 0u32, 0u32, mut out)
+}
+
+/// Appends resolved draws for every billboard in `billboards` into `out` via
+/// `render.billboard_emit_draws_snapped`.
+pub fn render.expand_billboards_into_draws(
+	billboards: [render.Billboard3D],
+	cam: render.Camera3D,
+	low_res_w: u32,
+	low_res_h: u32,
+	mut out: Vec<render.PbrMeshDraw>,
+) {
+	for i in 0..billboards.len() {
+		render.billboard_emit_draws_snapped(billboards[i], cam, low_res_w, low_res_h, mut out)
 	}
 }

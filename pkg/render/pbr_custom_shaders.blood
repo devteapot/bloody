@@ -1,0 +1,1466 @@
+namespace render
+
+/// Reusable cel/banded PBR lighting response snippet for `CustomMaterialShaderDesc.light_response_wgsl`.
+/// Quantizes direct directional and local lighting into crisp bands while preserving shadow
+/// visibility, indirect IBL, and emissive output before fog.
+pub const render.CEL_LIGHT_RESPONSE_WGSL: str = r#"
+fn light_response(in: ShadeIn, lit: ShadeOut) -> vec3<f32> {
+	let ndl = max(dot(in.normal, in.sun_dir), 0.0) * lit.shadow;
+	let band = select(select(0.15, 0.55, ndl > 0.2), 1.0, ndl > 0.6);
+	let sun_rad = frame.sun_color_count.rgb * frame.sun_dir_intensity.w;
+	let cel_diff = (in.albedo / PI) * sun_rad * band;
+	let spec_luma = max(lit.sun_specular.r, max(lit.sun_specular.g, lit.sun_specular.b));
+	let cel_spec = select(vec3<f32>(0.0), (lit.sun_specular / max(spec_luma, 1e-4)) * 0.6, spec_luma > 0.15 && lit.shadow > 0.5);
+	let local_luma = max(lit.local_diffuse.r, max(lit.local_diffuse.g, lit.local_diffuse.b));
+	let local_band = select(select(0.0, 0.5, local_luma > 0.08), 1.0, local_luma > 0.35);
+	let cel_local = select(vec3<f32>(0.0), lit.local_diffuse * (local_band / max(local_luma, 1e-4)), local_luma > 0.08);
+	return cel_diff + cel_spec + cel_local + lit.indirect_diffuse + lit.indirect_specular * 0.35 + lit.emissive;
+}
+"#
+
+/// Descriptor for compiling a static custom PBR material shader with optional vertex, procedural
+/// coverage, material, lighting response, and scene-read hooks.
+pub struct render.CustomMaterialShaderDesc {
+	/// Shared structs, helpers, and `@group(2)` resource declarations visible to all hooks.
+	pub bindings_wgsl: str = ""
+	/// Optional fragment surface hook: `fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut`.
+	/// When empty, defaults to stock vertex-color multiplication.
+	pub wgsl: str = ""
+	/// Optional vertex deformation hook: `fn vertex(in: VertexIn) -> VertexOut`.
+	/// Spliced consistently into color, depth prepass, directional + local shadows, and TAA velocity.
+	pub vertex_wgsl: str = ""
+	/// Optional procedural alpha-test hook: `fn coverage(in: CoverageIn, base_alpha: f32) -> f32`.
+	/// Valid only with `blend: .Mask`. Spliced into color, depth prepass, shadows, and TAA velocity.
+	pub coverage_wgsl: str = ""
+	/// Optional lighting response hook: `fn light_response(in: ShadeIn, lit: ShadeOut) -> vec3<f32>`.
+	/// Runs before fog with direct diffuse/specular, shadow visibility, indirect IBL, and emissive.
+	pub light_response_wgsl: str = ""
+	pub blend: render.CustomMaterialBlend = .Opaque
+	/// Enables `opaque_hdr_tex`, `scene_depth_tex`, `sample_scene_color(uv)`, and
+	/// `sample_scene_depth(uv)` in `.Blend` and `.Additive` shaders (rejected on `.Opaque`/`.Mask`).
+	pub reads_scene: bool = false
+	pub custom_layout: Option<gpu_api.BindGroupLayoutRef> = .None
+	/// Optional descriptor matching `custom_layout`, validated directly for fragment-visible
+	/// sampled texture budget (`<= 2` when `reads_scene`, `<= 4` otherwise).
+	pub custom_layout_desc: Option<gpu_api.BindGroupLayoutDesc> = .None
+}
+
+priv const PBR_SCENE_READ_WGSL_BLOCK: str = r#"
+@group(0) @binding(26) var opaque_hdr_tex: texture_2d<f32>;
+@group(0) @binding(27) var scene_depth_tex: texture_depth_2d;
+@group(0) @binding(28) var scene_read_samp: sampler;
+
+fn sample_scene_color(uv: vec2<f32>) -> vec4<f32> {
+	return textureSampleLevel(opaque_hdr_tex, scene_read_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+}
+
+fn sample_scene_depth(uv: vec2<f32>) -> f32 {
+	let dims = vec2<i32>(textureDimensions(scene_depth_tex));
+	let max_px = max(dims - vec2<i32>(1, 1), vec2<i32>(0, 0));
+	let px = clamp(vec2<i32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * vec2<f32>(dims)), vec2<i32>(0, 0), max_px);
+	return textureLoad(scene_depth_tex, px, 0);
+}
+"#
+
+priv const PBR_CLIP_PLANE_WGSL_SNIPPET: str = "if (dot(vec4<f32>(in.world_pos, 1.0), frame.clip_plane) < 0.0) { discard; }"
+
+priv fn splice_marker_replace(source: str, marker: str, replacement: str) -> str fails { gpu_api.Error } {
+	let base = std.bytes.of_str(source)
+	let m = std.bytes.of_str(marker)
+	let .Some(pos) = bytes_find_subslice(base.view_of(), m.view_of()) else {
+		fail gpu_api.Error.DeviceError("missing WGSL splice marker: ${marker}")
+	}
+	let rep = std.bytes.of_str(replacement)
+	let out = std.bytes.Bytes.with_capacity(base.len() + rep.len() + 2u64)
+	for i in 0..pos {
+		out.push_byte(base[i])
+	}
+	out.push_str(replacement)
+	let after = pos + m.len()
+	for i in after..base.len() {
+		out.push_byte(base[i])
+	}
+	try {
+		out.to_str()?
+	} catch {
+		std.Malformed { .. } => fail gpu_api.Error.BadState
+	}
+}
+
+priv fn splice_marker_replace_all(source: str, marker: str, replacement: str) -> str fails { gpu_api.Error } {
+	let base = std.bytes.of_str(source)
+	let m = std.bytes.of_str(marker)
+	if m.is_empty() {
+		fail gpu_api.Error.DeviceError("empty WGSL splice marker")
+	}
+	let out = std.bytes.Bytes.with_capacity(base.len() + std.bytes.of_str(replacement).len() * 2u64 + 2u64)
+	let cursor: u64 = 0u64
+	let count: u64 = 0u64
+	while cursor <= base.len() {
+		let rem = base.view_of()[cursor..base.len()]
+		match bytes_find_subslice(rem, m.view_of()) {
+			.Some(rel_pos) => {
+				let abs_pos = cursor + rel_pos
+				for i in cursor..abs_pos {
+					out.push_byte(base[i])
+				}
+				out.push_str(replacement)
+				cursor = abs_pos + m.len()
+				count += 1u64
+			}
+			.None => {
+				for i in cursor..base.len() {
+					out.push_byte(base[i])
+				}
+				break
+			}
+		}
+	}
+	if count == 0u64 {
+		fail gpu_api.Error.DeviceError("missing WGSL splice marker: ${marker}")
+	}
+	try {
+		out.to_str()?
+	} catch {
+		std.Malformed { .. } => fail gpu_api.Error.BadState
+	}
+}
+
+priv struct WgslMarkerRange {
+	pub begin: str
+	pub end: str
+}
+
+priv struct CustomPbrWgslParts {
+	pub bindings: str
+	pub material: str
+	pub vertex: str
+	pub coverage: str
+	pub light_response: str
+}
+
+priv fn splice_marker_range(source: str, range: WgslMarkerRange, replacement: str) -> str fails { gpu_api.Error } {
+	let base = std.bytes.of_str(source)
+	let bm = std.bytes.of_str(range.begin)
+	let em = std.bytes.of_str(range.end)
+	let .Some(begin_pos) = bytes_find_subslice(base.view_of(), bm.view_of()) else {
+		fail gpu_api.Error.DeviceError("missing WGSL begin marker: ${range.begin}")
+	}
+	let .Some(end_start) = bytes_find_subslice(base.view_of(), em.view_of()) else {
+		fail gpu_api.Error.DeviceError("missing WGSL end marker: ${range.end}")
+	}
+	let end_pos = end_start + em.len()
+	if end_pos < begin_pos || end_pos > base.len() {
+		fail gpu_api.Error.DeviceError("corrupt WGSL marker range")
+	}
+	let rep = std.bytes.of_str(replacement)
+	let out = std.bytes.Bytes.with_capacity(base.len() + rep.len() + 2u64)
+	for i in 0..begin_pos {
+		out.push_byte(base[i])
+	}
+	out.push_str(replacement)
+	out.push_byte(10u8)
+	for i in end_pos..base.len() {
+		out.push_byte(base[i])
+	}
+	try {
+		out.to_str()?
+	} catch {
+		std.Malformed { .. } => fail gpu_api.Error.BadState
+	}
+}
+
+priv fn wgsl_ident_str(b: [u8], start: u64, end: u64) -> str {
+	let out = std.bytes.Bytes.with_capacity(end - start)
+	for k in start..end {
+		out.push_byte(b[k])
+	}
+	try {
+		out.to_str()?
+	} catch {
+		std.Malformed { .. } => ""
+	}
+}
+
+priv fn wgsl_sampled_texture_slots(name: str) -> u32 {
+	if name == "texture_external" {
+		4u32
+	} else if name == "texture_1d"
+		|| name == "texture_2d"
+		|| name == "texture_2d_array"
+		|| name == "texture_3d"
+		|| name == "texture_cube"
+		|| name == "texture_cube_array"
+		|| name == "texture_multisampled_2d"
+		|| name == "texture_depth_2d"
+		|| name == "texture_depth_2d_array"
+		|| name == "texture_depth_cube"
+		|| name == "texture_depth_cube_array"
+		|| name == "texture_depth_multisampled_2d"
+	{
+		1u32
+	} else {
+		0u32
+	}
+}
+
+priv fn wgsl_resolve_type_alias(aliases: Map<str, str>, start_name: str) -> str {
+	let cur = start_name.clone()
+	let max_steps = aliases.len()
+	for _ in 0u64..max_steps {
+		match aliases.lookup(cur) {
+			.Some(next) => {
+				if next == cur || next == start_name { break }
+				cur = next.clone()
+			}
+			.None => break,
+		}
+	}
+	cur
+}
+
+/// Counts fragment-visible sampled texture bindings in a `gpu_api.BindGroupLayoutDesc`.
+priv fn count_bgl_fragment_sampled_textures(desc: gpu_api.BindGroupLayoutDesc) -> u32 {
+	let count: u32 = 0u32
+	for i in 0..desc.entries.len() {
+		let e = desc.entries[i]
+		if e.visibility.has_fragment() {
+			if e.kind is .Texture { .. } {
+				count += 1u32
+			}
+		}
+	}
+	count
+}
+
+/// Counts module-scope `@group(2)` sampled texture slots (matching only exact WGSL sampled/depth
+/// texture types for 1 slot and `texture_external` for 4 slots per WebGPU binding slot limits,
+/// resolving module-scope `alias Name = Target;` chains outside comments), used to enforce WebGPU's
+/// 16-sampled-texture per-stage limit.
+priv fn count_wgsl_sampled_textures(wgsl: str) -> u32 {
+	let b = std.bytes.of_str(wgsl)
+	let n = b.len()
+	let aliases = Map.new<str, str>()
+	let i: u64 = 0u64
+	let brace_depth: u32 = 0u32
+	while i < n {
+		i = wgsl_skip_trivia(b.view_of(), i)
+		if i >= n { break }
+		if b[i] == 123u8 {
+			brace_depth += 1u32
+			i += 1u64
+		} else if b[i] == 125u8 {
+			if brace_depth > 0u32 { brace_depth -= 1u32 }
+			i += 1u64
+		} else if brace_depth > 0u32 {
+			i += 1u64
+		} else if wgsl_is_ident_byte(b.view_of(), i) {
+			let start = i
+			while i < n && wgsl_is_ident_byte(b.view_of(), i) {
+				i += 1u64
+			}
+			// Match standalone module-scope `alias` keyword (`alias Name = Target...;`).
+			if i - start == 5u64
+				&& b[start] == 97u8 && b[start + 1u64] == 108u8 && b[start + 2u64] == 105u8
+				&& b[start + 3u64] == 97u8 && b[start + 4u64] == 115u8
+			{
+				let nstart = wgsl_skip_trivia(b.view_of(), i)
+				let nend = nstart
+				while nend < n && wgsl_is_ident_byte(b.view_of(), nend) {
+					nend += 1u64
+				}
+				let eq = wgsl_skip_trivia(b.view_of(), nend)
+				if nend > nstart && eq < n && b[eq] == 61u8 {
+					let tstart = wgsl_skip_trivia(b.view_of(), eq + 1u64)
+					let tend = tstart
+					while tend < n && wgsl_is_ident_byte(b.view_of(), tend) {
+						tend += 1u64
+					}
+					if tend > tstart {
+						aliases.insert(
+							wgsl_ident_str(b.view_of(), nstart, nend),
+							wgsl_ident_str(b.view_of(), tstart, tend),
+						)
+					}
+				}
+			}
+		} else {
+			i += 1u64
+		}
+	}
+
+	let count: u32 = 0u32
+	i = 0u64
+	brace_depth = 0u32
+	let has_group2 = false
+	while i < n {
+		i = wgsl_skip_trivia(b.view_of(), i)
+		if i >= n { break }
+		if b[i] == 123u8 {
+			brace_depth += 1u32
+			has_group2 = false
+			i += 1u64
+		} else if b[i] == 125u8 {
+			if brace_depth > 0u32 { brace_depth -= 1u32 }
+			if brace_depth == 0u32 { has_group2 = false }
+			i += 1u64
+		} else if brace_depth > 0u32 {
+			i += 1u64
+		} else if b[i] == 59u8 {
+			has_group2 = false
+			i += 1u64
+		} else if b[i] == 64u8 {
+			let j = wgsl_skip_trivia(b.view_of(), i + 1u64)
+			if j + 5u64 <= n
+				&& b[j] == 103u8 && b[j + 1u64] == 114u8 && b[j + 2u64] == 111u8
+				&& b[j + 3u64] == 117u8 && b[j + 4u64] == 112u8
+				&& (j + 5u64 == n || !wgsl_is_ident_byte(b.view_of(), j + 5u64))
+			{
+				let k = wgsl_skip_trivia(b.view_of(), j + 5u64)
+				if k < n && b[k] == 40u8 {
+					let arg = wgsl_skip_trivia(b.view_of(), k + 1u64)
+					if wgsl_match_literal_two(b.view_of(), arg) is .Some(after_num) {
+						let close = wgsl_skip_trivia(b.view_of(), after_num)
+						if close < n && b[close] == 44u8 {
+							close = wgsl_skip_trivia(b.view_of(), close + 1u64)
+						}
+						if close < n && b[close] == 41u8 {
+							has_group2 = true
+							i = close + 1u64
+							continue
+						}
+					}
+				}
+			}
+			i += 1u64
+		} else if wgsl_is_ident_byte(b.view_of(), i) {
+			let start = i
+			while i < n && wgsl_is_ident_byte(b.view_of(), i) {
+				i += 1u64
+			}
+			let ident = wgsl_ident_str(b.view_of(), start, i)
+			if ident == "var" {
+				if has_group2 {
+					let j = wgsl_skip_trivia(b.view_of(), i)
+					// Skip optional `<address_space, ...>`
+					if j < n && b[j] == 60u8 {
+						let depth = 1u32
+						j += 1u64
+						while j < n && depth > 0u32 {
+							j = wgsl_skip_trivia(b.view_of(), j)
+							if j >= n { break }
+							if b[j] == 60u8 { depth += 1u32 } else if b[j] == 62u8 { depth -= 1u32 }
+							j += 1u64
+						}
+						j = wgsl_skip_trivia(b.view_of(), j)
+					}
+					// Skip variable name identifier.
+					while j < n && wgsl_is_ident_byte(b.view_of(), j) {
+						j += 1u64
+					}
+					j = wgsl_skip_trivia(b.view_of(), j)
+					if j < n && b[j] == 58u8 {
+						let tstart = wgsl_skip_trivia(b.view_of(), j + 1u64)
+						let tend = tstart
+						while tend < n && wgsl_is_ident_byte(b.view_of(), tend) {
+							tend += 1u64
+						}
+						if tend > tstart {
+							let tname = wgsl_resolve_type_alias(aliases, wgsl_ident_str(b.view_of(), tstart, tend))
+							count += wgsl_sampled_texture_slots(tname)
+						}
+					}
+				}
+				has_group2 = false
+			} else if ident == "fn" || ident == "struct" || ident == "const" || ident == "override" || ident == "alias" || ident == "let" {
+				has_group2 = false
+			}
+		} else {
+			i += 1u64
+		}
+	}
+	count
+}
+
+/// Validates all user WGSL sections in `desc` for `@group(2)` restriction, forbidden `discard`,
+/// blend-mode constraints, and sampled texture budget (2 max when `reads_scene`, 4 max otherwise).
+priv fn validate_custom_material_desc(desc: render.CustomMaterialShaderDesc) fails { gpu_api.Error } {
+	if desc.wgsl.is_empty() && desc.vertex_wgsl.is_empty() && desc.coverage_wgsl.is_empty() && desc.light_response_wgsl.is_empty() {
+		fail gpu_api.Error.BadState
+	}
+	if desc.reads_scene && (desc.blend == .Opaque || desc.blend == .Mask) {
+		fail gpu_api.Error.DeviceError("reads_scene is only valid on CustomMaterialBlend.Blend or CustomMaterialBlend.Additive shaders")
+	}
+	if !desc.coverage_wgsl.is_empty() && desc.blend != .Mask {
+		fail gpu_api.Error.DeviceError("coverage_wgsl requires CustomMaterialBlend.Mask")
+	}
+	if !desc.bindings_wgsl.is_empty() {
+		validate_custom_material_wgsl_groups(desc.bindings_wgsl)?
+		validate_custom_material_wgsl_no_discard(desc.bindings_wgsl)?
+	}
+	if !desc.wgsl.is_empty() {
+		validate_custom_material_wgsl_groups(desc.wgsl)?
+		validate_custom_material_wgsl_no_discard(desc.wgsl)?
+	}
+	if !desc.vertex_wgsl.is_empty() {
+		validate_custom_material_wgsl_groups(desc.vertex_wgsl)?
+		validate_custom_material_wgsl_no_discard(desc.vertex_wgsl)?
+	}
+	if !desc.coverage_wgsl.is_empty() {
+		validate_custom_material_wgsl_groups(desc.coverage_wgsl)?
+		validate_custom_material_wgsl_no_discard(desc.coverage_wgsl)?
+	}
+	if !desc.light_response_wgsl.is_empty() {
+		validate_custom_material_wgsl_groups(desc.light_response_wgsl)?
+		validate_custom_material_wgsl_no_discard(desc.light_response_wgsl)?
+	}
+	let max_tex: u32 = if desc.reads_scene { 2u32 } else { 4u32 }
+	match desc.custom_layout_desc {
+		.Some(bgl_desc) => {
+			let layout_tex = count_bgl_fragment_sampled_textures(bgl_desc)
+			if layout_tex > max_tex {
+				fail gpu_api.Error.DeviceError("custom material layout declares ${layout_tex} fragment-visible sampled textures, exceeding budget of ${max_tex} (WebGPU 16-texture stage limit)")
+			}
+		}
+		.None => {
+			let combined = std.bytes.Bytes.with_capacity(
+				std.bytes.of_str(desc.bindings_wgsl).len()
+					+ std.bytes.of_str(desc.wgsl).len()
+					+ std.bytes.of_str(desc.vertex_wgsl).len()
+					+ std.bytes.of_str(desc.coverage_wgsl).len()
+					+ std.bytes.of_str(desc.light_response_wgsl).len()
+					+ 8u64,
+			)
+			combined.push_str(desc.bindings_wgsl); combined.push_byte(10u8)
+			combined.push_str(desc.wgsl); combined.push_byte(10u8)
+			combined.push_str(desc.vertex_wgsl); combined.push_byte(10u8)
+			combined.push_str(desc.coverage_wgsl); combined.push_byte(10u8)
+			combined.push_str(desc.light_response_wgsl)
+			let combined_str = try {
+				combined.to_str()?
+			} catch {
+				std.Malformed { .. } => fail gpu_api.Error.BadState
+			}
+			let total_tex = count_wgsl_sampled_textures(combined_str)
+			if total_tex > max_tex {
+				fail gpu_api.Error.DeviceError("custom material declares ${total_tex} sampled textures, exceeding budget of ${max_tex} (WebGPU 16-texture stage limit)")
+			}
+		}
+	}
+}
+
+/// Composes the full PBR WGSL module for a custom material descriptor, with optional clip-plane discard.
+priv fn compose_custom_pbr_wgsl(
+	parts: CustomPbrWgslParts,
+	reads_scene: bool,
+	clipped: bool,
+) -> str fails { gpu_api.Error } {
+	let src = render.SHADER_PBR_WGSL
+	if reads_scene {
+		src = splice_marker_replace(src, "// __BLOODY_SCENE_READ_BINDINGS__", PBR_SCENE_READ_WGSL_BLOCK)?
+	}
+	if !parts.bindings.is_empty() {
+		src = splice_marker_replace(src, "// __BLOODY_CUSTOM_BINDINGS__", parts.bindings)?
+	}
+	if !parts.vertex.is_empty() {
+		src = splice_marker_range(
+			src,
+			WgslMarkerRange { begin: "// __BLOODY_CUSTOM_VERTEX_BEGIN__", end: "// __BLOODY_CUSTOM_VERTEX_END__" },
+			parts.vertex,
+		)?
+	}
+	if !parts.coverage.is_empty() {
+		src = splice_marker_range(
+			src,
+			WgslMarkerRange { begin: "// __BLOODY_CUSTOM_COVERAGE_BEGIN__", end: "// __BLOODY_CUSTOM_COVERAGE_END__" },
+			parts.coverage,
+		)?
+	}
+	if !parts.material.is_empty() {
+		src = splice_marker_range(
+			src,
+			WgslMarkerRange { begin: "// __BLOODY_CUSTOM_MATERIAL_BEGIN__", end: "// __BLOODY_CUSTOM_MATERIAL_END__" },
+			parts.material,
+		)?
+	}
+	if !parts.light_response.is_empty() {
+		src = splice_marker_range(
+			src,
+			WgslMarkerRange { begin: "// __BLOODY_CUSTOM_LIGHT_RESPONSE_BEGIN__", end: "// __BLOODY_CUSTOM_LIGHT_RESPONSE_END__" },
+			parts.light_response,
+		)?
+	}
+	if clipped {
+		src = splice_marker_replace(src, "// __BLOODY_CLIP_PLANE_CHECK__", PBR_CLIP_PLANE_WGSL_SNIPPET)?
+	}
+	src
+}
+
+/// Composes a clipped copy of the stock PBR shader (`SHADER_PBR_WGSL`) with clip-plane discard
+/// evaluated after all texture samples and derivatives.
+priv fn compose_stock_pbr_clipped_wgsl() -> str fails { gpu_api.Error } {
+	splice_marker_replace(render.SHADER_PBR_WGSL, "// __BLOODY_CLIP_PLANE_CHECK__", PBR_CLIP_PLANE_WGSL_SNIPPET)?
+}
+
+/// Stock clipped shadow and depth-prepass WGSL shader using A1 depth-only fragment stages.
+priv const SHADER_SHADOW_CLIPPED_WGSL: str = r#"
+struct ShadowUniforms {
+	light_vp: mat4x4<f32>,
+	clip_plane: vec4<f32>,
+	time_params: vec4<f32>,
+}
+struct ShadowDraw {
+	model: mat4x4<f32>,
+	albedo: vec4<f32>,
+	emissive: vec4<f32>,
+	mat_params: vec4<f32>,
+	coat_params: vec4<f32>,
+	debug_params: vec4<f32>,
+	uv_rect: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u_shadow: ShadowUniforms;
+@group(0) @binding(2) var<storage, read> draws: array<ShadowDraw>;
+@group(0) @binding(14) var<storage, read> joint_palette: array<mat4x4<f32>>;
+@group(0) @binding(3) var shadow_albedo_tex: texture_2d<f32>;
+@group(0) @binding(4) var shadow_albedo_samp: sampler;
+
+struct VsInSkinned {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+	@location(3) color: vec4<f32>,
+	@location(4) joints: vec4<u32>,
+	@location(5) weights: vec4<f32>,
+}
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+	@location(3) color: vec4<f32>,
+}
+
+struct ShadowClipOut {
+	@invariant @builtin(position) clip: vec4<f32>,
+	@location(0) world_pos: vec3<f32>,
+}
+
+struct ShadowMaskClipOut {
+	@invariant @builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+	@location(1) alpha_cutoff: vec2<f32>,
+	@location(2) world_pos: vec3<f32>,
+	@location(3) v_alpha: f32,
+}
+
+@vertex
+fn vs_shadow_pbr_clip(v: VsIn, @builtin(instance_index) inst_id: u32) -> ShadowClipOut {
+	let wp = draws[inst_id].model * vec4<f32>(v.pos, 1.0);
+	var out: ShadowClipOut;
+	out.clip = u_shadow.light_vp * wp;
+	out.world_pos = wp.xyz;
+	return out;
+}
+
+@vertex
+fn vs_shadow_skinned_clip(v: VsInSkinned, @builtin(instance_index) inst_id: u32) -> ShadowClipOut {
+	let inst = draws[inst_id];
+	let base = u32(inst.coat_params.z + 0.5);
+	let last = max(u32(inst.coat_params.w + 0.5), 1u) - 1u;
+	let j = min(v.joints, vec4<u32>(last));
+	let s = joint_palette[base + j.x] * v.weights.x
+	      + joint_palette[base + j.y] * v.weights.y
+	      + joint_palette[base + j.z] * v.weights.z
+	      + joint_palette[base + j.w] * v.weights.w;
+	let wp = (inst.model * s) * vec4<f32>(v.pos, 1.0);
+	var out: ShadowClipOut;
+	out.clip = u_shadow.light_vp * wp;
+	out.world_pos = wp.xyz;
+	return out;
+}
+
+@fragment
+fn fs_shadow_clip(in: ShadowClipOut) {
+	if (dot(vec4<f32>(in.world_pos, 1.0), u_shadow.clip_plane) < 0.0) {
+		discard;
+	}
+}
+
+@vertex
+fn vs_shadow_pbr_masked_clip(v: VsIn, @builtin(instance_index) inst_id: u32) -> ShadowMaskClipOut {
+	let inst = draws[inst_id];
+	let wp = inst.model * vec4<f32>(v.pos, 1.0);
+	var out: ShadowMaskClipOut;
+	out.clip = u_shadow.light_vp * wp;
+	out.uv = inst.uv_rect.xy + v.uv * inst.uv_rect.zw;
+	out.alpha_cutoff = vec2<f32>(inst.albedo.a, inst.mat_params.z);
+	out.world_pos = wp.xyz;
+	out.v_alpha = v.color.a;
+	return out;
+}
+
+@vertex
+fn vs_shadow_skinned_masked_clip(v: VsInSkinned, @builtin(instance_index) inst_id: u32) -> ShadowMaskClipOut {
+	let inst = draws[inst_id];
+	let base = u32(inst.coat_params.z + 0.5);
+	let last = max(u32(inst.coat_params.w + 0.5), 1u) - 1u;
+	let j = min(v.joints, vec4<u32>(last));
+	let s = joint_palette[base + j.x] * v.weights.x
+	      + joint_palette[base + j.y] * v.weights.y
+	      + joint_palette[base + j.z] * v.weights.z
+	      + joint_palette[base + j.w] * v.weights.w;
+	let wp = (inst.model * s) * vec4<f32>(v.pos, 1.0);
+	var out: ShadowMaskClipOut;
+	out.clip = u_shadow.light_vp * wp;
+	out.uv = inst.uv_rect.xy + v.uv * inst.uv_rect.zw;
+	out.alpha_cutoff = vec2<f32>(inst.albedo.a, inst.mat_params.z);
+	out.world_pos = wp.xyz;
+	out.v_alpha = v.color.a;
+	return out;
+}
+
+@fragment
+fn fs_shadow_masked_clip(in: ShadowMaskClipOut) {
+	let texel = textureSample(shadow_albedo_tex, shadow_albedo_samp, in.uv);
+	if (dot(vec4<f32>(in.world_pos, 1.0), u_shadow.clip_plane) < 0.0) {
+		discard;
+	}
+	let out_alpha = in.alpha_cutoff.x * texel.a * in.v_alpha;
+	if (in.alpha_cutoff.y > 0.0 && out_alpha < in.alpha_cutoff.y) {
+		discard;
+	}
+}
+"#
+
+/// Template WGSL for custom static shadow and depth-prepass pipelines with `vertex()` and/or `coverage()`.
+priv const SHADER_SHADOW_CUSTOM_TEMPLATE_WGSL: str = r#"
+struct ShadowUniforms {
+	light_vp: mat4x4<f32>,
+	clip_plane: vec4<f32>,
+	time_params: vec4<f32>,
+}
+struct ShadowDraw {
+	model: mat4x4<f32>,
+	albedo: vec4<f32>,
+	emissive: vec4<f32>,
+	mat_params: vec4<f32>,
+	coat_params: vec4<f32>,
+	debug_params: vec4<f32>,
+	uv_rect: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u_shadow: ShadowUniforms;
+@group(0) @binding(2) var<storage, read> draws: array<ShadowDraw>;
+@group(0) @binding(3) var shadow_albedo_tex: texture_2d<f32>;
+@group(0) @binding(4) var shadow_albedo_samp: sampler;
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+	@location(3) color: vec4<f32>,
+}
+
+struct VertexIn {
+	position: vec3<f32>,
+	normal: vec3<f32>,
+	uv: vec2<f32>,
+	color: vec4<f32>,
+	time: f32,
+	instance_index: u32,
+}
+
+struct VertexOut {
+	position: vec3<f32>,
+	normal: vec3<f32>,
+}
+
+struct CoverageIn {
+	local_pos: vec3<f32>,
+	world_pos: vec3<f32>,
+	uv: vec2<f32>,
+	color: vec4<f32>,
+	time: f32,
+	instance_index: u32,
+}
+
+// __BLOODY_CUSTOM_BINDINGS__
+
+// __BLOODY_CUSTOM_VERTEX_BEGIN__
+fn vertex(in: VertexIn) -> VertexOut {
+	return VertexOut(in.position, in.normal);
+}
+// __BLOODY_CUSTOM_VERTEX_END__
+
+// __BLOODY_CUSTOM_COVERAGE_BEGIN__
+fn coverage(in: CoverageIn, base_alpha: f32) -> f32 {
+	return base_alpha * in.color.a;
+}
+// __BLOODY_CUSTOM_COVERAGE_END__
+
+struct ShadowCustomClipOut {
+	@invariant @builtin(position) clip: vec4<f32>,
+	@location(0) world_pos: vec3<f32>,
+}
+
+struct ShadowCustomMaskOut {
+	@invariant @builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+	@location(1) alpha_cutoff: vec2<f32>,
+	@location(2) local_pos: vec3<f32>,
+	@location(3) world_pos: vec3<f32>,
+	@location(4) v_color: vec4<f32>,
+	@location(5) @interpolate(flat) instance_index: u32,
+}
+
+@vertex
+fn vs_shadow_custom(v: VsIn, @builtin(instance_index) inst_id: u32) -> @invariant @builtin(position) vec4<f32> {
+	let vout = vertex(VertexIn(v.pos, v.normal, v.uv, v.color, u_shadow.time_params.x, inst_id));
+	let wp = draws[inst_id].model * vec4<f32>(vout.position, 1.0);
+	return u_shadow.light_vp * wp;
+}
+
+@vertex
+fn vs_shadow_custom_clip(v: VsIn, @builtin(instance_index) inst_id: u32) -> ShadowCustomClipOut {
+	let vout = vertex(VertexIn(v.pos, v.normal, v.uv, v.color, u_shadow.time_params.x, inst_id));
+	let wp = draws[inst_id].model * vec4<f32>(vout.position, 1.0);
+	var out: ShadowCustomClipOut;
+	out.clip = u_shadow.light_vp * wp;
+	out.world_pos = wp.xyz;
+	return out;
+}
+
+@fragment
+fn fs_shadow_custom_clip(in: ShadowCustomClipOut) {
+	if (dot(vec4<f32>(in.world_pos, 1.0), u_shadow.clip_plane) < 0.0) {
+		discard;
+	}
+}
+
+@vertex
+fn vs_shadow_custom_masked(v: VsIn, @builtin(instance_index) inst_id: u32) -> ShadowCustomMaskOut {
+	let inst = draws[inst_id];
+	let vout = vertex(VertexIn(v.pos, v.normal, v.uv, v.color, u_shadow.time_params.x, inst_id));
+	let wp = inst.model * vec4<f32>(vout.position, 1.0);
+	var out: ShadowCustomMaskOut;
+	out.clip = u_shadow.light_vp * wp;
+	out.uv = inst.uv_rect.xy + v.uv * inst.uv_rect.zw;
+	out.alpha_cutoff = vec2<f32>(inst.albedo.a, inst.mat_params.z);
+	out.local_pos = vout.position;
+	out.world_pos = wp.xyz;
+	out.v_color = v.color;
+	out.instance_index = inst_id;
+	return out;
+}
+
+@fragment
+fn fs_shadow_custom_masked(in: ShadowCustomMaskOut) {
+	let texel = textureSample(shadow_albedo_tex, shadow_albedo_samp, in.uv);
+	let base_alpha = in.alpha_cutoff.x * texel.a;
+	let cov = coverage(CoverageIn(in.local_pos, in.world_pos, in.uv, in.v_color, u_shadow.time_params.x, in.instance_index), base_alpha);
+	if (in.alpha_cutoff.y > 0.0 && cov < in.alpha_cutoff.y) {
+		discard;
+	}
+}
+
+@fragment
+fn fs_shadow_custom_masked_clip(in: ShadowCustomMaskOut) {
+	let texel = textureSample(shadow_albedo_tex, shadow_albedo_samp, in.uv);
+	let base_alpha = in.alpha_cutoff.x * texel.a;
+	let cov = coverage(CoverageIn(in.local_pos, in.world_pos, in.uv, in.v_color, u_shadow.time_params.x, in.instance_index), base_alpha);
+	if (dot(vec4<f32>(in.world_pos, 1.0), u_shadow.clip_plane) < 0.0) {
+		discard;
+	}
+	if (in.alpha_cutoff.y > 0.0 && cov < in.alpha_cutoff.y) {
+		discard;
+	}
+}
+"#
+
+/// Template WGSL for custom static TAA velocity pipelines evaluating `vertex()` at both `time` and
+/// `prev_time`, plus optional `coverage()` and clip-plane discard.
+priv const SHADER_VELOCITY_CUSTOM_TEMPLATE_WGSL: str = r#"
+struct VelocityFrameUniforms {
+	curr_jittered_vp: mat4x4<f32>,
+	curr_unjittered_vp: mat4x4<f32>,
+	prev_unjittered_vp: mat4x4<f32>,
+	clip_plane: vec4<f32>,
+	time_params: vec4<f32>,
+}
+
+struct VelocityInstance {
+	curr_model: mat4x4<f32>,
+	prev_model: mat4x4<f32>,
+	skin_info: vec4<f32>,
+	meta_info: vec4<f32>,
+	uv_rect: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u_vel: VelocityFrameUniforms;
+@group(0) @binding(1) var<storage, read> instances: array<VelocityInstance>;
+@group(0) @binding(4) var albedo_tex: texture_2d<f32>;
+@group(0) @binding(5) var albedo_samp: sampler;
+
+struct VsIn {
+	@location(0) pos: vec3<f32>,
+	@location(1) normal: vec3<f32>,
+	@location(2) uv: vec2<f32>,
+	@location(3) color: vec4<f32>,
+}
+
+struct VertexIn {
+	position: vec3<f32>,
+	normal: vec3<f32>,
+	uv: vec2<f32>,
+	color: vec4<f32>,
+	time: f32,
+	instance_index: u32,
+}
+
+struct VertexOut {
+	position: vec3<f32>,
+	normal: vec3<f32>,
+}
+
+struct CoverageIn {
+	local_pos: vec3<f32>,
+	world_pos: vec3<f32>,
+	uv: vec2<f32>,
+	color: vec4<f32>,
+	time: f32,
+	instance_index: u32,
+}
+
+// __BLOODY_CUSTOM_BINDINGS__
+
+// __BLOODY_CUSTOM_VERTEX_BEGIN__
+fn vertex(in: VertexIn) -> VertexOut {
+	return VertexOut(in.position, in.normal);
+}
+// __BLOODY_CUSTOM_VERTEX_END__
+
+// __BLOODY_CUSTOM_COVERAGE_BEGIN__
+fn coverage(in: CoverageIn, base_alpha: f32) -> f32 {
+	return base_alpha * in.color.a;
+}
+// __BLOODY_CUSTOM_COVERAGE_END__
+
+struct VelCustomOut {
+	@invariant @builtin(position) clip: vec4<f32>,
+	@location(0) curr_clip: vec4<f32>,
+	@location(1) prev_clip: vec4<f32>,
+	@location(2) uv: vec2<f32>,
+	@location(3) @interpolate(flat) flags_alpha: vec3<f32>,
+	@location(4) local_pos: vec3<f32>,
+	@location(5) world_pos: vec3<f32>,
+	@location(6) v_color: vec4<f32>,
+	@location(7) @interpolate(flat) instance_index: u32,
+}
+
+@vertex
+fn vs_velocity_custom(v: VsIn, @builtin(instance_index) inst_id: u32) -> VelCustomOut {
+	let inst = instances[inst_id];
+	let prev_inst_id = select(inst_id, u32(max(inst.meta_info.w, 0.0) + 0.5), inst.meta_info.x > 0.5);
+	let vcurr = vertex(VertexIn(v.pos, v.normal, v.uv, v.color, u_vel.time_params.x, inst_id));
+	let vprev = vertex(VertexIn(v.pos, v.normal, v.uv, v.color, u_vel.time_params.y, prev_inst_id));
+	let curr_wp = inst.curr_model * vec4<f32>(vcurr.position, 1.0);
+	let prev_wp = inst.prev_model * vec4<f32>(vprev.position, 1.0);
+	var out: VelCustomOut;
+	out.clip = u_vel.curr_jittered_vp * curr_wp;
+	out.curr_clip = u_vel.curr_unjittered_vp * curr_wp;
+	out.prev_clip = u_vel.prev_unjittered_vp * prev_wp;
+	out.uv = inst.uv_rect.xy + v.uv * inst.uv_rect.zw;
+	out.flags_alpha = vec3<f32>(inst.meta_info.x, inst.meta_info.y, inst.meta_info.z);
+	out.local_pos = vcurr.position;
+	out.world_pos = curr_wp.xyz;
+	out.v_color = v.color;
+	out.instance_index = inst_id;
+	return out;
+}
+
+fn compute_custom_velocity_output(in: VelCustomOut) -> vec4<f32> {
+	if (in.flags_alpha.x <= 0.5) {
+		return vec4<f32>(0.0, 0.0, 1.0, 1.0);
+	}
+	if (in.curr_clip.w <= 1e-6 || in.prev_clip.w <= 1e-6) {
+		return vec4<f32>(0.0, 0.0, 1.0, 1.0);
+	}
+	let curr_ndc = in.curr_clip.xy / in.curr_clip.w;
+	let prev_ndc = in.prev_clip.xy / in.prev_clip.w;
+	let curr_uv = vec2<f32>(curr_ndc.x * 0.5 + 0.5, 0.5 - curr_ndc.y * 0.5);
+	let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+	let vel_uv = curr_uv - prev_uv;
+	return vec4<f32>(vel_uv.x, vel_uv.y, 0.0, 1.0);
+}
+
+@fragment
+fn fs_velocity_custom(in: VelCustomOut) -> @location(0) vec4<f32> {
+	return compute_custom_velocity_output(in);
+}
+
+@fragment
+fn fs_velocity_custom_clip(in: VelCustomOut) -> @location(0) vec4<f32> {
+	if (dot(vec4<f32>(in.world_pos, 1.0), u_vel.clip_plane) < 0.0) {
+		discard;
+	}
+	return compute_custom_velocity_output(in);
+}
+
+@fragment
+fn fs_velocity_custom_masked(in: VelCustomOut) -> @location(0) vec4<f32> {
+	let texel = textureSample(albedo_tex, albedo_samp, in.uv);
+	let base_alpha = in.flags_alpha.z * texel.a;
+	let cov = coverage(CoverageIn(in.local_pos, in.world_pos, in.uv, in.v_color, u_vel.time_params.x, in.instance_index), base_alpha);
+	if (in.flags_alpha.y > 0.0 && cov < in.flags_alpha.y) {
+		discard;
+	}
+	return compute_custom_velocity_output(in);
+}
+
+@fragment
+fn fs_velocity_custom_masked_clip(in: VelCustomOut) -> @location(0) vec4<f32> {
+	let texel = textureSample(albedo_tex, albedo_samp, in.uv);
+	let base_alpha = in.flags_alpha.z * texel.a;
+	let cov = coverage(CoverageIn(in.local_pos, in.world_pos, in.uv, in.v_color, u_vel.time_params.x, in.instance_index), base_alpha);
+	if (dot(vec4<f32>(in.world_pos, 1.0), u_vel.clip_plane) < 0.0) {
+		discard;
+	}
+	if (in.flags_alpha.y > 0.0 && cov < in.flags_alpha.y) {
+		discard;
+	}
+	return compute_custom_velocity_output(in);
+}
+"#
+
+priv fn compose_custom_shadow_wgsl(parts: CustomPbrWgslParts) -> str fails { gpu_api.Error } {
+	let src = SHADER_SHADOW_CUSTOM_TEMPLATE_WGSL
+	if !parts.bindings.is_empty() {
+		src = splice_marker_replace(src, "// __BLOODY_CUSTOM_BINDINGS__", parts.bindings)?
+	}
+	if !parts.vertex.is_empty() {
+		src = splice_marker_range(
+			src,
+			WgslMarkerRange { begin: "// __BLOODY_CUSTOM_VERTEX_BEGIN__", end: "// __BLOODY_CUSTOM_VERTEX_END__" },
+			parts.vertex,
+		)?
+	}
+	if !parts.coverage.is_empty() {
+		src = splice_marker_range(
+			src,
+			WgslMarkerRange { begin: "// __BLOODY_CUSTOM_COVERAGE_BEGIN__", end: "// __BLOODY_CUSTOM_COVERAGE_END__" },
+			parts.coverage,
+		)?
+	}
+	src
+}
+
+priv fn compose_custom_velocity_wgsl(parts: CustomPbrWgslParts) -> str fails { gpu_api.Error } {
+	let src = SHADER_VELOCITY_CUSTOM_TEMPLATE_WGSL
+	if !parts.bindings.is_empty() {
+		src = splice_marker_replace(src, "// __BLOODY_CUSTOM_BINDINGS__", parts.bindings)?
+	}
+	if !parts.vertex.is_empty() {
+		src = splice_marker_range(
+			src,
+			WgslMarkerRange { begin: "// __BLOODY_CUSTOM_VERTEX_BEGIN__", end: "// __BLOODY_CUSTOM_VERTEX_END__" },
+			parts.vertex,
+		)?
+	}
+	if !parts.coverage.is_empty() {
+		src = splice_marker_range(
+			src,
+			WgslMarkerRange { begin: "// __BLOODY_CUSTOM_COVERAGE_BEGIN__", end: "// __BLOODY_CUSTOM_COVERAGE_END__" },
+			parts.coverage,
+		)?
+	}
+	src
+}
+
+priv fn compose_stock_velocity_clipped_wgsl() -> str fails { gpu_api.Error } {
+	splice_marker_replace_all(
+		render.SHADER_VELOCITY_WGSL,
+		"// __BLOODY_VEL_CLIP_CHECK__",
+		"if (dot(vec4<f32>(in.world_pos, 1.0), u_vel.clip_plane) < 0.0) { discard; }",
+	)?
+}
+
+/// Lazy GPU cache for stock clipped pipelines (color, additive, prepass, shadow, TAA velocity).
+/// Allocates zero shaders or pipelines until a frame renders with `scene.clip_plane != .None`.
+priv linear struct ClipPlaneGpuCache {
+	pub color_shaders: Vec<gpu_api.Shader>
+	/// 12 entries: [static_opaque(0..3), static_alpha(3..6), skinned_opaque(6..9), skinned_alpha(9..12)]
+	pub color_pipes: Vec<gpu_api.Pipeline>
+	/// 6 entries: [static_additive(0..3), skinned_additive(3..6)]
+	pub color_additive_pipes: Vec<gpu_api.Pipeline>
+
+	pub depth_shaders: Vec<gpu_api.Shader>
+	/// 12 entries: [static_opaque(0..3), skinned_opaque(3..6), static_masked(6..9), skinned_masked(9..12)]
+	pub prepass_pipes: Vec<gpu_api.Pipeline>
+	/// 12 entries (lazy on first `clip_shadows == true`): same layout as `prepass_pipes` with `.LessEqual`.
+	pub shadow_pipes: Vec<gpu_api.Pipeline>
+
+	pub vel_shaders: Vec<gpu_api.Shader>
+	/// 12 entries: [static(0..3), skinned(3..6), static_masked(6..9), skinned_masked(9..12)]
+	pub vel_pipes: Vec<gpu_api.Pipeline>
+}
+
+priv fn clip_plane_cache_new() -> ClipPlaneGpuCache {
+	ClipPlaneGpuCache {
+		color_shaders: Vec.new_linear<gpu_api.Shader>(),
+		color_pipes: Vec.new_linear<gpu_api.Pipeline>(),
+		color_additive_pipes: Vec.new_linear<gpu_api.Pipeline>(),
+		depth_shaders: Vec.new_linear<gpu_api.Shader>(),
+		prepass_pipes: Vec.new_linear<gpu_api.Pipeline>(),
+		shadow_pipes: Vec.new_linear<gpu_api.Pipeline>(),
+		vel_shaders: Vec.new_linear<gpu_api.Shader>(),
+		vel_pipes: Vec.new_linear<gpu_api.Pipeline>(),
+	}
+}
+
+priv fn clip_plane_cache_destroy(move c: ClipPlaneGpuCache) needs { gpu_api.Gpu } {
+	let ClipPlaneGpuCache {
+		color_shaders, color_pipes, color_additive_pipes,
+		depth_shaders, prepass_pipes, shadow_pipes,
+		vel_shaders, vel_pipes,
+	} = c
+	vel_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	vel_shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+	shadow_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	prepass_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	depth_shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+	color_additive_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	color_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	color_shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+}
+
+priv fn clip_depth_only_pipeline(
+	shader: gpu_api.Shader,
+	vs_entry: str,
+	fs_entry: str,
+	vlayout: gpu_api.VertexBufferLayout,
+	cull: gpu_api.CullMode,
+	depth_compare: gpu_api.CompareFunction,
+	bgls: Vec<gpu_api.BindGroupLayoutRef>,
+) -> gpu_api.Pipeline needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	gpu_api.Gpu.create_render_pipeline(
+		shader, vs_entry, fs_entry,
+		gpu_api.RenderPipelineDesc {
+			color_targets: [],
+			depth_format: .Some(.Depth32Float),
+			cull_mode: cull,
+			vertex_buffers: [vlayout.clone()],
+			depth_write: true,
+			depth_compare: depth_compare,
+			bind_group_layouts: bgls.clone(),
+		},
+	)?
+}
+
+priv fn clip_ensure_color_pipes(mut cache: render.GpuCache) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !cache.clip_cache.color_pipes.is_empty_linear() {
+		return ()
+	}
+	let src = compose_stock_pbr_clipped_wgsl()?
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, src)?
+	errdefer gpu_api.Gpu.destroy_shader(move sh)
+	let bgls: Vec<gpu_api.BindGroupLayoutRef> = [cache.layouts.pbr_scene.as_ref(), cache.layouts.pbr_material.as_ref()]
+	let v_stat = pbr_mesh_vertex_layout()
+	let v_skin = skinned_mesh_vertex_layout()
+	let pipes = Vec.new_linear<gpu_api.Pipeline>()
+	errdefer pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+
+	let culls: [gpu_api.CullMode; 3] = [.Back, .Front, .None]
+	for ci in 0u64..3u64 { pipes.push_linear(pbr_pipeline(sh, "vs_pbr", v_stat, culls[ci], .Opaque, bgls)?) }
+	for ci in 0u64..3u64 { pipes.push_linear(pbr_pipeline(sh, "vs_pbr", v_stat, culls[ci], .Alpha, bgls)?) }
+	for ci in 0u64..3u64 { pipes.push_linear(pbr_pipeline(sh, "vs_pbr_skinned", v_skin, culls[ci], .Opaque, bgls)?) }
+	for ci in 0u64..3u64 { pipes.push_linear(pbr_pipeline(sh, "vs_pbr_skinned", v_skin, culls[ci], .Alpha, bgls)?) }
+
+	cache.clip_cache.color_shaders.push_linear(move sh)
+	pipes.drain_with { move p => cache.clip_cache.color_pipes.push_linear(move p) }
+}
+
+priv fn clip_ensure_additive_pipes(mut cache: render.GpuCache) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	clip_ensure_color_pipes(mut cache)?
+	if !cache.clip_cache.color_additive_pipes.is_empty_linear() {
+		return ()
+	}
+	let sh = cache.clip_cache.color_shaders[0]
+	let bgls: Vec<gpu_api.BindGroupLayoutRef> = [cache.layouts.pbr_scene.as_ref(), cache.layouts.pbr_material.as_ref()]
+	let v_stat = pbr_mesh_vertex_layout()
+	let v_skin = skinned_mesh_vertex_layout()
+	let pipes = Vec.new_linear<gpu_api.Pipeline>()
+	errdefer pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	let culls: [gpu_api.CullMode; 3] = [.Back, .Front, .None]
+	for ci in 0u64..3u64 { pipes.push_linear(pbr_pipeline(sh, "vs_pbr", v_stat, culls[ci], .Additive, bgls)?) }
+	for ci in 0u64..3u64 { pipes.push_linear(pbr_pipeline(sh, "vs_pbr_skinned", v_skin, culls[ci], .Additive, bgls)?) }
+	pipes.drain_with { move p => cache.clip_cache.color_additive_pipes.push_linear(move p) }
+}
+
+priv fn clip_ensure_depth_shader(mut cache: render.GpuCache) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !cache.clip_cache.depth_shaders.is_empty_linear() {
+		return ()
+	}
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, SHADER_SHADOW_CLIPPED_WGSL)?
+	cache.clip_cache.depth_shaders.push_linear(move sh)
+}
+
+priv fn clip_build_12_depth_pipes(
+	cache: render.GpuCache,
+	depth_compare: gpu_api.CompareFunction,
+) -> Vec<gpu_api.Pipeline> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let sh = cache.clip_cache.depth_shaders[0]
+	let v_stat = pbr_mesh_vertex_layout()
+	let v_skin = skinned_mesh_vertex_layout()
+	let culls: [gpu_api.CullMode; 3] = [.Back, .Front, .None]
+	let pipes = Vec.new_linear<gpu_api.Pipeline>()
+	errdefer pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+
+	for ci in 0u64..3u64 {
+		pipes.push_linear(clip_depth_only_pipeline(sh, "vs_shadow_pbr_clip", "fs_shadow_clip", v_stat, culls[ci], depth_compare, [cache.layouts.shadow.as_ref()])?)
+	}
+	for ci in 0u64..3u64 {
+		pipes.push_linear(clip_depth_only_pipeline(sh, "vs_shadow_skinned_clip", "fs_shadow_clip", v_skin, culls[ci], depth_compare, [cache.layouts.shadow_skinned.as_ref()])?)
+	}
+	for ci in 0u64..3u64 {
+		pipes.push_linear(clip_depth_only_pipeline(sh, "vs_shadow_pbr_masked_clip", "fs_shadow_masked_clip", v_stat, culls[ci], depth_compare, [cache.layouts.shadow_masked.as_ref()])?)
+	}
+	for ci in 0u64..3u64 {
+		pipes.push_linear(clip_depth_only_pipeline(sh, "vs_shadow_skinned_masked_clip", "fs_shadow_masked_clip", v_skin, culls[ci], depth_compare, [cache.layouts.shadow_skinned_masked.as_ref()])?)
+	}
+	move pipes
+}
+
+priv fn clip_ensure_prepass_pipes(mut cache: render.GpuCache) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !cache.clip_cache.prepass_pipes.is_empty_linear() {
+		return ()
+	}
+	clip_ensure_depth_shader(mut cache)?
+	let pipes = clip_build_12_depth_pipes(cache, .GreaterEqual)?
+	pipes.drain_with { move p => cache.clip_cache.prepass_pipes.push_linear(move p) }
+}
+
+priv fn clip_ensure_shadow_pipes(mut cache: render.GpuCache) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !cache.clip_cache.shadow_pipes.is_empty_linear() {
+		return ()
+	}
+	clip_ensure_depth_shader(mut cache)?
+	let pipes = clip_build_12_depth_pipes(cache, .LessEqual)?
+	pipes.drain_with { move p => cache.clip_cache.shadow_pipes.push_linear(move p) }
+}
+
+priv fn clip_ensure_vel_pipes(mut cache: render.GpuCache) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !cache.clip_cache.vel_pipes.is_empty_linear() {
+		return ()
+	}
+	let src = compose_stock_velocity_clipped_wgsl()?
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, src)?
+	errdefer gpu_api.Gpu.destroy_shader(move sh)
+	let v_stat = pbr_mesh_vertex_layout()
+	let v_skin = skinned_mesh_vertex_layout()
+	let culls: [gpu_api.CullMode; 3] = [.Back, .Front, .None]
+	let pipes = Vec.new_linear<gpu_api.Pipeline>()
+	errdefer pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+
+	for ci in 0u64..3u64 {
+		pipes.push_linear(taa_vel_pipeline(sh, "vs_velocity", "fs_velocity", v_stat, culls[ci], cache.taa_cache.bgl_vel[0].as_ref())?)
+	}
+	for ci in 0u64..3u64 {
+		pipes.push_linear(taa_vel_pipeline(sh, "vs_velocity_skinned", "fs_velocity", v_skin, culls[ci], cache.taa_cache.bgl_vel_skinned[0].as_ref())?)
+	}
+	for ci in 0u64..3u64 {
+		pipes.push_linear(taa_vel_pipeline(sh, "vs_velocity", "fs_velocity_masked", v_stat, culls[ci], cache.taa_cache.bgl_vel_masked[0].as_ref())?)
+	}
+	for ci in 0u64..3u64 {
+		pipes.push_linear(taa_vel_pipeline(sh, "vs_velocity_skinned", "fs_velocity_masked", v_skin, culls[ci], cache.taa_cache.bgl_vel_skinned_masked[0].as_ref())?)
+	}
+	cache.clip_cache.vel_shaders.push_linear(move sh)
+	pipes.drain_with { move p => cache.clip_cache.vel_pipes.push_linear(move p) }
+}
+
+priv fn custom_mat_vel_pipeline(
+	shader: gpu_api.Shader,
+	vs_entry: str,
+	fs_entry: str,
+	vlayout: gpu_api.VertexBufferLayout,
+	cull: gpu_api.CullMode,
+	bgls: Vec<gpu_api.BindGroupLayoutRef>,
+) -> gpu_api.Pipeline needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	gpu_api.Gpu.create_render_pipeline(
+		shader, vs_entry, fs_entry,
+		gpu_api.RenderPipelineDesc {
+			color_targets: [gpu_api.ColorTargetDesc { format: .Rgba16Float, blend: .Opaque }],
+			depth_format: .Some(.Depth32Float),
+			cull_mode: cull,
+			vertex_buffers: [vlayout.clone()],
+			depth_write: false,
+			depth_compare: .GreaterEqual,
+			bind_group_layouts: bgls.clone(),
+		},
+	)?
+}
+
+/// Lazily compiles and caches clipped color pipelines for custom shader `sid` on first clipped draw.
+priv fn custom_material_ensure_clip_color(mut cache: render.GpuCache, sid: u32) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let idx = sid.to_u64()
+	if cache.custom_materials.shader_clip_color_slot[idx] is .Some(slot) {
+		return slot
+	}
+	let reads_scene = cache.custom_materials.shader_reads_scene[idx]
+	let full_wgsl = compose_custom_pbr_wgsl(
+		CustomPbrWgslParts {
+			bindings: cache.custom_materials.shader_bindings_wgsl[idx].clone(),
+			material: cache.custom_materials.shader_material_wgsl[idx].clone(),
+			vertex: cache.custom_materials.shader_vertex_wgsl[idx].clone(),
+			coverage: cache.custom_materials.shader_coverage_wgsl[idx].clone(),
+			light_response: cache.custom_materials.shader_light_response_wgsl[idx].clone(),
+		},
+		reads_scene,
+		true,
+	)?
+	let gpu_blend: gpu_api.BlendMode = match cache.custom_materials.shader_blend[idx] {
+		.Opaque | .Mask => .Opaque,
+		.Blend => .Alpha,
+		.Additive => .Additive,
+	}
+	let scene_bgl = if reads_scene {
+		pbr_bgl_scene_read_ensure(mut cache)?
+	} else {
+		cache.layouts.pbr_scene.as_ref()
+	}
+	let bgls: Vec<gpu_api.BindGroupLayoutRef> = match cache.custom_materials.shader_custom_layout[idx] {
+		.Some(cl) => [scene_bgl, cache.layouts.pbr_material.as_ref(), cl],
+		.None => [scene_bgl, cache.layouts.pbr_material.as_ref()],
+	}
+	let sh = gpu_api.Gpu.compile_shader(.Wgsl, full_wgsl)?
+	errdefer gpu_api.Gpu.destroy_shader(move sh)
+	let p_n = pbr_pipeline(sh, "vs_pbr", pbr_mesh_vertex_layout(), .Back, gpu_blend, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move p_n)
+	let p_m = pbr_pipeline(sh, "vs_pbr", pbr_mesh_vertex_layout(), .Front, gpu_blend, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move p_m)
+	let p_d = pbr_pipeline(sh, "vs_pbr", pbr_mesh_vertex_layout(), .None, gpu_blend, bgls)?
+
+	let slot = cache.custom_materials.clip_color_shaders.len_linear()
+	cache.custom_materials.clip_color_shaders.push_linear(move sh)
+	cache.custom_materials.clip_color_pipes_normal.push_linear(move p_n)
+	cache.custom_materials.clip_color_pipes_mirrored.push_linear(move p_m)
+	cache.custom_materials.clip_color_pipes_double_sided.push_linear(move p_d)
+	cache.custom_materials.clip_color_owners.push(sid)
+	cache.custom_materials.shader_clip_color_slot[idx] = .Some(slot)
+	slot
+}
+
+/// Lazily compiles the custom static shadow/prepass WGSL shader and its 6 unclipped pipelines
+/// (prepass + shadow x normal/mirrored/double_sided) for custom shader `sid`.
+priv fn custom_material_ensure_depth_shader(mut cache: render.GpuCache, sid: u32, masked: bool) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let idx = sid.to_u64()
+	if masked {
+		if cache.custom_materials.shader_depth_masked_slot[idx] is .Some(slot) {
+			return slot
+		}
+	} else {
+		if cache.custom_materials.shader_depth_opaque_slot[idx] is .Some(slot) {
+			return slot
+		}
+	}
+	if cache.custom_materials.shader_custom_layout[idx].is_some() {
+		pbr_empty_bg_ensure(mut cache)?
+	}
+	let sh_slot: u64 = match cache.custom_materials.shader_depth_wgsl_slot[idx] {
+		.Some(s) => s,
+		.None => {
+			let src = compose_custom_shadow_wgsl(CustomPbrWgslParts {
+				bindings: cache.custom_materials.shader_bindings_wgsl[idx].clone(),
+				material: "",
+				vertex: cache.custom_materials.shader_vertex_wgsl[idx].clone(),
+				coverage: cache.custom_materials.shader_coverage_wgsl[idx].clone(),
+				light_response: "",
+			})?
+			let sh = gpu_api.Gpu.compile_shader(.Wgsl, src)?
+			let s = cache.custom_materials.depth_shaders.len_linear()
+			cache.custom_materials.depth_shaders.push_linear(move sh)
+			cache.custom_materials.depth_shader_owners.push(sid)
+			cache.custom_materials.shader_depth_wgsl_slot[idx] = .Some(s)
+			s
+		}
+	}
+	let sh = cache.custom_materials.depth_shaders[sh_slot]
+	let base_bgl = if masked { cache.layouts.shadow_masked.as_ref() } else { cache.layouts.shadow.as_ref() }
+	let bgls: Vec<gpu_api.BindGroupLayoutRef> = match cache.custom_materials.shader_custom_layout[idx] {
+		.Some(cl) => [base_bgl, cache.layouts.empty.as_ref(), cl],
+		.None => [base_bgl],
+	}
+	let vs = if masked { "vs_shadow_custom_masked" } else { "vs_shadow_custom" }
+	let fs = if masked { "fs_shadow_custom_masked" } else { "" }
+	let vlayout = pbr_mesh_vertex_layout()
+
+	let pre_n = clip_depth_only_pipeline(sh, vs, fs, vlayout, .Back, .GreaterEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pre_n)
+	let pre_m = clip_depth_only_pipeline(sh, vs, fs, vlayout, .Front, .GreaterEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pre_m)
+	let pre_d = clip_depth_only_pipeline(sh, vs, fs, vlayout, .None, .GreaterEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pre_d)
+	let sh_n = clip_depth_only_pipeline(sh, vs, fs, vlayout, .Back, .LessEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move sh_n)
+	let sh_m = clip_depth_only_pipeline(sh, vs, fs, vlayout, .Front, .LessEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move sh_m)
+	let sh_d = clip_depth_only_pipeline(sh, vs, fs, vlayout, .None, .LessEqual, bgls)?
+
+	let pslot = cache.custom_materials.depth_pre_n.len_linear()
+	cache.custom_materials.depth_pre_n.push_linear(move pre_n)
+	cache.custom_materials.depth_pre_m.push_linear(move pre_m)
+	cache.custom_materials.depth_pre_d.push_linear(move pre_d)
+	cache.custom_materials.depth_sh_n.push_linear(move sh_n)
+	cache.custom_materials.depth_sh_m.push_linear(move sh_m)
+	cache.custom_materials.depth_sh_d.push_linear(move sh_d)
+	cache.custom_materials.depth_pipe_owners.push((sid, if masked { 1u8 } else { 0u8 }))
+	if masked {
+		cache.custom_materials.shader_depth_masked_slot[idx] = .Some(pslot)
+	} else {
+		cache.custom_materials.shader_depth_opaque_slot[idx] = .Some(pslot)
+	}
+	pslot
+}
+
+/// Lazily builds clipped depth/shadow pipelines for custom shader `sid`.
+priv fn custom_material_ensure_clip_depth(mut cache: render.GpuCache, sid: u32, masked: bool) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let idx = sid.to_u64()
+	if masked {
+		if cache.custom_materials.shader_clip_depth_masked_slot[idx] is .Some(slot) {
+			return slot
+		}
+	} else {
+		if cache.custom_materials.shader_clip_depth_opaque_slot[idx] is .Some(slot) {
+			return slot
+		}
+	}
+	if cache.custom_materials.shader_custom_layout[idx].is_some() {
+		pbr_empty_bg_ensure(mut cache)?
+	}
+	let sh_slot: u64 = match cache.custom_materials.shader_depth_wgsl_slot[idx] {
+		.Some(s) => s,
+		.None => {
+			let src = compose_custom_shadow_wgsl(CustomPbrWgslParts {
+				bindings: cache.custom_materials.shader_bindings_wgsl[idx].clone(),
+				material: "",
+				vertex: cache.custom_materials.shader_vertex_wgsl[idx].clone(),
+				coverage: cache.custom_materials.shader_coverage_wgsl[idx].clone(),
+				light_response: "",
+			})?
+			let sh = gpu_api.Gpu.compile_shader(.Wgsl, src)?
+			let s = cache.custom_materials.depth_shaders.len_linear()
+			cache.custom_materials.depth_shaders.push_linear(move sh)
+			cache.custom_materials.depth_shader_owners.push(sid)
+			cache.custom_materials.shader_depth_wgsl_slot[idx] = .Some(s)
+			s
+		}
+	}
+	let sh = cache.custom_materials.depth_shaders[sh_slot]
+	let base_bgl = if masked { cache.layouts.shadow_masked.as_ref() } else { cache.layouts.shadow.as_ref() }
+	let bgls: Vec<gpu_api.BindGroupLayoutRef> = match cache.custom_materials.shader_custom_layout[idx] {
+		.Some(cl) => [base_bgl, cache.layouts.empty.as_ref(), cl],
+		.None => [base_bgl],
+	}
+	let vs = if masked { "vs_shadow_custom_masked" } else { "vs_shadow_custom_clip" }
+	let fs = if masked { "fs_shadow_custom_masked_clip" } else { "fs_shadow_custom_clip" }
+	let vlayout = pbr_mesh_vertex_layout()
+
+	let pre_n = clip_depth_only_pipeline(sh, vs, fs, vlayout, .Back, .GreaterEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pre_n)
+	let pre_m = clip_depth_only_pipeline(sh, vs, fs, vlayout, .Front, .GreaterEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pre_m)
+	let pre_d = clip_depth_only_pipeline(sh, vs, fs, vlayout, .None, .GreaterEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pre_d)
+	let sh_n = clip_depth_only_pipeline(sh, vs, fs, vlayout, .Back, .LessEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move sh_n)
+	let sh_m = clip_depth_only_pipeline(sh, vs, fs, vlayout, .Front, .LessEqual, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move sh_m)
+	let sh_d = clip_depth_only_pipeline(sh, vs, fs, vlayout, .None, .LessEqual, bgls)?
+
+	let pslot = cache.custom_materials.depth_pre_n.len_linear()
+	cache.custom_materials.depth_pre_n.push_linear(move pre_n)
+	cache.custom_materials.depth_pre_m.push_linear(move pre_m)
+	cache.custom_materials.depth_pre_d.push_linear(move pre_d)
+	cache.custom_materials.depth_sh_n.push_linear(move sh_n)
+	cache.custom_materials.depth_sh_m.push_linear(move sh_m)
+	cache.custom_materials.depth_sh_d.push_linear(move sh_d)
+	cache.custom_materials.depth_pipe_owners.push((sid, if masked { 3u8 } else { 2u8 }))
+	if masked {
+		cache.custom_materials.shader_clip_depth_masked_slot[idx] = .Some(pslot)
+	} else {
+		cache.custom_materials.shader_clip_depth_opaque_slot[idx] = .Some(pslot)
+	}
+	pslot
+}
+
+/// Lazily compiles and caches custom TAA velocity pipelines for custom shader `sid`.
+/// `kind`: 0=opaque, 1=masked, 2=opaque_clipped, 3=masked_clipped.
+priv fn custom_material_ensure_vel(mut cache: render.GpuCache, sid: u32, masked: bool, clipped: bool) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let idx = sid.to_u64()
+	let kind: u8 = (if clipped { 2u8 } else { 0u8 }) + (if masked { 1u8 } else { 0u8 })
+	let existing: Option<u64> = match kind {
+		0u8 => cache.custom_materials.shader_vel_opaque_slot[idx],
+		1u8 => cache.custom_materials.shader_vel_masked_slot[idx],
+		2u8 => cache.custom_materials.shader_clip_vel_opaque_slot[idx],
+		_ => cache.custom_materials.shader_clip_vel_masked_slot[idx],
+	}
+	if existing is .Some(slot) {
+		return slot
+	}
+	if cache.custom_materials.shader_custom_layout[idx].is_some() {
+		pbr_empty_bg_ensure(mut cache)?
+	}
+	let sh_slot: u64 = match cache.custom_materials.shader_vel_wgsl_slot[idx] {
+		.Some(s) => s,
+		.None => {
+			let src = compose_custom_velocity_wgsl(CustomPbrWgslParts {
+				bindings: cache.custom_materials.shader_bindings_wgsl[idx].clone(),
+				material: "",
+				vertex: cache.custom_materials.shader_vertex_wgsl[idx].clone(),
+				coverage: cache.custom_materials.shader_coverage_wgsl[idx].clone(),
+				light_response: "",
+			})?
+			let sh = gpu_api.Gpu.compile_shader(.Wgsl, src)?
+			let s = cache.custom_materials.vel_shaders.len_linear()
+			cache.custom_materials.vel_shaders.push_linear(move sh)
+			cache.custom_materials.vel_shader_owners.push(sid)
+			cache.custom_materials.shader_vel_wgsl_slot[idx] = .Some(s)
+			s
+		}
+	}
+	let sh = cache.custom_materials.vel_shaders[sh_slot]
+	let base_bgl = if masked {
+		cache.taa_cache.bgl_vel_masked[0].as_ref()
+	} else {
+		cache.taa_cache.bgl_vel[0].as_ref()
+	}
+	let bgls: Vec<gpu_api.BindGroupLayoutRef> = match cache.custom_materials.shader_custom_layout[idx] {
+		.Some(cl) => [base_bgl, cache.layouts.empty.as_ref(), cl],
+		.None => [base_bgl],
+	}
+	let fs = match kind {
+		0u8 => "fs_velocity_custom",
+		1u8 => "fs_velocity_custom_masked",
+		2u8 => "fs_velocity_custom_clip",
+		_ => "fs_velocity_custom_masked_clip",
+	}
+	let vlayout = pbr_mesh_vertex_layout()
+	let p_n = custom_mat_vel_pipeline(sh, "vs_velocity_custom", fs, vlayout, .Back, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move p_n)
+	let p_m = custom_mat_vel_pipeline(sh, "vs_velocity_custom", fs, vlayout, .Front, bgls)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move p_m)
+	let p_d = custom_mat_vel_pipeline(sh, "vs_velocity_custom", fs, vlayout, .None, bgls)?
+
+	let pslot = cache.custom_materials.vel_pipes_n.len_linear()
+	cache.custom_materials.vel_pipes_n.push_linear(move p_n)
+	cache.custom_materials.vel_pipes_m.push_linear(move p_m)
+	cache.custom_materials.vel_pipes_d.push_linear(move p_d)
+	cache.custom_materials.vel_pipe_owners.push((sid, kind))
+	match kind {
+		0u8 => cache.custom_materials.shader_vel_opaque_slot[idx] = .Some(pslot),
+		1u8 => cache.custom_materials.shader_vel_masked_slot[idx] = .Some(pslot),
+		2u8 => cache.custom_materials.shader_clip_vel_opaque_slot[idx] = .Some(pslot),
+		_ => cache.custom_materials.shader_clip_vel_masked_slot[idx] = .Some(pslot),
+	}
+	pslot
+}
