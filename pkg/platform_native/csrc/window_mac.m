@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BPN_MAX_WINDOWS 8u
 #define BPN_MAX_TOUCHES 10u
 #define BPN_MAX_TOUCH_EVENTS 64u
 #define BPN_MAX_TEXT_BYTES (1024u * 1024u)
@@ -294,39 +293,20 @@ static int hidIsSet(const uint64_t words[4], uint8_t hid) {
 - (void)commitPendingFrame;
 @end
 
-static BpnWindow *g_bpn_windows[BPN_MAX_WINDOWS];
+// Window event routing validates BpnWindow instances directly without a fixed
+// window-count cap. Note: pkg/gpu_native/csrc/gpu_native_shim.c still caps
+// attached GPU surfaces at BGN_MAX_SURFACES (8) independently.
 static uint64_t g_bpn_next_window_id = 1ull;
 
-static void bpnRegisterWindow(BpnWindow *win) {
-    if (!win) return;
-    for (uint32_t i = 0; i < BPN_MAX_WINDOWS; i++) {
-        if (g_bpn_windows[i] == win) return;
-    }
-    for (uint32_t i = 0; i < BPN_MAX_WINDOWS; i++) {
-        if (!g_bpn_windows[i]) {
-            g_bpn_windows[i] = win;
-            return;
-        }
-    }
+static BpnWindow *bpnLiveWindow(NSWindow *nsWin) {
+    if (!nsWin || ![nsWin isKindOfClass:[BpnWindow class]]) return nil;
+    BpnWindow *win = (BpnWindow *)nsWin;
+    return win->closed ? nil : win;
 }
 
-static void bpnUnregisterWindow(BpnWindow *win) {
-    if (!win) return;
-    for (uint32_t i = 0; i < BPN_MAX_WINDOWS; i++) {
-        if (g_bpn_windows[i] == win) {
-            g_bpn_windows[i] = nil;
-        }
-    }
-}
-
-static BpnWindow *bpnFindRegisteredWindow(NSWindow *nsWin) {
-    if (!nsWin) return nil;
-    for (uint32_t i = 0; i < BPN_MAX_WINDOWS; i++) {
-        if (g_bpn_windows[i] == nsWin) {
-            return g_bpn_windows[i];
-        }
-    }
-    return nil;
+static NSPoint bpnNormalizedTouchToBackingPx(NSPoint np, NSSize bsize) {
+    if (bsize.width <= 0.0 || bsize.height <= 0.0) return NSZeroPoint;
+    return NSMakePoint(np.x * bsize.width, (1.0 - np.y) * bsize.height);
 }
 
 static NSString *bpnExtractString(id stringObj) {
@@ -361,7 +341,7 @@ static NSString *bpnExtractString(id stringObj) {
 
 - (void)setMarkedText:(id)string selectedRange:(NSRange)selectedRange replacementRange:(NSRange)replacementRange {
     (void)replacementRange;
-    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    BpnWindow *win = bpnLiveWindow(self.window);
     if (!win || !win->textInputEnabled || !win->focused || win->suppressingTextCallbacks) {
         [self clearMarkedState];
         return;
@@ -378,7 +358,7 @@ static NSString *bpnExtractString(id stringObj) {
 
 - (void)unmarkText {
     [self clearMarkedState];
-    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    BpnWindow *win = bpnLiveWindow(self.window);
     if (win) [win clearImePreedit];
 }
 
@@ -387,7 +367,7 @@ static NSString *bpnExtractString(id stringObj) {
     BOOL wasMarked = [self hasMarkedText];
     NSString *s = bpnExtractString(string);
     [self clearMarkedState];
-    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    BpnWindow *win = bpnLiveWindow(self.window);
     if (!win) return;
     [win clearImePreedit];
     if (!win->textInputEnabled || !win->focused || win->suppressingTextCallbacks) return;
@@ -438,14 +418,14 @@ static NSString *bpnExtractString(id stringObj) {
 }
 
 - (void)magnifyWithEvent:(NSEvent *)event {
-    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    BpnWindow *win = bpnLiveWindow(self.window);
     if (win) {
         win->pendingPinchDelta += (float)event.magnification;
     }
 }
 
 - (void)rotateWithEvent:(NSEvent *)event {
-    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    BpnWindow *win = bpnLiveWindow(self.window);
     if (win) {
         // AppKit reports rotation in degrees; convert to radians.
         win->pendingRotateDelta += (float)(event.rotation * (3.14159265358979323846 / 180.0));
@@ -453,15 +433,19 @@ static NSString *bpnExtractString(id stringObj) {
 }
 
 - (void)ingestTouchesFromEvent:(NSEvent *)event {
-    BpnWindow *win = bpnFindRegisteredWindow(self.window);
+    BpnWindow *win = bpnLiveWindow(self.window);
     if (!win) return;
+    NSSize bsize = [self convertSizeToBacking:self.bounds.size];
+    if (bsize.width <= 0.0 || bsize.height <= 0.0) {
+        bsize = NSMakeSize((CGFloat)win->width, (CGFloat)win->height);
+    }
     NSSet<NSTouch *> *touches = [event touchesMatchingPhase:NSTouchPhaseAny inView:self];
     for (NSTouch *t in touches) {
         uint64_t tid = (uint64_t)[t.identity hash];
         if (tid == 0) tid = 1;
-        NSPoint np = t.normalizedPosition;
+        NSPoint px = bpnNormalizedTouchToBackingPx(t.normalizedPosition, bsize);
         uint32_t phase = bpnMapNsTouchPhase(t.phase);
-        [win upsertTouchId:tid x:(float)np.x y:(float)np.y pressure:1.0f phase:phase];
+        [win upsertTouchId:tid x:(float)px.x y:(float)px.y pressure:1.0f phase:phase];
     }
 }
 
@@ -967,7 +951,6 @@ uint64_t bpn_window_open(const uint8_t *title, size_t len, uint32_t w, uint32_t 
         view.wantsLayer = YES;
         win.contentView = view;
         [win makeFirstResponder:view];
-        bpnRegisterWindow(win);
         [win center];
         [win makeKeyAndOrderFront:nil];
         if (isInitialLaunch && !isTestWindow) {
@@ -997,14 +980,13 @@ void bpn_window_close(uint64_t handle) {
     @autoreleasepool {
         BpnWindow *win = (BpnWindow *)handle;
         if (win) {
-            bpnUnregisterWindow(win);
             if (!win->closed) [win close];
             [win release];
         }
     }
 }
 
-static void bpnDrainEventsForRegistry(BpnWindow *primary) {
+static void bpnDrainEvents(BpnWindow *primary) {
     // AppKit can deliver the first visibility change after makeKeyAndOrderFront.
     // Limit the wait so the caller can still run timers while hidden.
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:0.05];
@@ -1013,8 +995,8 @@ static void bpnDrainEventsForRegistry(BpnWindow *primary) {
         NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny
             untilDate:visible ? NSDate.distantPast : deadline inMode:NSDefaultRunLoopMode dequeue:YES];
         if (!event) break;
-        BpnWindow *owner = bpnFindRegisteredWindow(event.window);
-        if (owner && !owner->closed &&
+        BpnWindow *owner = bpnLiveWindow(event.window);
+        if (owner &&
             event.type != NSEventTypeAppKitDefined &&
             event.type != NSEventTypeSystemDefined &&
             event.type != NSEventTypeApplicationDefined) {
@@ -1029,7 +1011,7 @@ uint32_t bpn_window_poll(uint64_t handle) {
     BpnWindow *win = (BpnWindow *)handle;
     if (!win) return 0;
     @autoreleasepool {
-        bpnDrainEventsForRegistry(win);
+        bpnDrainEvents(win);
         if (!win->closed) {
             [NSApp updateWindows];
             if (!(win.occlusionState & NSWindowOcclusionStateVisible)) {

@@ -98,7 +98,16 @@ function extractWgslUsedBindings(code, entryPoints = null) {
   return byGroup;
 }
 
-function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWidth = 0, swapchainHeight = 0 } = {}) {
+function bglEntriesEqual(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+  const mapA = new Map(a.map((e) => [e.binding, JSON.stringify(e)]));
+  for (const e of b) {
+    if (mapA.get(e.binding) !== JSON.stringify(e)) return false;
+  }
+  return true;
+}
+
+function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWidth = 0, swapchainHeight = 0, swapchainUsage = 0x0010 | 0x0001 | 0x0002 } = {}) {
   let nextHandle = 1;
   const log = {
     buffers: [],
@@ -110,6 +119,8 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
     externalImageCopies: [],
     samplers: [],
     shaders: [],
+    bindGroupLayouts: [],
+    pipelineLayouts: [],
     renderPipelines: [],
     computePipelines: [],
     bindGroups: [],
@@ -126,6 +137,7 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
     width: swapchainWidth,
     height: swapchainHeight,
     format: swapchainFormat,
+    usage: swapchainUsage,
     createView() {
       return {
         __kind: "textureView",
@@ -278,76 +290,59 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
     },
     createBindGroupLayout(desc) {
       assert.ok(Array.isArray(desc.entries), "createBindGroupLayout requires entries");
-      return { __kind: "bindGroupLayout", id: nextHandle++, entries: desc.entries };
+      for (const e of desc.entries) {
+        assert.ok(Number.isInteger(e.binding) && e.binding >= 0, "bgl entry binding must be non-negative int");
+        assert.ok(Number.isInteger(e.visibility) && e.visibility > 0, "bgl entry visibility must be non-zero");
+        assert.ok(e.buffer || e.texture || e.sampler, "bgl entry must declare buffer, texture, or sampler");
+      }
+      const bgl = { __kind: "bindGroupLayout", id: nextHandle++, entries: desc.entries };
+      log.bindGroupLayouts.push(bgl);
+      return bgl;
     },
     createPipelineLayout(desc) {
       assert.ok(Array.isArray(desc.bindGroupLayouts), "createPipelineLayout requires bindGroupLayouts");
-      return { __kind: "pipelineLayout", id: nextHandle++ };
+      for (const bgl of desc.bindGroupLayouts) {
+        assert.equal(bgl?.__kind, "bindGroupLayout", "pipelineLayout entries must be GPUBindGroupLayout");
+      }
+      const pl = { __kind: "pipelineLayout", id: nextHandle++, bindGroupLayouts: desc.bindGroupLayouts };
+      log.pipelineLayouts.push(pl);
+      return pl;
     },
     createRenderPipeline(desc) {
+      assert.notEqual(desc.layout, "auto", "auto-layout is forbidden; createRenderPipeline must use an explicit GPUPipelineLayout");
+      assert.equal(desc?.layout?.__kind, "pipelineLayout", "renderPipeline layout must be GPUPipelineLayout");
       assert.equal(desc?.vertex?.module?.__kind, "shaderModule", "renderPipeline vertex.module must be GPUShaderModule");
       assert.equal(typeof desc.vertex.entryPoint, "string");
       assert.ok(desc.vertex.entryPoint.length > 0, "vertex entryPoint must be non-empty");
-      const isDepthOnly = desc.fragment === undefined;
+      const hasFragment = desc.fragment !== undefined;
+      const colorCount = hasFragment ? (desc.fragment.targets?.length ?? 0) : 0;
+      const isDepthOnly = colorCount === 0;
       if (isDepthOnly) {
         assert.ok(desc.depthStencil, "depth-only renderPipeline must have depthStencil");
-      } else {
+      }
+      if (hasFragment) {
         assert.equal(desc.fragment.module.__kind, "shaderModule");
         assert.ok(desc.fragment.entryPoint.length > 0, "fragment entryPoint must be non-empty");
-        assert.ok(Array.isArray(desc.fragment.targets) && desc.fragment.targets.length > 0);
-      }
-      let autoLayouts = null;
-      if (desc.layout === "auto") {
-        if (!isDepthOnly && desc.fragment.module === desc.vertex.module) {
-          autoLayouts = extractWgslUsedBindings(desc.vertex.module.code, [
-            desc.vertex.entryPoint,
-            desc.fragment.entryPoint,
-          ]);
-        } else {
-          autoLayouts = extractWgslUsedBindings(desc.vertex.module.code, [desc.vertex.entryPoint]);
-          if (!isDepthOnly) {
-            const fragLayouts = extractWgslUsedBindings(desc.fragment.module.code, [desc.fragment.entryPoint]);
-            if (fragLayouts) {
-              if (!autoLayouts) autoLayouts = new Map();
-              for (const [g, set] of fragLayouts) {
-                if (!autoLayouts.has(g)) autoLayouts.set(g, new Set());
-                for (const b of set) autoLayouts.get(g).add(b);
-              }
-            }
-          }
-        }
+        assert.ok(Array.isArray(desc.fragment.targets), "fragment.targets must be an array");
       }
       const pipe = {
         __kind: "renderPipeline",
         id: nextHandle++,
         desc,
         isDepthOnly,
-        autoLayouts,
-        getBindGroupLayout(index) {
-          assert.ok(Number.isInteger(index) && index >= 0);
-          const bindings = autoLayouts ? (autoLayouts.get(index) || new Set()) : null;
-          return { __kind: "bindGroupLayout", ownerKind: "render", ownerId: pipe.id, index, bindings };
-        },
       };
       log.renderPipelines.push(pipe);
       return pipe;
     },
     createComputePipeline(desc) {
+      assert.notEqual(desc.layout, "auto", "auto-layout is forbidden; createComputePipeline must use an explicit GPUPipelineLayout");
+      assert.equal(desc?.layout?.__kind, "pipelineLayout", "computePipeline layout must be GPUPipelineLayout");
       assert.equal(desc?.compute?.module?.__kind, "shaderModule", "computePipeline compute.module must be GPUShaderModule");
       assert.ok(typeof desc.compute.entryPoint === "string" && desc.compute.entryPoint.length > 0);
-      const autoLayouts = desc.layout === "auto"
-        ? extractWgslUsedBindings(desc.compute.module.code, [desc.compute.entryPoint])
-        : null;
       const pipe = {
         __kind: "computePipeline",
         id: nextHandle++,
         desc,
-        autoLayouts,
-        getBindGroupLayout(index) {
-          assert.ok(Number.isInteger(index) && index >= 0);
-          const bindings = autoLayouts ? (autoLayouts.get(index) || new Set()) : null;
-          return { __kind: "bindGroupLayout", ownerKind: "compute", ownerId: pipe.id, index, bindings };
-        },
       };
       log.computePipelines.push(pipe);
       return pipe;
@@ -355,29 +350,22 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
     createBindGroup(desc) {
       assert.equal(desc?.layout?.__kind, "bindGroupLayout", "createBindGroup requires GPUBindGroupLayout");
       assert.ok(Array.isArray(desc.entries), "createBindGroup requires entries array");
-      const allowedBindings = desc.layout.bindings instanceof Set
-        ? desc.layout.bindings
-        : Array.isArray(desc.layout.entries)
-          ? new Set(desc.layout.entries.map((e) => e.binding))
-          : null;
+      const expectedByBinding = new Map(desc.layout.entries.map((e) => [e.binding, e]));
       const seenBindings = new Set();
       for (const e of desc.entries) {
         assert.ok(Number.isInteger(e.binding) && e.binding >= 0);
-        if (allowedBindings) {
-          assert.ok(allowedBindings.has(e.binding),
-            `binding index ${e.binding} not present in the bind group layout`);
-        }
+        const layoutEntry = expectedByBinding.get(e.binding);
+        assert.ok(layoutEntry, `binding index ${e.binding} not present in the bind group layout`);
+        assert.ok(!seenBindings.has(e.binding), `duplicate binding index ${e.binding} in bind group`);
         seenBindings.add(e.binding);
         if (e.resource?.buffer) {
+          assert.ok(layoutEntry.buffer, `binding ${e.binding} expects non-buffer resource per layout`);
           assert.equal(e.resource.buffer.__kind, "buffer");
           assert.ok(!e.resource.buffer.destroyed, "bindGroup references destroyed buffer");
-        } else {
-          assert.ok(
-            e.resource?.__kind === "textureView" || e.resource?.__kind === "sampler",
-            `invalid bindGroup resource: ${JSON.stringify(e.resource)}`,
-          );
+        } else if (e.resource?.__kind === "textureView") {
+          assert.ok(layoutEntry.texture, `binding ${e.binding} expects non-texture resource per layout`);
+          assert.ok(!e.resource.texture?.destroyed, "bindGroup references destroyed texture");
           if (
-            e.resource?.__kind === "textureView" &&
             e.resource.format?.includes("depth") &&
             e.resource.format?.includes("stencil")
           ) {
@@ -386,12 +374,20 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
               `depth-stencil texture view bound for sampling must select a single aspect, got "${e.resource.aspect}"`,
             );
           }
+        } else if (e.resource?.__kind === "sampler") {
+          assert.ok(layoutEntry.sampler, `binding ${e.binding} expects non-sampler resource per layout`);
+          const isCmp = e.resource.desc?.compare !== undefined;
+          if (layoutEntry.sampler.type === "comparison") {
+            assert.ok(isCmp, `binding ${e.binding} requires a comparison sampler`);
+          } else {
+            assert.ok(!isCmp, `binding ${e.binding} cannot bind a comparison sampler to a non-comparison layout entry`);
+          }
+        } else {
+          assert.fail(`invalid bindGroup resource: ${JSON.stringify(e.resource)}`);
         }
       }
-      if (allowedBindings) {
-        for (const req of allowedBindings) {
-          assert.ok(seenBindings.has(req), `bind group missing required layout binding ${req}`);
-        }
+      for (const req of expectedByBinding.keys()) {
+        assert.ok(seenBindings.has(req), `bind group missing required layout binding ${req}`);
       }
       const bg = { __kind: "bindGroup", id: nextHandle++, layout: desc.layout, entries: desc.entries };
       log.bindGroups.push(bg);
@@ -453,6 +449,11 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
               passW = dsa.view.width;
               passH = dsa.view.height;
             }
+            if (dsa.depthReadOnly === true) {
+              assert.equal(dsa.depthLoadOp, undefined, "depthReadOnly pass must omit depthLoadOp");
+              assert.equal(dsa.depthStoreOp, undefined, "depthReadOnly pass must omit depthStoreOp");
+              assert.equal(dsa.depthClearValue, undefined, "depthReadOnly pass must omit depthClearValue");
+            }
             if (dsa.view.format && dsa.view.format.includes("stencil")) {
               assert.ok(dsa.stencilLoadOp === "clear" || dsa.stencilLoadOp === "load",
                 "stencilLoadOp must be set for depth-stencil format");
@@ -489,6 +490,9 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             setPipeline(pipe) {
               assert.ok(!rec.ended, "setPipeline after pass.end()");
               assert.equal(pipe?.__kind, "renderPipeline");
+              if (desc.depthStencilAttachment?.depthReadOnly === true && pipe.desc.depthStencil?.depthWriteEnabled) {
+                assert.fail("cannot bind depthWriteEnabled pipeline in a depthReadOnly render pass");
+              }
               if (!pipe.isDepthOnly && desc.colorAttachments.length > 0) {
                 assert.equal(pipe.desc.fragment.targets.length, desc.colorAttachments.length,
                   "pipeline target count must match render pass colorAttachments");
@@ -535,6 +539,15 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
             draw(vertexCount, instanceCount, firstVertex, firstInstance) {
               assert.ok(!rec.ended, "draw after pass.end()");
               assert.ok(rec.pipelines.length > 0, "draw without active render pipeline");
+              const pipeLayouts = currentPipeline.desc.layout.bindGroupLayouts;
+              for (let gi = 0; gi < pipeLayouts.length; gi++) {
+                const bound = currentBindGroups.get(gi);
+                assert.ok(bound, `draw missing bind group at index ${gi}`);
+                assert.ok(
+                  bound.layout.id === pipeLayouts[gi].id || bglEntriesEqual(bound.layout.entries, pipeLayouts[gi].entries),
+                  `draw bind group ${gi} layout mismatch: expected ${pipeLayouts[gi].id}, got ${bound.layout.id}`,
+                );
+              }
               rec.draws.push({
                 vertexCount,
                 instanceCount,
@@ -548,6 +561,15 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
               assert.ok(!rec.ended, "drawIndexed after pass.end()");
               assert.ok(rec.pipelines.length > 0, "drawIndexed without active render pipeline");
               assert.ok(rec.indexBuffers.length > 0, "drawIndexed without bound index buffer");
+              const pipeLayouts = currentPipeline.desc.layout.bindGroupLayouts;
+              for (let gi = 0; gi < pipeLayouts.length; gi++) {
+                const bound = currentBindGroups.get(gi);
+                assert.ok(bound, `drawIndexed missing bind group at index ${gi}`);
+                assert.ok(
+                  bound.layout.id === pipeLayouts[gi].id || bglEntriesEqual(bound.layout.entries, pipeLayouts[gi].entries),
+                  `drawIndexed bind group ${gi} layout mismatch: expected ${pipeLayouts[gi].id}, got ${bound.layout.id}`,
+                );
+              }
               rec.indexedDraws.push({
                 indexCount,
                 instanceCount,
@@ -640,8 +662,8 @@ function createStrictMockGpuDevice(swapchainFormat = "bgra8unorm", { swapchainWi
         copyTextureToTexture(src, dst, size) {
           assert.ok(!finished, "copyTextureToTexture on finished encoder");
           assert.equal(activePass, null, "copyTextureToTexture inside active pass");
-          assert.equal(src?.texture?.__kind, "texture");
-          assert.equal(dst?.texture?.__kind, "texture");
+          assert.ok(src?.texture?.__kind === "texture" || src?.texture?.__kind === "swapchainTexture");
+          assert.ok(dst?.texture?.__kind === "texture" || dst?.texture?.__kind === "swapchainTexture");
           assert.ok(!src.texture.destroyed && !dst.texture.destroyed);
           assert.ok((src.texture.usage & 0x0001) !== 0, "copyTextureToTexture src lacks COPY_SRC usage");
           assert.ok((dst.texture.usage & 0x0002) !== 0, "copyTextureToTexture dst lacks COPY_DST usage");
@@ -706,7 +728,7 @@ assert.ok(
   log.samplers.some((s) => s.desc.magFilter === "nearest" && s.desc.minFilter === "nearest" && s.desc.mipmapFilter === "nearest"),
   "nearest sampler must set mipmapFilter: 'nearest'",
 );
-assert.ok(log.bindGroups.length >= 4, `expected at least 4 materialized bind groups, got ${log.bindGroups.length}`);
+assert.equal(log.bindGroups.length, 3, `expected 3 eagerly created bind groups (shadow, lit, compute), got ${log.bindGroups.length}`);
 
 assert.equal(log.renderPasses.length, 3, "expected 3 render passes (shadow, HDR lit, swapchain)");
 assert.ok(log.renderPasses[0].depthOnly && log.renderPasses[0].ended, "pass 0 must be depth-only shadow pass");
@@ -768,7 +790,7 @@ const pipeExec = createBloodyWebGpuExecutor(pipeMock.device, pipeMock.ctx, "bgra
   for (const code of BLEND_CODES) {
     // Single target with instance + vertex buffer layouts and depth bias
     b.op(WASM_OP.CREATE_RENDER_PIPELINE, (p) =>
-      p.u(id++).u(1).u(1).u(1).u(2).u(1).u(4).u(2).f(1.5).f(0.0).u(0).u(0).u(0).u(1).u(2)
+      p.u(id++).u(1).u(1).u(1).u(2).u(1).u(4).u(2).f(1.5).f(0.0).u(0).u(0).u(0).u(1).u(2).u(0)
         .u(0).u(code)
         .u(12).u(0).u(1).u(0).u(0).u(1)
         .u(16).u(1).u(1).u(1).u(0).u(2)
@@ -776,7 +798,7 @@ const pipeExec = createBloodyWebGpuExecutor(pipeMock.device, pipeMock.ctx, "bgra
     );
     // 2-target MRT with per-target blend modes
     b.op(WASM_OP.CREATE_RENDER_PIPELINE, (p) =>
-      p.u(id++).u(1).u(2).u(1).u(2).u(1).u(0).u(0).f(0.0).f(0.0).u(0).u(0).u(0).u(1).u(1)
+      p.u(id++).u(1).u(2).u(1).u(2).u(1).u(0).u(0).f(0.0).f(0.0).u(0).u(0).u(0).u(1).u(1).u(0)
         .u(0).u(code).u(3).u(BLEND_OPAQUE)
         .u(12).u(0).u(1).u(0).u(0).u(1)
         .s("main").s("main"),
@@ -932,10 +954,23 @@ for (const [file, fn] of [
 assert.deepEqual(blendStateFromCode(BLEND_MULTIPLY).color, { srcFactor: "dst", dstFactor: "one-minus-src-alpha", operation: "add" });
 
 // 8. Regression tests for S8-67..S8-78 (WebGPU & Web2D)
-// Helpers for unified CREATE_RENDER_PIPELINE and BEGIN_RENDER_PASS_FULL payloads in CmdBuilder
-function encSimplePipe(p, id, shaderId, colorFmts = [1], { sampleCount = 1, blend = 0, vs = "vs", fs = "fs" } = {}) {
-  p.u(id).u(shaderId).u(colorFmts.length).u(0).u(2).u(0).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(sampleCount).u(0);
+// Helpers for unified CREATE_BIND_GROUP_LAYOUT, CREATE_RENDER_PIPELINE, and BEGIN_RENDER_PASS_FULL payloads
+function encBgl(p, id, entries) {
+  p.u(id).u(entries.length);
+  for (const e of entries) {
+    p.u(e.binding).u(e.vis).u(e.kind).u(e.p0 ?? 0).u(e.p1 ?? 0).u(e.p2 ?? 0);
+  }
+}
+function encSimplePipe(
+  p,
+  id,
+  shaderId,
+  colorFmts = [1],
+  { sampleCount = 1, blend = 0, vs = "vs", fs = "fs", bgls = [], hasDepth = 0, depthFmt = 2, depthWrite = 0 } = {},
+) {
+  p.u(id).u(shaderId).u(colorFmts.length).u(hasDepth).u(depthFmt).u(depthWrite).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(sampleCount).u(0).u(bgls.length);
   for (const fmt of colorFmts) p.u(fmt).u(blend);
+  for (const bglId of bgls) p.u(bglId);
   p.s(vs).s(fs);
 }
 function encPass(p, colors, depth = null) {
@@ -946,9 +981,9 @@ function encPass(p, colors, depth = null) {
     p.u(c.target).u(hasRes).u(c.resolve ?? 0).u(c.load ?? 0).u(c.store ?? 0).f(cl[0]).f(cl[1]).f(cl[2]).f(cl[3]);
   }
   if (depth) {
-    p.u(1).u(depth.target).u(depth.load ?? 0).u(depth.store ?? 0).f(depth.clear ?? 1);
+    p.u(1).u(depth.target).u(depth.load ?? 0).u(depth.store ?? 0).f(depth.clear ?? 1).u(depth.readOnly ? 1 : 0);
   } else {
-    p.u(0).u(0).u(0).u(0).f(1);
+    p.u(0).u(0).u(0).u(0).f(1).u(0);
   }
 }
 
@@ -986,10 +1021,14 @@ function encPass(p, colors, depth = null) {
   const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
   const b = new CmdBuilder()
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s("wgsl"))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 10, [
+      { binding: 0, vis: 2, kind: 3, p0: 0, p1: 2, p2: 0 }, // cube float
+      { binding: 1, vis: 2, kind: 3, p0: 0, p1: 1, p2: 0 }, // 2d-array float
+    ]))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1], { bgls: [10] }))
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(6).u(4).u(4).u(6).u(2).u(0).q(6).u(1).u(1)) // cube
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(7).u(4).u(4).u(1).u(1).u(0).q(6).u(1).u(1)) // 1-layer 2d-array
-    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(2).u(0).u(2).u(6).q(0).q(0).u(1).u(2).u(7).q(0).q(0))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(10).u(2).u(0).u(2).u(6).q(0).q(0).u(1).u(2).u(7).q(0).q(0))
     .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
@@ -1096,31 +1135,68 @@ function encPass(p, colors, depth = null) {
   ex.destroy();
 }
 
-// 9. Round 2 regressions: R2-S8-1, R2-S8-7, R2-S8-8, R2-S8-9..13
-// R2-S8-7: strict mock rejects bind group entries omitted from auto layout (unused shader bindings)
+// 9. Explicit BindGroupLayout contracts: shared layout with unused binding succeeds,
+// incompatible bindings fail eagerly at CREATE_BIND_GROUP, and destroyed handles fail safely.
 {
   const m = createStrictMockGpuDevice("bgra8unorm");
   const ex = createBloodyWebGpuExecutor(m.device, m.ctx, "bgra8unorm");
-  const unusedBindingWgsl = `
-@group(0) @binding(0) var<uniform> u_used: vec4<f32>;
-@group(0) @binding(1) var unused_tex: texture_2d<f32>;
-@vertex fn vs() -> @builtin(position) vec4<f32> { return u_used; }
+  const sharedWgslA = `
+@group(0) @binding(0) var<uniform> u0: vec4<f32>;
+@group(0) @binding(1) var<uniform> u1: vec4<f32>;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return u0; }
+@fragment fn fs() -> @location(0) vec4<f32> { return u1; }
+`;
+  const sharedWgslB = `
+@group(0) @binding(0) var<uniform> u0: vec4<f32>;
+@vertex fn vs() -> @builtin(position) vec4<f32> { return u0; }
 @fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }
 `;
-  const bad = new CmdBuilder()
-    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(unusedBindingWgsl))
+  const sharedOk = new CmdBuilder()
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(sharedWgslA))
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(2).u(0).s(sharedWgslB))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 10, [
+      { binding: 0, vis: 3, kind: 0 },
+      { binding: 1, vis: 2, kind: 0 },
+    ]))
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(2).q(16).q(0x48))
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(3).u(2).u(2).u(0).q(0x06).u(1).u(1))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
-    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(2).u(0).u(1).u(2).q(0).q(16).u(1).u(2).u(3).q(0).q(0))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1], { bgls: [10] }))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 2, 2, [1], { bgls: [10] }))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(10).u(2).u(0).u(1).u(2).q(0).q(16).u(1).u(1).u(2).q(0).q(16))
     .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(1))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(2))
+    .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(1))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
     .op(WASM_OP.SUBMIT, (p) => p.q(1));
-  assert.throws(() => ex.executeBytes(bad.bytes()), /binding index 1 not present in the bind group layout/,
-    "R2-S8-7: strict mock must reject bind group entries dropped by layout:'auto'");
+  ex.executeBytes(sharedOk.bytes());
+  assert.equal(m.log.renderPasses[0].draws.length, 2, "two pipelines sharing one explicit BindGroupLayout must draw cleanly");
+  assert.equal(m.log.bindGroups.length, 1, "bind group must be created once eagerly without per-pipeline cloning");
+
+  // Incompatible binding kind fails eagerly at CREATE_BIND_GROUP.
+  const badKind = new CmdBuilder()
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(2).u(10).u(2).u(0).u(1).u(2).q(0).q(16).u(1).u(2).u(3).q(0).q(0));
+  assert.throws(() => ex.executeBytes(badKind.bytes()), /non-texture resource/,
+    "incompatible binding resource kind must fail eagerly at CREATE_BIND_GROUP");
+
+  // Destroyed texture referenced by CREATE_BIND_GROUP fails cleanly.
+  const staleTexCmds = new CmdBuilder()
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 11, [{ binding: 0, vis: 2, kind: 3, p0: 0, p1: 0, p2: 0 }]))
+    .op(WASM_OP.DESTROY_TEXTURE, (p) => p.u(3))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(3).u(11).u(1).u(0).u(2).u(3).q(0).q(0));
+  assert.throws(() => ex.executeBytes(staleTexCmds.bytes()), /unknown or destroyed texture/,
+    "destroyed texture handle in CREATE_BIND_GROUP must fail cleanly");
+
+  // Destroyed BindGroupLayout referenced by CREATE_BIND_GROUP fails cleanly.
+  const staleBglCmds = new CmdBuilder()
+    .op(WASM_OP.DESTROY_BIND_GROUP_LAYOUT, (p) => p.u(10))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(4).u(10).u(2).u(0).u(1).u(2).q(0).q(16).u(1).u(1).u(2).q(0).q(16));
+  assert.throws(() => ex.executeBytes(staleBglCmds.bytes()), /unknown or destroyed bind group layout|unknown bindGroupLayout/,
+    "destroyed BindGroupLayout handle in CREATE_BIND_GROUP must fail cleanly");
+
   ex.destroy();
 }
 
@@ -1292,10 +1368,15 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(51).q(16).q(0x48))
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(50).u(0).s(swWgslA))
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(51).u(0).s(swWgslB))
-    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(50).u(50).s("main"))
-    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(51).u(51).s("main"))
-    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(50).u(1).u(0).u(1).u(50).q(0).q(16))
-    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(51).u(2).u(0).u(1).u(50).q(0).q(16).u(1).u(1).u(51).q(0).q(16))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 50, [{ binding: 0, vis: 4, kind: 2 }]))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 51, [
+      { binding: 0, vis: 4, kind: 2 },
+      { binding: 1, vis: 4, kind: 0 },
+    ]))
+    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(50).u(50).u(1).u(50).s("main"))
+    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(51).u(51).u(1).u(51).s("main"))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(50).u(50).u(1).u(0).u(1).u(50).q(0).q(16))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(51).u(51).u(2).u(0).u(1).u(50).q(0).q(16).u(1).u(1).u(51).q(0).q(16))
     .op(WASM_OP.BEGIN_COMPUTE)
     .op(WASM_OP.SET_COMPUTE_PIPELINE, (p) => p.u(50))
     .op(WASM_OP.SET_COMPUTE_BIND_GROUP, (p) => p.u(0).u(50))
@@ -1306,10 +1387,15 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
     .op(WASM_OP.END_COMPUTE)
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(52).u(0).s(swRenderA))
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(53).u(0).s(swRenderB))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 52, 52, [0]))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 53, 53, [0]))
-    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(52).u(1).u(0).u(1).u(51).q(0).q(16))
-    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(53).u(2).u(0).u(1).u(51).q(0).q(16).u(1).u(1).u(51).q(0).q(16))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 52, [{ binding: 0, vis: 3, kind: 0 }]))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 53, [
+      { binding: 0, vis: 1, kind: 0 },
+      { binding: 1, vis: 2, kind: 0 },
+    ]))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 52, 52, [0], { bgls: [52] }))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 53, 53, [0], { bgls: [53] }))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(52).u(52).u(1).u(0).u(1).u(51).q(0).q(16))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(53).u(53).u(2).u(0).u(1).u(51).q(0).q(16).u(1).u(1).u(51).q(0).q(16))
     .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(52))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(52))
@@ -1351,10 +1437,14 @@ struct MrtOut { @location(0) a: vec4<f32>, @location(1) b: vec4<f32> };
 `;
   const b = new CmdBuilder()
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(wgsl))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 20, [
+      { binding: 0, vis: 2, kind: 3, p0: 2, p1: 0, p2: 0 }, // depth 2d
+      { binding: 1, vis: 2, kind: 3, p0: 2, p1: 1, p2: 0 }, // depth 2d-array
+    ]))
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(20).u(16).u(16).u(10).q(0x14).u(1).u(1)) // depth24plus-stencil8
     .op(WASM_OP.CREATE_TEXTURE_ARRAY, (p) => p.u(21).u(16).u(16).u(2).u(1).u(10).q(0x14).u(1).u(1)) // 2d-array depth24plus-stencil8
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
-    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(2).u(0).u(2).u(20).q(0).q(0).u(1).u(2).u(21).q(0).q(0))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1], { bgls: [20] }))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(1).u(20).u(2).u(0).u(2).u(20).q(0).q(0).u(1).u(2).u(21).q(0).q(0))
     .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [], { target: 20 }))
     .op(WASM_OP.END_RENDER_PASS)
     .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
@@ -1412,11 +1502,21 @@ reuploadExec.destroy();
 `;
   const samplerAllCmds = new CmdBuilder()
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(1).u(0).s(allSamplersWgsl))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 10, [
+      { binding: 0, vis: 2, kind: 4, p0: 0 },
+      { binding: 1, vis: 2, kind: 4, p0: 0 },
+      { binding: 2, vis: 2, kind: 4, p0: 0 },
+      { binding: 3, vis: 2, kind: 4, p0: 0 },
+      { binding: 4, vis: 2, kind: 4, p0: 2 },
+      { binding: 5, vis: 2, kind: 4, p0: 0 },
+      { binding: 6, vis: 2, kind: 3, p0: 0, p1: 0, p2: 0 },
+      { binding: 7, vis: 2, kind: 3, p0: 2, p1: 0, p2: 0 },
+    ]))
     .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(10).u(2).u(2).u(0).q(0x06).u(1).u(1))
-    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(11).u(2).u(2).u(3).q(0x14).u(1).u(1))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1]))
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(11).u(2).u(2).u(2).q(0x14).u(1).u(1))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 1, 1, [1], { bgls: [10] }))
     .op(WASM_OP.CREATE_BIND_GROUP, (p) => p
-      .u(1).u(8)
+      .u(1).u(10).u(8)
       .u(0).u(3).u(0).q(0).q(0)
       .u(1).u(3).u(1).q(0).q(0)
       .u(2).u(3).u(2).q(0).q(0)
@@ -1474,31 +1574,40 @@ assert.ok(
   "PBR frame must create ComparisonLessEqual shadow sampler with linear mipmapFilter",
 );
 
-const pbrMainBindGroup = pbrLog.bindGroups.find((bg) => {
-  const b3 = bg.entries.find((e) => e.binding === 3);
+const pbrSceneBindGroup = pbrLog.bindGroups.find((bg) => {
   const b13 = bg.entries.find((e) => e.binding === 13);
-  const b16 = bg.entries.find((e) => e.binding === 16);
   const b17 = bg.entries.find((e) => e.binding === 17);
   return (
-    b3?.resource?.__kind === "sampler" &&
-    b3.resource.desc.magFilter === "nearest" &&
-    b3.resource.desc.mipmapFilter === "nearest" &&
-    b3.resource.desc.addressModeU === "clamp-to-edge" &&
     b13?.resource?.__kind === "sampler" &&
     b13.resource.desc.compare === "less-equal" &&
     b13.resource.desc.mipmapFilter === "linear" &&
-    b16?.resource?.__kind === "sampler" &&
-    b16.resource.desc.magFilter === "linear" &&
-    b16.resource.desc.mipmapFilter === "linear" &&
     b17?.resource?.buffer?.__kind === "buffer" &&
     (b17.resource.size === undefined || b17.resource.size >= 32)
   );
 });
 assert.ok(
-  pbrMainBindGroup,
-  "PBR frame must materialize a main bind group with binding 3 (NearestClamp), binding 13 (ComparisonLessEqual), binding 16 (mat_env_samp), and binding 17 (pbr_fog buffer)",
+  pbrSceneBindGroup,
+  "PBR frame must materialize a @group(0) scene bind group with binding 13 (ComparisonLessEqual) and binding 17 (pbr_fog buffer)",
 );
-const fogEntry = pbrMainBindGroup.entries.find((e) => e.binding === 17);
+const pbrMaterialBindGroup = pbrLog.bindGroups.find((bg) => {
+  const b1 = bg.entries.find((e) => e.binding === 1);
+  const b6 = bg.entries.find((e) => e.binding === 6);
+  return (
+    bg.entries.length === 7 &&
+    b1?.resource?.__kind === "sampler" &&
+    b1.resource.desc.magFilter === "nearest" &&
+    b1.resource.desc.mipmapFilter === "nearest" &&
+    b1.resource.desc.addressModeU === "clamp-to-edge" &&
+    b6?.resource?.__kind === "sampler" &&
+    b6.resource.desc.magFilter === "linear" &&
+    b6.resource.desc.mipmapFilter === "linear"
+  );
+});
+assert.ok(
+  pbrMaterialBindGroup,
+  "PBR frame must materialize a @group(1) material bind group with binding 1 (NearestClamp) and binding 6 (mat_env_samp)",
+);
+const fogEntry = pbrSceneBindGroup.entries.find((e) => e.binding === 17);
 const fogDv = new DataView(
   fogEntry.resource.buffer.bytes.buffer,
   fogEntry.resource.buffer.bytes.byteOffset + (fogEntry.resource.offset ?? 0),
@@ -1535,7 +1644,7 @@ assert.ok(
   `PBR HDR main pass must draw cube, alpha-masked sprite, two opaque custom cubes, and one blended custom quad, got ${pbrHdrPass.indexedDraws.length} indexed draws`,
 );
 
-// Verify M2 custom lit PBR materials share one shader pipeline across two distinct @group(1) uniform buffers.
+// Verify M2 custom lit PBR materials share one shader pipeline across two distinct @group(2) uniform buffers.
 const customMatShaders = pbrLog.shaders.filter((s) => s.code.includes("u_custom_tint"));
 assert.equal(customMatShaders.length, 1, `expected exactly 1 custom material shader module, got ${customMatShaders.length}`);
 const customMatShader = customMatShaders[0];
@@ -1558,8 +1667,8 @@ assert.equal(
   "both custom-material draws must share the same compiled render pipeline",
 );
 assert.ok(
-  customDraws[0].pipeline.autoLayouts?.get(1)?.has(0),
-  "custom material pipeline auto layout must include @group(1) @binding(0)",
+  customDraws[0].pipeline.desc.layout.bindGroupLayouts[2]?.entries?.some((e) => e.binding === 0),
+  "custom material pipeline explicit @group(2) layout must include @binding(0)",
 );
 
 // Verify static blended custom PBR material compiles 3 alpha-blended pipelines, skips shadow/prepass, and draws in the transparent section.
@@ -1597,33 +1706,30 @@ for (const dp of pbrDepthOnlyPasses) {
   );
 }
 
-const group1Binds = pbrHdrPass.bindGroups.filter((b) => b.index === 1);
-assert.equal(group1Binds.length, 3, `expected 3 @group(1) bind group binds in PBR HDR pass (2 opaque + 1 blended), got ${group1Binds.length}`);
-const customBg1 = customDraws[0].bindGroups.get(1);
-const customBg2 = customDraws[1].bindGroups.get(1);
-const customBlendBg = customBlendDraws[0].bindGroups.get(1);
-assert.ok(customBg1 && customBg2 && customBlendBg, "all custom-material draws must bind @group(1)");
-assert.equal(group1Binds[0].bg.id, customBg1.id, "first @group(1) setBindGroup must match first opaque custom draw");
-assert.equal(group1Binds[1].bg.id, customBg2.id, "second @group(1) setBindGroup must match second opaque custom draw");
-assert.equal(group1Binds[2].bg.id, customBlendBg.id, "third @group(1) setBindGroup must match blended custom draw");
-assert.equal(customBlendBg.layout.ownerId, customBlendDraws[0].pipeline.id, "blended @group(1) bind group must match blended pipeline layout");
-assert.equal(customBlendBg.layout.index, 1, "blended bind group must target group index 1");
+const group2Binds = pbrHdrPass.bindGroups.filter((b) => b.index === 2);
+assert.equal(group2Binds.length, 3, `expected 3 @group(2) bind group binds in PBR HDR pass (2 opaque + 1 blended), got ${group2Binds.length}`);
+const customBg1 = customDraws[0].bindGroups.get(2);
+const customBg2 = customDraws[1].bindGroups.get(2);
+const customBlendBg = customBlendDraws[0].bindGroups.get(2);
+assert.ok(customBg1 && customBg2 && customBlendBg, "all custom-material draws must bind @group(2)");
+assert.equal(group2Binds[0].bg.id, customBg1.id, "first @group(2) setBindGroup must match first opaque custom draw");
+assert.equal(group2Binds[1].bg.id, customBg2.id, "second @group(2) setBindGroup must match second opaque custom draw");
+assert.equal(group2Binds[2].bg.id, customBlendBg.id, "third @group(2) setBindGroup must match blended custom draw");
+assert.equal(customBlendBg.layout.id, customBlendDraws[0].pipeline.desc.layout.bindGroupLayouts[2].id, "blended @group(2) bind group must match blended pipeline explicit layout");
 const customBlendEntry = customBlendBg.entries.find((e) => e.binding === 0);
-assert.equal(customBlendEntry?.resource?.buffer?.__kind, "buffer", "blended @group(1) binding 0 must bind a uniform buffer");
+assert.equal(customBlendEntry?.resource?.buffer?.__kind, "buffer", "blended @group(2) binding 0 must bind a uniform buffer");
 assert.ok(customBlendEntry.resource.buffer.destroyed, "blended custom uniform buffer must be destroyed on teardown");
-assert.notEqual(customBg1.id, customBg2.id, "the two custom-material draws must bind distinct @group(1) bind groups");
-assert.equal(customBg1.layout.ownerId, customDraws[0].pipeline.id, "custom @group(1) bind group 1 must match shared pipeline layout");
-assert.equal(customBg1.layout.index, 1, "custom bind group 1 must target group index 1");
-assert.equal(customBg2.layout.ownerId, customDraws[1].pipeline.id, "custom @group(1) bind group 2 must match shared pipeline layout");
-assert.equal(customBg2.layout.index, 1, "custom bind group 2 must target group index 1");
+assert.notEqual(customBg1.id, customBg2.id, "the two custom-material draws must bind distinct @group(2) bind groups");
+assert.equal(customBg1.layout.id, customDraws[0].pipeline.desc.layout.bindGroupLayouts[2].id, "custom @group(2) bind group 1 must match shared pipeline explicit layout");
+assert.equal(customBg2.layout.id, customDraws[1].pipeline.desc.layout.bindGroupLayouts[2].id, "custom @group(2) bind group 2 must match shared pipeline explicit layout");
 
 const customEntry1 = customBg1.entries.find((e) => e.binding === 0);
 const customEntry2 = customBg2.entries.find((e) => e.binding === 0);
-assert.equal(customEntry1?.resource?.buffer?.__kind, "buffer", "custom @group(1) binding 0 draw 1 must bind a buffer");
-assert.equal(customEntry2?.resource?.buffer?.__kind, "buffer", "custom @group(1) binding 0 draw 2 must bind a buffer");
+assert.equal(customEntry1?.resource?.buffer?.__kind, "buffer", "custom @group(2) binding 0 draw 1 must bind a buffer");
+assert.equal(customEntry2?.resource?.buffer?.__kind, "buffer", "custom @group(2) binding 0 draw 2 must bind a buffer");
 const customBuf1 = customEntry1.resource.buffer;
 const customBuf2 = customEntry2.resource.buffer;
-assert.notEqual(customBuf1.id, customBuf2.id, "the two @group(1) bind groups must reference distinct uniform buffers");
+assert.notEqual(customBuf1.id, customBuf2.id, "the two @group(2) bind groups must reference distinct uniform buffers");
 assert.ok((customBuf1.usage & 0x0040) !== 0, "custom material buffer 1 must have UNIFORM usage");
 assert.ok((customBuf2.usage & 0x0040) !== 0, "custom material buffer 2 must have UNIFORM usage");
 assert.ok(customBuf1.destroyed && customBuf2.destroyed, "both custom material uniform buffers must be destroyed on teardown");
@@ -1679,7 +1785,8 @@ assert.equal(pbrHudExec.resources.textures.size, 0, "teardown must leave zero le
 assert.equal(pbrHudExec.resources.shaders.size, 0, "teardown must leave zero leaked shader handles");
 assert.equal(pbrHudExec.resources.renderPipelines.size, 0, "teardown must leave zero leaked render pipeline handles");
 assert.equal(pbrHudExec.resources.computePipelines.size, 0, "teardown must leave zero leaked compute pipeline handles");
-assert.equal(pbrHudExec.resources.bindGroupSpecs.size, 0, "teardown must leave zero leaked bind group handles");
+assert.equal(pbrHudExec.resources.bindGroups.size, 0, "teardown must leave zero leaked bind group handles");
+assert.equal(pbrHudExec.resources.bindGroupLayouts.size, 0, "teardown must leave zero leaked bind group layout handles");
 pbrHudExec.destroy();
 
 // Verify swapchain format adaptation when browser canvas format is rgba8unorm instead of bgra8unorm
@@ -1696,7 +1803,8 @@ assert.equal(pbrHudRgbaExec.resources.buffers.size, 0, "rgba8unorm replay must l
 assert.equal(pbrHudRgbaExec.resources.textures.size, 0, "rgba8unorm replay must leave zero leaked textures");
 assert.equal(pbrHudRgbaExec.resources.shaders.size, 0, "rgba8unorm replay must leave zero leaked shaders");
 assert.equal(pbrHudRgbaExec.resources.renderPipelines.size, 0, "rgba8unorm replay must leave zero leaked render pipelines");
-assert.equal(pbrHudRgbaExec.resources.bindGroupSpecs.size, 0, "rgba8unorm replay must leave zero leaked bind groups");
+assert.equal(pbrHudRgbaExec.resources.bindGroups.size, 0, "rgba8unorm replay must leave zero leaked bind groups");
+assert.equal(pbrHudRgbaExec.resources.bindGroupLayouts.size, 0, "rgba8unorm replay must leave zero leaked bind group layouts");
 pbrHudRgbaExec.destroy();
 
 // 13. Round 1 fuzz consensus regressions: S4-1, S4-2, S4-3, S4-7, S4-8
@@ -1732,12 +1840,12 @@ pbrHudRgbaExec.destroy();
 
   const overrunCases = [
     ["COMPILE_SHADER codeLen", new CmdBuilder().op(WASM_OP.COMPILE_SHADER, (p) => p.u(2).u(0).u(999).raw([65, 66, 67, 68]))],
-    ["CREATE_COMPUTE_PIPELINE entryLen", new CmdBuilder().op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(2).u(1).u(64).raw([109, 97, 105, 110]))],
-    ["CREATE_BIND_GROUP entryCount", new CmdBuilder().op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(2).u(5))],
-    ["CREATE_RENDER_PIPELINE colorCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(10).u(0).u(2).u(0).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(1).u(0).u(0).u(0))],
-    ["CREATE_RENDER_PIPELINE vbufCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(0).u(1).u(2).u(1).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(1).u(5).u(0).u(0))],
-    ["CREATE_RENDER_PIPELINE vsLen", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(0).u(1).u(2).u(1).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(1).u(0).u(100).u(0))],
-    ["BEGIN_RENDER_PASS_FULL count", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(4).u(0).u(0).u(0).u(0).f(1))],
+    ["CREATE_COMPUTE_PIPELINE entryLen", new CmdBuilder().op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(2).u(1).u(0).u(64).raw([109, 97, 105, 110]))],
+    ["CREATE_BIND_GROUP entryCount", new CmdBuilder().op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(2).u(1).u(5))],
+    ["CREATE_RENDER_PIPELINE colorCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(10).u(0).u(2).u(0).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(1).u(0).u(0).u(0).u(0))],
+    ["CREATE_RENDER_PIPELINE vbufCount", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(0).u(1).u(2).u(1).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(1).u(5).u(0).u(0).u(0))],
+    ["CREATE_RENDER_PIPELINE vsLen", new CmdBuilder().op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => p.u(2).u(1).u(0).u(1).u(2).u(1).u(0).u(0).f(0).f(0).u(0).u(0).u(0).u(1).u(0).u(0).u(100).u(0))],
+    ["BEGIN_RENDER_PASS_FULL count", new CmdBuilder().op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => p.u(4).u(0).u(0).u(0).u(0).f(1).u(0))],
     ["WRITE_TEX dims", new CmdBuilder().op(WASM_OP.WRITE_TEX, (p) => p.u(5).u(16).u(16).raw([1, 2, 3, 4]))],
   ];
   for (const [label, builder] of overrunCases) {
@@ -1762,7 +1870,8 @@ pbrHudRgbaExec.destroy();
     { x: 64, y: 0, w: 0, h: 32 },
   ], "S4-7: high-bit unsigned scissor coordinates must clamp cleanly without signed |0 wrap");
 
-  // S4-8: replacing an existing basic render or compute pipeline ID invalidates cached bind groups for that pipeline
+  // S4-8 + A1 + B2 + A3: replacing pipelines with explicit layout, depth-only fragment stage,
+  // COPY_TEX_TO_TEX, and depthReadOnly pass contracts.
   const rWgsl1 = `
 @group(0) @binding(0) var<uniform> u0: vec4<f32>;
 @vertex fn vs() -> @builtin(position) vec4<f32> { return u0; }
@@ -1781,6 +1890,10 @@ pbrHudRgbaExec.destroy();
 @group(0) @binding(0) var<storage, read_write> b: array<u32>;
 @compute @workgroup_size(1) fn main() { b[0] = 2u; }
 `;
+  const depthDiscardWgsl = `
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.5, 1.0); }
+@fragment fn fs_discard() { discard; }
+`;
   const bReplace = new CmdBuilder()
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(200).q(16).q(0x48))
     .op(WASM_OP.CREATE_BUFFER, (p) => p.u(201).q(16).q(0x8c))
@@ -1788,12 +1901,27 @@ pbrHudRgbaExec.destroy();
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(201).u(0).s(rWgsl2))
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(202).u(0).s(cWgsl1))
     .op(WASM_OP.COMPILE_SHADER, (p) => p.u(203).u(0).s(cWgsl2))
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 300, 200, [1]))
-    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(301).u(202).s("main"))
-    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(300).u(1).u(0).u(1).u(200).q(0).q(16))
-    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(301).u(1).u(0).u(1).u(201).q(0).q(16))
-    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
-    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(300))
+    .op(WASM_OP.COMPILE_SHADER, (p) => p.u(204).u(0).s(depthDiscardWgsl))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 300, [{ binding: 0, vis: 3, kind: 0 }]))
+    .op(WASM_OP.CREATE_BIND_GROUP_LAYOUT, (p) => encBgl(p, 301, [{ binding: 0, vis: 4, kind: 2 }]))
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 300, 200, [1], { bgls: [300] }))
+    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(301).u(202).u(1).u(301).s("main"))
+    // A1: depth-only pipeline WITH fragment entryPoint (targets: [])
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 302, 204, [], { vs: "vs", fs: "fs_discard", hasDepth: 1, depthFmt: 2, depthWrite: 1 }))
+    // A3: read-only depth pipeline (depthWrite: 0)
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 303, 200, [1], { bgls: [300], hasDepth: 1, depthFmt: 2, depthWrite: 0 }))
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(310).u(8).u(8).u(0).q(0x03).u(1).u(1)) // COPY_SRC | COPY_DST
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(311).u(8).u(8).u(0).q(0x02).u(1).u(1)) // COPY_DST
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(312).u(64).u(64).u(2).q(0x14).u(1).u(1)) // depth32float
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(300).u(300).u(1).u(0).u(1).u(200).q(0).q(16))
+    .op(WASM_OP.CREATE_BIND_GROUP, (p) => p.u(301).u(301).u(1).u(0).u(1).u(201).q(0).q(16))
+    .op(WASM_OP.COPY_TEX_TO_TEX, (p) => p.u(310).u(311).u(8).u(8))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [], { target: 312 }))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(302))
+    .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
+    .op(WASM_OP.END_RENDER_PASS)
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }], { target: 312, readOnly: true }))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(303))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(300))
     .op(WASM_OP.DRAW, (p) => p.u(3).u(1).u(0).u(0))
     .op(WASM_OP.END_RENDER_PASS)
@@ -1802,9 +1930,9 @@ pbrHudRgbaExec.destroy();
     .op(WASM_OP.SET_COMPUTE_BIND_GROUP, (p) => p.u(0).u(301))
     .op(WASM_OP.DISPATCH, (p) => p.u(1).u(1).u(1))
     .op(WASM_OP.END_COMPUTE)
-    // Replace pipeline IDs 300 and 301 in place and draw/dispatch with the same bind groups
-    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 300, 201, [1]))
-    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(301).u(203).s("main"))
+    // Replace pipeline IDs 300 and 301 with the same explicit layouts
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 300, 201, [1], { bgls: [300] }))
+    .op(WASM_OP.CREATE_COMPUTE_PIPELINE, (p) => p.u(301).u(203).u(1).u(301).s("main"))
     .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }]))
     .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(300))
     .op(WASM_OP.SET_RENDER_BIND_GROUP, (p) => p.u(0).u(300))
@@ -1817,18 +1945,33 @@ pbrHudRgbaExec.destroy();
     .op(WASM_OP.END_COMPUTE)
     .op(WASM_OP.SUBMIT, (p) => p.q(2));
   const rpBefore = m.log.renderPasses.length;
-  const cpBefore = m.log.computePasses.length;
+  const copyBefore = m.log.textureCopies.length;
   ex.executeBytes(bReplace.bytes());
-  const rPass1 = m.log.renderPasses[rpBefore];
-  const rPass2 = m.log.renderPasses[rpBefore + 1];
-  assert.notEqual(rPass1.bindGroups[0].bg.layout.ownerId, rPass2.bindGroups[0].bg.layout.ownerId,
-    "S4-8: replacing render pipeline ID must invalidate cached bind group");
-  assert.equal(rPass2.bindGroups[0].bg.layout.ownerId, rPass2.pipelines[0].id);
-  const cPass1 = m.log.computePasses[cpBefore];
-  const cPass2 = m.log.computePasses[cpBefore + 1];
-  assert.notEqual(cPass1.bindGroups[0].bg.layout.ownerId, cPass2.bindGroups[0].bg.layout.ownerId,
-    "S4-8: replacing compute pipeline ID must invalidate cached bind group");
-  assert.equal(cPass2.bindGroups[0].bg.layout.ownerId, cPass2.pipelines[0].id);
+  assert.equal(m.log.textureCopies.length, copyBefore + 1, "COPY_TEX_TO_TEX must execute copyTextureToTexture");
+  assert.deepEqual(m.log.textureCopies.at(-1).size, [8, 8, 1]);
+  const depthDiscardPipe = m.log.renderPasses[rpBefore].pipelines[0];
+  assert.equal(depthDiscardPipe.isDepthOnly, true, "A1: depth-only discard pipeline must have 0 color targets");
+  assert.equal(depthDiscardPipe.desc.fragment?.entryPoint, "fs_discard", "A1: depth-only discard pipeline must attach fragment stage");
+  assert.deepEqual(depthDiscardPipe.desc.fragment?.targets, [], "A1: depth-only discard pipeline fragment.targets must be []");
+  const roDepthPass = m.log.renderPasses[rpBefore + 1];
+  assert.equal(roDepthPass.desc.depthStencilAttachment.depthReadOnly, true, "A3: depthReadOnly pass must set depthReadOnly: true");
+  assert.equal(roDepthPass.desc.depthStencilAttachment.depthLoadOp, undefined, "A3: depthReadOnly pass must omit depthLoadOp");
+
+  // A1 rejection: colorCount > 0 with empty fsEntry must throw.
+  const badColorNoFs = new CmdBuilder()
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 304, 200, [1], { vs: "vs", fs: "" }));
+  assert.throws(() => ex.executeBytes(badColorNoFs.bytes()), /empty fragment entry/,
+    "A1: color targets with empty fsEntry must throw");
+
+  // A3 rejection: depthWriteEnabled pipeline inside depthReadOnly pass must fail strict mock.
+  const badRoWrite = new CmdBuilder()
+    .op(WASM_OP.CREATE_RENDER_PIPELINE, (p) => encSimplePipe(p, 305, 200, [1], { bgls: [300], hasDepth: 1, depthFmt: 2, depthWrite: 1 }))
+    .op(WASM_OP.BEGIN_RENDER_PASS_FULL, (p) => encPass(p, [{ target: 0 }], { target: 312, readOnly: true }))
+    .op(WASM_OP.SET_RENDER_PIPELINE, (p) => p.u(305))
+    .op(WASM_OP.END_RENDER_PASS);
+  assert.throws(() => ex.executeBytes(badRoWrite.bytes()), /depthReadOnly/,
+    "A3: depthWriteEnabled pipeline inside depthReadOnly pass must fail");
+
   ex.destroy();
 }
 
@@ -1862,6 +2005,57 @@ pbrHudRgbaExec.destroy();
   assert.deepEqual([...exNoComp.resources.buffers.get(1).bytes], [1, 2, 55, 66, 77, 6, 7, 8],
     "R2-S4-2: device without createComputePipeline must merge unaligned writes against prior aligned bytes");
   exNoComp.destroy();
+
+  // R1-7: Swapchain COPY_TEX_TO_TEX succeeds when swapchain has COPY_SRC/COPY_DST and throws cleanly when missing.
+  const mSwapOk = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 16, swapchainHeight: 16, swapchainUsage: 0x0010 | 0x0001 | 0x0002 });
+  const exSwapOk = createBloodyWebGpuExecutor(mSwapOk.device, mSwapOk.ctx, "bgra8unorm");
+  const bSwapOk = new CmdBuilder()
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(1).u(16).u(16).u(1).q(0x03).u(1).u(1))
+    .op(WASM_OP.COPY_TEX_TO_TEX, (p) => p.u(0).u(1).u(16).u(16))
+    .op(WASM_OP.COPY_TEX_TO_TEX, (p) => p.u(1).u(0).u(16).u(16))
+    .op(WASM_OP.SUBMIT, (p) => p.q(1));
+  exSwapOk.executeBytes(bSwapOk.bytes());
+  assert.equal(mSwapOk.log.textureCopies.length, 2, "R1-7: swapchain copy with COPY_SRC|COPY_DST must succeed");
+  exSwapOk.destroy();
+
+  const mSwapNoCopy = createStrictMockGpuDevice("bgra8unorm", { swapchainWidth: 16, swapchainHeight: 16, swapchainUsage: 0x0010 });
+  const exSwapNoCopy = createBloodyWebGpuExecutor(mSwapNoCopy.device, mSwapNoCopy.ctx, "bgra8unorm");
+  const bSwapNoSrc = new CmdBuilder()
+    .op(WASM_OP.CREATE_TEXTURE_FULL, (p) => p.u(1).u(16).u(16).u(1).q(0x03).u(1).u(1))
+    .op(WASM_OP.COPY_TEX_TO_TEX, (p) => p.u(0).u(1).u(16).u(16));
+  assert.throws(() => exSwapNoCopy.executeBytes(bSwapNoSrc.bytes()), /lacks COPY_SRC/,
+    "R1-7: COPY_TEX_TO_TEX from swapchain without COPY_SRC must fail cleanly");
+  const bSwapNoDst = new CmdBuilder()
+    .op(WASM_OP.COPY_TEX_TO_TEX, (p) => p.u(1).u(0).u(16).u(16));
+  assert.throws(() => exSwapNoCopy.executeBytes(bSwapNoDst.bytes()), /lacks COPY_DST/,
+    "R1-7: COPY_TEX_TO_TEX to swapchain without COPY_DST must fail cleanly");
+  assert.equal(mSwapNoCopy.log.textureCopies.length, 0);
+  exSwapNoCopy.destroy();
+
+  // R2-13: destroy() destroys all live GPUQuerySets and clears querySets map.
+  const mQs = createStrictMockGpuDevice("bgra8unorm");
+  const createdQuerySets = [];
+  mQs.device.createQuerySet = (desc) => {
+    if (desc.count === 999) throw new Error("unsupported count");
+    const qs = { desc, destroyed: 0, destroy() { this.destroyed++; } };
+    createdQuerySets.push(qs);
+    return qs;
+  };
+  const exQs = createBloodyWebGpuExecutor(mQs.device, mQs.ctx, "bgra8unorm");
+  const bQs = new CmdBuilder()
+    .op(WASM_OP.CREATE_TIMESTAMP_QUERY_SET, (p) => p.u(10).u(4))
+    .op(WASM_OP.CREATE_TIMESTAMP_QUERY_SET, (p) => p.u(11).u(8))
+    .op(WASM_OP.CREATE_TIMESTAMP_QUERY_SET, (p) => p.u(12).u(999)) // stored as null fallback
+    .op(WASM_OP.DESTROY_TIMESTAMP_QUERY_SET, (p) => p.u(10));
+  exQs.executeBytes(bQs.bytes());
+  assert.equal(createdQuerySets.length, 2);
+  assert.equal(createdQuerySets[0].destroyed, 1, "explicitly destroyed querySet must be destroyed once");
+  assert.equal(createdQuerySets[1].destroyed, 0, "live querySet must remain alive before executor.destroy()");
+  assert.equal(exQs.resources.querySets.size, 2, "remaining live + null fallback entries stay tracked until destroy()");
+  exQs.destroy();
+  assert.equal(createdQuerySets[0].destroyed, 1, "already-destroyed querySet must not be double-destroyed");
+  assert.equal(createdQuerySets[1].destroyed, 1, "executor.destroy() must destroy all outstanding GPUQuerySets");
+  assert.equal(exQs.resources.querySets.size, 0, "executor.destroy() must clear querySets map");
 }
 
 console.log(JSON.stringify({

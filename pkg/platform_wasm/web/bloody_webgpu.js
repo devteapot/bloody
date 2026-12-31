@@ -67,6 +67,9 @@ export const WASM_OP = Object.freeze({
   WRITE_TIMESTAMP: 47,
   RESOLVE_TIMESTAMPS: 48,
   DESTROY_TIMESTAMP_QUERY_SET: 49,
+  CREATE_BIND_GROUP_LAYOUT: 51,
+  DESTROY_BIND_GROUP_LAYOUT: 52,
+  COPY_TEX_TO_TEX: 53,
 });
 
 const WASM_OP_MIN_PAYLOAD = Object.freeze({
@@ -82,13 +85,13 @@ const WASM_OP_MIN_PAYLOAD = Object.freeze({
   [WASM_OP.DESTROY_TEXTURE]: 4,
   [WASM_OP.COMPILE_SHADER]: 12,
   [WASM_OP.DESTROY_SHADER]: 4,
-  [WASM_OP.CREATE_RENDER_PIPELINE]: 68,
+  [WASM_OP.CREATE_RENDER_PIPELINE]: 72,
   [WASM_OP.DESTROY_RENDER_PIPELINE]: 4,
-  [WASM_OP.CREATE_COMPUTE_PIPELINE]: 12,
+  [WASM_OP.CREATE_COMPUTE_PIPELINE]: 16,
   [WASM_OP.DESTROY_COMPUTE_PIPELINE]: 4,
-  [WASM_OP.CREATE_BIND_GROUP]: 8,
+  [WASM_OP.CREATE_BIND_GROUP]: 12,
   [WASM_OP.DESTROY_BIND_GROUP]: 4,
-  [WASM_OP.BEGIN_RENDER_PASS_FULL]: 24,
+  [WASM_OP.BEGIN_RENDER_PASS_FULL]: 28,
   [WASM_OP.SET_RENDER_PIPELINE]: 4,
   [WASM_OP.SET_RENDER_BIND_GROUP]: 8,
   [WASM_OP.SET_VERTEX_BUFFER]: 24,
@@ -109,7 +112,14 @@ const WASM_OP_MIN_PAYLOAD = Object.freeze({
   [WASM_OP.WRITE_TIMESTAMP]: 8,
   [WASM_OP.RESOLVE_TIMESTAMPS]: 24,
   [WASM_OP.DESTROY_TIMESTAMP_QUERY_SET]: 4,
+  [WASM_OP.CREATE_BIND_GROUP_LAYOUT]: 8,
+  [WASM_OP.DESTROY_BIND_GROUP_LAYOUT]: 4,
+  [WASM_OP.COPY_TEX_TO_TEX]: 16,
 });
+
+const SHADER_STAGE_VERTEX = 0x1;
+const SHADER_STAGE_FRAGMENT = 0x2;
+const SHADER_STAGE_COMPUTE = 0x4;
 
 const BG_KIND_BUFFER = 1;
 const BG_KIND_TEXTURE = 2;
@@ -152,6 +162,7 @@ const CANVAS_BLIT_WGSL = `
 }
 `;
 
+const TEX_USAGE_COPY_SRC = 0x0001;
 const TEX_USAGE_COPY_DST = 0x0002;
 const TEX_USAGE_TEXTURE_BINDING = 0x0004;
 const TEX_USAGE_RENDER_ATTACHMENT = 0x0010;
@@ -228,7 +239,17 @@ function createAttachmentView(texture) {
   return texture.createView(ATTACHMENT_VIEW_DESC);
 }
 
-function buildDepthStencilAttachment(drec, depthLoadOp, depthStoreOp, depthClearValue) {
+function buildDepthStencilAttachment(drec, depthLoadOp, depthStoreOp, depthClearValue, depthReadOnly) {
+  if (depthReadOnly) {
+    const att = {
+      view: createAttachmentView(drec.texture),
+      depthReadOnly: true,
+    };
+    if (drec.format && drec.format.includes("stencil")) {
+      att.stencilReadOnly = true;
+    }
+    return att;
+  }
   const att = {
     view: createAttachmentView(drec.texture),
     depthLoadOp,
@@ -241,6 +262,24 @@ function buildDepthStencilAttachment(drec, depthLoadOp, depthStoreOp, depthClear
     att.stencilClearValue = 0;
   }
   return att;
+}
+
+function textureSampleTypeFromCode(code) {
+  switch (code) {
+    case 1: return "unfilterable-float";
+    case 2: return "depth";
+    case 3: return "sint";
+    case 4: return "uint";
+    default: return "float";
+  }
+}
+
+function samplerBindingTypeFromCode(code) {
+  switch (code) {
+    case 1: return "non-filtering";
+    case 2: return "comparison";
+    default: return "filtering";
+  }
 }
 
 export const OPTIONAL_WEBGPU_FEATURES = Object.freeze([
@@ -357,15 +396,17 @@ function storeOpFromCode(code) {
 
 export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", options = {}) {
   const onFenceCompleted = typeof options?.onFenceCompleted === "function" ? options.onFenceCompleted : null;
+  const canvasUsage = typeof options?.canvasUsage === "number" ? options.canvasUsage : null;
   const buffers = new Map();
   const bufferMeta = new Map();
   const textures = new Map();
   const shaders = new Map();
+  const bindGroupLayouts = new Map();
   const renderPipelines = new Map();
   const renderPipelineDescs = new Map();
   const renderPipelineSwapVariants = new Map();
   const computePipelines = new Map();
-  const bindGroupSpecs = new Map();
+  const bindGroups = new Map();
   const querySets = new Map();
 
   const samplers = new Map();
@@ -390,75 +431,16 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
     return s;
   }
 
-  function invalidateBindGroupsForResource(kind, handleId) {
-    for (const spec of bindGroupSpecs.values()) {
-      for (const e of spec.entries) {
-        if (e.kind === kind && e.handle === handleId) {
-          spec.cached.clear();
-          break;
-        }
+  function buildPipelineLayout(bglIds, pipeKind, pipeId) {
+    const layouts = [];
+    for (let i = 0; i < bglIds.length; i++) {
+      const bgl = bindGroupLayouts.get(bglIds[i]);
+      if (!bgl) {
+        throw new Error(`Bloody WebGPU: ${pipeKind} pipeline ${pipeId} group ${i} references unknown or destroyed bind group layout ${bglIds[i]}`);
       }
+      layouts.push(bgl);
     }
-  }
-
-  function invalidateBindGroupsForPipeline(pipeKind, pipeId) {
-    const prefix = `${pipeKind}:${pipeId}:`;
-    for (const spec of bindGroupSpecs.values()) {
-      for (const key of Array.from(spec.cached.keys())) {
-        if (key.startsWith(prefix)) {
-          spec.cached.delete(key);
-        }
-      }
-    }
-  }
-
-  function materializeBindGroup(pipeKind, pipeId, pipe, groupIndex, bgId, explicitSpec = null) {
-    const spec = explicitSpec || bindGroupSpecs.get(bgId);
-    if (!spec) {
-      throw new Error(`Bloody WebGPU: unknown bind group id ${bgId}`);
-    }
-    const cacheKey = `${pipeKind}:${pipeId}:${groupIndex}`;
-    let bg = spec.cached.get(cacheKey);
-    if (bg) return bg;
-
-    const entries = [];
-    for (const e of spec.entries) {
-      if (e.kind === BG_KIND_BUFFER) {
-        const buf = buffers.get(e.handle);
-        if (!buf) {
-          throw new Error(`Bloody WebGPU: bind group ${bgId} references unknown buffer ${e.handle}`);
-        }
-        const resource = e.size > 0
-          ? { buffer: buf, offset: e.offset, size: e.size }
-          : { buffer: buf, offset: e.offset };
-        entries.push({ binding: e.binding, resource });
-      } else if (e.kind === BG_KIND_TEXTURE) {
-        const texRec = textures.get(e.handle);
-        if (!texRec) {
-          throw new Error(`Bloody WebGPU: bind group ${bgId} references unknown texture ${e.handle}`);
-        }
-        const viewDesc = {};
-        if (texRec.dimension && texRec.dimension !== "2d") {
-          viewDesc.dimension = texRec.dimension;
-        }
-        if (texRec.format && texRec.format.includes("depth") && texRec.format.includes("stencil")) {
-          viewDesc.aspect = "depth-only";
-        }
-        const view = Object.keys(viewDesc).length > 0
-          ? texRec.texture.createView(viewDesc)
-          : texRec.texture.createView();
-        entries.push({ binding: e.binding, resource: view });
-      } else if (e.kind === BG_KIND_SAMPLER) {
-        entries.push({ binding: e.binding, resource: getSamplerByMode(e.handle) });
-      } else {
-        throw new Error(`Bloody WebGPU: unknown bind group entry kind ${e.kind}`);
-      }
-    }
-
-    const layout = pipe.getBindGroupLayout(groupIndex);
-    bg = device.createBindGroup({ layout, entries });
-    spec.cached.set(cacheKey, bg);
-    return bg;
+    return device.createPipelineLayout({ bindGroupLayouts: layouts });
   }
 
   const stats = {
@@ -469,6 +451,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
     draws: 0,
     dispatches: 0,
     bufferCopies: 0,
+    textureCopies: 0,
     lastSubmittedFenceId: 0,
     lastCompletedFenceId: 0,
   };
@@ -480,25 +463,37 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
     }
   }
 
-  let canvasBlitPipeline = null;
-  function ensureCanvasBlitPipeline() {
-    if (canvasBlitPipeline) return canvasBlitPipeline;
+  let canvasBlit = null;
+  function ensureCanvasBlit() {
+    if (canvasBlit) return canvasBlit;
+    const bgl = device.createBindGroupLayout({
+      entries: [{ binding: 0, visibility: SHADER_STAGE_FRAGMENT, texture: { sampleType: "float", viewDimension: "2d", multisampled: false } }],
+    });
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
     const module = device.createShaderModule({ code: CANVAS_BLIT_WGSL });
-    canvasBlitPipeline = device.createRenderPipeline({
-      layout: "auto",
+    const pipeline = device.createRenderPipeline({
+      layout,
       vertex: { module, entryPoint: "vs", buffers: [] },
       fragment: { module, entryPoint: "fs", targets: [{ format }] },
       primitive: { topology: "triangle-list", frontFace: "ccw", cullMode: "none" },
     });
-    return canvasBlitPipeline;
+    canvasBlit = { pipeline, bgl };
+    return canvasBlit;
   }
 
   let unalignedMerge = null;
   function ensureUnalignedMerge() {
     if (unalignedMerge) return unalignedMerge;
+    const bgl = device.createBindGroupLayout({
+      entries: [
+        { binding: 0, visibility: SHADER_STAGE_COMPUTE, buffer: { type: "storage" } },
+        { binding: 1, visibility: SHADER_STAGE_COMPUTE, buffer: { type: "uniform" } },
+      ],
+    });
+    const layout = device.createPipelineLayout({ bindGroupLayouts: [bgl] });
     const module = device.createShaderModule({ code: UNALIGNED_MERGE_WGSL });
     const pipeline = device.createComputePipeline({
-      layout: "auto",
+      layout,
       compute: { module, entryPoint: "main" },
     });
     const wordBuf = device.createBuffer({
@@ -510,7 +505,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
       usage: BUF_USAGE_UNIFORM | BUF_USAGE_COPY_DST,
     });
     const bindGroup = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
+      layout: bgl,
       entries: [
         { binding: 0, resource: { buffer: wordBuf, offset: 0, size: 8 } },
         { binding: 1, resource: { buffer: paramsBuf, offset: 0, size: 16 } },
@@ -648,17 +643,11 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
 
     let encoder = null;
     let activeRenderPass = null;
-    let activeRenderPipe = null;
-    let activeRenderPipeId = 0;
     let activePassWidth = 0;
     let activePassHeight = 0;
     let activePassSwapSlots = [];
     let activePassCanvasBlit = null;
-    const pendingRenderBindGroups = new Map();
     let activeComputePass = null;
-    let activeComputePipe = null;
-    let activeComputePipeId = 0;
-    const pendingComputeBindGroups = new Map();
     const pendingDestroys = [];
 
     function scheduleDestroy(resource) {
@@ -693,35 +682,15 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
       }
     }
 
-    function flushRenderBindGroups() {
-      if (activeRenderPass && activeRenderPipe && pendingRenderBindGroups.size > 0) {
-        for (const [index, entry] of pendingRenderBindGroups) {
-          const bg = materializeBindGroup("r", activeRenderPipeId, activeRenderPipe, index, entry.bgId, entry.spec);
-          activeRenderPass.setBindGroup(index, bg);
-        }
-        pendingRenderBindGroups.clear();
-      }
-    }
-
-    function flushComputeBindGroups() {
-      if (activeComputePass && activeComputePipe && pendingComputeBindGroups.size > 0) {
-        for (const [index, entry] of pendingComputeBindGroups) {
-          const bg = materializeBindGroup("c", activeComputePipeId, activeComputePipe, index, entry.bgId, entry.spec);
-          activeComputePass.setBindGroup(index, bg);
-        }
-        pendingComputeBindGroups.clear();
-      }
-    }
-
     function flushCanvasBlit() {
       if (!activePassCanvasBlit) return;
       const blit = activePassCanvasBlit;
       activePassCanvasBlit = null;
       const enc = ensureEncoder();
-      const pipe = ensureCanvasBlitPipeline();
+      const { pipeline, bgl } = ensureCanvasBlit();
       if (!blit.rec.canvasResolveBindGroup) {
         blit.rec.canvasResolveBindGroup = device.createBindGroup({
-          layout: pipe.getBindGroupLayout(0),
+          layout: bgl,
           entries: [{ binding: 0, resource: blit.rec.canvasResolveTexture.createView() }],
         });
       }
@@ -733,7 +702,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           clearValue: { r: 0, g: 0, b: 0, a: 0 },
         }],
       });
-      pass.setPipeline(pipe);
+      pass.setPipeline(pipeline);
       pass.setBindGroup(0, blit.rec.canvasResolveBindGroup);
       pass.draw(3, 1, 0, 0);
       pass.end();
@@ -780,7 +749,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           if (!activeRenderPass) {
             throw new Error("Bloody WebGPU: DRAW outside active render pass");
           }
-          flushRenderBindGroups();
           activeRenderPass.draw(vertices, instances, firstVertex, firstInstance);
           stats.draws++;
           break;
@@ -794,7 +762,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           if (!activeRenderPass) {
             throw new Error("Bloody WebGPU: DRAW_INDEXED outside active render pass");
           }
-          flushRenderBindGroups();
           activeRenderPass.drawIndexed(indices, instances, firstIndex, baseVertex, firstInstance);
           stats.draws++;
           break;
@@ -802,24 +769,16 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
         case WASM_OP.SUBMIT: {
           const fenceId = readU64Le(dv, off);
           if (activeRenderPass) {
-            flushRenderBindGroups();
             activeRenderPass.end();
             activeRenderPass = null;
-            activeRenderPipe = null;
-            activeRenderPipeId = 0;
             activePassWidth = 0;
             activePassHeight = 0;
             activePassSwapSlots = [];
-            pendingRenderBindGroups.clear();
             flushCanvasBlit();
           }
           if (activeComputePass) {
-            flushComputeBindGroups();
             activeComputePass.end();
             activeComputePass = null;
-            activeComputePipe = null;
-            activeComputePipeId = 0;
-            pendingComputeBindGroups.clear();
           }
           if (encoder) {
             device.queue.submit([encoder.finish()]);
@@ -889,7 +848,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           const prev = buffers.get(id);
           if (prev) {
             scheduleDestroy(prev);
-            invalidateBindGroupsForResource(BG_KIND_BUFFER, id);
           }
           const alignedSize = size > 0 ? Math.ceil(size / 4) * 4 : 4;
           const canAddCopySrc = (usage & BUF_USAGE_COPY_DST) !== 0
@@ -908,7 +866,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
             buffers.delete(id);
           }
           bufferMeta.delete(id);
-          invalidateBindGroupsForResource(BG_KIND_BUFFER, id);
           break;
         }
         case WASM_OP.CREATE_TEXTURE_FULL: {
@@ -923,7 +880,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           if (prev) {
             scheduleDestroy(prev.texture);
             if (prev.canvasResolveTexture) scheduleDestroy(prev.canvasResolveTexture);
-            invalidateBindGroupsForResource(BG_KIND_TEXTURE, id);
           }
           const texture = device.createTexture({
             size: [width, height, 1],
@@ -953,7 +909,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
             if (rec.canvasResolveTexture) scheduleDestroy(rec.canvasResolveTexture);
             textures.delete(id);
           }
-          invalidateBindGroupsForResource(BG_KIND_TEXTURE, id);
           break;
         }
         case WASM_OP.COMPILE_SHADER: {
@@ -973,6 +928,55 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           shaders.delete(id);
           break;
         }
+        case WASM_OP.CREATE_BIND_GROUP_LAYOUT: {
+          const id = dv.getUint32(off, true);
+          const entryCount = dv.getUint32(off + 4, true);
+          if (entryCount * 24 > plen - 8) {
+            throw new Error(`Bloody WebGPU: CREATE_BIND_GROUP_LAYOUT entryCount (${entryCount}) exceeds payload (${plen})`);
+          }
+          const entries = [];
+          let cur = off + 8;
+          for (let i = 0; i < entryCount; i++) {
+            const binding = dv.getUint32(cur, true);
+            const visBits = dv.getUint32(cur + 4, true);
+            const kind = dv.getUint32(cur + 8, true);
+            const p0 = dv.getUint32(cur + 12, true);
+            const p1 = dv.getUint32(cur + 16, true);
+            const p2 = dv.getUint32(cur + 20, true);
+            cur += 24;
+            let visibility = 0;
+            if (visBits & 1) visibility |= SHADER_STAGE_VERTEX;
+            if (visBits & 2) visibility |= SHADER_STAGE_FRAGMENT;
+            if (visBits & 4) visibility |= SHADER_STAGE_COMPUTE;
+            const entry = { binding, visibility };
+            if (kind === 0) {
+              entry.buffer = { type: "uniform" };
+            } else if (kind === 1) {
+              entry.buffer = { type: "read-only-storage" };
+            } else if (kind === 2) {
+              entry.buffer = { type: "storage" };
+            } else if (kind === 3) {
+              entry.texture = {
+                sampleType: textureSampleTypeFromCode(p0),
+                viewDimension: textureViewDimensionFromCode(p1),
+                multisampled: p2 !== 0,
+              };
+            } else if (kind === 4) {
+              entry.sampler = { type: samplerBindingTypeFromCode(p0) };
+            } else {
+              throw new Error(`Bloody WebGPU: CREATE_BIND_GROUP_LAYOUT unknown kind ${kind}`);
+            }
+            entries.push(entry);
+          }
+          const bgl = device.createBindGroupLayout({ entries });
+          bindGroupLayouts.set(id, bgl);
+          break;
+        }
+        case WASM_OP.DESTROY_BIND_GROUP_LAYOUT: {
+          const id = dv.getUint32(off, true);
+          bindGroupLayouts.delete(id);
+          break;
+        }
         case WASM_OP.CREATE_RENDER_PIPELINE: {
           const id = dv.getUint32(off, true);
           const shaderId = dv.getUint32(off + 4, true);
@@ -989,13 +993,14 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           const cullCode = dv.getUint32(off + 48, true);
           const sampleCount = Math.max(1, dv.getUint32(off + 52, true));
           const vbufCount = dv.getUint32(off + 56, true);
+          const bglCount = dv.getUint32(off + 60, true);
 
           const shader = shaders.get(shaderId);
           if (!shader) {
             throw new Error(`Bloody WebGPU: render pipeline ${id} references unknown shader ${shaderId}`);
           }
 
-          let cur = off + 60;
+          let cur = off + 64;
           if (cur + colorCount * 8 > cmdEnd) {
             throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE colorCount (${colorCount}) exceeds payload (${plen})`);
           }
@@ -1034,6 +1039,15 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
             });
           }
 
+          if (cur + bglCount * 4 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE bglCount (${bglCount}) exceeds payload (${plen})`);
+          }
+          const bglIds = [];
+          for (let li = 0; li < bglCount; li++) {
+            bglIds.push(dv.getUint32(cur, true));
+            cur += 4;
+          }
+
           if (cur + 4 > cmdEnd) {
             throw new Error(`Bloody WebGPU: CREATE_RENDER_PIPELINE vsLen exceeds payload (${plen})`);
           }
@@ -1052,16 +1066,21 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           }
           const fsEntry = textDecoder.decode(u8.subarray(cur, cur + fsLen));
 
+          if (targets.length > 0 && fsEntry.length === 0) {
+            throw new Error(`Bloody WebGPU: render pipeline ${id} has ${targets.length} color targets but empty fragment entry point`);
+          }
+
+          const pipelineLayout = buildPipelineLayout(bglIds, "render", id);
           const cullMode = cullCode === 1 ? "back" : cullCode === 2 ? "front" : "none";
           const topology = topoCode === 1 ? "line-list" : "triangle-list";
           const pipeDesc = {
-            layout: "auto",
+            layout: pipelineLayout,
             vertex: { module: shader, entryPoint: vsEntry, buffers: vertexBuffers },
             primitive: { topology, frontFace: "ccw", cullMode },
             multisample: { count: sampleCount },
           };
 
-          if (targets.length > 0) {
+          if (fsEntry.length > 0) {
             pipeDesc.fragment = {
               module: shader,
               entryPoint: fsEntry,
@@ -1081,9 +1100,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           }
 
           const pipe = device.createRenderPipeline(pipeDesc);
-          if (renderPipelines.has(id)) {
-            invalidateBindGroupsForPipeline("r", id);
-          }
           renderPipelines.set(id, pipe);
           renderPipelineDescs.set(id, pipeDesc);
           deleteSwapVariants(id);
@@ -1094,67 +1110,108 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           renderPipelines.delete(id);
           renderPipelineDescs.delete(id);
           deleteSwapVariants(id);
-          invalidateBindGroupsForPipeline("r", id);
           break;
         }
         case WASM_OP.CREATE_COMPUTE_PIPELINE: {
           const id = dv.getUint32(off, true);
           const shaderId = dv.getUint32(off + 4, true);
-          const entryLen = dv.getUint32(off + 8, true);
-          const maxEntryLen = plen - 12;
-          if (entryLen > maxEntryLen) {
-            throw new Error(`Bloody WebGPU: CREATE_COMPUTE_PIPELINE entryLen (${entryLen}) exceeds payload (${maxEntryLen})`);
+          const bglCount = dv.getUint32(off + 8, true);
+          let cur = off + 12;
+          if (cur + bglCount * 4 + 4 > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_COMPUTE_PIPELINE bglCount (${bglCount}) exceeds payload (${plen})`);
           }
-          const entryPoint = textDecoder.decode(u8.subarray(off + 12, off + 12 + entryLen));
+          const bglIds = [];
+          for (let li = 0; li < bglCount; li++) {
+            bglIds.push(dv.getUint32(cur, true));
+            cur += 4;
+          }
+          const entryLen = dv.getUint32(cur, true);
+          cur += 4;
+          if (cur + entryLen > cmdEnd) {
+            throw new Error(`Bloody WebGPU: CREATE_COMPUTE_PIPELINE entryLen (${entryLen}) exceeds payload (${plen})`);
+          }
+          const entryPoint = textDecoder.decode(u8.subarray(cur, cur + entryLen));
           const shader = shaders.get(shaderId);
           if (!shader) {
             throw new Error(`Bloody WebGPU: compute pipeline ${id} references unknown shader ${shaderId}`);
           }
+          const pipelineLayout = buildPipelineLayout(bglIds, "compute", id);
           const pipe = device.createComputePipeline({
-            layout: "auto",
+            layout: pipelineLayout,
             compute: { module: shader, entryPoint },
           });
-          if (computePipelines.has(id)) {
-            invalidateBindGroupsForPipeline("c", id);
-          }
           computePipelines.set(id, pipe);
           break;
         }
         case WASM_OP.DESTROY_COMPUTE_PIPELINE: {
           const id = dv.getUint32(off, true);
           computePipelines.delete(id);
-          invalidateBindGroupsForPipeline("c", id);
           break;
         }
         case WASM_OP.CREATE_BIND_GROUP: {
           const id = dv.getUint32(off, true);
-          const entryCount = dv.getUint32(off + 4, true);
-          if (entryCount * 28 > plen - 8) {
+          const layoutId = dv.getUint32(off + 4, true);
+          const entryCount = dv.getUint32(off + 8, true);
+          if (entryCount * 28 > plen - 12) {
             throw new Error(`Bloody WebGPU: CREATE_BIND_GROUP entryCount (${entryCount}) exceeds payload (${plen})`);
           }
+          const layout = bindGroupLayouts.get(layoutId);
+          if (!layout) {
+            throw new Error(`Bloody WebGPU: bind group ${id} references unknown or destroyed bind group layout ${layoutId}`);
+          }
           const entries = [];
-          let cur = off + 8;
+          let cur = off + 12;
           for (let i = 0; i < entryCount; i++) {
             const binding = dv.getUint32(cur, true);
             const kind = dv.getUint32(cur + 4, true);
             const handle = dv.getUint32(cur + 8, true);
             const offset = readU64Le(dv, cur + 12);
             const size = readU64Le(dv, cur + 20);
-            entries.push({ binding, kind, handle, offset, size });
             cur += 28;
+            if (kind === BG_KIND_BUFFER) {
+              const buf = buffers.get(handle);
+              if (!buf) {
+                throw new Error(`Bloody WebGPU: bind group ${id} binding ${binding} references unknown buffer ${handle}`);
+              }
+              const resource = size > 0
+                ? { buffer: buf, offset, size }
+                : { buffer: buf, offset };
+              entries.push({ binding, resource });
+            } else if (kind === BG_KIND_TEXTURE) {
+              const texRec = textures.get(handle);
+              if (!texRec) {
+                throw new Error(`Bloody WebGPU: bind group ${id} binding ${binding} references unknown or destroyed texture ${handle}`);
+              }
+              const viewDesc = {};
+              if (texRec.dimension && texRec.dimension !== "2d") {
+                viewDesc.dimension = texRec.dimension;
+              }
+              if (texRec.format && texRec.format.includes("depth") && texRec.format.includes("stencil")) {
+                viewDesc.aspect = "depth-only";
+              }
+              const view = Object.keys(viewDesc).length > 0
+                ? texRec.texture.createView(viewDesc)
+                : texRec.texture.createView();
+              entries.push({ binding, resource: view });
+            } else if (kind === BG_KIND_SAMPLER) {
+              entries.push({ binding, resource: getSamplerByMode(handle) });
+            } else {
+              throw new Error(`Bloody WebGPU: bind group ${id} unknown entry kind ${kind}`);
+            }
           }
-          bindGroupSpecs.set(id, { entries, cached: new Map() });
+          const bg = device.createBindGroup({ layout, entries });
+          bindGroups.set(id, bg);
           break;
         }
         case WASM_OP.DESTROY_BIND_GROUP: {
           const id = dv.getUint32(off, true);
-          bindGroupSpecs.delete(id);
+          bindGroups.delete(id);
           break;
         }
         case WASM_OP.BEGIN_RENDER_PASS_FULL: {
           const count = dv.getUint32(off, true);
           let cur = off + 4;
-          if (cur + count * 36 + 20 > cmdEnd) {
+          if (cur + count * 36 + 24 > cmdEnd) {
             throw new Error(`Bloody WebGPU: BEGIN_RENDER_PASS_FULL count (${count}) exceeds payload (${plen})`);
           }
           const colorAttachments = [];
@@ -1250,6 +1307,7 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           const depthLoadOp = loadOpFromCode(dv.getUint32(cur + 8, true));
           const depthStoreOp = storeOpFromCode(dv.getUint32(cur + 12, true));
           const depthClearValue = dv.getFloat32(cur + 16, true);
+          const depthReadOnly = dv.getUint32(cur + 20, true) !== 0;
 
           const enc = ensureEncoder();
           const passDesc = { colorAttachments };
@@ -1267,13 +1325,11 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
               depthLoadOp,
               depthStoreOp,
               depthClearValue,
+              depthReadOnly,
             );
           }
 
           activeRenderPass = enc.beginRenderPass(passDesc);
-          activeRenderPipe = null;
-          activeRenderPipeId = 0;
-          pendingRenderBindGroups.clear();
           stats.renderPasses++;
           break;
         }
@@ -1283,7 +1339,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           if (!pipe) {
             throw new Error(`Bloody WebGPU: unknown render pipeline ${pipeId}`);
           }
-          let pipeKey = pipeId;
           if (activePassSwapSlots.length > 0) {
             const pdesc = renderPipelineDescs.get(pipeId);
             const targets = pdesc?.fragment?.targets;
@@ -1304,18 +1359,19 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
                 renderPipelineSwapVariants.set(variantKey, variant);
               }
               pipe = variant;
-              pipeKey = variantKey;
             }
           }
-          activeRenderPipe = pipe;
-          activeRenderPipeId = pipeKey;
           activeRenderPass.setPipeline(pipe);
           break;
         }
         case WASM_OP.SET_RENDER_BIND_GROUP: {
           const index = dv.getUint32(off, true);
           const bgId = dv.getUint32(off + 4, true);
-          pendingRenderBindGroups.set(index, { bgId, spec: bindGroupSpecs.get(bgId) || null });
+          const bg = bindGroups.get(bgId);
+          if (!bg) {
+            throw new Error(`Bloody WebGPU: SET_RENDER_BIND_GROUP references unknown bind group ${bgId}`);
+          }
+          activeRenderPass.setBindGroup(index, bg);
           break;
         }
         case WASM_OP.SET_VERTEX_BUFFER: {
@@ -1352,15 +1408,11 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
         }
         case WASM_OP.END_RENDER_PASS: {
           if (activeRenderPass) {
-            flushRenderBindGroups();
             activeRenderPass.end();
             activeRenderPass = null;
-            activeRenderPipe = null;
-            activeRenderPipeId = 0;
             activePassWidth = 0;
             activePassHeight = 0;
             activePassSwapSlots = [];
-            pendingRenderBindGroups.clear();
             flushCanvasBlit();
           }
           break;
@@ -1368,9 +1420,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
         case WASM_OP.BEGIN_COMPUTE: {
           const enc = ensureEncoder();
           activeComputePass = enc.beginComputePass();
-          activeComputePipe = null;
-          activeComputePipeId = 0;
-          pendingComputeBindGroups.clear();
           stats.computePasses++;
           break;
         }
@@ -1380,35 +1429,68 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           if (!pipe) {
             throw new Error(`Bloody WebGPU: unknown compute pipeline ${pipeId}`);
           }
-          activeComputePipe = pipe;
-          activeComputePipeId = pipeId;
           activeComputePass.setPipeline(pipe);
           break;
         }
         case WASM_OP.SET_COMPUTE_BIND_GROUP: {
           const index = dv.getUint32(off, true);
           const bgId = dv.getUint32(off + 4, true);
-          pendingComputeBindGroups.set(index, { bgId, spec: bindGroupSpecs.get(bgId) || null });
+          const bg = bindGroups.get(bgId);
+          if (!bg) {
+            throw new Error(`Bloody WebGPU: SET_COMPUTE_BIND_GROUP references unknown bind group ${bgId}`);
+          }
+          activeComputePass.setBindGroup(index, bg);
           break;
         }
         case WASM_OP.DISPATCH: {
           const x = dv.getUint32(off, true);
           const y = dv.getUint32(off + 4, true);
           const z = dv.getUint32(off + 8, true);
-          flushComputeBindGroups();
           activeComputePass.dispatchWorkgroups(x, y, z);
           stats.dispatches++;
           break;
         }
         case WASM_OP.END_COMPUTE: {
           if (activeComputePass) {
-            flushComputeBindGroups();
             activeComputePass.end();
             activeComputePass = null;
-            activeComputePipe = null;
-            activeComputePipeId = 0;
-            pendingComputeBindGroups.clear();
           }
+          break;
+        }
+        case WASM_OP.COPY_TEX_TO_TEX: {
+          const srcId = dv.getUint32(off, true);
+          const dstId = dv.getUint32(off + 4, true);
+          const width = dv.getUint32(off + 8, true);
+          const height = dv.getUint32(off + 12, true);
+          const srcRec = srcId === 0 ? null : textures.get(srcId);
+          const dstRec = dstId === 0 ? null : textures.get(dstId);
+          const srcTex = srcId === 0 ? ctx.getCurrentTexture() : srcRec?.texture;
+          const dstTex = dstId === 0 ? ctx.getCurrentTexture() : dstRec?.texture;
+          if (!srcTex || !dstTex) {
+            throw new Error(`Bloody WebGPU: COPY_TEX_TO_TEX references unknown or destroyed texture (src=${srcId}, dst=${dstId})`);
+          }
+          if (width === 0 || height === 0) {
+            throw new Error(`Bloody WebGPU: COPY_TEX_TO_TEX invalid extent (${width}x${height})`);
+          }
+          const srcUsage = srcId === 0
+            ? (typeof srcTex.usage === "number" ? srcTex.usage : canvasUsage)
+            : srcRec?.usage;
+          const dstUsage = dstId === 0
+            ? (typeof dstTex.usage === "number" ? dstTex.usage : canvasUsage)
+            : dstRec?.usage;
+          if (typeof srcUsage === "number" && (srcUsage & TEX_USAGE_COPY_SRC) === 0) {
+            throw new Error(`Bloody WebGPU: COPY_TEX_TO_TEX source texture ${srcId} lacks COPY_SRC usage`);
+          }
+          if (typeof dstUsage === "number" && (dstUsage & TEX_USAGE_COPY_DST) === 0) {
+            throw new Error(`Bloody WebGPU: COPY_TEX_TO_TEX destination texture ${dstId} lacks COPY_DST usage`);
+          }
+          const enc = ensureEncoder();
+          enc.copyTextureToTexture(
+            { texture: srcTex, mipLevel: 0 },
+            { texture: dstTex, mipLevel: 0 },
+            [width, height, 1],
+          );
+          stats.textureCopies++;
           break;
         }
         case WASM_OP.COPY_BUFFER: {
@@ -1458,7 +1540,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           const indOff = readU64Le(dv, off + 4);
           const buf = buffers.get(bufId);
           if (activeRenderPass && buf && typeof activeRenderPass.drawIndirect === "function") {
-            flushRenderBindGroups();
             activeRenderPass.drawIndirect(buf, indOff);
             stats.draws++;
           }
@@ -1469,7 +1550,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
           const indOff = readU64Le(dv, off + 4);
           const buf = buffers.get(bufId);
           if (activeRenderPass && buf && typeof activeRenderPass.drawIndexedIndirect === "function") {
-            flushRenderBindGroups();
             activeRenderPass.drawIndexedIndirect(buf, indOff);
             stats.draws++;
           }
@@ -1490,7 +1570,6 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
             const prev = textures.get(id);
             scheduleDestroy(prev.texture);
             if (prev.canvasResolveTexture) scheduleDestroy(prev.canvasResolveTexture);
-            invalidateBindGroupsForResource(BG_KIND_TEXTURE, id);
           }
           const tex = device.createTexture({
             size: [w, h, layers],
@@ -1602,9 +1681,11 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
       buffers,
       textures,
       shaders,
+      bindGroupLayouts,
       renderPipelines,
       computePipelines,
-      bindGroupSpecs,
+      bindGroups,
+      querySets,
     },
     execute(memory, ptr, len) {
       if (len === 0) return;
@@ -1626,13 +1707,18 @@ export function createBloodyWebGpuExecutor(device, ctx, format = "bgra8unorm", o
         if (t.canvasResolveTexture) t.canvasResolveTexture.destroy();
       }
       textures.clear();
+      for (const qs of querySets.values()) {
+        if (qs && typeof qs.destroy === "function") qs.destroy();
+      }
+      querySets.clear();
       shaders.clear();
+      bindGroupLayouts.clear();
       renderPipelines.clear();
       renderPipelineDescs.clear();
       renderPipelineSwapVariants.clear();
       computePipelines.clear();
-      bindGroupSpecs.clear();
-      canvasBlitPipeline = null;
+      bindGroups.clear();
+      canvasBlit = null;
       if (unalignedMerge) {
         unalignedMerge.wordBuf.destroy();
         unalignedMerge.paramsBuf.destroy();

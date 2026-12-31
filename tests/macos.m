@@ -9,15 +9,15 @@ uint64_t bgn_init(uint32_t);
 void bgn_shutdown(uint64_t);
 uint32_t bgn_attach_surface(uint64_t, uint32_t, uint64_t, uint64_t, uint32_t, uint32_t);
 uint32_t bgn_surface_format(uint64_t);
-uint32_t bgn_configure_surface(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t);
+uint32_t bgn_configure_surface(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t);
 uint64_t bgn_acquire_swapchain(uint64_t);
 uint64_t bgn_begin_encoder(uint64_t);
-uint64_t bgn_begin_render(uint64_t, const uint8_t *, size_t,
-                          uint32_t, uint64_t, uint32_t, uint32_t, float);
-uint64_t bgn_end_render(uint64_t);
-uint64_t bgn_finish_encoder(uint64_t);
+uint64_t bgn_begin_render(uint64_t, uint64_t, const uint8_t *, size_t,
+                          uint32_t, uint64_t, uint32_t, uint32_t, float, uint32_t);
+uint64_t bgn_end_render(uint64_t, uint64_t);
+uint64_t bgn_finish_encoder(uint64_t, uint64_t);
 uint64_t bgn_submit(uint64_t, uint64_t);
-uint32_t bgn_present_swapchain(uint64_t);
+uint32_t bgn_present_swapchain(uint64_t, uint64_t);
 uint32_t bgn_error_count(uint64_t);
 uint64_t ban_init(uint32_t);
 uint32_t ban_has_hardware(uint64_t);
@@ -36,10 +36,10 @@ static void present(uint64_t dev) {
     memcpy(att + 32, &cg, 4);
     memcpy(att + 36, &cb, 4);
     memcpy(att + 40, &ca, 4);
-    uint64_t pass = bgn_begin_render(bgn_begin_encoder(dev), att, sizeof(att), 0, 0, 0, 0, 1.0f);
+    uint64_t pass = bgn_begin_render(dev, bgn_begin_encoder(dev), att, sizeof(att), 0, 0, 0, 0, 1.0f, 0u);
     assert(pass);
-    assert(bgn_submit(dev, bgn_finish_encoder(bgn_end_render(pass))));
-    assert(bgn_present_swapchain(dev));
+    assert(bgn_submit(dev, bgn_finish_encoder(dev, bgn_end_render(dev, pass))));
+    assert(bgn_present_swapchain(dev, texture));
     assert(!bgn_error_count(dev));
 }
 
@@ -211,6 +211,152 @@ static void testTextInputGating(void) {
     puts("macOS text input gating and Press-and-Hold guard passed");
 }
 
+@interface BpnFakeTouch : NSObject {
+@private
+    id<NSObject, NSCopying> _identity;
+    NSPoint _normalizedPosition;
+    NSTouchPhase _phase;
+}
+- (instancetype)initWithIdentity:(id<NSObject, NSCopying>)identity
+              normalizedPosition:(NSPoint)pos
+                           phase:(NSTouchPhase)phase;
+- (id<NSObject, NSCopying>)identity;
+- (NSPoint)normalizedPosition;
+- (NSTouchPhase)phase;
+@end
+
+@implementation BpnFakeTouch
+- (instancetype)initWithIdentity:(id<NSObject, NSCopying>)identity
+              normalizedPosition:(NSPoint)pos
+                           phase:(NSTouchPhase)phase {
+    self = [super init];
+    if (self) {
+        _identity = [identity retain];
+        _normalizedPosition = pos;
+        _phase = phase;
+    }
+    return self;
+}
+- (void)dealloc {
+    [_identity release];
+    [super dealloc];
+}
+- (id<NSObject, NSCopying>)identity { return _identity; }
+- (NSPoint)normalizedPosition { return _normalizedPosition; }
+- (NSTouchPhase)phase { return _phase; }
+@end
+
+@interface BpnFakeTouchEvent : NSObject {
+@private
+    NSSet *_touches;
+}
+- (instancetype)initWithTouches:(NSSet *)touches;
+- (NSSet<NSTouch *> *)touchesMatchingPhase:(NSTouchPhase)phase inView:(NSView *)view;
+@end
+
+@implementation BpnFakeTouchEvent
+- (instancetype)initWithTouches:(NSSet *)touches {
+    self = [super init];
+    if (self) {
+        _touches = [touches retain];
+    }
+    return self;
+}
+- (void)dealloc {
+    [_touches release];
+    [super dealloc];
+}
+- (NSSet<NSTouch *> *)touchesMatchingPhase:(NSTouchPhase)phase inView:(NSView *)view {
+    (void)phase;
+    (void)view;
+    return (NSSet<NSTouch *> *)_touches;
+}
+@end
+
+static void testMultiWindowRoutingAndTouchPixels(void) {
+    assert(bpnLiveWindow(nil) == nil);
+    uint64_t handles[10] = {0};
+    for (int i = 0; i < 10; i++) {
+        handles[i] = bpn_window_open((const uint8_t *)"Multi", 5, 320, 240);
+        assert(handles[i] != 0ull);
+    }
+
+    uint64_t h10 = handles[9];
+    BpnWindow *win10 = (BpnWindow *)h10;
+    assert(bpnLiveWindow(win10) == win10);
+    assert(bpnLiveWindow((NSWindow *)handles[0]) == (BpnWindow *)handles[0]);
+
+    [win10 makeKeyAndOrderFront:nil];
+    waitForKeyWindow(h10, win10);
+    pollVisible(h10);
+
+    // 10th window (past old BPN_MAX_WINDOWS = 8) still receives text, key, and touch input.
+    bpn_window_set_text_input_enabled(h10, 1u);
+    BpnMetalView *view10 = (BpnMetalView *)win10.contentView;
+    [view10 insertText:@"9" replacementRange:NSMakeRange(NSNotFound, 0)];
+    uint8_t ch[8] = {0};
+    assert(bpn_window_poll_text(h10, ch, sizeof(ch)) == 1u && ch[0] == '9');
+    bpn_window_set_text_input_enabled(h10, 0u);
+
+    key(win10, NSEventTypeKeyDown);
+    pollVisible(h10);
+    assert(bpn_window_keys_mask(h10) == 1ull);
+    key(win10, NSEventTypeKeyUp);
+    pollVisible(h10);
+    assert(bpn_window_keys_mask(h10) == 0ull);
+
+    uint32_t w10 = bpn_window_width(h10);
+    uint32_t h10_px = bpn_window_height(h10);
+    assert(w10 > 0u && h10_px > 0u);
+
+    NSNumber *tidObj = @42;
+    BpnFakeTouch *tBegan = [[[BpnFakeTouch alloc] initWithIdentity:tidObj
+        normalizedPosition:NSMakePoint(0.25, 0.75) phase:NSTouchPhaseBegan] autorelease];
+    BpnFakeTouchEvent *evBegan = [[[BpnFakeTouchEvent alloc] initWithTouches:[NSSet setWithObject:tBegan]] autorelease];
+    [view10 touchesBeganWithEvent:(NSEvent *)(id)evBegan];
+    [win10 commitPendingFrame];
+
+    assert(bpn_window_touch_count(h10) == 1u);
+    float td[4] = {0};
+    uint64_t tid = bpn_window_touch_get(h10, 0u, td, 4u);
+    assert(tid != 0ull);
+    assert(fabsf(td[0] - (float)w10 * 0.25f) < 0.5f);
+    assert(fabsf(td[1] - (float)h10_px * 0.25f) < 0.5f);
+    assert(td[3] == 0.0f);
+
+    // Top-left (0, 1) and bottom-right (1, 0) in normalized Cocoa trackpad coordinates.
+    BpnFakeTouch *tTopLeft = [[[BpnFakeTouch alloc] initWithIdentity:tidObj
+        normalizedPosition:NSMakePoint(0.0, 1.0) phase:NSTouchPhaseMoved] autorelease];
+    BpnFakeTouchEvent *evMove = [[[BpnFakeTouchEvent alloc] initWithTouches:[NSSet setWithObject:tTopLeft]] autorelease];
+    [view10 touchesMovedWithEvent:(NSEvent *)(id)evMove];
+    [win10 commitPendingFrame];
+    assert(bpn_window_touch_get(h10, 0u, td, 4u) == tid);
+    assert(fabsf(td[0]) < 0.5f && fabsf(td[1]) < 0.5f && td[3] == 1.0f);
+
+    BpnFakeTouch *tBotRight = [[[BpnFakeTouch alloc] initWithIdentity:tidObj
+        normalizedPosition:NSMakePoint(1.0, 0.0) phase:NSTouchPhaseEnded] autorelease];
+    BpnFakeTouchEvent *evEnd = [[[BpnFakeTouchEvent alloc] initWithTouches:[NSSet setWithObject:tBotRight]] autorelease];
+    [view10 touchesEndedWithEvent:(NSEvent *)(id)evEnd];
+    [win10 commitPendingFrame];
+    assert(bpn_window_touch_get(h10, 0u, td, 4u) == tid);
+    assert(fabsf(td[0] - (float)w10) < 0.5f && fabsf(td[1] - (float)h10_px) < 0.5f && td[3] == 2.0f);
+
+    // Closed windows must be rejected by bpnLiveWindow and ignore late view callbacks.
+    bpn_window_set_text_input_enabled(h10, 1u);
+    [win10 close];
+    assert(bpnLiveWindow(win10) == nil);
+    [view10 insertText:@"x" replacementRange:NSMakeRange(NSNotFound, 0)];
+    assert(bpn_window_text_len(h10) == 0u);
+    [view10 touchesBeganWithEvent:(NSEvent *)(id)evBegan];
+    [win10 commitPendingFrame];
+    assert(bpn_window_touch_count(h10) == 0u);
+
+    for (int i = 0; i < 10; i++) {
+        bpn_window_close(handles[i]);
+    }
+    puts("macOS >8 window routing and backing-pixel touch conversion passed");
+}
+
 static void mouse(NSWindow *window, NSEventType type) {
     NSSize size = window.contentView.bounds.size;
     [NSApp postEvent:[NSEvent mouseEventWithType:type location:NSMakePoint(size.width/4, size.height*0.75)
@@ -235,7 +381,7 @@ int main(void) {
         uint32_t w = bpn_window_width(handle), h = bpn_window_height(handle);
         assert(w == 504 * window.backingScaleFactor && h == 301 * window.backingScaleFactor);
         assert(CGSizeEqualToSize(((CAMetalLayer *)layer).drawableSize, CGSizeMake(w, h)));
-        assert(bgn_configure_surface(dev, w, h, bgn_surface_format(dev), 1));
+        assert(bgn_configure_surface(dev, w, h, bgn_surface_format(dev), 1, 0x0013ULL));
         present(dev);
         key(window, NSEventTypeKeyDown);
         mouse(window, NSEventTypeLeftMouseDown);
@@ -243,8 +389,8 @@ int main(void) {
         assert(!bpn_window_resized(handle));
         assert(bpn_window_keys_mask(handle) == 1);
         assert(bpn_window_mouse_buttons(handle) == 1);
-        assert(fabsf(bpn_window_mouse_x(handle) + 0.5f) < 0.01f);
-        assert(fabsf(bpn_window_mouse_y(handle) - 0.5f) < 0.01f);
+        assert(fabsf(bpn_window_mouse_x(handle) - (float)w * 0.25f) < 0.5f);
+        assert(fabsf(bpn_window_mouse_y(handle) - (float)h * 0.25f) < 0.5f);
         key(window, NSEventTypeKeyUp);
         mouse(window, NSEventTypeLeftMouseUp);
         pollVisible(handle);
@@ -262,6 +408,7 @@ int main(void) {
         printf("Metal resize %ux%u, input, hide, restore and close passed\n", w, h);
 
         testTextInputGating();
+        testMultiWindowRoutingAndTouchPixels();
 
         // A silent voice expires only if the hardware callback runs the mixer.
         uint64_t audio = ban_init(1);

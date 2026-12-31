@@ -122,6 +122,22 @@ export function isDomKeyEvent(e, overlaySelector = "") {
   return activates && keyInside(e, BUTTON_SELECTOR);
 }
 
+const detachedLockCanvases = new WeakSet();
+let detachedLockListenerInstalled = false;
+
+function ensureDetachedLockListener() {
+  if (detachedLockListenerInstalled || typeof document === "undefined") return;
+  detachedLockListenerInstalled = true;
+  document.addEventListener("pointerlockchange", () => {
+    const el = document.pointerLockElement;
+    if (el && detachedLockCanvases.has(el)) {
+      if (typeof document.exitPointerLock === "function") {
+        try { document.exitPointerLock(); } catch (_) {}
+      }
+    }
+  });
+}
+
 /**
  * Attach keyboard (with 256-bit USB HID state and blur release), pointer + pointer-lock,
  * and gamepad + rumble input to a canvas.
@@ -132,6 +148,7 @@ export function isDomKeyEvent(e, overlaySelector = "") {
  * of these elements.
  */
 export function attachWebInput(canvas, handlers = {}) {
+  detachedLockCanvases.delete(canvas);
   const overlaySelector = handlers.overlaySelector || "";
   const keyOwnerSelector = overlaySelector ? `${TEXT_ENTRY_SELECTOR}, ${overlaySelector}` : TEXT_ENTRY_SELECTOR;
   const controlSelector = `${keyOwnerSelector}, ${BUTTON_SELECTOR}`;
@@ -151,9 +168,10 @@ export function attachWebInput(canvas, handlers = {}) {
   let wheelXDelta = 0;
   let wheelUnit = 0;
   let gamepadsSeen = false;
-  let pointerLocked = false;
-  let pendingPointerLockRequest = null;
+  let desiredLocked = null;
+  let lastReportedLocked = false;
   let lastWasmExports = null;
+  let detached = false;
 
   const activeTouches = new Map();
   let prevTwoFingerId0 = null;
@@ -182,8 +200,8 @@ export function attachWebInput(canvas, handlers = {}) {
     if (live.length >= 2) {
       const id0 = live[0].id;
       const id1 = live[1].id;
-      const dx = live[1].x - live[0].x;
-      const dy = live[1].y - live[0].y;
+      const dx = live[1].clientX - live[0].clientX;
+      const dy = live[1].clientY - live[0].clientY;
       const dist = Math.hypot(dx, dy);
       const angle = Math.atan2(dy, dx);
       if (id0 === prevTwoFingerId0 && id1 === prevTwoFingerId1 && prevTwoFingerDist > 1e-4 && dist > 1e-4) {
@@ -241,7 +259,10 @@ export function attachWebInput(canvas, handlers = {}) {
       if (handlers.onPointerDown) {
         for (let i = 0; i < MOUSE_BUTTON_BITS.length; i++) {
           const bit = MOUSE_BUTTON_BITS[i];
-          if (pressed & bit) handlers.onPointerDown(x, y, bit);
+          if (pressed & bit) {
+            handlers.onPointerDown(x, y, bit);
+            if (detached) return;
+          }
         }
       }
     }
@@ -250,7 +271,10 @@ export function attachWebInput(canvas, handlers = {}) {
       if (handlers.onPointerUp) {
         for (let i = 0; i < MOUSE_BUTTON_BITS.length; i++) {
           const bit = MOUSE_BUTTON_BITS[i];
-          if (released & bit) handlers.onPointerUp(x, y, bit);
+          if (released & bit) {
+            handlers.onPointerUp(x, y, bit);
+            if (detached) return;
+          }
         }
       }
     }
@@ -260,7 +284,10 @@ export function attachWebInput(canvas, handlers = {}) {
     if (keysDown.size > 0) {
       for (const code of Array.from(keysDown)) {
         keysDown.delete(code);
-        if (handlers.onKeyUp) handlers.onKeyUp(code);
+        if (handlers.onKeyUp) {
+          handlers.onKeyUp(code);
+          if (detached) return;
+        }
       }
     }
     for (let i = 0; i < 8; i++) {
@@ -271,13 +298,14 @@ export function attachWebInput(canvas, handlers = {}) {
     pointerPressedLatch = 0;
     activePointerId = null;
     updatePointerButtons(pointerX, pointerY, 0);
+    if (detached) return;
     mouseDx = 0;
     mouseDy = 0;
     for (const t of activeTouches.values()) {
       if (t.alive) {
         t.alive = false;
         t.phase = 3;
-        t.queue.push({ x: t.x, y: t.y, phase: 3 });
+        t.queue.push({ clientX: t.clientX, clientY: t.clientY, phase: 3 });
       }
     }
     prevTwoFingerId0 = null;
@@ -298,75 +326,147 @@ export function attachWebInput(canvas, handlers = {}) {
     return { rect, scaleX, scaleY };
   }
 
-  function toCanvasCoords(e) {
-    const { rect, scaleX, scaleY } = getPointerScale();
+  function toCanvasPx(clientX, clientY, scale = getPointerScale()) {
+    const { rect, scaleX, scaleY } = scale;
     return {
-      x: (e.clientX - rect.left) * scaleX,
-      y: (e.clientY - rect.top) * scaleY,
+      x: (clientX - rect.left) * scaleX,
+      y: (clientY - rect.top) * scaleY,
     };
   }
 
-  function pushPointerLockState(exp) {
+  function toCanvasCoords(e) {
+    return toCanvasPx(e.clientX, e.clientY);
+  }
+
+  /**
+   * Desired-state pointer-lock reconciler.
+   *
+   * DOM events (`pointerlockchange` and `pointerlockerror`) are the single notification channel.
+   * `desiredLocked` holds `null` (observe external locks), `true` (armed for next user gesture),
+   * or `false` (release active or late-arriving lock). The `requestPointerLock()` Promise handles
+   * detached/canceled late grants and reconciliation without double-firing `onPointerLockError`.
+   */
+  function isLocked() {
+    return typeof document !== "undefined" && document.pointerLockElement === canvas;
+  }
+
+  function releaseCanvasPointerLock() {
+    if (isLocked() && typeof document.exitPointerLock === "function") {
+      try { document.exitPointerLock(); } catch (_) {}
+    }
+  }
+
+  function reconcile(exp = lastWasmExports, notifyChange = false) {
+    if (detached) return;
+    let locked = isLocked();
+    if (locked && desiredLocked === false) {
+      desiredLocked = "releasing";
+      releaseCanvasPointerLock();
+      if (detached) return;
+      locked = isLocked();
+      if (desiredLocked === "releasing" && !locked) desiredLocked = null;
+    } else if (locked && desiredLocked !== "releasing" && desiredLocked !== "relocking") {
+      desiredLocked = null;
+    } else if (!locked && desiredLocked === "releasing") {
+      desiredLocked = null;
+    } else if (!locked && desiredLocked === "relocking") {
+      desiredLocked = true;
+    }
     if (exp && typeof exp.bloody_wasm_pointer_lock_set_state === "function") {
-      exp.bloody_wasm_pointer_lock_set_state(pointerLocked ? 1 : 0);
+      exp.bloody_wasm_pointer_lock_set_state(locked ? 1 : 0);
+    }
+    if (detached || !notifyChange) return;
+    locked = isLocked();
+    if (locked !== lastReportedLocked) {
+      lastReportedLocked = locked;
+      if (handlers.onPointerLockChange) handlers.onPointerLockChange(locked);
+    }
+  }
+
+  function cancelOrReleasePointerLock(exp = lastWasmExports) {
+    if (isLocked()) {
+      desiredLocked = "releasing";
+      releaseCanvasPointerLock();
+      if (detached) return;
+      if (desiredLocked === "releasing" && !isLocked()) desiredLocked = null;
+      reconcile(exp);
+    } else {
+      desiredLocked = false;
+      reconcile(exp);
     }
   }
 
   function pollPointerLockRequest(exp) {
-    if (!exp || typeof exp.bloody_wasm_pointer_lock_take_request !== "function") return;
+    if (detached || !exp || typeof exp.bloody_wasm_pointer_lock_take_request !== "function") return;
     const req = exp.bloody_wasm_pointer_lock_take_request() | 0;
-    if (req === 1) pendingPointerLockRequest = true;
-    else if (req === 0) pendingPointerLockRequest = false;
-  }
-
-  function onPointerLockError(err) {
-    pointerLocked = typeof document !== "undefined" && document.pointerLockElement === canvas;
-    pendingPointerLockRequest = null;
-    pushPointerLockState(lastWasmExports);
-    if (handlers.onPointerLockError) handlers.onPointerLockError(err);
+    if (detached) return;
+    if (req === 1) {
+      if (isLocked()) {
+        desiredLocked = (desiredLocked === "releasing" || desiredLocked === "relocking") ? "relocking" : null;
+      } else {
+        desiredLocked = true;
+      }
+    } else if (req === 0) {
+      cancelOrReleasePointerLock(exp);
+    }
   }
 
   function tryRequestPointerLock() {
+    if (detached) return;
+    desiredLocked = null;
     if (typeof canvas.requestPointerLock !== "function") {
-      onPointerLockError(new Error("requestPointerLock is not supported"));
+      reconcile();
+      if (!detached && handlers.onPointerLockError) {
+        handlers.onPointerLockError(new Error("Pointer lock is not supported"));
+      }
       return;
     }
+    ensureDetachedLockListener();
+    let res;
     try {
-      const res = canvas.requestPointerLock();
-      if (res && typeof res.catch === "function") {
-        res.catch((err) => onPointerLockError(err));
-      }
+      res = canvas.requestPointerLock();
     } catch (err) {
-      onPointerLockError(err);
-    }
-  }
-
-  function applyPointerLockRequest(fromUserGesture) {
-    if (pendingPointerLockRequest === false) {
-      pendingPointerLockRequest = null;
-      if (typeof document !== "undefined" && typeof document.exitPointerLock === "function") {
-        document.exitPointerLock();
+      if (detached) return;
+      reconcile();
+      if (!detached && handlers.onPointerLockError) {
+        handlers.onPointerLockError(err);
       }
       return;
     }
-    if (pendingPointerLockRequest === true) {
-      if (pointerLocked) {
-        pendingPointerLockRequest = null;
-        return;
-      }
-      if (fromUserGesture) {
-        pendingPointerLockRequest = null;
-        tryRequestPointerLock();
-      }
+    if (res && typeof res.then === "function") {
+      res.then(
+        () => {
+          if (detached) {
+            if (detachedLockCanvases.has(canvas)) {
+              releaseCanvasPointerLock();
+            }
+            return;
+          }
+          reconcile();
+        },
+        () => {
+          if (detached) return;
+          reconcile();
+        },
+      );
+    } else if (!detached && isLocked()) {
+      reconcile();
     }
   }
 
   function syncPointerLock(exp) {
-    if (!exp) return;
+    if (detached || !exp) return;
     lastWasmExports = exp;
-    pushPointerLockState(exp);
+    reconcile(exp);
+    if (detached) return;
     pollPointerLockRequest(exp);
-    applyPointerLockRequest(false);
+  }
+
+  function onPointerLockError(err) {
+    if (detached) return;
+    reconcile();
+    if (detached) return;
+    if (handlers.onPointerLockError) handlers.onPointerLockError(err);
   }
 
   function isDomKey(e) {
@@ -384,7 +484,10 @@ export function attachWebInput(canvas, handlers = {}) {
       if (MODIFIER_CODES.has(code)) continue;
       keysDown.delete(code);
       setHidBit(domCodeToHid(code), false);
-      if (handlers.onKeyUp) handlers.onKeyUp(code);
+      if (handlers.onKeyUp) {
+        handlers.onKeyUp(code);
+        if (detached) return;
+      }
     }
   }
 
@@ -398,6 +501,7 @@ export function attachWebInput(canvas, handlers = {}) {
     if (isMeta && !e.repeat) {
       // macOS swallows keyup events for non-modifier keys held during Command chords.
       releaseNonModifierKeys();
+      if (detached) return;
     }
     if (isDomKey(e)) return;
     const isModifier = MODIFIER_CODES.has(e.code);
@@ -406,13 +510,20 @@ export function attachWebInput(canvas, handlers = {}) {
       preventScrollKey(e);
       return;
     }
-    if (!isMeta && !e.metaKey) {
+    if (!isMeta && !e.metaKey && e.code !== "Escape") {
       pollPointerLockRequest(lastWasmExports);
-      if (pendingPointerLockRequest === true) applyPointerLockRequest(true);
+      if (detached) return;
+      if ((desiredLocked === true || desiredLocked === "relocking") && !isLocked()) {
+        tryRequestPointerLock();
+        if (detached) return;
+      }
     }
     keysDown.add(e.code);
     setHidBit(domCodeToHid(e.code), true);
-    if (handlers.onKeyDown) handlers.onKeyDown(e.code, e);
+    if (handlers.onKeyDown) {
+      handlers.onKeyDown(e.code, e);
+      if (detached) return;
+    }
     preventScrollKey(e);
   }
 
@@ -425,6 +536,7 @@ export function attachWebInput(canvas, handlers = {}) {
 
   function onBlur() {
     releaseAllInputs();
+    if (detached) return;
     if (handlers.onBlur) handlers.onBlur();
   }
 
@@ -435,12 +547,7 @@ export function attachWebInput(canvas, handlers = {}) {
   }
 
   function onPointerLockChange() {
-    pointerLocked = typeof document !== "undefined" && document.pointerLockElement === canvas;
-    if (pointerLocked && pendingPointerLockRequest === true) {
-      pendingPointerLockRequest = null;
-    }
-    pushPointerLockState(lastWasmExports);
-    if (handlers.onPointerLockChange) handlers.onPointerLockChange(pointerLocked);
+    reconcile(lastWasmExports, true);
   }
 
   function isIgnoredPointer(e) {
@@ -452,9 +559,10 @@ export function attachWebInput(canvas, handlers = {}) {
   function onPointerMove(e) {
     if (isIgnoredPointer(e)) return;
     const dom = isDomPointer(e);
-    if (!pointerLocked && pointerButtons === 0 && dom) return;
+    const locked = isLocked();
+    if (!locked && pointerButtons === 0 && dom) return;
     const { rect, scaleX, scaleY } = getPointerScale();
-    if (pointerLocked) {
+    if (locked) {
       mouseDx += (e.movementX || 0) * scaleX;
       mouseDy += (e.movementY || 0) * scaleY;
     } else {
@@ -473,6 +581,7 @@ export function attachWebInput(canvas, handlers = {}) {
     // Chorded mouse buttons arrive as pointermove with updated e.buttons.
     if (typeof e.buttons === "number") {
       updatePointerButtons(pointerX, pointerY, e.buttons);
+      if (detached) return;
       if (pointerButtons !== 0 && activePointerId === null && e.pointerId !== undefined) {
         activePointerId = e.pointerId;
       }
@@ -483,17 +592,22 @@ export function attachWebInput(canvas, handlers = {}) {
   function onPointerDown(e) {
     if (isIgnoredPointer(e) || isDomPointer(e)) return;
     pollPointerLockRequest(lastWasmExports);
-    if (pendingPointerLockRequest === true) applyPointerLockRequest(true);
+    if (detached) return;
+    if ((desiredLocked === true || desiredLocked === "relocking") && !isLocked()) {
+      tryRequestPointerLock();
+      if (detached) return;
+    }
     const { x, y } = toCanvasCoords(e);
     pointerX = x;
     pointerY = y;
     const bit = mouseButtonBit(e.button);
     const next = typeof e.buttons === "number" ? (e.buttons | bit) : (pointerButtons | bit);
     updatePointerButtons(x, y, next);
+    if (detached) return;
     if (pointerButtons !== 0 && e.pointerId !== undefined) {
       activePointerId = e.pointerId;
     }
-    if (!pointerLocked && typeof canvas.setPointerCapture === "function") {
+    if (!isLocked() && typeof canvas.setPointerCapture === "function") {
       try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
     }
   }
@@ -543,36 +657,44 @@ export function attachWebInput(canvas, handlers = {}) {
   function ingestTouchEvent(e, phase) {
     if (isDomPointer(e)) return;
     if (typeof e.preventDefault === "function") e.preventDefault();
-    const rect = canvas.getBoundingClientRect();
+    const scale = getPointerScale();
     const list = e.changedTouches || [];
     for (let i = 0; i < list.length; i++) {
       const t = list[i];
       const id = (t.identifier >>> 0) + 1;
       let rec = activeTouches.get(id);
       if (!rec && activeTouches.size >= 10) continue;
-      const x = t.clientX - rect.left;
-      const y = t.clientY - rect.top;
+      const clientX = t.clientX;
+      const clientY = t.clientY;
+      const { x, y } = toCanvasPx(clientX, clientY, scale);
       if (!rec) {
-        rec = { id, x, y, phase, alive: phase < 2, queue: [] };
+        rec = { id, x, y, clientX, clientY, phase, alive: phase < 2, queue: [] };
         activeTouches.set(id, rec);
       } else {
         rec.x = x;
         rec.y = y;
+        rec.clientX = clientX;
+        rec.clientY = clientY;
         rec.phase = phase;
         rec.alive = phase < 2;
       }
       const q = rec.queue;
       if (phase === 1 && q.length > 0 && q[q.length - 1].phase === 1) {
-        q[q.length - 1].x = x;
-        q[q.length - 1].y = y;
+        q[q.length - 1].clientX = clientX;
+        q[q.length - 1].clientY = clientY;
       } else {
-        q.push({ x, y, phase });
+        q.push({ clientX, clientY, phase });
       }
     }
     updateTwoFingerGestures();
     if (handlers.onTouch) {
       handlers.onTouch(
-        Array.from(activeTouches.values(), (t) => ({ id: t.id, x: t.x, y: t.y, phase: t.phase })),
+        Array.from(activeTouches.values(), (t) => {
+          const pt = toCanvasPx(t.clientX, t.clientY, scale);
+          t.x = pt.x;
+          t.y = pt.y;
+          return { id: t.id, x: pt.x, y: pt.y, phase: t.phase };
+        }),
         phase,
         e,
       );
@@ -689,15 +811,23 @@ export function attachWebInput(canvas, handlers = {}) {
     },
     getTouches() {
       const list = [];
+      if (activeTouches.size === 0) return list;
+      const scale = getPointerScale();
       for (const [id, rec] of activeTouches.entries()) {
         if (rec.queue.length > 0) {
           const ev = rec.queue.shift();
-          list.push({ id, x: ev.x, y: ev.y, phase: ev.phase });
+          const pt = toCanvasPx(ev.clientX, ev.clientY, scale);
+          rec.x = pt.x;
+          rec.y = pt.y;
+          list.push({ id, x: pt.x, y: pt.y, phase: ev.phase });
           if (rec.queue.length === 0 && !rec.alive) {
             activeTouches.delete(id);
           }
         } else if (rec.alive) {
-          list.push({ id, x: rec.x, y: rec.y, phase: 1 });
+          const pt = toCanvasPx(rec.clientX, rec.clientY, scale);
+          rec.x = pt.x;
+          rec.y = pt.y;
+          list.push({ id, x: pt.x, y: pt.y, phase: 1 });
         } else {
           activeTouches.delete(id);
         }
@@ -716,15 +846,22 @@ export function attachWebInput(canvas, handlers = {}) {
       return { active: imeActive, preedit: imePreedit, commits };
     },
     requestPointerLock() {
-      tryRequestPointerLock();
+      if (detached) return;
+      if (isLocked() && (desiredLocked === "releasing" || desiredLocked === "relocking")) {
+        desiredLocked = "relocking";
+        reconcile();
+        return;
+      }
+      desiredLocked = true;
+      if (!isLocked()) tryRequestPointerLock();
+      else reconcile();
     },
     exitPointerLock() {
-      if (typeof document !== "undefined" && typeof document.exitPointerLock === "function") {
-        document.exitPointerLock();
-      }
+      if (detached) return;
+      cancelOrReleasePointerLock();
     },
     isPointerLocked() {
-      return pointerLocked;
+      return !detached && isLocked();
     },
     syncPointerLock(exp) {
       syncPointerLock(exp);
@@ -754,16 +891,18 @@ export function attachWebInput(canvas, handlers = {}) {
      * and drains dual-rumble haptics back out to connected browser controllers.
      */
     syncToWasm(exp) {
-      if (!exp) return;
+      if (detached || !exp) return;
       if (typeof exp.bloody_wasm_hid_set_u32 === "function") {
         for (let i = 0; i < 8; i++) {
           exp.bloody_wasm_hid_set_u32(i, hidU32[i] >>> 0);
+          if (detached) return;
         }
       }
       if (typeof exp.bloody_wasm_hid_set_edges_u32 === "function") {
         for (let i = 0; i < 8; i++) {
           if (hidPressedLatch[i] !== 0 || hidReleasedLatch[i] !== 0) {
             exp.bloody_wasm_hid_set_edges_u32(i, hidPressedLatch[i] >>> 0, hidReleasedLatch[i] >>> 0);
+            if (detached) return;
           }
         }
       }
@@ -776,52 +915,68 @@ export function attachWebInput(canvas, handlers = {}) {
       pointerReleasedLatch = 0;
       if (typeof exp.bloody_wasm_pointer_set === "function") {
         exp.bloody_wasm_pointer_set(ptr.x, ptr.y, ptr.buttons >>> 0, 0);
+        if (detached) return;
       }
       if (typeof exp.bloody_wasm_pointer_set_edges === "function" && (pressedButtons !== 0 || releasedButtons !== 0)) {
         exp.bloody_wasm_pointer_set_edges(pressedButtons, releasedButtons);
+        if (detached) return;
       }
       if (typeof exp.bloody_wasm_pointer_add_wheel === "function" && (ptr.wheel !== 0 || ptr.wheelX !== 0)) {
         exp.bloody_wasm_pointer_add_wheel(ptr.wheelX, ptr.wheel, ptr.scrollUnit >>> 0);
+        if (detached) return;
       }
       if (typeof exp.bloody_wasm_pointer_add_delta === "function" && (ptr.dx !== 0 || ptr.dy !== 0)) {
         exp.bloody_wasm_pointer_add_delta(ptr.dx, ptr.dy);
+        if (detached) return;
       }
       syncPointerLock(exp);
+      if (detached) return;
       if (typeof exp.bloody_wasm_touch_set === "function") {
         if (typeof exp.bloody_wasm_touch_clear_ended === "function") {
           exp.bloody_wasm_touch_clear_ended();
+          if (detached) return;
         }
         const touches = this.getTouches();
         for (let i = 0; i < touches.length; i++) {
           const t = touches[i];
           exp.bloody_wasm_touch_set(t.id >>> 0, t.x, t.y, t.phase >>> 0);
+          if (detached) return;
         }
       }
       const gest = this.getGestures();
       if (typeof exp.bloody_wasm_gesture_add === "function" && (gest.pinchDelta !== 0 || gest.rotateDelta !== 0)) {
         exp.bloody_wasm_gesture_add(gest.pinchDelta, gest.rotateDelta);
+        if (detached) return;
       }
       const ime = this.getIme();
       if (typeof exp.bloody_wasm_ime_set_active === "function") {
         exp.bloody_wasm_ime_set_active(ime.active ? 1 : 0);
+        if (detached) return;
       }
       if (ime.active && typeof exp.bloody_wasm_ime_set_preedit_len === "function") {
         const bytes = encodeUtf8(ime.preedit);
         const cap = typeof exp.bloody_wasm_ime_preedit_cap === "function" ? (exp.bloody_wasm_ime_preedit_cap() >>> 0) : 4096;
+        if (detached) return;
         const n = utf8FloorBoundary(bytes, cap);
         if (exp.memory && typeof exp.bloody_wasm_ime_preedit_ptr === "function") {
           const prePtr = exp.bloody_wasm_ime_preedit_ptr() >>> 0;
+          if (detached) return;
           new Uint8Array(exp.memory.buffer, prePtr, n).set(bytes.subarray(0, n));
         } else if (typeof exp.bloody_wasm_ime_preedit_write_byte === "function") {
-          for (let i = 0; i < n; i++) exp.bloody_wasm_ime_preedit_write_byte(i, bytes[i]);
+          for (let i = 0; i < n; i++) {
+            exp.bloody_wasm_ime_preedit_write_byte(i, bytes[i]);
+            if (detached) return;
+          }
         }
         exp.bloody_wasm_ime_set_preedit_len(n, n, n);
+        if (detached) return;
       }
       if (ime.commits.length > 0 && typeof exp.bloody_wasm_ime_commit_push_byte === "function") {
         for (let c = 0; c < ime.commits.length; c++) {
           const bytes = encodeUtf8(ime.commits[c]);
           for (let i = 0; i < bytes.length; i++) {
             exp.bloody_wasm_ime_commit_push_byte(bytes[i]);
+            if (detached) return;
           }
         }
       }
@@ -837,12 +992,16 @@ export function attachWebInput(canvas, handlers = {}) {
           if (typeof setPad === "function") {
             if (st) setPad(slot, 1, st.buttons, st.lx, st.ly, st.rx, st.ry, st.lt, st.rt);
             else setPad(slot, 0, 0, 0, 0, 0, 0, 0, 0);
+            if (detached) return;
           }
           if (gp && gp.vibrationActuator && typeof popMs === "function") {
             const ms = popMs(slot) >>> 0;
+            if (detached) return;
             if (ms > 0) {
               const strong = typeof getLow === "function" ? getLow(slot) : 0.5;
+              if (detached) return;
               const weak = typeof getHigh === "function" ? getHigh(slot) : 0.5;
+              if (detached) return;
               gp.vibrationActuator.playEffect("dual-rumble", {
                 startDelay: 0,
                 duration: ms,
@@ -855,6 +1014,11 @@ export function attachWebInput(canvas, handlers = {}) {
       }
     },
     detach() {
+      if (detached) return;
+      detached = true;
+      desiredLocked = false;
+      lastReportedLocked = false;
+      lastWasmExports = null;
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
@@ -876,6 +1040,10 @@ export function attachWebInput(canvas, handlers = {}) {
       canvas.removeEventListener("touchmove", onTouchMove);
       canvas.removeEventListener("touchend", onTouchEnd);
       canvas.removeEventListener("touchcancel", onTouchCancel);
+      if (isLocked()) {
+        releaseCanvasPointerLock();
+      }
+      detachedLockCanvases.add(canvas);
     },
   };
 }
@@ -902,18 +1070,23 @@ export function fitCanvasDpr(canvas, maxDpr = 2.0) {
  * Returns an unsubscribe function.
  */
 export function autoFitCanvas(canvas, maxDpr = 2.0, onFit) {
+  let disposed = false;
   let mqCleanup = null;
   const apply = () => {
+    if (disposed) return;
     const dpr = fitCanvasDpr(canvas, maxDpr);
     if (onFit) onFit(dpr, canvas.width, canvas.height);
   };
   function watchDpr() {
     if (mqCleanup) { mqCleanup(); mqCleanup = null; }
+    if (disposed) return;
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const cur = window.devicePixelRatio || 1;
     const mq = window.matchMedia(`(resolution: ${cur}dppx)`);
     const onChange = () => {
+      if (disposed) return;
       apply();
+      if (disposed) return;
       watchDpr();
     };
     if (typeof mq.addEventListener === "function") {
@@ -922,15 +1095,16 @@ export function autoFitCanvas(canvas, maxDpr = 2.0, onFit) {
     }
   }
   apply();
-  watchDpr();
+  if (!disposed) watchDpr();
   let ro = null;
-  if (typeof ResizeObserver === "function") {
+  if (!disposed && typeof ResizeObserver === "function") {
     ro = new ResizeObserver(apply);
     ro.observe(canvas);
   }
   return () => {
+    disposed = true;
     if (ro) ro.disconnect();
-    if (mqCleanup) mqCleanup();
+    if (mqCleanup) { mqCleanup(); mqCleanup = null; }
   };
 }
 

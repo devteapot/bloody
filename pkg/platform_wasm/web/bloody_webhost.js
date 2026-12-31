@@ -14,6 +14,45 @@ import {
 const GESTURE_EVENTS = ["pointerdown", "pointerup", "touchend", "keydown"];
 const MAX_RETRY_MS = 60000;
 
+// Cumulative counter fields exposed by `createBloodyWebGpuExecutor().stats` in bloody_webgpu.js.
+const GPU_COUNTER_KEYS = Object.freeze([
+  "frames",
+  "submits",
+  "renderPasses",
+  "computePasses",
+  "draws",
+  "dispatches",
+  "bufferCopies",
+  "textureCopies",
+]);
+
+function snapshotGpuStats(gpu) {
+  const raw = gpu ? gpu.stats : null;
+  const s = raw && typeof raw === "object" ? raw : null;
+  if (!s) return null;
+  const out = {};
+  for (const key of GPU_COUNTER_KEYS) {
+    out[key] = typeof s[key] === "number" && Number.isFinite(s[key]) ? s[key] : 0;
+  }
+  if (typeof s.lastSubmittedFenceId === "number" && Number.isFinite(s.lastSubmittedFenceId)) {
+    out.lastSubmittedFenceId = s.lastSubmittedFenceId;
+  }
+  if (typeof s.lastCompletedFenceId === "number" && Number.isFinite(s.lastCompletedFenceId)) {
+    out.lastCompletedFenceId = s.lastCompletedFenceId;
+  }
+  return out;
+}
+
+function diffGpuStats(prev, cur) {
+  if (!cur) return null;
+  const delta = {};
+  for (const key of GPU_COUNTER_KEYS) {
+    const before = prev && typeof prev[key] === "number" ? prev[key] : 0;
+    delta[key] = Math.max(0, cur[key] - before);
+  }
+  return delta;
+}
+
 const SINGLE_STORAGE_EXPORTS = [
   "storage_prepare_load",
   "storage_finish_load",
@@ -131,62 +170,91 @@ function hasExports(exp, names) {
   return names.every((name) => typeof exp[name] === "function");
 }
 
-function createWasmSingleAdapter(exp, storageKey) {
+function createWasmSingleAdapter(exp, storageKey, isDisposed = () => false, runDirtyGen = (fn) => fn()) {
   for (const name of SINGLE_STORAGE_EXPORTS) {
     if (typeof exp[name] !== "function") {
       throw new Error(`Bloody storage: the Wasm module does not export "${name}"`);
     }
   }
   return {
-    put(bytes) {
+    put(bytes, expectedGen) {
+      if (isDisposed()) return false;
       const ptr = exp.storage_prepare_load(bytes.length) >>> 0;
+      if (isDisposed()) return false;
+      if (expectedGen !== undefined) {
+        const curGen = runDirtyGen(() => exp.storage_dirty_gen() >>> 0);
+        if (isDisposed() || curGen !== expectedGen) return false;
+      }
       if (ptr === 0) {
         throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte save "${storageKey}"`);
       }
       new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
-      if ((exp.storage_finish_load(bytes.length) >>> 0) !== 1) {
+      if (isDisposed()) return false;
+      const ok = exp.storage_finish_load(bytes.length) >>> 0;
+      if (isDisposed()) return false;
+      if (ok !== 1) {
         throw new Error(`Bloody storage: the Wasm module did not finish loading "${storageKey}"`);
       }
+      return true;
     },
     read() {
+      if (isDisposed()) return new Uint8Array(0);
       const ptr = exp.storage_ptr() >>> 0;
+      if (isDisposed()) return new Uint8Array(0);
       const len = exp.storage_len() >>> 0;
+      if (isDisposed()) return new Uint8Array(0);
       return new Uint8Array(exp.memory.buffer, ptr, len).slice();
     },
     write(bytes) {
+      if (isDisposed()) return false;
       if (typeof exp.storage_write === "function") {
         const ptr = exp.storage_prepare_load(bytes.length) >>> 0;
+        if (isDisposed()) return false;
         if (ptr === 0) {
           throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte write "${storageKey}"`);
         }
         new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
-        if ((exp.storage_write(bytes.length) >>> 0) !== 1) {
+        if (isDisposed()) return false;
+        const ok = exp.storage_write(bytes.length) >>> 0;
+        if (isDisposed()) return false;
+        if (ok !== 1) {
           throw new Error(`Bloody storage: the Wasm module did not finish writing "${storageKey}"`);
         }
-        return;
+        return true;
       }
       if (typeof exp.storage_mark_dirty === "function") {
         const ptr = exp.storage_prepare_load(bytes.length) >>> 0;
+        if (isDisposed()) return false;
         if (ptr === 0) {
           throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte write "${storageKey}"`);
         }
         new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
-        if ((exp.storage_finish_load(bytes.length) >>> 0) !== 1) {
+        if (isDisposed()) return false;
+        const ok = exp.storage_finish_load(bytes.length) >>> 0;
+        if (isDisposed()) return false;
+        if (ok !== 1) {
           throw new Error(`Bloody storage: the Wasm module did not finish writing "${storageKey}"`);
         }
         exp.storage_mark_dirty();
-        return;
+        return !isDisposed();
       }
       throw new Error(
         `Bloody storage: the Wasm module does not export "storage_write" or "storage_mark_dirty" for "${storageKey}"`,
       );
     },
-    dirtyGen: () => exp.storage_dirty_gen() >>> 0,
-    ackFlush: (gen) => exp.storage_ack_flush(gen),
+    dirtyGen() {
+      if (isDisposed()) return 0;
+      const gen = exp.storage_dirty_gen() >>> 0;
+      return isDisposed() ? 0 : gen;
+    },
+    ackFlush(gen) {
+      if (isDisposed()) return;
+      exp.storage_ack_flush(gen);
+    },
   };
 }
 
-function createWasmSlotAdapter(exp, slotIndex, storageKey) {
+function createWasmSlotAdapter(exp, slotIndex, storageKey, isDisposed = () => false, runDirtyGen = (fn) => fn()) {
   if (typeof exp.storage_slot_count === "function") {
     const maxSlots = exp.storage_slot_count() >>> 0;
     if (slotIndex < 0 || slotIndex >= maxSlots) {
@@ -197,51 +265,78 @@ function createWasmSlotAdapter(exp, slotIndex, storageKey) {
     ? exp.storage_slot_ack_flush
     : exp.storage_slot_ack_gen;
   return {
-    put(bytes) {
+    put(bytes, expectedGen) {
+      if (isDisposed()) return false;
       const ptr = exp.storage_slot_prepare_load(slotIndex, bytes.length) >>> 0;
+      if (isDisposed()) return false;
+      if (expectedGen !== undefined) {
+        const curGen = runDirtyGen(() => exp.storage_slot_dirty_gen(slotIndex) >>> 0);
+        if (isDisposed() || curGen !== expectedGen) return false;
+      }
       if (ptr === 0) {
         throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte save "${storageKey}"`);
       }
       new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
-      if ((exp.storage_slot_finish_load(slotIndex, bytes.length) >>> 0) !== 1) {
+      if (isDisposed()) return false;
+      const ok = exp.storage_slot_finish_load(slotIndex, bytes.length) >>> 0;
+      if (isDisposed()) return false;
+      if (ok !== 1) {
         throw new Error(`Bloody storage: the Wasm module did not finish loading "${storageKey}"`);
       }
+      return true;
     },
     read() {
+      if (isDisposed()) return new Uint8Array(0);
       const ptr = exp.storage_slot_ptr(slotIndex) >>> 0;
+      if (isDisposed()) return new Uint8Array(0);
       const len = exp.storage_slot_len(slotIndex) >>> 0;
+      if (isDisposed()) return new Uint8Array(0);
       return new Uint8Array(exp.memory.buffer, ptr, len).slice();
     },
     write(bytes) {
+      if (isDisposed()) return false;
       if (typeof exp.storage_slot_write === "function") {
         const ptr = exp.storage_slot_prepare_load(slotIndex, bytes.length) >>> 0;
+        if (isDisposed()) return false;
         if (ptr === 0) {
           throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte write "${storageKey}"`);
         }
         new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
-        if ((exp.storage_slot_write(slotIndex, bytes.length) >>> 0) !== 1) {
+        if (isDisposed()) return false;
+        const ok = exp.storage_slot_write(slotIndex, bytes.length) >>> 0;
+        if (isDisposed()) return false;
+        if (ok !== 1) {
           throw new Error(`Bloody storage: the Wasm module did not finish writing "${storageKey}"`);
         }
-        return;
+        return true;
       }
       if (typeof exp.storage_slot_mark_dirty === "function") {
         const ptr = exp.storage_slot_prepare_load(slotIndex, bytes.length) >>> 0;
+        if (isDisposed()) return false;
         if (ptr === 0) {
           throw new RangeError(`Bloody storage: the Wasm module rejected the ${bytes.length}-byte write "${storageKey}"`);
         }
         new Uint8Array(exp.memory.buffer, ptr, bytes.length).set(bytes);
-        if ((exp.storage_slot_finish_load(slotIndex, bytes.length) >>> 0) !== 1) {
+        if (isDisposed()) return false;
+        const ok = exp.storage_slot_finish_load(slotIndex, bytes.length) >>> 0;
+        if (isDisposed()) return false;
+        if (ok !== 1) {
           throw new Error(`Bloody storage: the Wasm module did not finish writing "${storageKey}"`);
         }
         exp.storage_slot_mark_dirty(slotIndex);
-        return;
+        return !isDisposed();
       }
       throw new Error(
         `Bloody storage: the Wasm module does not export "storage_slot_write" or "storage_slot_mark_dirty" for "${storageKey}"`,
       );
     },
-    dirtyGen: () => exp.storage_slot_dirty_gen(slotIndex) >>> 0,
-    ackFlush: (gen) => {
+    dirtyGen() {
+      if (isDisposed()) return 0;
+      const gen = exp.storage_slot_dirty_gen(slotIndex) >>> 0;
+      return isDisposed() ? 0 : gen;
+    },
+    ackFlush(gen) {
+      if (isDisposed()) return;
       ackFn(slotIndex, gen);
     },
   };
@@ -253,29 +348,46 @@ function createBufferSlotAdapter() {
   return {
     put(bytes) {
       buf = bytes.slice();
+      return true;
     },
     read() {
       return buf.slice();
     },
     write(bytes) {
       buf = bytes.slice();
-      dirty++;
+      dirty = ((dirty + 1) >>> 0) || 1;
+      return true;
     },
     dirtyGen: () => dirty,
     ackFlush: () => {},
   };
 }
 
+function resolveHookPayload(hookResult, originalBytes) {
+  if (hookResult === false || hookResult === null) return null;
+  if (hookResult === undefined || hookResult === true) return originalBytes;
+  if (hookResult instanceof Uint8Array) return hookResult.slice();
+  if (hookResult instanceof ArrayBuffer) return new Uint8Array(hookResult).slice();
+  if (ArrayBuffer.isView(hookResult)) {
+    return new Uint8Array(hookResult.buffer, hookResult.byteOffset, hookResult.byteLength).slice();
+  }
+  return originalBytes;
+}
+
 /**
- * Creates a self-contained storage driver for a single logical slot with independent dirty
- * generation tracking, single-flight serialized async flushing, load-failure protection, and an
- * optional `onBeforeFlush(slotName, payload)` lifecycle hook.
+ * Creates a single-actor storage driver for one logical slot.
  *
- * `onBeforeFlush(slotName, payload)` receives a copy of the dirty `Uint8Array` before writing:
- * - Return `false` or `null` to veto the write cleanly (the slot stays dirty and no error is raised).
- * - Return a `Uint8Array`, `ArrayBuffer`, or `ArrayBufferView` to write the transformed payload.
- * - Return `true` or `undefined` to write the original payload unchanged.
- * - May return a Promise resolving to any of the above.
+ * Only one backend operation (`load`, `flush`, or `clear`) runs at a time:
+ * - `flush()` while busy sets a pending-dirty flag for newer writes and returns `false` synchronously.
+ *   An active flush runs at most one coalesced follow-up pass for newer writes before returning to idle.
+ * - `flush()` stays non-async so synchronous backends (such as `localStorage` on `pagehide`) finish
+ *   without microtasks.
+ * - `load()` and `clear()` reject immediately when the slot is busy.
+ * - Generation reads (`dirtyGen`) must be pure; reentrant `write()`, `flush()`, `load()`, or
+ *   `clear()` calls from inside `dirtyGen` fail with a reentrancy error.
+ * - `onBeforeFlush(slotName, payload)` receives a copy of the dirty `Uint8Array` before writing:
+ *   return `false` or `null` to veto cleanly, a `Uint8Array`/`ArrayBuffer`/`ArrayBufferView` to
+ *   transform, or `true`/`undefined` to write unchanged (may also return a Promise).
  */
 export function createStorageSlotDriver({
   name = "default",
@@ -286,23 +398,44 @@ export function createStorageSlotDriver({
   requireWasmSingle = false,
   onBeforeFlush = null,
 } = {}) {
+  let phase = "idle";
+  let dirtyPending = false;
+  let closing = false;
+  let activeOp = null;
+  let activeGen = 0;
+  let flushedGen = 0;
+  let loadFailed = false;
+  let resetGen = 0;
+  let readingGen = false;
+
+  const isDisposed = () => phase === "disposed";
+
+  function runDirtyGen(fn) {
+    if (readingGen) {
+      throw new Error("Bloody storage: reentrant call inside dirtyGen");
+    }
+    readingGen = true;
+    try {
+      return fn();
+    } finally {
+      readingGen = false;
+    }
+  }
+
+  function readDirtyGen() {
+    return runDirtyGen(() => adapter.dirtyGen());
+  }
+
   let adapter;
   if (requireWasmSingle) {
-    adapter = createWasmSingleAdapter(wasmExports, key);
+    adapter = createWasmSingleAdapter(wasmExports, key, isDisposed, runDirtyGen);
   } else if (hasSlotStorageExports(wasmExports)) {
-    adapter = createWasmSlotAdapter(wasmExports, slotIndex, key);
+    adapter = createWasmSlotAdapter(wasmExports, slotIndex, key, isDisposed, runDirtyGen);
   } else if (hasExports(wasmExports, SINGLE_STORAGE_EXPORTS) && slotIndex === 0 && name === "default") {
-    adapter = createWasmSingleAdapter(wasmExports, key);
+    adapter = createWasmSingleAdapter(wasmExports, key, isDisposed, runDirtyGen);
   } else {
     adapter = createBufferSlotAdapter();
   }
-
-  let flushedGen = 0;
-  let clearSeq = 0;
-  let loadFailed = false;
-  let pending = null;
-  let activeFlush = null;
-  let queuedFlush = null;
 
   function resolveBackend() {
     if (storageBackend) return storageBackend;
@@ -310,158 +443,363 @@ export function createStorageSlotDriver({
     return localStorage;
   }
 
-  function serialize(op) {
-    const run = pending ? pending.then(op) : op();
-    if (!isThenable(run)) return run;
-    const settled = run.then(() => {}, () => {}).then(() => { if (pending === settled) pending = null; });
-    pending = settled;
-    return run;
+  function beginOperation(nextPhase) {
+    const op = { idlePromise: null, resolveIdle: null, fallbackGen: 0 };
+    activeOp = op;
+    phase = nextPhase;
+    dirtyPending = false;
+    return op;
   }
 
-  function putInAdapter(bytes) {
-    adapter.put(bytes);
-    flushedGen = adapter.dirtyGen();
-    loadFailed = false;
-    return bytes.length;
-  }
-
-  function finishLoad(raw) {
-    if (raw === null || raw === undefined) {
-      loadFailed = false;
-      return 0;
-    }
-    return putInAdapter(typeof raw === "string" ? base64ToBytes(raw) : new Uint8Array(raw));
-  }
-
-  function failLoad(err) {
-    loadFailed = true;
-    throw err;
-  }
-
-  function loadNow() {
-    try {
-      const raw = resolveBackend().getItem(key);
-      return isThenable(raw) ? raw.then(finishLoad).catch(failLoad) : finishLoad(raw);
-    } catch (err) {
-      return failLoad(err);
-    }
-  }
-
-  function resolveHookPayload(hookResult, originalBytes) {
-    if (hookResult === false || hookResult === null) return null;
-    if (hookResult === undefined || hookResult === true) return originalBytes;
-    if (hookResult instanceof Uint8Array) return hookResult.slice();
-    if (hookResult instanceof ArrayBuffer) return new Uint8Array(hookResult).slice();
-    if (ArrayBuffer.isView(hookResult)) {
-      return new Uint8Array(hookResult.buffer, hookResult.byteOffset, hookResult.byteLength).slice();
-    }
-    return originalBytes;
-  }
-
-  function flushNow(scheduledClearSeq) {
-    const gen = adapter.dirtyGen();
-    if (loadFailed || gen === 0 || gen === flushedGen) return false;
-    const rawBytes = adapter.read();
-    const store = resolveBackend();
-
-    const ack = () => {
-      if (scheduledClearSeq === clearSeq) {
-        adapter.ackFlush(gen);
-        flushedGen = gen;
+  function finishOperation(op) {
+    if (!op || op !== activeOp) return;
+    activeOp = null;
+    activeGen = 0;
+    dirtyPending = false;
+    if (closing) {
+      if (phase !== "disposed") {
+        phase = "disposed";
+        resetGen++;
       }
+    } else if (phase !== "disposed") {
+      phase = "idle";
+    }
+    if (op.resolveIdle) {
+      const resolve = op.resolveIdle;
+      op.resolveIdle = null;
+      resolve();
+    }
+  }
+
+  function executeFlushPass(gen, passIndex, wroteAny, op) {
+    activeGen = gen;
+    dirtyPending = false;
+    op.fallbackGen = 0;
+
+    const failPass = (err) => {
+      finishOperation(op);
+      throw err;
+    };
+
+    const succeedPass = () => {
+      if (phase !== "disposed") {
+        adapter.ackFlush(gen);
+        if (phase !== "disposed") {
+          flushedGen = gen;
+        }
+      }
+      if (passIndex === 0 && dirtyPending && !loadFailed && phase === "flushing") {
+        const fallback = op.fallbackGen;
+        op.fallbackGen = 0;
+        dirtyPending = false;
+        let nextGen;
+        try {
+          nextGen = readDirtyGen();
+        } catch (err) {
+          if (closing && fallback !== 0) {
+            nextGen = fallback;
+          } else {
+            throw err;
+          }
+        }
+        if (phase !== "disposed" && nextGen !== 0 && nextGen !== flushedGen) {
+          return executeFlushPass(nextGen, 1, true, op);
+        }
+      }
+      finishOperation(op);
       return true;
     };
 
-    const writePayload = (finalBytes) => {
-      if (finalBytes === null) return false;
-      const encoded = store.binary ? finalBytes : bytesToBase64(finalBytes);
-      const written = store.setItem(key, encoded);
-      if (!isThenable(written)) return ack();
-      return written.then(ack);
+    const commitBytes = (finalBytes) => {
+      if (finalBytes === null) {
+        finishOperation(op);
+        return wroteAny;
+      }
+      let written;
+      try {
+        const store = resolveBackend();
+        const encoded = store.binary ? finalBytes : bytesToBase64(finalBytes);
+        written = store.setItem(key, encoded);
+      } catch (err) {
+        return failPass(err);
+      }
+      if (isThenable(written)) {
+        return written.then(succeedPass).catch(failPass);
+      }
+      try {
+        return succeedPass();
+      } catch (err) {
+        return failPass(err);
+      }
     };
 
-    if (typeof onBeforeFlush === "function") {
-      const hookOut = onBeforeFlush(name, rawBytes.slice());
-      if (isThenable(hookOut)) {
-        const flight = { gen, clearSeq: scheduledClearSeq, promise: null };
-        flight.promise = hookOut
-          .then((resolved) => writePayload(resolveHookPayload(resolved, rawBytes)))
-          .finally(() => { if (activeFlush === flight) activeFlush = null; });
-        activeFlush = flight;
-        return flight.promise;
-      }
-      const resolvedBytes = resolveHookPayload(hookOut, rawBytes);
-      if (resolvedBytes === null) return false;
-      const res = writePayload(resolvedBytes);
-      if (!isThenable(res)) return res;
-      const flight = { gen, clearSeq: scheduledClearSeq, promise: null };
-      flight.promise = res.finally(() => { if (activeFlush === flight) activeFlush = null; });
-      activeFlush = flight;
-      return flight.promise;
+    let rawBytes;
+    try {
+      rawBytes = adapter.read();
+    } catch (err) {
+      return failPass(err);
+    }
+    if (phase === "disposed") {
+      finishOperation(op);
+      return wroteAny;
     }
 
-    const res = writePayload(rawBytes);
-    if (!isThenable(res)) return res;
-    const flight = { gen, clearSeq: scheduledClearSeq, promise: null };
-    flight.promise = res.finally(() => { if (activeFlush === flight) activeFlush = null; });
-    activeFlush = flight;
-    return flight.promise;
+    if (typeof onBeforeFlush !== "function") {
+      return commitBytes(rawBytes);
+    }
+
+    let hookOut;
+    try {
+      hookOut = onBeforeFlush(name, rawBytes.slice());
+    } catch (err) {
+      return failPass(err);
+    }
+
+    if (isThenable(hookOut)) {
+      return hookOut
+        .then((resolved) => commitBytes(resolveHookPayload(resolved, rawBytes)))
+        .catch(failPass);
+    }
+
+    try {
+      return commitBytes(resolveHookPayload(hookOut, rawBytes));
+    } catch (err) {
+      return failPass(err);
+    }
   }
 
   return {
     name,
     key,
     slotIndex,
+    get phase() {
+      return phase;
+    },
+    get resetGen() {
+      return resetGen;
+    },
     get dirtyGen() {
-      return adapter.dirtyGen();
+      if (readingGen) throw new Error("Bloody storage: reentrant call inside dirtyGen");
+      if (phase === "disposed") return 0;
+      return readDirtyGen();
     },
     get flushedGen() {
       return flushedGen;
     },
     get isDirty() {
-      const g = adapter.dirtyGen();
-      return !loadFailed && g !== 0 && g !== flushedGen;
+      if (readingGen) throw new Error("Bloody storage: reentrant call inside dirtyGen");
+      if (phase === "disposed" || loadFailed) return false;
+      const g = readDirtyGen();
+      if (phase === "disposed") return false;
+      return g !== 0 && g !== flushedGen;
+    },
+    whenIdle() {
+      if (activeOp === null) return Promise.resolve();
+      if (activeOp.idlePromise === null) {
+        const op = activeOp;
+        op.idlePromise = new Promise((resolve) => {
+          op.resolveIdle = resolve;
+        });
+      }
+      return activeOp.idlePromise;
     },
     read() {
+      if (phase === "disposed") return new Uint8Array(0);
       return adapter.read();
     },
     write(data) {
-      adapter.write(toUint8Array(data));
-      return adapter.dirtyGen();
+      if (readingGen) throw new Error("Bloody storage: reentrant call inside dirtyGen");
+      if (phase === "disposed") return 0;
+      const written = adapter.write(toUint8Array(data));
+      if (!written || phase === "disposed") return 0;
+      return readDirtyGen();
     },
     load() {
-      queuedFlush = null;
-      return serialize(loadNow);
+      if (readingGen) return Promise.reject(new Error("Bloody storage: reentrant call inside dirtyGen"));
+      if (phase === "disposed") return 0;
+      if (phase !== "idle") {
+        return Promise.reject(new Error("Bloody storage: slot is busy"));
+      }
+      const op = beginOperation("loading");
+      let startGen;
+      try {
+        startGen = readDirtyGen();
+        activeGen = startGen;
+      } catch (err) {
+        if (phase !== "disposed") loadFailed = true;
+        finishOperation(op);
+        throw err;
+      }
+      if (phase === "disposed") {
+        finishOperation(op);
+        return 0;
+      }
+
+      const finishLoad = (raw) => {
+        if (phase === "disposed") {
+          finishOperation(op);
+          return 0;
+        }
+        const curGen = readDirtyGen();
+        if (phase === "disposed") {
+          finishOperation(op);
+          return 0;
+        }
+        if (curGen !== startGen) {
+          finishOperation(op);
+          return 0;
+        }
+        if (raw === null || raw === undefined) {
+          loadFailed = false;
+          resetGen++;
+          finishOperation(op);
+          return 0;
+        }
+        const bytes = typeof raw === "string" ? base64ToBytes(raw) : new Uint8Array(raw);
+        const applied = adapter.put(bytes, curGen);
+        if (!applied || phase === "disposed") {
+          finishOperation(op);
+          return 0;
+        }
+        flushedGen = curGen;
+        loadFailed = false;
+        resetGen++;
+        finishOperation(op);
+        return bytes.length;
+      };
+
+      const failLoad = (err) => {
+        if (phase === "disposed") {
+          finishOperation(op);
+          return 0;
+        }
+        loadFailed = true;
+        finishOperation(op);
+        throw err;
+      };
+
+      let raw;
+      try {
+        raw = resolveBackend().getItem(key);
+      } catch (err) {
+        return failLoad(err);
+      }
+      if (isThenable(raw)) {
+        return raw.then(finishLoad).catch(failLoad);
+      }
+      try {
+        return finishLoad(raw);
+      } catch (err) {
+        return failLoad(err);
+      }
     },
     flush() {
-      const scheduledClearSeq = clearSeq;
-      if (!pending) return serialize(() => flushNow(scheduledClearSeq));
-      if (queuedFlush) return queuedFlush;
-      if (activeFlush && activeFlush.clearSeq === scheduledClearSeq && activeFlush.gen === adapter.dirtyGen()) {
-        return activeFlush.promise;
+      if (readingGen) throw new Error("Bloody storage: reentrant call inside dirtyGen");
+      if (phase === "disposed") return false;
+      if (phase !== "idle") {
+        if (!loadFailed) {
+          let curGen;
+          try {
+            curGen = readDirtyGen();
+          } catch (err) {
+            if (phase === "flushing") dirtyPending = true;
+            throw err;
+          }
+          if (phase !== "disposed" && curGen !== 0 && curGen !== flushedGen && curGen !== activeGen) {
+            dirtyPending = true;
+            if (phase === "flushing" && activeOp) activeOp.fallbackGen = curGen;
+          }
+        }
+        return false;
       }
-      queuedFlush = serialize(() => {
-        queuedFlush = null;
-        return flushNow(scheduledClearSeq);
-      });
-      return queuedFlush;
+      if (loadFailed) return false;
+      const op = beginOperation("flushing");
+      let gen;
+      try {
+        gen = readDirtyGen();
+      } catch (err) {
+        finishOperation(op);
+        throw err;
+      }
+      if (phase === "disposed" || gen === 0 || gen === flushedGen) {
+        finishOperation(op);
+        return false;
+      }
+      return executeFlushPass(gen, 0, false, op);
     },
     clear() {
-      const startGen = adapter.dirtyGen();
-      clearSeq++;
-      queuedFlush = null;
-      return serialize(() => {
-        const finishClear = () => {
-          loadFailed = false;
-          if (adapter.dirtyGen() === startGen) {
-            putInAdapter(new Uint8Array(0));
-          } else {
-            flushedGen = 0;
+      if (readingGen) return Promise.reject(new Error("Bloody storage: reentrant call inside dirtyGen"));
+      if (phase === "disposed") return;
+      if (phase !== "idle") {
+        return Promise.reject(new Error("Bloody storage: slot is busy"));
+      }
+      const op = beginOperation("clearing");
+      let startGen;
+      try {
+        startGen = readDirtyGen();
+        activeGen = startGen;
+      } catch (err) {
+        finishOperation(op);
+        throw err;
+      }
+      if (phase === "disposed") {
+        finishOperation(op);
+        return;
+      }
+
+      const finishClear = () => {
+        if (phase === "disposed") {
+          finishOperation(op);
+          return;
+        }
+        const curGen = readDirtyGen();
+        if (phase === "disposed") {
+          finishOperation(op);
+          return;
+        }
+        if (curGen === startGen) {
+          const applied = adapter.put(new Uint8Array(0), curGen);
+          if (phase === "disposed") {
+            finishOperation(op);
+            return;
           }
-        };
-        const removed = resolveBackend().removeItem(key);
-        return isThenable(removed) ? removed.then(finishClear) : finishClear();
-      });
+          flushedGen = applied ? curGen : 0;
+        } else {
+          flushedGen = 0;
+        }
+        loadFailed = false;
+        resetGen++;
+        finishOperation(op);
+      };
+
+      const failClear = (err) => {
+        finishOperation(op);
+        throw err;
+      };
+
+      let removed;
+      try {
+        removed = resolveBackend().removeItem(key);
+      } catch (err) {
+        return failClear(err);
+      }
+      if (isThenable(removed)) {
+        return removed.then(finishClear).catch(failClear);
+      }
+      try {
+        return finishClear();
+      } catch (err) {
+        return failClear(err);
+      }
+    },
+    dispose() {
+      if (phase === "disposed") return;
+      closing = true;
+      if (phase !== "flushing") {
+        phase = "disposed";
+        dirtyPending = false;
+        resetGen++;
+      }
     },
   };
 }
@@ -616,7 +954,12 @@ function normalizeSlotConfigs(options) {
  * - `alphaMode`: WebGPU canvas alphaMode, `"opaque"` by default.
  * - `init(host)`: runs once after the save is loaded. Defaults to calling the `init` export.
  * - `step(dtSec, host)`: advances the module. Defaults to calling the `step_frame` export with `dtSec`.
- * - `onFrame(host, dtSec, nowMs)`: runs after each step and GPU/audio drain.
+ * - `onFrame(host, dtSec, nowMs, stats)`: runs after each step and GPU/audio drain. `stats`
+ *   (also exposed as `host.lastFrameStats`) is `{ cpuMs, frameMs, gpu, gpuTotal }`, where `cpuMs`
+ *   measures host + Wasm CPU step and command encoding duration (not GPU execution time, which
+ *   requires WebGPU timestamp queries), `frameMs` is the inter-frame interval in milliseconds,
+ *   `gpu` holds per-frame counter deltas from `host.gpu.stats` (or `null`), and `gpuTotal` holds
+ *   the cumulative `host.gpu.stats` snapshot (or `null`).
  * - `input`: `attachWebInput` handlers. `overlaySelector` marks DOM that keeps its own input.
  * - `maxDpr`, `onResize(width, height, dpr)`: canvas fitting.
  * - `maxDtSec`: largest delta passed to `step`, 0.1 by default.
@@ -660,8 +1003,10 @@ export class BloodyWebHost {
     this.device = null;
     this.gpuContext = null;
     this.gpuFormat = null;
+    this.gpuSwapchainUsage = null;
     this.dpr = 1;
     this.destroyed = false;
+    this.lastFrameStats = null;
 
     this._slotConfigs = normalizeSlotConfigs(options);
     this._slotStates = new Map();
@@ -670,9 +1015,15 @@ export class BloodyWebHost {
       onFrame: (dtSec, nowMs) => this._frame(dtSec, nowMs),
     });
     this._ready = false;
+    this._startPromise = null;
     this._pauseReasons = new Set();
+    this._pauseGen = 0;
     this._cleanups = [];
     this._pendingEndedVoices = [];
+    this._ownedGpuDevice = null;
+    this._configuredGpuContext = null;
+    this._prevGpuStats = null;
+    this._lastFrameNowMs = null;
   }
 
   get running() {
@@ -716,9 +1067,19 @@ export class BloodyWebHost {
   /** Flushes every configured storage slot independently. */
   flushAllStorage(force = true) {
     const results = new Map();
+    let firstErr;
+    let hasErr = false;
     for (const [name, state] of this._slotStates) {
-      results.set(name, this._flushSlotState(state, force));
+      try {
+        results.set(name, this._flushSlotState(state, force));
+      } catch (err) {
+        if (!hasErr) {
+          firstErr = err;
+          hasErr = true;
+        }
+      }
     }
+    if (hasErr) throw firstErr;
     return results;
   }
 
@@ -726,16 +1087,42 @@ export class BloodyWebHost {
   clearStorageSlot(slotName) {
     const state = this._slotStates.get(slotName);
     if (!state) throw new Error(`BloodyWebHost: unknown storage slot "${slotName}"`);
-    clearTimeout(state.retryTimer);
-    state.retryTimer = null;
-    state.retryCount = 0;
-    return state.driver.clear();
+    const res = state.driver.clear();
+    this._syncSlotReset(state);
+    if (isThenable(res)) {
+      return res.then((val) => {
+        this._syncSlotReset(state);
+        return val;
+      });
+    }
+    return res;
   }
 
   /** Loads the module, validates exports, initializes WebGPU, runs init + drain, and starts the loop. */
-  async start() {
+  start() {
+    if (this.destroyed) {
+      return Promise.reject(new Error("BloodyWebHost: destroyed while starting"));
+    }
+    if (this._ready) {
+      return Promise.resolve(this);
+    }
+    if (this._startPromise) {
+      return this._startPromise;
+    }
+    let p;
+    p = Promise.resolve()
+      .then(() => this._startImpl())
+      .finally(() => {
+        if (this._startPromise === p) this._startPromise = null;
+      });
+    this._startPromise = p;
+    return p;
+  }
+
+  async _startImpl() {
     const { options } = this;
     try {
+      this._checkAlive();
       if (this.audio) this._unlockAudioOnGesture();
       const preload = options.preload || [];
       const [instance, preloaded] = await Promise.all([
@@ -746,21 +1133,32 @@ export class BloodyWebHost {
       this.instance = instance;
       this.exports = instance.exports;
       this.preloaded = preloaded;
-      if (typeof this.exports.__wasm_call_ctors === "function") this.exports.__wasm_call_ctors();
+      if (typeof this.exports.__wasm_call_ctors === "function") {
+        this.exports.__wasm_call_ctors();
+        this._checkAlive();
+      }
       validateWasmExports(this.exports);
 
       if (this.audio && typeof this.audio.setClipReadinessCallback === "function" && typeof this.exports.audio_set_clip_readiness === "function") {
+        this._cleanups.push(() => this.audio.setClipReadinessCallback(null));
         this.audio.setClipReadinessCallback((clipId, status) => {
           if (!this.destroyed) this.exports.audio_set_clip_readiness(clipId, status);
         });
-        this._cleanups.push(() => this.audio.setClipReadinessCallback(null));
+        this._checkAlive();
       }
 
-      this._cleanups.push(autoFitCanvas(this.canvas, options.maxDpr, (dpr, width, height) => {
+      const stopFit = autoFitCanvas(this.canvas, options.maxDpr, (dpr, width, height) => {
+        if (this.destroyed) return;
         this.dpr = dpr;
         this.exports.bloody_wasm_canvas_set(width, height, dpr);
+        if (this.destroyed) return;
         if (options.onResize) options.onResize(width, height, dpr);
-      }));
+      });
+      if (this.destroyed) {
+        stopFit();
+        this._checkAlive();
+      }
+      this._cleanups.push(stopFit);
 
       await this._initGpu();
       this._checkAlive();
@@ -773,7 +1171,12 @@ export class BloodyWebHost {
 
       // Drain GPU commands and audio events emitted during init() before the first step_frame() clears them.
       this._drainGpu();
+      this._checkAlive();
       this._drainAudioEvents();
+      this._checkAlive();
+      this._prevGpuStats = snapshotGpuStats(this.gpu);
+      this._checkAlive();
+      this._lastFrameNowMs = null;
 
       if (!options.step && typeof this.exports.step_frame !== "function") {
         throw new Error('BloodyWebHost: pass options.step or export "step_frame" from the Wasm module');
@@ -796,31 +1199,88 @@ export class BloodyWebHost {
     if (this.destroyed || this._pauseReasons.has(reason)) return;
     const wasActive = this._pauseReasons.size === 0;
     this._pauseReasons.add(reason);
+    this._pauseGen++;
     if (!wasActive || !this._ready) return;
     this._loop.stop();
+    this._lastFrameNowMs = null;
     if (this.options.onPause) this.options.onPause(reason);
   }
 
   /** Removes one pause reason. The frame loop restarts once no reasons remain. */
   resume(reason = "manual") {
     if (this.destroyed || !this._pauseReasons.delete(reason)) return;
+    this._pauseGen++;
     if (this._pauseReasons.size > 0 || !this._ready) return;
+    this._lastFrameNowMs = null;
     if (this.options.onResume) this.options.onResume(reason);
+    if (this.destroyed || !this._ready || this._pauseReasons.size > 0) return;
     this._loop.start();
   }
 
   /** Stops the loop, starts a last flush, and removes every listener and GPU resource the host created. */
   destroy() {
     if (this.destroyed) return;
-    this._loop.stop();
-    if (this._ready) this._flushSave(true);
+    const wasReady = this._ready;
     this.destroyed = true;
     this._ready = false;
+    this._startPromise = null;
+    this._loop.stop();
+    this._lastFrameNowMs = null;
+    this._prevGpuStats = null;
+    let firstErr;
+    let hasErr = false;
+    const recordErr = (err) => {
+      if (!hasErr) {
+        firstErr = err;
+        hasErr = true;
+      }
+    };
     for (const state of this._slotStates.values()) {
       clearTimeout(state.retryTimer);
       state.retryTimer = null;
     }
-    for (const cleanup of this._cleanups.splice(0).reverse()) cleanup();
+    try {
+      if (wasReady) this._flushSave(true, { allowDestroyedFinal: true });
+    } catch (err) {
+      recordErr(err);
+    }
+    for (const state of this._slotStates.values()) {
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
+      try {
+        state.driver.dispose();
+      } catch (err) {
+        recordErr(err);
+      }
+    }
+    for (const cleanup of this._cleanups.splice(0).reverse()) {
+      try {
+        cleanup();
+      } catch (err) {
+        recordErr(err);
+      }
+    }
+    const ctx = this._configuredGpuContext;
+    this._configuredGpuContext = null;
+    this.gpuContext = null;
+    if (ctx && typeof ctx.unconfigure === "function") {
+      try {
+        ctx.unconfigure();
+      } catch (err) {
+        recordErr(err);
+      }
+    }
+    const device = this._ownedGpuDevice;
+    this._ownedGpuDevice = null;
+    this.device = null;
+    if (device && typeof device.destroy === "function") {
+      try {
+        device.destroy();
+      } catch (err) {
+        recordErr(err);
+      }
+    }
+    if (hasErr) throw firstErr;
   }
 
   async _initGpu() {
@@ -843,16 +1303,38 @@ export class BloodyWebHost {
       throw new Error("BloodyWebHost: no WebGPU adapter available");
     }
     const device = await requestBloodyWebGpuDevice(adapter);
-    this._checkAlive();
+    if (this.destroyed) {
+      if (typeof device.destroy === "function") device.destroy();
+      this._checkAlive();
+    }
+    this._ownedGpuDevice = device;
     const ctx = this.canvas.getContext("webgpu");
     if (!ctx) {
       throw new Error('BloodyWebHost: canvas.getContext("webgpu") returned null');
     }
     const format = nav.gpu.getPreferredCanvasFormat();
-    ctx.configure({ device, format, alphaMode: this.options.alphaMode ?? "opaque" });
+    const usageRenderAttachment = globalThis.GPUTextureUsage?.RENDER_ATTACHMENT ?? 0x0010;
+    const usageCopySrc = globalThis.GPUTextureUsage?.COPY_SRC ?? 0x0001;
+    const usageCopyDst = globalThis.GPUTextureUsage?.COPY_DST ?? 0x0002;
+    const desiredUsage = usageRenderAttachment | usageCopySrc | usageCopyDst;
+    const alphaMode = this.options.alphaMode ?? "opaque";
+    let configuredUsage = desiredUsage;
+    try {
+      ctx.configure({ device, format, usage: desiredUsage, alphaMode });
+    } catch (_) {
+      configuredUsage = usageRenderAttachment;
+      ctx.configure({ device, format, usage: configuredUsage, alphaMode });
+    }
+    this._configuredGpuContext = ctx;
     this.device = device;
     this.gpuContext = ctx;
     this.gpuFormat = format;
+    this.gpuSwapchainUsage =
+      0x0010
+      | ((configuredUsage & usageCopySrc) ? 0x0001 : 0)
+      | ((configuredUsage & usageCopyDst) ? 0x0002 : 0);
+    this.exports.bloody_wasm_gpu_set_swapchain_usage?.(this.gpuSwapchainUsage);
+    this._checkAlive();
     this._cleanups.push(attachWebGpuDeviceErrorHandlers(device, {
       onUncapturedError: (err) => {
         if (this.destroyed) return;
@@ -866,6 +1348,7 @@ export class BloodyWebHost {
       },
     }));
     this.gpu = createBloodyWebGpuExecutor(device, ctx, format, {
+      canvasUsage: configuredUsage,
       onFenceCompleted: (fenceId) => {
         if (this.destroyed || !this.exports) return;
         const id = typeof fenceId === "bigint"
@@ -886,16 +1369,19 @@ export class BloodyWebHost {
 
   _drainGpu() {
     const { exports, gpu } = this;
-    if (!gpu || this._pauseReasons.has("gpu-lost") || typeof exports.cmd_ptr !== "function" || typeof exports.cmd_len !== "function") return;
+    if (this.destroyed || !gpu || this._pauseReasons.has("gpu-lost") || typeof exports.cmd_ptr !== "function" || typeof exports.cmd_len !== "function") return;
     const ptr = exports.cmd_ptr() >>> 0;
+    if (this.destroyed) return;
     const len = exports.cmd_len() >>> 0;
-    if (len > 0) gpu.execute(exports.memory, ptr, len);
+    if (this.destroyed || !this.gpu) return;
+    if (len > 0) this.gpu.execute(exports.memory, ptr, len);
   }
 
   _syncAudioClock() {
     const { exports, audio } = this;
-    if (!audio || !exports || typeof exports.bloody_wasm_audio_set_clock !== "function") return;
+    if (this.destroyed || !audio || !exports || typeof exports.bloody_wasm_audio_set_clock !== "function") return;
     const sec = audio.clockSec;
+    if (this.destroyed) return;
     if (typeof sec === "number" && Number.isFinite(sec) && sec >= 0) {
       exports.bloody_wasm_audio_set_clock(sec);
     }
@@ -903,8 +1389,9 @@ export class BloodyWebHost {
 
   _pushEndedAudioVoices() {
     const { exports, audio } = this;
-    if (!audio || !exports) return;
+    if (this.destroyed || !audio || !exports) return;
     const newlyEnded = audio.drainEndedVoices();
+    if (this.destroyed) return;
     if (newlyEnded && newlyEnded.length > 0) {
       for (let i = 0; i < newlyEnded.length; i++) {
         this._pendingEndedVoices.push(newlyEnded[i] >>> 0);
@@ -914,27 +1401,33 @@ export class BloodyWebHost {
     const cap = typeof exports.bloody_wasm_audio_ended_voice_cap === "function"
       ? (exports.bloody_wasm_audio_ended_voice_cap() >>> 0)
       : 0;
+    if (this.destroyed) return;
     let budget = this._pendingEndedVoices.length;
     if (cap > 0) {
       const curLen = typeof exports.bloody_wasm_audio_ended_voice_len === "function"
         ? (exports.bloody_wasm_audio_ended_voice_len() >>> 0)
         : 0;
+      if (this.destroyed) return;
       budget = Math.max(0, Math.min(budget, cap - curLen));
     }
     if (budget === 0) return;
     const batch = this._pendingEndedVoices.splice(0, budget);
     for (let i = 0; i < batch.length; i++) {
+      if (this.destroyed) return;
       exports.bloody_wasm_audio_push_ended_voice(batch[i]);
     }
   }
 
   _drainAudioEvents() {
     const { exports, audio } = this;
-    if (!audio || typeof exports.audio_event_ptr !== "function" || typeof exports.audio_event_len !== "function") return;
+    if (this.destroyed || !audio || !exports || typeof exports.audio_event_ptr !== "function" || typeof exports.audio_event_len !== "function") return;
     try {
       const ptr = exports.audio_event_ptr() >>> 0;
+      if (this.destroyed) return;
       const len = exports.audio_event_len() >>> 0;
+      if (this.destroyed) return;
       if (len > 0) audio.drainEvents(exports.memory, ptr, len);
+      if (this.destroyed) return;
       this._syncAudioClock();
     } catch (err) {
       this._report(err, "audio");
@@ -966,13 +1459,15 @@ export class BloodyWebHost {
     const removers = [];
     // Every gesture tries again until one succeeds, because the browser may refuse an early one.
     const onGesture = async () => {
+      if (this.destroyed) return;
       try {
         const unlocked = await this.audio.unlock();
+        if (this.destroyed) return;
         if (unlocked !== false) {
           for (const remove of removers.splice(0)) remove();
         }
       } catch (err) {
-        this._report(err, "audio");
+        if (!this.destroyed) this._report(err, "audio");
       }
     };
     for (const type of GESTURE_EVENTS) {
@@ -984,13 +1479,17 @@ export class BloodyWebHost {
     const onVisibility = () => {
       if (document.hidden) {
         this.pause("hidden");
+        if (this.destroyed) return;
         this._flushSave(true);
       } else {
         this.resume("hidden");
       }
     };
     this._listen(document, "visibilitychange", onVisibility);
-    this._listen(window, "pagehide", () => this._flushSave(true));
+    this._listen(window, "pagehide", () => {
+      if (this.destroyed) return;
+      this._flushSave(true);
+    });
     if (document.hidden) this._pauseReasons.add("hidden");
     if (this.options.pauseOnBlur) {
       this._listen(window, "blur", () => this.pause("blur"));
@@ -1000,33 +1499,70 @@ export class BloodyWebHost {
 
   _frame(dtSec, nowMs) {
     const { exports, audio, options } = this;
+    const cpuStartMs = performance.now();
+    const prevFrameNowMs = this._lastFrameNowMs;
+    const pauseGenBefore = this._pauseGen;
     try {
       this.input.syncToWasm(exports);
+      if (this.destroyed) return;
       if (audio) {
         try {
           this._syncAudioClock();
+          if (this.destroyed) return;
           this._pushEndedAudioVoices();
         } catch (err) {
           this._report(err, "audio");
         }
       }
+      if (this.destroyed) return;
       if (options.step) options.step(dtSec, this);
       else exports.step_frame(dtSec);
       if (this.destroyed) return;
       this.input.syncPointerLock(exports);
+      if (this.destroyed) return;
       if (typeof exports.bloody_wasm_cursor_get === "function" && this.canvas?.style) {
-        setCursorStyle(this.canvas, exports.bloody_wasm_cursor_get() >>> 0);
+        const cursorId = exports.bloody_wasm_cursor_get() >>> 0;
+        if (this.destroyed) return;
+        setCursorStyle(this.canvas, cursorId);
       }
       this._drainGpu();
+      if (this.destroyed) return;
       this._drainAudioEvents();
-      if (options.onFrame) options.onFrame(this, dtSec, nowMs);
+      if (this.destroyed) return;
+      // Host + Wasm CPU step and command encoding time; true GPU execution time requires WebGPU timestamp queries.
+      const cpuMs = Math.max(0, performance.now() - cpuStartMs);
+      const frameMs = prevFrameNowMs !== null && Number.isFinite(nowMs)
+        ? Math.max(0, nowMs - prevFrameNowMs)
+        : 0;
+      if (this._pauseGen === pauseGenBefore && this._pauseReasons.size === 0 && Number.isFinite(nowMs)) {
+        this._lastFrameNowMs = nowMs;
+      }
+      const gpuTotal = snapshotGpuStats(this.gpu);
+      if (this.destroyed) return;
+      const gpu = diffGpuStats(this._prevGpuStats, gpuTotal);
+      this._prevGpuStats = gpuTotal;
+      const stats = { cpuMs, frameMs, gpu, gpuTotal };
+      this.lastFrameStats = stats;
+      if (options.onFrame) options.onFrame(this, dtSec, nowMs, stats);
     } catch (err) {
       this._pauseReasons.add("error");
       this._loop.stop();
+      this._lastFrameNowMs = null;
       this._report(err, "frame");
       return;
     }
+    if (this.destroyed) return;
     this._flushSave(false);
+  }
+
+  _syncSlotReset(state) {
+    if (state.driver.resetGen !== state.retryResetGen) {
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
+      state.retryCount = 0;
+      state.nextFlushAt = 0;
+      state.retryResetGen = state.driver.resetGen;
+    }
   }
 
   async _loadSave() {
@@ -1034,83 +1570,171 @@ export class BloodyWebHost {
     this._slotStates.clear();
     const loads = [];
     for (const cfg of this._slotConfigs) {
+      if (this.destroyed) return;
+      const exp = cfg.exports || this.exports;
+      if (!cfg.requireWasmSingle && hasSlotStorageExports(exp) && typeof exp.storage_slot_count === "function") {
+        const maxSlots = exp.storage_slot_count() >>> 0;
+        if (this.destroyed) return;
+        if (cfg.slotIndex < 0 || cfg.slotIndex >= maxSlots) {
+          throw new RangeError(`Bloody storage: slotIndex ${cfg.slotIndex} out of range (max ${maxSlots}) for "${cfg.key}"`);
+        }
+      }
       const driver = createStorageSlotDriver({
         name: cfg.name,
         key: cfg.key,
         backend: cfg.backend,
-        wasmExports: cfg.exports || this.exports,
+        wasmExports: exp,
         slotIndex: cfg.slotIndex,
         requireWasmSingle: cfg.requireWasmSingle,
         onBeforeFlush: cfg.onBeforeFlush,
       });
+      if (this.destroyed) {
+        driver.dispose();
+        return;
+      }
       const state = {
         config: cfg,
         driver,
         nextFlushAt: 0,
-        flushPromise: null,
         retryTimer: null,
         retryCount: 0,
+        retryResetGen: driver.resetGen,
+        flushSeq: 0,
       };
       this.storageSlots.set(cfg.name, driver);
       this._slotStates.set(cfg.name, state);
       loads.push(
         Promise.resolve()
-          .then(() => driver.load())
+          .then(() => {
+            if (this.destroyed) return 0;
+            return driver.load();
+          })
+          .then(() => {
+            this._syncSlotReset(state);
+          })
           .catch((err) => {
-            this._report(err, "storage-load");
+            if (!this.destroyed) this._report(err, "storage-load");
           }),
       );
     }
+    if (this.destroyed) return;
     this.storage = this.storageSlots.get("default") || this.storageSlots.values().next().value || null;
     await Promise.all(loads);
+    if (this.destroyed) return;
   }
 
-  _flushSave(force) {
+  _flushSave(force, opts) {
+    if (this.destroyed && !opts?.allowDestroyedFinal) return;
+    let firstErr;
+    let hasErr = false;
     for (const state of this._slotStates.values()) {
-      this._flushSlotState(state, force);
+      try {
+        this._flushSlotState(state, force, opts);
+      } catch (err) {
+        if (!hasErr) {
+          firstErr = err;
+          hasErr = true;
+        }
+      }
     }
+    if (hasErr) throw firstErr;
   }
 
-  _flushSlotState(state, force) {
-    if (!force && (state.flushPromise || state.retryTimer !== null || performance.now() < state.nextFlushAt)) {
+  _flushSlotState(state, force, opts) {
+    if (this.destroyed && !opts?.allowDestroyedFinal) return false;
+    this._syncSlotReset(state);
+    const { driver } = state;
+    if (driver.phase === "disposed") return false;
+    if (!force && (driver.phase !== "idle" || state.retryTimer !== null || performance.now() < state.nextFlushAt)) {
       return false;
     }
+    const startResetGen = driver.resetGen;
+    const wasIdle = driver.phase === "idle";
     let result;
     try {
-      result = state.driver.flush();
+      result = driver.flush();
     } catch (err) {
-      this._slotFlushFailed(state, err);
+      if (!wasIdle) {
+        this._report(err, "storage-flush");
+        return false;
+      }
+      const myFlushSeq = ++state.flushSeq;
+      clearTimeout(state.retryTimer);
+      state.retryTimer = null;
+      this._slotFlushFailed(state, err, startResetGen, myFlushSeq);
       return false;
     }
     if (!isThenable(result)) {
-      this._slotFlushSucceeded(state, result);
+      if (result === true) {
+        state.flushSeq++;
+        this._slotFlushSucceeded(state, startResetGen);
+      }
       return result;
     }
-    if (result === state.flushPromise) return result;
-    state.flushPromise = result;
-    const settle = () => { if (state.flushPromise === result) state.flushPromise = null; };
+    const myFlushSeq = ++state.flushSeq;
+    clearTimeout(state.retryTimer);
+    state.retryTimer = null;
     return result.then(
-      (wrote) => { settle(); this._slotFlushSucceeded(state, wrote); return wrote; },
-      (err) => { settle(); this._slotFlushFailed(state, err); return false; },
+      (wrote) => {
+        if (this.destroyed || state.driver.resetGen !== startResetGen || state.flushSeq !== myFlushSeq) {
+          if (!this.destroyed && state.driver.resetGen !== startResetGen) this._syncSlotReset(state);
+          return wrote;
+        }
+        if (wrote === true) this._slotFlushSucceeded(state, startResetGen);
+        return wrote;
+      },
+      (err) => {
+        if (this.destroyed || state.driver.resetGen !== startResetGen || state.flushSeq !== myFlushSeq) {
+          if (!this.destroyed && state.driver.resetGen !== startResetGen) this._syncSlotReset(state);
+          return false;
+        }
+        this._slotFlushFailed(state, err, startResetGen, myFlushSeq);
+        return false;
+      },
     );
   }
 
-  _slotFlushSucceeded(state, wrote) {
+  _slotFlushSucceeded(state, startResetGen) {
+    this._syncSlotReset(state);
+    if (state.driver.resetGen !== startResetGen) return;
     clearTimeout(state.retryTimer);
     state.retryTimer = null;
     state.retryCount = 0;
-    if (wrote) state.nextFlushAt = performance.now() + (state.config.flushIntervalMs ?? 1000);
+    state.nextFlushAt = performance.now() + (state.config.flushIntervalMs ?? 1000);
   }
 
-  _slotFlushFailed(state, err) {
+  _slotFlushFailed(state, err, startResetGen, myFlushSeq) {
+    this._syncSlotReset(state);
+    if (state.driver.resetGen !== startResetGen || state.flushSeq !== myFlushSeq) return;
     this._report(err, "storage-flush");
+    if (this.destroyed || state.flushSeq !== myFlushSeq) return;
+    if (state.driver.resetGen !== startResetGen) {
+      this._syncSlotReset(state);
+      return;
+    }
     clearTimeout(state.retryTimer);
     state.retryTimer = null;
-    if (this.destroyed) return;
+    let dirty = true;
+    try {
+      dirty = state.driver.isDirty;
+    } catch (_) {
+      dirty = true;
+    }
+    if (this.destroyed || state.flushSeq !== myFlushSeq) return;
+    if (state.driver.resetGen !== startResetGen) {
+      this._syncSlotReset(state);
+      return;
+    }
+    if (!dirty || state.driver.phase !== "idle") {
+      return;
+    }
     const delay = Math.min((state.config.retryMs ?? 1000) * 2 ** state.retryCount, MAX_RETRY_MS);
     state.retryCount++;
     state.retryTimer = setTimeout(() => {
       state.retryTimer = null;
+      if (this.destroyed || state.flushSeq !== myFlushSeq) return;
+      this._syncSlotReset(state);
+      if (state.driver.resetGen !== startResetGen) return;
       this._flushSlotState(state, true);
     }, delay);
   }

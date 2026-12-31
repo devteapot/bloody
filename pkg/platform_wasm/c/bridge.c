@@ -81,6 +81,19 @@ uint32_t bloody_wasm_gpu_completed_fence_hi(void) {
     return (uint32_t)(g_gpu_completed_fence >> 32);
 }
 
+/* Matches gpu_api.TEX_COPY_SRC (0x01) | gpu_api.TEX_COPY_DST (0x02) | gpu_api.TEX_RENDER_ATTACHMENT (0x10). */
+static uint32_t g_gpu_swapchain_usage = 0x01u | 0x02u | 0x10u;
+
+BLOODY_WASM_EXPORT(bloody_wasm_gpu_set_swapchain_usage)
+void bloody_wasm_gpu_set_swapchain_usage(uint32_t usage) {
+    g_gpu_swapchain_usage = usage;
+}
+
+BLOODY_WASM_EXPORT(bloody_wasm_gpu_swapchain_usage)
+uint32_t bloody_wasm_gpu_swapchain_usage(void) {
+    return g_gpu_swapchain_usage;
+}
+
 uint32_t bloody_wasm_slice_ptr(const uint8_t *ptr, size_t len) {
     (void)len;
     return (uint32_t)(uintptr_t)ptr;

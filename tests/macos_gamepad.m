@@ -83,6 +83,7 @@ static void assertSingleButton(GCExtendedGamepad *pad, GCControllerButtonInput *
 static GCController *makeTaggedSnapshot(uint32_t tagIndex) {
     GCController *ctrl = [GCController controllerWithExtendedGamepad];
     assert(ctrl != nil && ctrl.extendedGamepad != nil);
+    ctrl.playerIndex = GCControllerPlayerIndexUnset;
     GCExtendedGamepad *pad = ctrl.extendedGamepad;
     switch (tagIndex) {
         case 0u: [pad.buttonA setValue:1.0f]; break;

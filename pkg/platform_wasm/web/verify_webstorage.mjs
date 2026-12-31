@@ -71,6 +71,7 @@ function runTimers() {
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 const {
+  BloodyWebHost,
   REQUIRED_WASM_EXPORTS,
   createBloodyWebHost,
   createStorageSlotDriver,
@@ -583,6 +584,421 @@ check("P1.6: real compiled wasm_smoke.wasm storage write -> isDirty === true -> 
   } finally {
     host.destroy();
   }
+});
+
+// Single-actor storage contract checks.
+
+function makeStore(overrides = {}) {
+  const items = new Map();
+  return {
+    binary: true, items,
+    getItem(k) { return items.get(k) ?? null; },
+    setItem(k, v) { items.set(k, v.slice()); },
+    removeItem(k) { items.delete(k); },
+    ...overrides,
+  };
+}
+
+function wasmDriver(key, backend, wasmExports, slotIndex) {
+  return createStorageSlotDriver({
+    name: slotIndex === undefined ? "default" : "s",
+    key, backend, wasmExports,
+    ...(slotIndex === undefined ? { requireWasmSingle: true } : { slotIndex }),
+  });
+}
+
+async function withSlotHost(slotCfg, { wasm = baseWasmExports(), onError = () => {}, ...rest } = {}, fn) {
+  const host = await startHost(wasm, { storageSlots: { slot: slotCfg }, onError, ...rest });
+  try { return await fn(host); } finally { host.destroy(); }
+}
+
+check("single-actor concurrency, bounded coalescing, whenIdle, and dirtyGen wrap", async () => {
+  // Busy flush() returns false and caps coalesced follow-up at 1 pass (2 writes max).
+  const store = deferredBackend();
+  const d = createStorageSlotDriver({ name: "slot", key: "sa_coalesce", backend: store });
+  d.write(Uint8Array.of(1));
+  const active = d.flush();
+  assert.equal(d.phase, "flushing"); assert.equal(d.flush(), false);
+  d.write(Uint8Array.of(2)); assert.equal(d.flush(), false);
+  d.write(Uint8Array.of(3)); assert.equal(d.flush(), false);
+  store.writes[0].resolve(); await settle();
+  assert.equal(store.writes.length, 2); assert.deepEqual(store.writes[1].bytes, Uint8Array.of(3));
+  d.write(Uint8Array.of(4)); assert.equal(d.flush(), false);
+  store.writes[1].resolve();
+  assert.equal(await active, true); assert.equal(store.writes.length, 2); assert.equal(d.phase, "idle"); assert.equal(d.isDirty, true);
+  const next = d.flush(); store.writes[2].resolve();
+  assert.equal(await next, true); assert.deepEqual(store.items.get("sa_coalesce"), Uint8Array.of(4));
+
+  const written = [];
+  let hookD = null;
+  hookD = createStorageSlotDriver({
+    name: "slot", key: "sa_hook_cap", backend: makeStore({ setItem: (_k, b) => written.push(b[0]) }),
+    onBeforeFlush(_s, p) { hookD.write(Uint8Array.of(p[0] + 1)); assert.equal(hookD.flush(), false); return p; },
+  });
+  hookD.write(Uint8Array.of(1)); assert.equal(hookD.flush(), true); assert.deepEqual(written, [1, 2]); assert.equal(hookD.isDirty, true);
+
+  // Busy load()/clear() reject immediately (concurrent and reentrant) without corrupting retry timer.
+  const busyStore = deferredBackend(), errors = [];
+  await withSlotHost({ key: "sa_busy", backend: busyStore, retryMs: 250 }, { onError: (e, p) => errors.push([p, e.message]) }, async (host) => {
+    const slot = host.getStorageSlot("slot");
+    slot.write(Uint8Array.of(7));
+    const p = host.flushStorageSlot("slot", true);
+    await assert.rejects(slot.load(), /slot is busy/);
+    await assert.rejects(host.clearStorageSlot("slot"), /slot is busy/);
+    busyStore.writes[0].reject(new Error("transient-fail"));
+    assert.equal(await p, false); await settle();
+    assert.deepEqual(errors, [["storage-flush", "transient-fail"]]);
+    assert.deepEqual(runTimers(), [250]); await settle();
+    busyStore.writes[1].resolve(); await settle();
+    assert.deepEqual(busyStore.items.get("sa_busy"), Uint8Array.of(7));
+  });
+  const caught = [];
+  let reD = null;
+  const probeBusy = () => { reD.load().catch((e) => caught.push(e.message)); reD.clear().catch((e) => caught.push(e.message)); };
+  reD = createStorageSlotDriver({ name: "slot", key: "sa_busy_reenter", backend: makeStore({ setItem(k, v) { probeBusy(); this.items.set(k, v.slice()); } }), onBeforeFlush(_s, p) { probeBusy(); return p; } });
+  reD.write(Uint8Array.of(9)); assert.equal(reD.flush(), true); await settle();
+  assert.equal(caught.length, 4); assert.ok(caught.every((m) => /slot is busy/.test(m)));
+
+  // whenIdle() waits even when captured synchronously inside getItem, setItem, removeItem, or onBeforeFlush.
+  for (const mode of ["removeItem", "getItem", "setItem", "onBeforeFlush"]) {
+    let release = null, idleDone = false, idleWait = null, id = null;
+    const defer = (val) => { if (mode === "removeItem") id.dispose(); idleWait = id.whenIdle().then(() => { idleDone = true; }); return new Promise((r) => { release = () => r(val); }); };
+    const st = makeStore({ getItem: () => (mode === "getItem" ? defer(null) : null), setItem: () => (mode === "setItem" ? defer() : undefined), removeItem: () => (mode === "removeItem" ? defer() : undefined) });
+    id = createStorageSlotDriver({ name: "slot", key: `sa_idle_${mode}`, backend: st, onBeforeFlush: mode === "onBeforeFlush" ? (_s, p) => defer(p) : null });
+    const op = mode === "removeItem" ? id.clear() : mode === "getItem" ? id.load() : (id.write(Uint8Array.of(3)), id.flush());
+    await settle(); assert.equal(idleDone, false);
+    release(); await op; await idleWait;
+    assert.equal(idleDone, true); assert.equal(id.phase, mode === "removeItem" ? "disposed" : "idle");
+  }
+
+  // dirtyGen u32 wrap (0xFFFFFFFF -> 1) clears isDirty cleanly.
+  const wrapStore = makeStore(), wasm = singleSlotWasm();
+  let acked = 0;
+  wasm.write(Uint8Array.of(1, 2, 3, 4)); wasm.st.dirty = 0xffffffff;
+  wasm.storage_ack_flush = (g) => { acked = g >>> 0; };
+  const wd = wasmDriver("sa_u32", wrapStore, wasm);
+  assert.equal(wd.flush(), true); assert.equal(acked, 0xffffffff); assert.equal(wd.isDirty, false);
+  wasm.write(Uint8Array.of(5, 6, 7, 8)); wasm.st.dirty = 1;
+  assert.equal(wd.isDirty, true); assert.equal(wd.flush(), true); assert.equal(acked, 1); assert.equal(wd.isDirty, false);
+  assert.deepEqual(wrapStore.items.get("sa_u32"), Uint8Array.of(5, 6, 7, 8));
+});
+
+check("synchronous pagehide fast path and retry isolation", async () => {
+  // Zero-microtask synchronous pagehide write, ack, and idle return.
+  const phStore = memoryBackend({ binary: false }), phWasm = singleSlotWasm();
+  const phHost = await startHost(phWasm, { storage: { key: "sa_pagehide", backend: phStore, flushIntervalMs: 60000 } });
+  try {
+    phWasm.write(Uint8Array.of(10, 20, 30)); win.fire("pagehide");
+    assert.equal(phHost.storage.phase, "idle"); assert.equal(phHost.storage.isDirty, false);
+    assert.equal(phWasm.st.flushed, phWasm.st.dirty); assert.equal(phStore.setCalls.length, 1);
+    assert.equal(atob(phStore.items.get("sa_pagehide")).length, 3);
+  } finally { phHost.destroy(); }
+
+  // Retry backoff escalates; direct clear() bumps resetGen to drop stale timer and reset backoff.
+  let failWrites = true;
+  const retryStore = makeStore({ setItem(k, b) { if (failWrites) throw new Error("quota"); this.items.set(k, b.slice()); } }), retryErrs = [];
+  await withSlotHost({ key: "sa_retry", backend: retryStore, retryMs: 200 }, { onError: (e) => retryErrs.push(e.message) }, async (host) => {
+    const slot = host.getStorageSlot("slot");
+    slot.write(Uint8Array.of(1)); assert.equal(host.flushStorageSlot("slot", true), false);
+    assert.deepEqual(runTimers(), [200]); retryErrs.length = 0;
+    const genBefore = slot.resetGen; slot.clear();
+    assert.ok(slot.resetGen > genBefore); assert.deepEqual(runTimers(), [400]); assert.equal(retryErrs.length, 0);
+    slot.write(Uint8Array.of(2)); assert.equal(host.flushStorageSlot("slot", true), false);
+    failWrites = false; assert.deepEqual(runTimers(), [200]);
+    assert.deepEqual(retryStore.items.get("sa_retry"), Uint8Array.of(2));
+  });
+
+  // flushSeq & resetGen isolation across stale async success/failure callbacks and reentrant onError.
+  let resolveFirst = null, calls = 0, onErrorAction = null;
+  const seqStore = makeStore({
+    setItem(k, b) {
+      calls++;
+      if (calls === 1) return new Promise((r) => { resolveFirst = () => { this.items.set(k, b.slice()); r(); }; });
+      if (calls === 2 || calls === 6 || calls === 7) throw new Error(`sync-fail-${calls}`);
+      if (calls === 4) return Promise.reject(new Error("async-fail-4"));
+      this.items.set(k, b.slice());
+    },
+  });
+  await withSlotHost(
+    { key: "sa_seq", backend: seqStore, retryMs: 300, flushIntervalMs: 1000 },
+    { onError() { if (onErrorAction) { const fn = onErrorAction; onErrorAction = null; fn(); } } },
+    async (host) => {
+      host.writeStorageSlot("slot", Uint8Array.of(1));
+      const p1 = host.flushStorageSlot("slot", true);
+      resolveFirst(); await Promise.resolve();
+      host.writeStorageSlot("slot", Uint8Array.of(2)); assert.equal(host.flushStorageSlot("slot", true), false);
+      assert.equal(await p1, true); await settle();
+      assert.equal(timers.size, 1); assert.deepEqual(runTimers(), [300]);
+      assert.deepEqual(seqStore.items.get("sa_seq"), Uint8Array.of(2));
+
+      host.writeStorageSlot("slot", Uint8Array.of(4));
+      onErrorAction = () => { assert.equal(host.flushStorageSlot("slot", true), true); host.writeStorageSlot("slot", Uint8Array.of(9)); };
+      assert.equal(await host.flushStorageSlot("slot", true), false);
+      assert.equal(timers.size, 0); assert.deepEqual(seqStore.items.get("sa_seq"), Uint8Array.of(4));
+
+      onErrorAction = () => { host.clearStorageSlot("slot"); host.writeStorageSlot("slot", Uint8Array.of(9, 8)); host.flushStorageSlot("slot", true); };
+      assert.equal(host.flushStorageSlot("slot", true), false);
+      assert.equal(timers.size, 1); assert.deepEqual(runTimers(), [300]);
+      assert.deepEqual(seqStore.items.get("sa_seq"), Uint8Array.of(9, 8));
+    },
+  );
+
+  // Vetoed forced flush & throwing onError clear dead retry timer; transient isDirty throw still schedules retry.
+  let failCount = 1, veto = false, throwOnError = false, throwDirty = false, triggerDirtyThrow = false;
+  const exp = multiSlotWasm(1), origDirty = exp.storage_slot_dirty_gen;
+  exp.storage_slot_dirty_gen = (idx) => { if (throwDirty) { throwDirty = false; throw new Error("transient-dirty"); } return origDirty(idx); };
+  const vetoStore = makeStore({ setItem(k, b) { if (failCount > 0) { failCount--; throw new Error("fail"); } this.items.set(k, b.slice()); } });
+  await withSlotHost(
+    { key: "sa_veto", backend: vetoStore, retryMs: 60000, flushIntervalMs: 0, slotIndex: 0, onBeforeFlush: (_s, b) => (veto ? Promise.resolve(null) : b) },
+    { wasm: exp, onError() { if (triggerDirtyThrow) { triggerDirtyThrow = false; throwDirty = true; } if (throwOnError) throw new Error("onError-boom"); } },
+    async (host) => {
+      host.writeStorageSlot("slot", Uint8Array.of(7)); assert.equal(host.flushStorageSlot("slot", true), false);
+      veto = true; const vetoed = host.flushStorageSlot("slot", true);
+      assert.equal(timers.size, 0); assert.equal(await vetoed, false);
+
+      veto = false; failCount = 2; assert.equal(host.flushStorageSlot("slot", true), false);
+      throwOnError = true; assert.throws(() => host.flushStorageSlot("slot", true), /onError-boom/);
+      assert.equal(timers.size, 0); throwOnError = false;
+      assert.equal(host.flushStorageSlot("slot", false), true);
+      assert.deepEqual(vetoStore.items.get("sa_veto"), Uint8Array.of(7));
+
+      host.writeStorageSlot("slot", Uint8Array.of(19)); failCount = 1; triggerDirtyThrow = true;
+      assert.equal(host.flushStorageSlot("slot", true), false);
+      assert.deepEqual(runTimers(), [60000]);
+      assert.deepEqual(vetoStore.items.get("sa_veto"), Uint8Array.of(19));
+    },
+  );
+});
+
+check("load, clear, and write ordering, loadFailed recovery, and fresh Wasm follow-up read", async () => {
+  // Intervening writes during async load() and async clear() are preserved and remain dirty.
+  let resolveGet = null, resolveRemove = null;
+  const raceStore = makeStore({ getItem: () => new Promise((r) => { resolveGet = r; }), removeItem: (k) => new Promise((r) => { resolveRemove = () => { raceStore.items.delete(k); r(); }; }) });
+  raceStore.items.set("sa_race", Uint8Array.of(99));
+  const raceD = createStorageSlotDriver({ name: "slot", key: "sa_race", backend: raceStore });
+  const loading = raceD.load(); raceD.write(Uint8Array.of(42)); resolveGet(Uint8Array.of(99));
+  assert.equal(await loading, 0); assert.equal(raceD.flush(), true); assert.deepEqual(raceStore.items.get("sa_race"), Uint8Array.of(42));
+  const clearing = raceD.clear(); raceD.write(Uint8Array.of(77)); resolveRemove();
+  await clearing; assert.equal(raceD.flush(), true); assert.deepEqual(raceStore.items.get("sa_race"), Uint8Array.of(77));
+
+  // Reentrant writes inside storage_prepare_load() and storage_finish_load() during load()/clear() stay dirty.
+  for (const hook of ["prepare", "finish"]) {
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    let len = 0, dirty = 0, finishCalls = 0, d = null, mode = "load", failGet = false;
+    const exp = {
+      memory: mem, storage_ptr: () => 256, storage_len: () => len, storage_dirty_gen: () => dirty, storage_ack_flush() {},
+      storage_prepare_load(n) { if (hook === "prepare" && (mode === "load" || (mode === "clear" && n === 0))) { const m = mode; mode = "none"; d.write(Uint8Array.of(m === "load" ? 42 : 55)); } return 256; },
+      storage_finish_load(n) { finishCalls++; len = n; if (hook === "finish" && mode !== "none") { const m = mode; mode = "none"; d.write(Uint8Array.of(m === "load" ? 42 : 55)); } return 1; },
+      storage_write(n) { len = n; dirty++; return 1; },
+    };
+    const st = makeStore({ getItem(k) { if (failGet) { failGet = false; throw new Error("get-boom"); } return this.items.get(k) ?? null; } });
+    st.items.set(`sa_r_${hook}`, Uint8Array.of(17));
+    d = wasmDriver(`sa_r_${hook}`, st, exp);
+    assert.equal(d.load(), hook === "prepare" ? 0 : 1);
+    if (hook === "prepare") assert.equal(finishCalls, 0);
+    assert.equal(d.flush(), true); assert.deepEqual(st.items.get(`sa_r_${hook}`), Uint8Array.of(42));
+    failGet = true; assert.throws(() => d.load(), /get-boom/);
+    const genBefore = d.resetGen; mode = "clear"; d.clear();
+    assert.equal(d.resetGen, genBefore + 1); assert.equal(d.flush(), true);
+    assert.deepEqual(st.items.get(`sa_r_${hook}`), Uint8Array.of(55));
+  }
+
+  // loadFailed blocks flushing (getItem reject or initial dirtyGen throw); finishClear defers reset until put() succeeds.
+  let failGet = true, throwDirty = false, failFinish = false;
+  const lfStore = makeStore({ getItem(k) { return failGet ? Promise.reject(new Error("idb-corrupt")) : (this.items.get(k) ?? null); } });
+  lfStore.items.set("sa_lf", Uint8Array.of(5, 6));
+  const lfWasm = singleSlotWasm(), origDirty = lfWasm.storage_dirty_gen, origFinish = lfWasm.storage_finish_load;
+  lfWasm.storage_dirty_gen = () => { if (throwDirty) { throwDirty = false; throw new Error("dirty-boom"); } return origDirty(); };
+  lfWasm.storage_finish_load = (n) => (failFinish ? 0 : origFinish(n));
+  const lfD = wasmDriver("sa_lf", lfStore, lfWasm);
+  await assert.rejects(lfD.load(), /idb-corrupt/);
+  lfD.write(Uint8Array.of(1)); assert.equal(lfD.isDirty, false); assert.equal(lfD.flush(), false);
+  failFinish = true; const resetBefore = lfD.resetGen;
+  assert.throws(() => lfD.clear(), /did not finish loading/);
+  assert.equal(lfD.resetGen, resetBefore); assert.equal(lfD.flush(), false);
+  failFinish = false; lfD.clear(); assert.equal(lfD.resetGen, resetBefore + 1);
+  lfD.write(Uint8Array.of(2)); assert.equal(lfD.flush(), true);
+  failGet = false; throwDirty = true; assert.throws(() => lfD.load(), /dirty-boom/);
+  lfD.write(Uint8Array.of(3)); assert.equal(lfD.flush(), false);
+  assert.equal(lfD.load(), 1); lfD.write(Uint8Array.of(4)); assert.equal(lfD.flush(), true);
+  assert.deepEqual(lfStore.items.get("sa_lf"), Uint8Array.of(4));
+
+  // Direct Wasm write (gen 3) after busy flush observed gen 2 reads fresh gen 3 and acknowledges without extra writes.
+  const dwExp = multiSlotWasm(1);
+  let resolveW1 = null, writes = 0;
+  const dwStore = makeStore({ setItem(k, v) { if (++writes === 1) return new Promise((r) => { resolveW1 = () => { this.items.set(k, v.slice()); r(); }; }); this.items.set(k, v.slice()); } });
+  const dwD = wasmDriver("sa_dw", dwStore, dwExp, 0);
+  dwExp.writeSlot(0, Uint8Array.of(1)); const dwP = dwD.flush();
+  dwExp.writeSlot(0, Uint8Array.of(2)); assert.equal(dwD.flush(), false);
+  dwExp.writeSlot(0, Uint8Array.of(3)); resolveW1();
+  assert.equal(await dwP, true); assert.deepEqual(dwStore.items.get("sa_dw"), Uint8Array.of(3));
+  assert.equal(dwD.isDirty, false); assert.equal(writes, 2);
+});
+
+check("disposal guards, flush drain fallback, error isolation, and pure dirtyGen contract", async () => {
+  // destroy() during startup load (prepare_load or storage_slot_count) skips late Wasm exports and slot registration.
+  for (const mode of ["single", "indexed", "count"]) {
+    const after = [];
+    let destroyed = false, host = null;
+    const st = makeStore(); st.items.set("sa_prep", Uint8Array.of(1, 2, 3, 4));
+    const wasm = mode === "single" ? singleSlotWasm() : multiSlotWasm(2);
+    const pfx = mode === "single" ? "storage_" : "storage_slot_";
+    if (mode === "count") {
+      wasm.storage_slot_count = () => { host.destroy(); destroyed = true; return 2; };
+    } else {
+      const orig = wasm[`${pfx}prepare_load`];
+      wasm[`${pfx}prepare_load`] = (...a) => { const p = orig(...a); host.destroy(); destroyed = true; return p; };
+    }
+    wasm[`${pfx}finish_load`] = () => { if (destroyed) after.push("finish"); return 1; };
+    wasm[`${pfx}dirty_gen`] = () => { if (destroyed) after.push("dirty"); return 0; };
+    const origInst = WebAssembly.instantiate;
+    WebAssembly.instantiate = async () => ({ instance: { exports: wasm } });
+    try {
+      host = new BloodyWebHost({
+        canvas: new FakeElement("canvas"), wasm: EMPTY_WASM, gpu: false,
+        ...(mode === "single" ? { storage: { key: "sa_prep", backend: st } } : { storageSlots: { s0: { key: "sa_prep", backend: st } } }),
+      });
+      await assert.rejects(host.start(), /destroyed while starting/);
+      assert.deepEqual(after, []);
+      if (mode === "count") assert.equal(host.storageSlots.size, 0);
+    } finally { WebAssembly.instantiate = origInst; }
+  }
+
+  // dispose() during async clear() transitions immediately, keeps whenIdle() waiting, and skips late Wasm calls.
+  let resolveRm = null, disposed = false, idleDone = false;
+  const afterRm = [];
+  const rmWasm = singleSlotWasm();
+  rmWasm.storage_prepare_load = () => { if (disposed) afterRm.push("prep"); return 1024; };
+  rmWasm.storage_finish_load = () => { if (disposed) afterRm.push("finish"); return 1; };
+  const rmD = wasmDriver("sa_rm", makeStore({ removeItem: () => new Promise((r) => { resolveRm = r; }) }), rmWasm);
+  const clearing = rmD.clear();
+  const idleWait = rmD.whenIdle().then(() => { idleDone = true; });
+  rmD.dispose(); disposed = true;
+  assert.equal(rmD.phase, "disposed");
+  await settle();
+  assert.equal(idleDone, false);
+  resolveRm();
+  await clearing; await idleWait;
+  assert.equal(idleDone, true);
+  assert.deepEqual(afterRm, []);
+
+  // Adapter isDisposed guards skip memory copy and remaining exports on reentrant write()/read() disposal.
+  for (const indexed of [false, true]) {
+    const pfx = indexed ? "storage_slot_" : "storage_";
+    const slotIdx = indexed ? 0 : undefined;
+    let d = null, ptr = 0, called = false;
+    const wasm = indexed ? multiSlotWasm(2) : singleSlotWasm();
+    const orig = wasm[`${pfx}prepare_load`];
+    wasm[`${pfx}prepare_load`] = (...a) => { ptr = orig(...a); new Uint8Array(wasm.memory.buffer, ptr, 4).fill(0xaa); d.dispose(); return ptr; };
+    wasm[`${pfx}write`] = () => { called = true; return 1; };
+    d = wasmDriver(`sa_w_${indexed}`, makeStore(), wasm, slotIdx);
+    assert.equal(d.write(Uint8Array.of(1, 2, 3, 4)), 0);
+    assert.deepEqual(new Uint8Array(wasm.memory.buffer, ptr, 4), Uint8Array.of(0xaa, 0xaa, 0xaa, 0xaa));
+    assert.equal(called, false);
+
+    const wasmR = indexed ? multiSlotWasm(2) : singleSlotWasm();
+    let lenCalled = false, dR = null;
+    wasmR[`${pfx}ptr`] = () => { dR.dispose(); return 1024; };
+    wasmR[`${pfx}len`] = () => { lenCalled = true; return 4; };
+    dR = wasmDriver(`sa_r_${indexed}`, makeStore(), wasmR, slotIdx);
+    assert.equal(dR.read().length, 0);
+    assert.equal(lenCalled, false);
+  }
+
+  // destroy() during active flush drains active + 1 follow-up, including fallbackGen when dirtyGen throws on disposal.
+  for (const throwMode of ["none", "destroy-busy", "followup-dispose"]) {
+    const exp = multiSlotWasm(1);
+    const orig = exp.storage_slot_dirty_gen;
+    let throwOnce = false, throwAlways = false, resolveFirst = null, wCalls = 0;
+    exp.storage_slot_dirty_gen = (idx) => {
+      if (throwOnce) { throwOnce = false; throw new Error("destroy-dirty-boom"); }
+      if (throwAlways) throw new Error("followup-dirty-boom");
+      return orig(idx);
+    };
+    const st = makeStore({
+      setItem(k, v) {
+        if (++wCalls === 1) return new Promise((r) => { resolveFirst = () => { this.items.set(k, v.slice()); r(); }; });
+        this.items.set(k, v.slice());
+      },
+    });
+    const errors = [];
+    const host = await startHost(exp, { storageSlots: { save: { key: `sa_dr_${throwMode}`, backend: st, slotIndex: 0 } }, onError: (e) => errors.push(e.message) });
+    const slot = host.getStorageSlot("save");
+    host.writeStorageSlot("save", Uint8Array.of(1));
+    const p1 = host.flushStorageSlot("save", true);
+    host.writeStorageSlot("save", Uint8Array.of(2));
+    if (throwMode === "followup-dispose") assert.equal(slot.flush(), false);
+    if (throwMode === "destroy-busy") throwOnce = true;
+    host.destroy();
+    if (throwMode === "followup-dispose") throwAlways = true;
+    assert.equal(slot.phase, "flushing");
+    resolveFirst();
+    assert.equal(await p1, true);
+    await slot.whenIdle();
+    assert.equal(slot.phase, "disposed");
+    assert.deepEqual(st.items.get(`sa_dr_${throwMode}`), Uint8Array.of(2));
+    if (throwMode === "destroy-busy") assert.deepEqual(errors, ["destroy-dirty-boom"]);
+  }
+
+  // Multi-slot error isolation in flushAllStorage()/destroy() and late audio unlock rejection after destroy().
+  const storeB = makeStore();
+  const storeA = makeStore({ setItem() { throw new Error("slot-a-boom"); } });
+  let rejectUnlock = null;
+  const isoHost = await startHost(baseWasmExports(), {
+    storageSlots: { a: { key: "k_a", backend: storeA }, b: { key: "k_b", backend: storeB } },
+    audio: { unlock: () => new Promise((_, rej) => { rejectUnlock = rej; }), drainEndedVoices: () => [], drainEvents() {} },
+    onError(err) { throw err; },
+  });
+  win.fire("pointerdown");
+  isoHost.writeStorageSlot("a", Uint8Array.of(1));
+  isoHost.writeStorageSlot("b", Uint8Array.of(2));
+  assert.throws(() => isoHost.flushAllStorage(true), /slot-a-boom/);
+  assert.deepEqual(storeB.items.get("k_b"), Uint8Array.of(2));
+  isoHost.writeStorageSlot("b", Uint8Array.of(3));
+  assert.throws(() => isoHost.destroy(), /slot-a-boom/);
+  assert.deepEqual(storeB.items.get("k_b"), Uint8Array.of(3));
+  rejectUnlock(new Error("late-audio-reject"));
+  await settle();
+
+  // Pure dirtyGen contract: reentrant calls inside dirtyGen (including inside put() and post-dispose) throw; dispose() works.
+  const pureExp = multiSlotWasm(1);
+  const origDirty = pureExp.storage_slot_dirty_gen, origPrep = pureExp.storage_slot_prepare_load;
+  let pureD = null, probe = null, checkPut = false, putErr = null;
+  pureExp.storage_slot_prepare_load = (i, l) => { checkPut = true; return origPrep(i, l); };
+  pureExp.storage_slot_dirty_gen = (idx) => {
+    if (checkPut) { checkPut = false; try { pureD.write(Uint8Array.of(99)); } catch (e) { putErr = e; } }
+    if (probe) { const fn = probe; probe = null; fn(); }
+    return origDirty(idx);
+  };
+  pureD = wasmDriver("sa_pure", makeStore(), pureExp, 0);
+  pureD.write(Uint8Array.of(5));
+  const asyncErrs = [];
+  const probeAsync = () => { pureD.load().catch((e) => asyncErrs.push(e.message)); pureD.clear().catch((e) => asyncErrs.push(e.message)); };
+  probe = () => {
+    for (const fn of [() => pureD.write(Uint8Array.of(6)), () => pureD.flush(), () => pureD.dirtyGen, () => pureD.isDirty]) {
+      assert.throws(fn, /reentrant call inside dirtyGen/);
+    }
+    probeAsync();
+  };
+  assert.equal(pureD.flush(), true);
+  await settle();
+  assert.equal(asyncErrs.length, 2);
+  assert.ok(asyncErrs.every((m) => /reentrant call inside dirtyGen/.test(m)));
+  assert.equal(await pureD.load(), 1);
+  assert.match(putErr?.message || "", /reentrant call inside dirtyGen/);
+
+  asyncErrs.length = 0;
+  probe = () => {
+    pureD.dispose();
+    assert.throws(() => pureD.dirtyGen, /reentrant call inside dirtyGen/);
+    assert.throws(() => pureD.isDirty, /reentrant call inside dirtyGen/);
+    probeAsync();
+  };
+  assert.equal(pureD.isDirty, false);
+  await settle();
+  assert.equal(asyncErrs.length, 2);
+  assert.ok(asyncErrs.every((m) => /reentrant call inside dirtyGen/.test(m)));
+  assert.equal(pureD.phase, "disposed");
 });
 
 let failed = 0;

@@ -90,6 +90,7 @@ const {
   createBloodyWebHost,
   createIndexedDbStorage,
   createStorageDriver,
+  createStorageSlotDriver,
 } = await import("./bloody_webhost.js");
 const { AUDIO_OP, BloodyWebAudio, CLIP_READINESS } = await import("./bloody_webaudio.js");
 const { BloodyWebAssets } = await import("./bloody_webassets.js");
@@ -291,24 +292,24 @@ check("async flushes keep newer writes dirty and never reorder", async () => {
   const driver = createStorageDriver(wasm, "slot", store);
   wasm.write(pattern(10, 1));
   const first = driver.flush();
-  assert.equal(driver.flush(), first, "the same generation is written once");
+  assert.equal(driver.flush(), false, "the same generation is written once");
   wasm.write(pattern(20, 2));
-  const second = driver.flush();
+  assert.equal(driver.flush(), false, "newer-gen flush during active write marks pending without returning a blocking promise");
   wasm.write(pattern(30, 3));
-  assert.equal(driver.flush(), second, "one queued flush covers later writes");
+  assert.equal(driver.flush(), false, "one coalesced follow-up covers later writes");
   await settle();
   assert.equal(store.writes.length, 1, "the second write waits for the first");
 
   store.writes[0].resolve();
-  assert.equal(await first, true);
+  await settle();
   assert.equal(wasm.st.flushed, 1);
   assert.equal(wasm.isDirty, true, "the first ack leaves the newer write dirty");
-  await settle();
+  assert.equal(store.writes.length, 2, "coalesced follow-up write starts inside the active flush");
   store.writes[1].reject(new Error("aborted"));
-  await assert.rejects(second, /aborted/);
+  await assert.rejects(first, /aborted/);
   assert.equal(wasm.isDirty, true);
+  assert.equal(driver.phase, "idle");
 
-  await settle();
   const retry = driver.flush();
   await settle();
   store.writes[2].resolve();
@@ -725,6 +726,45 @@ check("S8-89: touch phases queue within a frame and emit Moved while stationary"
   canvas.fire("touchmove", { changedTouches: [{ identifier: 0, clientX: 40, clientY: 40 }] });
   assert.deepEqual(sync(), [[1, 0]]);
   assert.deepEqual(sync(), [[1, 1]]);
+  input.detach();
+});
+
+check("E4b: touch coordinates scale to backing canvas pixels matching pointer scaling", () => {
+  const canvas = new FakeElement("canvas");
+  canvas.getBoundingClientRect = () => ({ left: 10, top: 20, width: 320, height: 180 });
+  const seen = [];
+  const input = attachWebInput(canvas, {
+    onTouch: (list) => seen.push(list.map((t) => [t.id, t.x, t.y, t.phase])),
+  });
+  const sent = [];
+  const exp = { bloody_wasm_touch_set: (id, x, y, phase) => sent.push([id, x, y, phase]) };
+
+  // Fallback DPR scaling (canvas.width/height == 0 -> devicePixelRatio = 2).
+  canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 35, clientY: 60 });
+  const ptrDpr = input.getPointer();
+  canvas.fire("touchstart", { changedTouches: [{ identifier: 0, clientX: 35, clientY: 60 }] });
+  assert.deepEqual(seen[0], [[1, 50, 80, 0]]);
+  assert.equal(ptrDpr.x, 50);
+  assert.equal(ptrDpr.y, 80);
+  input.syncToWasm(exp);
+  assert.deepEqual(sent, [[1, 50, 80, 0]]);
+
+  // Explicit canvas backing pixels != CSS rect size (scaleX = 3, scaleY = 2).
+  canvas.width = 960;
+  canvas.height = 360;
+  sent.length = 0;
+  canvas.fire("pointermove", { button: 0, buttons: 1, pointerId: 1, clientX: 30, clientY: 50 });
+  const ptrScaled = input.getPointer();
+  canvas.fire("touchmove", { changedTouches: [{ identifier: 0, clientX: 30, clientY: 50 }] });
+  assert.equal(ptrScaled.x, 60);
+  assert.equal(ptrScaled.y, 60);
+  input.syncToWasm(exp);
+  assert.deepEqual(sent, [[1, 60, 60, 1]]);
+
+  sent.length = 0;
+  canvas.fire("touchend", { changedTouches: [{ identifier: 0, clientX: 50, clientY: 70 }] });
+  input.syncToWasm(exp);
+  assert.deepEqual(sent, [[1, 120, 100, 2]]);
   input.detach();
 });
 
@@ -1210,6 +1250,8 @@ check("F4: InputFrame parity on real wasm_smoke.wasm (pixel coords, wheel modes,
       return Promise.resolve();
     }
     if (lockMode === "reject-promise") {
+      doc.pointerLockElement = null;
+      doc.fire("pointerlockerror");
       return Promise.reject(new Error("User denied pointer lock"));
     }
     doc.pointerLockElement = null;
@@ -1373,7 +1415,7 @@ check("R3-S8-10: async storage clear() preserves a save written while removeItem
   assert.equal(smallWasm.st.len, 0);
   assert.equal(await smallDriver.flush(), false);
 
-  // Case 4 (R4-S8-1): write, flush, write, flush, clear, write("new-game") with queued async flush
+  // Case 4 (R4-S8-1): clear() during active write rejects with busy error; once write finishes, clear() + write("new-game") preserves the new save.
   const deferred = deferredStorage();
   const removeQueue = [];
   deferred.removeItem = (key) => new Promise((resolve) => {
@@ -1384,19 +1426,22 @@ check("R3-S8-10: async storage clear() preserves a save written while removeItem
   w4.write(pattern(8, 1));
   const f1 = d4.flush();
   w4.write(pattern(12, 2));
-  const f2 = d4.flush();
-  const c4 = d4.clear();
-  const newGame = pattern(20, 7);
-  w4.write(newGame);
+  assert.equal(d4.flush(), false);
+  await assert.rejects(d4.clear(), /slot is busy/);
   await settle();
   deferred.writes[0].resolve();
   await settle();
   deferred.writes[1].resolve();
+  await f1;
+  await settle();
+  const c4 = d4.clear();
+  const newGame = pattern(20, 7);
+  w4.write(newGame);
   await settle();
   removeQueue.shift()();
-  await Promise.all([f1, f2, c4]);
+  await c4;
   assert.deepEqual(w4.read(), newGame, "R4-S8-1: new save must stay in Wasm after clear");
-  assert.equal(w4.isDirty, true, "R4-S8-1: new save must remain dirty after queued flush + clear");
+  assert.equal(w4.isDirty, true, "R4-S8-1: new save must remain dirty after clear");
   const f3 = d4.flush();
   await settle();
   assert.equal(deferred.writes.length, 3, "R4-S8-1: later flush must write the new save");
@@ -1405,28 +1450,26 @@ check("R3-S8-10: async storage clear() preserves a save written while removeItem
   assert.deepEqual(deferred.items.get("slot"), newGame);
   assert.equal(w4.isDirty, false);
 
-  // Also when a flush is called immediately after clear() + write() while f1 is still in flight
+  // Case 5: write + flush during active removeItem preserves the new write dirty for the next flush.
   const w5 = fakeWasm();
   const d5 = createStorageDriver(w5, "slot2", deferred);
   const baseWrites = deferred.writes.length;
   w5.write(pattern(6, 1));
   const g1 = d5.flush();
-  w5.write(pattern(10, 2));
-  const g2 = d5.flush();
+  deferred.writes[baseWrites].resolve();
+  await g1;
+  await settle();
   const c5 = d5.clear();
   const afterClear = pattern(18, 9);
   w5.write(afterClear);
-  const g3 = d5.flush();
-  assert.notEqual(g3, g2, "R4-S8-1: flush after clear must not coalesce into pre-clear queued flush");
-  await settle();
-  deferred.writes[baseWrites].resolve();
-  await settle();
-  deferred.writes[baseWrites + 1].resolve();
+  assert.equal(d5.flush(), false, "flush during active clear returns false without blocking");
   await settle();
   removeQueue.shift()();
-  await settle();
-  deferred.writes[baseWrites + 2].resolve();
-  await Promise.all([g1, g2, c5, g3]);
+  await c5;
+  assert.equal(w5.isDirty, true, "write during clear stays dirty for the next flush");
+  const g2 = d5.flush();
+  deferred.writes[baseWrites + 1].resolve();
+  assert.equal(await g2, true);
   assert.deepEqual(deferred.items.get("slot2"), afterClear);
   assert.equal(w5.isDirty, false);
 });
@@ -1838,6 +1881,795 @@ check("WebGPU uncapturederror and device.lost report phase 'gpu', pause on loss,
   } finally {
     Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true });
   }
+});
+
+check("B7f: onFrame and host.lastFrameStats report non-negative cpuMs, frameMs, and per-frame GPU counter deltas", async () => {
+  const gpuStats = {
+    frames: 0,
+    submits: 0,
+    renderPasses: 0,
+    computePasses: 0,
+    draws: 0,
+    dispatches: 0,
+    bufferCopies: 0,
+    textureCopies: 0,
+    lastSubmittedFenceId: 0,
+    lastCompletedFenceId: 0,
+  };
+  let phase = "init";
+  const mockGpu = {
+    stats: gpuStats,
+    execute() {
+      gpuStats.frames += 1;
+      if (phase === "init") {
+        gpuStats.submits += 1;
+        gpuStats.bufferCopies += 4;
+        gpuStats.textureCopies += 2;
+      } else if (phase === "frame1") {
+        gpuStats.submits += 1;
+        gpuStats.renderPasses += 2;
+        gpuStats.draws += 7;
+        gpuStats.bufferCopies += 1;
+        gpuStats.lastSubmittedFenceId = 1;
+      } else if (phase === "frame2") {
+        gpuStats.submits += 2;
+        gpuStats.renderPasses += 1;
+        gpuStats.computePasses += 1;
+        gpuStats.draws += 3;
+        gpuStats.dispatches += 4;
+        gpuStats.textureCopies += 1;
+        gpuStats.lastSubmittedFenceId = 2;
+        gpuStats.lastCompletedFenceId = 1;
+      }
+      // frame3 emits no new GPU commands (cmd_len returns 0).
+    },
+    destroy() {},
+  };
+
+  let cmdLen = 16;
+  const cpuWorkByFrame = [3.5, 1.25, 0];
+  let frameIndex = 0;
+  const observed = [];
+  const wasm = hostWasm([], {
+    cmd_ptr: () => 64,
+    cmd_len: () => cmdLen,
+    step_frame() {
+      const work = cpuWorkByFrame[frameIndex] ?? 0;
+      clock += work;
+    },
+  });
+
+  const host = await startHost(wasm, {
+    gpu: mockGpu,
+    onFrame(h, dtSec, nowMs, stats) {
+      assert.strictEqual(h.lastFrameStats, stats);
+      observed.push({ dtSec, nowMs, stats });
+    },
+  });
+  assert.equal(host.lastFrameStats, null, "lastFrameStats starts null before first frame");
+
+  // Frame 1: deltas must exclude init() GPU uploads.
+  phase = "frame1";
+  frameIndex = 0;
+  cmdLen = 16;
+  tick(16);
+  assert.equal(observed.length, 1);
+  assert.equal(observed[0].stats.cpuMs, 3.5);
+  assert.ok(observed[0].stats.cpuMs >= 0);
+  assert.equal(observed[0].stats.frameMs, 0);
+  assert.deepEqual(observed[0].stats.gpu, {
+    frames: 1,
+    submits: 1,
+    renderPasses: 2,
+    computePasses: 0,
+    draws: 7,
+    dispatches: 0,
+    bufferCopies: 1,
+    textureCopies: 0,
+  });
+  assert.deepEqual(observed[0].stats.gpuTotal, {
+    frames: 2,
+    submits: 2,
+    renderPasses: 2,
+    computePasses: 0,
+    draws: 7,
+    dispatches: 0,
+    bufferCopies: 5,
+    textureCopies: 2,
+    lastSubmittedFenceId: 1,
+    lastCompletedFenceId: 0,
+  });
+
+  // Frame 2: computes deltas relative to frame 1 and wall-clock frameMs since frame 1.
+  phase = "frame2";
+  frameIndex = 1;
+  cmdLen = 16;
+  tick(16);
+  assert.equal(observed.length, 2);
+  assert.equal(observed[1].stats.cpuMs, 1.25);
+  assert.equal(observed[1].stats.frameMs, 19.5);
+  assert.deepEqual(observed[1].stats.gpu, {
+    frames: 1,
+    submits: 2,
+    renderPasses: 1,
+    computePasses: 1,
+    draws: 3,
+    dispatches: 4,
+    bufferCopies: 0,
+    textureCopies: 1,
+  });
+  assert.equal(observed[1].stats.gpuTotal.draws, 10);
+  assert.equal(observed[1].stats.gpuTotal.lastSubmittedFenceId, 2);
+  assert.equal(observed[1].stats.gpuTotal.lastCompletedFenceId, 1);
+
+  // Frame 3 after pause/resume with zero GPU commands: zero deltas and reset frameMs.
+  host.pause("manual");
+  host.resume("manual");
+  phase = "frame3";
+  frameIndex = 2;
+  cmdLen = 0;
+  tick(50);
+  assert.equal(observed.length, 3);
+  assert.equal(observed[2].stats.cpuMs, 0);
+  assert.equal(observed[2].stats.frameMs, 0);
+  assert.deepEqual(observed[2].stats.gpu, {
+    frames: 0,
+    submits: 0,
+    renderPasses: 0,
+    computePasses: 0,
+    draws: 0,
+    dispatches: 0,
+    bufferCopies: 0,
+    textureCopies: 0,
+  });
+  host.destroy();
+
+  // Host without a GPU executor reports null gpu/gpuTotal and non-negative cpuMs.
+  const noGpuStats = [];
+  const noGpuHost = await startHost(hostWasm([]), {
+    gpu: false,
+    onFrame(_h, _dt, _now, stats) { noGpuStats.push(stats); },
+  });
+  tick(16);
+  assert.equal(noGpuStats.length, 1);
+  assert.ok(noGpuStats[0].cpuMs >= 0);
+  assert.equal(noGpuStats[0].gpu, null);
+  assert.equal(noGpuStats[0].gpuTotal, null);
+  noGpuHost.destroy();
+
+  // Pausing inside step (and pause + resume in the same step) preserves current frameMs and resets next frameMs.
+  for (const sameStepResume of [false, true]) {
+    const observed = [];
+    let frameNo = 0;
+    const h = await startHost(hostWasm([]), {
+      gpu: false,
+      step(_dt, host) {
+        if (++frameNo === 2) {
+          host.pause("manual");
+          if (sameStepResume) { clock += 5000; host.resume("manual"); }
+        }
+      },
+      onFrame(_h, _dt, _now, stats) { observed.push(stats.frameMs); },
+    });
+    try {
+      tick(16);
+      tick(20);
+      assert.equal(h.running, sameStepResume);
+      assert.deepEqual(observed, [0, 20]);
+      if (!sameStepResume) { clock += 5000; h.resume("manual"); }
+      tick(16);
+      tick(18);
+      assert.deepEqual(observed, [0, 20, 0, 18]);
+    } finally { h.destroy(); }
+  }
+});
+
+async function withMockWebGpu({ rejectCopyUsage = false, nullContext = false, deferredDevice = false, events = [], configs = [] } = {}, fn) {
+  const prevNav = globalThis.navigator;
+  let devicesCreated = 0, resolveDevice = null, deviceListenerAdds = 0;
+  const makeDevice = () => {
+    devicesCreated++;
+    const target = new FakeTarget();
+    return {
+      queue: { writeBuffer() {}, writeTexture() {}, submit() {}, onSubmittedWorkDone: () => Promise.resolve() },
+      createCommandEncoder: () => ({ finish: () => ({}) }),
+      addEventListener(...a) { deviceListenerAdds++; target.addEventListener(...a); },
+      removeEventListener: target.removeEventListener.bind(target),
+      lost: new Promise(() => {}),
+      destroy() { events.push("device.destroy"); },
+    };
+  };
+  const canvas = new FakeElement("canvas");
+  canvas.getContext = (kind) => (kind === "webgpu" && !nullContext) ? {
+    configure(cfg) {
+      configs.push(cfg); events.push("ctx.configure");
+      if (rejectCopyUsage && (cfg.usage & 0x03) !== 0) throw new Error("copy usage unsupported on canvas");
+    },
+    unconfigure() { events.push("ctx.unconfigure"); },
+    getCurrentTexture: () => ({ createView: () => ({}) }),
+  } : null;
+  Object.defineProperty(globalThis, "navigator", {
+    value: {
+      gpu: {
+        requestAdapter: async () => ({
+          features: new Set(), limits: {},
+          requestDevice: () => deferredDevice ? new Promise((r) => { resolveDevice = () => r(makeDevice()); }) : Promise.resolve(makeDevice()),
+        }),
+        getPreferredCanvasFormat: () => "bgra8unorm",
+      },
+    },
+    configurable: true,
+  });
+  try { return await fn({ canvas, events, configs, getResolveDevice: () => resolveDevice, getCounts: () => ({ devicesCreated, deviceListenerAdds }) }); }
+  finally { Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true }); }
+}
+
+async function withFakeInst(exports, fn) {
+  const orig = WebAssembly.instantiate;
+  WebAssembly.instantiate = async () => ({ instance: { exports } });
+  try { return await fn(); } finally { WebAssembly.instantiate = orig; }
+}
+
+check("WebGPU swapchain usage fallback, wasm_smoke bridge, and owned context/device cleanup on destroy()", async () => {
+  const mod = new WebAssembly.Module(fs.readFileSync(wasmSmokePath));
+  assert.equal(new WebAssembly.Instance(mod, {}).exports.bloody_wasm_gpu_swapchain_usage() >>> 0, 0x13);
+
+  // Full usage (0x13) and fallback usage (0x10) bridge to real wasm_smoke.wasm, and destroy() cleans up owned context/device.
+  for (const rejectCopyUsage of [false, true]) {
+    const events = [], configs = [];
+    await withMockWebGpu({ rejectCopyUsage, events, configs }, async ({ canvas }) => {
+      const host = await createBloodyWebHost({ canvas, wasm: mod, gpu: true, init() {}, step() {} });
+      const expected = rejectCopyUsage ? 0x10 : 0x13;
+      assert.equal(configs.length, rejectCopyUsage ? 2 : 1);
+      assert.equal(configs[0].usage, 0x13);
+      if (rejectCopyUsage) assert.equal(configs[1].usage, 0x10);
+      assert.equal(host.gpuSwapchainUsage, expected);
+      assert.equal(host.exports.bloody_wasm_gpu_swapchain_usage() >>> 0, expected);
+      host.destroy(); host.destroy();
+      assert.equal(host.device, null);
+      assert.equal(host.gpuContext, null);
+      assert.deepEqual(events.slice(-2), ["ctx.unconfigure", "device.destroy"]);
+    });
+  }
+
+  // Mid-init failure (null context), in-flight requestDevice() destroy, and swapchain_usage destroy all clean up owned device.
+  const nullEvents = [];
+  await withMockWebGpu({ nullContext: true, events: nullEvents }, async ({ canvas }) => {
+    await assert.rejects(startHost(hostWasm([]), { canvas, gpu: true }), /getContext\("webgpu"\) returned null/);
+    assert.deepEqual(nullEvents, ["device.destroy"]);
+  });
+  const inflightEvents = [];
+  await withMockWebGpu({ deferredDevice: true, events: inflightEvents }, async ({ canvas, getResolveDevice }) => {
+    await withFakeInst(hostWasm([]), async () => {
+      const host = new BloodyWebHost({ canvas, wasm: EMPTY_WASM, gpu: true });
+      const starting = host.start();
+      await settle();
+      host.destroy();
+      getResolveDevice()();
+      await assert.rejects(starting, /destroyed while starting/);
+      assert.deepEqual(inflightEvents, ["device.destroy"]);
+    });
+  });
+  const abortEvents = [];
+  await withMockWebGpu({ events: abortEvents }, async ({ canvas, getCounts }) => {
+    let host = null;
+    await withFakeInst(hostWasm([], { bloody_wasm_gpu_set_swapchain_usage() { host.destroy(); } }), async () => {
+      host = new BloodyWebHost({ canvas, wasm: EMPTY_WASM, gpu: true });
+      await assert.rejects(host.start(), /destroyed while starting/);
+      assert.equal(host.gpu, null);
+      assert.equal(getCounts().deviceListenerAdds, 0);
+      assert.deepEqual(abortEvents, ["ctx.configure", "ctx.unconfigure", "device.destroy"]);
+    });
+  });
+});
+
+check("host lifecycle and teardown liveness", async () => {
+  // Concurrent start() creates 1 device, leaks 0 listeners on destroy(), and rejects post-destroy start().
+  const beforeListeners = win.listenerCount + doc.listenerCount;
+  const concEvents = [];
+  await withMockWebGpu({ events: concEvents }, async ({ canvas, getCounts }) => {
+    await withFakeInst(hostWasm([]), async () => {
+      const host = new BloodyWebHost({ canvas, wasm: EMPTY_WASM, gpu: true });
+      const [h1, h2] = await Promise.all([host.start(), host.start()]);
+      assert.equal(h1, host); assert.equal(h2, host);
+      assert.equal(await host.start(), host);
+      assert.equal(getCounts().devicesCreated, 1);
+      host.destroy();
+      assert.deepEqual(concEvents, ["ctx.configure", "ctx.unconfigure", "device.destroy"]);
+      assert.equal(win.listenerCount + doc.listenerCount, beforeListeners);
+      assert.equal(canvas.listenerCount, 0);
+      await assert.rejects(host.start(), /destroyed while starting/);
+    });
+  });
+
+  // resume() does not start loop or schedule RAF when onResume re-pauses or destroys the host.
+  for (const action of ["pause", "destroy"]) {
+    let steps = 0, host = null;
+    host = await startHost(hostWasm([]), { gpu: false, step() { steps++; }, onResume() { if (action === "pause") host.pause("reentrant"); else host.destroy(); } });
+    try {
+      host.pause("manual"); host.resume("manual");
+      assert.equal(host.running, false); assert.equal(frames.size, 0);
+      tick(16); assert.equal(steps, 0);
+    } finally { host.destroy(); }
+  }
+
+  // Startup destroy injection points abort start() without leaking callbacks, input, or loop.
+  for (const point of ["ctors", "readiness", "canvas_set", "cmd_ptr", "cmd_len", "gpu_exec", "audio_ptr", "audio_len", "audio_drain", "gpu_stats"]) {
+    let host = null, onResizeCalls = 0, gpuExecs = 0, audioDrains = 0, clockSets = 0, readinessSets = 0, readinessCb = null;
+    const wasm = hostWasm([], {
+      __wasm_call_ctors() { if (point === "ctors") host.destroy(); },
+      audio_set_clip_readiness() {},
+      bloody_wasm_canvas_set() { if (point === "canvas_set") host.destroy(); },
+      cmd_ptr() { if (point === "cmd_ptr") host.destroy(); return 64; },
+      cmd_len() { if (point === "cmd_len") host.destroy(); return 16; },
+      audio_event_ptr() { if (point === "audio_ptr") host.destroy(); return 64; },
+      audio_event_len() { if (point === "audio_len") host.destroy(); return 8; },
+      bloody_wasm_audio_set_clock() { clockSets++; },
+    });
+    const gpu = {
+      execute() { if (point === "gpu_exec") { host.destroy(); return; } gpuExecs++; }, destroy() {},
+      get stats() { if (point === "gpu_stats") host.destroy(); return { frames: 0, submits: 0, renderPasses: 0, computePasses: 0, draws: 0, dispatches: 0, bufferCopies: 0, textureCopies: 0 }; },
+    };
+    const audio = {
+      clockSec: 1.5, async unlock() {}, drainEndedVoices: () => [],
+      setClipReadinessCallback(cb) { readinessSets++; readinessCb = cb; if (point === "readiness" && cb) host.destroy(); },
+      drainEvents() { if (point === "audio_drain") { host.destroy(); return; } audioDrains++; },
+    };
+    await withFakeInst(wasm, async () => {
+      host = new BloodyWebHost({ canvas: new FakeElement("canvas"), wasm: EMPTY_WASM, gpu, audio, onResize() { onResizeCalls++; } });
+      await assert.rejects(host.start(), /destroyed while starting/);
+      assert.equal(host.destroyed, true); assert.equal(host.running, false); assert.equal(host.input, null);
+      assert.equal(frames.size, 0); assert.equal(readinessCb, null);
+      if (point === "ctors") assert.equal(readinessSets, 0);
+      if (point === "canvas_set") assert.equal(onResizeCalls, 0);
+      if (point === "cmd_ptr" || point === "cmd_len") assert.equal(gpuExecs, 0);
+      if (point === "gpu_exec" || point === "audio_ptr" || point === "audio_len") assert.equal(audioDrains, 0);
+      if (point === "audio_ptr" || point === "audio_len") assert.equal(clockSets, 0);
+    });
+  }
+
+  // autoFitCanvas initial onResize destroy disconnects ResizeObserver and skips requestAdapter(); DPR teardown leaks 0 listeners.
+  const prevRO = globalThis.ResizeObserver, prevMM = win.matchMedia, prevDpr = win.devicePixelRatio;
+  let roDisconnected = 0, roCb = null, resizeCalls = 0, canvasSets = 0;
+  globalThis.ResizeObserver = class { constructor(cb) { roCb = cb; } observe() {} disconnect() { roDisconnected++; } };
+  try {
+    await withMockWebGpu({}, async ({ canvas, getCounts }) => {
+      let host = null;
+      await withFakeInst(hostWasm([], { bloody_wasm_canvas_set() { canvasSets++; } }), async () => {
+        host = new BloodyWebHost({ canvas, wasm: EMPTY_WASM, gpu: true, onResize() { resizeCalls++; host.destroy(); } });
+        await assert.rejects(host.start(), /destroyed while starting/);
+        assert.equal(roDisconnected, 1); assert.equal(getCounts().devicesCreated, 0);
+        const before = canvasSets;
+        if (roCb) roCb();
+        assert.equal(resizeCalls, 1); assert.equal(canvasSets, before);
+      });
+    });
+    const mqs = [];
+    win.matchMedia = () => { const mq = new FakeTarget(); mqs.push(mq); return mq; };
+    let dprHost = null, dprResizes = 0;
+    dprHost = await startHost(hostWasm([]), { gpu: false, onResize() { if (++dprResizes === 2) dprHost.destroy(); } });
+    win.devicePixelRatio = 1;
+    mqs[0].fire("change");
+    assert.equal(dprHost.destroyed, true);
+    assert.equal(mqs.reduce((s, mq) => s + mq.listenerCount, 0), 0);
+  } finally { globalThis.ResizeObserver = prevRO; win.matchMedia = prevMM; win.devicePixelRatio = prevDpr; }
+
+  // Mid-frame destroy guards abort remaining frame steps, audio/GPU drains, cursor writes, stats, onFrame, and post-frame flush.
+  for (const point of ["clockSec", "drainEnded", "ended_cap", "ended_len", "ended_push", "post_lock", "cursor_get", "drainEvents", "gpu_stats", "onFrame"]) {
+    let host = null, inFrame = false, inPostStep = false, steps = 0, onFrameCalls = 0, flushCalls = 0, clockCalls = 0, cmdCalls = 0, ended = [101, 102];
+    const pushed = [];
+    const canvas = new FakeElement("canvas");
+    canvas.style = { cursor: "default" };
+    const wasm = hostWasm([], {
+      step_frame() { steps++; inPostStep = true; wasm.write(pattern(8, 1)); },
+      bloody_wasm_audio_set_clock() { if (inFrame) clockCalls++; },
+      bloody_wasm_audio_ended_voice_cap() { if (point === "ended_cap") host.destroy(); return 8; },
+      bloody_wasm_audio_ended_voice_len() { if (point === "ended_len") host.destroy(); return 0; },
+      bloody_wasm_audio_push_ended_voice(id) { pushed.push(id); if (point === "ended_push") host.destroy(); },
+      bloody_wasm_pointer_lock_set_state() { if (point === "post_lock" && inPostStep) host.destroy(); },
+      bloody_wasm_cursor_get() { if (point === "cursor_get") host.destroy(); return 1; },
+      cmd_ptr() { if (inPostStep) cmdCalls++; return 64; }, cmd_len: () => 0,
+      audio_event_ptr: () => 64, audio_event_len: () => (point === "drainEvents" ? 8 : 0),
+    });
+    const gpu = {
+      execute() {}, destroy() {},
+      get stats() {
+        if (inFrame && point === "gpu_stats") { host.destroy(); wasm.write(pattern(8, 2)); }
+        return { frames: 1, submits: 0, renderPasses: 0, computePasses: 0, draws: 0, dispatches: 0, bufferCopies: 0, textureCopies: 0 };
+      },
+    };
+    const audio = {
+      get clockSec() { if (inFrame && point === "clockSec") host.destroy(); return 1.5; },
+      async unlock() {},
+      drainEndedVoices() { if (inFrame && point === "drainEnded") { host.destroy(); return [7, 8]; } const out = ended; ended = []; return out; },
+      drainEvents() { if (inFrame && point === "drainEvents") { host.destroy(); wasm.write(pattern(8, 3)); } },
+    };
+    host = await startHost(wasm, {
+      canvas, gpu, audio,
+      storage: { key: `mf_${point}`, backend: { getItem: () => null, setItem() { flushCalls++; }, removeItem() {} }, flushIntervalMs: 0 },
+      onFrame(h) { onFrameCalls++; if (point === "onFrame") { h.destroy(); wasm.write(pattern(8, 4)); } },
+    });
+    inFrame = true;
+    tick(16);
+    assert.equal(host.destroyed, true);
+    if (["clockSec", "drainEnded", "ended_cap", "ended_len", "ended_push"].includes(point)) {
+      assert.equal(steps, 0);
+      assert.deepEqual(pushed, point === "ended_push" ? [101] : []);
+    }
+    if (point === "post_lock" || point === "cursor_get") { assert.equal(canvas.style.cursor, "default"); assert.equal(cmdCalls, 0); }
+    if (point !== "onFrame") { assert.equal(onFrameCalls, 0); assert.equal(host.lastFrameStats, null); }
+    if (point === "drainEvents") assert.equal(clockCalls, 1);
+    if (point === "drainEvents" || point === "onFrame") assert.equal(flushCalls, 1);
+  }
+
+  // Teardown guarantees: destroyed before final flush, throwing cleanup/onError still runs all cleanups + GPU teardown,
+  // sync onBeforeFlush destroy keeps [1, 2] write order, onVisibility skips post-destroy flush, and startup load skips Wasm exports.
+  const tdEvents = [];
+  await withMockWebGpu({ events: tdEvents }, async ({ canvas }) => {
+    let host = null, seenDestroyed = false, flushes = 0;
+    const wasm = hostWasm([]); wasm.write(pattern(8, 9));
+    host = await startHost(wasm, {
+      canvas, gpu: true, onError(err) { throw err; },
+      storage: {
+        key: "td_throw", flushIntervalMs: 0,
+        backend: { getItem: () => null, setItem() { flushes++; seenDestroyed = host.destroyed; host.destroy(); assert.equal(host.flushStorageSlot("default", true), false); throw new Error("flush-boom"); }, removeItem() {} },
+      },
+    });
+    host._cleanups.unshift(() => tdEvents.push("earlier_cleanup"));
+    host._cleanups.push(() => { tdEvents.push("throw_cleanup"); throw new Error("cleanup-boom"); });
+    assert.throws(() => host.destroy(), /flush-boom/);
+    assert.equal(seenDestroyed, true); assert.equal(flushes, 1);
+    assert.ok(tdEvents.includes("earlier_cleanup") && tdEvents.includes("throw_cleanup") && tdEvents.includes("ctx.unconfigure") && tdEvents.includes("device.destroy"));
+  });
+
+  const writes = [];
+  const wasmOrd = hostWasm([]); wasmOrd.write(Uint8Array.of(1));
+  let ordHost = null, hooks = 0;
+  ordHost = await startHost(wasmOrd, {
+    gpu: false,
+    storage: {
+      key: "td_ord", flushIntervalMs: 0,
+      backend: { binary: true, getItem: () => null, setItem: (_k, b) => writes.push(b[0]), removeItem() {} },
+      onBeforeFlush(_s, p) { if (++hooks === 1) { wasmOrd.write(Uint8Array.of(2)); ordHost.destroy(); } return p; },
+    },
+  });
+  ordHost.flushStorageSlot("default", true);
+  await settle();
+  assert.deepEqual(writes, [1, 2]);
+
+  let visFlushes = 0, visHost = null;
+  const visWasm = hostWasm([]); visWasm.write(pattern(8, 11));
+  visHost = await startHost(visWasm, {
+    gpu: false,
+    storage: { key: "td_vis", flushIntervalMs: 0, backend: { getItem: () => null, setItem: () => { visFlushes++; }, removeItem() {} } },
+    onPause() { visHost.destroy(); visWasm.write(pattern(8, 12)); },
+  });
+  setHidden(true);
+  try { assert.equal(visFlushes, 1); assert.equal(visHost.flushStorageSlot("default", true), false); } finally { doc.hidden = false; }
+
+  for (const mode of ["single-resolve", "single-reject", "multi-resolve"]) {
+    let resolveGet = null, rejectGet = null, hostDestroyed = false;
+    const afterCalls = [], errs = [];
+    const rec = (n) => { if (hostDestroyed) afterCalls.push(n); };
+    const mk = (pfx) => ({
+      [`${pfx}prepare_load`]: () => { rec(`${pfx}prep`); return 1024; }, [`${pfx}finish_load`]: () => { rec(`${pfx}fin`); return 1; },
+      [`${pfx}ptr`]: () => { rec(`${pfx}ptr`); return 1024; }, [`${pfx}len`]: () => { rec(`${pfx}len`); return 4; },
+      [`${pfx}dirty_gen`]: () => { rec(`${pfx}dirty`); return 0; }, [`${pfx}ack_flush`]: () => rec(`${pfx}ack`),
+    });
+    const wasm = hostWasm([], { ...mk("storage_"), ...(mode === "multi-resolve" ? { storage_slot_count: () => 2, ...mk("storage_slot_") } : {}) });
+    const store = { binary: true, getItem: () => new Promise((res, rej) => { resolveGet = res; rejectGet = rej; }), setItem() {}, removeItem() {} };
+    await withFakeInst(wasm, async () => {
+      const h = new BloodyWebHost({
+        canvas: new FakeElement("canvas"), wasm: EMPTY_WASM, gpu: false, onError: (e, p) => errs.push([p, e.message]),
+        ...(mode === "multi-resolve" ? { storageSlots: { save: { key: "k", backend: store } } } : { storage: { key: "k", backend: store } }),
+      });
+      const sp = h.start();
+      for (let i = 0; i < 4 && !resolveGet; i++) await settle();
+      h.destroy(); hostDestroyed = true;
+      if (mode === "single-reject") rejectGet(new Error("late-reject")); else resolveGet(Uint8Array.of(9, 8, 7, 6));
+      await assert.rejects(sp, /destroyed while starting/);
+      await settle();
+      const drv = mode === "multi-resolve" ? h.getStorageSlot("save") : h.storage;
+      assert.equal(drv.load(), 0); assert.equal(drv.flush(), false); drv.clear();
+      assert.deepEqual(afterCalls, []); assert.deepEqual(errs, []);
+    });
+  }
+});
+
+check("input detach and resize invariants", async () => {
+  const prevExit = doc.exitPointerLock;
+  let exitCalls = 0;
+  doc.exitPointerLock = () => { exitCalls++; doc.pointerLockElement = null; doc.fire("pointerlockchange"); };
+  try {
+    // Idempotent double detach(), detached exitPointerLock(), own-canvas exit without callbacks, and late rejection guard.
+    const c0 = new FakeElement("canvas");
+    const changes = [], errs = [], states = [];
+    let rejectLock = null;
+    c0.requestPointerLock = () => new Promise((_, rej) => { rejectLock = rej; });
+    const i1 = attachWebInput(c0, { onPointerLockChange: (l) => changes.push(l), onPointerLockError: (e) => errs.push(e) });
+    i1.syncPointerLock({ bloody_wasm_pointer_lock_set_state: (s) => states.push(s), bloody_wasm_pointer_lock_take_request: () => -1 });
+    i1.requestPointerLock();
+    doc.pointerLockElement = c0; doc.fire("pointerlockchange"); changes.length = 0; states.length = 0;
+    i1.detach();
+    assert.equal(exitCalls, 1); assert.equal(changes.length, 0);
+
+    const i2 = attachWebInput(c0);
+    doc.pointerLockElement = c0; doc.fire("pointerlockchange");
+    i1.detach(); i1.exitPointerLock(); rejectLock(new Error("late-reject"));
+    await settle();
+    assert.equal(exitCalls, 1); assert.equal(doc.pointerLockElement, c0); assert.equal(i2.isPointerLocked(), true);
+    assert.equal(errs.length, 0); assert.equal(states.length, 0);
+    i2.detach(); assert.equal(exitCalls, 2);
+
+    doc.pointerLockElement = new FakeElement("canvas");
+    attachWebInput(c0).detach();
+    assert.equal(exitCalls, 2);
+    doc.pointerLockElement = null;
+
+    // Detach inside sync pointer-lock error, pollPointerLockRequest, or set_state aborts pointerdown/keydown/lock callbacks.
+    for (const source of ["sync-err", "poll-req"]) {
+      for (const trigger of ["pointerdown", "keydown"]) {
+        const canvas = new FakeElement("canvas");
+        let reqCalls = 0, cbCalls = 0, input = null, armed = false;
+        canvas.requestPointerLock = () => { reqCalls++; if (source === "sync-err") throw new Error("denied"); };
+        input = attachWebInput(canvas, { onPointerLockError() { if (source === "sync-err") input.detach(); }, onPointerDown() { cbCalls++; }, onKeyDown() { cbCalls++; } });
+        input.syncPointerLock({
+          bloody_wasm_pointer_lock_set_state() {},
+          bloody_wasm_pointer_lock_take_request() { if (!armed) return source === "sync-err" ? 1 : -1; if (source === "poll-req") { input.detach(); return 1; } return -1; },
+        });
+        armed = true;
+        if (trigger === "pointerdown") {
+          canvas.fire("pointerdown", { button: 0, buttons: 1, pointerId: 7, clientX: 20, clientY: 30 });
+          assert.deepEqual(canvas.captured, []); assert.equal(input.getPointer().buttons, 0);
+        } else {
+          const ev = win.fire("keydown", { code: "Space", target: body });
+          assert.equal(input.keysDown.size, 0); assert.equal(ev.defaultPrevented, false);
+        }
+        assert.equal(cbCalls, 0);
+        if (source === "poll-req") assert.equal(reqCalls, 0);
+      }
+    }
+    for (const evType of ["pointerlockchange", "pointerlockerror"]) {
+      const canvas = new FakeElement("canvas");
+      let fired = 0, input = null, armed = false;
+      input = attachWebInput(canvas, { onPointerLockChange() { fired++; }, onPointerLockError() { fired++; } });
+      input.syncPointerLock({ bloody_wasm_pointer_lock_set_state() { if (armed) input.detach(); }, bloody_wasm_pointer_lock_take_request: () => -1 });
+      armed = true;
+      if (evType === "pointerlockchange") doc.pointerLockElement = canvas;
+      doc.fire(evType);
+      assert.equal(fired, 0);
+      doc.pointerLockElement = null;
+    }
+
+    // Mid-dispatch detach stops remaining callbacks across chorded pointermove, MetaLeft release, and blur.
+    const runMidDetach = (detachOn, init, fire, expected) => {
+      const canvas = new FakeElement("canvas");
+      const log = [];
+      let inp = null;
+      inp = attachWebInput(canvas, {
+        onPointerDown: (_x, _y, b) => { log.push(`d:${b}`); if (detachOn === `d:${b}`) inp.detach(); },
+        onPointerUp: (_x, _y, b) => { log.push(`u:${b}`); if (detachOn === `u:${b}`) inp.detach(); },
+        onPointerMove: () => log.push("m"),
+        onKeyDown: (c) => log.push(`kd:${c}`),
+        onKeyUp: (c) => { log.push(`ku:${c}`); if (detachOn === `ku:${c}`) inp.detach(); },
+        onBlur: () => log.push("blur"),
+      });
+      init?.(canvas); log.length = 0; fire(canvas);
+      assert.deepEqual(log, expected);
+      inp.detach();
+    };
+    runMidDetach("d:1", null, (c) => c.fire("pointermove", { buttons: 3, pointerId: 1, clientX: 10, clientY: 10 }), ["d:1"]);
+    runMidDetach("d:2", (c) => c.fire("pointerdown", { button: 0, buttons: 1, pointerId: 1, clientX: 5, clientY: 5 }), (c) => c.fire("pointermove", { buttons: 2, pointerId: 1, clientX: 6, clientY: 6 }), ["d:2"]);
+    runMidDetach("u:1", (c) => c.fire("pointerdown", { button: 0, buttons: 3, pointerId: 1, clientX: 5, clientY: 5 }), (c) => c.fire("pointermove", { buttons: 0, pointerId: 1, clientX: 6, clientY: 6 }), ["u:1"]);
+    runMidDetach("ku:KeyA", () => { win.fire("keydown", { code: "KeyA", target: body }); win.fire("keydown", { code: "KeyB", target: body }); }, () => win.fire("keydown", { code: "MetaLeft", target: body }), ["ku:KeyA"]);
+    runMidDetach("ku:KeyA", (c) => { win.fire("keydown", { code: "KeyA", target: body }); win.fire("keydown", { code: "KeyB", target: body }); c.fire("pointerdown", { button: 0, buttons: 3, pointerId: 1, clientX: 5, clientY: 5 }); }, () => win.fire("blur"), ["ku:KeyA"]);
+    runMidDetach("u:1", (c) => c.fire("pointerdown", { button: 0, buttons: 3, pointerId: 1, clientX: 5, clientY: 5 }), () => win.fire("blur"), ["u:1"]);
+
+    // syncToWasm() skips all exports when detached or when syncPointerLock detaches input mid-sync.
+    const prevNav = globalThis.navigator;
+    Object.defineProperty(globalThis, "navigator", { value: { getGamepads: () => [{ connected: true, buttons: [{ pressed: true, value: 1 }], axes: [0, 0, 0, 0] }] }, configurable: true });
+    try {
+      let detachedCalls = 0;
+      const d0 = attachWebInput(new FakeElement("canvas")); d0.detach();
+      d0.syncToWasm({ bloody_wasm_hid_set_u32() { detachedCalls++; }, bloody_wasm_pointer_set() { detachedCalls++; } });
+      assert.equal(detachedCalls, 0);
+
+      const c2 = new FakeElement("canvas"), d2 = attachWebInput(c2), after = [];
+      c2.fire("touchstart", { changedTouches: [{ identifier: 0, clientX: 10, clientY: 10 }] });
+      win.fire("compositionstart", { data: "ab" }); win.fire("compositionend", { data: "ab" });
+      d2.syncToWasm({
+        bloody_wasm_hid_set_u32() {}, bloody_wasm_pointer_set() {}, bloody_wasm_pointer_lock_set_state() { d2.detach(); },
+        bloody_wasm_pointer_lock_take_request: () => { after.push("req"); return -1; },
+        bloody_wasm_touch_set: () => after.push("touch"), bloody_wasm_gesture_add: () => after.push("gest"),
+        bloody_wasm_ime_set_active: () => after.push("ime"), bloody_wasm_pad_set: () => after.push("pad"),
+      });
+      assert.deepEqual(after, []);
+    } finally { Object.defineProperty(globalThis, "navigator", { value: prevNav, configurable: true }); }
+
+    // DPR-invariant two-finger gestures and stationary touch reprojection on canvas resize.
+    const rc = new FakeElement("canvas");
+    rc.getBoundingClientRect = () => ({ left: 10, top: 20, width: 320, height: 180 });
+    rc.width = 320; rc.height = 180;
+    const snaps = [], sent = [];
+    const ri = attachWebInput(rc, { onTouch: (list) => snaps.push(list.map((t) => [t.id, t.x, t.y, t.phase])) });
+    const rexp = { bloody_wasm_touch_set: (id, x, y, p) => sent.push([id, x, y, p]) };
+    try {
+      rc.fire("touchstart", { changedTouches: [{ identifier: 0, clientX: 20, clientY: 40 }] });
+      rc.fire("touchstart", { changedTouches: [{ identifier: 1, clientX: 120, clientY: 40 }] });
+      ri.syncToWasm(rexp);
+      assert.deepEqual(sent, [[1, 10, 20, 0], [2, 110, 20, 0]]);
+      rc.width = 640; rc.height = 360; snaps.length = 0; sent.length = 0;
+      rc.fire("touchmove", { changedTouches: [{ identifier: 1, clientX: 121, clientY: 40 }] });
+      const g = ri.getGestures();
+      assert.ok(Math.abs((1 + g.pinchDelta) - 1.01) < 1e-6 && Math.abs(g.rotateDelta) < 1e-9);
+      assert.deepEqual(snaps[0], [[1, 20, 40, 0], [2, 222, 40, 1]]);
+      ri.syncToWasm(rexp);
+      assert.deepEqual(sent, [[1, 20, 40, 1], [2, 222, 40, 1]]);
+      rc.width = 960; rc.height = 360; sent.length = 0;
+      ri.syncToWasm(rexp);
+      assert.deepEqual(sent, [[1, 30, 40, 1], [2, 333, 40, 1]]);
+    } finally { ri.detach(); }
+  } finally { doc.pointerLockElement = null; doc.exitPointerLock = prevExit; }
+});
+
+check("desired-state pointer-lock reconciler contract", async () => {
+  const prevExit = doc.exitPointerLock;
+  let exitCalls = 0;
+  const syncExit = () => { exitCalls++; doc.pointerLockElement = null; doc.fire("pointerlockchange"); };
+  const click = (c, id = 1) => {
+    c.fire("pointerdown", { button: 0, buttons: 1, pointerId: id, clientX: 10, clientY: 10 });
+    c.fire("pointerup", { button: 0, buttons: 0, pointerId: id, clientX: 10, clientY: 10 });
+  };
+  doc.exitPointerLock = syncExit;
+  try {
+    // 1. Gesture-triggered Wasm grant, DOM-event-only onPointerLockChange transitions, and reentrant sync unlock in set_state.
+    {
+      const c = new FakeElement("canvas");
+      let resolveLock = null, reqs = 0, wasmReq = 1;
+      c.requestPointerLock = () => { reqs++; return new Promise((r) => { resolveLock = r; }); };
+      const changes = [], states = [];
+      const exp = { bloody_wasm_pointer_lock_set_state: (s) => states.push(s), bloody_wasm_pointer_lock_take_request: () => { const r = wasmReq; wasmReq = -1; return r; } };
+      const inp = attachWebInput(c, { onPointerLockChange: (l) => changes.push(l) });
+      inp.syncPointerLock(exp); states.length = 0;
+      assert.equal(reqs, 0); click(c); assert.equal(reqs, 1);
+
+      doc.pointerLockElement = c; resolveLock(); await settle();
+      assert.deepEqual(states, [1]); assert.deepEqual(changes, []);
+      inp.syncPointerLock(exp); assert.deepEqual(changes, []);
+      doc.fire("pointerlockchange"); doc.fire("pointerlockchange");
+      assert.deepEqual(changes, [true]);
+
+      doc.pointerLockElement = null; states.length = 0;
+      inp.syncPointerLock(exp);
+      assert.deepEqual(states, [0]); assert.deepEqual(changes, [true]);
+      doc.fire("pointerlockchange");
+      assert.deepEqual(changes, [true, false]);
+      inp.detach();
+
+      const c2 = new FakeElement("canvas"), ch2 = [];
+      let inp2 = null;
+      inp2 = attachWebInput(c2, { onPointerLockChange: (v) => ch2.push(v) });
+      inp2.syncPointerLock({ bloody_wasm_pointer_lock_take_request: () => -1, bloody_wasm_pointer_lock_set_state: (v) => { if (v === 1) inp2.exitPointerLock(); } });
+      doc.pointerLockElement = c2; doc.fire("pointerlockchange");
+      assert.deepEqual(ch2, []); assert.equal(inp2.isPointerLocked(), false);
+      inp2.detach();
+    }
+
+    // 2. Single onPointerLockError preserves queued requests and pending cancels (overlapping promises & delayed unlock).
+    {
+      const c = new FakeElement("canvas");
+      const resolvers = [], rejecters = [], errs = [];
+      let reqs = 0, wasmReq = 1;
+      c.requestPointerLock = () => { reqs++; return new Promise((res, rej) => { resolvers.push(res); rejecters.push(rej); }); };
+      const exp = { bloody_wasm_pointer_lock_set_state() {}, bloody_wasm_pointer_lock_take_request: () => { const r = wasmReq; wasmReq = -1; return r; } };
+      const inp = attachWebInput(c, { onPointerLockError: (e) => errs.push(e) });
+      inp.syncPointerLock(exp);
+      click(c); wasmReq = 1; inp.syncPointerLock(exp);
+      doc.fire("pointerlockerror"); rejecters[0](new Error("denied")); await settle();
+      assert.equal(errs.length, 1);
+      click(c, 2); assert.equal(reqs, 2);
+
+      inp.exitPointerLock(); doc.fire("pointerlockerror");
+      const ex1 = exitCalls;
+      doc.pointerLockElement = c; doc.fire("pointerlockchange");
+      assert.equal(exitCalls, ex1 + 1);
+
+      resolvers.length = 0; rejecters.length = 0;
+      inp.requestPointerLock(); inp.requestPointerLock(); inp.exitPointerLock();
+      rejecters[0](new Error("superseded")); await settle();
+      const ex2 = exitCalls;
+      doc.pointerLockElement = c; resolvers[1](); await settle();
+      assert.equal(exitCalls, ex2 + 1);
+
+      doc.pointerLockElement = c; doc.fire("pointerlockchange");
+      doc.pointerLockElement = null; wasmReq = 1; inp.syncPointerLock(exp);
+      doc.fire("pointerlockchange");
+      const reqsBefore = reqs; click(c, 3);
+      assert.equal(reqs, reqsBefore + 1);
+      inp.detach();
+    }
+
+    // 3. Sync & async exitPointerLock() ("releasing"/"relocking" across Wasm & JS), stale fulfillment A vs cancel B, external adoption.
+    {
+      const c = new FakeElement("canvas");
+      const resolvers = [];
+      let reqs = 0, wasmReq = -1, pendingUnlock = null;
+      c.requestPointerLock = () => { reqs++; return new Promise((r) => { resolvers.push(r); }); };
+      const exp = { bloody_wasm_pointer_lock_set_state() {}, bloody_wasm_pointer_lock_take_request: () => { const r = wasmReq; wasmReq = -1; return r; } };
+      const inp = attachWebInput(c);
+      inp.syncPointerLock(exp);
+
+      doc.pointerLockElement = c; wasmReq = 0; inp.syncPointerLock(exp);
+      assert.equal(doc.pointerLockElement, null);
+      const exAdopt = exitCalls;
+      doc.pointerLockElement = c; doc.fire("pointerlockchange");
+      assert.equal(exitCalls, exAdopt); assert.equal(inp.isPointerLocked(), true);
+
+      doc.exitPointerLock = () => { exitCalls++; pendingUnlock = () => { doc.pointerLockElement = null; doc.fire("pointerlockchange"); pendingUnlock = null; }; };
+      try {
+        inp.exitPointerLock(); pendingUnlock();
+        const exAfterAsync = exitCalls;
+        doc.pointerLockElement = c; doc.fire("pointerlockchange");
+        assert.equal(exitCalls, exAfterAsync);
+
+        doc.pointerLockElement = null; doc.fire("pointerlockchange");
+        inp.requestPointerLock(); doc.pointerLockElement = c; doc.fire("pointerlockchange");
+        inp.exitPointerLock(); pendingUnlock();
+        inp.requestPointerLock(); inp.exitPointerLock();
+        resolvers[0](); await settle();
+        const exB = exitCalls;
+        doc.pointerLockElement = c; resolvers[1](); await settle();
+        assert.equal(exitCalls, exB + 1);
+        pendingUnlock();
+
+        c.requestPointerLock = () => { reqs++; doc.pointerLockElement = c; return Promise.resolve(); };
+        reqs = 0;
+        doc.pointerLockElement = c; doc.fire("pointerlockchange");
+        inp.exitPointerLock(); wasmReq = 1; inp.syncPointerLock(exp); pendingUnlock();
+        click(c); assert.equal(reqs, 1); doc.fire("pointerlockchange");
+
+        inp.exitPointerLock(); inp.requestPointerLock(); pendingUnlock();
+        click(c); assert.equal(reqs, 2); doc.fire("pointerlockchange");
+
+        inp.exitPointerLock(); inp.requestPointerLock(); doc.pointerLockElement = null;
+        click(c); assert.equal(reqs, 3); doc.fire("pointerlockchange");
+
+        inp.exitPointerLock(); inp.requestPointerLock(); doc.pointerLockElement = null;
+        win.fire("keydown", { code: "KeyW", key: "w", repeat: false, metaKey: false });
+        assert.equal(reqs, 4);
+      } finally { doc.exitPointerLock = syncExit; }
+      inp.detach();
+    }
+
+    // 4. Escape/external unlock never auto-relocks; multi-grant late cleanup after detach() + replacement ownership.
+    {
+      const c = new FakeElement("canvas");
+      let reqs = 0, wasmReq = 1;
+      c.requestPointerLock = () => { reqs++; doc.pointerLockElement = c; doc.fire("pointerlockchange"); return Promise.resolve(); };
+      const inp = attachWebInput(c);
+      inp.syncPointerLock({ bloody_wasm_pointer_lock_set_state() {}, bloody_wasm_pointer_lock_take_request: () => { const r = wasmReq; wasmReq = -1; return r; } });
+      win.fire("keydown", { code: "Escape", target: body }); win.fire("keyup", { code: "Escape", target: body });
+      assert.equal(reqs, 0); click(c); assert.equal(reqs, 1);
+      doc.pointerLockElement = null; doc.fire("pointerlockchange");
+      click(c, 2); assert.equal(reqs, 1);
+      inp.detach();
+
+      const cD = new FakeElement("canvas"), resD = [], ch1 = [], ch2 = [];
+      cD.requestPointerLock = () => new Promise((r) => { resD.push(r); });
+      const d1 = attachWebInput(cD, { onPointerLockChange: (l) => ch1.push(l) });
+      d1.requestPointerLock(); d1.requestPointerLock(); d1.detach();
+      const exD = exitCalls;
+      for (const r of resD) { doc.pointerLockElement = cD; r(); await settle(); }
+      doc.pointerLockElement = cD; doc.fire("pointerlockchange");
+      doc.pointerLockElement = cD; doc.fire("pointerlockchange");
+      assert.equal(exitCalls, exD + 4); assert.equal(doc.pointerLockElement, null); assert.deepEqual(ch1, []);
+
+      const d2 = attachWebInput(cD, { onPointerLockChange: (l) => ch2.push(l) });
+      doc.pointerLockElement = cD; doc.fire("pointerlockchange");
+      assert.equal(exitCalls, exD + 4); assert.equal(d2.isPointerLocked(), true); assert.deepEqual(ch2, [true]);
+      d2.detach();
+    }
+  } finally { doc.pointerLockElement = null; doc.exitPointerLock = prevExit; }
 });
 
 for (const [name, fn] of checks) {
