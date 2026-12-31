@@ -1,0 +1,680 @@
+namespace render
+
+/// Filter space used when downsampling RGBA8 mip levels on CPU.
+@derive(Copy, std.Eq, std.Show)
+pub enum render.MipFilterMode {
+	SrgbAlbedo
+	LinearData
+	NormalMap
+}
+
+/// One RGBA8 mipmap level produced by `render.generate_mip_chain_rgba8`.
+@derive(std.Eq, std.Show)
+pub struct render.MipLevelRgba8 {
+	pub width: u32
+	pub height: u32
+	pub rgba: Vec<u8>
+}
+
+/// Packs `(tex_id, mode, generate_mips)` into a deterministic 64-bit cache key:
+/// `(tex_id << 8) | (mode_tag << 1) | (if generate_mips { 1 } else { 0 })`.
+pub fn render.mip_variant_key(
+	tex_id: u32,
+	mode: render.MipFilterMode,
+	generate_mips: bool,
+) -> u64 {
+	let mode_tag: u64 = match mode {
+		.SrgbAlbedo => 0u64,
+		.LinearData => 1u64,
+		.NormalMap => 2u64,
+	}
+	let mip_bit: u64 = if generate_mips { 1u64 } else { 0u64 }
+	(tex_id.to_u64() << 8u64) | (mode_tag << 1u64) | mip_bit
+}
+
+/// Returns `1 + floor(log2(max(width, height)))`, or `1` when `width <= 1 && height <= 1`.
+pub fn render.mip_level_count(width: u32, height: u32) -> u32 {
+	let dim = if width > height { width } else { height }
+	if dim <= 1u32 {
+		return 1u32
+	}
+	let levels = 1u32
+	let d = dim
+	while d > 1u32 {
+		d = d / 2u32
+		levels = levels + 1u32
+	}
+	levels
+}
+
+/// Per-texture mipmap generation policy.
+/// `Auto` generates mipmaps for linear samplers and skips them for nearest samplers.
+/// `ForceEnabled` generates mipmaps regardless of sampler (for example glTF `NEAREST_MIPMAP_NEAREST`).
+/// `ForceDisabled` suppresses mipmaps regardless of sampler (for example glTF `LINEAR` or sprite atlases).
+@derive(Copy, std.Eq, std.Show)
+pub enum render.TextureMipPolicy {
+	Auto
+	ForceEnabled
+	ForceDisabled
+}
+
+/// Reports whether a texture with dimensions `(width, height)`, `sampler`, and `policy` should
+/// generate a full mipmap chain. Always returns `false` when the texture has zero extent or at
+/// most one texel (`width <= 1 && height <= 1`).
+pub fn render.should_generate_mipmaps(
+	width: u32,
+	height: u32,
+	sampler: gpu_api.SamplerMode,
+	policy: render.TextureMipPolicy,
+) -> bool {
+	if width == 0u32 || height == 0u32 || (width <= 1u32 && height <= 1u32) {
+		return false
+	}
+	match policy {
+		.ForceDisabled => false,
+		.ForceEnabled => true,
+		.Auto => match sampler {
+			.NearestRepeat | .NearestClamp => false,
+			_ => true,
+		},
+	}
+}
+
+priv fn mip_policy_set(
+	mut policies: Vec<(u32, render.TextureMipPolicy)>,
+	tex_id: u32,
+	policy: render.TextureMipPolicy,
+) {
+	let i = 0u64
+	let updated = false
+	while i < policies.len() {
+		let (id, _) = policies[i]
+		if id == tex_id {
+			if policy != .Auto && !updated {
+				policies[i] = (tex_id, policy)
+				updated = true
+				i += 1u64
+			} else {
+				let last = policies.len() - 1u64
+				if i != last {
+					policies[i] = policies[last]
+				}
+				let _ = policies.try_pop()
+			}
+		} else {
+			i += 1u64
+		}
+	}
+	if policy != .Auto && !updated {
+		policies.push((tex_id, policy))
+	}
+}
+
+priv fn mip_policy_get(
+	policies: [(u32, render.TextureMipPolicy)],
+	tex_id: u32,
+) -> render.TextureMipPolicy {
+	let i = policies.len()
+	while i > 0u64 {
+		i -= 1u64
+		let (id, p) = policies[i]
+		if id == tex_id {
+			return p
+		}
+	}
+	.Auto
+}
+
+priv const MIP_MAX_TEXTURE_DIM: u32 = 16384u32
+
+priv fn mip_validate_rgba8_input(width: u32, height: u32, base_rgba_len: u64) -> bool {
+	if width == 0u32 || height == 0u32 || width > MIP_MAX_TEXTURE_DIM || height > MIP_MAX_TEXTURE_DIM {
+		return false
+	}
+	let pixels = width.to_u64() * height.to_u64()
+	(base_rgba_len / 4u64) >= pixels
+}
+
+priv fn mip_u8_from_unit(v: f32) -> u8 {
+	std.f32.round(std.f32.clamp(v, 0.0f32, 1.0f32) * 255.0f32).to_u8()
+}
+
+priv fn mip_srgb_decode(c: f32) -> f32 {
+	if c <= 0.04045f32 {
+		c / 12.92f32
+	} else {
+		std.f32.pow((c + 0.055f32) / 1.055f32, 2.4f32)
+	}
+}
+
+priv fn mip_srgb_encode(c: f32) -> f32 {
+	let x = std.f32.clamp(c, 0.0f32, 1.0f32)
+	if x <= 0.0031308f32 {
+		x * 12.92f32
+	} else {
+		1.055f32 * std.f32.pow(x, 1.0f32 / 2.4f32) - 0.055f32
+	}
+}
+
+priv fn mip_build_srgb_decode_lut() -> Vec<f32> {
+	let lut = Vec.with_capacity<f32>(256u64)
+	for i in 0u32..256u32 {
+		lut.push(mip_srgb_decode(i.to_f32() / 255.0f32))
+	}
+	lut
+}
+
+/// Computes the 1D polyphase box-filter taps `(count, base_idx, w0, w1, w2)` for downsampling
+/// `src_n` texels to `dst_n = max(1, src_n / 2)` at output coordinate `dst_i`.
+///
+/// - `src_n == 1`: 1 tap `[0]` with weight `1`.
+/// - `src_n` even: 2 taps `[2*dst_i, 2*dst_i + 1]` with weights `0.5, 0.5`.
+/// - `src_n` odd (`>= 3`): 3 taps `[2*dst_i, 2*dst_i + 1, 2*dst_i + 2]` with exact overlap weights
+///   `((dst_n - dst_i) / src_n, dst_n / src_n, (dst_i + 1) / src_n)` so every source texel,
+///   including the final row and column, contributes equal total energy.
+priv fn mip_axis_taps(src_n: u32, dst_n: u32, dst_i: u32) -> (u32, u32, f32, f32, f32) {
+	if src_n <= 1u32 {
+		return (1u32, 0u32, 1.0f32, 0.0f32, 0.0f32)
+	}
+	let base = dst_i * 2u32
+	if (src_n & 1u32) == 0u32 {
+		return (2u32, base, 0.5f32, 0.5f32, 0.0f32)
+	}
+	let inv_src = 1.0f32 / src_n.to_f32()
+	let w0 = (dst_n - dst_i).to_f32() * inv_src
+	let w1 = dst_n.to_f32() * inv_src
+	let w2 = (dst_i + 1u32).to_f32() * inv_src
+	(3u32, base, w0, w1, w2)
+}
+
+priv fn mip_tap_weight(k: u32, w0: f32, w1: f32, w2: f32) -> f32 {
+	if k == 0u32 { w0 } else if k == 1u32 { w1 } else { w2 }
+}
+
+priv fn mip_downsample_level(
+	src_w: u32,
+	src_h: u32,
+	src_rgba: [u8],
+	dst_w: u32,
+	dst_h: u32,
+	mode: render.MipFilterMode,
+	srgb_lut: [f32],
+) -> Vec<u8> {
+	let dst_bytes = dst_w.to_u64() * dst_h.to_u64() * 4u64
+	let out = Vec.with_capacity<u8>(dst_bytes)
+	let src_w64 = src_w.to_u64()
+
+	for dy in 0u32..dst_h {
+		let (ty_count, y_base, wy0, wy1, wy2) = mip_axis_taps(src_h, dst_h, dy)
+		for dx in 0u32..dst_w {
+			let (tx_count, x_base, wx0, wx1, wx2) = mip_axis_taps(src_w, dst_w, dx)
+			let acc0 = 0.0f32
+			let acc1 = 0.0f32
+			let acc2 = 0.0f32
+			let acc_a = 0.0f32
+
+			for ky in 0u32..ty_count {
+				let wy = mip_tap_weight(ky, wy0, wy1, wy2)
+				let row_off = (y_base + ky).to_u64() * src_w64
+				for kx in 0u32..tx_count {
+					let w = wy * mip_tap_weight(kx, wx0, wx1, wx2)
+					let px_off = (row_off + (x_base + kx).to_u64()) * 4u64
+					let r = src_rgba[px_off]
+					let g = src_rgba[px_off + 1u64]
+					let b = src_rgba[px_off + 2u64]
+					let a = src_rgba[px_off + 3u64]
+
+					match mode {
+						.SrgbAlbedo => {
+							acc0 = acc0 + srgb_lut[r.to_u64()] * w
+							acc1 = acc1 + srgb_lut[g.to_u64()] * w
+							acc2 = acc2 + srgb_lut[b.to_u64()] * w
+						}
+						.LinearData => {
+							acc0 = acc0 + (r.to_f32() / 255.0f32) * w
+							acc1 = acc1 + (g.to_f32() / 255.0f32) * w
+							acc2 = acc2 + (b.to_f32() / 255.0f32) * w
+						}
+						.NormalMap => {
+							let nx = (r.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+							let ny = (g.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+							let nz = (b.to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+							acc0 = acc0 + nx * w
+							acc1 = acc1 + ny * w
+							acc2 = acc2 + nz * w
+						}
+					}
+					acc_a = acc_a + (a.to_f32() / 255.0f32) * w
+				}
+			}
+
+			match mode {
+				.SrgbAlbedo => {
+					out.push(mip_u8_from_unit(mip_srgb_encode(acc0)))
+					out.push(mip_u8_from_unit(mip_srgb_encode(acc1)))
+					out.push(mip_u8_from_unit(mip_srgb_encode(acc2)))
+				}
+				.LinearData => {
+					out.push(mip_u8_from_unit(acc0))
+					out.push(mip_u8_from_unit(acc1))
+					out.push(mip_u8_from_unit(acc2))
+				}
+				.NormalMap => {
+					let len_sq = acc0 * acc0 + acc1 * acc1 + acc2 * acc2
+					let (nx, ny, nz) = if len_sq > 1e-12f32 {
+						let inv_len = 1.0f32 / std.f32.sqrt(len_sq)
+						(acc0 * inv_len, acc1 * inv_len, acc2 * inv_len)
+					} else {
+						(0.0f32, 0.0f32, 1.0f32)
+					}
+					out.push(mip_u8_from_unit(nx * 0.5f32 + 0.5f32))
+					out.push(mip_u8_from_unit(ny * 0.5f32 + 0.5f32))
+					out.push(mip_u8_from_unit(nz * 0.5f32 + 0.5f32))
+				}
+			}
+			out.push(mip_u8_from_unit(acc_a))
+		}
+	}
+	out
+}
+
+/// Generates a full RGBA8 mipmap chain for `(width, height)` starting with a copy of `base_rgba`
+/// at level 0 and downsampling through `1x1`. Handles both power-of-two and non-power-of-two
+/// dimensions using an energy-conserving weighted box filter. Returns an empty vector when
+/// dimensions are zero or exceed `16384`, or when `base_rgba` is shorter than `width * height * 4`.
+pub fn render.generate_mip_chain_rgba8(
+	width: u32,
+	height: u32,
+	base_rgba: [u8],
+	mode: render.MipFilterMode,
+) -> Vec<render.MipLevelRgba8> {
+	if !mip_validate_rgba8_input(width, height, base_rgba.len()) {
+		return Vec.new<render.MipLevelRgba8>()
+	}
+
+	let levels = Vec.with_capacity<render.MipLevelRgba8>(render.mip_level_count(width, height).to_u64())
+	let base_bytes = width.to_u64() * height.to_u64() * 4u64
+	let level0 = Vec.with_capacity<u8>(base_bytes)
+	for i in 0u64..base_bytes {
+		level0.push(base_rgba[i])
+	}
+	levels.push(render.MipLevelRgba8 { width: width, height: height, rgba: move level0 })
+
+	let srgb_lut = match mode {
+		.SrgbAlbedo => mip_build_srgb_decode_lut(),
+		_ => Vec.new<f32>(),
+	}
+
+	let cur_w = width
+	let cur_h = height
+	while cur_w > 1u32 || cur_h > 1u32 {
+		let next_w = if cur_w > 1u32 { cur_w / 2u32 } else { 1u32 }
+		let next_h = if cur_h > 1u32 { cur_h / 2u32 } else { 1u32 }
+		let prev_idx = levels.len() - 1u64
+		let next_rgba = mip_downsample_level(
+			cur_w,
+			cur_h,
+			levels[prev_idx].rgba.view_of(),
+			next_w,
+			next_h,
+			mode,
+			srgb_lut.view_of(),
+		)
+		levels.push(render.MipLevelRgba8 { width: next_w, height: next_h, rgba: move next_rgba })
+		cur_w = next_w
+		cur_h = next_h
+	}
+	levels
+}
+
+/// Creates a 2D GPU texture (`Rgba8UnormSrgb` for `SrgbAlbedo`, `Rgba8Unorm` for `LinearData`
+/// and `NormalMap`) and uploads its base level (and all generated mip levels when
+/// `generate_mips` is `true`) via `gpu_api.Gpu.write_texture_mip`.
+pub fn render.upload_texture_with_mips(
+	width: u32,
+	height: u32,
+	base_rgba: [u8],
+	mode: render.MipFilterMode,
+	generate_mips: bool,
+) -> gpu_api.Texture needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !mip_validate_rgba8_input(width, height, base_rgba.len()) {
+		fail gpu_api.Error.BadState
+	}
+
+	let tex_format: gpu_api.TextureFormat = match mode {
+		.SrgbAlbedo => .Rgba8UnormSrgb,
+		.LinearData | .NormalMap => .Rgba8Unorm,
+	}
+	let mip_levels = if generate_mips { render.mip_level_count(width, height) } else { 1u32 }
+	let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: width,
+		height: height,
+		format: tex_format,
+		usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		mip_levels: mip_levels,
+	})?
+
+	if !generate_mips {
+		gpu_api.Gpu.write_texture_mip(
+			mut tex,
+			0u32,
+			0u32,
+			width,
+			height,
+			width * 4u32,
+			base_rgba,
+		)
+		return move tex
+	}
+
+	let chain = render.generate_mip_chain_rgba8(width, height, base_rgba, mode)
+	for lvl in 0u64..chain.len() {
+		let w = chain[lvl].width
+		let h = chain[lvl].height
+		gpu_api.Gpu.write_texture_mip(
+			mut tex,
+			lvl.to_u32(),
+			0u32,
+			w,
+			h,
+			w * 4u32,
+			chain[lvl].rgba.view_of(),
+		)
+	}
+	move tex
+}
+
+/// Dedicated post-tonemap LDR FXAA 3.11-style WGSL shader operating on gamma-encoded sRGB input.
+pub const render.SHADER_FXAA_LDR_WGSL: str = r#"
+struct FxaaLdrUniforms {
+	params: vec4<f32>,  // x = inv_w, y = inv_h, z = edge_threshold_min, w = edge_threshold
+	options: vec4<f32>, // x = output_linear (1.0 when writing to sRGB attachment), yzw = 0
+}
+
+@group(0) @binding(0) var<uniform> u_fxaa: FxaaLdrUniforms;
+@group(0) @binding(1) var ldr_tex: texture_2d<f32>;
+@group(0) @binding(2) var ldr_samp: sampler;
+
+struct FxaaLdrOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+var<private> FXAA_STEP_SCALES: array<f32, 6> = array<f32, 6>(
+	1.0, 1.5, 2.0, 2.0, 2.0, 4.0,
+);
+
+@vertex
+fn vs_fxaa_ldr(@builtin(vertex_index) vid: u32) -> FxaaLdrOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: FxaaLdrOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+fn fxaa_luma(rgb: vec3<f32>) -> f32 {
+	return dot(rgb, vec3<f32>(0.299, 0.587, 0.114));
+}
+
+fn sample_ldr_rgba(uv: vec2<f32>) -> vec4<f32> {
+	return textureSampleLevel(ldr_tex, ldr_samp, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
+}
+
+fn sample_ldr(uv: vec2<f32>) -> vec3<f32> {
+	return sample_ldr_rgba(uv).rgb;
+}
+
+fn fxaa_srgb_to_linear_ch(c: f32) -> f32 {
+	let x = max(c, 0.0);
+	return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
+}
+
+fn fxaa_srgb_to_linear_rgb(c: vec3<f32>) -> vec3<f32> {
+	return vec3<f32>(fxaa_srgb_to_linear_ch(c.r), fxaa_srgb_to_linear_ch(c.g), fxaa_srgb_to_linear_ch(c.b));
+}
+
+fn fxaa_finalize_rgba(rgba: vec4<f32>) -> vec4<f32> {
+	let out_rgb = select(rgba.rgb, fxaa_srgb_to_linear_rgb(rgba.rgb), u_fxaa.options.x > 0.5);
+	return vec4<f32>(out_rgb, rgba.a);
+}
+
+@fragment
+fn fs_fxaa_ldr(in: FxaaLdrOut) -> @location(0) vec4<f32> {
+	let uv = in.uv;
+	let texel = u_fxaa.params.xy;
+	let edge_threshold_min = u_fxaa.params.z;
+	let edge_threshold = u_fxaa.params.w;
+
+	let center_rgba = sample_ldr_rgba(uv);
+	let luma_m = fxaa_luma(center_rgba.rgb);
+	let luma_n = fxaa_luma(sample_ldr(uv + vec2<f32>(0.0, -texel.y)));
+	let luma_s = fxaa_luma(sample_ldr(uv + vec2<f32>(0.0, texel.y)));
+	let luma_e = fxaa_luma(sample_ldr(uv + vec2<f32>(texel.x, 0.0)));
+	let luma_w = fxaa_luma(sample_ldr(uv + vec2<f32>(-texel.x, 0.0)));
+
+	let luma_min = min(luma_m, min(min(luma_n, luma_s), min(luma_e, luma_w)));
+	let luma_max = max(luma_m, max(max(luma_n, luma_s), max(luma_e, luma_w)));
+	let luma_range = luma_max - luma_min;
+	if (luma_range < max(edge_threshold_min, luma_max * edge_threshold)) {
+		return fxaa_finalize_rgba(center_rgba);
+	}
+
+	let luma_nw = fxaa_luma(sample_ldr(uv + vec2<f32>(-texel.x, -texel.y)));
+	let luma_ne = fxaa_luma(sample_ldr(uv + vec2<f32>(texel.x, -texel.y)));
+	let luma_sw = fxaa_luma(sample_ldr(uv + vec2<f32>(-texel.x, texel.y)));
+	let luma_se = fxaa_luma(sample_ldr(uv + vec2<f32>(texel.x, texel.y)));
+
+	let luma_ns = luma_n + luma_s;
+	let luma_we = luma_w + luma_e;
+	let luma_corners_n = luma_nw + luma_ne;
+	let luma_corners_s = luma_sw + luma_se;
+	let luma_corners_w = luma_nw + luma_sw;
+	let luma_corners_e = luma_ne + luma_se;
+
+	let luma_avg = (2.0 * (luma_ns + luma_we) + luma_corners_n + luma_corners_s) * (1.0 / 12.0);
+	let subpix_1 = clamp(abs(luma_avg - luma_m) / max(luma_range, 1e-6), 0.0, 1.0);
+	let subpix_2 = (-2.0 * subpix_1 + 3.0) * subpix_1 * subpix_1;
+	let subpixel_blend = subpix_2 * subpix_2 * 0.75;
+
+	let edge_h = abs(-2.0 * luma_w + luma_corners_w)
+		+ abs(-2.0 * luma_m + luma_ns) * 2.0
+		+ abs(-2.0 * luma_e + luma_corners_e);
+	let edge_v = abs(-2.0 * luma_n + luma_corners_n)
+		+ abs(-2.0 * luma_m + luma_we) * 2.0
+		+ abs(-2.0 * luma_s + luma_corners_s);
+	let is_horiz = edge_h >= edge_v;
+
+	let luma_pos = select(luma_e, luma_s, is_horiz);
+	let luma_neg = select(luma_w, luma_n, is_horiz);
+	let grad_pos = abs(luma_pos - luma_m);
+	let grad_neg = abs(luma_neg - luma_m);
+	let is_neg_steeper = grad_neg >= grad_pos;
+	let grad_scaled = 0.25 * max(grad_pos, grad_neg);
+	let step_len = select(texel.x, texel.y, is_horiz);
+
+	var perp_step = step_len;
+	var luma_local_avg = 0.5 * (luma_pos + luma_m);
+	if (is_neg_steeper) {
+		perp_step = -step_len;
+		luma_local_avg = 0.5 * (luma_neg + luma_m);
+	}
+
+	var edge_uv = uv;
+	if (is_horiz) {
+		edge_uv.y = edge_uv.y + perp_step * 0.5;
+	} else {
+		edge_uv.x = edge_uv.x + perp_step * 0.5;
+	}
+
+	let tangent = select(vec2<f32>(0.0, texel.y), vec2<f32>(texel.x, 0.0), is_horiz);
+	var uv_neg = edge_uv - tangent * FXAA_STEP_SCALES[0];
+	var uv_pos = edge_uv + tangent * FXAA_STEP_SCALES[0];
+	var luma_end_neg = fxaa_luma(sample_ldr(uv_neg)) - luma_local_avg;
+	var luma_end_pos = fxaa_luma(sample_ldr(uv_pos)) - luma_local_avg;
+	var reached_neg = abs(luma_end_neg) >= grad_scaled;
+	var reached_pos = abs(luma_end_pos) >= grad_scaled;
+
+	for (var i: i32 = 1; i < 6; i = i + 1) {
+		if (reached_neg && reached_pos) {
+			break;
+		}
+		let stride = tangent * FXAA_STEP_SCALES[i];
+		if (!reached_neg) {
+			uv_neg = uv_neg - stride;
+			luma_end_neg = fxaa_luma(sample_ldr(uv_neg)) - luma_local_avg;
+			reached_neg = abs(luma_end_neg) >= grad_scaled;
+		}
+		if (!reached_pos) {
+			uv_pos = uv_pos + stride;
+			luma_end_pos = fxaa_luma(sample_ldr(uv_pos)) - luma_local_avg;
+			reached_pos = abs(luma_end_pos) >= grad_scaled;
+		}
+	}
+
+	let dist_neg = select(uv.y - uv_neg.y, uv.x - uv_neg.x, is_horiz);
+	let dist_pos = select(uv_pos.y - uv.y, uv_pos.x - uv.x, is_horiz);
+	let is_neg_closer = dist_neg < dist_pos;
+	let dist_min = min(dist_neg, dist_pos);
+	let edge_span = max(dist_neg + dist_pos, 1e-6);
+	let luma_end_closer = select(luma_end_pos, luma_end_neg, is_neg_closer);
+	let is_luma_m_smaller = luma_m < luma_local_avg;
+	let correct_variation = (luma_end_closer < 0.0) != is_luma_m_smaller;
+	let edge_blend = select(0.0, 0.5 - dist_min / edge_span, correct_variation);
+	let final_blend = max(edge_blend, subpixel_blend);
+
+	var final_uv = uv;
+	if (is_horiz) {
+		final_uv.y = final_uv.y + final_blend * perp_step;
+	} else {
+		final_uv.x = final_uv.x + final_blend * perp_step;
+	}
+	let final_rgba = sample_ldr_rgba(final_uv);
+	return fxaa_finalize_rgba(final_rgba);
+}
+"#
+
+priv fn fxaa_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+/// Packs `(inv_w, inv_h, 0.0312, 0.125)` and `(output_linear, 0, 0, 0)` into the 32-byte
+/// `FxaaLdrUniforms` payload.
+pub fn render.pack_fxaa_ldr_uniforms(width: u32, height: u32, output_linear: bool) -> Vec<u8> {
+	let inv_w = if width > 0u32 { 1.0f32 / width.to_f32() } else { 0.0f32 }
+	let inv_h = if height > 0u32 { 1.0f32 / height.to_f32() } else { 0.0f32 }
+	let edge_threshold_min = 0.0312f32
+	let edge_threshold = 0.125f32
+	let u = std.bytes.Bytes.with_capacity(32u64)
+	fxaa_push_f32_le(mut u, inv_w)
+	fxaa_push_f32_le(mut u, inv_h)
+	fxaa_push_f32_le(mut u, edge_threshold_min)
+	fxaa_push_f32_le(mut u, edge_threshold)
+	fxaa_push_f32_le(mut u, if output_linear { 1.0f32 } else { 0.0f32 })
+	fxaa_push_f32_le(mut u, 0.0f32)
+	fxaa_push_f32_le(mut u, 0.0f32)
+	fxaa_push_f32_le(mut u, 0.0f32)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+/// Lazy GPU resources for post-tonemap LDR FXAA. Allocates zero GPU objects until `fxaa` is enabled.
+priv linear struct FxaaGpuCache {
+	pub shaders: Vec<gpu_api.Shader>
+	pub pipe_offscreen: Vec<gpu_api.Pipeline>
+	pub pipe_surface: Vec<gpu_api.Pipeline>
+	pub pipe_custom: Vec<gpu_api.Pipeline>
+	pub u_fxaa_bufs: Vec<gpu_api.Buffer>
+	pub ldr_tex: Vec<gpu_api.Texture>
+	pub ldr_w: u32 = 0u32
+	pub ldr_h: u32 = 0u32
+	pub surface_format: gpu_api.TextureFormat = .Bgra8Unorm
+	pub custom_format: gpu_api.TextureFormat = .Rgba8Unorm
+}
+
+priv fn fxaa_cache_new() -> FxaaGpuCache {
+	FxaaGpuCache {
+		shaders: Vec.new_linear<gpu_api.Shader>(),
+		pipe_offscreen: Vec.new_linear<gpu_api.Pipeline>(),
+		pipe_surface: Vec.new_linear<gpu_api.Pipeline>(),
+		pipe_custom: Vec.new_linear<gpu_api.Pipeline>(),
+		u_fxaa_bufs: Vec.new_linear<gpu_api.Buffer>(),
+		ldr_tex: Vec.new_linear<gpu_api.Texture>(),
+	}
+}
+
+priv fn fxaa_cache_ensure(mut c: FxaaGpuCache, width: u32, height: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if c.shaders.is_empty_linear() {
+		let sc_fmt = gpu_api.Gpu.capabilities().swapchain_format
+		let shader = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_FXAA_LDR_WGSL)?
+		errdefer gpu_api.Gpu.destroy_shader(move shader)
+		let pipe_off = gpu_api.Gpu.create_render_pipeline(
+			shader, "vs_fxaa_ldr", "fs_fxaa_ldr",
+			gpu_api.RenderPipelineDesc { color_targets: [gpu_api.ColorTargetDesc { format: .Rgba8Unorm, blend: .Opaque }] },
+		)?
+		errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_off)
+		let pipe_surf = gpu_api.Gpu.create_render_pipeline(
+			shader, "vs_fxaa_ldr", "fs_fxaa_ldr",
+			gpu_api.RenderPipelineDesc { color_targets: [gpu_api.ColorTargetDesc { format: sc_fmt, blend: .Opaque }] },
+		)?
+		errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_surf)
+		let u_fxaa_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		c.shaders.push_linear(move shader)
+		c.pipe_offscreen.push_linear(move pipe_off)
+		c.pipe_surface.push_linear(move pipe_surf)
+		c.u_fxaa_bufs.push_linear(move u_fxaa_buf)
+		c.surface_format = sc_fmt
+	}
+	if c.ldr_w != width || c.ldr_h != height || c.ldr_tex.is_empty_linear() {
+		let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: width,
+			height: height,
+			format: .Rgba8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		let old = std.mem.replace(mut c.ldr_tex, Vec.new_linear<gpu_api.Texture>())
+		old.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+		c.ldr_tex.push_linear(move tex)
+		c.ldr_w = width
+		c.ldr_h = height
+	}
+}
+
+/// Ensures `c.pipe_custom` holds an FXAA render pipeline for `fmt`.
+/// Returns `.None` on cache hit or first creation, and `.Some(old_pipe)` when replacing a cached
+/// custom pipeline for a different format so callers can destroy or defer-retire it.
+priv fn fxaa_cache_ensure_custom_pipeline(
+	mut c: FxaaGpuCache,
+	fmt: gpu_api.TextureFormat,
+) -> Option<gpu_api.Pipeline> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if c.shaders.is_empty_linear() {
+		fail gpu_api.Error.BadState
+	}
+	if !c.pipe_custom.is_empty_linear() && c.custom_format == fmt {
+		return .None
+	}
+	let pipe = gpu_api.Gpu.create_render_pipeline(
+		c.shaders[0],
+		"vs_fxaa_ldr",
+		"fs_fxaa_ldr",
+		gpu_api.RenderPipelineDesc { color_targets: [gpu_api.ColorTargetDesc { format: fmt, blend: .Opaque }] },
+	)?
+	let old = c.pipe_custom.try_pop()
+	c.pipe_custom.push_linear(move pipe)
+	c.custom_format = fmt
+	move old
+}
+
+priv fn fxaa_cache_destroy(move c: FxaaGpuCache) needs { gpu_api.Gpu } {
+	let FxaaGpuCache { shaders, pipe_offscreen, pipe_surface, pipe_custom, u_fxaa_bufs, ldr_tex, .. } = c
+	ldr_tex.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	u_fxaa_bufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	pipe_custom.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	pipe_surface.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	pipe_offscreen.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+}

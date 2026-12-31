@@ -297,9 +297,20 @@ pub fn render.GpuCache.upload_mesh(
 	render.MeshHandle { id: id, gen: cache.owned_meshes.gens[id.to_u64()] }
 }
 
+priv fn pbr_retire_buffer(mut cache: render.GpuCache, move old_b: gpu_api.Buffer) needs { gpu_api.Gpu } {
+	if cache.has_pending_frame {
+		cache.frame_bufs.push_linear(move old_b)
+	} else {
+		gpu_api.Gpu.destroy_buffer(move old_b)
+	}
+}
+
 /// Replaces geometry for an existing `handle`, reusing existing GPU VB/IB capacity via `write_buffer`
-/// whenever the new data fits. Allocates and populates all replacement buffers before mutating any
-/// live buffer slot, capacity, bounds, or revision so allocation failures leave the old mesh intact.
+/// whenever no frame is pending and the new data fits. While `cache.has_pending_frame` is true,
+/// allocates fresh buffers and defers destruction of the replaced buffers until
+/// `release_frame_resources` so pending encoders are not invalidated. Allocates and populates all
+/// replacement buffers before mutating any live buffer slot, capacity, bounds, or revision so
+/// allocation failures leave the old mesh intact.
 /// Returns `false` if `handle` is stale or invalid or `mesh` is empty.
 pub fn render.GpuCache.update_mesh(
 	mut cache: render.GpuCache,
@@ -318,8 +329,8 @@ pub fn render.GpuCache.update_mesh(
 	let ib_len = ibytes.len()
 	let idx_count = mesh.indices.len().to_u32()
 
-	let need_vb = vb_len > cache.owned_meshes.vb_caps[b]
-	let need_ib = ib_len > cache.owned_meshes.ib_caps[b]
+	let need_vb = cache.has_pending_frame || vb_len > cache.owned_meshes.vb_caps[b]
+	let need_ib = cache.has_pending_frame || ib_len > cache.owned_meshes.ib_caps[b]
 
 	// Allocate and populate all required replacement buffers before touching live state.
 	let new_vbs = Vec.new_linear<gpu_api.Buffer>()
@@ -351,7 +362,7 @@ pub fn render.GpuCache.update_mesh(
 		let last_v = cache.owned_meshes.vbufs.len_linear() - 1u64
 		cache.owned_meshes.vbufs.swap(b, last_v)
 		if cache.owned_meshes.vbufs.try_pop() is .Some(old_vb) {
-			gpu_api.Gpu.destroy_buffer(move old_vb)
+			pbr_retire_buffer(mut cache, move old_vb)
 		}
 		cache.owned_meshes.vb_caps[b] = vb_len
 		cache.owned_meshes.vb_sizes[b] = vb_len
@@ -370,7 +381,7 @@ pub fn render.GpuCache.update_mesh(
 		let last_i = cache.owned_meshes.ibufs.len_linear() - 1u64
 		cache.owned_meshes.ibufs.swap(b, last_i)
 		if cache.owned_meshes.ibufs.try_pop() is .Some(old_ib) {
-			gpu_api.Gpu.destroy_buffer(move old_ib)
+			pbr_retire_buffer(mut cache, move old_ib)
 		}
 		cache.owned_meshes.ib_caps[b] = ib_len
 		cache.owned_meshes.ib_sizes[b] = ib_len
@@ -421,10 +432,10 @@ pub fn render.GpuCache.evict_mesh(
 	let _ = cache.owned_meshes.idx_counts.try_pop()
 	let _ = cache.owned_meshes.buf_owners.try_pop()
 	if cache.owned_meshes.vbufs.try_pop() is .Some(old_vb) {
-		gpu_api.Gpu.destroy_buffer(move old_vb)
+		pbr_retire_buffer(mut cache, move old_vb)
 	}
 	if cache.owned_meshes.ibufs.try_pop() is .Some(old_ib) {
-		gpu_api.Gpu.destroy_buffer(move old_ib)
+		pbr_retire_buffer(mut cache, move old_ib)
 	}
 
 	let idx = handle.id.to_u64()
@@ -462,12 +473,18 @@ pub fn render.GpuCache.stats(cache: render.GpuCache) -> render.GpuCacheStats {
 	}
 }
 
-/// Releases transient bind groups and custom pipelines retained for the last encoded frame.
+/// Releases transient bind groups, custom pipelines, retired buffers, textures, and shaders retained for the last encoded frame.
 pub fn render.GpuCache.release_frame_resources(mut cache: render.GpuCache) needs { gpu_api.Gpu } {
 	let old_bgs = std.mem.replace(mut cache.frame_bgs, Vec.new_linear<gpu_api.BindGroup>())
 	old_bgs.drain_with { move bg => gpu_api.Gpu.destroy_bind_group(move bg) }
 	let old_pipes = std.mem.replace(mut cache.frame_pipes, Vec.new_linear<gpu_api.Pipeline>())
 	old_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	let old_bufs = std.mem.replace(mut cache.frame_bufs, Vec.new_linear<gpu_api.Buffer>())
+	old_bufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	let old_texs = std.mem.replace(mut cache.frame_texs, Vec.new_linear<gpu_api.Texture>())
+	old_texs.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	material_registry_release_retired(mut cache.custom_materials)
+	cache.has_pending_frame = false
 }
 
 /// Byte size of `GpuClusterMeta` in `SHADER_PBR_WGSL` (mat4 + vec4 + vec4<u32> = 96 bytes).
@@ -518,59 +535,204 @@ priv fn pbr_count_valid_lights(scene: render.PbrScene) -> u64 {
 	n
 }
 
-/// Uploads dynamic lights into `cache` for the current frame. Uses `render.ClusteredLightGrid` when
-/// `scene.clustered_lights` is enabled and valid lights exceed `MAX_DYNAMIC_LIGHTS` (32), falling
-/// back to the 32-light ranked path otherwise. Returns `(packed_light_count, clustered_active)`.
-pub fn render.pbr_prepare_lights_for_frame(
+priv fn mesh_read_f32_le(bytes: [u8], off: u64) -> f32 {
+	let bits = bytes[off].to_u32()
+		| (bytes[off + 1u64].to_u32() << 8u32)
+		| (bytes[off + 2u64].to_u32() << 16u32)
+		| (bytes[off + 3u64].to_u32() << 24u32)
+	std.f32.from_bits(bits)
+}
+
+priv fn mesh_write_f32_le(mut bytes: Vec<u8>, off: u64, v: f32) {
+	let bits = std.f32.to_bits(v)
+	bytes[off] = (bits & 0xFFu32).to_u8()
+	bytes[off + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+	bytes[off + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+	bytes[off + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+}
+
+priv fn mesh_sanitize_focus(v: spatial.Vec3) -> spatial.Vec3 {
+	if std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z) {
+		v
+	} else {
+		spatial.Vec3 {}
+	}
+}
+
+priv fn mesh_allocate_local_shadows_from_bytes(
+	lights_bytes: [u8],
+	light_count: u64,
+	focus: spatial.Vec3,
+	atlas_dim: u32,
+) -> (Vec<render.SpotShadowCaster>, Vec<render.PointShadowCaster>, Vec<render.LocalShadowEntry>, Vec<i32>) {
+	let safe_focus = mesh_sanitize_focus(focus)
+	let l_pos: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(light_count)
+	let l_rad: Vec<f32> = Vec.with_capacity<f32>(light_count)
+	let l_spot: Vec<bool> = Vec.with_capacity<bool>(light_count)
+	let l_dir: Vec<spatial.Vec3> = Vec.with_capacity<spatial.Vec3>(light_count)
+	let l_outer: Vec<f32> = Vec.with_capacity<f32>(light_count)
+	let l_scores: Vec<f32> = Vec.with_capacity<f32>(light_count)
+	for li in 0..light_count {
+		let base = li * render.GPU_LIGHT_STRIDE
+		let pos = spatial.Vec3.new(
+			mesh_read_f32_le(lights_bytes, base),
+			mesh_read_f32_le(lights_bytes, base + 4u64),
+			mesh_read_f32_le(lights_bytes, base + 8u64),
+		)
+		let rad = mesh_read_f32_le(lights_bytes, base + 12u64)
+		let col = render.Color.rgb(
+			mesh_read_f32_le(lights_bytes, base + 16u64),
+			mesh_read_f32_le(lights_bytes, base + 20u64),
+			mesh_read_f32_le(lights_bytes, base + 24u64),
+		)
+		let intensity = mesh_read_f32_le(lights_bytes, base + 28u64)
+		l_pos.push(pos)
+		l_rad.push(rad)
+		l_dir.push(spatial.Vec3.new(
+			mesh_read_f32_le(lights_bytes, base + 32u64),
+			mesh_read_f32_le(lights_bytes, base + 36u64),
+			mesh_read_f32_le(lights_bytes, base + 40u64),
+		))
+		l_spot.push(mesh_read_f32_le(lights_bytes, base + 48u64) > 0.5f32)
+		l_outer.push(mesh_read_f32_le(lights_bytes, base + 52u64))
+		l_scores.push(light_contribution_score(pos, safe_focus, col, intensity, rad))
+	}
+	render.allocate_local_shadow_atlas_for_lights(
+		l_pos.view_of(), l_rad.view_of(), l_spot.view_of(), l_dir.view_of(), l_outer.view_of(), l_scores.view_of(), atlas_dim,
+	)
+}
+
+priv fn mesh_build_clustered_grid_cpu(
+	scene: render.PbrScene,
+	width: u32,
+	height: u32,
+	jitter_ndc: spatial.Vec2,
+) -> (render.ClusteredLightGrid, spatial.Mat4) {
+	let w = if width > 0u32 { width } else { 1u32 }
+	let h = if height > 0u32 { height } else { 1u32 }
+	let aspect = w.to_f32() / h.to_f32()
+	let view_mat = scene.camera.view_matrix()
+	let proj_raw = if scene.camera.is_orthographic() {
+		let half_h = scene.camera.ortho_height * 0.5f32
+		let half_w = half_h * aspect
+		spatial.Mat4.ortho_rh_reverse_zo(-half_w, half_w, -half_h, half_h, scene.camera.z_near, scene.camera.z_far)
+	} else {
+		spatial.Mat4.perspective_rh_reverse_zo(scene.camera.fov_y_rad, aspect, scene.camera.z_near, scene.camera.z_far)
+	}
+	let proj_mat = render.apply_projection_jitter(proj_raw, jitter_ndc)
+	let inv_proj = proj_mat.inverse() ?? spatial.Mat4.identity()
+	let grid = if scene.camera.is_orthographic() {
+		render.ClusteredLightGrid.new_ortho(scene.camera.z_near, scene.camera.z_far)
+	} else {
+		render.ClusteredLightGrid.new(scene.camera.z_near, scene.camera.z_far)
+	}
+	render.build_cluster_aabbs(mut grid, inv_proj)
+
+	let rel_lights: Vec<render.PointLight> = Vec.with_capacity<render.PointLight>(scene.lights.len())
+	for li in 0..scene.lights.len() {
+		let l = scene.lights[li]
+		rel_lights.push(render.PointLight {
+			pos: l.resolved_pos(scene.camera.origin),
+			color: l.color,
+			intensity: l.intensity,
+			radius: l.radius,
+		})
+	}
+	let rel_spots: Vec<render.SpotLight> = Vec.with_capacity<render.SpotLight>(scene.spot_lights.len())
+	for si in 0..scene.spot_lights.len() {
+		let s = scene.spot_lights[si]
+		rel_spots.push(render.SpotLight {
+			pos: s.resolved_pos(scene.camera.origin),
+			dir: s.dir,
+			color: s.color,
+			intensity: s.intensity,
+			radius: s.radius,
+			inner_cone_cos: s.inner_cone_cos,
+			outer_cone_cos: s.outer_cone_cos,
+		})
+	}
+	render.assign_lights_to_clusters(mut grid, view_mat, rel_lights, rel_spots)
+	(move grid, view_mat)
+}
+
+/// Computes the exact active local shadow casters (`SpotShadowCaster`, `PointShadowCaster`) for
+/// `scene` on the CPU without GPU calls, shared between `compute_3d_stats_for_viewport` and the
+/// GPU light-upload path.
+priv fn pbr_compute_local_shadows_cpu(
+	scene: render.PbrScene,
+	width: u32,
+	height: u32,
+	atlas_dim: u32,
+) -> (Vec<render.SpotShadowCaster>, Vec<render.PointShadowCaster>) {
+	if !scene.local_shadows {
+		return ([], [])
+	}
+	let focus = scene.camera.target
+	let use_clustered = scene.clustered_lights && pbr_count_valid_lights(scene) > render.MAX_DYNAMIC_LIGHTS
+	if use_clustered {
+		let (grid, _) = mesh_build_clustered_grid_cpu(scene, width, height, spatial.Vec2.new(0.0f32, 0.0f32))
+		let (_, _, lights_bytes) = render.pack_cluster_buffers(grid)
+		let (sc, pc, _, _) = mesh_allocate_local_shadows_from_bytes(lights_bytes.view_of(), grid.lights.len(), focus, atlas_dim)
+		return (move sc, move pc)
+	}
+	let (lights_bytes, light_count, _) = render.pack_pbr_lights_ranked(scene)
+	let (sc, pc, _, _) = mesh_allocate_local_shadows_from_bytes(lights_bytes.view_of(), light_count, focus, atlas_dim)
+	(move sc, move pc)
+}
+
+priv fn mesh_stamp_local_shadows(
+	mut cache: render.GpuCache,
+	mut lights_bytes: Vec<u8>,
+	light_count: u64,
+	focus: spatial.Vec3,
+	want_local_shadows: bool,
+	atlas_dim: u32,
+) -> (Vec<render.SpotShadowCaster>, Vec<render.PointShadowCaster>, u32, u64) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !want_local_shadows || light_count == 0u64 {
+		for li in 0..light_count {
+			mesh_write_f32_le(mut lights_bytes, li * render.GPU_LIGHT_STRIDE + 56u64, -1.0f32)
+		}
+		let ls_empty = render.pack_local_shadow_buffer([])
+		gpu_api.Gpu.write_buffer(mut cache.local_shadows_buf, 0u64, ls_empty.view_of())
+		return ([], [], 0u32, render.GPU_LOCAL_SHADOW_STRIDE)
+	}
+
+	let (sc, pc, entries, light_to_shadow) = mesh_allocate_local_shadows_from_bytes(
+		lights_bytes.view_of(), light_count, focus, atlas_dim,
+	)
+	for li in 0..light_count {
+		let sidx = if li < light_to_shadow.len() { light_to_shadow[li].to_f32() } else { -1.0f32 }
+		mesh_write_f32_le(mut lights_bytes, li * render.GPU_LIGHT_STRIDE + 56u64, sidx)
+	}
+	let ls_bytes = render.pack_local_shadow_buffer(entries.view_of())
+	if ls_bytes.len() > cache.local_shadows_capacity {
+		cache.local_shadows_capacity = mesh_grow_storage(mut cache.local_shadows_buf, cache.local_shadows_capacity, ls_bytes.len())?
+		cache.buffer_allocations += 1u64
+	}
+	gpu_api.Gpu.write_buffer(mut cache.local_shadows_buf, 0u64, ls_bytes.view_of())
+	(move sc, move pc, entries.len().to_u32(), ls_bytes.len())
+}
+
+/// Uploads dynamic lights and allocates local shadow atlas tiles directly from the active packed
+/// lights (either 256-light Clustered Forward+ or 32-light ranked). Applies `jitter_ndc` to the
+/// clustered projection when TAA is active and stamps each light's direct `shadow_idx` into
+/// `GpuLight.spot_params.z`.
+priv fn pbr_prepare_lights_for_frame(
 	mut cache: render.GpuCache,
 	scene: render.PbrScene,
 	width: u32,
 	height: u32,
-) -> (u64, bool) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	jitter_ndc: spatial.Vec2,
+	atlas_dim: u32,
+) -> (u64, bool, Vec<render.SpotShadowCaster>, Vec<render.PointShadowCaster>, u32, u64) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let focus = scene.camera.target
 	let use_clustered = scene.clustered_lights && pbr_count_valid_lights(scene) > render.MAX_DYNAMIC_LIGHTS
 	if use_clustered {
-		let aspect = width.to_f32() / height.to_f32()
-		let view_mat = scene.camera.view_matrix()
-		let proj_mat = if scene.camera.is_orthographic() {
-			let half_h = scene.camera.ortho_height * 0.5f32
-			let half_w = half_h * aspect
-			spatial.Mat4.ortho_rh_reverse_zo(-half_w, half_w, -half_h, half_h, scene.camera.z_near, scene.camera.z_far)
-		} else {
-			spatial.Mat4.perspective_rh_reverse_zo(scene.camera.fov_y_rad, aspect, scene.camera.z_near, scene.camera.z_far)
-		}
-		let inv_proj = proj_mat.inverse() ?? spatial.Mat4.identity()
-		let grid = if scene.camera.is_orthographic() {
-			render.ClusteredLightGrid.new_ortho(scene.camera.z_near, scene.camera.z_far)
-		} else {
-			render.ClusteredLightGrid.new(scene.camera.z_near, scene.camera.z_far)
-		}
-		render.build_cluster_aabbs(mut grid, inv_proj)
-
-		let rel_lights: Vec<render.PointLight> = Vec.with_capacity<render.PointLight>(scene.lights.len())
-		for li in 0..scene.lights.len() {
-			let l = scene.lights[li]
-			rel_lights.push(render.PointLight {
-				pos: l.resolved_pos(scene.camera.origin),
-				color: l.color,
-				intensity: l.intensity,
-				radius: l.radius,
-			})
-		}
-		let rel_spots: Vec<render.SpotLight> = Vec.with_capacity<render.SpotLight>(scene.spot_lights.len())
-		for si in 0..scene.spot_lights.len() {
-			let s = scene.spot_lights[si]
-			rel_spots.push(render.SpotLight {
-				pos: s.resolved_pos(scene.camera.origin),
-				dir: s.dir,
-				color: s.color,
-				intensity: s.intensity,
-				radius: s.radius,
-				inner_cone_cos: s.inner_cone_cos,
-				outer_cone_cos: s.outer_cone_cos,
-			})
-		}
-		render.assign_lights_to_clusters(mut grid, view_mat, rel_lights, rel_spots)
+		let (grid, view_mat) = mesh_build_clustered_grid_cpu(scene, width, height, jitter_ndc)
 		let (entries_bytes, idx_bytes, lights_bytes) = render.pack_cluster_buffers(grid)
+		let (sc, pc, ls_count, ls_bytes_len) = mesh_stamp_local_shadows(
+			mut cache, mut lights_bytes, grid.lights.len(), focus, scene.local_shadows, atlas_dim,
+		)?
 
 		if lights_bytes.len() > cache.u_lights_capacity {
 			cache.u_lights_capacity = mesh_grow_storage(mut cache.u_lights_buf, cache.u_lights_capacity, lights_bytes.len())?
@@ -604,10 +766,13 @@ pub fn render.pbr_prepare_lights_for_frame(
 
 		cache.last_dropped_lights = grid.dropped_lights
 		cache.last_clustered_active = true
-		return (grid.lights.len(), true)
+		return (grid.lights.len(), true, move sc, move pc, ls_count, ls_bytes_len)
 	}
 
 	let (lights_bytes, light_count, dropped_lights) = render.pack_pbr_lights_ranked(scene)
+	let (sc, pc, ls_count, ls_bytes_len) = mesh_stamp_local_shadows(
+		mut cache, mut lights_bytes, light_count, focus, scene.local_shadows, atlas_dim,
+	)?
 	gpu_api.Gpu.write_buffer(mut cache.u_lights_buf, 0u64, lights_bytes.view_of())
 	let meta = std.bytes.Bytes.with_capacity(render.GPU_PBR_CLUSTER_META_STRIDE)
 	spatial.Mat4.identity().push_bytes_le(mut meta)
@@ -623,40 +788,28 @@ pub fn render.pbr_prepare_lights_for_frame(
 
 	cache.last_dropped_lights = dropped_lights
 	cache.last_clustered_active = false
-	(light_count, false)
+	(light_count, false, move sc, move pc, ls_count, ls_bytes_len)
 }
 
 /// Ensures `lut_cache.post_tex` matches `(width, height)` for single-encoder LUT composition.
-/// Returns `(pipe_kind, custom_pipe_idx, bg_idx)` where `pipe_kind` is `0` for `pipe_offscreen[0]`,
-/// `1` for `pipe_surface[0]`, and `2` for `cache.frame_pipes[custom_pipe_idx]`.
-pub fn render.pbr_ensure_lut_post_resources(
+/// Returns `(pipe_kind, bg_idx)` where `pipe_kind` is `0` for `pipe_offscreen[0]`,
+/// `1` for `pipe_surface[0]`, and `2` for `cache.lut_cache.pipe_custom[0]`.
+priv fn pbr_ensure_lut_post_resources(
 	mut cache: render.GpuCache,
 	lut: render.Lut3D,
 	intensity: f32,
 	dst_format: gpu_api.TextureFormat,
 	width: u32,
 	height: u32,
-) -> (u8, u64, u64) needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	if cache.lut_cache.post_tex.is_empty_linear() || cache.lut_cache.post_w != width || cache.lut_cache.post_h != height {
-		let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-			width: width,
-			height: height,
-			format: .Rgba8Unorm,
-			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
-		})?
-		let old = std.mem.replace(mut cache.lut_cache.post_tex, Vec.new_linear<gpu_api.Texture>())
-		old.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
-		cache.lut_cache.post_tex.push_linear(move tex)
-		cache.lut_cache.post_w = width
-		cache.lut_cache.post_h = height
-	}
+) -> (u8, u64) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	render.LutGpuCache.ensure_post_texture(mut cache.lut_cache, width, height)?
 	render.LutGpuCache.ensure_pipelines(mut cache.lut_cache)?
 	render.LutGpuCache.ensure_lut_texture(mut cache.lut_cache, lut, false)?
-	let u_bytes = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut(lut, intensity))
+	let u_bytes = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut_formats(lut, intensity, .Rgba8Unorm, dst_format))
 	gpu_api.Gpu.write_buffer(mut cache.lut_cache.u_lut_bufs[0], 0u64, u_bytes.view_of())
 
 	let bgb = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, cache.lut_cache.u_lut_bufs[0], 0u64, 32u64)
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, cache.lut_cache.u_lut_bufs[0], 0u64, 48u64)
 	gpu_api.Gpu.bind_texture(mut bgb, 1u32, cache.lut_cache.post_tex[0])
 	gpu_api.Gpu.bind_sampler(mut bgb, 2u32, true)
 	gpu_api.Gpu.bind_texture(mut bgb, 3u32, cache.lut_cache.lut_tex[0])
@@ -665,19 +818,18 @@ pub fn render.pbr_ensure_lut_post_resources(
 	cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
 
 	if dst_format == .Rgba8Unorm {
-		(0u8, 0u64, bg_idx)
+		(0u8, bg_idx)
 	} else if dst_format == cache.lut_cache.surface_format {
-		(1u8, 0u64, bg_idx)
+		(1u8, bg_idx)
 	} else {
-		let custom = gpu_api.Gpu.create_render_pipeline(
-			cache.lut_cache.shaders[0],
-			"vs_lut_grade",
-			"fs_lut_grade",
-			gpu_api.RenderPipelineDesc { color_targets: [gpu_api.ColorTargetDesc { format: dst_format, blend: .Opaque }] },
-		)?
-		let pidx = cache.frame_pipes.len_linear()
-		cache.frame_pipes.push_linear(move custom)
-		(2u8, pidx, bg_idx)
+		if render.LutGpuCache.ensure_custom_pipeline(mut cache.lut_cache, dst_format)? is .Some(old_p) {
+			if cache.has_pending_frame {
+				cache.frame_pipes.push_linear(move old_p)
+			} else {
+				gpu_api.Gpu.destroy_render_pipeline(move old_p)
+			}
+		}
+		(2u8, bg_idx)
 	}
 }
 

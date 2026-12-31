@@ -1,0 +1,696 @@
+namespace render
+
+priv fn taa_approx_f32(a: f32, b: f32, eps: f32) -> bool { std.f32.abs(a - b) <= eps }
+priv fn taa_read_f32_le(bytes: [u8], off: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, off)) }
+priv fn taa_clip_to_uv(clip: spatial.Vec4) -> spatial.Vec2 {
+	spatial.Vec2.new((clip.x / clip.w) * 0.5f32 + 0.5f32, 0.5f32 - (clip.y / clip.w) * 0.5f32)
+}
+priv fn taa_cam(origin: spatial.WorldPos, eye: spatial.Vec3, target: spatial.Vec3, fov: f32, zn: f32, zf: f32, ortho_h: f32) -> render.Camera3D {
+	render.Camera3D {
+		origin: origin, eye: eye, target: target, up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: fov, z_near: zn, z_far: zf, ortho_height: ortho_h,
+	}
+}
+priv fn taa_target(w: u32, h: u32) -> gpu_api.Texture needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: w, height: h, format: .Rgba8Unorm, usage: gpu_api.TEX_RENDER_ATTACHMENT })?
+}
+priv fn taa_sim_vel_has_prev(gbox: u64, cache: render.GpuCache, inst_idx: u64) -> f32 {
+	let vel_id = gpu_api.buffer_parts(cache.taa_cache.vel_inst_bufs[0]).raw
+	std.hot.with_box<gpu_api.GpuSimState, f32>(gbox) { st =>
+		let .Some(buf) = st.buffers.lookup(vel_id) else { return -1.0f32 }
+		taa_read_f32_le(buf.view_of(), inst_idx * 176u64 + 144u64)
+	}
+}
+priv fn taa_prev_sig(cache: render.GpuCache, id: u64) -> u64 {
+	let .Some(p) = cache.taa_cache.history.prev_draws.lookup(id) else { assert(false); return 0u64 }
+	p.draw_sig
+}
+priv fn taa_assert_f32s_le(bytes: [u8], base_off: u64, expected: [f32], eps: f32) {
+	for i in 0u64..expected.len() { assert(taa_approx_f32(taa_read_f32_le(bytes, base_off + i * 4u64), expected[i], eps)) }
+}
+priv fn taa_skybox_reproj_clip(hist: render.TaaFrameHistory, cam: render.Camera3D, aspect: f32, ndc: spatial.Vec2) -> spatial.Vec4 {
+	let .Some(inv_vp) = cam.view_proj(aspect).inverse() else { assert(false); return spatial.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 } }
+	let wh = inv_vp.mul_vec4(spatial.Vec4 { x: ndc.x, y: ndc.y, z: 0.0f32, w: 1.0f32 })
+	let ray = spatial.Vec3.new(wh.x / wh.w - cam.eye.x, wh.y / wh.w - cam.eye.y, wh.z / wh.w - cam.eye.z).normalize()
+	let pe = hist.rebased_prev_eye(cam.origin)
+	hist.rebased_prev_vp(cam.origin).mul_vec4(spatial.Vec4 { x: pe.x + ray.x, y: pe.y + ray.y, z: pe.z + ray.z, w: 1.0f32 })
+}
+priv fn taa_finish_submit_release(mut cache: render.GpuCache, move enc: gpu_api.Encoder) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let fence = gpu_api.Gpu.submit(gpu_api.Gpu.finish(move enc))?
+	gpu_api.Gpu.release_fence(move fence)
+	cache.release_frame_resources()
+}
+
+test "taa halton jitter bounds and apply_projection_jitter for perspective and ortho" {
+	let samples: Vec<spatial.Vec2> = []
+	let sum_x = 0.0; let sum_y = 0.0
+	for frame in 0u64..16u64 {
+		let j = render.halton_2_3_jitter_px(frame)
+		assert(j.x > -0.5f32 && j.x < 0.5f32 && j.y > -0.5f32 && j.y < 0.5f32 && render.halton_2_3_jitter_px(frame + 16u64) == j)
+		for prev in 0u64..samples.len() { assert(samples[prev].x != j.x || samples[prev].y != j.y) }
+		samples.push(j); sum_x += j.x.to_f64(); sum_y += j.y.to_f64()
+	}
+	assert(samples.len() == 16u64 && std.f64.sqrt((sum_x / 16.0) * (sum_x / 16.0) + (sum_y / 16.0) * (sum_y / 16.0)) < 0.1)
+
+	let j0_px = render.halton_2_3_jitter_px(3u64)
+	let j0_ndc = render.halton_2_3_jitter_ndc(3u64, 1280u32, 720u32)
+	assert(taa_approx_f32(j0_ndc.x, (j0_px.x * 2.0f32) / 1280.0f32, 1.0e-7f32) && taa_approx_f32(j0_ndc.y, (j0_px.y * 2.0f32) / 720.0f32, 1.0e-7f32))
+	let j_zero = render.halton_2_3_jitter_ndc(3u64, 0u32, 720u32)
+	assert(j_zero.x == 0.0f32 && j_zero.y == 0.0f32)
+
+	let persp_cam = taa_cam(spatial.WorldPos.new(0.0, 0.0, 0.0), spatial.Vec3.new(2.0f32, 3.0f32, 8.0f32), spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32), 0.9f32, 0.1f32, 200.0f32, 0.0f32)
+	let ortho_cam = render.Camera3D { ortho_height: 12.0f32, z_near: -20.0f32, ..persp_cam }
+	let aspect = 16.0f32 / 9.0f32
+	let jitter_ndc = render.halton_2_3_jitter_ndc(5u64, 1280u32, 720u32)
+	let vps = [persp_cam.view_proj(aspect), ortho_cam.view_proj(aspect)]
+	let probes = [
+		spatial.Vec4 { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 },
+		spatial.Vec4 { x: -1.5f32, y: 1.25f32, z: -2.0f32, w: 1.0f32 },
+		spatial.Vec4 { x: 2.25f32, y: -0.75f32, z: 1.5f32, w: 1.0f32 },
+	]
+	for vi in 0u64..2u64 {
+		let jvp = render.apply_projection_jitter(vps[vi], jitter_ndc)
+		for i in 0u64..probes.len() {
+			let c0 = vps[vi].mul_vec4(probes[i]); let c1 = jvp.mul_vec4(probes[i])
+			assert(taa_approx_f32(c1.w, c0.w, 1.0e-6f32) && taa_approx_f32(c1.z / c1.w, c0.z / c0.w, 1.0e-6f32))
+			assert(taa_approx_f32(c1.x / c1.w - c0.x / c0.w, jitter_ndc.x, 1.0e-6f32) && taa_approx_f32(c1.y / c1.w - c0.y / c0.w, jitter_ndc.y, 1.0e-6f32))
+		}
+	}
+}
+
+test "taa origin-rebase zero velocity and skybox zero-depth translation vs yaw rotation" {
+	let aspect = 16.0f32 / 9.0f32
+	let origin0 = spatial.WorldPos.new(100.0, 0.0, -50.0)
+	let cam0 = taa_cam(origin0, spatial.Vec3.new(0.0f32, 3.0f32, 6.0f32), spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.9f32, 0.1f32, 200.0f32, 0.0f32)
+	let origin1 = spatial.WorldPos.new(130.0, 0.0, -50.0)
+	let cam1 = taa_cam(origin1, spatial.Vec3.new(-30.0f32, 3.0f32, 6.0f32), spatial.Vec3.new(-30.0f32, 0.0f32, 0.0f32), 0.9f32, 0.1f32, 200.0f32, 0.0f32)
+	let curr_vp = cam1.view_proj(aspect)
+	let hist = render.TaaFrameHistory.new()
+	hist.advance_camera(cam0.view_proj(aspect), 1280u32, 720u32, cam0)
+	assert(!hist.should_reset_camera(render.TaaConfig { enabled: true }, 1280u32, 720u32, cam1))
+
+	let obj_w = spatial.WorldPos.new(101.5, 0.5, -51.0)
+	let local_v = spatial.Vec4 { x: 0.25f32, y: -0.1f32, z: 0.3f32, w: 1.0f32 }
+	let curr_wp = spatial.Mat4.translation(obj_w.to_camera_relative(origin1)).mul_vec4(local_v)
+	let prev_wp = spatial.Mat4.translation(obj_w.to_camera_relative(origin0)).mul_vec4(local_v)
+	let curr_clip = curr_vp.mul_vec4(curr_wp)
+	let prev_clip = hist.prev_unjittered_vp.mul_vec4(prev_wp)
+	let cx = curr_clip.x / curr_clip.w; let cy = curr_clip.y / curr_clip.w
+	// Path A (object velocity): un-rebased prev_unjittered_vp * prev_wp gives zero velocity; double-rebasing breaks it.
+	assert(taa_approx_f32(cx, prev_clip.x / prev_clip.w, 1.0e-5f32) && taa_approx_f32(cy, prev_clip.y / prev_clip.w, 1.0e-5f32))
+	let prev_vp_rebased = hist.rebased_prev_vp(origin1)
+	let broken = prev_vp_rebased.mul_vec4(prev_wp)
+	assert(std.f32.abs(cx - broken.x / broken.w) > 0.5f32)
+
+	// Path B (depth fallback): unproject curr NDC+depth, reproject via rebased_prev_vp -> zero velocity.
+	let .Some(inv_curr_vp) = curr_vp.inverse() else { assert(false); return () }
+	let uh = inv_curr_vp.mul_vec4(spatial.Vec4 { x: cx, y: cy, z: curr_clip.z / curr_clip.w, w: 1.0f32 })
+	let dp = prev_vp_rebased.mul_vec4(spatial.Vec4 { x: uh.x / uh.w, y: uh.y / uh.w, z: uh.z / uh.w, w: 1.0f32 })
+	assert(taa_approx_f32(cx, dp.x / dp.w, 1.0e-4f32) && taa_approx_f32(cy, dp.y / dp.w, 1.0e-4f32))
+
+	// Skybox zero-depth reprojection: pure translation + 25m rebase -> zero velocity; +0.1 rad yaw -> exact NDC shift.
+	let fov = 1.0f32
+	let sky_o0 = spatial.WorldPos.new(500.0, 0.0, -200.0)
+	let sky_cam0 = taa_cam(sky_o0, spatial.Vec3.new(1.0f32, 2.0f32, 3.0f32), spatial.Vec3.new(1.0f32, 2.0f32, 2.0f32), fov, 0.1f32, 100.0f32, 0.0f32)
+	let sky_hist = render.TaaFrameHistory.new()
+	sky_hist.advance_camera(sky_cam0.view_proj(aspect), 1280u32, 720u32, sky_cam0)
+
+	let cam_tr = taa_cam(spatial.WorldPos.new(525.0, 0.0, -200.0), spatial.Vec3.new(-20.0f32, 6.0f32, 7.0f32), spatial.Vec3.new(-20.0f32, 6.0f32, 6.0f32), fov, 0.1f32, 100.0f32, 0.0f32)
+	let ndc_p = spatial.Vec2.new(0.35f32, -0.25f32)
+	let prev_uv_tr = taa_clip_to_uv(taa_skybox_reproj_clip(sky_hist, cam_tr, aspect, ndc_p))
+	let curr_uv = spatial.Vec2.new(ndc_p.x * 0.5f32 + 0.5f32, 0.5f32 - ndc_p.y * 0.5f32)
+	assert(taa_approx_f32(curr_uv.x - prev_uv_tr.x, 0.0f32, 1.0e-5f32) && taa_approx_f32(curr_uv.y - prev_uv_tr.y, 0.0f32, 1.0e-5f32))
+
+	let yaw = 0.1f32
+	let cam_rot = render.Camera3D { target: sky_cam0.eye.add(spatial.Vec3.new(-std.f32.sin(yaw), 0.0f32, -std.f32.cos(yaw))), ..sky_cam0 }
+	let clip_rot = taa_skybox_reproj_clip(sky_hist, cam_rot, aspect, spatial.Vec2.new(0.0f32, 0.0f32))
+	assert(taa_approx_f32(clip_rot.x / clip_rot.w, -std.f32.tan(yaw) / (std.f32.tan(fov * 0.5f32) * aspect), 1.0e-4f32))
+	assert(taa_approx_f32(clip_rot.y / clip_rot.w, 0.0f32, 1.0e-5f32))
+}
+
+test "taa should_reset_camera, log-luminance HDR tonemap, and 192B/176B uniform/instance layouts" {
+	// 1. TaaFrameHistory.should_reset_camera and reset().
+	let hist = render.TaaFrameHistory.new()
+	let cfg = render.TaaConfig { enabled: true }
+	let cam0 = taa_cam(spatial.WorldPos.new(100.0, 0.0, -50.0), spatial.Vec3.new(0.0f32, 3.0f32, 6.0f32), spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.9f32, 0.1f32, 250.0f32, 0.0f32)
+	assert(hist.should_reset_camera(cfg, 1280u32, 720u32, cam0))
+	hist.advance_camera(cam0.view_proj(16.0f32 / 9.0f32), 1280u32, 720u32, cam0)
+	assert(hist.has_prev && hist.frame_index == 1u64)
+	assert(!hist.should_reset_camera(cfg, 1280u32, 720u32, render.Camera3D { eye: spatial.Vec3.new(0.5f32, 3.0f32, 6.0f32), target: spatial.Vec3.new(0.5f32, 0.0f32, 0.0f32), ..cam0 }))
+	assert(hist.should_reset_camera(cfg, 1280u32, 720u32, render.Camera3D { eye: spatial.Vec3.new(25.0f32, 3.0f32, 6.0f32), target: spatial.Vec3.new(25.0f32, 0.0f32, 0.0f32), ..cam0 }))
+	assert(hist.should_reset_camera(cfg, 1280u32, 720u32, render.Camera3D { target: spatial.Vec3.new(0.0f32, 6.0f32, 12.0f32), ..cam0 }))
+	assert(hist.should_reset_camera(cfg, 1280u32, 720u32, render.Camera3D { ortho_height: 10.0f32, ..cam0 }))
+	assert(hist.should_reset_camera(render.TaaConfig { enabled: true, reset_history: true }, 1280u32, 720u32, cam0))
+	assert(hist.should_reset_camera(cfg, 1920u32, 1080u32, cam0))
+	assert(hist.should_reset_camera(cfg, 1280u32, 720u32, render.Camera3D { origin: spatial.WorldPos.new(2500.0, 0.0, -50.0), ..cam0 }))
+	hist.prev_draws.insert(42u64, render.TaaPrevDraw { model: spatial.Mat4.identity(), joint_base: 4u32, joint_count: 16u32 })
+	hist.prev_joints_valid = true; hist.has_pending = true
+	hist.reset()
+	assert(!hist.has_prev && !hist.prev_joints_valid && !hist.has_pending && hist.lookup_prev_draw(42u64).is_none())
+	assert(hist.should_reset_camera(cfg, 1280u32, 720u32, cam0))
+
+	// 2. Log-luminance reversible HDR tonemap preserves radiance up to 65000 and clamps overflow/negatives.
+	let hdr_cases = [
+		(spatial.Vec3.new(50000.0f32, 50000.0f32, 50000.0f32), spatial.Vec3.new(50000.0f32, 50000.0f32, 50000.0f32), 0.1f32),
+		(spatial.Vec3.new(65000.0f32, 1000.0f32, 250.0f32), spatial.Vec3.new(65000.0f32, 1000.0f32, 250.0f32), 0.1f32),
+		(spatial.Vec3.new(0.18f32, 0.5f32, 2.5f32), spatial.Vec3.new(0.18f32, 0.5f32, 2.5f32), 1.0e-4f32),
+		(spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.0f32),
+		(spatial.Vec3.new(120000.0f32, -5.0f32, 65000.0f32), spatial.Vec3.new(65000.0f32, 0.0f32, 65000.0f32), 0.1f32),
+	]
+	for i in 0u64..hdr_cases.len() {
+		let (inp, exp, eps) = hdr_cases[i]
+		let rt = render.taa_untonemap_rgb(render.taa_tonemap_rgb(inp))
+		assert(taa_approx_f32(rt.x, exp.x, eps) && taa_approx_f32(rt.y, exp.y, eps) && taa_approx_f32(rt.z, exp.z, eps))
+	}
+
+	// 3. TaaConfig defaults/JSON, uniform/instance 192B/176B/192B layouts, and WGSL contracts.
+	let def = render.TaaConfig.default()
+	assert(!def.enabled && !def.reset_history && taa_approx_f32(def.blend_factor, 0.10f32, 1.0e-6f32) && taa_approx_f32(def.clamp_gamma, 1.25f32, 1.0e-6f32))
+	assert(std.json.decode<render.TaaConfig>(std.json.encode(def))? == def)
+
+	let cam = render.Camera3D.default()
+	let curr_vp = cam.view_proj(16.0f32 / 9.0f32)
+	let curr_jit = spatial.Vec2.new(0.002f32, -0.004f32)
+	let curr_jvp = render.apply_projection_jitter(curr_vp, curr_jit)
+	let .Some(inv_curr_vp) = curr_vp.inverse() else { assert(false); return () }
+	let prev_vp = spatial.Mat4.translation(spatial.Vec3.new(0.25f32, -0.5f32, 0.1f32)).mul(curr_vp)
+
+	assert(render.GPU_VELOCITY_FRAME_UNIFORM_SIZE == 192u64)
+	let vel_u = render.pack_velocity_uniforms(curr_jvp, curr_vp, prev_vp)
+	assert(vel_u.len() == 192u64)
+	for i in 0u64..16u64 {
+		assert(taa_read_f32_le(vel_u.view_of(), i * 4u64).to_bits() == curr_jvp.m[i].to_bits())
+		assert(taa_read_f32_le(vel_u.view_of(), 64u64 + i * 4u64).to_bits() == curr_vp.m[i].to_bits())
+		assert(taa_read_f32_le(vel_u.view_of(), 128u64 + i * 4u64).to_bits() == prev_vp.m[i].to_bits())
+	}
+
+	assert(render.GPU_VELOCITY_INSTANCE_STRIDE == 176u64)
+	let inst_buf = std.bytes.Bytes.with_capacity(render.GPU_VELOCITY_INSTANCE_STRIDE)
+	render.push_velocity_instance_full_bytes_le(
+		spatial.Mat4.identity(), prev_vp, 12u32, 32u32, 20u32, 28u32,
+		false, 0.5f32, 0.8f32, render.UvRect { u0: 0.25f32, v0: 0.5f32, du: 0.5f32, dv: 0.25f32 }, mut inst_buf,
+	)
+	assert(inst_buf.len() == 176u64)
+	taa_assert_f32s_le(inst_buf.view_of(), 128u64, [12.0f32, 32.0f32, 20.0f32, 28.0f32, 0.0f32, 0.5f32, 0.8f32, 0.0f32, 0.25f32, 0.5f32, 0.5f32, 0.25f32], 1.0e-6f32)
+
+	assert(render.GPU_TAA_UNIFORM_SIZE == 192u64)
+	let taa_u = render.pack_taa_uniforms_camera(
+		inv_curr_vp, prev_vp, 1280u32, 720u32,
+		render.TaaConfig { enabled: true, blend_factor: 0.001f32, clamp_gamma: 1.5f32, reset_history: false },
+		true, curr_jit, render.Camera3D { eye: spatial.Vec3.new(1.0f32, 2.0f32, 3.0f32), ortho_height: 10.0f32, ..cam },
+		spatial.Vec3.new(-4.0f32, 2.5f32, 3.5f32),
+	)
+	assert(taa_u.len() == 192u64)
+	for i in 0u64..16u64 {
+		assert(taa_read_f32_le(taa_u.view_of(), i * 4u64).to_bits() == inv_curr_vp.m[i].to_bits())
+		assert(taa_read_f32_le(taa_u.view_of(), 64u64 + i * 4u64).to_bits() == prev_vp.m[i].to_bits())
+	}
+	taa_assert_f32s_le(
+		taa_u.view_of(), 128u64,
+		[1.0f32 / 1280.0f32, 1.0f32 / 720.0f32, 0.02f32, 1.5f32, 1.0f32, curr_jit.x * 0.5f32, -curr_jit.y * 0.5f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32, 0.0f32, -4.0f32, 2.5f32, 3.5f32, 1.0f32],
+		1.0e-6f32,
+	)
+
+	assert(!render.SHADER_VELOCITY_WGSL.contains("prev_jitter") && render.SHADER_VELOCITY_WGSL.contains("curr_jittered_vp") && render.SHADER_VELOCITY_WGSL.contains("fs_velocity_masked"))
+	assert(render.SHADER_TAA_RESOLVE_WGSL.contains("taa_tonemap") && render.SHADER_TAA_RESOLVE_WGSL.contains("taa_untonemap") && render.SHADER_TAA_RESOLVE_WGSL.contains("prev_eye_ortho"))
+}
+
+test "taa TaaGpuCache 12 velocity pipelines, resize/restore invalidation, and pre-ensure buffer growth" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let static_l = pbr_mesh_vertex_layout(); let skinned_l = skinned_mesh_vertex_layout()
+
+		let cache = taa_cache_new()
+		defer taa_cache_destroy(move cache)
+		taa_cache_ensure(mut cache, 64u32, 64u32, static_l, skinned_l)?
+		assert(cache.pipe_velocity.len_linear() == 1u64 && cache.pipe_velocity_mirrored.len_linear() == 1u64 && cache.pipe_velocity_double_sided.len_linear() == 1u64)
+		assert(cache.pipe_velocity_skinned.len_linear() == 1u64 && cache.pipe_velocity_skinned_mirrored.len_linear() == 1u64 && cache.pipe_velocity_skinned_double_sided.len_linear() == 1u64)
+		assert(cache.pipe_velocity_masked.len_linear() == 1u64 && cache.pipe_velocity_masked_mirrored.len_linear() == 1u64 && cache.pipe_velocity_masked_double_sided.len_linear() == 1u64)
+		assert(cache.pipe_velocity_skinned_masked.len_linear() == 1u64 && cache.pipe_velocity_skinned_masked_mirrored.len_linear() == 1u64 && cache.pipe_velocity_skinned_masked_double_sided.len_linear() == 1u64)
+		assert(!cache.history.prev_joints_valid)
+
+		cache.history.prev_joints_valid = true
+		taa_cache_ensure_prev_joints(mut cache, 64u64)?
+		assert(cache.history.prev_joints_valid)
+		taa_cache_ensure_prev_joints(mut cache, 512u64)?
+		assert(!cache.history.prev_joints_valid && cache.prev_joint_capacity >= 512u64)
+
+		let cam = render.Camera3D.default(); let cfg = render.TaaConfig { enabled: true }
+		cache.history.advance_camera(cam.view_proj(1.0f32), 64u32, 64u32, cam)
+		assert(!cache.history.should_reset_camera(cfg, 64u32, 64u32, cam))
+		taa_cache_ensure(mut cache, 128u32, 96u32, static_l, skinned_l)?
+		assert(!cache.history.has_prev)
+		taa_cache_ensure(mut cache, 64u32, 64u32, static_l, skinned_l)?
+		assert(cache.history.should_reset_camera(cfg, 64u32, 64u32, cam))
+
+		// Pre-ensure buffer growth keeps len == 1 and preserves larger capacities across taa_cache_ensure.
+		let tc = taa_cache_new()
+		defer taa_cache_destroy(move tc)
+		taa_cache_ensure_prev_joints(mut tc, 512u64)?
+		taa_cache_ensure_vel_instances(mut tc, 1024u64)?
+		let cap_pj = tc.prev_joint_capacity; let cap_vi = tc.vel_inst_capacity
+		assert(cap_pj >= 512u64 && cap_vi >= 1024u64 && tc.prev_joint_bufs.len_linear() == 1u64 && tc.vel_inst_bufs.len_linear() == 1u64)
+		taa_cache_ensure(mut tc, 32u32, 24u32, static_l, skinned_l)?
+		assert(tc.prev_joint_bufs.len_linear() == 1u64 && tc.vel_inst_bufs.len_linear() == 1u64 && tc.prev_joint_capacity == cap_pj && tc.vel_inst_capacity == cap_vi)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "taa stationary check, explicit vs implicit draw map isolation, ambiguity rejection, and Billboard3D.taa_id" {
+	let origin0 = spatial.WorldPos.new(100.0, 0.0, 0.0); let origin1 = spatial.WorldPos.new(125.0, 0.0, 0.0)
+	let obj_w = spatial.WorldPos.new(112.5, 2.0, -4.0)
+	let prev_m = spatial.Mat4.translation(obj_w.to_camera_relative(origin0))
+	let curr_stat = spatial.Mat4.translation(obj_w.to_camera_relative(origin1))
+	assert(render.taa_models_stationary(curr_stat, prev_m, origin1, origin0))
+	assert(render.taa_models_stationary(spatial.Mat4.translation(obj_w.to_camera_relative(origin1).add(spatial.Vec3.new(0.0005f32, 0.0f32, 0.0f32))), prev_m, origin1, origin0))
+	assert(!render.taa_models_stationary(spatial.Mat4.translation(spatial.WorldPos.new(112.55, 2.0, -4.0).to_camera_relative(origin1)), prev_m, origin1, origin0))
+	assert(!render.taa_models_stationary(curr_stat.mul(spatial.Mat4.rotate_y(0.1f32)), prev_m, origin1, origin0))
+
+	let cam0 = taa_cam(origin0, spatial.Vec3.new(0.0f32, 2.0f32, 6.0f32), spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.9f32, 0.1f32, 200.0f32, 0.0f32)
+	let b_def = render.Billboard3D {}
+	assert(b_def.taa_id == 0u64 && render.resolve_billboard_draw(b_def, cam0).taa_id == 0u64)
+	assert(render.resolve_billboard_draw(render.Billboard3D { world_pos: spatial.WorldPos.new(104.0, 1.0, -2.0), taa_id: 9001u64 }, cam0).taa_id == 9001u64)
+
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+
+		let exp_prev = spatial.Mat4.translation(spatial.WorldPos.new(102.0, 0.0, -1.0).to_camera_relative(origin0))
+		let exp_curr = spatial.Mat4.translation(spatial.WorldPos.new(103.5, 0.0, -1.0).to_camera_relative(origin1))
+		let imp_w = spatial.WorldPos.new(110.0, 1.0, -3.0)
+		let imp_prev = spatial.Mat4.translation(imp_w.to_camera_relative(origin0))
+		let imp_stat = spatial.Mat4.translation(imp_w.to_camera_relative(origin1))
+		let imp_moved = spatial.Mat4.translation(spatial.WorldPos.new(111.0, 1.0, -3.0).to_camera_relative(origin1))
+
+		let next_exp: Map<u64, render.TaaPrevDraw> = Map.new<u64, render.TaaPrevDraw>()
+		next_exp.insert(100u64, render.TaaPrevDraw { model: exp_prev, joint_base: 4u32, joint_count: 8u32, draw_sig: 0xAAu64 })
+		let next_imp: Map<u64, render.TaaPrevDraw> = Map.new<u64, render.TaaPrevDraw>()
+		next_imp.insert(100u64, render.TaaPrevDraw { model: imp_prev, joint_base: 0u32, joint_count: 0u32, draw_sig: 0xBBu64 })
+		pbr_stage_taa_frame_full(mut cache, move next_exp, move next_imp, cam0.view_proj(1.0f32), 64u32, 64u32, cam0)
+		cache.commit_taa_frame()
+
+		let (ok_exp, m_exp, jb_exp, jc_exp) = pbr_taa_lookup_draw(cache, 100u64, false, 100u64, 0xAAu64, exp_curr, 12u32, 8u32, origin1, false)
+		assert(ok_exp && m_exp == exp_prev && jb_exp == 4u32 && jc_exp == 8u32)
+		let (ok_amb, _, _, _) = pbr_taa_lookup_draw(cache, 100u64, true, 100u64, 0xAAu64, exp_curr, 12u32, 8u32, origin1, false)
+		let (ok_sig, _, _, _) = pbr_taa_lookup_draw(cache, 100u64, false, 100u64, 0xBBu64, exp_curr, 12u32, 8u32, origin1, false)
+		let (ok_jc, _, _, _) = pbr_taa_lookup_draw(cache, 100u64, false, 100u64, 0xAAu64, exp_curr, 12u32, 16u32, origin1, false)
+		assert(!ok_amb && !ok_sig && !ok_jc)
+
+		let (ok_imp, m_imp, jb_imp, jc_imp) = pbr_taa_lookup_draw(cache, 0u64, false, 100u64, 0xBBu64, imp_stat, 0u32, 0u32, origin1, false)
+		assert(ok_imp && m_imp == imp_prev && jb_imp == 0u32 && jc_imp == 0u32)
+		let (ok_imp_moved, _, _, _) = pbr_taa_lookup_draw(cache, 0u64, false, 100u64, 0xBBu64, imp_moved, 0u32, 0u32, origin1, false)
+		let (ok_imp_sig, _, _, _) = pbr_taa_lookup_draw(cache, 0u64, false, 100u64, 0xAAu64, imp_stat, 0u32, 0u32, origin1, false)
+		let (ok_imp_skin, _, _, _) = pbr_taa_lookup_draw(cache, 0u64, false, 100u64, 0xBBu64, imp_stat, 0u32, 4u32, origin1, false)
+		assert(!ok_imp_moved && !ok_imp_sig && !ok_imp_skin)
+
+		cache.taa_cache.history.reset()
+		assert(cache.taa_cache.history.prev_draws.lookup(100u64).is_none() && cache.taa_cache.history.implicit_prev_draws.lookup(100u64).is_none())
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "taa rejects history on owned/custom mesh geometry change and skinned joint palette growth" {
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let target = taa_target(32u32, 32u32)?
+		defer gpu_api.Gpu.destroy_texture(move target)
+
+		let cube = render.resolve_mesh_by_id([], render.MESH_CUBE)
+		let quad = render.resolve_mesh_by_id([], render.MESH_UNIT_QUAD)
+		let grey = render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) }
+
+		// 1. Owned MeshHandle updated via update_mesh increments revision and clears has_prev.
+		let h = cache.upload_mesh(cube)?
+		let sc_owned = render.PbrScene.new()
+		sc_owned.taa = render.TaaConfig { enabled: true }
+		sc_owned.add_draw(render.PbrMeshDraw { mesh_handle: h, model: spatial.Mat4.identity(), material: grey, taa_id: 77u64 })
+		render.render_pbr_to_target(mut cache, sc_owned, target.target(), .Rgba8Unorm, 32u32, 32u32)?
+		let sig0 = taa_prev_sig(cache, 77u64)
+		render.render_pbr_to_target(mut cache, sc_owned, target.target(), .Rgba8Unorm, 32u32, 32u32)?
+		assert(taa_prev_sig(cache, 77u64) == sig0 && taa_sim_vel_has_prev(gbox, cache, 0u64) == 1.0f32)
+		cache.update_mesh(h, quad)?
+		render.render_pbr_to_target(mut cache, sc_owned, target.target(), .Rgba8Unorm, 32u32, 32u32)?
+		assert(taa_prev_sig(cache, 77u64) != sig0 && taa_sim_vel_has_prev(gbox, cache, 0u64) == 0.0f32)
+
+		// 2. Scene-local custom mesh_id = 100 geometry change clears has_prev.
+		let sc_custom = render.PbrScene.new()
+		sc_custom.taa = render.TaaConfig { enabled: true }
+		sc_custom.custom_meshes.push(cube)
+		sc_custom.add_draw(render.PbrMeshDraw { mesh_id: 100u32, model: spatial.Mat4.identity(), material: grey, taa_id: 88u64 })
+		render.render_pbr_to_target(mut cache, sc_custom, target.target(), .Rgba8Unorm, 32u32, 32u32)?
+		let csig0 = taa_prev_sig(cache, 88u64)
+		sc_custom.custom_meshes[0] = quad
+		render.render_pbr_to_target(mut cache, sc_custom, target.target(), .Rgba8Unorm, 32u32, 32u32)?
+		assert(taa_prev_sig(cache, 88u64) != csig0 && taa_sim_vel_has_prev(gbox, cache, 0u64) == 0.0f32)
+
+		// 3. Skinned joint palette growth clears has_prev for both existing and new skinned actors.
+		let sk_mesh = render.skinned_mesh_from_gltf_primitive(assets.GltfPrimitive { mesh: assets.gen_cube_mesh() })
+		let sc_skin = render.PbrScene.new()
+		sc_skin.taa = render.TaaConfig { enabled: true, blend_factor: 0.15f32, clamp_gamma: 1.25f32, reset_history: false }
+		let sm0 = sc_skin.register_skinned_mesh(sk_mesh)
+		let p0 = sc_skin.register_skin_palette([spatial.Mat4.identity()], [0u32])
+		sc_skin.add_skinned_draw(render.SkinnedDraw3D { mesh_id: sm0, palette_id: p0, taa_id: 5001u64, model: spatial.Mat4.translation(spatial.Vec3.new(-1.0f32, 0.0f32, 0.0f32)), material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.3f32, 0.2f32) } })
+		render.render_pbr_to_target(mut cache, sc_skin, target.target(), .Rgba8Unorm, 32u32, 32u32)?
+		let cap0 = cache.joint_palette_capacity
+		render.render_pbr_to_target(mut cache, sc_skin, target.target(), .Rgba8Unorm, 32u32, 32u32)?
+		assert(taa_sim_vel_has_prev(gbox, cache, 0u64) == 1.0f32)
+
+		let p1 = sc_skin.register_skin_palette([spatial.Mat4.identity(), spatial.Mat4.identity(), spatial.Mat4.identity()], [0u32, 1u32, 2u32])
+		sc_skin.add_skinned_draw(render.SkinnedDraw3D { mesh_id: sm0, palette_id: p1, taa_id: 5002u64, model: spatial.Mat4.translation(spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)), material: render.PbrMaterial { albedo: render.Color.rgb(0.2f32, 0.7f32, 0.8f32) } })
+		render.render_pbr_to_target(mut cache, sc_skin, target.target(), .Rgba8Unorm, 32u32, 32u32)?
+		assert(cache.joint_palette_capacity > cap0 && taa_sim_vel_has_prev(gbox, cache, 0u64) == 0.0f32 && taa_sim_vel_has_prev(gbox, cache, 1u64) == 0.0f32)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "compute_3d_stats_for_viewport clamps shadow map size and matches owned mesh culling parity" {
+	let rw = render.RenderWorld.new()
+	rw.camera_3d = taa_cam(spatial.WorldPos.new(0.0, 0.0, 0.0), spatial.Vec3.new(0.0f32, 3.0f32, 6.0f32), spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), 0.9f32, 0.1f32, 100.0f32, 0.0f32)
+	rw.cull_frustum = true; rw.shadow_map_size = 1u32
+	rw.shadow_center = spatial.Vec3.new(20.0f32, 0.0f32, 0.0f32); rw.shadow_bounds_radius = 2.0f32
+	rw.csm_config = .Some(render.CsmConfig { cascade_count: 1u32, stabilize_texels: true })
+	let white_mat = render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) }
+	rw.push_pbr_draw(render.PbrMeshDraw { mesh_id: render.MESH_CUBE, model: spatial.Mat4.translation(spatial.Vec3.new(21.5f32, 0.0f32, 0.0f32)), material: white_mat, cast_shadows: true })
+	assert(render.compute_3d_stats_for_viewport(rw, 128u32, 96u32).total_instances == 1u32)
+
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let target = taa_target(128u32, 96u32)?
+		defer gpu_api.Gpu.destroy_texture(move target)
+
+		assert(cache.compute_3d_stats_for_viewport(rw, 128u32, 96u32, 4096u32).total_instances == 1u32)
+		render.render_pbr_to_target(mut cache, rw.to_pbr_scene(), target.target(), .Rgba8Unorm, 128u32, 96u32)?
+		assert(cache.stats().instances_culled == 0u64)
+
+		let quad_h = cache.upload_mesh(assets.gen_quad_mesh())?
+		let rw_own = render.RenderWorld.new()
+		rw_own.camera_3d = rw.camera_3d; rw_own.cull_frustum = true
+		rw_own.push_pbr_draw(render.PbrMeshDraw { mesh_handle: quad_h, model: spatial.Mat4.identity(), material: white_mat, cast_shadows: false })
+		let own_stats = cache.compute_3d_stats_for_viewport(rw_own, 128u32, 96u32, 4096u32)
+		assert(own_stats.draw_batches == 1u32 && own_stats.total_instances == 1u32 && own_stats.total_triangles == 2u64)
+		assert(render.compute_3d_stats_for_viewport(rw_own, 128u32, 96u32).total_triangles == 0u64)
+
+		rw_own.pbr_draws[0].model = spatial.Mat4.translation(spatial.Vec3.new(200.0f32, 0.0f32, 0.0f32))
+		let culled = cache.compute_3d_stats_for_viewport(rw_own, 128u32, 96u32, 4096u32)
+		assert(culled.total_instances == 0u32 && culled.total_triangles == 0u64)
+		render.render_pbr_to_target(mut cache, rw_own.to_pbr_scene(), target.target(), .Rgba8Unorm, 128u32, 96u32)?
+		assert(cache.stats().instances_culled == 1u64 && gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+priv fn taa_scan_wasm_buf_ops(wbox: u64, vb_id: u32, ib_id: u32) -> (bool, bool, bool, u32, u32, u32, u32, u32, u32) {
+	std.hot.with_box<gpu_api.WasmGpuState, (bool, bool, bool, u32, u32, u32, u32, u32, u32)>(wbox) { st =>
+		let bytes = st.cmd_buf.view_of(); let off = 0u64
+		let seen = false; let b_vb = false; let b_ib = false; let w_vb = 0u32; let w_ib = 0u32
+		let d_vb_pre = 0u32; let d_ib_pre = 0u32; let d_vb_post = 0u32; let d_ib_post = 0u32
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off); let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if off + 8u64 + plen > bytes.len() { break }
+			if op == gpu_api.WASM_OP_SUBMIT { seen = true }
+			else if op == gpu_api.WASM_OP_SET_VERTEX_BUFFER && plen >= 8u64 && !seen && std.bytes.load_u32_le(bytes, off + 12u64) == vb_id { b_vb = true }
+			else if op == gpu_api.WASM_OP_SET_INDEX_BUFFER && plen >= 4u64 && !seen && std.bytes.load_u32_le(bytes, off + 8u64) == ib_id { b_ib = true }
+			else if op == gpu_api.WASM_OP_WRITE_BUF && plen >= 4u64 && !seen {
+				let bid = std.bytes.load_u32_le(bytes, off + 8u64)
+				if bid == vb_id { w_vb += 1u32 }; if bid == ib_id { w_ib += 1u32 }
+			} else if op == gpu_api.WASM_OP_DESTROY_BUFFER && plen >= 4u64 {
+				let bid = std.bytes.load_u32_le(bytes, off + 8u64)
+				if seen { if bid == vb_id { d_vb_post += 1u32 }; if bid == ib_id { d_ib_post += 1u32 } }
+				else { if bid == vb_id { d_vb_pre += 1u32 }; if bid == ib_id { d_ib_pre += 1u32 } }
+			}
+			off += 8u64 + plen
+		}
+		(seen, b_vb, b_ib, w_vb, w_ib, d_vb_pre, d_ib_pre, d_vb_post, d_ib_post)
+	}
+}
+
+priv fn taa_scan_wasm_material_destroys(wbox: u64, bg_id: u32, p0: u32, p1: u32, p2: u32, sh_id: u32) -> (bool, u32, u32, u32, u32, u32, u32) {
+	std.hot.with_box<gpu_api.WasmGpuState, (bool, u32, u32, u32, u32, u32, u32)>(wbox) { st =>
+		let bytes = st.cmd_buf.view_of(); let off = 0u64; let seen = false
+		let bg_pre = 0u32; let p_pre = 0u32; let sh_pre = 0u32; let bg_post = 0u32; let p_post = 0u32; let sh_post = 0u32
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off); let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if off + 8u64 + plen > bytes.len() { break }
+			if op == gpu_api.WASM_OP_SUBMIT { seen = true }
+			else if plen >= 4u64 {
+				let id = std.bytes.load_u32_le(bytes, off + 8u64)
+				if op == gpu_api.WASM_OP_DESTROY_BIND_GROUP && id == bg_id { if seen { bg_post += 1u32 } else { bg_pre += 1u32 } }
+				else if op == gpu_api.WASM_OP_DESTROY_RENDER_PIPELINE && (id == p0 || id == p1 || id == p2) { if seen { p_post += 1u32 } else { p_pre += 1u32 } }
+				else if op == gpu_api.WASM_OP_DESTROY_SHADER && id == sh_id { if seen { sh_post += 1u32 } else { sh_pre += 1u32 } }
+			}
+			off += 8u64 + plen
+		}
+		(seen, bg_pre, p_pre, sh_pre, bg_post, p_post, sh_post)
+	}
+}
+
+priv fn taa_owned_mesh_buf_ids(cache: render.GpuCache, handle: render.MeshHandle) -> (u32, u32) {
+	let .Some(slot) = cache.owned_meshes.resolve_slot(handle) else { assert(false); return (0u32, 0u32) }
+	(gpu_api.buffer_parts(cache.owned_meshes.vbufs[slot]).raw.to_u32(), gpu_api.buffer_parts(cache.owned_meshes.ibufs[slot]).raw.to_u32())
+}
+
+priv fn taa_assert_deferred_mesh_bufs(wbox: u64, vb_id: u32, ib_id: u32, check_no_writes: bool) {
+	let (seen, b_vb, b_ib, w_vb, w_ib, d_vb_pre, d_ib_pre, d_vb_post, d_ib_post) = taa_scan_wasm_buf_ops(wbox, vb_id, ib_id)
+	assert(seen && b_vb && b_ib && d_vb_pre == 0u32 && d_ib_pre == 0u32 && d_vb_post == 1u32 && d_ib_post == 1u32)
+	if check_no_writes { assert(w_vb == 0u32 && w_ib == 0u32) }
+}
+
+priv fn taa_run_pending_mesh_update(
+	wbox: u64,
+	mut cache: render.GpuCache,
+	sc: render.PbrScene,
+	target: gpu_api.TargetRef,
+	handle: render.MeshHandle,
+	mesh: assets.MeshData,
+	old_vb: u32,
+	old_ib: u32,
+) -> (u32, u32) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	gpu_api.wasm_state_begin_frame(wbox)
+	let enc = render.encode_pbr_to_target(mut cache, sc, target, .Rgba8Unorm, 16u32, 16u32, gpu_api.Gpu.begin_encoder())?
+	assert(cache.has_pending_frame)
+	let enc_ok = try { assert(cache.update_mesh(handle, mesh)?); move enc }
+		catch { e => { gpu_api.Gpu.discard_encoder(move enc); fail e } }
+	let (new_vb, new_ib) = taa_owned_mesh_buf_ids(cache, handle)
+	assert(new_vb != old_vb && new_ib != old_ib && cache.frame_bufs.len_linear() == 2u64)
+	taa_finish_submit_release(mut cache, move enc_ok)?
+	assert(!cache.has_pending_frame && cache.frame_bufs.len_linear() == 0u64)
+	taa_assert_deferred_mesh_bufs(wbox, old_vb, old_ib, true)
+	(new_vb, new_ib)
+}
+
+test "deferred GPU destruction while frame is pending for evict_mesh, update_mesh, and custom materials" {
+	let custom_wgsl = r#"
+struct CustomTint { color: vec4<f32>, }
+@group(1) @binding(0) var<uniform> u_tint: CustomTint;
+fn material(in: MaterialIn, base: MaterialOut) -> MaterialOut {
+	var out = base; out.albedo = u_tint.color.rgb * base.albedo; return out;
+}
+"#
+	let wbox = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wbox)
+	provide { gpu_api.Gpu.Wasm(wbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let target = taa_target(16u32, 16u32)?
+		defer gpu_api.Gpu.destroy_texture(move target)
+
+		let quad = render.resolve_mesh_by_id([], render.MESH_UNIT_QUAD)
+		let quad_2 = render.resolve_mesh_by_id([], render.MESH_UNIT_QUAD)
+		quad_2.vertices[0].py = quad_2.vertices[0].py + 0.25f32
+		let cube = render.resolve_mesh_by_id([], render.MESH_CUBE)
+		let handle = cache.upload_mesh(quad)?
+		let (vb0, ib0) = taa_owned_mesh_buf_ids(cache, handle)
+
+		let sc = render.PbrScene.new()
+		sc.add_draw(render.PbrMeshDraw { mesh_handle: handle, model: spatial.Mat4.identity(), material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) } })
+
+		// 1-2. Same-size and growing update_mesh while pending avoid in-place writes and defer old VB/IB destruction.
+		let (vb1, ib1) = taa_run_pending_mesh_update(wbox, mut cache, sc, target.target(), handle, quad_2, vb0, ib0)?
+		let (vb2, ib2) = taa_run_pending_mesh_update(wbox, mut cache, sc, target.target(), handle, cube, vb1, ib1)?
+
+		// 3. Idle same-size update_mesh reuses existing VB/IB in place.
+		let reuses_before = cache.stats().buffer_reuses
+		assert(cache.update_mesh(handle, render.resolve_mesh_by_id([], render.MESH_UNIT_QUAD))?)
+		let (vb3, ib3) = taa_owned_mesh_buf_ids(cache, handle)
+		assert(vb3 == vb2 && ib3 == ib2 && cache.stats().buffer_reuses == reuses_before + 2u64 && cache.frame_bufs.len_linear() == 0u64)
+
+		// 4. evict_mesh while pending defers VB/IB destruction until release_frame_resources.
+		gpu_api.wasm_state_begin_frame(wbox)
+		let enc4 = render.encode_pbr_to_target(mut cache, sc, target.target(), .Rgba8Unorm, 16u32, 16u32, gpu_api.Gpu.begin_encoder())?
+		assert(cache.has_pending_frame && cache.frame_bufs.len_linear() == 0u64 && cache.evict_mesh(handle) && cache.frame_bufs.len_linear() == 2u64)
+		taa_finish_submit_release(mut cache, move enc4)?
+		assert(!cache.has_pending_frame && cache.frame_bufs.len_linear() == 0u64)
+		taa_assert_deferred_mesh_bufs(wbox, vb2, ib2, false)
+
+		// 5. destroy_material and destroy_material_shader defer BG, 3 pipelines, and shader destruction until release.
+		let sh = cache.create_material_shader(custom_wgsl, .Opaque)?
+		let u_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 16u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		defer gpu_api.Gpu.destroy_buffer(move u_buf)
+		let bgb = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u_buf, 0u64, 16u64)
+		let bg = gpu_api.Gpu.build_bind_group(move bgb)
+		let bg_id = gpu_api.bind_group_parts(bg).raw.to_u32()
+		let mat = cache.create_material(sh, move bg)?
+		let .Some((s_slot, has_bg, _)) = material_registry_resolve_draw_slots(cache.custom_materials, mat) else { assert(false); return () }
+		assert(has_bg)
+		let p0 = gpu_api.pipeline_parts(cache.custom_materials.pipes_normal[s_slot]).raw.to_u32()
+		let p1 = gpu_api.pipeline_parts(cache.custom_materials.pipes_mirrored[s_slot]).raw.to_u32()
+		let p2 = gpu_api.pipeline_parts(cache.custom_materials.pipes_double_sided[s_slot]).raw.to_u32()
+		let sh_id = gpu_api.shader_parts(cache.custom_materials.shaders[s_slot]).raw.to_u32()
+
+		let sc_mat = render.PbrScene.new()
+		sc_mat.add_draw(render.PbrMeshDraw { mesh_id: render.MESH_CUBE, model: spatial.Mat4.identity(), material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32), custom: mat } })
+		gpu_api.wasm_state_begin_frame(wbox)
+		let enc5 = render.encode_pbr_to_target(mut cache, sc_mat, target.target(), .Rgba8Unorm, 16u32, 16u32, gpu_api.Gpu.begin_encoder())?
+		assert(cache.has_pending_frame && cache.destroy_material(mat) && cache.destroy_material_shader(sh))
+		assert(cache.frame_pipes.len_linear() >= 3u64 && cache.custom_materials.retired_shaders.len_linear() == 1u64)
+		taa_finish_submit_release(mut cache, move enc5)?
+		assert(!cache.has_pending_frame && cache.frame_pipes.len_linear() == 0u64 && cache.custom_materials.retired_shaders.len_linear() == 0u64)
+
+		let (seen, bg_pre, p_pre, sh_pre, bg_post, p_post, sh_post) = taa_scan_wasm_material_destroys(wbox, bg_id, p0, p1, p2, sh_id)
+		assert(seen && bg_pre == 0u32 && p_pre == 0u32 && sh_pre == 0u32 && bg_post == 1u32 && p_post == 3u32 && sh_post == 1u32 && gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+/// Test-only `gpu_api.Gpu` wrapper over `Gpu.Sim` injecting `.Pending` (`mode == 1`) or short
+/// readback byte counts (`mode == 2`) in `poll_readback`.
+priv layer MockTaaReadbackGpu(sim_box: u64, mode_box: u64): gpu_api.Gpu {
+	fn device_gen() -> u64 { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.device_gen() } }
+	fn capabilities() -> gpu_api.Capabilities { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.capabilities() } }
+	fn poll_error() -> Option<gpu_api.Error> { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.poll_error() } }
+	fn configure_swapchain(desc: gpu_api.SwapchainDesc) fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.configure_swapchain(desc)? } }
+	fn acquire_swapchain_texture() -> gpu_api.SwapchainTexture fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.acquire_swapchain_texture()? } }
+	fn present_swapchain_texture(move tex: gpu_api.SwapchainTexture) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.present_swapchain_texture(move tex) } }
+	fn create_buffer(desc: gpu_api.BufferDesc) -> gpu_api.Buffer fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_buffer(desc)? } }
+	fn destroy_buffer(move b: gpu_api.Buffer) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_buffer(move b) } }
+	fn write_buffer(mut b: gpu_api.Buffer, offset: u64, bytes: [u8]) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.write_buffer(mut b, offset, bytes) } }
+	fn create_texture(desc: gpu_api.TextureDesc) -> gpu_api.Texture fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_texture(desc)? } }
+	fn create_texture_array(desc: gpu_api.TextureArrayDesc) -> gpu_api.Texture fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_texture_array(desc)? } }
+	fn destroy_texture(move t: gpu_api.Texture) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_texture(move t) } }
+	fn write_texture_rgba8(mut t: gpu_api.Texture, width: u32, height: u32, rgba: [u8]) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.write_texture_rgba8(mut t, width, height, rgba) } }
+	fn write_texture_mip(mut t: gpu_api.Texture, mip_level: u32, array_layer: u32, width: u32, height: u32, bytes_per_row: u32, data: [u8]) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.write_texture_mip(mut t, mip_level, array_layer, width, height, bytes_per_row, data) } }
+	fn compile_shader(format: gpu_api.ShaderFormat, bytes: [u8]) -> gpu_api.Shader fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.compile_shader(format, bytes)? } }
+	fn destroy_shader(move s: gpu_api.Shader) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_shader(move s) } }
+	fn create_render_pipeline(shader: gpu_api.Shader, vs_entry: str, fs_entry: str, desc: gpu_api.RenderPipelineDesc) -> gpu_api.Pipeline fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_render_pipeline(shader, vs_entry, fs_entry, desc)? } }
+	fn destroy_render_pipeline(move p: gpu_api.Pipeline) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_render_pipeline(move p) } }
+	fn create_compute_pipeline(shader: gpu_api.Shader, entry: str) -> gpu_api.ComputePipeline fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_compute_pipeline(shader, entry)? } }
+	fn destroy_compute_pipeline(move p: gpu_api.ComputePipeline) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_compute_pipeline(move p) } }
+	fn begin_bind_group() -> gpu_api.BindGroupBuilder { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.begin_bind_group() } }
+	fn bind_buffer(mut bg: gpu_api.BindGroupBuilder, binding: u32, b: gpu_api.Buffer, offset: u64, size: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.bind_buffer(mut bg, binding, b, offset, size) } }
+	fn bind_texture(mut bg: gpu_api.BindGroupBuilder, binding: u32, t: gpu_api.Texture) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.bind_texture(mut bg, binding, t) } }
+	fn bind_sampler(mut bg: gpu_api.BindGroupBuilder, binding: u32, linear_filter: bool) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.bind_sampler(mut bg, binding, linear_filter) } }
+	fn bind_sampler_mode(mut bg: gpu_api.BindGroupBuilder, binding: u32, mode: gpu_api.SamplerMode) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.bind_sampler_mode(mut bg, binding, mode) } }
+	fn build_bind_group(move bg: gpu_api.BindGroupBuilder) -> gpu_api.BindGroup { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.build_bind_group(move bg) } }
+	fn discard_bind_group(move bg: gpu_api.BindGroupBuilder) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_bind_group(move bg) } }
+	fn destroy_bind_group(move g: gpu_api.BindGroup) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_bind_group(move g) } }
+	fn begin_encoder() -> gpu_api.Encoder { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.begin_encoder() } }
+	fn copy_buffer(mut e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, dst: gpu_api.Buffer, dst_off: u64, len: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.copy_buffer(mut e, src, src_off, dst, dst_off, len) } }
+	fn copy_buf_to_tex(mut e: gpu_api.Encoder, src: gpu_api.Buffer, src_off: u64, layout: gpu_api.RowLayout, dst: gpu_api.Texture) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.copy_buf_to_tex(mut e, src, src_off, layout, dst) } }
+	fn copy_tex_to_buf(mut e: gpu_api.Encoder, src: gpu_api.Texture, dst: gpu_api.Buffer, layout: gpu_api.RowLayout) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.copy_tex_to_buf(mut e, src, dst, layout) } }
+	fn begin_render(move e: gpu_api.Encoder, desc: gpu_api.RenderPassDesc) -> gpu_api.RenderPass { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.begin_render(move e, desc) } }
+	fn set_render_pipeline(mut p: gpu_api.RenderPass, pipe: gpu_api.Pipeline) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_render_pipeline(mut p, pipe) } }
+	fn set_render_bind_group(mut p: gpu_api.RenderPass, index: u32, group: gpu_api.BindGroup) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_render_bind_group(mut p, index, group) } }
+	fn set_vertex_buffer(mut p: gpu_api.RenderPass, slot: u32, b: gpu_api.Buffer, offset: u64, size: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_vertex_buffer(mut p, slot, b, offset, size) } }
+	fn set_index_buffer(mut p: gpu_api.RenderPass, b: gpu_api.Buffer, format: gpu_api.IndexFormat, offset: u64, size: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_index_buffer(mut p, b, format, offset, size) } }
+	fn set_viewport(mut p: gpu_api.RenderPass, x: f32, y: f32, w: f32, h: f32, min_depth: f32, max_depth: f32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_viewport(mut p, x, y, w, h, min_depth, max_depth) } }
+	fn set_scissor(mut p: gpu_api.RenderPass, rect: gpu_api.DeviceBox) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_scissor(mut p, rect) } }
+	fn draw(mut p: gpu_api.RenderPass, vertices: u32, instances: u32, first_vertex: u32, first_instance: u32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.draw(mut p, vertices, instances, first_vertex, first_instance) } }
+	fn draw_indexed(mut p: gpu_api.RenderPass, indices: u32, instances: u32, first_index: u32, base_vertex: i32, first_instance: u32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.draw_indexed(mut p, indices, instances, first_index, base_vertex, first_instance) } }
+	fn draw_indirect(mut p: gpu_api.RenderPass, indirect_buf: gpu_api.Buffer, indirect_offset: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.draw_indirect(mut p, indirect_buf, indirect_offset) } }
+	fn draw_indexed_indirect(mut p: gpu_api.RenderPass, indirect_buf: gpu_api.Buffer, indirect_offset: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.draw_indexed_indirect(mut p, indirect_buf, indirect_offset) } }
+	fn end_render(move p: gpu_api.RenderPass) -> gpu_api.Encoder { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.end_render(move p) } }
+	fn begin_compute(move e: gpu_api.Encoder) -> gpu_api.ComputePass { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.begin_compute(move e) } }
+	fn set_compute_pipeline(mut p: gpu_api.ComputePass, pipe: gpu_api.ComputePipeline) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_compute_pipeline(mut p, pipe) } }
+	fn set_compute_bind_group(mut p: gpu_api.ComputePass, index: u32, group: gpu_api.BindGroup) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.set_compute_bind_group(mut p, index, group) } }
+	fn dispatch(mut p: gpu_api.ComputePass, x: u32, y: u32, z: u32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.dispatch(mut p, x, y, z) } }
+	fn end_compute(move p: gpu_api.ComputePass) -> gpu_api.Encoder { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.end_compute(move p) } }
+	fn finish(move e: gpu_api.Encoder) -> gpu_api.CommandBuffer { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.finish(move e) } }
+	fn discard_encoder(move e: gpu_api.Encoder) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_encoder(move e) } }
+	fn discard_commands(move cmd: gpu_api.CommandBuffer) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_commands(move cmd) } }
+	fn submit(move cmd: gpu_api.CommandBuffer) -> gpu_api.Fence fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.submit(move cmd)? } }
+	fn poll_fence(fence: gpu_api.Fence) -> gpu_api.FenceState { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.poll_fence(fence) } }
+	fn release_fence(move fence: gpu_api.Fence) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.release_fence(move fence) } }
+	fn request_readback(b: gpu_api.Buffer, offset: u64, len: u64) -> gpu_api.ReadbackTicket fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.request_readback(b, offset, len)? } }
+	fn poll_readback(move ticket: gpu_api.ReadbackTicket, mut dst: [u8]) -> gpu_api.ReadbackPoll {
+		let mode = std.hot.with_box<u32, u32>(mode_box) { m => m }
+		if mode == 1u32 { return gpu_api.readback_pending(move ticket) }
+		if mode == 2u32 {
+			provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_readback(move ticket) }
+			return gpu_api.readback_ready(if dst.len() > 0u64 { dst.len() - 1u64 } else { 0u64 })
+		}
+		provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.poll_readback(move ticket, mut dst) }
+	}
+	fn discard_readback(move ticket: gpu_api.ReadbackTicket) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.discard_readback(move ticket) } }
+	fn create_timestamp_query_set(count: u32) -> gpu_api.TimestampQuerySet fails { gpu_api.Error } { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.create_timestamp_query_set(count)? } }
+	fn destroy_timestamp_query_set(move q: gpu_api.TimestampQuerySet) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.destroy_timestamp_query_set(move q) } }
+	fn write_timestamp(mut e: gpu_api.Encoder, q: gpu_api.TimestampQuerySet, query_index: u32) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.write_timestamp(mut e, q, query_index) } }
+	fn resolve_timestamps(mut e: gpu_api.Encoder, q: gpu_api.TimestampQuerySet, first_query: u32, query_count: u32, dst: gpu_api.Buffer, dst_offset: u64) { provide { gpu_api.Gpu.Sim(sim_box) } { gpu_api.Gpu.resolve_timestamps(mut e, q, first_query, query_count, dst, dst_offset) } }
+}
+
+test "taa readback state guards (uninit, pending, uncommitted) and Pending/short DeviceError handling" {
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	let mode_box = std.hot.box_new<u32>(0u32)
+	defer std.hot.box_drop<u32>(mode_box)
+
+	provide { MockTaaReadbackGpu(sim_box, mode_box) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let target = taa_target(16u32, 12u32)?
+		defer gpu_api.Gpu.destroy_texture(move target)
+
+		let sc = render.PbrScene.new()
+		sc.taa = render.TaaConfig { enabled: true }
+		sc.add_draw(render.PbrMeshDraw { mesh_id: render.MESH_CUBE, model: spatial.Mat4.identity(), material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) } })
+
+		// 1. Before TAA init: readback_taa_velocity_rgba16f fails with BadState.
+		assert(cache.taa_cache.vel_shaders.is_empty_linear())
+		assert(try { let _ = cache.readback_taa_velocity_rgba16f()?; false } catch { gpu_api.Error.BadState => true, e => fail e })
+
+		// 2. While frame is pending: velocity, AO, and offscreen PBR readbacks all fail with BadState.
+		{
+			let enc_done = render.encode_pbr_to_target(mut cache, sc, target.target(), .Rgba8Unorm, 16u32, 12u32, gpu_api.Gpu.begin_encoder())?
+			defer gpu_api.Gpu.discard_encoder(move enc_done)
+			assert(cache.has_pending_frame && !cache.taa_cache.vel_shaders.is_empty_linear())
+			assert(try { let _ = cache.readback_taa_velocity_rgba16f()?; false } catch { gpu_api.Error.BadState => true, e => fail e })
+			assert(try { let _ = render.readback_pbr_ao_cached(cache)?; false } catch { gpu_api.Error.BadState => true, e => fail e })
+			assert(try { let _ = render.render_pbr_offscreen_cached(mut cache, sc, 16u32, 12u32)?; false } catch { gpu_api.Error.BadState => true, e => fail e })
+		}
+		// 3. Discarded uncommitted first TAA frame still fails with BadState.
+		cache.discard_pending_taa(); cache.release_frame_resources()
+		assert(!cache.has_pending_frame && !cache.taa_cache.vel_shaders.is_empty_linear() && !cache.taa_cache.history.has_prev)
+		assert(try { let _ = cache.readback_taa_velocity_rgba16f()?; false } catch { gpu_api.Error.BadState => true, e => fail e })
+
+		// 4. Commit a real frame, then verify .Pending and short readbacks fail with DeviceError without leaks.
+		render.render_pbr_to_target(mut cache, sc, target.target(), .Rgba8Unorm, 16u32, 12u32)?
+		assert(!cache.has_pending_frame && cache.taa_cache.history.has_prev)
+		let bufs_before = std.hot.with_box<gpu_api.GpuSimState, u64>(sim_box) { st => st.buffers.len() }
+
+		let modes: [u32; 2] = [1u32, 2u32]
+		for mi in 0u64..2u64 {
+			let m_val = modes[mi]
+			let _ = std.hot.with_box_mut<u32, u32>(mode_box) { mut m => m = m_val; m }
+			assert(try { let _ = cache.readback_taa_velocity_rgba16f()?; false } catch { gpu_api.Error.DeviceError(_) => true, e => fail e })
+			let (bufs_now, rbs_now) = std.hot.with_box<gpu_api.GpuSimState, (u64, u64)>(sim_box) { st => (st.buffers.len(), st.readbacks.len()) }
+			assert(bufs_now == bufs_before && rbs_now == 0u64)
+		}
+
+		// 5. Full readback succeeds with exact w * h * 8 bytes; shared check also guards AO (.Pending) and offscreen (short).
+		let _ = std.hot.with_box_mut<u32, u32>(mode_box) { mut m => m = 0u32; m }
+		assert(cache.readback_taa_velocity_rgba16f()?.len() == 16u64 * 12u64 * 8u64)
+
+		let _ = std.hot.with_box_mut<u32, u32>(mode_box) { mut m => m = 1u32; m }
+		assert(try { let _ = render.readback_pbr_ao_cached(cache)?; false } catch { gpu_api.Error.DeviceError(_) => true, e => fail e })
+		let _ = std.hot.with_box_mut<u32, u32>(mode_box) { mut m => m = 2u32; m }
+		assert(try { let _ = render.render_pbr_offscreen_cached(mut cache, sc, 16u32, 12u32)?; false } catch { gpu_api.Error.DeviceError(_) => true, e => fail e })
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}

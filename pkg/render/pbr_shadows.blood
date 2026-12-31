@@ -1,0 +1,1280 @@
+namespace render
+
+/// Maximum number of directional Cascaded Shadow Map (CSM) cascades.
+pub const render.MAX_CSM_CASCADES: u32 = 4u32
+
+/// Maximum number of local shadow atlas tiles (4x4 grid of 0.25x0.25 UV tiles).
+pub const render.MAX_LOCAL_SHADOW_CASTERS: u64 = 16u64
+
+/// Byte stride of one packed `LocalShadowEntry` in the GPU storage buffer
+/// (`mat4x4<f32>` 64 bytes + 4 `vec4<f32>` 64 bytes = 128 bytes).
+pub const render.GPU_LOCAL_SHADOW_STRIDE: u64 = 128u64
+
+/// Configuration for 1-to-4 cascade directional Cascaded Shadow Maps.
+@derive(Copy, bloody_core.CanonicalEq, std.Show)
+pub struct render.CsmConfig {
+	pub cascade_count: u32 = 4u32
+	pub max_distance: f32 = 120.0f32
+	pub split_lambda: f32 = 0.75f32
+	pub stabilize_texels: bool = true
+}
+
+/// Projection and depth metadata for a single CSM cascade slice.
+@derive(Copy, bloody_core.CanonicalEq, std.Show)
+pub struct render.CsmCascadeSlice {
+	pub light_vp: spatial.Mat4
+	pub split_far: f32
+	pub width: f32
+	pub depth_range: f32
+	pub normal_bias: f32
+}
+
+/// Stabilized 1-to-4 cascade directional shadow map setup.
+@derive(Copy, bloody_core.CanonicalEq, std.Show)
+pub struct render.CsmCascades4 {
+	pub count: u32
+	pub cascades: [render.CsmCascadeSlice; 4]
+	pub fitted_radius: f32 = 0.0f32
+	pub max_distance: f32 = 120.0f32
+	pub local_shadow_count: u32 = 0u32
+}
+
+/// Per-light shadow atlas descriptor consumed by `fs_pbr` for spot and omni point shadows.
+@derive(Copy, bloody_core.CanonicalEq, std.Show)
+pub struct render.LocalShadowEntry {
+	pub light_vp: spatial.Mat4
+	pub atlas_rect: spatial.Vec4
+	pub back_atlas_rect: spatial.Vec4
+	pub pos_range: spatial.Vec4
+	pub meta: spatial.Vec4
+}
+
+priv fn csm4_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn csm4_push_vec4_le(mut out: std.bytes.Bytes, v: spatial.Vec4) {
+	csm4_push_f32_le(mut out, v.x)
+	csm4_push_f32_le(mut out, v.y)
+	csm4_push_f32_le(mut out, v.z)
+	csm4_push_f32_le(mut out, v.w)
+}
+
+priv fn csm4_clamp_count(count: u32) -> u32 {
+	if count < 1u32 {
+		1u32
+	} else if count > render.MAX_CSM_CASCADES {
+		render.MAX_CSM_CASCADES
+	} else {
+		count
+	}
+}
+
+priv fn csm4_vec3_is_finite(v: spatial.Vec3) -> bool {
+	std.f32.is_finite(v.x) && std.f32.is_finite(v.y) && std.f32.is_finite(v.z)
+}
+
+priv fn csm4_sanitize_vec3(v: spatial.Vec3, fallback: spatial.Vec3) -> spatial.Vec3 {
+	if csm4_vec3_is_finite(v) { v } else { fallback }
+}
+
+priv fn csm4_default_slice() -> render.CsmCascadeSlice {
+	render.CsmCascadeSlice {
+		light_vp: spatial.Mat4.identity(),
+		split_far: 1.0f32,
+		width: 2.0f32,
+		depth_range: 2.0f32,
+		normal_bias: 0.01f32,
+	}
+}
+
+priv fn csm4_snap_center_to_texels(
+	center: spatial.Vec3,
+	origin: spatial.WorldPos,
+	radius: f32,
+	shadow_dim: u32,
+	stabilize_texels: bool,
+	l_right: spatial.Vec3,
+	l_up: spatial.Vec3,
+) -> spatial.Vec3 {
+	if !stabilize_texels || shadow_dim == 0u32 {
+		return center
+	}
+	let texel_world = (2.0 * radius.to_f64()) / shadow_dim.to_f64()
+	if !std.f64.is_finite(texel_world) || texel_world <= 0.0 {
+		return center
+	}
+	let ox = if std.f64.is_finite(origin.x) { origin.x } else { 0.0 }
+	let oy = if std.f64.is_finite(origin.y) { origin.y } else { 0.0 }
+	let oz = if std.f64.is_finite(origin.z) { origin.z } else { 0.0 }
+	let wx = ox + center.x.to_f64()
+	let wy = oy + center.y.to_f64()
+	let wz = oz + center.z.to_f64()
+
+	let rx = l_right.x.to_f64()
+	let ry = l_right.y.to_f64()
+	let rz = l_right.z.to_f64()
+	let ux = l_up.x.to_f64()
+	let uy = l_up.y.to_f64()
+	let uz = l_up.z.to_f64()
+
+	let world_proj_x = wx * rx + wy * ry + wz * rz
+	let world_proj_y = wx * ux + wy * uy + wz * uz
+	if !std.f64.is_finite(world_proj_x) || !std.f64.is_finite(world_proj_y) {
+		return center
+	}
+	let rem_x = world_proj_x - std.f64.floor(world_proj_x / texel_world) * texel_world
+	let rem_y = world_proj_y - std.f64.floor(world_proj_y / texel_world) * texel_world
+
+	spatial.Vec3.new(
+		(center.x.to_f64() - rx * rem_x - ux * rem_y).to_f32(),
+		(center.y.to_f64() - ry * rem_x - uy * rem_y).to_f32(),
+		(center.z.to_f64() - rz * rem_x - uz * rem_y).to_f32(),
+	)
+}
+
+priv fn csm4_build_slice(
+	center: spatial.Vec3,
+	origin: spatial.WorldPos,
+	radius: f32,
+	split_far: f32,
+	sun: spatial.Vec3,
+	light_up: spatial.Vec3,
+	l_right: spatial.Vec3,
+	l_up: spatial.Vec3,
+	stabilize_texels: bool,
+	shadow_dim: u32,
+	caster_spheres: [(spatial.Vec3, f32)],
+) -> render.CsmCascadeSlice {
+	let safe_r = if std.f32.is_finite(radius) && radius > 0.0625f32 { radius } else { 0.0625f32 }
+	let snapped_center = csm4_snap_center_to_texels(
+		center,
+		origin,
+		safe_r,
+		shadow_dim,
+		stabilize_texels,
+		l_right,
+		l_up,
+	)
+
+	let z_near = 0.1f32
+	let half_depth = std.f32.max(safe_r * 3.0f32, safe_r + 1.0f32)
+	let front = half_depth
+	let back = half_depth
+
+	for i in 0..caster_spheres.len() {
+		let (sc, sr) = caster_spheres[i]
+		if !csm4_vec3_is_finite(sc) || !std.f32.is_finite(sr) || sr < 0.0f32 {
+			continue
+		}
+		let rel = sc.sub(snapped_center)
+		let rx = std.f32.abs(rel.dot(l_right))
+		let ry = std.f32.abs(rel.dot(l_up))
+		if rx <= safe_r + sr && ry <= safe_r + sr {
+			let s_proj = rel.dot(sun)
+			if std.f32.is_finite(s_proj) {
+				front = std.f32.max(front, s_proj + sr + 1.0f32)
+				back = std.f32.max(back, -s_proj + sr + 1.0f32)
+			}
+		}
+	}
+
+	let dist = front + z_near
+	let z_far = dist + back
+	let light_eye = snapped_center.add(sun.scale(dist))
+	let light_view = spatial.Mat4.look_at_rh(light_eye, snapped_center, light_up)
+	let light_proj = spatial.Mat4.ortho_rh_forward_zo(-safe_r, safe_r, -safe_r, safe_r, z_near, z_far)
+
+	render.CsmCascadeSlice {
+		light_vp: light_proj.mul(light_view),
+		split_far: split_far,
+		width: 2.0f32 * safe_r,
+		depth_range: z_far - z_near,
+		normal_bias: 0.0f32,
+	}
+}
+
+/// Computes Practical Split Scheme (GPU Gems 3) cascade far distances in view space.
+/// Blends uniform and logarithmic splits using `lambda` in `[0, 1]` and clamps `count` to `1..=4`.
+pub fn render.compute_practical_csm_splits(z_near: f32, max_dist: f32, count: u32, lambda: f32) -> [f32; 4] {
+	let n = csm4_clamp_count(count)
+	let zn = if std.f32.is_finite(z_near) && z_near > 0.0f32 { z_near } else { 0.1f32 }
+	let zf = if std.f32.is_finite(max_dist) && max_dist > zn {
+		max_dist
+	} else {
+		std.f32.max(zn + 10.0f32, zn * 2.0f32)
+	}
+	let lam = if std.f32.is_finite(lambda) { std.f32.clamp(lambda, 0.0f32, 1.0f32) } else { 0.75f32 }
+
+	let splits: [f32; 4] = [zf, zf, zf, zf]
+	let zn64 = zn.to_f64()
+	let zf64 = zf.to_f64()
+	let lam64 = lam.to_f64()
+	let ratio64 = zf64 / zn64
+	let ratio_finite = std.f64.is_finite(ratio64) && ratio64 > 1.0
+	for i in 0..n {
+		let idx = i.to_u64()
+		if i + 1u32 == n {
+			splits[idx] = zf
+		} else {
+			let p = (i + 1u32).to_f64() / n.to_f64()
+			let c_uni = zn64 + (zf64 - zn64) * p
+			let c_log = if ratio_finite { zn64 * std.f64.pow(ratio64, p) } else { c_uni }
+			let blended = (c_uni * (1.0 - lam64) + c_log * lam64).to_f32()
+			splits[idx] = if std.f32.is_finite(blended) && blended > zn { blended } else { c_uni.to_f32() }
+		}
+	}
+	splits
+}
+
+priv fn csm4_resolve_light_frame(sun_dir: spatial.Vec3) -> (spatial.Vec3, spatial.Vec3, spatial.Vec3, spatial.Vec3) {
+	let sun_n = sun_dir.normalize()
+	let sun = if sun_n.len_sq() > 1.0e-6f32 {
+		sun_n
+	} else {
+		spatial.Vec3.new(-0.55f32, 0.78f32, 0.42f32).normalize()
+	}
+	let light_up = if std.f32.abs(sun.y) > 0.95f32 {
+		spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)
+	} else {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	}
+	let zero_v = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	let (l_right, l_up, _) = spatial.camera_basis_rh(sun, zero_v, light_up)
+	(sun, light_up, l_right, l_up)
+}
+
+priv fn csm4_finalize_slices(
+	mut slices: [render.CsmCascadeSlice; 4],
+	count: u32,
+	shadow_dim: u32,
+	shadow_normal_bias: f32,
+	default_bias_scale: f32,
+) {
+	let has_custom_bias = std.f32.is_finite(shadow_normal_bias) && shadow_normal_bias > 0.0f32
+	let sdim_f = (if shadow_dim > 0u32 { shadow_dim } else { 64u32 }).to_f32()
+	let c0_width = std.f32.max(slices[0].width, 0.01f32)
+	for i in 0..count {
+		let idx = i.to_u64()
+		let w = slices[idx].width
+		slices[idx].normal_bias = if has_custom_bias {
+			shadow_normal_bias * (w / c0_width)
+		} else {
+			(w / sdim_f) * default_bias_scale
+		}
+	}
+	let last_slice = slices[(count - 1u32).to_u64()]
+	for i in count..render.MAX_CSM_CASCADES {
+		slices[i.to_u64()] = last_slice
+	}
+}
+
+@derive(Copy)
+priv struct Csm4Mode {
+	pub use_target_bounds: bool = false
+	pub fallback_near_r: f32 = 10.0f32
+	pub far_mult: f32 = 2.2f32
+	pub min_far_r: f32 = 0.0f32
+	pub split_override: f32 = 0.0f32
+	pub default_bias_scale: f32 = 1.75f32
+	pub default_shadow_dim: u32 = 64u32
+}
+
+priv fn csm4_compute_core(
+	cam: render.Camera3D,
+	aspect: f32,
+	sun_dir: spatial.Vec3,
+	config: render.CsmConfig,
+	shadow_dim: u32,
+	shadow_bounds_radius: f32,
+	shadow_center: spatial.Vec3,
+	shadow_normal_bias: f32,
+	caster_spheres: [(spatial.Vec3, f32)],
+	mode: Csm4Mode,
+) -> render.CsmCascades4 {
+	let count = csm4_clamp_count(config.cascade_count)
+	let (sun, light_up, l_right, l_up) = csm4_resolve_light_frame(sun_dir)
+	let zero_v = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+
+	let safe_eye = csm4_sanitize_vec3(cam.eye, zero_v)
+	let safe_target = csm4_sanitize_vec3(cam.target, zero_v)
+	let has_bounds_r = std.f32.is_finite(shadow_bounds_radius) && shadow_bounds_radius > 0.0f32
+	let is_ortho = cam.is_orthographic()
+
+	let slices: [render.CsmCascadeSlice; 4] = [
+		csm4_default_slice(),
+		csm4_default_slice(),
+		csm4_default_slice(),
+		csm4_default_slice(),
+	]
+	let fitted_radius = 0.0f32
+	let resolved_max_dist = if std.f32.is_finite(config.max_distance) && config.max_distance > 0.0f32 {
+		config.max_distance
+	} else {
+		0.0f32
+	}
+
+	if has_bounds_r || mode.use_target_bounds {
+		let base_radius = if has_bounds_r {
+			shadow_bounds_radius
+		} else {
+			0.0f32
+		}
+		fitted_radius = base_radius
+		let center = csm4_sanitize_vec3(shadow_center, safe_target)
+		let cur_r = if has_bounds_r {
+			base_radius * 1.35f32
+		} else {
+			mode.fallback_near_r
+		}
+		for i in 0..count {
+			let r = if i == 0u32 {
+				cur_r
+			} else {
+				std.f32.max(cur_r * mode.far_mult, mode.min_far_r)
+			}
+			cur_r = r
+			let split_far = if mode.split_override > 0.0f32 {
+				if i == 0u32 { mode.split_override } else { 1.0e9f32 }
+			} else {
+				r
+			}
+			slices[i.to_u64()] = csm4_build_slice(
+				center,
+				cam.origin,
+				r,
+				split_far,
+				sun,
+				light_up,
+				l_right,
+				l_up,
+				config.stabilize_texels,
+				shadow_dim,
+				caster_spheres,
+			)
+		}
+	} else {
+		let (cam_zn, cam_zf) = if is_ortho {
+			spatial.sanitize_ortho_depth(cam.z_near, cam.z_far)
+		} else {
+			spatial.sanitize_persp_depth(cam.z_near, cam.z_far)
+		}
+		let req_max = if std.f32.is_finite(config.max_distance) && config.max_distance > 0.0f32 && config.max_distance > cam_zn {
+			config.max_distance
+		} else {
+			cam_zf
+		}
+		let max_dist = std.f32.min(req_max, cam_zf)
+		resolved_max_dist = max_dist
+		let splits: [f32; 4] = if is_ortho {
+			let s: [f32; 4] = [max_dist, max_dist, max_dist, max_dist]
+			let span = max_dist - cam_zn
+			for i in 0..count {
+				s[i.to_u64()] = if i + 1u32 == count {
+					max_dist
+				} else {
+					cam_zn + span * ((i + 1u32).to_f32() / count.to_f32())
+				}
+			}
+			s
+		} else {
+			render.compute_practical_csm_splits(cam_zn, max_dist, count, config.split_lambda)
+		}
+		let (fwd, right, cam_up) = cam.basis()
+		let (focal_y, safe_aspect) = if is_ortho {
+			let a = if std.f32.is_finite(aspect) && aspect > 0.0f32 { aspect } else { 1.0f32 }
+			(1.0f32, a)
+		} else {
+			spatial.sanitize_persp_focal_aspect(cam.fov_y_rad, aspect)
+		}
+		let tan_half_fov = 1.0f32 / focal_y
+
+		for i in 0..count {
+			let slice_near = if i == 0u32 { cam_zn } else { splits[(i - 1u32).to_u64()] }
+			let slice_far = splits[i.to_u64()]
+			let slice_span = slice_far - slice_near
+			// Overlap adjacent cascade frustums across split boundaries for smooth transition blending.
+			let fit_near = if i > 0u32 {
+				if is_ortho {
+					std.f32.max(cam_zn, slice_near - slice_span * 0.08f32)
+				} else {
+					std.f32.max(cam_zn, slice_near * 0.85f32)
+				}
+			} else {
+				slice_near
+			}
+			let fit_far = if i + 1u32 < count {
+				std.f32.min(slice_far + slice_span * 0.08f32, max_dist)
+			} else {
+				slice_far
+			}
+			let (nh, nw, fh, fw) = if is_ortho {
+				let half_h = cam.ortho_height * 0.5f32
+				let half_w = half_h * safe_aspect
+				(half_h, half_w, half_h, half_w)
+			} else {
+				let n_h = fit_near * tan_half_fov
+				let n_w = n_h * safe_aspect
+				let f_h = fit_far * tan_half_fov
+				let f_w = f_h * safe_aspect
+				(n_h, n_w, f_h, f_w)
+			}
+
+			let near_c = safe_eye.add(fwd.scale(fit_near))
+			let far_c = safe_eye.add(fwd.scale(fit_far))
+			let corners: [spatial.Vec3; 8] = [
+				near_c.add(right.scale(-nw)).add(cam_up.scale(-nh)),
+				near_c.add(right.scale(nw)).add(cam_up.scale(-nh)),
+				near_c.add(right.scale(-nw)).add(cam_up.scale(nh)),
+				near_c.add(right.scale(nw)).add(cam_up.scale(nh)),
+				far_c.add(right.scale(-fw)).add(cam_up.scale(-fh)),
+				far_c.add(right.scale(fw)).add(cam_up.scale(-fh)),
+				far_c.add(right.scale(-fw)).add(cam_up.scale(fh)),
+				far_c.add(right.scale(fw)).add(cam_up.scale(fh)),
+			]
+
+			let sx: f64 = 0.0
+			let sy: f64 = 0.0
+			let sz: f64 = 0.0
+			for ci in 0..8u64 {
+				sx = sx + corners[ci].x.to_f64()
+				sy = sy + corners[ci].y.to_f64()
+				sz = sz + corners[ci].z.to_f64()
+			}
+			let center = spatial.Vec3.new(
+				(sx * 0.125).to_f32(),
+				(sy * 0.125).to_f32(),
+				(sz * 0.125).to_f32(),
+			)
+
+			// Analytic distance from centroid to the far corners equals max_corner |corner - center|
+			// for any orthonormal camera basis without rotation-dependent rounding jumps at 1/16 steps.
+			let half_d = (fit_far.to_f64() - fit_near.to_f64()) * 0.5
+			let raw_r = std.f64.sqrt(half_d * half_d + fw.to_f64() * fw.to_f64() + fh.to_f64() * fh.to_f64()).to_f32()
+			let radius = std.f32.max(std.f32.ceil(raw_r * 16.0f32) / 16.0f32, 0.0625f32)
+
+			slices[i.to_u64()] = csm4_build_slice(
+				center,
+				cam.origin,
+				radius,
+				slice_far,
+				sun,
+				light_up,
+				l_right,
+				l_up,
+				config.stabilize_texels,
+				shadow_dim,
+				caster_spheres,
+			)
+		}
+	}
+
+	let resolved_dim = if shadow_dim > 0u32 { shadow_dim } else { mode.default_shadow_dim }
+	csm4_finalize_slices(mut slices, count, resolved_dim, shadow_normal_bias, mode.default_bias_scale)
+
+	render.CsmCascades4 {
+		count: count,
+		cascades: slices,
+		fitted_radius: fitted_radius,
+		max_distance: resolved_max_dist,
+	}
+}
+
+/// Computes 1-to-4 stabilized directional shadow map cascades.
+/// Uses rotation-invariant frustum bounding spheres with optional texel-grid snapping for both
+/// perspective and automatic orthographic cameras, or falls back to tight fitted bounds when
+/// `shadow_bounds_radius > 0`.
+pub fn render.compute_csm_cascades_4(
+	cam: render.Camera3D,
+	aspect: f32,
+	sun_dir: spatial.Vec3,
+	config: render.CsmConfig,
+	shadow_dim: u32,
+	shadow_bounds_radius: f32,
+	shadow_center: spatial.Vec3,
+	shadow_normal_bias: f32,
+	caster_spheres: [(spatial.Vec3, f32)],
+) -> render.CsmCascades4 {
+	csm4_compute_core(
+		cam, aspect, sun_dir, config, shadow_dim, shadow_bounds_radius,
+		shadow_center, shadow_normal_bias, caster_spheres, Csm4Mode {},
+	)
+}
+
+/// Packs `CsmCascades4` into a 336-byte WGSL-aligned `GpuCsm4` uniform block:
+/// 4 `mat4x4<f32>` (256 B) + 5 `vec4<f32>` (80 B) = 336 bytes.
+pub fn render.pack_csm4_uniform_bytes(csm: render.CsmCascades4) -> Vec<u8> {
+	let c0 = csm.cascades[0]
+	let c1 = csm.cascades[1]
+	let c2 = csm.cascades[2]
+	let c3 = csm.cascades[3]
+	let out = std.bytes.Bytes.with_capacity(336u64)
+	c0.light_vp.push_bytes_le(mut out)
+	c1.light_vp.push_bytes_le(mut out)
+	c2.light_vp.push_bytes_le(mut out)
+	c3.light_vp.push_bytes_le(mut out)
+	csm4_push_f32_le(mut out, c0.split_far)
+	csm4_push_f32_le(mut out, c1.split_far)
+	csm4_push_f32_le(mut out, c2.split_far)
+	csm4_push_f32_le(mut out, c3.split_far)
+	csm4_push_f32_le(mut out, c0.width)
+	csm4_push_f32_le(mut out, c1.width)
+	csm4_push_f32_le(mut out, c2.width)
+	csm4_push_f32_le(mut out, c3.width)
+	csm4_push_f32_le(mut out, c0.depth_range)
+	csm4_push_f32_le(mut out, c1.depth_range)
+	csm4_push_f32_le(mut out, c2.depth_range)
+	csm4_push_f32_le(mut out, c3.depth_range)
+	csm4_push_f32_le(mut out, c0.normal_bias)
+	csm4_push_f32_le(mut out, c1.normal_bias)
+	csm4_push_f32_le(mut out, c2.normal_bias)
+	csm4_push_f32_le(mut out, c3.normal_bias)
+	let count_f = csm4_clamp_count(csm.count).to_f32()
+	let is_fitted = if std.f32.is_finite(csm.fitted_radius) && csm.fitted_radius > 0.0f32 { 1.0f32 } else { 0.0f32 }
+	let max_dist = csm.max_distance
+	let local_cnt = csm.local_shadow_count.to_f32()
+	csm4_push_f32_le(mut out, count_f)
+	csm4_push_f32_le(mut out, is_fitted)
+	csm4_push_f32_le(mut out, max_dist)
+	csm4_push_f32_le(mut out, local_cnt)
+	std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn csm4_local_tile_rect(tile_idx: u64) -> spatial.Vec4 {
+	let col = (tile_idx % 4u64).to_f32()
+	let row = (tile_idx / 4u64).to_f32()
+	spatial.Vec4 {
+		x: col * 0.25f32,
+		y: row * 0.25f32,
+		z: 0.25f32,
+		w: 0.25f32,
+	}
+}
+
+/// Sanitizes the far-plane range for a 6-face cubemap point shadow, preserving small positive radii.
+pub fn render.point_shadow_range(range: f32) -> f32 {
+	if std.f32.is_finite(range) && range > 0.0f32 {
+		std.f32.max(range, 1.0e-5f32)
+	} else {
+		16.0f32
+	}
+}
+
+/// Computes the perspective near-plane distance for a 6-face cubemap point shadow.
+pub fn render.point_shadow_near(range: f32) -> f32 {
+	let r = render.point_shadow_range(range)
+	let hi = std.f32.min(0.05f32, r * 0.1f32)
+	let lo = std.f32.min(0.001f32, hi * 0.05f32)
+	std.f32.clamp(r * 0.005f32, lo, hi)
+}
+
+/// Computes the 90-degree perspective view-projection matrix for one of the 6 cubemap faces
+/// (`0=+X, 1=-X, 2=+Y, 3=-Y, 4=+Z, 5=-Z`) of an omni point light.
+pub fn render.point_shadow_face_vp(pos: spatial.Vec3, range: f32, face: u32) -> spatial.Mat4 {
+	let far = render.point_shadow_range(range)
+	let near = render.point_shadow_near(far)
+	let (fwd, up) = match face {
+		0u32 => (spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		1u32 => (spatial.Vec3.new(-1.0f32, 0.0f32, 0.0f32), spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		2u32 => (spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)),
+		3u32 => (spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32), spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32)),
+		4u32 => (spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32), spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+		_ => (spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32), spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)),
+	}
+	let view = spatial.Mat4.look_at_rh(pos, pos.add(fwd), up)
+	let proj = spatial.Mat4.perspective_rh_forward_zo(1.57079632679f32, 1.0f32, near, far)
+	proj.mul(view)
+}
+
+/// Returns the sub-tile UV rect `(x, y, w, h)` for cubemap face `0..6` packed inside a point
+/// light's two `0.25 x 0.25` atlas slots (`front_rect` holds faces `0..3`, `back_rect` holds `4..5`).
+pub fn render.point_shadow_face_rect(front_rect: spatial.Vec4, back_rect: spatial.Vec4, face: u32) -> spatial.Vec4 {
+	match face {
+		0u32 => spatial.Vec4 { x: front_rect.x, y: front_rect.y, z: front_rect.z * 0.5f32, w: front_rect.w * 0.5f32 },
+		1u32 => spatial.Vec4 { x: front_rect.x + front_rect.z * 0.5f32, y: front_rect.y, z: front_rect.z * 0.5f32, w: front_rect.w * 0.5f32 },
+		2u32 => spatial.Vec4 { x: front_rect.x, y: front_rect.y + front_rect.w * 0.5f32, z: front_rect.z * 0.5f32, w: front_rect.w * 0.5f32 },
+		3u32 => spatial.Vec4 { x: front_rect.x + front_rect.z * 0.5f32, y: front_rect.y + front_rect.w * 0.5f32, z: front_rect.z * 0.5f32, w: front_rect.w * 0.5f32 },
+		4u32 => spatial.Vec4 { x: back_rect.x, y: back_rect.y, z: back_rect.z * 0.5f32, w: back_rect.w * 0.5f32 },
+		_ => spatial.Vec4 { x: back_rect.x + back_rect.z * 0.5f32, y: back_rect.y, z: back_rect.z * 0.5f32, w: back_rect.w * 0.5f32 },
+	}
+}
+
+priv fn csm4_spot_texel_scale(outer_cone_cos: f32, atlas_dim_f: f32) -> f32 {
+	let (_, fov) = render.spot_shadow_cone_fov(outer_cone_cos)
+	let half_fov = fov * 0.5f32
+	let tile_dim_f = atlas_dim_f * 0.25f32
+	(2.0f32 * std.f32.tan(half_fov)) / tile_dim_f
+}
+
+/// Allocates non-overlapping 4x4 UV tiles (`0.25 x 0.25`) from a packed `GpuLight` array
+/// (`0..light_count`) in descending order of `lights_scores`, returning a direct
+/// `light_to_shadow_idx` lookup table (`-1` if unshadowed, or the index `0..entries.len()-1`
+/// into `entries` at each light's original packed index).
+pub fn render.allocate_local_shadow_atlas_for_lights(
+	lights_pos: [spatial.Vec3],
+	lights_radius: [f32],
+	lights_is_spot: [bool],
+	lights_dir: [spatial.Vec3],
+	lights_outer_cos: [f32],
+	lights_scores: [f32],
+	atlas_dim: u32,
+) -> (Vec<render.SpotShadowCaster>, Vec<render.PointShadowCaster>, Vec<render.LocalShadowEntry>, Vec<i32>) {
+	let n0 = if lights_pos.len() < lights_radius.len() { lights_pos.len() } else { lights_radius.len() }
+	let n1 = if n0 < lights_is_spot.len() { n0 } else { lights_is_spot.len() }
+	let n2 = if n1 < lights_dir.len() { n1 } else { lights_dir.len() }
+	let n3 = if n2 < lights_outer_cos.len() { n2 } else { lights_outer_cos.len() }
+	let light_count = if n3 < lights_scores.len() { n3 } else { lights_scores.len() }
+
+	let spot_casters: Vec<render.SpotShadowCaster> = []
+	let point_casters: Vec<render.PointShadowCaster> = []
+	let entries: Vec<render.LocalShadowEntry> = []
+	let light_to_shadow_idx: Vec<i32> = Vec.with_capacity<i32>(light_count)
+	let order: Vec<u64> = Vec.with_capacity<u64>(light_count)
+	for i in 0..light_count {
+		light_to_shadow_idx.push(-1i32)
+		let pos = lights_pos[i]
+		let rad = lights_radius[i]
+		let score = lights_scores[i]
+		if !csm4_vec3_is_finite(pos) || !std.f32.is_finite(rad) || rad <= 0.0f32
+			|| !std.f32.is_finite(score) || score <= 0.0f32
+		{
+			continue
+		}
+		if lights_is_spot[i] {
+			let dir = lights_dir[i]
+			let outer_cos = lights_outer_cos[i]
+			if !csm4_vec3_is_finite(dir) || dir.dot(dir) <= 1.0e-8f32 || !std.f32.is_finite(outer_cos) {
+				continue
+			}
+		}
+		order.push(i)
+	}
+
+	// Stable descending sort by contribution score (ties break by original packed index).
+	let si: u64 = 1u64
+	while si < order.len() {
+		let key = order[si]
+		let kscore = lights_scores[key]
+		let sj = si
+		while sj > 0u64 && lights_scores[order[sj - 1u64]] < kscore {
+			order[sj] = order[sj - 1u64]
+			sj -= 1u64
+		}
+		order[sj] = key
+		si += 1u64
+	}
+
+	let dim_f = (if atlas_dim > 0u32 { atlas_dim } else { 512u32 }).to_f32()
+	let next_tile: u64 = 0u64
+
+	for oi in 0..order.len() {
+		let orig_i = order[oi]
+		let pos = lights_pos[orig_i]
+		let rad = lights_radius[orig_i]
+		if lights_is_spot[orig_i] && lights_outer_cos[orig_i] >= render.SPOT_SHADOW_MIN_OUTER_COS {
+			if next_tile < render.MAX_LOCAL_SHADOW_CASTERS {
+				let dir = lights_dir[orig_i]
+				let outer_cos = lights_outer_cos[orig_i]
+				let rect = csm4_local_tile_rect(next_tile)
+				next_tile += 1u64
+				let spot_bias = csm4_spot_texel_scale(outer_cos, dim_f)
+				let rel_sl = render.SpotLight {
+					pos: pos,
+					dir: dir,
+					color: render.Color.rgb(1.0f32, 1.0f32, 1.0f32),
+					intensity: 1.0f32,
+					radius: rad,
+					inner_cone_cos: outer_cos,
+					outer_cone_cos: outer_cos,
+					world_pos: spatial.WorldPos.new(0.0, 0.0, 0.0),
+					has_world_pos: false,
+				}
+				let caster = render.spot_shadow_caster_from_light(rel_sl, rect)
+				let range = render.spot_shadow_range(rad)
+				let spot_near = render.spot_shadow_near(range, outer_cos)
+				light_to_shadow_idx[orig_i] = entries.len().to_i32()
+				spot_casters.push(caster)
+				entries.push(render.LocalShadowEntry {
+					light_vp: caster.view_proj,
+					atlas_rect: rect,
+					back_atlas_rect: spatial.Vec4 { x: spot_near, y: 0.0f32, z: 0.0f32, w: 0.0f32 },
+					pos_range: spatial.Vec4 { x: pos.x, y: pos.y, z: pos.z, w: range },
+					meta: spatial.Vec4 {
+						x: 1.0f32,
+						y: orig_i.to_f32(),
+						z: spot_bias,
+						w: dim_f,
+					},
+				})
+			}
+		} else if next_tile + 2u64 <= render.MAX_LOCAL_SHADOW_CASTERS {
+			let front_rect = csm4_local_tile_rect(next_tile)
+			let back_rect = csm4_local_tile_rect(next_tile + 1u64)
+			next_tile += 2u64
+			let range = render.point_shadow_range(rad)
+			let near = render.point_shadow_near(range)
+			light_to_shadow_idx[orig_i] = entries.len().to_i32()
+			point_casters.push(render.PointShadowCaster {
+				position: pos,
+				range: range,
+				front_atlas_rect: front_rect,
+				back_atlas_rect: back_rect,
+			})
+			entries.push(render.LocalShadowEntry {
+				light_vp: spatial.Mat4.identity(),
+				atlas_rect: front_rect,
+				back_atlas_rect: back_rect,
+				pos_range: spatial.Vec4 { x: pos.x, y: pos.y, z: pos.z, w: range },
+				meta: spatial.Vec4 {
+					x: 2.0f32,
+					y: orig_i.to_f32(),
+					z: near,
+					w: dim_f,
+				},
+			})
+		}
+	}
+
+	(spot_casters, point_casters, entries, light_to_shadow_idx)
+}
+
+/// Packs `LocalShadowEntry` storage buffer bytes (128 bytes per entry).
+/// Emits one zero entry (128 zero bytes) when `entries` is empty so WebGPU binding sizes stay >= 128 B.
+pub fn render.pack_local_shadow_buffer(entries: [render.LocalShadowEntry]) -> Vec<u8> {
+	let count = if entries.is_empty() { 1u64 } else { entries.len() }
+	let out = std.bytes.Bytes.with_capacity(count * render.GPU_LOCAL_SHADOW_STRIDE)
+	if entries.is_empty() {
+		for _ in 0..32u64 {
+			csm4_push_f32_le(mut out, 0.0f32)
+		}
+		return std.bytes.Bytes.into_vec(move out)
+	}
+	for i in 0..entries.len() {
+		let e = entries[i]
+		e.light_vp.push_bytes_le(mut out)
+		csm4_push_vec4_le(mut out, e.atlas_rect)
+		csm4_push_vec4_le(mut out, e.back_atlas_rect)
+		csm4_push_vec4_le(mut out, e.pos_range)
+		csm4_push_vec4_le(mut out, e.meta)
+	}
+	std.bytes.Bytes.into_vec(move out)
+}
+
+/// Default dimension for the 4x4 local spot/point shadow atlas.
+pub const render.LOCAL_SHADOW_ATLAS_DIM: u32 = 1024u32
+
+/// 256-byte uniform buffer offset stride for aligned per-tile local shadow uniforms.
+pub const render.LOCAL_SHADOW_UNIFORM_STRIDE: u64 = 256u64
+
+/// Total byte capacity (`48 * 256 = 12288 B`) of the persistent aligned local shadow uniform
+/// buffer: fits up to 16 spot lights or 8 6-face cubemap point lights (48 perspective matrices).
+pub const render.LOCAL_SHADOW_UNIFORM_BUF_SIZE: u64 = 12288u64
+
+/// Lazy GPU resources for local spot and 6-face cubemap omni point shadows.
+/// Allocates zero extra shaders or pipelines (reuses `SHADER_SHADOW_WGSL` pipelines) and allocates
+/// buffers and atlas textures only when `local_shadows` is enabled.
+priv linear struct LocalShadowGpuCache {
+	pub spot_u_bufs: Vec<gpu_api.Buffer>
+	pub atlas: Vec<gpu_api.Texture>
+	pub point_dummy: Vec<gpu_api.Texture>
+	pub atlas_dim: u32 = 0u32
+}
+
+priv fn local_shadow_cache_new() -> LocalShadowGpuCache {
+	LocalShadowGpuCache {
+		spot_u_bufs: Vec.new_linear<gpu_api.Buffer>(),
+		atlas: Vec.new_linear<gpu_api.Texture>(),
+		point_dummy: Vec.new_linear<gpu_api.Texture>(),
+	}
+}
+
+/// Color attachment mode for `local_shadow_cache_ensure_for`.
+@derive(Copy, std.Eq, std.Show)
+priv enum LocalShadowAttachment {
+	DepthOnly
+	WithMaskColor
+}
+
+priv fn local_shadow_cache_ensure_for(
+	mut c: LocalShadowGpuCache,
+	dim: u32,
+	attachment: LocalShadowAttachment,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if c.spot_u_bufs.is_empty_linear() {
+		let spot_ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+			size: 12288u64,
+			usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
+		})?
+		c.spot_u_bufs.push_linear(move spot_ub)
+	}
+	let want_dummy = attachment == .WithMaskColor
+	if c.atlas_dim != dim || c.atlas.is_empty_linear() {
+		let atlas = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: dim, height: dim, format: .Depth32Float,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT | gpu_api.TEX_SAMPLED,
+		})?
+		errdefer gpu_api.Gpu.destroy_texture(move atlas)
+		let need_dummy = want_dummy || !c.point_dummy.is_empty_linear()
+		if need_dummy {
+			let dummy = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+				width: dim, height: dim, format: .R8Unorm,
+				usage: gpu_api.TEX_RENDER_ATTACHMENT,
+			})?
+			let old_a = std.mem.replace(mut c.atlas, Vec.new_linear<gpu_api.Texture>())
+			old_a.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+			let old_d = std.mem.replace(mut c.point_dummy, Vec.new_linear<gpu_api.Texture>())
+			old_d.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+			c.atlas.push_linear(move atlas)
+			c.point_dummy.push_linear(move dummy)
+		} else {
+			let old_a = std.mem.replace(mut c.atlas, Vec.new_linear<gpu_api.Texture>())
+			old_a.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+			c.atlas.push_linear(move atlas)
+		}
+		c.atlas_dim = dim
+	} else if want_dummy && c.point_dummy.is_empty_linear() {
+		let dummy = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+			width: dim, height: dim, format: .R8Unorm,
+			usage: gpu_api.TEX_RENDER_ATTACHMENT,
+		})?
+		c.point_dummy.push_linear(move dummy)
+	}
+}
+
+priv fn local_shadow_cache_destroy(move c: LocalShadowGpuCache) needs { gpu_api.Gpu } {
+	let LocalShadowGpuCache {
+		spot_u_bufs,
+		atlas,
+		point_dummy,
+		..
+	} = c
+	point_dummy.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	atlas.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	spot_u_bufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+}
+
+priv fn pbr_ensure_local_shadows_for(
+	mut cache: render.GpuCache,
+	dim: u32,
+	attachment: LocalShadowAttachment,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	local_shadow_cache_ensure_for(mut cache.local_shadow_cache, dim, attachment)?
+}
+
+priv fn pbr_collect_caster_spheres_raw(
+	scene: render.PbrScene,
+	sh_center: spatial.Vec3,
+	bounds_r: f32,
+	owned_gens: [u32],
+	owned_alive: [bool],
+	owned_centers: [spatial.Vec3],
+	owned_radii: [f32],
+) -> (Vec<(spatial.Vec3, f32)>, f32) {
+	let spheres: Vec<(spatial.Vec3, f32)> = []
+	let radius = bounds_r
+	for i in 0..scene.draws.len() {
+		let d = scene.draws[i]
+		if (d.layer_mask & scene.layer_mask) == 0u32 || !d.cast_shadows || is_blend_pipe_kind(mat_pipe_kind(d.material)) {
+			continue
+		}
+		let .Some((local_center, base_r)) = resolve_static_draw_local_bounds_unchecked(
+			d,
+			scene.custom_meshes.view_of(),
+			owned_gens,
+			owned_alive,
+			owned_centers,
+			owned_radii,
+		) else {
+			continue
+		}
+		let m = d.resolved_model(scene.camera.origin)
+		let (c, rad) = pbr_bounds(m, local_center, base_r)
+		if std.f32.is_finite(c.x) && std.f32.is_finite(c.y) && std.f32.is_finite(c.z) && std.f32.is_finite(rad) {
+			spheres.push((c, rad))
+		}
+	}
+	for i in 0..scene.skinned_draws.len() {
+		let d = scene.skinned_draws[i]
+		if (d.layer_mask & scene.layer_mask) == 0u32 || !d.cast_shadows || is_blend_pipe_kind(mat_pipe_kind(d.material)) {
+			continue
+		}
+		let base_r = if d.bounding_radius > 0.0f32 && std.f32.is_finite(d.bounding_radius) {
+			d.bounding_radius
+		} else if d.mesh_id.to_u64() < scene.custom_skinned_meshes.len() {
+			pbr_skinned_mesh_bounding_radius(scene.custom_skinned_meshes[d.mesh_id.to_u64()], d.posed_center)
+		} else {
+			1.7320508f32
+		}
+		let m = d.resolved_model(scene.camera.origin)
+		let (c, rad) = pbr_bounds(m, d.posed_center, base_r)
+		if std.f32.is_finite(c.x) && std.f32.is_finite(c.y) && std.f32.is_finite(c.z) && std.f32.is_finite(rad) {
+			spheres.push((c, rad))
+			let extent = c.sub(sh_center).len() + rad
+			if std.f32.is_finite(extent) && (bounds_r > 0.0f32 || extent > 10.0f32) {
+				radius = std.f32.max(radius, extent)
+			}
+		}
+	}
+	for i in 0..scene.billboards.len() {
+		let b = scene.billboards[i]
+		if (b.layer_mask & scene.layer_mask) == 0u32 || !b.cast_shadows || is_blend_pipe_kind(mat_pipe_kind(b.material)) {
+			continue
+		}
+		let d = render.resolve_billboard_draw(b, scene.camera)
+		let (c, rad) = pbr_bounds(d.model, spatial.Vec3 {}, d.bounding_radius)
+		if std.f32.is_finite(c.x) && std.f32.is_finite(c.y) && std.f32.is_finite(c.z) && std.f32.is_finite(rad) {
+			spheres.push((c, rad))
+		}
+	}
+	(spheres, radius)
+}
+
+priv fn pbr_upload_local_shadow_uniforms(
+	mut cache: render.GpuCache,
+	spot_casters: [render.SpotShadowCaster],
+	point_casters: [render.PointShadowCaster],
+) needs { gpu_api.Gpu } {
+	let max_slots = render.LOCAL_SHADOW_UNIFORM_BUF_SIZE / render.LOCAL_SHADOW_UNIFORM_STRIDE
+	let spot_count = if spot_casters.len() < max_slots { spot_casters.len() } else { max_slots }
+	for si in 0..spot_count {
+		let spot_vp = spot_casters[si].view_proj
+		let ubytes = std.bytes.Bytes.with_capacity(64u64)
+		spot_vp.push_bytes_le(mut ubytes)
+		gpu_api.Gpu.write_buffer(mut cache.local_shadow_cache.spot_u_bufs[0], si * render.LOCAL_SHADOW_UNIFORM_STRIDE, ubytes.view_of())
+	}
+	for pi in 0..point_casters.len() {
+		let pc = point_casters[pi]
+		for fi in 0u32..6u32 {
+			let slot = spot_count + pi * 6u64 + fi.to_u64()
+			if slot >= max_slots { break }
+			let face_vp = render.point_shadow_face_vp(pc.position, pc.range, fi)
+			let ubytes = std.bytes.Bytes.with_capacity(64u64)
+			face_vp.push_bytes_le(mut ubytes)
+			gpu_api.Gpu.write_buffer(mut cache.local_shadow_cache.spot_u_bufs[0], slot * render.LOCAL_SHADOW_UNIFORM_STRIDE, ubytes.view_of())
+		}
+	}
+}
+
+priv fn pbr_encode_local_shadow_passes(
+	cache: render.GpuCache,
+	batches: Vec<PbrBatch>,
+	has_masked_shadow: bool,
+	local_spot_casters: Vec<render.SpotShadowCaster>,
+	local_point_casters: Vec<render.PointShadowCaster>,
+	local_atlas_dim: u32,
+	mut depth_bgs: Vec<gpu_api.BindGroup>,
+	move enc_in: gpu_api.Encoder,
+) -> gpu_api.Encoder needs { gpu_api.Gpu } {
+	if local_spot_casters.is_empty() && local_point_casters.is_empty() {
+		return move enc_in
+	}
+	let atlas_target = cache.local_shadow_cache.atlas[0].target()
+	let adim_f = local_atlas_dim.to_f32()
+	let u_buf = cache.local_shadow_cache.spot_u_bufs[0]
+	let max_slots = render.LOCAL_SHADOW_UNIFORM_BUF_SIZE / render.LOCAL_SHADOW_UNIFORM_STRIDE
+	let spot_count = if local_spot_casters.len() < max_slots { local_spot_casters.len() } else { max_slots }
+
+	let pass_ls = gpu_api.Gpu.begin_render(
+		move enc_in,
+		gpu_api.RenderPassDesc {
+			color_attachments: [],
+			depth_attachment: .Some(gpu_api.RenderDepthAttachment { target: atlas_target, load_op: .Clear, store_op: .Store, clear_depth: 1.0f32 }),
+		},
+	)
+	for si in 0..spot_count {
+		let r = local_spot_casters[si].atlas_rect
+		let u_off = si * render.LOCAL_SHADOW_UNIFORM_STRIDE
+		gpu_api.Gpu.set_viewport(mut pass_ls, r.x * adim_f, r.y * adim_f, r.z * adim_f, r.w * adim_f, 0.0f32, 1.0f32)
+		pbr_depth_pass_at(mut pass_ls, cache, batches, u_buf, u_off, false, mut depth_bgs)
+	}
+	for pi in 0..local_point_casters.len() {
+		let pc = local_point_casters[pi]
+		for fi in 0u32..6u32 {
+			let slot = spot_count + pi * 6u64 + fi.to_u64()
+			if slot >= max_slots { break }
+			let r = render.point_shadow_face_rect(pc.front_atlas_rect, pc.back_atlas_rect, fi)
+			let u_off = slot * render.LOCAL_SHADOW_UNIFORM_STRIDE
+			gpu_api.Gpu.set_viewport(mut pass_ls, r.x * adim_f, r.y * adim_f, r.z * adim_f, r.w * adim_f, 0.0f32, 1.0f32)
+			pbr_depth_pass_at(mut pass_ls, cache, batches, u_buf, u_off, false, mut depth_bgs)
+		}
+	}
+	let e_after_op = gpu_api.Gpu.end_render(move pass_ls)
+	if !has_masked_shadow {
+		return move e_after_op
+	}
+	let pass_lsm = gpu_api.Gpu.begin_render(
+		move e_after_op,
+		gpu_api.RenderPassDesc {
+			color_attachments: [gpu_api.RenderColorAttachment { target: cache.local_shadow_cache.point_dummy[0].target(), load_op: .Clear, store_op: .Discard }],
+			depth_attachment: .Some(gpu_api.RenderDepthAttachment { target: atlas_target, load_op: .Load, store_op: .Store, clear_depth: 1.0f32 }),
+		},
+	)
+	for si in 0..spot_count {
+		let r = local_spot_casters[si].atlas_rect
+		let u_off = si * render.LOCAL_SHADOW_UNIFORM_STRIDE
+		gpu_api.Gpu.set_viewport(mut pass_lsm, r.x * adim_f, r.y * adim_f, r.z * adim_f, r.w * adim_f, 0.0f32, 1.0f32)
+		pbr_masked_shadow_pass_at(mut pass_lsm, cache, batches, u_buf, u_off, false, mut depth_bgs)
+	}
+	for pi in 0..local_point_casters.len() {
+		let pc = local_point_casters[pi]
+		for fi in 0u32..6u32 {
+			let slot = spot_count + pi * 6u64 + fi.to_u64()
+			if slot >= max_slots { break }
+			let r = render.point_shadow_face_rect(pc.front_atlas_rect, pc.back_atlas_rect, fi)
+			let u_off = slot * render.LOCAL_SHADOW_UNIFORM_STRIDE
+			gpu_api.Gpu.set_viewport(mut pass_lsm, r.x * adim_f, r.y * adim_f, r.z * adim_f, r.w * adim_f, 0.0f32, 1.0f32)
+			pbr_masked_shadow_pass_at(mut pass_lsm, cache, batches, u_buf, u_off, false, mut depth_bgs)
+		}
+	}
+	gpu_api.Gpu.end_render(move pass_lsm)
+}
+
+/// Internal directional cascade builder shared by `PbrScene` rendering and stats.
+/// Both explicit `scene.csm_config` and default `.None` route through `csm4_compute_core`.
+priv fn compute_scene_csm_cascades_core(
+	scene: render.PbrScene,
+	aspect: f32,
+	shadow_dim: u32,
+	owned_gens: [u32],
+	owned_alive: [bool],
+	owned_centers: [spatial.Vec3],
+	owned_radii: [f32],
+) -> render.CsmCascades4 {
+	let zero_v = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	let bounds_r = if std.f32.is_finite(scene.shadow_bounds_radius) && scene.shadow_bounds_radius > 0.0f32 {
+		scene.shadow_bounds_radius
+	} else {
+		0.0f32
+	}
+	let sh_center = if bounds_r > 0.0f32 {
+		let raw = if scene.has_shadow_world_center {
+			scene.shadow_world_center.to_camera_relative(scene.camera.origin)
+		} else {
+			scene.shadow_center
+		}
+		csm4_sanitize_vec3(raw, csm4_sanitize_vec3(scene.camera.target, zero_v))
+	} else {
+		csm4_sanitize_vec3(scene.camera.target, zero_v)
+	}
+	let (spheres, expanded_r) = pbr_collect_caster_spheres_raw(
+		scene,
+		sh_center,
+		bounds_r,
+		owned_gens,
+		owned_alive,
+		owned_centers,
+		owned_radii,
+	)
+	match scene.csm_config {
+		.Some(cfg) => {
+			let fit_r = if bounds_r > 0.0f32 { expanded_r } else { 0.0f32 }
+			csm4_compute_core(
+				scene.camera,
+				aspect,
+				scene.sun_dir,
+				cfg,
+				shadow_dim,
+				fit_r,
+				sh_center,
+				scene.shadow_normal_bias,
+				spheres.view_of(),
+				Csm4Mode {},
+			)
+		}
+		.None => {
+			let split = if std.f32.is_finite(scene.csm_split_dist) && scene.csm_split_dist > 2.0f32 {
+				scene.csm_split_dist
+			} else {
+				12.0f32
+			}
+			let default_cfg = render.CsmConfig {
+				cascade_count: 2u32,
+				max_distance: 0.0f32,
+				split_lambda: 0.75f32,
+				stabilize_texels: false,
+			}
+			let is_ortho = scene.camera.is_orthographic()
+			let fit_r = if is_ortho {
+				if bounds_r > 0.0f32 { expanded_r } else { 0.0f32 }
+			} else {
+				expanded_r
+			}
+			let min_far_r = if bounds_r > 0.0f32 { 0.0f32 } else { split * 2.8f32 }
+			let bias_scale = if fit_r > 0.0f32 { 1.5f32 } else { 3.0f32 }
+			csm4_compute_core(
+				scene.camera,
+				aspect,
+				scene.sun_dir,
+				default_cfg,
+				shadow_dim,
+				fit_r,
+				sh_center,
+				scene.shadow_normal_bias,
+				spheres.view_of(),
+				Csm4Mode {
+					use_target_bounds: !is_ortho,
+					fallback_near_r: 10.0f32,
+					far_mult: 2.5f32,
+					min_far_r: min_far_r,
+					split_override: split,
+					default_bias_scale: bias_scale,
+					default_shadow_dim: 2048u32,
+				},
+			)
+		}
+	}
+}
+
+priv fn pbr_depth_pass_at(
+	mut pass: gpu_api.RenderPass,
+	cache: render.GpuCache,
+	batches: Vec<PbrBatch>,
+	uniform: gpu_api.Buffer,
+	u_offset: u64,
+	prepass: bool,
+	mut keep_bgs: Vec<gpu_api.BindGroup>,
+) needs { gpu_api.Gpu } {
+	for layout in 0..6 {
+		let skinned = layout >= 3
+		let sub = layout % 3
+		let has_match = for i in 0..batches.len() {
+			let key = batches[i].key
+			if key.skinned != skinned || is_blend_pipe_kind(key.pipe_kind) || key.masked { continue }
+			let want_sub = if key.pipe_kind == 1u32 { 2 } else if key.mirrored { 1 } else { 0 }
+			if want_sub != sub { continue }
+			if !prepass && !key.cast_shadows { continue }
+			if prepass && key.shadow_only { continue }
+			break true
+		} else {
+			false
+		}
+		if !has_match { continue }
+		let builder = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut builder, 0u32, uniform, u_offset, 64u64)
+		gpu_api.Gpu.bind_buffer(mut builder, 2u32, cache.instance_buf, 0u64, cache.instance_capacity)
+		if skinned {
+			if prepass {
+				if sub == 0 {
+					gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_skinned)
+				} else if sub == 1 {
+					gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_skinned_mirrored)
+				} else {
+					gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_skinned_double_sided)
+				}
+			} else if sub == 0 {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_skinned)
+			} else if sub == 1 {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_skinned_mirrored)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_skinned_double_sided)
+			}
+			gpu_api.Gpu.bind_buffer(mut builder, 14u32, cache.joint_palette_buf, 0u64, cache.joint_palette_capacity)
+		} else if prepass {
+			if sub == 0 {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass)
+			} else if sub == 1 {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_mirrored)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_double_sided)
+			}
+		} else if sub == 0 {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow)
+		} else if sub == 1 {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_mirrored)
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_double_sided)
+		}
+		let bg = gpu_api.Gpu.build_bind_group(move builder)
+		let bg_idx = keep_bgs.len_linear()
+		keep_bgs.push_linear(move bg)
+		for i in 0..batches.len() {
+			let key = batches[i].key
+			if key.skinned != skinned || is_blend_pipe_kind(key.pipe_kind) || key.masked { continue }
+			let want_sub = if key.pipe_kind == 1u32 { 2 } else if key.mirrored { 1 } else { 0 }
+			if want_sub != sub { continue }
+			if !prepass && !key.cast_shadows { continue }
+			if prepass && key.shadow_only { continue }
+			pbr_draw_batch(mut pass, cache, batches[i], keep_bgs[bg_idx])
+		}
+	}
+}
+
+priv fn pbr_depth_pass(
+	mut pass: gpu_api.RenderPass,
+	cache: render.GpuCache,
+	batches: Vec<PbrBatch>,
+	uniform: gpu_api.Buffer,
+	prepass: bool,
+	mut keep_bgs: Vec<gpu_api.BindGroup>,
+) needs { gpu_api.Gpu } {
+	pbr_depth_pass_at(mut pass, cache, batches, uniform, 0u64, prepass, mut keep_bgs)
+}
+
+priv fn pbr_masked_shadow_pass_at(
+	mut pass: gpu_api.RenderPass,
+	cache: render.GpuCache,
+	batches: Vec<PbrBatch>,
+	uniform: gpu_api.Buffer,
+	u_offset: u64,
+	prepass: bool,
+	mut keep_bgs: Vec<gpu_api.BindGroup>,
+) needs { gpu_api.Gpu } {
+	for i in 0..batches.len() {
+		let key = batches[i].key
+		if !key.masked || is_blend_pipe_kind(key.pipe_kind) { continue }
+		if !prepass && !key.cast_shadows { continue }
+		if prepass && key.shadow_only { continue }
+		let builder = gpu_api.Gpu.begin_bind_group()
+		gpu_api.Gpu.bind_buffer(mut builder, 0u32, uniform, u_offset, 64u64)
+		gpu_api.Gpu.bind_buffer(mut builder, 2u32, cache.instance_buf, 0u64, cache.instance_capacity)
+		gpu_api.Gpu.bind_texture(mut builder, 3u32, cache.tex_handles[batches[i].albedo_tex_slot])
+		gpu_api.Gpu.bind_sampler_mode(mut builder, 4u32, batches[i].albedo_sampler)
+		if key.skinned {
+			if prepass {
+				if key.pipe_kind == 1u32 {
+					gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_skinned_masked_double_sided)
+				} else if key.mirrored {
+					gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_skinned_masked_mirrored)
+				} else {
+					gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_skinned_masked)
+				}
+			} else if key.pipe_kind == 1u32 {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_skinned_masked_double_sided)
+			} else if key.mirrored {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_skinned_masked_mirrored)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_skinned_masked)
+			}
+			gpu_api.Gpu.bind_buffer(mut builder, 14u32, cache.joint_palette_buf, 0u64, cache.joint_palette_capacity)
+		} else if prepass {
+			if key.pipe_kind == 1u32 {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_masked_double_sided)
+			} else if key.mirrored {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_masked_mirrored)
+			} else {
+				gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_prepass_masked)
+			}
+		} else if key.pipe_kind == 1u32 {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_masked_double_sided)
+		} else if key.mirrored {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_masked_mirrored)
+		} else {
+			gpu_api.Gpu.set_render_pipeline(mut pass, cache.pipe_shadow_masked)
+		}
+		let bg = gpu_api.Gpu.build_bind_group(move builder)
+		let bg_idx = keep_bgs.len_linear()
+		keep_bgs.push_linear(move bg)
+		pbr_draw_batch(mut pass, cache, batches[i], keep_bgs[bg_idx])
+	}
+}
+
+priv fn pbr_masked_shadow_pass(
+	mut pass: gpu_api.RenderPass,
+	cache: render.GpuCache,
+	batches: Vec<PbrBatch>,
+	uniform: gpu_api.Buffer,
+	prepass: bool,
+	mut keep_bgs: Vec<gpu_api.BindGroup>,
+) needs { gpu_api.Gpu } {
+	pbr_masked_shadow_pass_at(mut pass, cache, batches, uniform, 0u64, prepass, mut keep_bgs)
+}

@@ -1,0 +1,564 @@
+namespace render
+
+priv fn sh_approx(a: f32, b: f32, eps: f32) -> bool { std.f32.abs(a - b) <= eps }
+priv fn sh_read_f32(bytes: [u8], off: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, off)) }
+priv fn sh_rect_overlaps(a: spatial.Vec4, b: spatial.Vec4) -> bool {
+	let e = 1.0e-5f32
+	a.x < b.x + b.z - e && a.x + a.z > b.x + e && a.y < b.y + b.w - e && a.y + a.w > b.y + e
+}
+priv fn sh_rect_in_unit(r: spatial.Vec4) -> bool {
+	r.x >= 0.0f32 && r.y >= 0.0f32 && r.z > 0.0f32 && r.w > 0.0f32 && r.x + r.z <= 1.00001f32 && r.y + r.w <= 1.00001f32
+}
+priv fn sh_project_pt(vp: spatial.Mat4, p: spatial.Vec3) -> spatial.Vec3 {
+	let c = vp.mul_vec4(spatial.Vec4 { x: p.x, y: p.y, z: p.z, w: 1.0f32 })
+	spatial.Vec3.new(c.x / c.w, c.y / c.w, c.z / c.w)
+}
+priv fn sh_ndc_in_box(n: spatial.Vec3) -> bool {
+	n.x >= -1.0f32 && n.x <= 1.0f32 && n.y >= -1.0f32 && n.y <= 1.0f32 && n.z >= 0.0f32 && n.z <= 1.0f32
+}
+
+priv fn sh_cam(origin: spatial.WorldPos, eye: spatial.Vec3, target: spatial.Vec3, fov: f32, zn: f32, zf: f32, ortho_h: f32) -> render.Camera3D {
+	render.Camera3D {
+		origin: origin, eye: eye, target: target, up: spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32),
+		fov_y_rad: fov, z_near: zn, z_far: zf, ortho_height: ortho_h,
+	}
+}
+priv fn sh_cfg(count: u32, max_dist: f32) -> render.CsmConfig {
+	render.CsmConfig { cascade_count: count, max_distance: max_dist, split_lambda: 0.75f32, stabilize_texels: true }
+}
+priv fn sh_csm(cam: render.Camera3D, aspect: f32, sun: spatial.Vec3, cfg: render.CsmConfig, dim: u32, fit_r: f32, ctr: spatial.Vec3, bias: f32) -> render.CsmCascades4 {
+	let empty: Vec<(spatial.Vec3, f32)> = []
+	render.compute_csm_cascades_4(cam, aspect, sun, cfg, dim, fit_r, ctr, bias, empty.view_of())
+}
+priv fn sh_csm_core(sc: render.PbrScene, aspect: f32, dim: u32) -> render.CsmCascades4 {
+	let u: Vec<u32> = []; let b: Vec<bool> = []; let v: Vec<spatial.Vec3> = []; let f: Vec<f32> = []
+	compute_scene_csm_cascades_core(sc, aspect, dim, u.view_of(), b.view_of(), v.view_of(), f.view_of())
+}
+
+priv fn sh_assert_texel_locked(csm0: render.CsmCascades4, p0_w: spatial.Vec3, csm_t: render.CsmCascades4, pt_w: spatial.Vec3, dim: u32) {
+	let df = dim.to_f32()
+	for ci in 0..4u64 {
+		let p0 = sh_project_pt(csm0.cascades[ci].light_vp, p0_w)
+		let pt = sh_project_pt(csm_t.cascades[ci].light_vp, pt_w)
+		let du = (pt.x - p0.x) * 0.5f32 * df
+		let dv = (pt.y - p0.y) * 0.5f32 * df
+		assert(std.f32.abs(du - std.f32.round(du)) < 1.0e-3f32 && std.f32.abs(dv - std.f32.round(dv)) < 1.0e-3f32)
+	}
+}
+priv fn sh_assert_csm_equal(a: render.CsmCascades4, b: render.CsmCascades4, count: u64) {
+	assert(a.fitted_radius == b.fitted_radius && a.count == b.count && a.max_distance.to_bits() == b.max_distance.to_bits())
+	for ci in 0u64..count {
+		assert(a.cascades[ci].split_far.to_bits() == b.cascades[ci].split_far.to_bits())
+		assert(a.cascades[ci].width.to_bits() == b.cascades[ci].width.to_bits())
+		assert(a.cascades[ci].depth_range.to_bits() == b.cascades[ci].depth_range.to_bits())
+		for mi in 0u64..16u64 {
+			assert(a.cascades[ci].light_vp.m[mi].to_bits() == b.cascades[ci].light_vp.m[mi].to_bits())
+		}
+	}
+}
+priv fn sh_assert_rects_disjoint(rects: [spatial.Vec4]) {
+	for i in 0..rects.len() {
+		for j in (i + 1u64)..rects.len() { assert(!sh_rect_overlaps(rects[i], rects[j])) }
+	}
+}
+
+priv struct ShadowLightList {
+	pos: Vec<spatial.Vec3>,
+	rad: Vec<f32>,
+	is_spot: Vec<bool>,
+	dir: Vec<spatial.Vec3>,
+	outer: Vec<f32>,
+	scores: Vec<f32>,
+}
+priv fn sh_lights_new() -> ShadowLightList {
+	ShadowLightList { pos: [], rad: [], is_spot: [], dir: [], outer: [], scores: [] }
+}
+priv fn sh_lights_add(mut list: ShadowLightList, p: spatial.Vec3, r: f32, spot: bool, d: spatial.Vec3, out: f32, sc: f32) {
+	list.pos.push(p); list.rad.push(r); list.is_spot.push(spot)
+	list.dir.push(d); list.outer.push(out); list.scores.push(sc)
+}
+priv fn sh_lights_alloc(list: ShadowLightList, dim: u32) -> (Vec<render.SpotShadowCaster>, Vec<render.PointShadowCaster>, Vec<render.LocalShadowEntry>, Vec<i32>) {
+	render.allocate_local_shadow_atlas_for_lights(
+		list.pos.view_of(), list.rad.view_of(), list.is_spot.view_of(), list.dir.view_of(), list.outer.view_of(), list.scores.view_of(), dim,
+	)
+}
+
+priv fn sh_point_face_analytic_ndc(rel: spatial.Vec3, face: u32, zn: f32, zf: f32) -> spatial.Vec3 {
+	let (x_v, y_v, d) = match face {
+		0u32 => (rel.z, rel.y, rel.x),
+		1u32 => (-rel.z, rel.y, -rel.x),
+		2u32 => (-rel.x, -rel.z, rel.y),
+		3u32 => (-rel.x, rel.z, -rel.y),
+		4u32 => (-rel.x, rel.y, rel.z),
+		_ => (rel.x, rel.y, -rel.z),
+	}
+	spatial.Vec3.new(x_v / d, y_v / d, (zf * (d - zn)) / (d * (zf - zn)))
+}
+
+test "compute_practical_csm_splits monotonicity, clamping, and extreme near/far f64 precision" {
+	let counts: [u32; 4] = [1u32, 2u32, 3u32, 4u32]
+	let lambdas: [f32; 4] = [0.0f32, 0.5f32, 0.75f32, 1.0f32]
+	for ci in 0..4u64 {
+		let cnt = counts[ci]
+		for li in 0..4u64 {
+			let splits = render.compute_practical_csm_splits(0.2f32, 150.0f32, cnt, lambdas[li])
+			let prev = 0.2f32
+			for i in 0..cnt {
+				let s = splits[i.to_u64()]
+				assert(std.f32.is_finite(s) && s > prev)
+				prev = s
+			}
+			assert(sh_approx(splits[(cnt - 1u32).to_u64()], 150.0f32, 1.0e-4f32))
+		}
+	}
+
+	let s_uni = render.compute_practical_csm_splits(0.2f32, 150.0f32, 4u32, 0.0f32)
+	let s_mid = render.compute_practical_csm_splits(0.2f32, 150.0f32, 4u32, 0.75f32)
+	let s_log = render.compute_practical_csm_splits(0.2f32, 150.0f32, 4u32, 1.0f32)
+	assert(s_log[0] < s_mid[0] && s_mid[0] < s_uni[0] && s_log[1] < s_mid[1] && s_mid[1] < s_uni[1])
+
+	assert(sh_approx(render.compute_practical_csm_splits(-1.0f32, 50.0f32, 0u32, 0.5f32)[0], 50.0f32, 1.0e-4f32))
+	let s_big = render.compute_practical_csm_splits(0.1f32, 80.0f32, 9u32, 2.0f32)
+	assert(s_big[0] > 0.1f32 && s_big[1] > s_big[0] && s_big[2] > s_big[1] && sh_approx(s_big[3], 80.0f32, 1.0e-4f32))
+
+	// Extreme near/far (5e-7 to 100000) avoids f32 cancellation collapse via f64 precision.
+	let ext_lambdas: [f32; 3] = [1.0f32, 0.0f32, 0.5f32]
+	for li in 0..3u64 {
+		let s = render.compute_practical_csm_splits(5.0e-7f32, 100000.0f32, 4u32, ext_lambdas[li])
+		if li == 0u64 { assert(s[0] > 0.0003f32 && s[0] < 0.00037f32) } else { assert(s[0] > 5.0e-7f32) }
+		assert(s[0] < s[1] && s[1] < s[2] && s[2] < s[3] && s[3] == 100000.0f32)
+	}
+}
+
+test "csm4 rotation invariance, texel snapping, and f64 world-origin stabilization" {
+	let zero_o = spatial.WorldPos.new(0.0, 0.0, 0.0)
+	let zero_v = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	let sun_rot = spatial.Vec3.new(-0.55f32, 0.78f32, 0.42f32).normalize()
+	let cfg_rot = sh_cfg(4u32, 120.0f32)
+
+	// 1. Rotation invariance preserves cascade bounding sphere widths across yaw and pitch.
+	let eye = spatial.Vec3.new(4.0f32, 2.5f32, -3.0f32)
+	let base_cam = sh_cam(zero_o, eye, eye.add(spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32)), 1.0f32, 0.1f32, 250.0f32, 0.0f32)
+	let csm_base = sh_csm(base_cam, 16.0f32 / 9.0f32, sun_rot, cfg_rot, 2048u32, 0.0f32, zero_v, 0.0f32)
+	assert(csm_base.count == 4u32 && csm_base.fitted_radius == 0.0f32)
+	let yaws: [f32; 4] = [0.37f32, 1.21f32, -2.08f32, 2.91f32]
+	let pitches: [f32; 4] = [-0.65f32, 0.18f32, 0.54f32, -0.32f32]
+	for k in 0..4u64 {
+		let cp = std.f32.cos(pitches[k])
+		let dir = spatial.Vec3.new(std.f32.sin(yaws[k]) * cp, std.f32.sin(pitches[k]), -std.f32.cos(yaws[k]) * cp)
+		let csm_rot = sh_csm(render.Camera3D { target: eye.add(dir), ..base_cam }, 16.0f32 / 9.0f32, sun_rot, cfg_rot, 2048u32, 0.0f32, zero_v, 0.0f32)
+		for ci in 0..4u64 { assert(std.f32.abs(csm_base.cascades[ci].width - csm_rot.cascades[ci].width) < 1.0e-4f32) }
+	}
+
+	// 2. Local camera motion texel snapping and f64 world-origin stabilization across fractional shifts.
+	let sun_snap = spatial.Vec3.new(-0.4f32, 0.85f32, 0.35f32).normalize()
+	let cfg_snap = sh_cfg(4u32, 100.0f32)
+	let fwd = spatial.Vec3.new(0.3f32, -0.2f32, -0.93f32).normalize()
+	let eye_local = spatial.Vec3.new(0.0f32, 2.0f32, 0.0f32)
+	let cam0 = sh_cam(zero_o, eye_local, eye_local.add(fwd), 0.9f32, 0.1f32, 200.0f32, 0.0f32)
+	let csm0 = sh_csm(cam0, 1.5f32, sun_snap, cfg_snap, 1024u32, 0.0f32, zero_v, 0.0f32)
+	let fixed_local = spatial.Vec3.new(1.25f32, 0.5f32, -4.75f32)
+
+	let origin0 = spatial.WorldPos.new(10000.0, 250.0, -25000.0)
+	let fixed_world = spatial.WorldPos.new(10002.25, 250.5, -25004.75)
+	let cam_w0 = render.Camera3D { origin: origin0, ..cam0 }
+	let csm_w0 = sh_csm(cam_w0, 1.5f32, sun_snap, cfg_snap, 1024u32, 0.0f32, zero_v, 0.0f32)
+	let rel0 = fixed_world.to_camera_relative(origin0)
+
+	for step in 1..8u64 {
+		let tf = step.to_f32() * 0.137f32
+		let eye_t = cam0.eye.add(spatial.Vec3.new(tf * 1.1f32, tf * 0.23f32, -tf * 0.79f32))
+		let csm_t = sh_csm(render.Camera3D { eye: eye_t, target: eye_t.add(fwd), ..cam0 }, 1.5f32, sun_snap, cfg_snap, 1024u32, 0.0f32, zero_v, 0.0f32)
+		sh_assert_texel_locked(csm0, fixed_local, csm_t, fixed_local, 1024u32)
+
+		let td = step.to_f64() * 0.137
+		let origin_t = spatial.WorldPos.new(origin0.x + td * 1.13, origin0.y + td * 0.29, origin0.z - td * 0.87)
+		let csm_wt = sh_csm(render.Camera3D { origin: origin_t, ..cam_w0 }, 1.5f32, sun_snap, cfg_snap, 1024u32, 0.0f32, zero_v, 0.0f32)
+		sh_assert_texel_locked(csm_w0, rel0, csm_wt, fixed_world.to_camera_relative(origin_t), 1024u32)
+	}
+}
+
+test "csm4 tall caster expansion, single-cascade coverage, multi-cascade overlap, and 336B packing" {
+	let zero_o = spatial.WorldPos.new(0.0, 0.0, 0.0)
+	let zero_v = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+
+	// 1. Tall caster along +sun_dir expands depth_range and stays inside [0, 1] NDC depth.
+	let sun_up = spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	let cfg_tall = sh_cfg(4u32, 80.0f32)
+	let cam_def = render.Camera3D.default()
+	let csm_empty = sh_csm(cam_def, 1.5f32, sun_up, cfg_tall, 1024u32, 0.0f32, zero_v, 0.0f32)
+	let (fwd_def, _, _) = cam_def.basis()
+	let tall_pos = cam_def.eye.add(fwd_def.scale((cam_def.z_near + csm_empty.cascades[0].split_far) * 0.5f32)).add(sun_up.scale(250.0f32))
+	let casters: Vec<(spatial.Vec3, f32)> = [(tall_pos, 6.0f32)]
+	let csm_tall = render.compute_csm_cascades_4(cam_def, 1.5f32, sun_up, cfg_tall, 1024u32, 0.0f32, zero_v, 0.0f32, casters.view_of())
+	assert(csm_tall.cascades[0].depth_range > csm_empty.cascades[0].depth_range + 150.0f32)
+	let ndc_top = sh_project_pt(csm_tall.cascades[0].light_vp, tall_pos.add(sun_up.scale(6.0f32)))
+	let ndc_ctr = sh_project_pt(csm_tall.cascades[0].light_vp, tall_pos)
+	assert(ndc_top.z >= 0.0f32 && ndc_top.z < ndc_ctr.z && ndc_ctr.z <= 1.0f32)
+
+	// 2. pack_csm4_uniform_bytes 336B layout for 3 cascades with bias.
+	let sun_dir = spatial.Vec3.new(-0.55f32, 0.78f32, 0.42f32).normalize()
+	let csm3 = sh_csm(cam_def, 16.0f32 / 9.0f32, sun_dir, sh_cfg(3u32, 90.0f32), 2048u32, 0.0f32, zero_v, 0.025f32)
+	let packed3 = render.pack_csm4_uniform_bytes(csm3)
+	assert(packed3.len() == 336u64)
+	let p3v = packed3.view_of()
+	assert(sh_approx(sh_read_f32(p3v, 256u64), csm3.cascades[0].split_far, 1.0e-5f32))
+	assert(sh_approx(sh_read_f32(p3v, 272u64), csm3.cascades[0].width, 1.0e-5f32))
+	assert(sh_approx(sh_read_f32(p3v, 288u64), csm3.cascades[0].depth_range, 1.0e-5f32))
+	assert(sh_approx(sh_read_f32(p3v, 304u64), 0.025f32, 1.0e-5f32))
+	assert(sh_approx(sh_read_f32(p3v, 320u64), 3.0f32, 1.0e-5f32) && sh_approx(sh_read_f32(p3v, 324u64), 0.0f32, 1.0e-5f32))
+
+	// 3. Single cascade covers [z_near, max_distance] and packs max_distance; 4-cascade splits overlap.
+	let cam = sh_cam(zero_o, spatial.Vec3.new(0.0f32, 2.0f32, 5.0f32), spatial.Vec3.new(0.0f32, 2.0f32, -5.0f32), 1.0f32, 0.2f32, 200.0f32, 0.0f32)
+	let csm1 = sh_csm(cam, 16.0f32 / 9.0f32, sun_dir, sh_cfg(1u32, 85.0f32), 1024u32, 0.0f32, zero_v, 0.0f32)
+	assert(csm1.count == 1u32 && sh_approx(csm1.max_distance, 85.0f32, 1.0e-4f32) && sh_approx(csm1.cascades[0].split_far, 85.0f32, 1.0e-4f32))
+	let (fwd, _, _) = cam.basis()
+	let sample_depths: [f32; 3] = [0.3f32, 42.5f32, 84.9f32]
+	for k in 0..3u64 { assert(sh_ndc_in_box(sh_project_pt(csm1.cascades[0].light_vp, cam.eye.add(fwd.scale(sample_depths[k]))))) }
+	let packed1 = render.pack_csm4_uniform_bytes(csm1)
+	assert(packed1.len() == 336u64 && sh_approx(sh_read_f32(packed1.view_of(), 320u64), 1.0f32, 1.0e-5f32) && sh_approx(sh_read_f32(packed1.view_of(), 328u64), 85.0f32, 1.0e-4f32))
+
+	let csm4 = sh_csm(cam, 16.0f32 / 9.0f32, sun_dir, sh_cfg(4u32, 120.0f32), 1024u32, 0.0f32, zero_v, 0.0f32)
+	for ci in 0..3u64 {
+		let blend_pt = cam.eye.add(fwd.scale(csm4.cascades[ci].split_far * 0.90f32))
+		let n0 = sh_project_pt(csm4.cascades[ci].light_vp, blend_pt)
+		let n1 = sh_project_pt(csm4.cascades[ci + 1u64].light_vp, blend_pt)
+		assert(n0.x >= -1.0f32 && n0.x <= 1.0f32 && n0.y >= -1.0f32 && n0.y <= 1.0f32)
+		assert(n1.x >= -1.0f32 && n1.x <= 1.0f32 && n1.y >= -1.0f32 && n1.y <= 1.0f32)
+	}
+}
+
+test "csm4 fitted, orthographic, negative z_near, default vs explicit config, and mismatched owned-slice guards" {
+	let zero_o = spatial.WorldPos.new(0.0, 0.0, 0.0)
+	let zero_v = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	let sun_dir = spatial.Vec3.new(-0.55f32, 0.78f32, 0.42f32).normalize()
+	let cfg3 = sh_cfg(3u32, 90.0f32)
+	let cfg1 = sh_cfg(1u32, 120.0f32)
+
+	// 1. Fitted-bounds mode scales cascade widths by 2.2x, preserves max_distance, and disables cutoff when <= 0.
+	let cam_def = render.Camera3D.default()
+	let csm_fit3 = sh_csm(cam_def, 1.0f32, sun_dir, cfg3, 1024u32, 4.0f32, spatial.Vec3.new(1.0f32, 0.5f32, -2.0f32), 0.0f32)
+	assert(csm_fit3.fitted_radius == 4.0f32 && sh_approx(csm_fit3.cascades[0].width, 4.0f32 * 1.35f32 * 2.0f32, 1.0e-4f32))
+	assert(sh_approx(csm_fit3.cascades[1].width, csm_fit3.cascades[0].width * 2.2f32, 1.0e-3f32))
+	let p_fit3 = render.pack_csm4_uniform_bytes(csm_fit3)
+	assert(p_fit3.len() == 336u64 && sh_approx(sh_read_f32(p_fit3.view_of(), 324u64), 1.0f32, 1.0e-5f32))
+
+	let cam_persp = sh_cam(zero_o, spatial.Vec3.new(0.0f32, 2.0f32, 10.0f32), zero_v, 1.0f32, 0.1f32, 200.0f32, 0.0f32)
+	let csm_fit1 = sh_csm(cam_persp, 1.5f32, sun_dir, cfg1, 1024u32, 1.0f32, zero_v, 0.0f32)
+	assert(csm_fit1.fitted_radius == 1.0f32 && sh_approx(csm_fit1.cascades[0].width, 2.7f32, 1.0e-4f32) && csm_fit1.max_distance == 120.0f32)
+	assert(sh_approx(sh_read_f32(render.pack_csm4_uniform_bytes(csm_fit1).view_of(), 328u64), 120.0f32, 1.0e-4f32))
+	assert(sh_csm(cam_persp, 1.5f32, sun_dir, sh_cfg(1u32, 0.0f32), 1024u32, 1.0f32, zero_v, 0.0f32).max_distance == 0.0f32)
+
+	// 2. Orthographic 3-cascade and 1-cascade preserve max_distance and fit frustum uniformly over depth.
+	let csm_o3 = sh_csm(render.Camera3D { ortho_height: 12.0f32, ..cam_def }, 1.0f32, sun_dir, cfg3, 1024u32, 0.0f32, zero_v, 0.0f32)
+	assert(csm_o3.fitted_radius == 0.0f32 && csm_o3.max_distance == 90.0f32)
+	assert(sh_approx(csm_o3.cascades[0].split_far, 0.1f32 + 89.9f32 / 3.0f32, 1.0e-4f32))
+	assert(sh_approx(csm_o3.cascades[1].split_far, 0.1f32 + 89.9f32 * 2.0f32 / 3.0f32, 1.0e-4f32) && sh_approx(csm_o3.cascades[2].split_far, 90.0f32, 1.0e-4f32))
+	assert(sh_approx(sh_read_f32(render.pack_csm4_uniform_bytes(csm_o3).view_of(), 324u64), 0.0f32, 1.0e-5f32))
+
+	let csm_o1 = sh_csm(render.Camera3D { ortho_height: 4.0f32, ..cam_persp }, 1.0f32, sun_dir, cfg1, 1024u32, 0.0f32, zero_v, 0.0f32)
+	assert(csm_o1.fitted_radius == 0.0f32 && csm_o1.max_distance == 120.0f32)
+	assert(sh_approx(sh_read_f32(render.pack_csm4_uniform_bytes(csm_o1).view_of(), 328u64), 120.0f32, 1.0e-4f32))
+
+	// 3. Explicit orthographic fitting is independent of cam.target; explicit fitted radius honors shadow_center.
+	let cfg_o40 = sh_cfg(1u32, 40.0f32)
+	let cam_t0 = sh_cam(zero_o, spatial.Vec3.new(0.0f32, 0.0f32, 20.0f32), zero_v, 1.0f32, 0.1f32, 100.0f32, 4.0f32)
+	let cam_t19 = render.Camera3D { target: spatial.Vec3.new(0.0f32, 0.0f32, 19.0f32), ..cam_t0 }
+	let csm_t0 = sh_csm(cam_t0, 1.0f32, sun_dir, cfg_o40, 1024u32, 0.0f32, zero_v, 0.0f32)
+	let csm_t19 = sh_csm(cam_t19, 1.0f32, sun_dir, cfg_o40, 1024u32, 0.0f32, zero_v, 0.0f32)
+	sh_assert_csm_equal(csm_t0, csm_t19, 1u64)
+	assert(csm_t0.fitted_radius == 0.0f32 && sh_approx(csm_t0.cascades[0].split_far, 40.0f32, 1.0e-5f32))
+	let depth_samples = [spatial.Vec3.new(0.0f32, 0.0f32, 19.8f32), zero_v, spatial.Vec3.new(0.0f32, 0.0f32, -19.8f32)]
+	for si in 0u64..depth_samples.len() { assert(sh_ndc_in_box(sh_project_pt(csm_t19.cascades[0].light_vp, depth_samples[si]))) }
+
+	let explicit_ctr = spatial.Vec3.new(5.0f32, -2.0f32, 3.0f32)
+	let csm_ofit = sh_csm(cam_t19, 1.0f32, sun_dir, cfg_o40, 1024u32, 1.0f32, explicit_ctr, 0.0f32)
+	assert(csm_ofit.fitted_radius == 1.0f32 && sh_approx(csm_ofit.cascades[0].width, 2.7f32, 1.0e-4f32))
+	let ndc_ec = sh_project_pt(csm_ofit.cascades[0].light_vp, explicit_ctr)
+	assert(std.f32.abs(ndc_ec.x) < 0.05f32 && std.f32.abs(ndc_ec.y) < 0.05f32 && ndc_ec.z >= 0.0f32 && ndc_ec.z <= 1.0f32)
+
+	// 4. Default .None ortho fitting is independent of cam.target; negative z_near with max_distance = 0 falls back to z_far.
+	let sc0 = render.PbrScene.new()
+	sc0.csm_config = .None
+	sc0.camera = sh_cam(zero_o, spatial.Vec3.new(0.0f32, 0.0f32, 80.0f32), zero_v, 0.75f32, 0.1f32, 120.0f32, 4.0f32)
+	let sc79 = render.PbrScene.new()
+	sc79.csm_config = .None
+	sc79.camera = render.Camera3D { target: spatial.Vec3.new(0.0f32, 0.0f32, 79.0f32), ..sc0.camera }
+	let c0 = sh_csm_core(sc0, 1.0f32, 1024u32)
+	let c79 = sh_csm_core(sc79, 1.0f32, 1024u32)
+	sh_assert_csm_equal(c0, c79, 2u64)
+	assert(c0.fitted_radius == 0.0f32 && c0.count == 2u32 && sh_approx(c0.max_distance, 120.0f32, 1.0e-5f32))
+
+	let cam_neg = sh_cam(zero_o, spatial.Vec3.new(0.0f32, 0.0f32, 20.0f32), zero_v, 0.75f32, -5.0f32, 100.0f32, 4.0f32)
+	let csm_neg = sh_csm(cam_neg, 1.0f32, spatial.Vec3.new(0.5f32, 0.0f32, 0.8660254f32).normalize(), sh_cfg(1u32, 0.0f32), 1024u32, 0.0f32, zero_v, 0.0f32)
+	assert(csm_neg.fitted_radius == 0.0f32 && sh_approx(csm_neg.max_distance, 100.0f32, 1.0e-5f32) && sh_approx(csm_neg.cascades[0].split_far, 100.0f32, 1.0e-5f32))
+
+	// 5. compute_scene_csm_cascades_core unifies 2-cascade default and explicit CsmConfig, and guards mismatched owned slices.
+	let sc_u = render.PbrScene.new()
+	sc_u.csm_split_dist = 24.0f32
+	let c4_def = sh_csm_core(sc_u, 1.5f32, 1024u32)
+	assert(c4_def.count == 2u32 && c4_def.max_distance == 0.0f32 && sh_approx(c4_def.cascades[0].split_far, 24.0f32, 1.0e-4f32))
+	sc_u.csm_config = .Some(sh_cfg(4u32, 100.0f32))
+	let c4_cfg = sh_csm_core(sc_u, 1.5f32, 1024u32)
+	assert(c4_cfg.count == 4u32 && sh_approx(c4_cfg.max_distance, 100.0f32, 1.0e-4f32))
+
+	let sc_g = render.PbrScene.new()
+	sc_g.add_draw(render.PbrMeshDraw { mesh_handle: render.MeshHandle { id: 0u32, gen: 1u32 }, model: spatial.Mat4.identity(), material: render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) } })
+	let gens: Vec<u32> = [1u32]; let eb: Vec<bool> = []; let ev: Vec<spatial.Vec3> = []; let ef: Vec<f32> = []; let alive: Vec<bool> = [true]
+	assert(resolve_static_draw_local_bounds_unchecked(sc_g.draws[0], sc_g.custom_meshes.view_of(), gens.view_of(), eb.view_of(), ev.view_of(), ef.view_of()).is_some())
+	assert(resolve_static_draw_local_bounds_unchecked(sc_g.draws[0], sc_g.custom_meshes.view_of(), gens.view_of(), alive.view_of(), ev.view_of(), ef.view_of()).is_some())
+	let csm_g = compute_scene_csm_cascades_core(sc_g, 1.5f32, 512u32, gens.view_of(), eb.view_of(), ev.view_of(), ef.view_of())
+	assert(csm_g.count == 2u32 && std.f32.is_finite(csm_g.cascades[0].width) && csm_g.cascades[0].width > 0.0f32)
+}
+
+test "local shadow atlas allocates non-overlapping 4x4 tiles, handles co-located spots, cap, and spot texel bias" {
+	let down = spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+	let empty_entries: Vec<render.LocalShadowEntry> = []
+	let empty_buf = render.pack_local_shadow_buffer(empty_entries.view_of())
+	assert(empty_buf.len() == render.GPU_LOCAL_SHADOW_STRIDE && sh_read_f32(empty_buf.view_of(), 112u64) == 0.0f32)
+
+	// 1. Mixed 3 spots + 4 WorldPos points -> 7 entries, 11 non-overlapping UV rects, camera-relative WorldPos.
+	let origin = spatial.WorldPos.new(100.0, 0.0, -50.0)
+	let mixed = sh_lights_new()
+	for i in 0..3u64 {
+		let sl = render.SpotLight { pos: spatial.Vec3.new(i.to_f32() * 2.0f32, 4.0f32, 0.0f32), dir: down, color: render.Color.rgb(1.0f32, 0.9f32, 0.8f32), intensity: 18.0f32, radius: 15.0f32 }
+		sh_lights_add(mut mixed, sl.resolved_pos(origin), sl.radius, true, sl.dir, sl.outer_cone_cos, 18.0f32)
+	}
+	for i in 0..4u64 {
+		let pl = render.PointLight {
+			pos: spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32), color: render.Color.rgb(0.6f32, 0.8f32, 1.0f32), intensity: 12.0f32, radius: 10.0f32,
+			world_pos: spatial.WorldPos.new(102.0 + i.to_f64(), 2.0, -48.0), has_world_pos: true,
+		}
+		sh_lights_add(mut mixed, pl.resolved_pos(origin), pl.radius, false, down, 0.0f32, 12.0f32)
+	}
+	let (spot_casters, point_casters, entries, idx_map) = sh_lights_alloc(mixed, 2048u32)
+	assert(spot_casters.len() == 3u64 && point_casters.len() == 4u64 && entries.len() == 7u64 && idx_map.len() == 7u64)
+	let all_rects: Vec<spatial.Vec4> = []
+	for i in 0..entries.len() {
+		let e = entries[i]
+		assert(sh_rect_in_unit(e.atlas_rect) && sh_approx(e.meta.w, 2048.0f32, 1.0e-4f32))
+		all_rects.push(e.atlas_rect)
+		if e.meta.x > 1.5f32 {
+			assert(sh_approx(e.meta.x, 2.0f32, 1.0e-5f32) && sh_approx(e.meta.z, render.point_shadow_near(e.pos_range.w), 1.0e-6f32) && sh_rect_in_unit(e.back_atlas_rect))
+			all_rects.push(e.back_atlas_rect)
+		} else {
+			assert(sh_approx(e.meta.x, 1.0f32, 1.0e-5f32) && e.back_atlas_rect.z == 0.0f32 && e.back_atlas_rect.w == 0.0f32)
+		}
+	}
+	assert(all_rects.len() == 11u64)
+	sh_assert_rects_disjoint(all_rects.view_of())
+	assert(sh_approx(point_casters[0].position.x, 2.0f32, 1.0e-4f32) && sh_approx(point_casters[0].position.y, 2.0f32, 1.0e-4f32) && sh_approx(point_casters[0].position.z, 2.0f32, 1.0e-4f32))
+	let packed_local = render.pack_local_shadow_buffer(entries.view_of())
+	assert(packed_local.len() == entries.len() * render.GPU_LOCAL_SHADOW_STRIDE && packed_local.len() % 128u64 == 0u64)
+
+	// 2. Capacity cap: 10 spots (score 20) + 10 points (score 10) -> 10 spots + 3 points = 16 tiles max.
+	let cap = sh_lights_new()
+	for i in 0..20u64 {
+		let is_sp = i < 10u64
+		let src = if is_sp { i % 3u64 } else { 3u64 + ((i - 10u64) % 4u64) }
+		sh_lights_add(mut cap, mixed.pos[src], mixed.rad[src], is_sp, mixed.dir[src], mixed.outer[src], if is_sp { 20.0f32 } else { 10.0f32 })
+	}
+	let (cap_spots, cap_points, cap_entries, _) = sh_lights_alloc(cap, 1024u32)
+	assert(cap_spots.len() == 10u64 && cap_points.len() == 3u64 && cap_entries.len() == 13u64)
+	assert(cap_spots.len() + cap_points.len() * 2u64 <= render.MAX_LOCAL_SHADOW_CASTERS)
+
+	// 3. Co-located spots get distinct indices, distinct light_vp, and non-overlapping tiles; zero-radius gets -1.
+	let co = sh_lights_new()
+	let shared = spatial.Vec3.new(0.0f32, 4.0f32, 0.0f32)
+	sh_lights_add(mut co, shared, 15.0f32, true, spatial.Vec3.new(-1.0f32, -1.0f32, 0.0f32), 0.8f32, 10.0f32)
+	sh_lights_add(mut co, shared, 15.0f32, true, spatial.Vec3.new(1.0f32, -1.0f32, 0.0f32), 0.8f32, 10.0f32)
+	sh_lights_add(mut co, spatial.Vec3.new(3.0f32, 2.0f32, -1.0f32), 10.0f32, false, down, 0.0f32, 10.0f32)
+	sh_lights_add(mut co, spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32), 0.0f32, false, down, 0.0f32, 10.0f32)
+	let (co_spots, co_pts, co_entries, co_map) = sh_lights_alloc(co, 1024u32)
+	assert(co_spots.len() == 2u64 && co_pts.len() == 1u64 && co_entries.len() == 3u64 && co_map.len() == 4u64)
+	assert(co_map[0] == 0i32 && co_map[1] == 1i32 && co_map[2] == 2i32 && co_map[3] == -1i32)
+	sh_assert_rects_disjoint([co_entries[0].atlas_rect, co_entries[1].atlas_rect, co_entries[2].atlas_rect])
+	assert(co_entries[0].light_vp != co_entries[1].light_vp)
+
+	// 4. Spot texel-footprint bias scales inversely with atlas dim and proportionally with tan(half_fov).
+	let bias_l = sh_lights_new()
+	sh_lights_add(mut bias_l, spatial.Vec3.new(0.0f32, 5.0f32, 0.0f32), 20.0f32, true, down, 0.9f32, 10.0f32)
+	sh_lights_add(mut bias_l, spatial.Vec3.new(4.0f32, 5.0f32, 0.0f32), 20.0f32, true, down, 0.5f32, 10.0f32)
+	let (_, _, e_512, _) = sh_lights_alloc(bias_l, 512u32)
+	let (_, _, e_2048, _) = sh_lights_alloc(bias_l, 2048u32)
+	let tan_n = std.f32.tan(std.f32.acos(0.9f32))
+	let tan_w = std.f32.tan(std.f32.acos(0.5f32))
+	assert(sh_approx(e_512[0].meta.z, (2.0f32 * tan_n) / (512.0f32 * 0.25f32), 1.0e-5f32))
+	assert(sh_approx(e_512[1].meta.z, (2.0f32 * tan_w) / (512.0f32 * 0.25f32), 1.0e-5f32))
+	assert(sh_approx(e_512[0].meta.z / e_2048[0].meta.z, 4.0f32, 1.0e-4f32) && sh_approx(e_512[1].meta.z / e_512[0].meta.z, tan_w / tan_n, 1.0e-4f32))
+}
+
+test "ranked local shadow allocator and compute_3d_stats_for_viewport spotlight culling parity" {
+	let shared_pos = spatial.Vec3.new(0.0f32, 4.0f32, 0.0f32)
+	let focus = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	let white = render.Color.rgb(1.0f32, 1.0f32, 1.0f32)
+	let down = spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+
+	// 1. 32 dim point lights (0.01) + 1 bright spotlight (140.0) in allocator and clustered CPU path.
+	let ranked = sh_lights_new()
+	let scene = render.PbrScene.new()
+	scene.local_shadows = true
+	scene.clustered_lights = true
+	scene.camera.target = focus
+	for _ in 0..32u64 {
+		sh_lights_add(mut ranked, shared_pos, 12.0f32, false, down, 0.0f32, light_contribution_score(shared_pos, focus, white, 0.01f32, 12.0f32))
+		scene.add_light(render.PointLight { pos: shared_pos, color: white, intensity: 0.01f32, radius: 12.0f32 })
+	}
+	sh_lights_add(mut ranked, shared_pos, 12.0f32, true, down, 0.6f32, light_contribution_score(shared_pos, focus, white, 140.0f32, 12.0f32))
+	scene.add_spot_light(render.SpotLight { pos: shared_pos, dir: down, color: white, intensity: 140.0f32, radius: 12.0f32, inner_cone_cos: 0.8f32, outer_cone_cos: 0.6f32 })
+
+	let (sc, pc, entries, idx_map) = sh_lights_alloc(ranked, 1024u32)
+	assert(idx_map.len() == 33u64 && idx_map[32] == 0i32 && sc.len() == 1u64 && pc.len() == 7u64 && entries.len() == 8u64)
+	assert(sh_approx(entries[0].meta.x, 1.0f32, 1.0e-5f32) && sh_approx(entries[0].meta.y, 32.0f32, 1.0e-5f32))
+	assert(sh_approx(entries[0].atlas_rect.x, 0.0f32, 1.0e-5f32) && sh_approx(entries[0].atlas_rect.y, 0.0f32, 1.0e-5f32))
+	let (cl_sc, cl_pc) = pbr_compute_local_shadows_cpu(scene, 128u32, 96u32, 1024u32)
+	assert(cl_sc.len() == 1u64 && cl_pc.len() == 7u64 && sh_approx(cl_sc[0].atlas_rect.x, 0.0f32, 1.0e-5f32) && sh_approx(cl_sc[0].atlas_rect.y, 0.0f32, 1.0e-5f32))
+
+	// 2. compute_3d_stats_for_viewport shares spotlight frusta and ranked shadow allocation with renderer.
+	let rw = render.RenderWorld.new()
+	rw.cull_frustum = true
+	rw.local_shadows = true
+	rw.camera_3d = sh_cam(spatial.WorldPos.new(0.0, 0.0, 0.0), spatial.Vec3.new(0.0f32, 2.0f32, 10.0f32), spatial.Vec3.new(0.0f32, 2.0f32, 0.0f32), 0.78f32, 0.1f32, 80.0f32, 0.0f32)
+	rw.shadow_bounds_radius = 2.0f32
+	rw.shadow_center = focus
+	rw.add_spot_light(render.SpotLight { pos: spatial.Vec3.new(40.0f32, 2.0f32, 0.0f32), dir: spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32), color: white, intensity: 100.0f32, radius: 15.0f32, inner_cone_cos: 0.90f32, outer_cone_cos: 0.80f32 })
+	rw.push_cube_3d(spatial.Transform3D { px: 35.0, py: 2.0, pz: 0.0 }, render.Color.rgb(0.8f32, 0.2f32, 0.2f32))
+	rw.push_cube_3d(spatial.Transform3D { px: 45.0, py: 2.0, pz: 0.0 }, render.Color.rgb(0.2f32, 0.8f32, 0.2f32))
+	assert(render.compute_3d_stats_for_viewport(rw, 128u32, 96u32).total_instances == 1u32)
+
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let _ = render.render_pbr_offscreen_cached(mut cache, rw.to_pbr_scene(), 128u32, 96u32)?
+		assert(cache.stats().instances_culled == 1u64)
+	}
+}
+
+test "point 6-face cubemap analytic projection, extreme/sub-cm radii, and wide-spot cubemap routing" {
+	let origin = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	let down = spatial.Vec3.new(0.0f32, -1.0f32, 0.0f32)
+
+	// 1. 6-face cubemap rects partition front (0..3) and top half of back (4..5) without overlap.
+	let front_rect = spatial.Vec4 { x: 0.25f32, y: 0.0f32, z: 0.25f32, w: 0.25f32 }
+	let back_rect = spatial.Vec4 { x: 0.5f32, y: 0.0f32, z: 0.25f32, w: 0.25f32 }
+	let face_rects: Vec<spatial.Vec4> = []
+	for fi in 0u32..6u32 {
+		let r = render.point_shadow_face_rect(front_rect, back_rect, fi)
+		assert(sh_rect_in_unit(r) && sh_approx(r.z, 0.125f32, 1.0e-6f32) && sh_approx(r.w, 0.125f32, 1.0e-6f32))
+		face_rects.push(r)
+	}
+	sh_assert_rects_disjoint(face_rects.view_of())
+
+	// 2. Interior points on all 6 faces match analytic dominant-axis WGSL projection, plus +Z ray repro.
+	let lpos = spatial.Vec3.new(1.5f32, -0.75f32, 2.25f32)
+	let zn = render.point_shadow_near(12.0f32)
+	assert(zn > 0.01f32 && zn < 3.0f32)
+	let rels: [spatial.Vec3; 6] = [
+		spatial.Vec3.new(3.2f32, 0.7f32, -1.1f32), spatial.Vec3.new(-2.8f32, -0.9f32, 0.6f32),
+		spatial.Vec3.new(0.4f32, 4.0f32, -1.5f32), spatial.Vec3.new(-1.2f32, -3.5f32, 0.8f32),
+		spatial.Vec3.new(-0.96f32, 0.0f32, 1.2f32), spatial.Vec3.new(0.9f32, -0.5f32, -2.4f32),
+	]
+	for fi in 0u32..6u32 {
+		let ndc_vp = sh_project_pt(render.point_shadow_face_vp(lpos, 12.0f32, fi), lpos.add(rels[fi.to_u64()]))
+		let ndc_ref = sh_point_face_analytic_ndc(rels[fi.to_u64()], fi, zn, 12.0f32)
+		assert(sh_approx(ndc_vp.x, ndc_ref.x, 1.0e-5f32) && sh_approx(ndc_vp.y, ndc_ref.y, 1.0e-5f32) && sh_approx(ndc_vp.z, ndc_ref.z, 1.0e-5f32) && sh_ndc_in_box(ndc_vp))
+	}
+	let vp_pz = render.point_shadow_face_vp(origin, 10.0f32, 4u32)
+	let zn_10 = render.point_shadow_near(10.0f32)
+	let p_blk = spatial.Vec3.new(-0.8f32, 0.0f32, 1.0f32)
+	let p_rcv = spatial.Vec3.new(-0.96f32, 0.0f32, 1.2f32)
+	let nb = sh_project_pt(vp_pz, p_blk); let nr = sh_project_pt(vp_pz, p_rcv)
+	let rb = sh_point_face_analytic_ndc(p_blk, 4u32, zn_10, 10.0f32); let rr = sh_point_face_analytic_ndc(p_rcv, 4u32, zn_10, 10.0f32)
+	assert(sh_approx(nb.x, rb.x, 1.0e-5f32) && sh_approx(nb.y, rb.y, 1.0e-5f32) && sh_approx(nb.z, rb.z, 1.0e-5f32))
+	assert(sh_approx(nr.x, rr.x, 1.0e-5f32) && sh_approx(nr.y, rr.y, 1.0e-5f32) && sh_approx(nr.z, rr.z, 1.0e-5f32))
+	assert(sh_approx(nb.x, nr.x, 1.0e-5f32) && sh_approx(nb.y, nr.y, 1.0e-5f32) && nb.z < nr.z)
+
+	// 3. Large radius (210), mid radii (10, 1), and sub-cm radii (0.0009..0.03) near/range contracts.
+	assert(sh_approx(render.point_shadow_range(210.0f32), 210.0f32, 1.0e-6f32) && sh_approx(render.point_shadow_near(210.0f32), 0.05f32, 1.0e-6f32))
+	let vp_210 = render.point_shadow_face_vp(origin, 210.0f32, 4u32)
+	let n_b210 = sh_project_pt(vp_210, spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32))
+	let n_r210 = sh_project_pt(vp_210, spatial.Vec3.new(0.0f32, 0.0f32, 2.0f32))
+	assert(n_b210.z > 0.0f32 && n_b210.z < n_r210.z && n_r210.z < 1.0f32)
+	assert(sh_approx(render.point_shadow_near(10.0f32), 0.05f32, 1.0e-6f32) && sh_approx(render.point_shadow_near(1.0f32), 0.005f32, 1.0e-6f32))
+
+	let small_radii: [f32; 7] = [0.0009f32, 0.0024f32, 0.0045f32, 0.005f32, 0.01f32, 0.02f32, 0.03f32]
+	for i in 0..7u64 {
+		let r = small_radii[i]
+		let near_s = render.point_shadow_near(r)
+		let spot_ns = render.spot_shadow_near(r, 0.9f32)
+		assert(sh_approx(render.point_shadow_range(r), r, 1.0e-7f32) && near_s > 0.0f32 && near_s <= r * 0.1f32)
+		assert(sh_approx(render.spot_shadow_range(r), r, 1.0e-7f32) && spot_ns > 0.0f32 && spot_ns <= r * 0.1f32)
+		let z_s = sh_project_pt(render.point_shadow_face_vp(origin, r, 4u32), spatial.Vec3.new(0.0f32, 0.0f32, r * 0.4f32)).z
+		assert(z_s > 0.0f32 && z_s < 1.0f32)
+	}
+	let sm = sh_lights_new()
+	sh_lights_add(mut sm, spatial.Vec3.new(0.0f32, 0.5f32, 0.0f32), 0.03f32, false, down, 0.0f32, 10.0f32)
+	sh_lights_add(mut sm, spatial.Vec3.new(1.0f32, 0.5f32, 0.0f32), 0.04f32, true, down, 0.7f32, 8.0f32)
+	let (sm_sc, sm_pc, sm_e, sm_map) = sh_lights_alloc(sm, 1024u32)
+	assert(sm_pc.len() == 1u64 && sm_sc.len() == 1u64 && sm_e.len() == 2u64 && sm_map[0] == 0i32 && sm_map[1] == 1i32)
+	assert(sh_approx(sm_pc[0].range, 0.03f32, 1.0e-6f32) && sh_approx(sm_e[0].pos_range.w, 0.03f32, 1.0e-6f32) && sh_approx(sm_e[0].meta.z, render.point_shadow_near(0.03f32), 1.0e-6f32))
+	assert(sh_approx(sm_e[1].pos_range.w, 0.04f32, 1.0e-6f32))
+	let spot_z = sh_project_pt(sm_e[1].light_vp, spatial.Vec3.new(1.0f32, 0.48f32, 0.0f32)).z
+	assert(spot_z > 0.0f32 && spot_z < 1.0f32)
+
+	// 4. spot_shadow_near cone scaling, back_atlas_rect.x packing, and SPOT_SHADOW_MIN_OUTER_COS = 0.05 cubemap routing.
+	let wide_near = render.spot_shadow_near(20.0f32, 0.05f32)
+	assert(sh_approx(wide_near, 0.005f32, 1.0e-6f32) && sh_approx(render.spot_shadow_near(200.0f32, 0.90f32), 0.09f32, 1.0e-6f32))
+	assert(sh_approx(render.spot_shadow_near(0.02f32, 0.05f32), 0.0001f32, 1.0e-6f32))
+	let micro_near = render.spot_shadow_near(0.0009f32, 0.90f32)
+	assert(micro_near > 0.0f32 && micro_near <= 0.00009f32)
+	let (cos_01, fov_01) = render.spot_shadow_cone_fov(0.01f32)
+	assert(sh_approx(cos_01, 0.05f32, 1.0e-6f32) && fov_01 > 3.04f32 && fov_01 <= 3.05f32)
+
+	let wide_l = sh_lights_new()
+	sh_lights_add(mut wide_l, spatial.Vec3.new(2.0f32, 0.0f32, 0.16f32), 20.0f32, true, spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32), 0.05f32, 100.0f32)
+	let (w_sc, _, w_e, w_map) = sh_lights_alloc(wide_l, 1024u32)
+	assert(w_sc.len() == 1u64 && w_e.len() == 1u64 && w_map[0] == 0i32)
+	assert(sh_approx(w_e[0].back_atlas_rect.x, wide_near, 1.0e-6f32) && w_e[0].back_atlas_rect.y == 0.0f32 && w_e[0].back_atlas_rect.z == 0.0f32 && w_e[0].back_atlas_rect.w == 0.0f32)
+	let blk_z = sh_project_pt(w_e[0].light_vp, spatial.Vec3.new(1.0f32, 0.0f32, 0.08f32)).z
+	let rcv_z = sh_project_pt(w_e[0].light_vp, origin).z
+	assert(blk_z > 0.0f32 && blk_z < rcv_z && rcv_z < 1.0f32)
+
+	let cubemap_cos: [f32; 2] = [0.01f32, 0.0f32]
+	for ci in 0..2u64 {
+		let hl = sh_lights_new()
+		sh_lights_add(mut hl, spatial.Vec3.new(2.0f32, 0.0f32, 0.16f32), 20.0f32, true, spatial.Vec3.new(0.0f32, 0.0f32, -1.0f32), cubemap_cos[ci], 100.0f32)
+		let (h_sc, h_pc, h_e, h_map) = sh_lights_alloc(hl, 1024u32)
+		assert(h_sc.is_empty() && h_pc.len() == 1u64 && h_e.len() == 1u64 && h_map[0] == 0i32)
+		assert(sh_approx(h_e[0].meta.x, 2.0f32, 1.0e-5f32) && sh_rect_in_unit(h_e[0].atlas_rect) && sh_rect_in_unit(h_e[0].back_atlas_rect))
+	}
+}
+
+test "LocalShadowGpuCache 12288B uniform buffer, lazy WithMaskColor dummy, atomic resize, and SH HDR f64 clamping" {
+	assert(render.LOCAL_SHADOW_UNIFORM_BUF_SIZE == 12288u64)
+
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let cache = local_shadow_cache_new()
+		defer local_shadow_cache_destroy(move cache)
+		local_shadow_cache_ensure_for(mut cache, 512u32, .DepthOnly)?
+		assert(cache.atlas_dim == 512u32 && cache.spot_u_bufs.len_linear() == 1u64 && cache.atlas.len_linear() == 1u64 && cache.point_dummy.is_empty_linear())
+
+		local_shadow_cache_ensure_for(mut cache, 512u32, .WithMaskColor)?
+		assert(cache.atlas.len_linear() == 1u64 && cache.spot_u_bufs.len_linear() == 1u64 && cache.point_dummy.len_linear() == 1u64)
+
+		local_shadow_cache_ensure_for(mut cache, 1024u32, .DepthOnly)?
+		assert(cache.atlas_dim == 1024u32 && cache.atlas.len_linear() == 1u64 && cache.point_dummy.len_linear() == 1u64 && cache.spot_u_bufs.len_linear() == 1u64)
+	}
+
+	let hdr_huge: Vec<f32> = []; let hdr_clamped: Vec<f32> = []
+	for _ in 0..32u64 {
+		hdr_huge.push(1.0e30f32); hdr_huge.push(1.0e30f32); hdr_huge.push(1.0e30f32); hdr_huge.push(1.0f32)
+		hdr_clamped.push(65000.0f32); hdr_clamped.push(65000.0f32); hdr_clamped.push(65000.0f32); hdr_clamped.push(1.0f32)
+	}
+	let sh_huge = render.project_equirect_or_hdr(hdr_huge.view_of(), 8u32, 4u32)
+	let sh_clamped = render.project_equirect_or_hdr(hdr_clamped.view_of(), 8u32, 4u32)
+	for k in 0..9u64 {
+		let a = sh_huge.coeffs[k]; let b = sh_clamped.coeffs[k]
+		assert(std.f32.is_finite(a.x) && std.f32.is_finite(a.y) && std.f32.is_finite(a.z))
+		assert(sh_approx(a.x, b.x, 1.0e-2f32) && sh_approx(a.y, b.y, 1.0e-2f32) && sh_approx(a.z, b.z, 1.0e-2f32))
+	}
+}

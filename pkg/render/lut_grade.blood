@@ -34,6 +34,8 @@ pub struct render.LutGradeUniforms {
 	pub domain_max: color.Rgb
 	pub lut_size: u32
 	pub intensity: f32
+	pub output_linear: bool = false
+	pub input_linear: bool = false
 }
 
 /// Standalone fullscreen WGSL post-grading shader that samples a 2D-unwrapped 3D LUT atlas.
@@ -41,6 +43,7 @@ pub const render.SHADER_LUT_GRADE_WGSL: str = r#"
 struct LutGradeUniforms {
 	domain_min: vec4<f32>,
 	domain_max: vec4<f32>,
+	options: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> grade: LutGradeUniforms;
@@ -89,15 +92,36 @@ fn sample_lut3d_2d(rgb: vec3<f32>) -> vec3<f32> {
 	return mix(s0, s1, b_frac);
 }
 
+fn lut_linear_to_srgb_ch(c: f32) -> f32 {
+	let x = max(c, 0.0);
+	return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
+}
+
+fn lut_linear_to_srgb_rgb(c: vec3<f32>) -> vec3<f32> {
+	return vec3<f32>(lut_linear_to_srgb_ch(c.r), lut_linear_to_srgb_ch(c.g), lut_linear_to_srgb_ch(c.b));
+}
+
+fn lut_srgb_to_linear_ch(c: f32) -> f32 {
+	let x = max(c, 0.0);
+	return select(pow((x + 0.055) / 1.055, 2.4), x / 12.92, x <= 0.04045);
+}
+
+fn lut_srgb_to_linear_rgb(c: vec3<f32>) -> vec3<f32> {
+	return vec3<f32>(lut_srgb_to_linear_ch(c.r), lut_srgb_to_linear_ch(c.g), lut_srgb_to_linear_ch(c.b));
+}
+
 @fragment
 fn fs_lut_grade(in: LutOut) -> @location(0) vec4<f32> {
 	let src = textureSampleLevel(src_tex, src_samp, in.uv, 0.0);
+	let src_srgb = select(src.rgb, lut_linear_to_srgb_rgb(src.rgb), grade.options.y > 0.5);
 	let strength = clamp(grade.domain_max.w, 0.0, 1.0);
-	if (strength <= 0.0) {
-		return src;
+	var out_rgb = src_srgb;
+	if (strength > 0.0) {
+		let graded = sample_lut3d_2d(src_srgb);
+		out_rgb = mix(src_srgb, graded, strength);
 	}
-	let graded = sample_lut3d_2d(src.rgb);
-	return vec4<f32>(mix(src.rgb, graded, strength), src.a);
+	out_rgb = select(out_rgb, lut_srgb_to_linear_rgb(out_rgb), grade.options.x > 0.5);
+	return vec4<f32>(out_rgb, src.a);
 }
 "#
 
@@ -398,19 +422,28 @@ pub fn render.pack_lut3d_rgba16f(lut: render.Lut3D) -> render.PackedLutTexture {
 	}
 }
 
-/// Builds `LutGradeUniforms` from a parsed `render.Lut3D` and blend `intensity`.
-pub fn render.LutGradeUniforms.from_lut(lut: render.Lut3D, intensity: f32) -> render.LutGradeUniforms {
+/// Builds `LutGradeUniforms` from a parsed `render.Lut3D`, blend `intensity`, `src_format`, and `dst_format`.
+/// Sets `input_linear` when `src_format` performs hardware sRGB decoding and `output_linear` when
+/// `dst_format` performs hardware sRGB encoding.
+pub fn render.LutGradeUniforms.from_lut_formats(
+	lut: render.Lut3D,
+	intensity: f32,
+	src_format: gpu_api.TextureFormat,
+	dst_format: gpu_api.TextureFormat,
+) -> render.LutGradeUniforms {
 	render.LutGradeUniforms {
 		domain_min: lut.domain_min,
 		domain_max: lut.domain_max,
 		lut_size: lut.size,
 		intensity: intensity,
+		output_linear: render.texture_format_is_srgb(dst_format),
+		input_linear: render.texture_format_is_srgb(src_format),
 	}
 }
 
-/// Packs `render.LutGradeUniforms` into a 32-byte little-endian WGSL uniform buffer payload.
+/// Packs `render.LutGradeUniforms` into a 48-byte little-endian WGSL uniform buffer payload.
 pub fn render.pack_lut_grade_uniforms(params: render.LutGradeUniforms) -> Vec<u8> {
-	let u = std.bytes.Bytes.with_capacity(32u64)
+	let u = std.bytes.Bytes.with_capacity(48u64)
 	lut_push_f32_le(mut u, params.domain_min.r)
 	lut_push_f32_le(mut u, params.domain_min.g)
 	lut_push_f32_le(mut u, params.domain_min.b)
@@ -419,6 +452,10 @@ pub fn render.pack_lut_grade_uniforms(params: render.LutGradeUniforms) -> Vec<u8
 	lut_push_f32_le(mut u, params.domain_max.g)
 	lut_push_f32_le(mut u, params.domain_max.b)
 	lut_push_f32_le(mut u, params.intensity)
+	lut_push_f32_le(mut u, if params.output_linear { 1.0f32 } else { 0.0f32 })
+	lut_push_f32_le(mut u, if params.input_linear { 1.0f32 } else { 0.0f32 })
+	lut_push_f32_le(mut u, 0.0f32)
+	lut_push_f32_le(mut u, 0.0f32)
 	std.bytes.Bytes.into_vec(move u)
 }
 
@@ -440,13 +477,15 @@ pub fn render.hash_lut3d(lut: render.Lut3D) -> u64 {
 
 /// Persistent GPU cache for the 3D LUT color-grading pass.
 /// Lazily compiles `SHADER_LUT_GRADE_WGSL`, caches offscreen (`.Rgba8Unorm`) and swapchain pipelines,
-/// reuses the 32-byte uniform buffer and intermediate post texture, and re-uploads the LUT texture
+/// reuses the 48-byte uniform buffer and intermediate post texture, and re-uploads the LUT texture
 /// only when its content hash, grid size, or storage format (`use_rgba16f`) changes.
 pub linear struct render.LutGpuCache {
 	pub shaders: Vec<gpu_api.Shader>
 	pub pipe_offscreen: Vec<gpu_api.Pipeline>
 	pub pipe_surface: Vec<gpu_api.Pipeline>
+	pub pipe_custom: Vec<gpu_api.Pipeline>
 	pub surface_format: gpu_api.TextureFormat
+	pub custom_format: gpu_api.TextureFormat = .Rgba8Unorm
 	pub u_lut_bufs: Vec<gpu_api.Buffer>
 	pub lut_tex: Vec<gpu_api.Texture>
 	pub post_tex: Vec<gpu_api.Texture>
@@ -465,7 +504,9 @@ pub fn render.LutGpuCache.new() -> render.LutGpuCache {
 		shaders: Vec.new_linear<gpu_api.Shader>(),
 		pipe_offscreen: Vec.new_linear<gpu_api.Pipeline>(),
 		pipe_surface: Vec.new_linear<gpu_api.Pipeline>(),
+		pipe_custom: Vec.new_linear<gpu_api.Pipeline>(),
 		surface_format: .Rgba8Unorm,
+		custom_format: .Rgba8Unorm,
 		u_lut_bufs: Vec.new_linear<gpu_api.Buffer>(),
 		lut_tex: Vec.new_linear<gpu_api.Texture>(),
 		post_tex: Vec.new_linear<gpu_api.Texture>(),
@@ -479,7 +520,7 @@ pub fn render.LutGpuCache.new() -> render.LutGpuCache {
 	}
 }
 
-/// Eagerly compiles the LUT shader, offscreen and swapchain pipelines, and 32-byte uniform buffer.
+/// Eagerly compiles the LUT shader, offscreen and swapchain pipelines, and 48-byte uniform buffer.
 pub fn render.LutGpuCache.init() -> render.LutGpuCache needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let cache = render.LutGpuCache.new()
 	errdefer render.LutGpuCache.destroy(move cache)
@@ -493,6 +534,7 @@ pub fn render.LutGpuCache.destroy(move cache: render.LutGpuCache) needs { gpu_ap
 		shaders,
 		pipe_offscreen,
 		pipe_surface,
+		pipe_custom,
 		u_lut_bufs,
 		lut_tex,
 		post_tex,
@@ -501,6 +543,7 @@ pub fn render.LutGpuCache.destroy(move cache: render.LutGpuCache) needs { gpu_ap
 	post_tex.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
 	lut_tex.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
 	u_lut_bufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	pipe_custom.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
 	pipe_surface.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
 	pipe_offscreen.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
 	shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
@@ -534,7 +577,7 @@ pub fn render.LutGpuCache.ensure_pipelines(mut cache: render.LutGpuCache) needs 
 	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe_sc)
 
 	let u_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
-		size: 32u64,
+		size: 48u64,
 		usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
 	})?
 
@@ -544,6 +587,29 @@ pub fn render.LutGpuCache.ensure_pipelines(mut cache: render.LutGpuCache) needs 
 	cache.surface_format = sc_fmt
 	cache.u_lut_bufs.push_linear(move u_buf)
 	cache.shader_compiles += 1u64
+}
+
+/// Ensures `cache.pipe_custom` holds a LUT render pipeline for `fmt`.
+/// Returns `.None` on cache hit or first creation, and `.Some(old_pipe)` when replacing a cached
+/// custom pipeline for a different format so callers can destroy or defer-retire it.
+pub fn render.LutGpuCache.ensure_custom_pipeline(
+	mut cache: render.LutGpuCache,
+	fmt: gpu_api.TextureFormat,
+) -> Option<gpu_api.Pipeline> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	render.LutGpuCache.ensure_pipelines(mut cache)?
+	if !cache.pipe_custom.is_empty_linear() && cache.custom_format == fmt {
+		return .None
+	}
+	let pipe = gpu_api.Gpu.create_render_pipeline(
+		cache.shaders[0],
+		"vs_lut_grade",
+		"fs_lut_grade",
+		gpu_api.RenderPipelineDesc { color_targets: [gpu_api.ColorTargetDesc { format: fmt, blend: .Opaque }] },
+	)?
+	let old = cache.pipe_custom.try_pop()
+	cache.pipe_custom.push_linear(move pipe)
+	cache.custom_format = fmt
+	move old
 }
 
 /// Ensures the uploaded 2D LUT atlas texture matches `(lut, use_rgba16f)` and skips upload on cache hit.
@@ -590,7 +656,9 @@ pub fn render.LutGpuCache.ensure_lut_texture(
 	cache.lut_uploads += 1u64
 }
 
-priv fn lut_ensure_post_texture(
+/// Ensures `cache.post_tex` matches `(width, height)` as an `Rgba8Unorm` render-attachment and
+/// sampled texture, reusing the existing allocation on cache hit and replacing it on resize.
+pub fn render.LutGpuCache.ensure_post_texture(
 	mut cache: render.LutGpuCache,
 	width: u32,
 	height: u32,
@@ -619,7 +687,7 @@ priv fn lut_submit_pass(
 	dst_target: gpu_api.TargetRef,
 ) needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let bgb = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u_lut, 0u64, 32u64)
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u_lut, 0u64, 48u64)
 	gpu_api.Gpu.bind_texture(mut bgb, 1u32, src_tex)
 	gpu_api.Gpu.bind_sampler(mut bgb, 2u32, true)
 	gpu_api.Gpu.bind_texture(mut bgb, 3u32, lut_tex)
@@ -648,6 +716,7 @@ priv fn lut_submit_pass(
 pub fn render.execute_lut_grade_cached(
 	mut lut_cache: render.LutGpuCache,
 	src_tex: gpu_api.Texture,
+	src_format: gpu_api.TextureFormat,
 	dst_target: gpu_api.TargetRef,
 	dst_format: gpu_api.TextureFormat,
 	lut: render.Lut3D,
@@ -657,7 +726,7 @@ pub fn render.execute_lut_grade_cached(
 	render.LutGpuCache.ensure_pipelines(mut lut_cache)?
 	render.LutGpuCache.ensure_lut_texture(mut lut_cache, lut, use_rgba16f)?
 
-	let u_bytes = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut(lut, intensity))
+	let u_bytes = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut_formats(lut, intensity, src_format, dst_format))
 	gpu_api.Gpu.write_buffer(mut lut_cache.u_lut_bufs[0], 0u64, u_bytes.view_of())
 
 	if dst_format == .Rgba8Unorm {
@@ -665,20 +734,17 @@ pub fn render.execute_lut_grade_cached(
 	} else if dst_format == lut_cache.surface_format {
 		lut_submit_pass(lut_cache.pipe_surface[0], lut_cache.u_lut_bufs[0], src_tex, lut_cache.lut_tex[0], dst_target)?
 	} else {
-		let custom_pipe = gpu_api.Gpu.create_render_pipeline(
-			lut_cache.shaders[0],
-			"vs_lut_grade",
-			"fs_lut_grade",
-			gpu_api.RenderPipelineDesc { color_targets: [gpu_api.ColorTargetDesc { format: dst_format, blend: .Opaque }] },
-		)?
-		defer gpu_api.Gpu.destroy_render_pipeline(move custom_pipe)
-		lut_submit_pass(custom_pipe, lut_cache.u_lut_bufs[0], src_tex, lut_cache.lut_tex[0], dst_target)?
+		if render.LutGpuCache.ensure_custom_pipeline(mut lut_cache, dst_format)? is .Some(old_pipe) {
+			gpu_api.Gpu.destroy_render_pipeline(move old_pipe)
+		}
+		lut_submit_pass(lut_cache.pipe_custom[0], lut_cache.u_lut_bufs[0], src_tex, lut_cache.lut_tex[0], dst_target)?
 	}
 }
 
-/// Executes the fullscreen 3D LUT color-grading pass from `src_tex` into `dst_target` with `dst_format`.
+/// Executes the fullscreen 3D LUT color-grading pass from `src_tex` (`src_format`) into `dst_target` (`dst_format`).
 pub fn render.execute_lut_grade_to_target(
 	src_tex: gpu_api.Texture,
+	src_format: gpu_api.TextureFormat,
 	dst_target: gpu_api.TargetRef,
 	dst_format: gpu_api.TextureFormat,
 	lut: render.Lut3D,
@@ -709,9 +775,9 @@ pub fn render.execute_lut_grade_to_target(
 		packed.pixels.view_of(),
 	)
 
-	let u_bytes = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut(lut, intensity))
+	let u_bytes = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut_formats(lut, intensity, src_format, dst_format))
 	let u_lut = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
-		size: 32u64,
+		size: 48u64,
 		usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST,
 	})?
 	defer gpu_api.Gpu.destroy_buffer(move u_lut)
@@ -728,7 +794,7 @@ pub fn render.execute_lut_grade_to_target(
 	defer gpu_api.Gpu.destroy_render_pipeline(move pipe)
 
 	let bgb = gpu_api.Gpu.begin_bind_group()
-	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u_lut, 0u64, 32u64)
+	gpu_api.Gpu.bind_buffer(mut bgb, 0u32, u_lut, 0u64, 48u64)
 	gpu_api.Gpu.bind_texture(mut bgb, 1u32, src_tex)
 	gpu_api.Gpu.bind_sampler(mut bgb, 2u32, true)
 	gpu_api.Gpu.bind_texture(mut bgb, 3u32, lut_tex)
@@ -748,113 +814,6 @@ pub fn render.execute_lut_grade_to_target(
 	gpu_api.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)
 	let enc_done = gpu_api.Gpu.end_render(move pass)
 	let cmd = gpu_api.Gpu.finish(move enc_done)
-	let fence = gpu_api.Gpu.submit(move cmd)?
-	gpu_api.Gpu.release_fence(move fence)
-}
-
-/// Executes the standalone fullscreen 3D LUT color-grading pass from `src_tex` into `dst_tex`.
-pub fn render.execute_lut_grade_pass(
-	src_tex: gpu_api.Texture,
-	dst_tex: gpu_api.Texture,
-	lut: render.Lut3D,
-	intensity: f32,
-	use_rgba16f: bool,
-) needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	render.execute_lut_grade_to_target(src_tex, dst_tex.target(), .Rgba8Unorm, lut, intensity, use_rgba16f)?
-}
-
-/// Finishes the PBR tonemap post pass and optionally applies a cached 3D `.cube` LUT pass when
-/// `lut_3d` is `.Some` with `lut_intensity > 0.0`. Skips the extra texture and pass otherwise.
-pub fn render.pbr_finish_post_pass(
-	mut lut_cache: render.LutGpuCache,
-	move enc_bloom: gpu_api.Encoder,
-	post_pipe: gpu_api.Pipeline,
-	post_pipe_offscreen: gpu_api.Pipeline,
-	bg_post: gpu_api.BindGroup,
-	dst_target: gpu_api.TargetRef,
-	dst_format: gpu_api.TextureFormat,
-	width: u32,
-	height: u32,
-	lut_3d: Option<render.Lut3D>,
-	lut_intensity: f32,
-) needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	if lut_intensity > 0.0f32 {
-		match lut_3d {
-			.Some(lut) => {
-				lut_ensure_post_texture(mut lut_cache, width, height) catch {
-					e => {
-						gpu_api.Gpu.discard_encoder(move enc_bloom)
-						fail e
-					}
-				}
-
-				let pass_post = gpu_api.Gpu.begin_render(
-					move enc_bloom,
-					gpu_api.RenderPassDesc {
-						color_attachments: [gpu_api.RenderColorAttachment { target: lut_cache.post_tex[0].target() }],
-					},
-				)
-				gpu_api.Gpu.set_render_pipeline(mut pass_post, post_pipe_offscreen)
-				gpu_api.Gpu.set_render_bind_group(mut pass_post, 0u32, bg_post)
-				gpu_api.Gpu.draw(mut pass_post, 3u32, 1u32, 0u32, 0u32)
-				let enc4 = gpu_api.Gpu.end_render(move pass_post)
-				let cmd = gpu_api.Gpu.finish(move enc4)
-				let fence = gpu_api.Gpu.submit(move cmd)?
-				gpu_api.Gpu.release_fence(move fence)
-
-				render.LutGpuCache.ensure_pipelines(mut lut_cache)?
-				render.LutGpuCache.ensure_lut_texture(mut lut_cache, lut, false)?
-				let u_bytes = render.pack_lut_grade_uniforms(render.LutGradeUniforms.from_lut(lut, lut_intensity))
-				gpu_api.Gpu.write_buffer(mut lut_cache.u_lut_bufs[0], 0u64, u_bytes.view_of())
-				if dst_format == .Rgba8Unorm {
-					lut_submit_pass(
-						lut_cache.pipe_offscreen[0],
-						lut_cache.u_lut_bufs[0],
-						lut_cache.post_tex[0],
-						lut_cache.lut_tex[0],
-						dst_target,
-					)?
-				} else if dst_format == lut_cache.surface_format {
-					lut_submit_pass(
-						lut_cache.pipe_surface[0],
-						lut_cache.u_lut_bufs[0],
-						lut_cache.post_tex[0],
-						lut_cache.lut_tex[0],
-						dst_target,
-					)?
-				} else {
-					let custom_pipe = gpu_api.Gpu.create_render_pipeline(
-						lut_cache.shaders[0],
-						"vs_lut_grade",
-						"fs_lut_grade",
-						gpu_api.RenderPipelineDesc { color_targets: [gpu_api.ColorTargetDesc { format: dst_format, blend: .Opaque }] },
-					)?
-					defer gpu_api.Gpu.destroy_render_pipeline(move custom_pipe)
-					lut_submit_pass(
-						custom_pipe,
-						lut_cache.u_lut_bufs[0],
-						lut_cache.post_tex[0],
-						lut_cache.lut_tex[0],
-						dst_target,
-					)?
-				}
-				return
-			}
-			.None => {}
-		}
-	}
-
-	let pass_post = gpu_api.Gpu.begin_render(
-		move enc_bloom,
-		gpu_api.RenderPassDesc {
-			color_attachments: [gpu_api.RenderColorAttachment { target: dst_target }],
-		},
-	)
-	gpu_api.Gpu.set_render_pipeline(mut pass_post, post_pipe)
-	gpu_api.Gpu.set_render_bind_group(mut pass_post, 0u32, bg_post)
-	gpu_api.Gpu.draw(mut pass_post, 3u32, 1u32, 0u32, 0u32)
-	let enc4 = gpu_api.Gpu.end_render(move pass_post)
-	let cmd = gpu_api.Gpu.finish(move enc4)
 	let fence = gpu_api.Gpu.submit(move cmd)?
 	gpu_api.Gpu.release_fence(move fence)
 }

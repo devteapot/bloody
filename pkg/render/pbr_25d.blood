@@ -128,12 +128,17 @@ pub fn render.PbrScene.register_hashed_texture_with_sampler(
 	id
 }
 
-/// Converts an sRGB color into linear space (`rgb^2.2`), preserving alpha.
+priv fn srgb_ch_to_linear(v: f32) -> f32 {
+	let x = std.f32.max(v, 0.0f32)
+	if x <= 0.04045f32 { x / 12.92f32 } else { std.f32.pow((x + 0.055f32) / 1.055f32, 2.4f32) }
+}
+
+/// Converts an sRGB color into linear space (IEC 61966-2-1), preserving alpha.
 pub fn render.srgb_to_linear_color(c: render.Color) -> render.Color {
 	render.Color {
-		r: std.f32.pow(std.f32.max(c.r, 0.0f32), 2.2f32),
-		g: std.f32.pow(std.f32.max(c.g, 0.0f32), 2.2f32),
-		b: std.f32.pow(std.f32.max(c.b, 0.0f32), 2.2f32),
+		r: srgb_ch_to_linear(c.r),
+		g: srgb_ch_to_linear(c.g),
+		b: srgb_ch_to_linear(c.b),
 		a: c.a,
 	}
 }
@@ -146,7 +151,7 @@ priv fn sanitize_albedo_sampler(sampler: gpu_api.SamplerMode) -> gpu_api.Sampler
 }
 
 priv fn validate_texture_data(tex: assets.TextureData) -> bool {
-	if tex.width == 0u32 || tex.height == 0u32 {
+	if tex.width == 0u32 || tex.height == 0u32 || tex.width > MIP_MAX_TEXTURE_DIM || tex.height > MIP_MAX_TEXTURE_DIM {
 		return false
 	}
 	let pixels = tex.width.to_u64() * tex.height.to_u64()
@@ -166,10 +171,11 @@ priv fn upsert_reserved_texture(
 	if !validate_texture_data(tex) {
 		return false
 	}
+	let resolved_hash = if hash != 0u64 { hash } else { render.hash_texture_data(tex) }
 	let entry = render.ReservedTextureEntry {
 		slot_id: slot_id,
 		texture: move tex,
-		hash: hash,
+		hash: resolved_hash,
 		sampler: sanitize_albedo_sampler(sampler),
 	}
 	let existing: Option<u64> = for i in 0..reserved.len() {
@@ -226,6 +232,117 @@ pub fn render.PbrScene.sampler_for_texture(scene: render.PbrScene, tex_id: u32) 
 	.LinearRepeat
 }
 
+@derive(Copy, std.Eq)
+priv enum PbrTexSlotRole {
+	Albedo
+	Normal
+	LinearData
+	Emissive
+}
+
+priv fn pbr_role_mip_mode(role: PbrTexSlotRole) -> render.MipFilterMode {
+	match role {
+		.Albedo | .Emissive => .SrgbAlbedo,
+		.Normal => .NormalMap,
+		.LinearData => .LinearData,
+	}
+}
+
+priv fn pbr_retire_texture(mut cache: render.GpuCache, move old_t: gpu_api.Texture) needs { gpu_api.Gpu } {
+	if cache.has_pending_frame {
+		cache.frame_texs.push_linear(move old_t)
+	} else {
+		gpu_api.Gpu.destroy_texture(move old_t)
+	}
+}
+
+priv fn pbr_next_reserved_gen(mut cache: render.GpuCache, slot_id: u32) -> u64 {
+	let next = (cache.reserved_gens.lookup(slot_id) ?? 0u64) + 1u64
+	cache.reserved_gens.insert(slot_id, next)
+	next
+}
+
+priv fn pbr_remove_tex_slot(mut cache: render.GpuCache, idx: u64) needs { gpu_api.Gpu } {
+	let last = cache.tex_handles.len_linear() - 1u64
+	if idx != last {
+		cache.tex_ids[idx] = cache.tex_ids[last]
+		cache.tex_keys[idx] = cache.tex_keys[last]
+		cache.tex_hashes[idx] = cache.tex_hashes[last]
+		cache.tex_gens[idx] = cache.tex_gens[last]
+		cache.tex_samplers[idx] = cache.tex_samplers[last]
+		cache.tex_handles.swap(idx, last)
+	}
+	let _ = cache.tex_ids.try_pop()
+	let _ = cache.tex_keys.try_pop()
+	let _ = cache.tex_hashes.try_pop()
+	let _ = cache.tex_gens.try_pop()
+	let _ = cache.tex_samplers.try_pop()
+	if cache.tex_handles.try_pop() is .Some(old_t) {
+		pbr_retire_texture(mut cache, move old_t)
+	}
+}
+
+priv fn pbr_evict_stale_reserved_variants(mut cache: render.GpuCache, slot_id: u32, keep_gen: u64) needs { gpu_api.Gpu } {
+	let i = 0u64
+	while i < cache.tex_ids.len() {
+		if cache.tex_ids[i] == slot_id && cache.tex_gens[i] != keep_gen {
+			pbr_remove_tex_slot(mut cache, i)
+		} else {
+			i += 1u64
+		}
+	}
+}
+
+priv fn pbr_sync_scene_reserved_textures(
+	mut cache: render.GpuCache,
+	reserved_textures: Vec<render.ReservedTextureEntry>,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if reserved_textures.is_empty() {
+		return ()
+	}
+	let caps = gpu_api.Gpu.capabilities()
+	let max_dim = if caps.max_texture_dim > 0u32 && caps.max_texture_dim < MIP_MAX_TEXTURE_DIM {
+		caps.max_texture_dim
+	} else {
+		MIP_MAX_TEXTURE_DIM
+	}
+	for i in 0..reserved_textures.len() {
+		let r = reserved_textures[i]
+		if r.slot_id < render.RESERVED_SLOT_MIN || r.slot_id > render.RESERVED_SLOT_MAX {
+			fail gpu_api.Error.BadState
+		}
+		if !validate_texture_data(r.texture) || r.texture.width > max_dim || r.texture.height > max_dim {
+			fail gpu_api.Error.BadState
+		}
+	}
+	for i in 0..reserved_textures.len() {
+		let r = reserved_textures[i]
+		let rs = sanitize_albedo_sampler(r.sampler)
+		let thash = if r.hash != 0u64 { r.hash } else { render.hash_texture_data(r.texture) }
+		let cur_gen = cache.reserved_gens.lookup(r.slot_id) ?? 0u64
+		let prev_hash = cache.reserved_hashes.lookup(r.slot_id) ?? 0u64
+		let unchanged = cur_gen != 0u64 && prev_hash == thash
+		if unchanged {
+			// Keep cached pixels untouched; update sampler metadata independently.
+			cache.reserved_samplers.insert(r.slot_id, rs)
+			for j in 0..cache.tex_ids.len() {
+				if cache.tex_ids[j] == r.slot_id {
+					cache.tex_samplers[j] = rs
+				}
+			}
+		} else {
+			// Evict stale variants up front before batches retain texture indices; defer GPU
+			// uploads to the exact role/mip variants actually bound by the scene's draws.
+			let ng = pbr_next_reserved_gen(mut cache, r.slot_id)
+			pbr_evict_stale_reserved_variants(mut cache, r.slot_id, ng)
+			cache.reserved_hashes.insert(r.slot_id, thash)
+			cache.reserved_dims.insert(r.slot_id, (r.texture.width, r.texture.height))
+			cache.reserved_sources.insert(r.slot_id, r.texture.clone())
+			cache.reserved_samplers.insert(r.slot_id, rs)
+		}
+	}
+}
+
 /// Uploads or updates a persistent reserved-slot texture (`RESERVED_SLOT_MIN..=RESERVED_SLOT_MAX`)
 /// and its albedo `gpu_api.SamplerMode` directly in `cache`.
 /// The stored sampler applies to albedo sampling (`PbrMaterial.tex_id`); normal, metallic-roughness,
@@ -247,43 +364,62 @@ pub fn render.GpuCache.upload_reserved_texture(
 		fail gpu_api.Error.BadState
 	}
 	let thash = render.hash_texture_data(tex)
-	if cache_find_u32(cache.tex_ids, slot_id) is .Some(slot) {
-		if cache.tex_hashes[slot] == thash {
+	let gen_mips = render.should_generate_mipmaps(tex.width, tex.height, sampler, .Auto)
+	let vkey = render.mip_variant_key(slot_id, .SrgbAlbedo, gen_mips)
+	let existing_slot: Option<u64> = match cache_find_u64(cache.tex_keys, vkey) {
+		.Some(s) => .Some(s),
+		.None => cache_find_u64(cache.tex_keys, render.mip_variant_key(slot_id, .SrgbAlbedo, !gen_mips)),
+	}
+	let cur_gen = cache.reserved_gens.lookup(slot_id) ?? 0u64
+	if existing_slot is .Some(slot) {
+		if cache.tex_hashes[slot] == thash && cache.tex_gens[slot] == cur_gen {
+			let keep_source = (cache.reserved_hashes.lookup(slot_id) ?? 0u64) == thash
+				&& cache.reserved_dims.lookup(slot_id).is_some()
+			if cache.tex_keys[slot] == vkey {
+				if !keep_source {
+					cache.reserved_hashes.insert(slot_id, thash)
+					cache.reserved_dims.insert(slot_id, (tex.width, tex.height))
+					cache.reserved_sources.insert(slot_id, tex.clone())
+				}
+				cache.reserved_samplers.insert(slot_id, sampler)
+				cache.tex_samplers[slot] = sampler
+				return ()
+			}
+			let gt = render.upload_texture_with_mips(tex.width, tex.height, tex.rgba.view_of(), .SrgbAlbedo, gen_mips)?
+			if !keep_source {
+				cache.reserved_hashes.insert(slot_id, thash)
+				cache.reserved_dims.insert(slot_id, (tex.width, tex.height))
+				cache.reserved_sources.insert(slot_id, tex.clone())
+			}
+			cache.reserved_samplers.insert(slot_id, sampler)
 			cache.tex_samplers[slot] = sampler
+			cache.tex_handles.push_linear(move gt)
+			let last = cache.tex_handles.len_linear() - 1u64
+			cache.tex_handles.swap(slot, last)
+			if cache.tex_handles.try_pop() is .Some(old_t) {
+				pbr_retire_texture(mut cache, move old_t)
+			}
+			cache.tex_keys[slot] = vkey
 			return ()
 		}
-		let gt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-			width: tex.width,
-			height: tex.height,
-			format: .Rgba8Unorm,
-			usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
-		})?
-		gpu_api.Gpu.write_texture_rgba8(mut gt, tex.width, tex.height, tex.rgba.view_of())
-		cache.tex_handles.push_linear(move gt)
-		let last = cache.tex_handles.len_linear() - 1u64
-		cache.tex_handles.swap(slot, last)
-		if cache.tex_handles.try_pop() is .Some(old_t) {
-			gpu_api.Gpu.destroy_texture(move old_t)
-		}
-		cache.tex_hashes[slot] = thash
-		cache.tex_samplers[slot] = sampler
-		return ()
 	}
-	let gt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-		width: tex.width,
-		height: tex.height,
-		format: .Rgba8Unorm,
-		usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
-	})?
-	gpu_api.Gpu.write_texture_rgba8(mut gt, tex.width, tex.height, tex.rgba.view_of())
+	let gt = render.upload_texture_with_mips(tex.width, tex.height, tex.rgba.view_of(), .SrgbAlbedo, gen_mips)?
+	let new_gen = pbr_next_reserved_gen(mut cache, slot_id)
+	pbr_evict_stale_reserved_variants(mut cache, slot_id, new_gen)
+	cache.reserved_hashes.insert(slot_id, thash)
+	cache.reserved_dims.insert(slot_id, (tex.width, tex.height))
+	cache.reserved_sources.insert(slot_id, tex.clone())
+	cache.reserved_samplers.insert(slot_id, sampler)
 	cache.tex_ids.push(slot_id)
+	cache.tex_keys.push(vkey)
 	cache.tex_hashes.push(thash)
+	cache.tex_gens.push(new_gen)
 	cache.tex_samplers.push(sampler)
 	cache.tex_handles.push_linear(move gt)
 }
 
-/// Evicts a cached reserved-slot texture (`RESERVED_SLOT_MIN..=RESERVED_SLOT_MAX`) and destroys its GPU handle.
-/// Returns `false` if `slot_id` is outside the reserved range or not cached.
+/// Evicts all cached state and GPU variant slots for reserved-slot texture `slot_id`
+/// (`RESERVED_SLOT_MIN..=RESERVED_SLOT_MAX`). Returns `false` if `slot_id` is out of range or absent.
 pub fn render.GpuCache.evict_reserved_texture(
 	mut cache: render.GpuCache,
 	slot_id: u32,
@@ -291,31 +427,28 @@ pub fn render.GpuCache.evict_reserved_texture(
 	if slot_id < render.RESERVED_SLOT_MIN || slot_id > render.RESERVED_SLOT_MAX {
 		return false
 	}
-	let .Some(idx) = cache_find_u32(cache.tex_ids, slot_id) else {
-		return false
+	let had_hash = cache.reserved_hashes.remove(slot_id).is_some()
+	let had_dims = cache.reserved_dims.remove(slot_id).is_some()
+	let had_source = cache.reserved_sources.remove(slot_id).is_some()
+	let had_sampler = cache.reserved_samplers.remove(slot_id).is_some()
+	let removed = had_hash || had_dims || had_source || had_sampler
+	while cache_find_u32(cache.tex_ids, slot_id) is .Some(idx) {
+		pbr_remove_tex_slot(mut cache, idx)
+		removed = true
 	}
-	let last = cache.tex_handles.len_linear() - 1u64
-	if idx != last {
-		cache.tex_ids[idx] = cache.tex_ids[last]
-		cache.tex_hashes[idx] = cache.tex_hashes[last]
-		cache.tex_samplers[idx] = cache.tex_samplers[last]
-		cache.tex_handles.swap(idx, last)
+	if removed {
+		let _ = pbr_next_reserved_gen(mut cache, slot_id)
 	}
-	let _ = cache.tex_ids.try_pop()
-	let _ = cache.tex_hashes.try_pop()
-	let _ = cache.tex_samplers.try_pop()
-	if cache.tex_handles.try_pop() is .Some(old_t) {
-		gpu_api.Gpu.destroy_texture(move old_t)
-	}
-	true
+	removed
 }
 
-/// Returns whether reserved texture `slot_id` (`RESERVED_SLOT_MIN..=RESERVED_SLOT_MAX`) is currently cached.
+/// Returns whether reserved texture `slot_id` (`RESERVED_SLOT_MIN..=RESERVED_SLOT_MAX`) is currently
+/// cached (either as a retained source or an uploaded GPU variant).
 pub fn render.GpuCache.has_reserved_texture(cache: render.GpuCache, slot_id: u32) -> bool {
 	if slot_id < render.RESERVED_SLOT_MIN || slot_id > render.RESERVED_SLOT_MAX {
 		return false
 	}
-	cache_find_u32(cache.tex_ids, slot_id).is_some()
+	cache_find_u32(cache.tex_ids, slot_id).is_some() || cache.reserved_dims.lookup(slot_id).is_some()
 }
 
 /// Returns the cached albedo `gpu_api.SamplerMode` for reserved texture `slot_id`, or `.None` if absent.
@@ -323,6 +456,9 @@ pub fn render.GpuCache.has_reserved_texture(cache: render.GpuCache, slot_id: u32
 pub fn render.GpuCache.reserved_texture_sampler(cache: render.GpuCache, slot_id: u32) -> Option<gpu_api.SamplerMode> {
 	if slot_id < render.RESERVED_SLOT_MIN || slot_id > render.RESERVED_SLOT_MAX {
 		return .None
+	}
+	if cache.reserved_samplers.lookup(slot_id) is .Some(s) {
+		return .Some(s)
 	}
 	match cache_find_u32(cache.tex_ids, slot_id) {
 		.Some(slot) => .Some(cache.tex_samplers[slot]),
@@ -564,8 +700,11 @@ pub fn render.RenderWorld.add_world_spot_light(
 	})
 }
 
-/// Converts a unified `render.RenderWorld` into a `render.PbrScene` ready for `GpuCache` rendering.
-pub fn render.RenderWorld.to_pbr_scene(rw: render.RenderWorld) -> render.PbrScene {
+priv fn render_world_to_pbr_scene_core(
+	rw: render.RenderWorld,
+	include_assets: bool,
+	include_large_cached: bool,
+) -> render.PbrScene {
 	let sun_dir = if rw.light_dir.len_sq() > 1e-8f32 {
 		rw.light_dir.normalize()
 	} else {
@@ -618,14 +757,62 @@ pub fn render.RenderWorld.to_pbr_scene(rw: render.RenderWorld) -> render.PbrScen
 		custom_skinned_meshes: rw.custom_skinned_meshes.clone(),
 		skin_palettes: rw.skin_palettes.clone(),
 		custom_meshes: rw.custom_meshes.clone(),
-		custom_textures: rw.custom_textures.clone(),
-		custom_hashes: rw.custom_texture_hashes.clone(),
-		custom_texture_samplers: rw.custom_texture_samplers.clone(),
-		reserved_textures: rw.reserved_textures.clone(),
-		reflection_probe: rw.reflection_probe,
-		lut_3d: rw.lut_3d.clone(),
+		custom_textures: if include_assets { rw.custom_textures.clone() } else { [] },
+		custom_hashes: if include_assets { rw.custom_texture_hashes.clone() } else { [] },
+		custom_texture_samplers: if include_assets { rw.custom_texture_samplers.clone() } else { [] },
+		reserved_textures: if include_assets && include_large_cached { rw.reserved_textures.clone() } else { [] },
+		reflection_probe: if include_assets { rw.reflection_probe } else { .None },
+		hdr_env: if include_assets && include_large_cached { rw.hdr_env.clone() } else { .None },
+		env_source: rw.env_source,
+		env_intensity: rw.env_intensity,
+		draw_skybox: rw.draw_skybox,
+		csm_config: rw.csm_config,
+		local_shadows: rw.local_shadows,
+		taa: rw.taa,
+		texture_mip_policies: if include_assets { rw.texture_mip_policies.clone() } else { [] },
+		lut_3d: if include_assets { rw.lut_3d.clone() } else { .None },
 		lut_intensity: rw.lut_intensity,
 	}
+}
+
+/// Converts a unified `render.RenderWorld` into a `render.PbrScene` ready for `GpuCache` rendering.
+pub fn render.RenderWorld.to_pbr_scene(rw: render.RenderWorld) -> render.PbrScene {
+	render_world_to_pbr_scene_core(rw, true, true)
+}
+
+/// Converts `rw` into a lightweight `render.PbrScene` for statistics queries without cloning large
+/// HDR environment maps or texture pixel buffers.
+pub fn render.RenderWorld.to_pbr_scene_for_stats(rw: render.RenderWorld) -> render.PbrScene {
+	render_world_to_pbr_scene_core(rw, false, false)
+}
+
+priv fn render_world_prepare_pbr_scene(
+	mut cache: render.GpuCache,
+	rw: render.RenderWorld,
+) -> render.PbrScene needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.has_pending_frame {
+		fail gpu_api.Error.BadState
+	}
+	pbr_sync_scene_reserved_textures(mut cache, rw.reserved_textures)?
+	let prewarmed_hash: u64 = if rw.hdr_env is .Some(env) {
+		if env.width() > 0u32 && env.height() > 0u32 {
+			let _ = ibl_cache_ensure_env_source(
+				mut cache.ibl_cache,
+				rw.hdr_env,
+				rw.env_source,
+				rw.env_intensity,
+				rw.reflection_probe,
+			)?
+			env.hash()
+		} else {
+			0u64
+		}
+	} else {
+		0u64
+	}
+	let scene = render_world_to_pbr_scene_core(rw, true, false)
+	scene.prewarmed_env_hash = prewarmed_hash
+	scene
 }
 
 /// Renders `rw`'s 3D PBR scene into `target` of format `target_format` via `cache`.
@@ -637,7 +824,7 @@ pub fn render.render_world_pbr_to_target(
 	width: u32,
 	height: u32,
 ) needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let scene = rw.to_pbr_scene()
+	let scene = render_world_prepare_pbr_scene(mut cache, rw)?
 	render.render_pbr_to_target(mut cache, scene, target, target_format, width, height)?
 }
 
@@ -648,7 +835,8 @@ pub fn render.render_world_pbr_offscreen(
 	width: u32,
 	height: u32,
 ) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let scene = rw.to_pbr_scene()
+	let _ = render.checked_align_bpr(width)?
+	let scene = render_world_prepare_pbr_scene(mut cache, rw)?
 	render.render_pbr_offscreen_cached(mut cache, scene, width, height)?
 }
 
@@ -657,7 +845,7 @@ pub fn render.render_world_pbr_to_surface(
 	mut cache: render.GpuCache,
 	rw: render.RenderWorld,
 ) needs { gpu_api.Gpu } fails { gpu_api.Error } {
-	let scene = rw.to_pbr_scene()
+	let scene = render_world_prepare_pbr_scene(mut cache, rw)?
 	render.render_pbr_to_surface_cached(mut cache, scene)?
 }
 
@@ -668,6 +856,7 @@ pub fn render.PbrScene.apply_pixel_art_preset(mut scene: render.PbrScene) {
 	scene.bloom_strength = 0.0f32
 	scene.vignette = 0.0f32
 	scene.fxaa = false
+	scene.taa = render.TaaConfig {}
 	scene.ao_radius = 0.0f32
 	scene.lut_3d = .None
 	scene.fog_near = 0.0f32

@@ -1,0 +1,928 @@
+namespace render
+
+priv const IBL_PI: f32 = 3.14159265359f32
+priv const IBL_TWO_PI: f32 = 6.28318530718f32
+priv const IBL_F16_MAX: f32 = 65000.0f32
+priv const IBL_MAX_ENV_DIM: u32 = 4096u32
+priv const IBL_MAX_ENV_PIXELS: u64 = 8388608u64
+priv const IBL_MAX_PROC_PIXELS: u64 = 2097152u64
+priv const IBL_MAX_PMREM_BASE: u32 = 512u32
+priv const IBL_MAX_PMREM_SAMPLES: u32 = 1024u32
+priv const IBL_STUDIO_HASH_SEED: u64 = 0x5354_5544_494F_454Eu64
+priv const IBL_STUDIO_HASH_TAG: u64 = 0x8000_0000_0000_0000u64
+
+/// Procedural environment source cached by `IblGpuCache`.
+@derive(Copy, bloody_core.CanonicalEq, std.Show, std.Json)
+pub enum render.EnvSource {
+	None
+	StudioSoftbox(render.Color)
+}
+
+/// Default per-face base resolution for CPU-prefiltered HDR PMREM cubemaps.
+pub const render.PMREM_BASE_SIZE: u32 = 64u32
+
+/// Default mip count for PMREM cubemaps (64, 32, 16, 8, 4).
+pub const render.PMREM_MIP_LEVELS: u32 = 5u32
+
+/// Linear floating-point equirectangular HDR environment map (4 `f32` channels per pixel, `a = 1.0`).
+@derive(bloody_core.CanonicalEq, std.Show)
+pub struct render.HdrEnvMap {
+	priv width: u32
+	priv height: u32
+	priv rgba: Vec<f32>
+	priv hash: u64
+}
+
+/// Returns the environment map width in pixels.
+pub fn render.HdrEnvMap.width(env: render.HdrEnvMap) -> u32 {
+	env.width
+}
+
+/// Returns the environment map height in pixels.
+pub fn render.HdrEnvMap.height(env: render.HdrEnvMap) -> u32 {
+	env.height
+}
+
+/// Returns the number of `f32` channel elements stored in the environment map.
+pub fn render.HdrEnvMap.rgba_len(env: render.HdrEnvMap) -> u64 {
+	env.rgba.len()
+}
+
+/// Returns the 63-bit content hash for the environment map.
+pub fn render.HdrEnvMap.hash(env: render.HdrEnvMap) -> u64 {
+	env.hash
+}
+
+/// One packed `Rgba16Float` cubemap face at a specific mip level (8 bytes per texel).
+@derive(bloody_core.CanonicalEq, std.Show)
+pub struct render.PmremFaceMip {
+	pub mip_level: u32
+	pub face: u32
+	pub size: u32
+	pub rgba16f_bytes: Vec<u8>
+}
+
+/// GGX importance-sampled PMREM cubemap payload plus L2 spherical harmonics irradiance.
+@derive(bloody_core.CanonicalEq, std.Show)
+pub struct render.PmremCubemapData {
+	pub base_size: u32
+	pub mip_levels: u32
+	pub sh: render.ShIrradiance9
+	pub mips: Vec<render.PmremFaceMip>
+	pub hash: u64
+}
+
+priv fn ibl_sanitize_hdr(v: f32) -> f32 {
+	if !std.f32.is_finite(v) || v <= 0.0f32 {
+		0.0f32
+	} else if v > IBL_F16_MAX {
+		IBL_F16_MAX
+	} else {
+		v
+	}
+}
+
+priv fn ibl_clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+	if !(v > lo) { lo } else if v > hi { hi } else { v }
+}
+
+priv fn ibl_env_dimensions_valid(width: u32, height: u32, rgba_len: u64) -> bool {
+	if width == 0u32 || height == 0u32 || width > IBL_MAX_ENV_DIM || height > IBL_MAX_ENV_DIM {
+		return false
+	}
+	let pixels = width.to_u64() * height.to_u64()
+	pixels <= IBL_MAX_ENV_PIXELS && rgba_len / 4u64 >= pixels
+}
+
+priv fn ibl_max_mip_levels(base_size: u32) -> u32 {
+	if base_size <= 1u32 {
+		return 1u32
+	}
+	let levels: u32 = 1u32
+	let s = base_size
+	while s > 1u32 {
+		s = s >> 1u32
+		levels += 1u32
+	}
+	levels
+}
+
+priv fn ibl_smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+	let t = ibl_clamp_f32((x - edge0) / (edge1 - edge0), 0.0f32, 1.0f32)
+	t * t * (3.0f32 - 2.0f32 * t)
+}
+
+priv fn ibl_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+priv fn ibl_push_f16_le(mut out: std.bytes.Bytes, v: f32) {
+	let clamped = ibl_sanitize_hdr(v)
+	out.push_u16_le(std.f16.to_bits(clamped.to_f16()))
+}
+
+@overflow(wrap)
+priv fn ibl_fnv1a_hdr(width: u32, height: u32, rgba: [f32]) -> u64 {
+	let h: u64 = 14695981039346656037u64
+	let prime: u64 = 1099511628211u64
+	h = (h ^ width.to_u64()) * prime
+	h = (h ^ height.to_u64()) * prime
+	let count = if width <= IBL_MAX_ENV_DIM && height <= IBL_MAX_ENV_DIM {
+		let pixels = width.to_u64() * height.to_u64()
+		let bounded = if pixels <= IBL_MAX_ENV_PIXELS { pixels } else { IBL_MAX_ENV_PIXELS }
+		let expected = bounded * 4u64
+		if rgba.len() < expected { rgba.len() } else { expected }
+	} else {
+		rgba.len()
+	}
+	for i in 0..count {
+		h = (h ^ std.f32.to_bits(rgba[i]).to_u64()) * prime
+	}
+	if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn ibl_content_hash(width: u32, height: u32, rgba: [f32]) -> u64 {
+	let h = ibl_fnv1a_hdr(width, height, rgba) & 0x7FFF_FFFF_FFFF_FFFFu64
+	if h == 0u64 { 1u64 } else { h }
+}
+
+@overflow(wrap)
+priv fn ibl_studio_floor_hash(floor_radiance: render.Color) -> u64 {
+	let prime: u64 = 1099511628211u64
+	let h: u64 = IBL_STUDIO_HASH_SEED
+	h = (h ^ std.f32.to_bits(ibl_sanitize_hdr(floor_radiance.r)).to_u64()) * prime
+	h = (h ^ std.f32.to_bits(ibl_sanitize_hdr(floor_radiance.g)).to_u64()) * prime
+	h = (h ^ std.f32.to_bits(ibl_sanitize_hdr(floor_radiance.b)).to_u64()) * prime
+	h | IBL_STUDIO_HASH_TAG
+}
+
+@overflow(wrap)
+priv fn ibl_fnv1a_pmrem(env_hash: u64, base_size: u32, mip_levels: u32, sample_count: u32) -> u64 {
+	let h: u64 = 14695981039346656037u64
+	let prime: u64 = 1099511628211u64
+	h = (h ^ env_hash) * prime
+	h = (h ^ base_size.to_u64()) * prime
+	h = (h ^ mip_levels.to_u64()) * prime
+	h = (h ^ sample_count.to_u64()) * prime
+	h
+}
+
+/// Constructs a validated 4-channel linear `render.HdrEnvMap` from RGBA float pixels,
+/// clamping non-finite and negative values to `0.0` and precomputing a non-zero 63-bit content hash.
+pub fn render.HdrEnvMap.from_rgba(width: u32, height: u32, rgba: Vec<f32>) -> render.HdrEnvMap {
+	if !ibl_env_dimensions_valid(width, height, rgba.len()) {
+		let empty: Vec<f32> = []
+		let hash = ibl_content_hash(0u32, 0u32, empty.view_of())
+		return render.HdrEnvMap { width: 0u32, height: 0u32, rgba: move empty, hash: hash }
+	}
+	let px_count = width.to_u64() * height.to_u64()
+	let clean = Vec.with_capacity<f32>(px_count * 4u64)
+	let src = rgba.view_of()
+	for i in 0..px_count {
+		let b = i * 4u64
+		clean.push(ibl_sanitize_hdr(src[b]))
+		clean.push(ibl_sanitize_hdr(src[b + 1u64]))
+		clean.push(ibl_sanitize_hdr(src[b + 2u64]))
+		clean.push(1.0f32)
+	}
+	let hash = ibl_content_hash(width, height, clean.view_of())
+	render.HdrEnvMap { width: width, height: height, rgba: move clean, hash: hash }
+}
+
+/// Converts a decoded 3-channel `assets.HdrImageData` into a 4-channel linear `render.HdrEnvMap`,
+/// clamping non-finite and negative values to `0.0` and computing an FNV-1a content hash.
+pub fn render.HdrEnvMap.from_hdr_image(img: assets.HdrImageData) -> render.HdrEnvMap {
+	let w = img.width
+	let h = img.height
+	let px_count = w.to_u64() * h.to_u64()
+	if w == 0u32
+		|| h == 0u32
+		|| w > IBL_MAX_ENV_DIM
+		|| h > IBL_MAX_ENV_DIM
+		|| px_count > IBL_MAX_ENV_PIXELS
+		|| img.rgb.len() / 3u64 < px_count
+	{
+		let empty: Vec<f32> = []
+		let hash = ibl_content_hash(0u32, 0u32, empty.view_of())
+		return render.HdrEnvMap { width: 0u32, height: 0u32, rgba: move empty, hash: hash }
+	}
+	let rgba = Vec.with_capacity<f32>(px_count * 4u64)
+	let src = img.rgb.view_of()
+	for i in 0..px_count {
+		let s = i * 3u64
+		rgba.push(ibl_sanitize_hdr(src[s]))
+		rgba.push(ibl_sanitize_hdr(src[s + 1u64]))
+		rgba.push(ibl_sanitize_hdr(src[s + 2u64]))
+		rgba.push(1.0f32)
+	}
+	let hash = ibl_content_hash(w, h, rgba.view_of())
+	render.HdrEnvMap { width: w, height: h, rgba: move rgba, hash: hash }
+}
+
+/// Decodes Radiance `.hdr` RGBE bytes into a linear `render.HdrEnvMap`.
+pub fn render.HdrEnvMap.from_rgbe_bytes(data: [u8]) -> Option<render.HdrEnvMap> {
+	let .Some(img) = assets.decode_hdr_rgbe_bounded(data, IBL_MAX_ENV_DIM, IBL_MAX_ENV_PIXELS) else {
+		return .None
+	}
+	let env = render.HdrEnvMap.from_hdr_image(img)
+	if env.width == 0u32 || env.height == 0u32 {
+		return .None
+	}
+	.Some(env)
+}
+
+/// Generates a linear HDR equirectangular sky environment with an HDR solar disc (> 1.0),
+/// Mie atmospheric scattering glow, zenith-to-horizon Rayleigh gradient, and ground bounce.
+pub fn render.HdrEnvMap.procedural_sky(
+	width: u32,
+	height: u32,
+	sun_dir: spatial.Vec3,
+	sun_color: render.Color,
+	sun_intensity: f32,
+	sky_zenith: render.Color,
+	sky_horizon: render.Color,
+	ground_color: render.Color,
+) -> render.HdrEnvMap {
+	let w = if width == 0u32 { 1u32 } else if width > IBL_MAX_ENV_DIM { IBL_MAX_ENV_DIM } else { width }
+	let h = if height == 0u32 { 1u32 } else if height > IBL_MAX_ENV_DIM { IBL_MAX_ENV_DIM } else { height }
+	if w.to_u64() * h.to_u64() > IBL_MAX_PROC_PIXELS {
+		let scale = std.f32.sqrt(IBL_MAX_PROC_PIXELS.to_f32() / (w.to_u64() * h.to_u64()).to_f32())
+		let sw = std.f32.floor(w.to_f32() * scale).to_u32()
+		let sh = std.f32.floor(h.to_f32() * scale).to_u32()
+		w = if sw == 0u32 { 1u32 } else if sw > IBL_MAX_ENV_DIM { IBL_MAX_ENV_DIM } else { sw }
+		h = if sh == 0u32 { 1u32 } else if sh > IBL_MAX_ENV_DIM { IBL_MAX_ENV_DIM } else { sh }
+		while w.to_u64() * h.to_u64() > IBL_MAX_PROC_PIXELS {
+			if w >= h && w > 1u32 {
+				w -= 1u32
+			} else if h > 1u32 {
+				h -= 1u32
+			} else {
+				break
+			}
+		}
+	}
+	let sun_n = if sun_dir.len_sq() > 1.0e-8f32 && std.f32.is_finite(sun_dir.x) && std.f32.is_finite(sun_dir.y) && std.f32.is_finite(sun_dir.z) {
+		sun_dir.normalize()
+	} else {
+		spatial.Vec3.new(0.3f32, 0.7f32, 0.5f32).normalize()
+	}
+
+	let sun_int = ibl_sanitize_hdr(sun_intensity)
+	let sr = ibl_sanitize_hdr(sun_color.r)
+	let sg = ibl_sanitize_hdr(sun_color.g)
+	let sb = ibl_sanitize_hdr(sun_color.b)
+	let zr = ibl_sanitize_hdr(sky_zenith.r)
+	let zg = ibl_sanitize_hdr(sky_zenith.g)
+	let zb = ibl_sanitize_hdr(sky_zenith.b)
+	let hr = ibl_sanitize_hdr(sky_horizon.r)
+	let hg = ibl_sanitize_hdr(sky_horizon.g)
+	let hb = ibl_sanitize_hdr(sky_horizon.b)
+	let gr = ibl_sanitize_hdr(ground_color.r)
+	let gg = ibl_sanitize_hdr(ground_color.g)
+	let gb = ibl_sanitize_hdr(ground_color.b)
+
+	let g_mie = 0.76f32
+	let g_mie_sq = g_mie * g_mie
+	let mie_num = 1.0f32 - g_mie_sq
+	let mie_norm = 4.0f32 * IBL_PI
+
+	let w_f = w.to_f32()
+	let h_f = h.to_f32()
+	let rgba = Vec.with_capacity<f32>(w.to_u64() * h.to_u64() * 4u64)
+
+	for py in 0u32..h {
+		let v = (py.to_f32() + 0.5f32) / h_f
+		let theta = v * IBL_PI
+		let sin_t = std.f32.sin(theta)
+		let cos_t = std.f32.cos(theta)
+		for px in 0u32..w {
+			let u = (px.to_f32() + 0.5f32) / w_f
+			let phi = u * IBL_TWO_PI
+			let dir = spatial.Vec3.new(
+				sin_t * std.f32.cos(phi),
+				cos_t,
+				sin_t * std.f32.sin(phi),
+			)
+
+			let base_r: f32 = 0.0f32
+			let base_g: f32 = 0.0f32
+			let base_b: f32 = 0.0f32
+			if dir.y >= 0.0f32 {
+				let t = std.f32.pow(ibl_clamp_f32(dir.y, 0.0f32, 1.0f32), 0.55f32)
+				base_r = hr + (zr - hr) * t
+				base_g = hg + (zg - hg) * t
+				base_b = hb + (zb - hb) * t
+			} else {
+				let t = std.f32.pow(ibl_clamp_f32(-dir.y, 0.0f32, 1.0f32), 0.4f32)
+				base_r = hr + (gr - hr) * t
+				base_g = hg + (gg - hg) * t
+				base_b = hb + (gb - hb) * t
+			}
+
+			let out_r = base_r
+			let out_g = base_g
+			let out_b = base_b
+			if sun_int > 0.0f32 {
+				let cos_a = ibl_clamp_f32(dir.dot(sun_n), -1.0f32, 1.0f32)
+				let above = ibl_smoothstep(-0.08f32, 0.05f32, dir.y)
+				if above > 0.0f32 {
+					let denom = std.f32.max(1.0f32 + g_mie_sq - 2.0f32 * g_mie * cos_a, 0.001f32)
+					let mie_phase = mie_num / (mie_norm * denom * std.f32.sqrt(denom))
+					let aureole = std.f32.pow(std.f32.max(cos_a, 0.0f32), 64.0f32) * 0.6f32
+					let sun_disc = ibl_smoothstep(0.9982f32, 0.9994f32, cos_a)
+					let sun_rad = sun_int * above * (sun_disc * 16.0f32 + aureole * 1.2f32 + mie_phase * 0.25f32)
+					out_r = out_r + sr * sun_rad
+					out_g = out_g + sg * sun_rad
+					out_b = out_b + sb * sun_rad
+				}
+			}
+
+			rgba.push(ibl_sanitize_hdr(out_r))
+			rgba.push(ibl_sanitize_hdr(out_g))
+			rgba.push(ibl_sanitize_hdr(out_b))
+			rgba.push(1.0f32)
+		}
+	}
+
+	let hash = ibl_content_hash(w, h, rgba.view_of())
+	render.HdrEnvMap { width: w, height: h, rgba: move rgba, hash: hash }
+}
+
+/// Projects `env` into 9-band L2 spherical harmonics diffuse irradiance.
+pub fn render.HdrEnvMap.project_sh(env: render.HdrEnvMap) -> render.ShIrradiance9 {
+	if !ibl_env_dimensions_valid(env.width, env.height, env.rgba.len()) {
+		return render.ShIrradiance9.zero()
+	}
+	render.project_equirect_or_hdr(env.rgba.view_of(), env.width, env.height)
+}
+
+/// Maps a WebGPU/Vulkan right-handed cubemap `(face, u, v)` coordinate with `u, v` in `[-1, 1]`
+/// (`+X=0, -X=1, +Y=2, -Y=3, +Z=4, -Z=5`, `y = 0` at top of texture) to a unit world direction.
+pub fn render.cubemap_face_dir(face: u32, u: f32, v: f32) -> spatial.Vec3 {
+	let su = if std.f32.is_finite(u) { u } else { 0.0f32 }
+	let sv = if std.f32.is_finite(v) { v } else { 0.0f32 }
+	let raw = match face {
+		0u32 => spatial.Vec3.new(1.0f32, -sv, -su),
+		1u32 => spatial.Vec3.new(-1.0f32, -sv, su),
+		2u32 => spatial.Vec3.new(su, 1.0f32, sv),
+		3u32 => spatial.Vec3.new(su, -1.0f32, -sv),
+		4u32 => spatial.Vec3.new(su, -sv, 1.0f32),
+		5u32 => spatial.Vec3.new(-su, -sv, -1.0f32),
+		_ => spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32),
+	}
+	raw.normalize()
+}
+
+priv fn ibl_sample_equirect_bilinear(
+	rgba: [f32],
+	w: u32,
+	h: u32,
+	dir: spatial.Vec3,
+) -> spatial.Vec3 {
+	if !ibl_env_dimensions_valid(w, h, rgba.len()) {
+		return spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	}
+	let d = dir.normalize()
+	let phi = std.f32.atan2(d.z, d.x)
+	let u_raw = phi / IBL_TWO_PI
+	let u = u_raw - std.f32.floor(u_raw)
+	if u >= 1.0f32 || !std.f32.is_finite(u) {
+		u = 0.0f32
+	}
+	let v = std.f32.acos(ibl_clamp_f32(d.y, -1.0f32, 1.0f32)) / IBL_PI
+
+	let w_f = w.to_f32()
+	let h_f = h.to_f32()
+	let fx = u * w_f - 0.5f32
+	let x0_f = std.f32.floor(fx)
+	let tx = ibl_clamp_f32(fx - x0_f, 0.0f32, 1.0f32)
+	let wi = w.to_i32()
+	let x0 = (((x0_f.to_i32() % wi) + wi) % wi).to_u32()
+	let x1 = if x0 + 1u32 < w { x0 + 1u32 } else { 0u32 }
+
+	let fy_clamped = ibl_clamp_f32(v * h_f - 0.5f32, 0.0f32, (h - 1u32).to_f32())
+	let y0_f = std.f32.floor(fy_clamped)
+	let ty = ibl_clamp_f32(fy_clamped - y0_f, 0.0f32, 1.0f32)
+	let y0 = y0_f.to_u32()
+	let y1 = if y0 + 1u32 < h { y0 + 1u32 } else { h - 1u32 }
+
+	let wu = w.to_u64()
+	let i00 = (y0.to_u64() * wu + x0.to_u64()) * 4u64
+	let i10 = (y0.to_u64() * wu + x1.to_u64()) * 4u64
+	let i01 = (y1.to_u64() * wu + x0.to_u64()) * 4u64
+	let i11 = (y1.to_u64() * wu + x1.to_u64()) * 4u64
+
+	let omx = 1.0f32 - tx
+	let omy = 1.0f32 - ty
+	let w00 = omx * omy
+	let w10 = tx * omy
+	let w01 = omx * ty
+	let w11 = tx * ty
+
+	let r = ibl_sanitize_hdr(rgba[i00]) * w00 + ibl_sanitize_hdr(rgba[i10]) * w10 + ibl_sanitize_hdr(rgba[i01]) * w01 + ibl_sanitize_hdr(rgba[i11]) * w11
+	let g = ibl_sanitize_hdr(rgba[i00 + 1u64]) * w00 + ibl_sanitize_hdr(rgba[i10 + 1u64]) * w10 + ibl_sanitize_hdr(rgba[i01 + 1u64]) * w01 + ibl_sanitize_hdr(rgba[i11 + 1u64]) * w11
+	let b = ibl_sanitize_hdr(rgba[i00 + 2u64]) * w00 + ibl_sanitize_hdr(rgba[i10 + 2u64]) * w10 + ibl_sanitize_hdr(rgba[i01 + 2u64]) * w01 + ibl_sanitize_hdr(rgba[i11 + 2u64]) * w11
+	spatial.Vec3.new(r, g, b)
+}
+
+@overflow(wrap)
+priv fn ibl_radical_inverse_vdc(bits_in: u32) -> f32 {
+	let b = (bits_in << 16u32) | (bits_in >> 16u32)
+	b = ((b & 0x55555555u32) << 1u32) | ((b & 0xAAAAAAAAu32) >> 1u32)
+	b = ((b & 0x33333333u32) << 2u32) | ((b & 0xCCCCCCCCu32) >> 2u32)
+	b = ((b & 0x0F0F0F0Fu32) << 4u32) | ((b & 0xF0F0F0F0u32) >> 4u32)
+	b = ((b & 0x00FF00FFu32) << 8u32) | ((b & 0xFF00FF00u32) >> 8u32)
+	b.to_f32() * 2.3283064365386963e-10f32
+}
+
+priv fn ibl_hammersley_2d(i: u32, n: u32) -> (f32, f32) {
+	(i.to_f32() / n.to_f32(), ibl_radical_inverse_vdc(i))
+}
+
+priv fn ibl_build_tbn(n: spatial.Vec3) -> (spatial.Vec3, spatial.Vec3) {
+	let up = if std.f32.abs(n.y) < 0.999f32 {
+		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
+	} else {
+		spatial.Vec3.new(1.0f32, 0.0f32, 0.0f32)
+	}
+	let tangent = up.cross(n).normalize()
+	let bitangent = n.cross(tangent)
+	(tangent, bitangent)
+}
+
+priv fn ibl_ggx_tangent_half_vector(xi_x: f32, xi_y: f32, roughness: f32) -> spatial.Vec3 {
+	let a = roughness * roughness
+	let a2 = a * a
+	let phi = IBL_TWO_PI * xi_x
+	let denom = 1.0f32 + (a2 - 1.0f32) * xi_y
+	let cos_theta = std.f32.sqrt(ibl_clamp_f32((1.0f32 - xi_y) / std.f32.max(denom, 1.0e-7f32), 0.0f32, 1.0f32))
+	let sin_theta = std.f32.sqrt(std.f32.max(1.0f32 - cos_theta * cos_theta, 0.0f32))
+	spatial.Vec3.new(std.f32.cos(phi) * sin_theta, std.f32.sin(phi) * sin_theta, cos_theta)
+}
+
+/// Prefilters a linear HDR equirectangular environment map into a GGX importance-sampled PMREM
+/// cubemap packed as IEEE-754 `Rgba16Float` (clamped to 65000.0 to avoid half-float overflow),
+/// along with L2 spherical harmonics irradiance. Passing `sample_count == 0` defaults to 32 samples.
+pub fn render.prefilter_hdr_pmrem_cubemap(
+	env: render.HdrEnvMap,
+	base_size: u32,
+	mip_levels: u32,
+	sample_count: u32,
+) -> render.PmremCubemapData {
+	let eff_base = if base_size == 0u32 {
+		1u32
+	} else if base_size > IBL_MAX_PMREM_BASE {
+		IBL_MAX_PMREM_BASE
+	} else {
+		base_size
+	}
+	let max_valid_mips = ibl_max_mip_levels(eff_base)
+	let eff_mips = if mip_levels == 0u32 {
+		1u32
+	} else if mip_levels > max_valid_mips {
+		max_valid_mips
+	} else {
+		mip_levels
+	}
+	let eff_samples = if sample_count == 0u32 {
+		32u32
+	} else if sample_count > IBL_MAX_PMREM_SAMPLES {
+		IBL_MAX_PMREM_SAMPLES
+	} else {
+		sample_count
+	}
+
+	let env_valid = ibl_env_dimensions_valid(env.width, env.height, env.rgba.len())
+	let sh = env.project_sh()
+	let src = env.rgba.view_of()
+	let sw = if env_valid { env.width } else { 0u32 }
+	let sh_h = if env_valid { env.height } else { 0u32 }
+	let mips = Vec.with_capacity<render.PmremFaceMip>(eff_mips.to_u64() * 6u64)
+
+	for mip in 0u32..eff_mips {
+		let shifted = eff_base >> mip
+		let mip_size = if shifted == 0u32 { 1u32 } else { shifted }
+		let roughness = if mip == 0u32 || eff_mips <= 1u32 {
+			0.0f32
+		} else {
+			mip.to_f32() / (eff_mips - 1u32).to_f32()
+		}
+
+		// Precompute Hammersley GGX tangent-space half-vectors once per mip level.
+		let half_vecs = Vec.with_capacity<spatial.Vec3>(if mip == 0u32 { 0u64 } else { eff_samples.to_u64() })
+		if mip > 0u32 {
+			for s in 0u32..eff_samples {
+				let (xi_x, xi_y) = ibl_hammersley_2d(s, eff_samples)
+				half_vecs.push(ibl_ggx_tangent_half_vector(xi_x, xi_y, roughness))
+			}
+		}
+
+		let size_f = mip_size.to_f32()
+		let byte_count = mip_size.to_u64() * mip_size.to_u64() * 8u64
+
+		for face in 0u32..6u32 {
+			let bytes = std.bytes.Bytes.with_capacity(byte_count)
+			for py in 0u32..mip_size {
+				let v = ((py.to_f32() + 0.5f32) / size_f) * 2.0f32 - 1.0f32
+				for px in 0u32..mip_size {
+					let u = ((px.to_f32() + 0.5f32) / size_f) * 2.0f32 - 1.0f32
+					let n = render.cubemap_face_dir(face, u, v)
+
+					let out_r: f32 = 0.0f32
+					let out_g: f32 = 0.0f32
+					let out_b: f32 = 0.0f32
+					if mip == 0u32 {
+						let c = ibl_sample_equirect_bilinear(src, sw, sh_h, n)
+						out_r = c.x
+						out_g = c.y
+						out_b = c.z
+					} else {
+						let (tangent, bitangent) = ibl_build_tbn(n)
+						let sum_r: f64 = 0.0
+						let sum_g: f64 = 0.0
+						let sum_b: f64 = 0.0
+						let weight_sum: f64 = 0.0
+						for s in 0u32..eff_samples {
+							let th = half_vecs[s.to_u64()]
+							let h_world = tangent.scale(th.x).add(bitangent.scale(th.y)).add(n.scale(th.z)).normalize()
+							let ndh = n.dot(h_world)
+							let l = h_world.scale(2.0f32 * ndh).sub(n)
+							let ndl = n.dot(l)
+							if ndl > 0.0f32 {
+								let rad = ibl_sample_equirect_bilinear(src, sw, sh_h, l)
+								let w = ndl.to_f64()
+								sum_r = sum_r + rad.x.to_f64() * w
+								sum_g = sum_g + rad.y.to_f64() * w
+								sum_b = sum_b + rad.z.to_f64() * w
+								weight_sum = weight_sum + w
+							}
+						}
+						if weight_sum > 1.0e-6 {
+							let inv_w = 1.0 / weight_sum
+							out_r = (sum_r * inv_w).to_f32()
+							out_g = (sum_g * inv_w).to_f32()
+							out_b = (sum_b * inv_w).to_f32()
+						} else {
+							let c = ibl_sample_equirect_bilinear(src, sw, sh_h, n)
+							out_r = c.x
+							out_g = c.y
+							out_b = c.z
+						}
+					}
+
+					ibl_push_f16_le(mut bytes, out_r)
+					ibl_push_f16_le(mut bytes, out_g)
+					ibl_push_f16_le(mut bytes, out_b)
+					ibl_push_f16_le(mut bytes, 1.0f32)
+				}
+			}
+			mips.push(render.PmremFaceMip {
+				mip_level: mip,
+				face: face,
+				size: mip_size,
+				rgba16f_bytes: std.bytes.Bytes.into_vec(move bytes),
+			})
+		}
+	}
+
+	let env_hash = if env_valid { env.hash } else { 0u64 }
+	let hash = ibl_fnv1a_pmrem(env_hash, eff_base, eff_mips, eff_samples)
+	render.PmremCubemapData {
+		base_size: eff_base,
+		mip_levels: eff_mips,
+		sh: sh,
+		mips: move mips,
+		hash: hash,
+	}
+}
+
+/// Allocates a `TextureDimension.Cube` `Rgba16Float` GPU texture and uploads all PMREM faces and mips.
+pub fn render.upload_pmrem_cubemap(
+	pmrem: render.PmremCubemapData,
+) -> gpu_api.Texture needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if pmrem.base_size == 0u32 || pmrem.base_size > IBL_MAX_PMREM_BASE {
+		fail gpu_api.Error.BadState
+	}
+	let max_valid_mips = ibl_max_mip_levels(pmrem.base_size)
+	if pmrem.mip_levels == 0u32 || pmrem.mip_levels > max_valid_mips {
+		fail gpu_api.Error.BadState
+	}
+	let expected_entries = pmrem.mip_levels.to_u64() * 6u64
+	if pmrem.mips.len() != expected_entries {
+		fail gpu_api.Error.BadState
+	}
+	let seen = Vec.with_capacity<bool>(expected_entries)
+	for _ in 0..expected_entries {
+		seen.push(false)
+	}
+	for i in 0..pmrem.mips.len() {
+		let m = pmrem.mips[i]
+		if m.mip_level >= pmrem.mip_levels || m.face >= 6u32 {
+			fail gpu_api.Error.BadState
+		}
+		let shifted = pmrem.base_size >> m.mip_level
+		let expected_size = if shifted == 0u32 { 1u32 } else { shifted }
+		if m.size != expected_size {
+			fail gpu_api.Error.BadState
+		}
+		let expected_bytes = expected_size.to_u64() * expected_size.to_u64() * 8u64
+		if m.rgba16f_bytes.len() != expected_bytes {
+			fail gpu_api.Error.BadState
+		}
+		let slot = m.mip_level.to_u64() * 6u64 + m.face.to_u64()
+		if seen[slot] {
+			fail gpu_api.Error.BadState
+		}
+		seen[slot] = true
+	}
+
+	let tex = gpu_api.Gpu.create_texture_array(gpu_api.TextureArrayDesc {
+		width: pmrem.base_size,
+		height: pmrem.base_size,
+		array_layers: 6u32,
+		dimension: .Cube,
+		format: .Rgba16Float,
+		usage: gpu_api.TEX_SAMPLED | gpu_api.TEX_COPY_DST,
+		mip_levels: pmrem.mip_levels,
+		sample_count: 1u32,
+	})?
+	for i in 0..pmrem.mips.len() {
+		let m = pmrem.mips[i]
+		gpu_api.Gpu.write_texture_mip(
+			mut tex,
+			m.mip_level,
+			m.face,
+			m.size,
+			m.size,
+			m.size * 8u32,
+			m.rgba16f_bytes.view_of(),
+		)
+	}
+	move tex
+}
+
+/// Evaluates the Karis/Lazarov analytical split-sum GGX environment BRDF `(scale, bias)`.
+pub fn render.eval_env_brdf_approx(roughness: f32, ndv: f32) -> (f32, f32) {
+	let r = ibl_clamp_f32(roughness, 0.0f32, 1.0f32)
+	let v = ibl_clamp_f32(ndv, 0.0f32, 1.0f32)
+	let rx = -1.0f32 * r + 1.0f32
+	let ry = -0.0275f32 * r + 0.0425f32
+	let rz = -0.572f32 * r + 1.04f32
+	let rw = 0.022f32 * r - 0.04f32
+	let a004 = std.f32.min(rx * rx, std.f32.pow(2.0f32, -9.28f32 * v)) * rx + ry
+	let scale = ibl_clamp_f32(-1.04f32 * a004 + rz, 0.0f32, 1.0f32)
+	let bias = ibl_clamp_f32(1.04f32 * a004 + rw, 0.0f32, 1.0f32)
+	(scale, bias)
+}
+
+/// Reverse-Z fullscreen HDR cubemap skybox shader targeting `Rgba16Float`.
+pub const render.SHADER_PBR_SKYBOX_WGSL: str = r#"
+struct SkyboxUniforms {
+	inv_view_proj: mat4x4<f32>,
+	cam_eye_intensity: vec4<f32>,
+	cam_ortho_dir: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> u_sky: SkyboxUniforms;
+@group(0) @binding(1) var env_cube: texture_cube<f32>;
+@group(0) @binding(2) var env_samp: sampler;
+
+struct SkyboxOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) ndc: vec2<f32>,
+}
+
+@vertex
+fn vs_skybox(@builtin(vertex_index) vid: u32) -> SkyboxOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: SkyboxOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.ndc = p;
+	return out;
+}
+
+@fragment
+fn fs_skybox(in: SkyboxOut) -> @location(0) vec4<f32> {
+	var ray: vec3<f32>;
+	if (u_sky.cam_ortho_dir.w > 0.5) {
+		ray = u_sky.cam_ortho_dir.xyz;
+	} else {
+		let world_h = u_sky.inv_view_proj * vec4<f32>(in.ndc.x, in.ndc.y, 0.0, 1.0);
+		if (abs(world_h.w) > 1e-7) {
+			ray = (world_h.xyz / world_h.w) - u_sky.cam_eye_intensity.xyz;
+		} else {
+			ray = world_h.xyz;
+		}
+	}
+	let len_r = length(ray);
+	let dir = select(vec3<f32>(0.0, 0.0, -1.0), ray / len_r, len_r > 1e-7);
+	let col = textureSampleLevel(env_cube, env_samp, dir, 0.0).rgb * max(u_sky.cam_eye_intensity.w, 0.0);
+	let clamped = min(max(col, vec3<f32>(0.0)), vec3<f32>(65000.0));
+	return vec4<f32>(clamped, 1.0);
+}
+"#
+
+/// Packs the 96-byte `SkyboxUniforms` payload for `render.SHADER_PBR_SKYBOX_WGSL`.
+pub fn render.pack_skybox_uniforms(cam: render.Camera3D, aspect: f32, env_intensity: f32) -> Vec<u8> {
+	render.pack_skybox_uniforms_with_vp(cam, cam.view_proj(aspect), env_intensity)
+}
+
+/// Packs the 96-byte `SkyboxUniforms` payload using an explicit render view-projection matrix
+/// (for example a TAA-jittered `render_vp`) so the skybox aligns with the scene depth pass.
+pub fn render.pack_skybox_uniforms_with_vp(
+	cam: render.Camera3D,
+	render_vp: spatial.Mat4,
+	env_intensity: f32,
+) -> Vec<u8> {
+	let u = std.bytes.Bytes.with_capacity(96u64)
+	let inv_vp = match render_vp.inverse() {
+		.Some(m) => m,
+		.None => spatial.Mat4.identity(),
+	}
+	let (fwd, _, _) = cam.basis()
+	let intensity = ibl_sanitize_hdr(env_intensity)
+	let is_ortho = if cam.is_orthographic() { 1.0f32 } else { 0.0f32 }
+	inv_vp.push_bytes_le(mut u)
+	ibl_push_f32_le(mut u, cam.eye.x)
+	ibl_push_f32_le(mut u, cam.eye.y)
+	ibl_push_f32_le(mut u, cam.eye.z)
+	ibl_push_f32_le(mut u, intensity)
+	ibl_push_f32_le(mut u, fwd.x)
+	ibl_push_f32_le(mut u, fwd.y)
+	ibl_push_f32_le(mut u, fwd.z)
+	ibl_push_f32_le(mut u, is_ortho)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+/// Lazy GPU cache for linear HDR PMREM cubemaps and the optional Reverse-Z HDR skybox pass.
+/// Allocates zero skybox shaders, pipelines, or buffers until `draw_skybox` is enabled.
+priv linear struct IblGpuCache {
+	pub sky_shaders: Vec<gpu_api.Shader>
+	pub sky_pipes: Vec<gpu_api.Pipeline>
+	pub u_skybox_bufs: Vec<gpu_api.Buffer>
+	pub cached_env_cube: Vec<gpu_api.Texture>
+	pub cached_env_hash: u64 = 0u64
+	pub cached_env_sh: render.ShIrradiance9
+	pub cached_env_max_mip: f32 = 0.0f32
+}
+
+priv fn ibl_cache_new() -> IblGpuCache {
+	IblGpuCache {
+		sky_shaders: Vec.new_linear<gpu_api.Shader>(),
+		sky_pipes: Vec.new_linear<gpu_api.Pipeline>(),
+		u_skybox_bufs: Vec.new_linear<gpu_api.Buffer>(),
+		cached_env_cube: Vec.new_linear<gpu_api.Texture>(),
+		cached_env_sh: render.ShIrradiance9.zero(),
+	}
+}
+
+priv fn ibl_cache_ensure_skybox(mut c: IblGpuCache) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if !c.sky_shaders.is_empty_linear() {
+		return ()
+	}
+	let shader = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_PBR_SKYBOX_WGSL)?
+	errdefer gpu_api.Gpu.destroy_shader(move shader)
+	let pipe = gpu_api.Gpu.create_render_pipeline(
+		shader, "vs_skybox", "fs_skybox",
+		gpu_api.RenderPipelineDesc {
+			color_targets: [gpu_api.ColorTargetDesc { format: .Rgba16Float, blend: .Opaque }],
+			depth_format: .Some(.Depth32Float),
+			depth_write: false,
+			depth_compare: .GreaterEqual,
+		},
+	)?
+	errdefer gpu_api.Gpu.destroy_render_pipeline(move pipe)
+	let u_skybox_buf = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 96u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+	c.sky_shaders.push_linear(move shader)
+	c.sky_pipes.push_linear(move pipe)
+	c.u_skybox_bufs.push_linear(move u_skybox_buf)
+}
+
+priv fn ibl_cache_pmrem_env(
+	mut c: IblGpuCache,
+	env: render.HdrEnvMap,
+	cache_hash: u64,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let pmrem = render.prefilter_hdr_pmrem_cubemap(env, render.PMREM_BASE_SIZE, render.PMREM_MIP_LEVELS, 32u32)
+	let cube = render.upload_pmrem_cubemap(pmrem)?
+	let old = std.mem.replace(mut c.cached_env_cube, Vec.new_linear<gpu_api.Texture>())
+	old.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	c.cached_env_cube.push_linear(move cube)
+	c.cached_env_hash = cache_hash
+	c.cached_env_sh = pmrem.sh
+	c.cached_env_max_mip = if pmrem.mip_levels > 1u32 { (pmrem.mip_levels - 1u32).to_f32() } else { 1.0f32 }
+}
+
+priv fn ibl_ensure_studio_softbox_cached(
+	mut c: IblGpuCache,
+	floor_radiance: render.Color,
+) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let studio_hash = ibl_studio_floor_hash(floor_radiance)
+	if c.cached_env_hash != studio_hash || c.cached_env_cube.is_empty_linear() {
+		let studio_env = render.build_studio_softbox_hdr_env(floor_radiance)
+		ibl_cache_pmrem_env(mut c, studio_env, studio_hash)?
+	}
+}
+
+priv fn ibl_sanitize_env_intensity(env_intensity: f32) -> f32 {
+	if std.f32.is_finite(env_intensity) && env_intensity >= 0.0f32 {
+		std.f32.min(env_intensity, IBL_F16_MAX)
+	} else {
+		1.0f32
+	}
+}
+
+/// Fast-path O(1) lookup for a prewarmed HDR environment cubemap by content hash.
+/// Returns `.Some((true, sh, env_intensity, true, max_pmrem_mip))` on cache hit, or `.None` on miss.
+priv fn ibl_cache_ensure_prewarmed_hash(
+	c: IblGpuCache,
+	env_hash: u64,
+	env_intensity: f32,
+) -> Option<(bool, render.ShIrradiance9, f32, bool, f32)> {
+	let base_intensity = ibl_sanitize_env_intensity(env_intensity)
+	if env_hash != 0u64 && c.cached_env_hash == env_hash && !c.cached_env_cube.is_empty_linear() {
+		return .Some((true, c.cached_env_sh, base_intensity, true, c.cached_env_max_mip))
+	}
+	.None
+}
+
+/// Ensures the cached PMREM cubemap matches `hdr_env` or procedural `env_source` (falling back
+/// to `probe`). Returns `(has_cube, sh, env_intensity, has_sh, max_pmrem_mip)`.
+priv fn ibl_cache_ensure_env_source(
+	mut c: IblGpuCache,
+	hdr_env: Option<render.HdrEnvMap>,
+	env_source: render.EnvSource,
+	env_intensity: f32,
+	probe: Option<render.ReflectionProbe>,
+) -> (bool, render.ShIrradiance9, f32, bool, f32) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let base_intensity = ibl_sanitize_env_intensity(env_intensity)
+	if hdr_env is .Some(env) {
+		if ibl_env_dimensions_valid(env.width, env.height, env.rgba.len()) && env.hash != 0u64 {
+			if c.cached_env_hash != env.hash || c.cached_env_cube.is_empty_linear() {
+				ibl_cache_pmrem_env(mut c, env, env.hash)?
+			}
+			return (true, c.cached_env_sh, base_intensity, true, c.cached_env_max_mip)
+		}
+	}
+	if env_source is .StudioSoftbox(floor_radiance) {
+		ibl_ensure_studio_softbox_cached(mut c, floor_radiance)?
+		return (true, c.cached_env_sh, base_intensity, true, c.cached_env_max_mip)
+	}
+	if probe is .Some(p) {
+		if p.env_source is .StudioSoftbox(floor_radiance) {
+			ibl_ensure_studio_softbox_cached(mut c, floor_radiance)?
+			return (true, p.sh, p.env_intensity, true, c.cached_env_max_mip)
+		}
+		return (false, p.sh, p.env_intensity, true, 0.0f32)
+	}
+	(false, render.ShIrradiance9.zero(), 1.0f32, false, 0.0f32)
+}
+
+priv fn ibl_cache_destroy(move c: IblGpuCache) needs { gpu_api.Gpu } {
+	let IblGpuCache { sky_shaders, sky_pipes, u_skybox_bufs, cached_env_cube, .. } = c
+	cached_env_cube.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	u_skybox_bufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
+	sky_pipes.drain_with { move p => gpu_api.Gpu.destroy_render_pipeline(move p) }
+	sky_shaders.drain_with { move s => gpu_api.Gpu.destroy_shader(move s) }
+}
+
+priv fn pbr_ensure_ibl_env(
+	mut cache: render.GpuCache,
+	scene: render.PbrScene,
+) -> (bool, render.ShIrradiance9, f32, bool, f32) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if scene.hdr_env.is_none() && scene.prewarmed_env_hash != 0u64 {
+		if ibl_cache_ensure_prewarmed_hash(cache.ibl_cache, scene.prewarmed_env_hash, scene.env_intensity) is .Some(res) {
+			return res
+		}
+	}
+	ibl_cache_ensure_env_source(
+		mut cache.ibl_cache,
+		scene.hdr_env,
+		scene.env_source,
+		scene.env_intensity,
+		scene.reflection_probe,
+	)?
+}
+
+priv fn pbr_prepare_skybox(
+	mut cache: render.GpuCache,
+	cam: render.Camera3D,
+	render_vp: spatial.Mat4,
+	env_intensity: f32,
+) -> u64 needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	ibl_cache_ensure_skybox(mut cache.ibl_cache)?
+	let u_sky_bytes = render.pack_skybox_uniforms_with_vp(cam, render_vp, env_intensity)
+	gpu_api.Gpu.write_buffer(mut cache.ibl_cache.u_skybox_bufs[0], 0u64, u_sky_bytes.view_of())
+	let bg_sky_idx = cache.frame_bgs.len_linear()
+	let bgb_sky = gpu_api.Gpu.begin_bind_group()
+	gpu_api.Gpu.bind_buffer(mut bgb_sky, 0u32, cache.ibl_cache.u_skybox_bufs[0], 0u64, 96u64)
+	gpu_api.Gpu.bind_texture(mut bgb_sky, 1u32, cache.ibl_cache.cached_env_cube[0])
+	gpu_api.Gpu.bind_sampler_mode(mut bgb_sky, 2u32, .LinearClamp)
+	cache.frame_bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb_sky))
+	bg_sky_idx
+}

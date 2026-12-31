@@ -1,0 +1,832 @@
+namespace render
+
+pub const render.SHADER_AO_WGSL: str = r#"
+struct AoUniforms {
+	inv_view_proj: mat4x4<f32>,
+	view_proj: mat4x4<f32>,
+	dims: vec4<f32>,     // x=w, y=h, z=proj_scale=0.5*h*P11, w=radius_world
+	params: vec4<f32>,   // x=intensity, y=cos_bias (0.1), z=blur_dx, w=blur_dy
+	cam_info: vec4<f32>, // xyz=eye (persp) or normalize(eye-target) (ortho), w=is_ortho
+}
+
+@group(0) @binding(0) var<uniform> u_ao: AoUniforms;
+@group(0) @binding(1) var depth_tex: texture_depth_2d;
+@group(0) @binding(2) var ao_in: texture_2d<f32>;
+
+struct AoOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_ao(@builtin(vertex_index) vid: u32) -> AoOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: AoOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+var<private> BAYER4: array<u32, 16> = array<u32, 16>(
+	0u,  8u,  2u, 10u,
+	12u, 4u, 14u,  6u,
+	3u, 11u,  1u,  9u,
+	15u, 7u, 13u,  5u,
+);
+
+fn world_at(px: vec2<i32>, dims_i: vec2<i32>) -> vec4<f32> {
+	if (px.x < 0 || px.y < 0 || px.x >= dims_i.x || px.y >= dims_i.y) {
+		return vec4<f32>(0.0);
+	}
+	let d = textureLoad(depth_tex, px, 0);
+	if (d <= 0.0) {
+		return vec4<f32>(0.0);
+	}
+	let uv = (vec2<f32>(px) + vec2<f32>(0.5)) / u_ao.dims.xy;
+	let h = u_ao.inv_view_proj * vec4<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
+	if (abs(h.w) <= 1e-12) {
+		return vec4<f32>(0.0);
+	}
+	return vec4<f32>(h.xyz / h.w, 1.0);
+}
+
+fn normal_at(c: vec2<i32>, p: vec3<f32>, dims_i: vec2<i32>) -> vec4<f32> {
+	let pr = world_at(c + vec2<i32>(1, 0), dims_i);
+	let pl = world_at(c + vec2<i32>(-1, 0), dims_i);
+	let pd = world_at(c + vec2<i32>(0, 1), dims_i);
+	let pu = world_at(c + vec2<i32>(0, -1), dims_i);
+
+	var dx = vec3<f32>(0.0);
+	var has_x = false;
+	if (pr.w > 0.5 && pl.w > 0.5) {
+		let dr = pr.xyz - p;
+		let dl = p - pl.xyz;
+		dx = select(dl, dr, dot(dr, dr) < dot(dl, dl));
+		has_x = true;
+	} else if (pr.w > 0.5) {
+		dx = pr.xyz - p;
+		has_x = true;
+	} else if (pl.w > 0.5) {
+		dx = p - pl.xyz;
+		has_x = true;
+	}
+
+	var dy = vec3<f32>(0.0);
+	var has_y = false;
+	if (pd.w > 0.5 && pu.w > 0.5) {
+		let dd = pd.xyz - p;
+		let du = p - pu.xyz;
+		dy = select(du, dd, dot(dd, dd) < dot(du, du));
+		has_y = true;
+	} else if (pd.w > 0.5) {
+		dy = pd.xyz - p;
+		has_y = true;
+	} else if (pu.w > 0.5) {
+		dy = p - pu.xyz;
+		has_y = true;
+	}
+
+	if (!has_x || !has_y) {
+		return vec4<f32>(0.0);
+	}
+	let dx_len2 = dot(dx, dx);
+	let dy_len2 = dot(dy, dy);
+	if (dx_len2 < 1e-20 || dy_len2 < 1e-20) {
+		return vec4<f32>(0.0);
+	}
+	let ndx = dx * inverseSqrt(dx_len2);
+	let ndy = dy * inverseSqrt(dy_len2);
+	let cr = cross(ndy, ndx);
+	let len2 = dot(cr, cr);
+	if (len2 < 1e-10) {
+		return vec4<f32>(0.0);
+	}
+	var n = cr * inverseSqrt(len2);
+	let to_cam = select(u_ao.cam_info.xyz - p, u_ao.cam_info.xyz, u_ao.cam_info.w > 0.5);
+	if (dot(n, to_cam) < 0.0) {
+		n = -n;
+	}
+	return vec4<f32>(n, 1.0);
+}
+
+@fragment
+fn fs_ao(in: AoOut) -> @location(0) vec4<f32> {
+	let r_world = u_ao.dims.w;
+	if (r_world <= 0.0) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let dims_i = vec2<i32>(textureDimensions(depth_tex));
+	let c = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), dims_i - vec2<i32>(1));
+	let p4 = world_at(c, dims_i);
+	if (p4.w < 0.5) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let p = p4.xyz;
+	let n4 = normal_at(c, p, dims_i);
+	if (n4.w < 0.5) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let n = n4.xyz;
+
+	let w_clip = max((u_ao.view_proj * vec4<f32>(p, 1.0)).w, 1e-4);
+	let r_px = clamp(u_ao.dims.z * r_world / w_clip, 3.0, 0.15 * u_ao.dims.y);
+	let t = vec2<u32>(c) & vec2<u32>(3u);
+	let bk = BAYER4[t.y * 4u + t.x];
+	let phi0 = ((f32(bk) + 0.5) / 16.0) * 6.2831853;
+	let jit = fract(f32(bk) * 0.6180339);
+	let r2_inv = 1.0 / max(r_world * r_world, 1e-8);
+	var occ = 0.0;
+	for (var i: i32 = 0; i < 12; i = i + 1) {
+		let a = (f32(i) + jit) / 12.0;
+		let ang = phi0 + a * 7.0 * 6.2831853;
+		let off = vec2<i32>(round(vec2<f32>(cos(ang), sin(ang)) * a * r_px));
+		let q = world_at(c + off, dims_i);
+		if (q.w < 0.5) {
+			continue;
+		}
+		let v = q.xyz - p;
+		let vv = dot(v, v);
+		let cos_ang = dot(v, n) * inverseSqrt(max(vv, 1e-8));
+		occ = occ + max(cos_ang - u_ao.params.y, 0.0) * clamp(1.0 - vv * r2_inv, 0.0, 1.0);
+	}
+	let ao = clamp(1.0 - u_ao.params.x * (2.0 * occ / 12.0), 0.0, 1.0);
+	return vec4<f32>(ao, ao, ao, 1.0);
+}
+
+@fragment
+fn fs_ao_blur(in: AoOut) -> @location(0) vec4<f32> {
+	let r_world = u_ao.dims.w;
+	if (r_world <= 0.0) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let dims_i = vec2<i32>(textureDimensions(depth_tex));
+	let c = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), dims_i - vec2<i32>(1));
+	let p4 = world_at(c, dims_i);
+	if (p4.w < 0.5) {
+		return vec4<f32>(1.0, 1.0, 1.0, 1.0);
+	}
+	let p = p4.xyz;
+	let center_ao = textureLoad(ao_in, c, 0).r;
+	let n4 = normal_at(c, p, dims_i);
+	if (n4.w < 0.5) {
+		return vec4<f32>(center_ao, center_ao, center_ao, 1.0);
+	}
+	let n = n4.xyz;
+	let inv_plane_sigma = 1.0 / max(0.1 * r_world, 1e-4);
+	let dir = vec2<i32>(i32(round(u_ao.params.z)), i32(round(u_ao.params.w)));
+
+	var acc = 0.0;
+	var wsum = 0.0;
+	for (var k: i32 = -4; k <= 4; k = k + 1) {
+		let sc = c + dir * k;
+		let q4 = world_at(sc, dims_i);
+		if (q4.w < 0.5) {
+			continue;
+		}
+		let w_spatial = select(1.0, 0.5, abs(k) == 4);
+		let w_plane = exp(-abs(dot(q4.xyz - p, n)) * inv_plane_sigma);
+		let w = w_spatial * w_plane;
+		acc = acc + textureLoad(ao_in, sc, 0).r * w;
+		wsum = wsum + w;
+	}
+	let ao = clamp(acc / max(wsum, 1e-5), 0.0, 1.0);
+	return vec4<f32>(ao, ao, ao, 1.0);
+}
+"#
+
+pub const render.SHADER_BLOOM_WGSL: str = r#"
+struct BloomUniforms {
+	params: vec4<f32>, // x=inv_src_w, y=inv_src_h, z=exposure, w=is_first_pass
+	grade: vec4<f32>,  // x=threshold, y=knee, z=filter_radius, w=brightest source, 0 for no cap
+}
+
+@group(0) @binding(0) var<uniform> u_bloom: BloomUniforms;
+@group(0) @binding(1) var src_tex: texture_2d<f32>;
+@group(0) @binding(2) var src_samp: sampler;
+
+struct BloomOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+}
+
+@vertex
+fn vs_bloom(@builtin(vertex_index) vid: u32) -> BloomOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: BloomOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	return out;
+}
+
+fn bright_pass(c: vec3<f32>) -> vec3<f32> {
+	let t = u_bloom.grade.x;
+	let k = max(u_bloom.grade.y, 1e-4);
+	let lit = max(c.r, max(c.g, c.b));
+	let cap = u_bloom.grade.w;
+	let br = select(lit, min(lit, cap), cap > 0.0);
+	var rq = clamp(br - t + k, 0.0, 2.0 * k);
+	rq = rq * rq / (4.0 * k);
+	return max(c, vec3<f32>(0.0)) * (max(rq, br - t) / max(lit, 1e-4));
+}
+
+fn bloom_luma(c: vec3<f32>) -> f32 {
+	return dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn sample_down_tap(uv: vec2<f32>, first_pass: bool) -> vec3<f32> {
+	let c = max(textureSampleLevel(src_tex, src_samp, uv, 0.0).rgb, vec3<f32>(0.0));
+	if (first_pass) {
+		return bright_pass(c * u_bloom.params.z);
+	}
+	return c;
+}
+
+@fragment
+fn fs_bloom_down(in: BloomOut) -> @location(0) vec4<f32> {
+	let dx = u_bloom.params.x;
+	let dy = u_bloom.params.y;
+	let first_pass = u_bloom.params.w > 0.5;
+	let uv = in.uv;
+
+	let a = sample_down_tap(uv + vec2<f32>(-2.0 * dx,  2.0 * dy), first_pass);
+	let b = sample_down_tap(uv + vec2<f32>( 0.0,       2.0 * dy), first_pass);
+	let c = sample_down_tap(uv + vec2<f32>( 2.0 * dx,  2.0 * dy), first_pass);
+
+	let d = sample_down_tap(uv + vec2<f32>(-2.0 * dx,  0.0     ), first_pass);
+	let e = sample_down_tap(uv,                                   first_pass);
+	let f = sample_down_tap(uv + vec2<f32>( 2.0 * dx,  0.0     ), first_pass);
+
+	let g = sample_down_tap(uv + vec2<f32>(-2.0 * dx, -2.0 * dy), first_pass);
+	let h = sample_down_tap(uv + vec2<f32>( 0.0,      -2.0 * dy), first_pass);
+	let i = sample_down_tap(uv + vec2<f32>( 2.0 * dx, -2.0 * dy), first_pass);
+
+	let j = sample_down_tap(uv + vec2<f32>(-dx,  dy), first_pass);
+	let k = sample_down_tap(uv + vec2<f32>( dx,  dy), first_pass);
+	let l = sample_down_tap(uv + vec2<f32>(-dx, -dy), first_pass);
+	let m = sample_down_tap(uv + vec2<f32>( dx, -dy), first_pass);
+
+	if (first_pass) {
+		let g0 = (a + b + d + e) * 0.25;
+		let g1 = (b + c + e + f) * 0.25;
+		let g2 = (d + e + g + h) * 0.25;
+		let g3 = (e + f + h + i) * 0.25;
+		let g4 = (j + k + l + m) * 0.25;
+		let w0 = 0.125 / (1.0 + bloom_luma(g0));
+		let w1 = 0.125 / (1.0 + bloom_luma(g1));
+		let w2 = 0.125 / (1.0 + bloom_luma(g2));
+		let w3 = 0.125 / (1.0 + bloom_luma(g3));
+		let w4 = 0.5   / (1.0 + bloom_luma(g4));
+		let res = (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+		return vec4<f32>(res, 1.0);
+	}
+
+	let res = e * 0.125
+		+ (a + c + g + i) * 0.03125
+		+ (b + d + f + h) * 0.0625
+		+ (j + k + l + m) * 0.125;
+	return vec4<f32>(res, 1.0);
+}
+
+@fragment
+fn fs_bloom_up(in: BloomOut) -> @location(0) vec4<f32> {
+	let dx = u_bloom.params.x * u_bloom.grade.z;
+	let dy = u_bloom.params.y * u_bloom.grade.z;
+	let uv = in.uv;
+
+	let a = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-dx,  dy), 0.0).rgb;
+	let b = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( 0.0, dy), 0.0).rgb;
+	let c = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( dx,  dy), 0.0).rgb;
+
+	let d = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-dx,  0.0), 0.0).rgb;
+	let e = textureSampleLevel(src_tex, src_samp, uv,                        0.0).rgb;
+	let f = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( dx,  0.0), 0.0).rgb;
+
+	let g = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>(-dx, -dy), 0.0).rgb;
+	let h = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( 0.0,-dy), 0.0).rgb;
+	let i = textureSampleLevel(src_tex, src_samp, uv + vec2<f32>( dx, -dy), 0.0).rgb;
+
+	let tent = (e * 4.0 + (b + d + f + h) * 2.0 + (a + c + g + i)) * (1.0 / 16.0);
+	return vec4<f32>(max(tent, vec3<f32>(0.0)), 1.0);
+}
+"#
+
+pub const render.SHADER_POST_WGSL: str = r#"
+struct PostUniforms {
+	params: vec4<f32>,  // x = exposure, y = bloom_strength, z = inv_w, w = inv_h
+	options: vec4<f32>, // x = tonemap_mode (0=ACES,1=AgX,2=Reinhard,3=None), y = 0, z = vignette, w = output_linear (1.0 when writing directly to an sRGB attachment, 0.0 when writing to a linear/Unorm attachment)
+	grade: vec4<f32>,   // x = agx_power, y = agx_saturation, z = bloom_threshold, w = bloom_knee
+}
+@group(0) @binding(0) var<uniform> post: PostUniforms;
+@group(0) @binding(1) var hdr_tex: texture_2d<f32>;
+@group(0) @binding(2) var hdr_samp: sampler;
+@group(0) @binding(3) var bloom_tex: texture_2d<f32>;
+
+struct PostOut {
+	@builtin(position) clip: vec4<f32>,
+	@location(0) uv: vec2<f32>,
+	@location(1) ndc: vec2<f32>,
+}
+
+@vertex
+fn vs_post(@builtin(vertex_index) vid: u32) -> PostOut {
+	var pos = array<vec2<f32>, 3>(
+		vec2<f32>(-1.0, -1.0),
+		vec2<f32>(3.0, -1.0),
+		vec2<f32>(-1.0, 3.0),
+	);
+	let p = pos[vid];
+	var out: PostOut;
+	out.clip = vec4<f32>(p, 0.0, 1.0);
+	out.uv = vec2<f32>(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+	out.ndc = p;
+	return out;
+}
+
+fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
+	let a = 2.51;
+	let b = 0.03;
+	let c = 2.43;
+	let d = 0.59;
+	let e = 0.14;
+	return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn agx_look(v: vec3<f32>, power: f32, sat: f32) -> vec3<f32> {
+	let p = pow(max(v, vec3<f32>(0.0)), vec3<f32>(power));
+	let y = dot(p, vec3<f32>(0.2126, 0.7152, 0.0722));
+	return vec3<f32>(y) + sat * (p - vec3<f32>(y));
+}
+
+fn tonemap_agx(col_in: vec3<f32>) -> vec3<f32> {
+	let c = max(col_in, vec3<f32>(0.00001));
+	let inset = vec3<f32>(
+		0.84247906 * c.r + 0.07843360 * c.g + 0.07922375 * c.b,
+		0.04232824 * c.r + 0.87846864 * c.g + 0.07916613 * c.b,
+		0.04237565 * c.r + 0.07843360 * c.g + 0.87914297 * c.b,
+	);
+	let min_ev = -12.47393;
+	let max_ev = 4.026069;
+	let x = clamp((log2(max(inset, vec3<f32>(0.00001))) - min_ev) / (max_ev - min_ev), vec3<f32>(0.0), vec3<f32>(1.0));
+	let x2 = x * x;
+	let x4 = x2 * x2;
+	let poly = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+	let looked = agx_look(poly, post.grade.x, post.grade.y);
+	let outset = vec3<f32>(
+		1.19687900 * looked.r - 0.09802088 * looked.g - 0.09902975 * looked.b,
+		-0.05289685 * looked.r + 1.15190313 * looked.g - 0.09896118 * looked.b,
+		-0.05297163 * looked.r - 0.09804345 * looked.g + 1.15107368 * looked.b,
+	);
+	return pow(clamp(outset, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(2.2));
+}
+
+fn tonemap_reinhard(x: vec3<f32>) -> vec3<f32> {
+	let c = max(x, vec3<f32>(0.0));
+	return c / (vec3<f32>(1.0) + c);
+}
+
+fn apply_tonemap(hdr: vec3<f32>, mode: u32) -> vec3<f32> {
+	if (mode == 1u) {
+		return tonemap_agx(hdr);
+	} else if (mode == 2u) {
+		return tonemap_reinhard(hdr);
+	} else if (mode == 3u) {
+		return clamp(hdr, vec3<f32>(0.0), vec3<f32>(1.0));
+	}
+	return tonemap_aces(hdr);
+}
+
+fn linear_to_srgb_ch(c: f32) -> f32 {
+	let x = max(c, 0.0);
+	return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
+}
+
+fn linear_to_srgb_rgb(c: vec3<f32>) -> vec3<f32> {
+	return vec3<f32>(linear_to_srgb_ch(c.r), linear_to_srgb_ch(c.g), linear_to_srgb_ch(c.b));
+}
+
+@fragment
+fn fs_post(in: PostOut) -> @location(0) vec4<f32> {
+	let dims_i = vec2<i32>(textureDimensions(hdr_tex));
+	let px = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0), max(dims_i - vec2<i32>(1), vec2<i32>(0)));
+	let base_rgba = textureLoad(hdr_tex, px, 0);
+	let bloom = textureSampleLevel(bloom_tex, hdr_samp, clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb;
+
+	let hdr = base_rgba.rgb * post.params.x + bloom * post.params.y;
+	let tm_mode = u32(post.options.x + 0.5);
+	let mapped = apply_tonemap(hdr, tm_mode);
+	let vig_str = clamp(post.options.z, 0.0, 1.0);
+	let vig = 1.0 - smoothstep(0.55, 1.42, length(in.ndc * vec2<f32>(0.85, 1.0))) * vig_str;
+	let out_linear = mapped * vig;
+	let out_rgb = select(linear_to_srgb_rgb(out_linear), out_linear, post.options.w > 0.5);
+	return vec4<f32>(out_rgb, clamp(base_rgba.a, 0.0, 1.0));
+}
+"#
+
+priv fn post_push_f32_le(mut out: std.bytes.Bytes, v: f32) {
+	out.push_u32_le(std.f32.to_bits(v))
+}
+
+pub fn render.pack_ao_uniforms_with_vp(
+	cam: render.Camera3D,
+	vp: spatial.Mat4,
+	width: u32,
+	height: u32,
+	radius_world: f32,
+	intensity: f32,
+	blur_dx: f32,
+	blur_dy: f32,
+) -> Vec<u8> {
+	let wf = if width == 0u32 { 1.0f32 } else { width.to_f32() }
+	let hf = if height == 0u32 { 1.0f32 } else { height.to_f32() }
+	let inv_vp = vp.inverse() ?? spatial.Mat4.identity()
+	let is_ortho = cam.is_orthographic()
+	let p11 = if is_ortho {
+		2.0f32 / cam.ortho_height
+	} else {
+		1.0f32 / std.f32.tan(cam.fov_y_rad * 0.5f32)
+	}
+	let proj_scale = 0.5f32 * hf * p11
+	let (fwd, _, _) = cam.basis()
+	let ortho_dir = fwd.scale(-1.0f32)
+	let u = std.bytes.Bytes.with_capacity(176u64)
+	inv_vp.push_bytes_le(mut u)
+	vp.push_bytes_le(mut u)
+	post_push_f32_le(mut u, wf)
+	post_push_f32_le(mut u, hf)
+	post_push_f32_le(mut u, proj_scale)
+	post_push_f32_le(mut u, radius_world)
+	post_push_f32_le(mut u, intensity)
+	post_push_f32_le(mut u, 0.1f32)
+	post_push_f32_le(mut u, blur_dx)
+	post_push_f32_le(mut u, blur_dy)
+	if is_ortho {
+		post_push_f32_le(mut u, ortho_dir.x)
+		post_push_f32_le(mut u, ortho_dir.y)
+		post_push_f32_le(mut u, ortho_dir.z)
+		post_push_f32_le(mut u, 1.0f32)
+	} else {
+		post_push_f32_le(mut u, cam.eye.x)
+		post_push_f32_le(mut u, cam.eye.y)
+		post_push_f32_le(mut u, cam.eye.z)
+		post_push_f32_le(mut u, 0.0f32)
+	}
+	std.bytes.Bytes.into_vec(move u)
+}
+
+pub fn render.pack_ao_uniforms(
+	cam: render.Camera3D,
+	width: u32,
+	height: u32,
+	radius_world: f32,
+	intensity: f32,
+	blur_dx: f32,
+	blur_dy: f32,
+) -> Vec<u8> {
+	let wf = if width == 0u32 { 1.0f32 } else { width.to_f32() }
+	let hf = if height == 0u32 { 1.0f32 } else { height.to_f32() }
+	let vp = cam.view_proj(wf / hf)
+	render.pack_ao_uniforms_with_vp(cam, vp, width, height, radius_world, intensity, blur_dx, blur_dy)
+}
+
+pub fn render.pbr_pack_bloom_uniforms(
+	src_w: u32,
+	src_h: u32,
+	exposure: f32,
+	first_pass: bool,
+	threshold: f32,
+	knee: f32,
+	brightest: f32,
+) -> Vec<u8> {
+	let u = std.bytes.Bytes.with_capacity(32u64)
+	post_push_f32_le(mut u, 1.0f32 / (if src_w == 0u32 { 1.0f32 } else { src_w.to_f32() }))
+	post_push_f32_le(mut u, 1.0f32 / (if src_h == 0u32 { 1.0f32 } else { src_h.to_f32() }))
+	post_push_f32_le(mut u, exposure)
+	post_push_f32_le(mut u, if first_pass { 1.0f32 } else { 0.0f32 })
+	post_push_f32_le(mut u, threshold)
+	post_push_f32_le(mut u, knee)
+	post_push_f32_le(mut u, 1.0f32)
+	post_push_f32_le(mut u, brightest)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+/// Reports whether `fmt` performs hardware linear-to-sRGB encoding on render-attachment output.
+pub fn render.texture_format_is_srgb(fmt: gpu_api.TextureFormat) -> bool {
+	fmt == .Rgba8UnormSrgb || fmt == .Bgra8UnormSrgb
+}
+
+pub fn render.pbr_pack_post_uniforms(
+	scene: render.PbrScene,
+	width: u32,
+	height: u32,
+	output_linear: bool,
+) -> Vec<u8> {
+	let u = std.bytes.Bytes.with_capacity(48u64)
+	post_push_f32_le(mut u, scene.exposure)
+	post_push_f32_le(mut u, scene.bloom_strength)
+	post_push_f32_le(mut u, 1.0f32 / (if width == 0u32 { 1.0f32 } else { width.to_f32() }))
+	post_push_f32_le(mut u, 1.0f32 / (if height == 0u32 { 1.0f32 } else { height.to_f32() }))
+	post_push_f32_le(mut u, scene.tonemap.to_f32())
+	post_push_f32_le(mut u, 0.0f32)
+	post_push_f32_le(mut u, scene.vignette)
+	post_push_f32_le(mut u, if output_linear { 1.0f32 } else { 0.0f32 })
+	post_push_f32_le(mut u, scene.agx_power)
+	post_push_f32_le(mut u, scene.agx_saturation)
+	post_push_f32_le(mut u, scene.bloom_threshold)
+	post_push_f32_le(mut u, scene.bloom_knee)
+	std.bytes.Bytes.into_vec(move u)
+}
+
+priv fn post_draw_fullscreen(
+	move enc_in: gpu_api.Encoder,
+	dst: gpu_api.TargetRef,
+	pipe: gpu_api.Pipeline,
+	bg: gpu_api.BindGroup,
+) -> gpu_api.Encoder needs { gpu_api.Gpu } {
+	let pass = gpu_api.Gpu.begin_render(
+		move enc_in,
+		gpu_api.RenderPassDesc {
+			color_attachments: [gpu_api.RenderColorAttachment { target: dst }],
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass, pipe)
+	gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bg)
+	gpu_api.Gpu.draw(mut pass, 3u32, 1u32, 0u32, 0u32)
+	gpu_api.Gpu.end_render(move pass)
+}
+
+/// Encodes the final post-tonemap, optional post-tonemap LDR FXAA, and optional 3D LUT passes
+/// into `enc_in` using a single unified pipeline chain.
+priv fn pbr_encode_post_fxaa_lut(
+	cache: render.GpuCache,
+	target: gpu_api.TargetRef,
+	bg_post_idx: u64,
+	post_kind: u8,
+	use_fxaa: bool,
+	fxaa_kind: u8,
+	bg_fxaa_idx: u64,
+	has_lut: bool,
+	lut_pipe_kind: u8,
+	lut_bg_idx: u64,
+	move enc_in: gpu_api.Encoder,
+) -> gpu_api.Encoder needs { gpu_api.Gpu } {
+	let enc_after_post = if use_fxaa {
+		let enc_p = post_draw_fullscreen(move enc_in, cache.fxaa_cache.ldr_tex[0].target(), cache.pipe_post, cache.frame_bgs[bg_post_idx])
+		if has_lut {
+			post_draw_fullscreen(move enc_p, cache.lut_cache.post_tex[0].target(), cache.fxaa_cache.pipe_offscreen[0], cache.frame_bgs[bg_fxaa_idx])
+		} else if fxaa_kind == 0u8 {
+			return post_draw_fullscreen(move enc_p, target, cache.fxaa_cache.pipe_offscreen[0], cache.frame_bgs[bg_fxaa_idx])
+		} else if fxaa_kind == 1u8 {
+			return post_draw_fullscreen(move enc_p, target, cache.fxaa_cache.pipe_surface[0], cache.frame_bgs[bg_fxaa_idx])
+		} else {
+			return post_draw_fullscreen(move enc_p, target, cache.fxaa_cache.pipe_custom[0], cache.frame_bgs[bg_fxaa_idx])
+		}
+	} else if has_lut {
+		post_draw_fullscreen(move enc_in, cache.lut_cache.post_tex[0].target(), cache.pipe_post, cache.frame_bgs[bg_post_idx])
+	} else if post_kind == 0u8 {
+		return post_draw_fullscreen(move enc_in, target, cache.pipe_post, cache.frame_bgs[bg_post_idx])
+	} else if post_kind == 1u8 {
+		return post_draw_fullscreen(move enc_in, target, cache.pipe_post_surface, cache.frame_bgs[bg_post_idx])
+	} else {
+		return post_draw_fullscreen(move enc_in, target, cache.pipe_post_custom[0], cache.frame_bgs[bg_post_idx])
+	}
+
+	if lut_pipe_kind == 0u8 {
+		post_draw_fullscreen(move enc_after_post, target, cache.lut_cache.pipe_offscreen[0], cache.frame_bgs[lut_bg_idx])
+	} else if lut_pipe_kind == 1u8 {
+		post_draw_fullscreen(move enc_after_post, target, cache.lut_cache.pipe_surface[0], cache.frame_bgs[lut_bg_idx])
+	} else {
+		post_draw_fullscreen(move enc_after_post, target, cache.lut_cache.pipe_custom[0], cache.frame_bgs[lut_bg_idx])
+	}
+}
+
+priv fn pbr_align_bpr_r8(width: u32) -> u32 fails { gpu_api.Error } {
+	let aligned = ((width.to_u64() + 255u64) / 256u64) * 256u64
+	if aligned > 0xFFFF_FFFFu64 {
+		fail gpu_api.Error.DeviceError("AO width overflows bytes_per_row")
+	}
+	aligned.to_u32()
+}
+
+/// Reads back the last rendered `R8Unorm` screen-space AO texture (`width * height` bytes, 0..=255)
+/// from `cache.pbr_pool` after a `render_pbr_offscreen_cached` call with `scene.ao_radius > 0.0`.
+pub fn render.readback_pbr_ao_cached(
+	cache: render.GpuCache,
+) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.has_pending_frame {
+		fail gpu_api.Error.BadState
+	}
+	let w = cache.pbr_target_w
+	let h = cache.pbr_target_h
+	if w == 0u32 || h == 0u32 || cache.pbr_pool.is_empty() {
+		return []
+	}
+	let bpr = pbr_align_bpr_r8(w)?
+	let buf_size = bpr.to_u64() * h.to_u64()
+	let ao_slot = cache.pbr_pool[0].slot_for_resource(cache.pbr_targets.ao) ?? 4u64
+
+	let readback = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc {
+		size: buf_size,
+		usage: gpu_api.BUF_MAP_READ | gpu_api.BUF_COPY_DST,
+	})?
+	defer gpu_api.Gpu.destroy_buffer(move readback)
+
+	let enc = gpu_api.Gpu.begin_encoder()
+	gpu_api.Gpu.copy_tex_to_buf(
+		mut enc,
+		cache.pbr_pool[0].textures[ao_slot],
+		readback,
+		gpu_api.RowLayout { offset: 0u64, bytes_per_row: bpr, rows_per_image: h },
+	)
+	let cmd = gpu_api.Gpu.finish(move enc)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+
+	let padded = render_readback_buffer_checked(readback, buf_size, true, "PBR AO readback failed")?
+
+	let out: Vec<u8> = Vec.with_capacity<u8>(w.to_u64() * h.to_u64())
+	for y in 0..h.to_u64() {
+		let row_start = y * bpr.to_u64()
+		for x in 0..w.to_u64() {
+			out.push(padded[row_start + x])
+		}
+	}
+	out
+}
+
+/// Renders offscreen at `width * scale` x `height * scale` (clamped `1..=2`) and box-filters cleanly
+/// down to `width x height` RGBA8.
+pub fn render.render_pbr_offscreen_ssaa(
+	mut cache: render.GpuCache,
+	scene: render.PbrScene,
+	width: u32,
+	height: u32,
+	ssaa: u32,
+) -> Vec<u8> needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let scale: u32 = if ssaa <= 1u32 { 1u32 } else { 2u32 }
+	if scale == 1u32 || width == 0u32 || height == 0u32 {
+		return render.render_pbr_offscreen_cached(mut cache, scene, width, height)?
+	}
+	let hi_w_u64 = width.to_u64() * scale.to_u64()
+	let hi_h_u64 = height.to_u64() * scale.to_u64()
+	if hi_w_u64 > 0xFFFF_FFFFu64 || hi_h_u64 > 0xFFFF_FFFFu64 {
+		fail gpu_api.Error.DeviceError("SSAA dimensions overflow u32")
+	}
+	let hi_w = hi_w_u64.to_u32()
+	let hi_h = hi_h_u64.to_u32()
+	let _ = render.checked_align_bpr(hi_w)?
+	let hi = render.render_pbr_offscreen_cached(mut cache, scene, hi_w, hi_h)?
+	let hi_w_u64 = hi_w.to_u64()
+	let out: Vec<u8> = Vec.with_capacity<u8>(width.to_u64() * height.to_u64() * 4u64)
+	for y in 0..height.to_u64() {
+		let y0 = y * 2u64
+		let y1 = y0 + 1u64
+		for x in 0..width.to_u64() {
+			let x0 = x * 2u64
+			let x1 = x0 + 1u64
+			let i00 = (y0 * hi_w_u64 + x0) * 4u64
+			let i10 = (y0 * hi_w_u64 + x1) * 4u64
+			let i01 = (y1 * hi_w_u64 + x0) * 4u64
+			let i11 = (y1 * hi_w_u64 + x1) * 4u64
+			for c in 0u64..4u64 {
+				let sum = hi[i00 + c].to_u32()
+					+ hi[i10 + c].to_u32()
+					+ hi[i01 + c].to_u32()
+					+ hi[i11 + c].to_u32()
+				out.push(((sum + 2u32) / 4u32).to_u8())
+			}
+		}
+	}
+	out
+}
+
+priv fn pbr_half_dim(d: u32) -> u32 {
+	let h = d / 2u32
+	if h == 0u32 { 1u32 } else { h }
+}
+
+priv fn pbr_build_graph_and_pool(width: u32, height: u32, shadow_dim: u32, cascade_count: u32) -> (render.TransientPool, render.PbrTargetIds) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let w = if width == 0u32 { 1u32 } else { width }
+	let h = if height == 0u32 { 1u32 } else { height }
+	let c_count = if cascade_count < 1u32 { 1u32 } else if cascade_count > 4u32 { 4u32 } else { cascade_count }
+	let bw0 = pbr_half_dim(w); let bh0 = pbr_half_dim(h)
+	let bw1 = pbr_half_dim(bw0); let bh1 = pbr_half_dim(bh0)
+	let bw2 = pbr_half_dim(bw1); let bh2 = pbr_half_dim(bh1)
+	let bw3 = pbr_half_dim(bw2); let bh3 = pbr_half_dim(bh2)
+	let bw4 = pbr_half_dim(bw3); let bh4 = pbr_half_dim(bh3)
+
+	let rg = render.RenderGraph.new()
+	let t_sh_near = rg.add_texture("pbr_shadow_near", shadow_dim, shadow_dim, .Depth32Float)
+	let t_sh_far = if c_count >= 2u32 { rg.add_texture("pbr_shadow_far", shadow_dim, shadow_dim, .Depth32Float) } else { t_sh_near }
+	let t_hdr = rg.add_texture("pbr_hdr", w, h, .Rgba16Float)
+	let t_depth = rg.add_texture("pbr_depth", w, h, .Depth32Float)
+	let t_ao_raw = rg.add_texture("pbr_ao_raw", w, h, .R8Unorm)
+	let t_ao_tmp = rg.add_texture("pbr_ao_tmp", w, h, .R8Unorm)
+	let t_ao = rg.add_texture("pbr_ao", w, h, .R8Unorm)
+	let t_b0 = rg.add_texture("bloom_0", bw0, bh0, .Rgba16Float)
+	let t_b1 = rg.add_texture("bloom_1", bw1, bh1, .Rgba16Float)
+	let t_b2 = rg.add_texture("bloom_2", bw2, bh2, .Rgba16Float)
+	let t_b3 = rg.add_texture("bloom_3", bw3, bh3, .Rgba16Float)
+	let t_b4 = rg.add_texture("bloom_4", bw4, bh4, .Rgba16Float)
+	let t_sh_2 = if c_count >= 3u32 { rg.add_texture("pbr_shadow_2", shadow_dim, shadow_dim, .Depth32Float) } else { t_sh_far }
+	let t_sh_3 = if c_count >= 4u32 { rg.add_texture("pbr_shadow_3", shadow_dim, shadow_dim, .Depth32Float) } else { t_sh_2 }
+
+	let _ = rg.add_pass("shadow_near", [], [t_sh_near])
+	if c_count >= 2u32 {
+		let _ = rg.add_pass("shadow_far", [], [t_sh_far])
+	}
+	if c_count >= 3u32 {
+		let _ = rg.add_pass("shadow_2", [], [t_sh_2])
+	}
+	if c_count >= 4u32 {
+		let _ = rg.add_pass("shadow_3", [], [t_sh_3])
+	}
+	let _ = rg.add_pass("depth_prepass", [], [t_depth])
+	let _ = rg.add_pass("ao", [t_depth], [t_ao_raw])
+	let _ = rg.add_pass("ao_blur_h", [t_depth, t_ao_raw], [t_ao_tmp])
+	let _ = rg.add_pass("ao_blur_v", [t_depth, t_ao_tmp], [t_ao])
+	let pbr_reads: Vec<u32> = [t_sh_near, t_ao, t_depth]
+	if c_count >= 2u32 { pbr_reads.push(t_sh_far) }
+	if c_count >= 3u32 { pbr_reads.push(t_sh_2) }
+	if c_count >= 4u32 { pbr_reads.push(t_sh_3) }
+	let _ = rg.add_pass("pbr_main", pbr_reads, [t_hdr])
+	let _ = rg.add_pass("bloom_down_0", [t_hdr], [t_b0])
+	let _ = rg.add_pass("bloom_down_1", [t_b0], [t_b1])
+	let _ = rg.add_pass("bloom_down_2", [t_b1], [t_b2])
+	let _ = rg.add_pass("bloom_down_3", [t_b2], [t_b3])
+	let _ = rg.add_pass("bloom_down_4", [t_b3], [t_b4])
+	let _ = rg.add_pass("post_tonemap", [t_hdr, t_b0, t_b1, t_b2, t_b3, t_b4], [])
+
+	let plan = try {
+		rg.plan()?
+	} catch {
+		render.GraphError.CycleDetected(msg) => fail gpu_api.Error.DeviceError(msg)
+		render.GraphError.UnknownResource(msg) => fail gpu_api.Error.DeviceError(msg)
+	}
+	let pool = render.TransientPool.init_from_plan(rg, plan)?
+	let ids = render.PbrTargetIds {
+		shadow_near: t_sh_near,
+		shadow_far: t_sh_far,
+		shadow_2: t_sh_2,
+		shadow_3: t_sh_3,
+		hdr: t_hdr,
+		depth: t_depth,
+		ao_raw: t_ao_raw,
+		ao_tmp: t_ao_tmp,
+		ao: t_ao,
+		bloom_0: t_b0,
+		bloom_1: t_b1,
+		bloom_2: t_b2,
+		bloom_3: t_b3,
+		bloom_4: t_b4,
+	}
+	(move pool, ids)
+}
+
+priv fn pbr_clamp_shadow_size(requested: u32, max_dim: u32) -> u32 {
+	let hi = if max_dim > 0u32 { max_dim } else { 4096u32 }
+	let lo = if hi < 64u32 { hi } else { 64u32 }
+	if requested < lo { lo } else if requested > hi { hi } else { requested }
+}
+
+priv fn pbr_ensure_shadow_mask_color(mut cache: render.GpuCache, shadow_dim: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	if cache.shadow_mask_dim == shadow_dim && !cache.shadow_mask_color.is_empty_linear() {
+		return ()
+	}
+	let tex = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
+		width: shadow_dim,
+		height: shadow_dim,
+		format: .R8Unorm,
+		usage: gpu_api.TEX_RENDER_ATTACHMENT,
+	})?
+	let old = std.mem.replace(mut cache.shadow_mask_color, Vec.new_linear<gpu_api.Texture>())
+	old.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
+	cache.shadow_mask_color.push_linear(move tex)
+	cache.shadow_mask_dim = shadow_dim
+}
+
+priv fn pbr_ensure_targets(mut cache: render.GpuCache, width: u32, height: u32, shadow_dim: u32, cascade_count: u32) -> () needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let c_count = if cascade_count < 1u32 { 1u32 } else if cascade_count > 4u32 { 4u32 } else { cascade_count }
+	if cache.pbr_target_w == width && cache.pbr_target_h == height && cache.pbr_shadow_dim == shadow_dim && cache.pbr_cascade_count == c_count && !cache.pbr_pool.is_empty_linear() {
+		return ()
+	}
+	let (pool, ids) = pbr_build_graph_and_pool(width, height, shadow_dim, c_count)?
+	let old = std.mem.replace(mut cache.pbr_pool, Vec.new_linear<render.TransientPool>())
+	old.drain_with { move p => render.TransientPool.destroy(move p) }
+	cache.pbr_pool.push_linear(move pool)
+	cache.pbr_target_w = width
+	cache.pbr_target_h = height
+	cache.pbr_shadow_dim = shadow_dim
+	cache.pbr_cascade_count = c_count
+	cache.pbr_targets = ids
+	cache.pbr_pool_rebuilds += 1u64
+}

@@ -947,25 +947,29 @@ static int bgn_init_adapter_and_device(
     sd.magFilter = WGPUFilterMode_Linear;
     sd.minFilter = WGPUFilterMode_Linear;
     sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
-    sd.maxAnisotropy = 1;
+    sd.maxAnisotropy = 8;
     d->sampler_linear = wgpuDeviceCreateSampler(d->device, &sd);
 
     sd.magFilter = WGPUFilterMode_Nearest;
     sd.minFilter = WGPUFilterMode_Nearest;
     sd.mipmapFilter = WGPUMipmapFilterMode_Nearest;
+    sd.maxAnisotropy = 1;
     d->sampler_nearest = wgpuDeviceCreateSampler(d->device, &sd);
 
     sd.addressModeU = WGPUAddressMode_ClampToEdge;
     sd.addressModeV = WGPUAddressMode_ClampToEdge;
     sd.addressModeW = WGPUAddressMode_ClampToEdge;
+    sd.maxAnisotropy = 1;
     d->sampler_nearest_clamp = wgpuDeviceCreateSampler(d->device, &sd);
 
     sd.magFilter = WGPUFilterMode_Linear;
     sd.minFilter = WGPUFilterMode_Linear;
     sd.mipmapFilter = WGPUMipmapFilterMode_Linear;
+    sd.maxAnisotropy = 8;
     d->sampler_linear_clamp = wgpuDeviceCreateSampler(d->device, &sd);
 
     sd.compare = WGPUCompareFunction_LessEqual;
+    sd.maxAnisotropy = 1;
     d->sampler_comparison = wgpuDeviceCreateSampler(d->device, &sd);
 
     uint64_t epoch = atomic_fetch_add_explicit(&g_bgn_device_epoch, 1u, memory_order_relaxed) + 1u;

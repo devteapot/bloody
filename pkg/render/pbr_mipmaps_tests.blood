@@ -1,0 +1,540 @@
+namespace render
+
+@derive(Copy)
+priv struct MipWasmStats {
+	last_fmt: u32 = 99u32
+	last_mips: u32 = 0u32
+	write_mips: u32 = 0u32
+	full_creates: u32 = 0u32
+	arr_creates: u32 = 0u32
+	srgb_creates: u32 = 0u32
+	mip3_creates: u32 = 0u32
+	tex_d_before: u32 = 0u32
+	bg_d_before: u32 = 0u32
+	tex_d_after: u32 = 0u32
+	bg_d_after: u32 = 0u32
+	found_pbr: bool = false
+	alb_bound: u32 = 0u32
+	nrm_bound: u32 = 0u32
+	mask_ok: bool = false
+}
+
+priv fn mip_f32_at(bytes: [u8], off: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(bytes, off)) }
+priv fn mip_white() -> render.Color { render.Color.rgb(1.0f32, 1.0f32, 1.0f32) }
+priv fn mip_checker_2x2(v0: u8, a0: u8, v1: u8, a1: u8) -> Vec<u8> { [v0, v0, v0, a0, v1, v1, v1, a1, v1, v1, v1, a1, v0, v0, v0, a0] }
+
+priv fn mip_test_tex(w: u32, h: u32, r: u8, g: u8, b: u8) -> assets.TextureData {
+	let px = Vec.with_capacity<u8>(w.to_u64() * h.to_u64() * 4u64)
+	for _ in 0..(w.to_u64() * h.to_u64()) { px.push(r); px.push(g); px.push(b); px.push(255u8) }
+	assets.TextureData { width: w, height: h, rgba: move px }
+}
+
+priv fn mip_test_scene(mat: render.PbrMaterial) -> render.PbrScene {
+	let sc = render.PbrScene.new()
+	sc.add_draw(render.PbrMeshDraw { mesh_id: render.MESH_CUBE, model: spatial.Mat4.identity(), material: mat })
+	sc
+}
+
+priv fn mip_test_target(fmt: gpu_api.TextureFormat) -> gpu_api.Texture needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	gpu_api.Gpu.create_texture(gpu_api.TextureDesc { width: 16u32, height: 16u32, format: fmt, usage: gpu_api.TEX_RENDER_ATTACHMENT })?
+}
+
+priv fn mip_render(mut cache: render.GpuCache, sc: render.PbrScene, rt: gpu_api.TargetRef, fmt: gpu_api.TextureFormat) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	render.render_pbr_to_target(mut cache, sc, rt, fmt, 16u32, 16u32)?
+}
+
+priv fn mip_submit_enc(move enc: gpu_api.Encoder) needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	let cmd = gpu_api.Gpu.finish(move enc)
+	let fence = gpu_api.Gpu.submit(move cmd)?
+	gpu_api.Gpu.release_fence(move fence)
+}
+
+priv fn mip_take_opt_pipe(move opt: Option<gpu_api.Pipeline>) -> bool needs { gpu_api.Gpu } {
+	match opt { .Some(p) => { gpu_api.Gpu.destroy_render_pipeline(move p); true }, .None => false }
+}
+
+priv fn mip_upload_rejected_bad_state(w: u32, h: u32, rgba: [u8], mode: render.MipFilterMode, gen: bool) -> bool needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	try {
+		let t = render.upload_texture_with_mips(w, h, rgba, mode, gen)?
+		gpu_api.Gpu.destroy_texture(move t)
+		false
+	} catch { gpu_api.Error.BadState => true, e => fail e }
+}
+
+priv fn mip_wasm_scan(wbox: u64, verify_writes: bool, expected_masked: u32) -> MipWasmStats {
+	std.hot.with_box<gpu_api.WasmGpuState, MipWasmStats>(wbox) { st =>
+		let bytes = st.cmd_buf.view_of()
+		let s = MipWasmStats {}
+		let off = 0u64; let seen_submit = false
+		while off + 8u64 <= bytes.len() {
+			let op = std.bytes.load_u32_le(bytes, off)
+			let plen = std.bytes.load_u32_le(bytes, off + 4u64).to_u64()
+			if op == gpu_api.WASM_OP_CREATE_TEXTURE_FULL && plen >= 28u64 {
+				s.full_creates += 1u32
+				s.last_fmt = std.bytes.load_u32_le(bytes, off + 20u64)
+				s.last_mips = std.bytes.load_u32_le(bytes, off + 32u64)
+				if s.last_fmt == 4u32 { s.srgb_creates += 1u32 }
+				if s.last_mips == 3u32 { s.mip3_creates += 1u32 }
+			} else if op == gpu_api.WASM_OP_CREATE_TEXTURE_ARRAY {
+				s.arr_creates += 1u32
+			} else if op == gpu_api.WASM_OP_WRITE_TEX_MIP {
+				if verify_writes {
+					assert(std.bytes.load_u32_le(bytes, off + 12u64) == s.write_mips)
+					assert(std.bytes.load_u32_le(bytes, off + 16u64) == 0u32)
+					assert(std.bytes.load_u32_le(bytes, off + 28u64) == std.bytes.load_u32_le(bytes, off + 20u64) * 4u32)
+				}
+				s.write_mips += 1u32
+			} else if op == gpu_api.WASM_OP_SUBMIT {
+				seen_submit = true
+			} else if op == gpu_api.WASM_OP_DESTROY_TEXTURE {
+				if seen_submit { s.tex_d_after += 1u32 } else { s.tex_d_before += 1u32 }
+			} else if op == gpu_api.WASM_OP_DESTROY_BIND_GROUP {
+				if seen_submit { s.bg_d_after += 1u32 } else { s.bg_d_before += 1u32 }
+			} else if expected_masked != 0u32 && op == gpu_api.WASM_OP_CREATE_BIND_GROUP && plen >= 8u64 {
+				let count = std.bytes.load_u32_le(bytes, off + 12u64).to_u64()
+				let has_fog = false; let b2 = 0u32; let b3 = 0u32; let b7 = 0u32; let has_b4 = false
+				for ei in 0..count {
+					let eoff = off + 16u64 + ei * 28u64
+					if eoff + 28u64 > off + 8u64 + plen { break }
+					let b = std.bytes.load_u32_le(bytes, eoff); let k = std.bytes.load_u32_le(bytes, eoff + 4u64); let h = std.bytes.load_u32_le(bytes, eoff + 8u64)
+					if b == 17u32 && k == gpu_api.WASM_BG_KIND_BUFFER && std.bytes.load_u32_le(bytes, eoff + 20u64) == 32u32 { has_fog = true }
+					if b == 2u32 && k == gpu_api.WASM_BG_KIND_TEXTURE { b2 = h }
+					if b == 3u32 && k == gpu_api.WASM_BG_KIND_TEXTURE { b3 = h }
+					if b == 4u32 && k == gpu_api.WASM_BG_KIND_SAMPLER { has_b4 = true }
+					if b == 7u32 && k == gpu_api.WASM_BG_KIND_TEXTURE { b7 = h }
+				}
+				if has_fog { s.found_pbr = true; s.alb_bound = b2; s.nrm_bound = b7 } else if has_b4 && b3 != 0u32 { s.mask_ok = b3 == expected_masked }
+			}
+			off += 8u64 + plen
+		}
+		s
+	}
+}
+
+priv fn mip_wasm_render(
+	wbox: u64, mut cache: render.GpuCache, sc: render.PbrScene, rt: gpu_api.TargetRef, fmt: gpu_api.TextureFormat, expected_masked: u32,
+) -> MipWasmStats needs { gpu_api.Gpu } fails { gpu_api.Error } {
+	gpu_api.wasm_state_begin_frame(wbox)
+	mip_render(mut cache, sc, rt, fmt)?
+	mip_wasm_scan(wbox, false, expected_masked)
+}
+
+test "mipmap SrgbAlbedo linear energy preservation and exact IEC 61966-2-1 dark toe" {
+	// 2x2 black-white checkerboard: linear avg 0.5 encodes to IEC sRGB 188; alpha averages linearly to 150.
+	let checker = mip_checker_2x2(0u8, 100u8, 255u8, 200u8)
+	let srgb = render.generate_mip_chain_rgba8(2u32, 2u32, checker.view_of(), .SrgbAlbedo)
+	assert(srgb.len() == 2u64 && srgb[0].width == 2u32 && srgb[0].height == 2u32 && srgb[1].width == 1u32 && srgb[1].height == 1u32 && srgb[1].rgba.len() == 4u64)
+	assert(srgb[1].rgba[0] == 188u8 && srgb[1].rgba[1] == 188u8 && srgb[1].rgba[2] == 188u8 && srgb[1].rgba[3] == 150u8)
+
+	// LinearData averages all channels linearly to 128.
+	let lin = render.generate_mip_chain_rgba8(2u32, 2u32, checker.view_of(), .LinearData)
+	assert(lin[1].rgba[0] == 128u8 && lin[1].rgba[1] == 128u8 && lin[1].rgba[2] == 128u8 && lin[1].rgba[3] == 150u8)
+
+	// Exact IEC 61966-2-1 dark toe: avg(0, 20) -> 11 (pow 2.2 yields 15); linear-segment avg(0, 10) -> 5.
+	let dark = mip_checker_2x2(0u8, 255u8, 20u8, 255u8)
+	let dc = render.generate_mip_chain_rgba8(2u32, 2u32, dark.view_of(), .SrgbAlbedo)
+	assert(dc.len() == 2u64 && dc[1].rgba[0] == 11u8 && dc[1].rgba[1] == 11u8 && dc[1].rgba[2] == 11u8 && dc[1].rgba[3] == 255u8)
+
+	let toe = mip_checker_2x2(0u8, 255u8, 10u8, 255u8)
+	let tc = render.generate_mip_chain_rgba8(2u32, 2u32, toe.view_of(), .SrgbAlbedo)
+	assert(tc[1].rgba[0] == 5u8)
+	let mip_lin = mip_srgb_decode(tc[1].rgba[0].to_f32() / 255.0f32)
+	let mean_lin = 0.5f32 * (mip_srgb_decode(0.0f32) + mip_srgb_decode(10.0f32 / 255.0f32))
+	assert(std.f32.abs(mip_lin - mean_lin) / mean_lin < 0.02f32)
+}
+
+test "mipmap NormalMap renormalization, opposing fallback, and NPOT 5x3 boundary preservation" {
+	let tilted: Vec<u8> = [255u8, 128u8, 128u8, 255u8, 128u8, 128u8, 255u8, 255u8, 255u8, 128u8, 128u8, 255u8, 128u8, 128u8, 255u8, 255u8]
+	let nc = render.generate_mip_chain_rgba8(2u32, 2u32, tilted.view_of(), .NormalMap)
+	assert(nc.len() == 2u64)
+	let nx = (nc[1].rgba[0].to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+	let ny = (nc[1].rgba[1].to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+	let nz = (nc[1].rgba[2].to_f32() / 255.0f32) * 2.0f32 - 1.0f32
+	let nlen = std.f32.sqrt(nx * nx + ny * ny + nz * nz)
+	assert(std.f32.abs(nlen - 1.0f32) < 0.02f32 && nx > 0.65f32 && nz > 0.65f32 && std.f32.abs(ny) < 0.02f32)
+
+	// Opposing normals cancel to zero and fall back to (0, 0, 1) -> (128, 128, 255) with averaged alpha.
+	let opposing: Vec<u8> = [255u8, 0u8, 127u8, 200u8, 0u8, 255u8, 128u8, 100u8, 255u8, 0u8, 127u8, 200u8, 0u8, 255u8, 128u8, 100u8]
+	let opp = render.generate_mip_chain_rgba8(2u32, 2u32, opposing.view_of(), .NormalMap)
+	assert(opp[1].rgba[0] == 128u8 && opp[1].rgba[1] == 128u8 && opp[1].rgba[2] == 255u8 && opp[1].rgba[3] == 150u8)
+
+	// NPOT 5x3 mip level counts, dimensions, and bottom-right corner boundary weight.
+	assert(render.mip_level_count(0u32, 0u32) == 1u32 && render.mip_level_count(1u32, 1u32) == 1u32 && render.mip_level_count(5u32, 3u32) == 3u32 && render.mip_level_count(8u32, 4u32) == 4u32)
+	let pixels = Vec.with_capacity<u8>(60u64)
+	for y in 0u32..3u32 {
+		for x in 0u32..5u32 {
+			let v = if x == 4u32 && y == 2u32 { 255u8 } else { 0u8 }
+			pixels.push(v); pixels.push(v); pixels.push(v); pixels.push(255u8)
+		}
+	}
+	let chain = render.generate_mip_chain_rgba8(5u32, 3u32, pixels.view_of(), .LinearData)
+	assert(chain.len() == 3u64 && chain[0].width == 5u32 && chain[0].height == 3u32 && chain[0].rgba.len() == 60u64)
+	assert(chain[1].width == 2u32 && chain[1].height == 1u32 && chain[1].rgba.len() == 8u64 && chain[2].width == 1u32 && chain[2].height == 1u32 && chain[2].rgba.len() == 4u64)
+	assert(chain[1].rgba[0] == 0u8 && chain[1].rgba[4] >= 33u8 && chain[1].rgba[4] <= 35u8 && chain[2].rgba[0] >= 16u8 && chain[2].rgba[0] <= 18u8)
+}
+
+test "mipmap key packing, TextureMipPolicy rules, RenderWorld propagation, and input validation" {
+	let modes: [render.MipFilterMode; 3] = [.SrgbAlbedo, .LinearData, .NormalMap]
+	let ids: [u32; 4] = [0u32, 1u32, 42u32, 0xFFFF_FFFFu32]
+	let keys = Vec.with_capacity<u64>(24u64)
+	for ii in 0u64..4u64 {
+		for mi in 0u64..3u64 {
+			let k_off = render.mip_variant_key(ids[ii], modes[mi], false)
+			let k_on = render.mip_variant_key(ids[ii], modes[mi], true)
+			assert(k_off == ((ids[ii].to_u64() << 8u64) | (mi << 1u64)) && k_on == (k_off | 1u64))
+			for j in 0u64..keys.len() { assert(keys[j] != k_off && keys[j] != k_on) }
+			keys.push(k_off); keys.push(k_on)
+		}
+	}
+	assert(keys.len() == 24u64)
+
+	let policy_cases: [(u32, u32, gpu_api.SamplerMode, render.TextureMipPolicy, bool); 17] = [
+		(64u32, 64u32, .NearestClamp, .Auto, false), (64u32, 64u32, .NearestRepeat, .Auto, false), (64u32, 64u32, .NearestClamp, .ForceEnabled, true),
+		(64u32, 64u32, .NearestRepeat, .ForceEnabled, true), (2u32, 1u32, .NearestClamp, .ForceEnabled, true), (1u32, 1u32, .NearestRepeat, .ForceEnabled, false),
+		(0u32, 64u32, .NearestRepeat, .ForceEnabled, false), (1u32, 1u32, .LinearRepeat, .ForceEnabled, false), (0u32, 64u32, .LinearRepeat, .ForceEnabled, false),
+		(64u32, 64u32, .LinearRepeat, .ForceDisabled, false), (64u32, 64u32, .LinearClamp, .ForceDisabled, false), (64u32, 64u32, .NearestRepeat, .ForceDisabled, false),
+		(1u32, 1u32, .LinearRepeat, .Auto, false), (0u32, 64u32, .LinearRepeat, .Auto, false), (64u32, 64u32, .LinearRepeat, .Auto, true),
+		(64u32, 64u32, .LinearClamp, .Auto, true), (2u32, 1u32, .LinearRepeat, .Auto, true),
+	]
+	for pi in 0u64..17u64 {
+		let (w, h, samp, pol, exp) = policy_cases[pi]
+		assert(render.should_generate_mipmaps(w, h, samp, pol) == exp)
+	}
+
+	let rw = render.RenderWorld.new()
+	rw.set_texture_mip_policy(100u32, .ForceEnabled); rw.set_texture_mip_policy(101u32, .ForceDisabled); rw.set_texture_mip_policy(100u32, .ForceDisabled)
+	let ps = rw.to_pbr_scene()
+	assert(ps.texture_mip_policy(100u32) == .ForceDisabled && ps.texture_mip_policy(101u32) == .ForceDisabled && ps.texture_mip_policy(102u32) == .Auto)
+	rw.set_texture_mip_policy(100u32, .Auto)
+	let ps2 = rw.to_pbr_scene()
+	assert(ps2.texture_mip_policy(100u32) == .Auto && ps2.texture_mip_policy(101u32) == .ForceDisabled && ps2.texture_mip_policies.len() == 1u64)
+
+	// Input validation: zero, oversized, overflow, and truncated RGBA8 rejected in CPU & GPU paths.
+	let empty: Vec<u8> = []; let px4: Vec<u8> = [255u8, 128u8, 64u8, 255u8]
+	let trunc = Vec.with_capacity<u8>(15u64)
+	for _ in 0u64..15u64 { trunc.push(255u8) }
+	let bad_cpu: [(u32, u32, u8, render.MipFilterMode, bool); 7] = [
+		(0u32, 4u32, 1u8, .SrgbAlbedo, true), (4u32, 0u32, 1u8, .SrgbAlbedo, false),
+		(16385u32, 1u32, 1u8, .LinearData, true), (1u32, 16385u32, 1u8, .LinearData, false),
+		(0x8000_0000u32, 4u32, 0u8, .LinearData, true), (2u32, 2u32, 2u8, .NormalMap, true), (2u32, 2u32, 2u8, .SrgbAlbedo, false),
+	]
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		for bi in 0u64..7u64 {
+			let (w, h, buf_k, mode, gen) = bad_cpu[bi]
+			let slice = if buf_k == 0u8 { empty.view_of() } else if buf_k == 1u8 { px4.view_of() } else { trunc.view_of() }
+			assert(render.generate_mip_chain_rgba8(w, h, slice, mode).len() == 0u64)
+			assert(mip_upload_rejected_bad_state(w, h, slice, mode, gen)?)
+		}
+	}
+}
+
+test "fxaa uniforms, sRGB shaders, upload_texture_with_mips formats, and custom pipeline cache" {
+	let u = render.pack_fxaa_ldr_uniforms(1280u32, 720u32, false)
+	let ub = u.view_of()
+	assert(u.len() == 32u64 && std.f32.abs(mip_f32_at(ub, 0u64) - (1.0f32 / 1280.0f32)) < 1e-7f32 && std.f32.abs(mip_f32_at(ub, 4u64) - (1.0f32 / 720.0f32)) < 1e-7f32)
+	assert(std.f32.to_bits(mip_f32_at(ub, 8u64)) == std.f32.to_bits(0.0312f32) && std.f32.to_bits(mip_f32_at(ub, 12u64)) == std.f32.to_bits(0.125f32))
+	assert(mip_f32_at(ub, 16u64) == 0.0f32 && mip_f32_at(ub, 20u64) == 0.0f32 && mip_f32_at(ub, 24u64) == 0.0f32 && mip_f32_at(ub, 28u64) == 0.0f32)
+
+	let u_lin = render.pack_fxaa_ldr_uniforms(1280u32, 720u32, true)
+	let ulb = u_lin.view_of()
+	assert(u_lin.len() == 32u64 && mip_f32_at(ulb, 16u64) == 1.0f32 && mip_f32_at(ulb, 20u64) == 0.0f32 && mip_f32_at(ulb, 24u64) == 0.0f32 && mip_f32_at(ulb, 28u64) == 0.0f32)
+	let u_zero = render.pack_fxaa_ldr_uniforms(0u32, 0u32, false)
+	assert(u_zero.len() == 32u64 && mip_f32_at(u_zero.view_of(), 0u64) == 0.0f32 && mip_f32_at(u_zero.view_of(), 4u64) == 0.0f32 && mip_f32_at(u_zero.view_of(), 16u64) == 0.0f32)
+
+	// sRGB attachment detection, PostUniforms linear flag, FXAA alpha preservation, and PBR IEC sRGB contract.
+	assert(render.texture_format_is_srgb(.Rgba8UnormSrgb) && render.texture_format_is_srgb(.Bgra8UnormSrgb))
+	assert(!render.texture_format_is_srgb(.Rgba8Unorm) && !render.texture_format_is_srgb(.Bgra8Unorm) && !render.texture_format_is_srgb(.Rgba16Float))
+	let post_sc = render.PbrScene.new()
+	let u_pu = render.pbr_pack_post_uniforms(post_sc, 640u32, 480u32, false)
+	let u_ps = render.pbr_pack_post_uniforms(post_sc, 640u32, 480u32, true)
+	assert(u_pu.len() == 48u64 && u_ps.len() == 48u64 && mip_f32_at(u_pu.view_of(), 28u64) == 0.0f32 && mip_f32_at(u_ps.view_of(), 28u64) == 1.0f32)
+	assert(std.text.contains(render.SHADER_POST_WGSL, "select(linear_to_srgb_rgb(out_linear), out_linear, post.options.w > 0.5)"))
+	assert(std.text.contains(render.SHADER_FXAA_LDR_WGSL, "fn fxaa_srgb_to_linear_ch(") && std.text.contains(render.SHADER_FXAA_LDR_WGSL, "fn fxaa_finalize_rgba("))
+	assert(std.text.contains(render.SHADER_FXAA_LDR_WGSL, "u_fxaa.options.x > 0.5") && std.text.contains(render.SHADER_FXAA_LDR_WGSL, "return fxaa_finalize_rgba(center_rgba);") && std.text.contains(render.SHADER_FXAA_LDR_WGSL, "return fxaa_finalize_rgba(final_rgba);"))
+	assert(!std.text.contains(render.SHADER_FXAA_LDR_WGSL, "return vec4<f32>(rgb_m, 1.0);") && !std.text.contains(render.SHADER_FXAA_LDR_WGSL, "return vec4<f32>(final_rgb, 1.0);"))
+	assert(std.text.contains(render.SHADER_PBR_WGSL, "fn srgb_to_linear_ch(") && std.text.contains(render.SHADER_PBR_WGSL, "x <= 0.04045"))
+	assert(!std.text.contains(render.SHADER_PBR_WGSL, "srgb_to_linear_rgb(texel.rgb)") && !std.text.contains(render.SHADER_PBR_WGSL, "srgb_to_linear_rgb(em_sample)"))
+	assert(!std.text.contains(render.SHADER_PBR_WGSL, "pow(max(texel.rgb") && !std.text.contains(render.SHADER_PBR_WGSL, "pow(max(em_sample"))
+
+	let tex4 = mip_test_tex(4u32, 4u32, 200u8, 100u8, 50u8)
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let sh = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_FXAA_LDR_WGSL)?
+		gpu_api.Gpu.destroy_shader(move sh)
+		let t1 = render.upload_texture_with_mips(4u32, 4u32, tex4.rgba.view_of(), .SrgbAlbedo, true)?
+		gpu_api.Gpu.destroy_texture(move t1)
+		let t2 = render.upload_texture_with_mips(4u32, 4u32, tex4.rgba.view_of(), .LinearData, false)?
+		gpu_api.Gpu.destroy_texture(move t2)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+
+	let wbox = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wbox)
+	provide { gpu_api.Gpu.Wasm(wbox) } {
+		// Wire format check: SrgbAlbedo -> Rgba8UnormSrgb (4), LinearData & NormalMap -> Rgba8Unorm (0).
+		let upload_cases: [(render.MipFilterMode, bool, u32, u32, bool); 3] = [
+			(.SrgbAlbedo, true, 4u32, 3u32, true), (.LinearData, false, 0u32, 1u32, false), (.NormalMap, true, 0u32, 3u32, false),
+		]
+		for ui in 0u64..3u64 {
+			let (mode, gen, exp_fmt, exp_mips, verify_w) = upload_cases[ui]
+			gpu_api.wasm_state_begin_frame(wbox)
+			let t = render.upload_texture_with_mips(4u32, 4u32, tex4.rgba.view_of(), mode, gen)?
+			gpu_api.Gpu.destroy_texture(move t)
+			let st = mip_wasm_scan(wbox, verify_w, 0u32)
+			assert(st.last_fmt == exp_fmt && st.last_mips == exp_mips && st.write_mips == exp_mips)
+		}
+
+		// fxaa_cache_ensure_custom_pipeline: uninit BadState, cache hit, and format replacement.
+		let fxaa = fxaa_cache_new()
+		defer fxaa_cache_destroy(move fxaa)
+		let uninit_err = try { let _ = mip_take_opt_pipe(fxaa_cache_ensure_custom_pipeline(mut fxaa, .Rgba8UnormSrgb)?); false } catch { gpu_api.Error.BadState => true, e => fail e }
+		assert(uninit_err)
+		fxaa_cache_ensure(mut fxaa, 16u32, 16u32)?
+		gpu_api.wasm_state_begin_frame(wbox)
+		assert(!mip_take_opt_pipe(fxaa_cache_ensure_custom_pipeline(mut fxaa, .Rgba8UnormSrgb)?) && fxaa.custom_format == .Rgba8UnormSrgb && !fxaa.pipe_custom.is_empty_linear() && count_wasm_pipeline_ops(wbox) == (1u32, 0u32))
+		gpu_api.wasm_state_begin_frame(wbox)
+		assert(!mip_take_opt_pipe(fxaa_cache_ensure_custom_pipeline(mut fxaa, .Rgba8UnormSrgb)?) && count_wasm_pipeline_ops(wbox) == (0u32, 0u32))
+		gpu_api.wasm_state_begin_frame(wbox)
+		let r3 = fxaa_cache_ensure_custom_pipeline(mut fxaa, .Rgba16Float)?
+		let ops_before = count_wasm_pipeline_ops(wbox)
+		let replaced = mip_take_opt_pipe(move r3)
+		assert(ops_before == (1u32, 0u32) && replaced && fxaa.custom_format == .Rgba16Float && count_wasm_pipeline_ops(wbox) == (1u32, 1u32))
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "reserved texture sync variants, deferral, pre-batch sync, fast paths, and atomic failure" {
+	let wbox = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wbox)
+	provide { gpu_api.Gpu.Wasm(wbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let target = mip_test_target(.Rgba8Unorm)?
+		defer gpu_api.Gpu.destroy_texture(move target)
+		let srgb_target = mip_test_target(.Rgba8UnormSrgb)?
+		defer gpu_api.Gpu.destroy_texture(move srgb_target)
+
+		// 1. Role variants, stale variant invalidation, and pending-frame destruction deferral.
+		let slot_id = render.RESERVED_SLOT_MIN + 7u32
+		let tex_a = mip_test_tex(4u32, 4u32, 200u8, 128u8, 255u8)
+		let tex_b = mip_test_tex(4u32, 4u32, 80u8, 220u8, 255u8)
+		cache.upload_reserved_texture(slot_id, tex_a, .NearestClamp)?
+		assert(cache.cached_texture_count() == 1u64)
+
+		let sc_roles = mip_test_scene(render.PbrMaterial { albedo: mip_white(), tex_id: slot_id, normal_tex_id: slot_id, emissive_tex_id: slot_id, emissive: mip_white() })
+		assert(mip_wasm_render(wbox, mut cache, sc_roles, target.target(), .Rgba8Unorm, 0u32)?.mip3_creates == 2u32 && cache.cached_texture_count() == 3u64)
+		cache.upload_reserved_texture(slot_id, tex_b, .NearestClamp)?
+		assert(cache.cached_texture_count() == 1u64)
+		mip_render(mut cache, sc_roles, target.target(), .Rgba8Unorm)?
+		assert(cache.cached_texture_count() == 3u64)
+
+		gpu_api.wasm_state_begin_frame(wbox)
+		let enc_done = render.encode_pbr_to_target(mut cache, sc_roles, target.target(), .Rgba8Unorm, 16u32, 16u32, gpu_api.Gpu.begin_encoder())?
+		assert(cache.has_pending_frame)
+		let enc_up = try { cache.upload_reserved_texture(slot_id, tex_a, .NearestClamp)?; move enc_done } catch { e => { gpu_api.Gpu.discard_encoder(move enc_done); fail e } }
+		assert(cache.evict_reserved_texture(slot_id))
+		mip_submit_enc(move enc_up)?
+		cache.release_frame_resources()
+		let st_def = mip_wasm_scan(wbox, false, 0u32)
+		assert(!cache.has_pending_frame && st_def.tex_d_before == 0u32 && st_def.tex_d_after >= 4u32)
+
+		// 2. Pre-batch sync: replacing slot 512 while drawing tex=513, normal=512 keeps albedo & mask on 513.
+		let slot_512 = render.RESERVED_SLOT_MIN; let slot_513 = render.RESERVED_SLOT_MIN + 1u32
+		cache.upload_reserved_texture(slot_512, mip_test_tex(2u32, 2u32, 200u8, 40u8, 40u8), .NearestClamp)?
+		cache.upload_reserved_texture(slot_513, mip_test_tex(2u32, 2u32, 40u8, 200u8, 40u8), .NearestClamp)?
+		let .Some(idx_512) = cache_find_u32(cache.tex_ids, slot_512) else { assert(false); return () }
+		let .Some(idx_513) = cache_find_u32(cache.tex_ids, slot_513) else { assert(false); return () }
+		let handle_512 = gpu_api.texture_parts(cache.tex_handles[idx_512]).raw.to_u32()
+		let handle_513 = gpu_api.texture_parts(cache.tex_handles[idx_513]).raw.to_u32()
+		let sc_rep = mip_test_scene(render.PbrMaterial { albedo: mip_white(), tex_id: slot_513, normal_tex_id: slot_512, alpha_mode: .Mask(0.5f32) })
+		assert(handle_512 != handle_513 && sc_rep.register_reserved_texture(slot_512, mip_test_tex(2u32, 2u32, 40u8, 40u8, 200u8), .NearestClamp))
+		let st_rep = mip_wasm_render(wbox, mut cache, sc_rep, target.target(), .Rgba8Unorm, handle_513)?
+		assert(st_rep.found_pbr && st_rep.alb_bound == handle_513 && st_rep.mask_ok && st_rep.nrm_bound != handle_513 && st_rep.nrm_bound != handle_512 && st_rep.nrm_bound != 0u32)
+
+		// 3. Unused & normal-only skip SrgbAlbedo; unchanged hash updates sampler with 0 GPU uploads.
+		mip_render(mut cache, mip_test_scene(render.PbrMaterial { albedo: mip_white() }), srgb_target.target(), .Rgba8UnormSrgb)?
+		let base_count = cache.cached_texture_count()
+		let unused_slot = render.RESERVED_SLOT_MIN + 2u32; let norm_slot = render.RESERVED_SLOT_MIN + 3u32
+		let tex2 = mip_test_tex(2u32, 2u32, 20u8, 30u8, 40u8); let tex_norm = mip_test_tex(2u32, 2u32, 128u8, 128u8, 255u8)
+		let sc_n = mip_test_scene(render.PbrMaterial { albedo: mip_white(), normal_tex_id: norm_slot })
+		assert(sc_n.register_reserved_texture_hashed(unused_slot, tex2.clone(), 0xAAA1u64, .LinearRepeat) && sc_n.register_reserved_texture_hashed(norm_slot, tex_norm.clone(), 0xBBB2u64, .LinearRepeat))
+		let st_n1 = mip_wasm_render(wbox, mut cache, sc_n, srgb_target.target(), .Rgba8UnormSrgb, 0u32)?
+		assert(cache.cached_texture_count() == base_count + 1u64 && st_n1.full_creates == 1u32 && st_n1.srgb_creates == 0u32)
+
+		let sc_n2 = mip_test_scene(render.PbrMaterial { albedo: mip_white(), normal_tex_id: norm_slot })
+		assert(sc_n2.register_reserved_texture_hashed(unused_slot, tex2, 0xAAA1u64, .NearestClamp) && sc_n2.register_reserved_texture_hashed(norm_slot, tex_norm, 0xBBB2u64, .NearestClamp))
+		assert(mip_wasm_render(wbox, mut cache, sc_n2, srgb_target.target(), .Rgba8UnormSrgb, 0u32)?.full_creates == 0u32 && cache.reserved_texture_sampler(norm_slot) == .Some(.NearestClamp))
+
+		// 4. Unhashed warm hit skips reserved_slow_resolves, persistent hit stays fast, pixel edit re-uploads.
+		let slot_u = render.RESERVED_SLOT_MIN + 4u32; let tex4 = mip_test_tex(4u32, 4u32, 200u8, 40u8, 60u8)
+		let mat_u = render.PbrMaterial { albedo: mip_white(), tex_id: slot_u }
+		let sc_u1 = mip_test_scene(mat_u)
+		assert(sc_u1.register_reserved_texture(slot_u, tex4.clone(), .LinearRepeat))
+		let slow_0 = cache.reserved_slow_resolves
+		mip_render(mut cache, sc_u1, srgb_target.target(), .Rgba8UnormSrgb)?
+		let slow_1 = cache.reserved_slow_resolves
+		assert(slow_1 == slow_0 + 1u64)
+
+		let sc_u2 = mip_test_scene(mat_u)
+		assert(sc_u2.register_reserved_texture(slot_u, tex4.clone(), .LinearRepeat))
+		assert(mip_wasm_render(wbox, mut cache, sc_u2, srgb_target.target(), .Rgba8UnormSrgb, 0u32)?.full_creates == 0u32 && cache.reserved_slow_resolves == slow_1)
+		mip_render(mut cache, mip_test_scene(mat_u), srgb_target.target(), .Rgba8UnormSrgb)?
+		assert(cache.reserved_slow_resolves == slow_1)
+
+		let tex4_edit = tex4.clone(); tex4_edit.rgba[0] = 5u8
+		assert(sc_u2.register_reserved_texture(slot_u, move tex4_edit, .LinearRepeat))
+		assert(mip_wasm_render(wbox, mut cache, sc_u2, srgb_target.target(), .Rgba8UnormSrgb, 0u32)?.full_creates == 1u32)
+
+		// 5. RenderWorld prewarms HDR env & reserved textures (0 re-uploads on frame 2); lazy queries stay consistent.
+		let rw_env = render.RenderWorld.new()
+		let env_sm = render.HdrEnvMap.procedural_sky(
+			16u32, 8u32, spatial.Vec3.new(0.2f32, 0.8f32, 0.5f32).normalize(), render.Color.rgb(1.0f32, 0.95f32, 0.85f32), 6.0f32,
+			render.Color.rgb(0.2f32, 0.4f32, 0.9f32), render.Color.rgb(0.6f32, 0.7f32, 0.9f32), render.Color.rgb(0.1f32, 0.1f32, 0.1f32),
+		)
+		let env_h = env_sm.hash()
+		rw_env.hdr_env = .Some(move env_sm)
+		assert(rw_env.register_reserved_texture(slot_u, tex4.clone(), .LinearRepeat))
+		rw_env.push_pbr_draw(render.PbrMeshDraw { mesh_id: render.MESH_CUBE, model: spatial.Mat4.identity(), material: mat_u })
+		render.render_world_pbr_to_target(mut cache, rw_env, srgb_target.target(), .Rgba8UnormSrgb, 16u32, 16u32)?
+		let slow_rw = cache.reserved_slow_resolves
+		gpu_api.wasm_state_begin_frame(wbox)
+		render.render_world_pbr_to_target(mut cache, rw_env, srgb_target.target(), .Rgba8UnormSrgb, 16u32, 16u32)?
+		let st_rw = mip_wasm_scan(wbox, false, 0u32)
+		assert(cache.ibl_cache.cached_env_hash == env_h && cache.reserved_slow_resolves == slow_rw && st_rw.full_creates + st_rw.arr_creates == 0u32)
+
+		let slot_lazy = render.RESERVED_SLOT_MIN + 5u32; let count_before = cache.cached_texture_count()
+		let sc_empty = render.PbrScene.new()
+		assert(sc_empty.register_reserved_texture(slot_lazy, tex4, .NearestClamp))
+		mip_render(mut cache, sc_empty, srgb_target.target(), .Rgba8UnormSrgb)?
+		assert(cache.cached_texture_count() == count_before && cache.has_reserved_texture(slot_lazy) && cache.reserved_texture_sampler(slot_lazy) == .Some(.NearestClamp))
+		assert(cache.evict_reserved_texture(slot_lazy) && !cache.evict_reserved_texture(slot_lazy) && !cache.has_reserved_texture(slot_lazy) && cache.reserved_texture_sampler(slot_lazy) == .None)
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+
+	// 6. Atomic failure on oversized uploads (16385x1 and > SIM_MAX_TEXTURE_DIM) preserves cached slot & sampler.
+	let sim_box = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(sim_box)
+	provide { gpu_api.Gpu.Sim(sim_box) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let target = mip_test_target(.Rgba8Unorm)?
+		defer gpu_api.Gpu.destroy_texture(move target)
+
+		let slot_512 = render.RESERVED_SLOT_MIN
+		cache.upload_reserved_texture(slot_512, mip_test_tex(2u32, 2u32, 120u8, 180u8, 240u8), .NearestClamp)?
+		let bad_widths: [u32; 2] = [16385u32, gpu_api.SIM_MAX_TEXTURE_DIM + 1u32]
+		for bi in 0u64..2u64 {
+			let huge = mip_test_tex(bad_widths[bi], 1u32, 255u8, 0u8, 0u8)
+			let sc = mip_test_scene(render.PbrMaterial { albedo: mip_white(), tex_id: slot_512 })
+			if bi == 0u64 { assert(!sc.register_reserved_texture(slot_512, huge.clone(), .LinearRepeat)) }
+			sc.reserved_textures.push(render.ReservedTextureEntry { slot_id: slot_512, texture: move huge, hash: 0u64, sampler: .LinearRepeat })
+			let failed = try { mip_render(mut cache, sc, target.target(), .Rgba8Unorm)?; false } catch { gpu_api.Error.BadState => true, e => fail e }
+			assert(failed && cache.has_reserved_texture(slot_512) && cache.reserved_texture_sampler(slot_512) == .Some(.NearestClamp))
+		}
+		assert(gpu_api.Gpu.poll_error().is_none())
+	}
+}
+
+test "pending encode rejection, submit failure TAA safety, sRGB FXAA+LUT cache, and lazy sub-caches" {
+	// 1. Gpu.Wasm: second pending encode rejection, custom sRGB FXAA+LUT pipeline caching, and lazy sub-caches.
+	let wbox = gpu_api.wasm_state_new()
+	defer gpu_api.wasm_state_drop(wbox)
+	provide { gpu_api.Gpu.Wasm(wbox) } {
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let target = mip_test_target(.Rgba8Unorm)?
+		defer gpu_api.Gpu.destroy_texture(move target)
+
+		let slot_id = render.RESERVED_SLOT_MIN + 2u32
+		cache.upload_reserved_texture(slot_id, mip_test_tex(2u32, 2u32, 180u8, 90u8, 45u8), .NearestClamp)?
+		let sc = mip_test_scene(render.PbrMaterial { albedo: mip_white(), tex_id: slot_id })
+
+		gpu_api.wasm_state_begin_frame(wbox)
+		let enc1_done = render.encode_pbr_to_target(mut cache, sc, target.target(), .Rgba8Unorm, 16u32, 16u32, gpu_api.Gpu.begin_encoder())?
+		assert(cache.has_pending_frame && cache.evict_reserved_texture(slot_id))
+		let second_rejected = try {
+			let enc2_done = render.encode_pbr_to_target(mut cache, sc, target.target(), .Rgba8Unorm, 16u32, 16u32, gpu_api.Gpu.begin_encoder())?
+			gpu_api.Gpu.discard_encoder(move enc2_done)
+			false
+		} catch { gpu_api.Error.BadState => true, e => { gpu_api.Gpu.discard_encoder(move enc1_done); fail e } }
+		assert(second_rejected && cache.has_pending_frame)
+		mip_submit_enc(move enc1_done)?
+		cache.release_frame_resources()
+		let st_rej = mip_wasm_scan(wbox, false, 0u32)
+		assert(!cache.has_pending_frame && st_rej.tex_d_before == 0u32 && st_rej.bg_d_before == 0u32 && st_rej.tex_d_after >= 1u32 && st_rej.bg_d_after >= 1u32)
+
+		// Custom sRGB FXAA+LUT allocates only final custom LUT pipeline and creates 0 pipelines on frame 2.
+		let srgb_target = mip_test_target(.Rgba8UnormSrgb)?
+		defer gpu_api.Gpu.destroy_texture(move srgb_target)
+		let id_lut = try { render.Lut3D.identity(4u32)? } catch { _ => fail gpu_api.Error.BadState }
+		let sc_pipe = mip_test_scene(render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) })
+		sc_pipe.fxaa = true; sc_pipe.lut_3d = .Some(id_lut); sc_pipe.lut_intensity = 1.0f32
+		let pcache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move pcache)
+		mip_render(mut pcache, sc_pipe, srgb_target.target(), .Rgba8UnormSrgb)?
+		assert(pcache.pipe_post_custom.is_empty_linear() && pcache.fxaa_cache.pipe_custom.is_empty_linear() && pcache.lut_cache.pipe_custom.len_linear() == 1u64)
+		let _ = mip_wasm_render(wbox, mut pcache, sc_pipe, srgb_target.target(), .Rgba8UnormSrgb, 0u32)?
+		assert(count_wasm_pipeline_ops(wbox) == (0u32, 0u32))
+
+		// Lazy sub-cache allocation (Gpu.Wasm): default render leaves optional sub-caches empty;
+		// enabling draw_skybox populates ibl_cache.sky_shaders.
+		let lcache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move lcache)
+		let sc_lazy = mip_test_scene(render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) })
+		mip_render(mut lcache, sc_lazy, target.target(), .Rgba8Unorm)?
+		assert(lcache.fxaa_cache.shaders.is_empty_linear() && lcache.ibl_cache.sky_shaders.is_empty_linear())
+		assert(lcache.local_shadow_cache.atlas.is_empty_linear() && lcache.taa_cache.vel_shaders.is_empty_linear())
+		sc_lazy.hdr_env = .Some(render.HdrEnvMap.from_rgba(1u32, 1u32, [1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+		sc_lazy.draw_skybox = true
+		mip_render(mut lcache, sc_lazy, target.target(), .Rgba8Unorm)?
+		assert(!lcache.ibl_cache.sky_shaders.is_empty_linear() && lcache.fxaa_cache.shaders.is_empty_linear())
+		assert(lcache.local_shadow_cache.atlas.is_empty_linear() && lcache.taa_cache.vel_shaders.is_empty_linear() && gpu_api.Gpu.poll_error().is_none())
+	}
+
+	// 2. Gpu.Sim: offscreen lazy sub-caches, failed submit unlock, and overlapping render TAA safety.
+	let gbox = gpu_api.sim_state_new()
+	defer gpu_api.sim_state_drop(gbox)
+	provide { gpu_api.Gpu.Sim(gbox) } {
+		let lcache_sim = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move lcache_sim)
+		let sc_off = mip_test_scene(render.PbrMaterial { albedo: render.Color.rgb(0.8f32, 0.8f32, 0.8f32) })
+		let _ = render.render_pbr_offscreen_cached(mut lcache_sim, sc_off, 16u32, 16u32)?
+		assert(lcache_sim.fxaa_cache.shaders.is_empty_linear() && lcache_sim.ibl_cache.sky_shaders.is_empty_linear())
+		assert(lcache_sim.local_shadow_cache.atlas.is_empty_linear() && lcache_sim.taa_cache.vel_shaders.is_empty_linear())
+		sc_off.hdr_env = .Some(render.HdrEnvMap.from_rgba(1u32, 1u32, [1.0f32, 1.0f32, 1.0f32, 1.0f32]))
+		sc_off.draw_skybox = true
+		let _ = render.render_pbr_offscreen_cached(mut lcache_sim, sc_off, 16u32, 16u32)?
+		assert(!lcache_sim.ibl_cache.sky_shaders.is_empty_linear() && lcache_sim.fxaa_cache.shaders.is_empty_linear())
+		assert(lcache_sim.local_shadow_cache.atlas.is_empty_linear() && lcache_sim.taa_cache.vel_shaders.is_empty_linear())
+		let cache = render.GpuCache.init()?
+		defer render.GpuCache.destroy(move cache)
+		let target = mip_test_target(.Rgba8Unorm)?
+		defer gpu_api.Gpu.destroy_texture(move target)
+
+		let sc = render.PbrScene.new()
+		sc.taa = render.TaaConfig { enabled: true, blend_factor: 0.15f32, clamp_gamma: 1.25f32, reset_history: false }
+		sc.add_draw(render.PbrMeshDraw { mesh_id: render.MESH_CUBE, model: spatial.Mat4.identity(), taa_id: 901u64, material: render.PbrMaterial { albedo: mip_white() } })
+
+		let dead_tex = mip_test_target(.Rgba8Unorm)?
+		let dead_rt = dead_tex.target()
+		gpu_api.Gpu.destroy_texture(move dead_tex)
+		let submit_failed = try { mip_render(mut cache, sc, dead_rt, .Rgba8Unorm)?; false } catch { gpu_api.Error.InvalidHandle => true, e => fail e }
+		assert(submit_failed && !cache.has_pending_frame && !cache.taa_cache.history.has_pending)
+
+		mip_render(mut cache, sc, target.target(), .Rgba8Unorm)?
+		assert(!cache.has_pending_frame && cache.taa_cache.history.has_prev)
+
+		let enc1_done = render.encode_pbr_to_target(mut cache, sc, target.target(), .Rgba8Unorm, 16u32, 16u32, gpu_api.Gpu.begin_encoder())?
+		assert(cache.has_pending_frame && cache.taa_cache.history.has_pending)
+		let prev_idx = cache.taa_cache.history.frame_index
+		let overlap_rejected = try { mip_render(mut cache, sc, target.target(), .Rgba8Unorm)?; false } catch { gpu_api.Error.BadState => true, e => { gpu_api.Gpu.discard_encoder(move enc1_done); fail e } }
+		assert(overlap_rejected && cache.has_pending_frame && cache.taa_cache.history.has_pending)
+		mip_submit_enc(move enc1_done)?
+		cache.commit_taa_frame()
+		cache.release_frame_resources()
+		assert(!cache.has_pending_frame && cache.taa_cache.history.frame_index == prev_idx + 1u64 && cache.taa_cache.history.lookup_prev_draw(901u64).is_some())
+	}
+}

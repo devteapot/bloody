@@ -85,13 +85,7 @@ priv fn adv_readback_rgba8_tex(tex: gpu_api.Texture, width: u32, height: u32) ->
 	let fence = gpu_api.Gpu.submit(move cmd)?
 	gpu_api.Gpu.release_fence(move fence)
 
-	let ticket = gpu_api.Gpu.request_readback(rbuf, 0u64, buf_size)?
-	let padded: Vec<u8> = Vec.with_capacity<u8>(buf_size)
-	for _ in 0..buf_size {
-		padded.push(0u8)
-	}
-	let poll = gpu_api.Gpu.poll_readback(move ticket, mut padded.items.slice_mut(0u64, buf_size))
-	let _ = gpu_api.readback_finish(move poll)
+	let padded = render_readback_buffer_checked(rbuf, buf_size, true, "advanced PBR readback failed")?
 	render.strip_row_padding(padded, width, height, bpr)
 }
 
@@ -121,7 +115,7 @@ pub struct render.ReflectionProbe {
 	pub radius: f32 = 25.0f32
 	pub sh: render.ShIrradiance9
 	pub env_intensity: f32 = 1.0f32
-	pub prefilter_tex_id: u32 = 0u32
+	pub env_source: render.EnvSource = .None
 }
 
 priv fn sh_basis_9(n: spatial.Vec3) -> [f32; 9] {
@@ -141,7 +135,11 @@ priv fn sh_basis_9(n: spatial.Vec3) -> [f32; 9] {
 	]
 }
 
+priv const ADV_SH_MAX_RADIANCE: f32 = 65000.0f32
+
 /// Projects an equirectangular HDR RGBA float image (`w * h * 4` floats) into L2 SH irradiance bands.
+/// Integrates each SH basis function analytically over every texel's spherical footprint in `f64`,
+/// clamps finite positive source radiance to `65000.0`, and skips non-finite pixels.
 pub fn render.project_equirect_or_hdr(hdr_rgba: [f32], w: u32, h: u32) -> render.ShIrradiance9 {
 	if w == 0u32 || h == 0u32 {
 		return render.ShIrradiance9.zero()
@@ -150,65 +148,109 @@ pub fn render.project_equirect_or_hdr(hdr_rgba: [f32], w: u32, h: u32) -> render
 		return render.ShIrradiance9.zero()
 	}
 
-	let z = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
-	let acc: [spatial.Vec3; 9] = [z, z, z, z, z, z, z, z, z]
-	let d_phi = ADV_TWO_PI / w.to_f32()
-	let d_theta = ADV_PI / h.to_f32()
-	let weight_sum: f32 = 0.0f32
+	let acc_r: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	let acc_g: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	let acc_b: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+	let pi_64: f64 = 3.141592653589793
+	let two_pi_64: f64 = 6.283185307179586
+	let w_u64 = w.to_u64()
+	let w_f64 = w.to_f64()
+	let h_f64 = h.to_f64()
+	let weight_sum: f64 = 0.0
+
+	let col_p_1 = Vec.with_capacity<f64>(w_u64)
+	let col_p_cos = Vec.with_capacity<f64>(w_u64)
+	let col_p_sin = Vec.with_capacity<f64>(w_u64)
+	let col_p_sin2 = Vec.with_capacity<f64>(w_u64)
+	let col_p_cos2 = Vec.with_capacity<f64>(w_u64)
+	let col_p_sincos = Vec.with_capacity<f64>(w_u64)
+	for px in 0u32..w {
+		let p0 = (px.to_f64() * two_pi_64) / w_f64
+		let p1 = ((px.to_f64() + 1.0) * two_pi_64) / w_f64
+		let dp = p1 - p0
+		let sin_2p_diff = std.f64.sin(2.0 * p1) - std.f64.sin(2.0 * p0)
+		col_p_1.push(dp)
+		col_p_cos.push(std.f64.sin(p1) - std.f64.sin(p0))
+		col_p_sin.push(std.f64.cos(p0) - std.f64.cos(p1))
+		col_p_sin2.push(0.5 * dp - 0.25 * sin_2p_diff)
+		col_p_cos2.push(0.5 * dp + 0.25 * sin_2p_diff)
+		col_p_sincos.push(0.25 * (std.f64.cos(2.0 * p0) - std.f64.cos(2.0 * p1)))
+	}
 
 	for py in 0u32..h {
-		let v = (py.to_f32() + 0.5f32) / h.to_f32()
-		let theta = v * ADV_PI
-		let sin_t = std.f32.sin(theta)
-		let cos_t = std.f32.cos(theta)
-		let d_omega = sin_t * d_theta * d_phi
+		let t0 = (py.to_f64() * pi_64) / h_f64
+		let t1 = ((py.to_f64() + 1.0) * pi_64) / h_f64
+		let c0 = std.f64.cos(t0)
+		let c1 = std.f64.cos(t1)
+		let s0 = std.f64.sin(t0)
+		let s1 = std.f64.sin(t1)
+		let i_sin = c0 - c1
+		let i_sincos = 0.5 * (c0 * c0 - c1 * c1)
+		let i_sin2 = 0.5 * (t1 - t0) - 0.25 * (std.f64.sin(2.0 * t1) - std.f64.sin(2.0 * t0))
+		let i_sin2cos = (s1 * s1 * s1 - s0 * s0 * s0) / 3.0
+		let i_cos2sin = (c0 * c0 * c0 - c1 * c1 * c1) / 3.0
+		let i_sin3 = i_sin - i_cos2sin
 		for px in 0u32..w {
-			let base = (py.to_u64() * w.to_u64() + px.to_u64()) * 4u64
-			let r = hdr_rgba[base]
-			let g = hdr_rgba[base + 1u64]
-			let b = hdr_rgba[base + 2u64]
-			if !std.f32.is_finite(r) || !std.f32.is_finite(g) || !std.f32.is_finite(b) {
+			let base = (py.to_u64() * w_u64 + px.to_u64()) * 4u64
+			let r_raw = hdr_rgba[base]
+			let g_raw = hdr_rgba[base + 1u64]
+			let b_raw = hdr_rgba[base + 2u64]
+			if !std.f32.is_finite(r_raw) || !std.f32.is_finite(g_raw) || !std.f32.is_finite(b_raw) {
 				continue
 			}
-			let u = (px.to_f32() + 0.5f32) / w.to_f32()
-			let phi = u * ADV_TWO_PI
-			let dir = spatial.Vec3.new(
-				sin_t * std.f32.cos(phi),
-				cos_t,
-				sin_t * std.f32.sin(phi),
-			)
-			let basis = sh_basis_9(dir)
+			let r = adv_clamp_f32(r_raw, 0.0f32, ADV_SH_MAX_RADIANCE).to_f64()
+			let g = adv_clamp_f32(g_raw, 0.0f32, ADV_SH_MAX_RADIANCE).to_f64()
+			let b = adv_clamp_f32(b_raw, 0.0f32, ADV_SH_MAX_RADIANCE).to_f64()
+			let px_u64 = px.to_u64()
+			let p_1 = col_p_1[px_u64]
+			let p_cos = col_p_cos[px_u64]
+			let p_sin = col_p_sin[px_u64]
+			let p_sin2 = col_p_sin2[px_u64]
+			let p_cos2 = col_p_cos2[px_u64]
+			let p_sincos = col_p_sincos[px_u64]
+			let d_omega = i_sin * p_1
+			let bw: [f64; 9] = [
+				0.28209479177387814 * d_omega,
+				0.4886025119029199 * i_sincos * p_1,
+				0.4886025119029199 * i_sin2 * p_sin,
+				0.4886025119029199 * i_sin2 * p_cos,
+				1.0925484305920792 * i_sin2cos * p_cos,
+				1.0925484305920792 * i_sin2cos * p_sin,
+				0.31539156525252005 * (3.0 * i_sin3 * p_sin2 - d_omega),
+				1.0925484305920792 * i_sin3 * p_sincos,
+				0.5462742152960396 * (i_sin3 * p_cos2 - i_cos2sin * p_1),
+			]
 			for k in 0..9u64 {
-				let bw = basis[k] * d_omega
-				let prev = acc[k]
-				acc[k] = spatial.Vec3.new(prev.x + r * bw, prev.y + g * bw, prev.z + b * bw)
+				let w_k = bw[k]
+				acc_r[k] = acc_r[k] + r * w_k
+				acc_g[k] = acc_g[k] + g * w_k
+				acc_b[k] = acc_b[k] + b * w_k
 			}
 			weight_sum = weight_sum + d_omega
 		}
 	}
 
-	if weight_sum <= 0.000001f32 {
+	if weight_sum <= 1.0e-6 {
 		return render.ShIrradiance9.zero()
 	}
 
-	let norm = (4.0f32 * ADV_PI) / weight_sum
-	let a0 = 1.0f32 * norm
-	let a1 = (2.0f32 / 3.0f32) * norm
-	let a2 = 0.25f32 * norm
-
-	render.ShIrradiance9 {
-		coeffs: [
-			acc[0].scale(a0),
-			acc[1].scale(a1),
-			acc[2].scale(a1),
-			acc[3].scale(a1),
-			acc[4].scale(a2),
-			acc[5].scale(a2),
-			acc[6].scale(a2),
-			acc[7].scale(a2),
-			acc[8].scale(a2),
-		],
+	let norm = (4.0 * pi_64) / weight_sum
+	let a0 = norm
+	let a1 = (2.0 / 3.0) * norm
+	let a2 = 0.25 * norm
+	let scale: [f64; 9] = [a0, a1, a1, a1, a2, a2, a2, a2, a2]
+	let z = spatial.Vec3.new(0.0f32, 0.0f32, 0.0f32)
+	let out_coeffs: [spatial.Vec3; 9] = [z, z, z, z, z, z, z, z, z]
+	for k in 0..9u64 {
+		let s = scale[k]
+		out_coeffs[k] = spatial.Vec3.new(
+			(acc_r[k] * s).to_f32(),
+			(acc_g[k] * s).to_f32(),
+			(acc_b[k] * s).to_f32(),
+		)
 	}
+
+	render.ShIrradiance9 { coeffs: out_coeffs }
 }
 
 /// Evaluates 9-band L2 SH diffuse irradiance along a surface normal (clamped non-negative per channel).
@@ -272,103 +314,6 @@ pub fn render.select_reflection_probe(
 		.Some(idx) => .Some(probes[idx]),
 		.None => .None,
 	}
-}
-
-/// Generates a 2D split-sum GGX environment BRDF lookup texture (`size x size` RGBA8: R=scale, G=bias).
-pub fn render.generate_split_sum_brdf_lut(size: u32) -> Vec<u8> {
-	let dim = if size == 0u32 { 1u32 } else { size }
-	let out: Vec<u8> = Vec.with_capacity<u8>(dim.to_u64() * dim.to_u64() * 4u64)
-	for y in 0u32..dim {
-		let roughness = (y.to_f32() + 0.5f32) / dim.to_f32()
-		let r2 = roughness * roughness
-		for x in 0u32..dim {
-			let ndv = adv_clamp_f32((x.to_f32() + 0.5f32) / dim.to_f32(), 0.001f32, 1.0f32)
-			let c0_x = -1.0f32 * roughness + 1.0f32
-			let c0_y = -0.0275f32 * roughness + 0.0425f32
-			let c0_z = -0.572f32 * roughness + 1.04f32
-			let c0_w = 0.022f32 * roughness - 0.04f32
-			let a004 = std.f32.min(c0_x * c0_x, std.f32.pow(2.0f32, -9.28f32 * ndv)) * c0_x + c0_y
-			let scale = adv_clamp_f32(-1.04f32 * a004 + c0_z + r2 * 0.02f32, 0.0f32, 1.0f32)
-			let bias = adv_clamp_f32(1.04f32 * a004 + c0_w, 0.0f32, 1.0f32)
-			out.push((scale * 255.0f32 + 0.5f32).to_u8())
-			out.push((bias * 255.0f32 + 0.5f32).to_u8())
-			out.push(0u8)
-			out.push(255u8)
-		}
-	}
-	out
-}
-
-/// Prefilters an equirectangular HDR environment map into a roughness mip level (RGBA8 tone-clamped).
-pub fn render.prefilter_env_mip_rgba8(
-	hdr_rgba: [f32],
-	src_w: u32,
-	src_h: u32,
-	dst_w: u32,
-	dst_h: u32,
-	roughness: f32,
-) -> Vec<u8> {
-	let dw = if dst_w == 0u32 { 1u32 } else { dst_w }
-	let dh = if dst_h == 0u32 { 1u32 } else { dst_h }
-	if src_w == 0u32 || src_h == 0u32 || hdr_rgba.len() / 4u64 < src_w.to_u64() * src_h.to_u64() {
-		let dst_pixels = dw.to_u64() * dh.to_u64()
-		let fallback: Vec<u8> = Vec.with_capacity<u8>(dst_pixels * 4u64)
-		for _ in 0..dst_pixels {
-			fallback.push(0u8); fallback.push(0u8); fallback.push(0u8); fallback.push(255u8)
-		}
-		return fallback
-	}
-	let out: Vec<u8> = Vec.with_capacity<u8>(dw.to_u64() * dh.to_u64() * 4u64)
-
-	let r_clamped = adv_clamp_f32(roughness, 0.0f32, 1.0f32)
-	let kernel_radius: i32 = if r_clamped < 0.25f32 { 0i32 } else if r_clamped < 0.65f32 { 1i32 } else { 2i32 }
-	for y in 0u32..dh {
-		let v = (y.to_f32() + 0.5f32) / dh.to_f32()
-		let sy_center = (v * src_h.to_f32()).to_i32()
-		for x in 0u32..dw {
-			let u = (x.to_f32() + 0.5f32) / dw.to_f32()
-			let sx_center = (u * src_w.to_f32()).to_i32()
-			let sum_r: f32 = 0.0f32
-			let sum_g: f32 = 0.0f32
-			let sum_b: f32 = 0.0f32
-			let wsum: f32 = 0.0f32
-			let dy = -kernel_radius
-			while dy <= kernel_radius {
-				let sy = if sy_center + dy < 0i32 {
-					0u32
-				} else if sy_center + dy >= src_h.to_i32() {
-					src_h - 1u32
-				} else {
-					(sy_center + dy).to_u32()
-				}
-				let dx = -kernel_radius
-				while dx <= kernel_radius {
-					let raw_x = sx_center + dx
-					let sw_i = src_w.to_i32()
-					let wrapped = ((raw_x % sw_i) + sw_i) % sw_i
-					let sx = wrapped.to_u32()
-					let base = (sy.to_u64() * src_w.to_u64() + sx.to_u64()) * 4u64
-					let r = hdr_rgba[base]
-					let g = hdr_rgba[base + 1u64]
-					let b = hdr_rgba[base + 2u64]
-					if r > std.f32.NEG_INFINITY && g > std.f32.NEG_INFINITY && b > std.f32.NEG_INFINITY {
-						sum_r = sum_r + r
-						sum_g = sum_g + g
-						sum_b = sum_b + b
-						wsum = wsum + 1.0f32
-					}
-					dx += 1i32
-				}
-				dy += 1i32
-			}
-			let inv_w = 1.0f32 / (if wsum > 0.0f32 { wsum } else { 1.0f32 })
-			let r8 = (adv_clamp_f32(sum_r * inv_w, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
-			let g8 = (adv_clamp_f32(sum_g * inv_w, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
-			let b8 = (adv_clamp_f32(sum_b * inv_w, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32).to_u8()
-			out.push(r8); out.push(g8); out.push(b8); out.push(255u8)
-		}
-	}
-	out
 }
 
 pub const render.CLUSTER_GRID_X: u32 = 16u32
@@ -590,7 +535,7 @@ pub fn render.assign_lights_to_clusters(
 		if !adv_point_light_valid(pl) { continue }
 		let vp = adv_mat4_mul_vec4(view_mat, pl.pos.x, pl.pos.y, pl.pos.z, 1.0f32)
 		let dist2 = vp.x * vp.x + vp.y * vp.y + vp.z * vp.z
-		let rad = std.f32.max(pl.radius, 0.01f32)
+		let rad = pl.radius
 		all_scores.push(adv_light_power(pl.color, pl.intensity) * rad * rad / (dist2 + 1.0f32))
 		all_lights.push(render.ClusteredLight {
 			pos: pl.pos,
@@ -606,7 +551,7 @@ pub fn render.assign_lights_to_clusters(
 		if !adv_spot_light_valid(sl) { continue }
 		let vp = adv_mat4_mul_vec4(view_mat, sl.pos.x, sl.pos.y, sl.pos.z, 1.0f32)
 		let dist2 = vp.x * vp.x + vp.y * vp.y + vp.z * vp.z
-		let rad = std.f32.max(sl.radius, 0.01f32)
+		let rad = sl.radius
 		all_scores.push(adv_light_power(sl.color, sl.intensity) * rad * rad / (dist2 + 1.0f32))
 		all_lights.push(render.ClusteredLight {
 			pos: sl.pos,
@@ -658,7 +603,7 @@ pub fn render.assign_lights_to_clusters(
 		let l = collected[i]
 		let vp = adv_mat4_mul_vec4(view_mat, l.pos.x, l.pos.y, l.pos.z, 1.0f32)
 		view_positions.push(spatial.Vec3.new(vp.x, vp.y, vp.z))
-		radii.push(if l.radius > 0.01f32 { l.radius } else { 0.01f32 })
+		radii.push(l.radius)
 		powers.push(adv_light_power(l.color, l.intensity))
 	}
 
@@ -994,20 +939,21 @@ fn fs_clustered(in: VsOut, @builtin(front_facing) is_front: bool) -> @location(0
 		let pl = lights[light_idx];
 		let to_l = pl.pos_radius.xyz - in.world_pos;
 		let dist = length(to_l);
-		let rad = max(pl.pos_radius.w, 0.01);
-		if (dist < rad) {
-			let l = to_l / max(dist, 0.0001);
+		let rad = pl.pos_radius.w;
+		if (rad > 0.0 && dist < rad) {
+			let l = to_l / max(dist, 1e-7);
 			let ratio = dist / rad;
 			let r2 = ratio * ratio;
 			let win = clamp(1.0 - r2 * r2, 0.0, 1.0);
 			var atten = (win * win) / (dist * dist + 0.25);
 			if (pl.spot_params.x > 0.5) {
-				let spot_dir = normalize(pl.dir_inner_cos.xyz);
-				let cos_theta = dot(-l, spot_dir);
-				let cone = clamp((cos_theta - pl.spot_params.y) / max(pl.dir_inner_cos.w - pl.spot_params.y, 0.0001), 0.0, 1.0);
+				let outer_c = pl.spot_params.y;
+				let inner_c = max(pl.dir_inner_cos.w, outer_c);
+				let cos_theta = dot(-l, normalize(pl.dir_inner_cos.xyz));
+				let cone = clamp((cos_theta - outer_c) / max(inner_c - outer_c, 0.0001), 0.0, 1.0);
 				atten = atten * cone * cone;
 			}
-			if (atten > 0.0001) {
+			if (atten > 0.0 && pl.col_intensity.w > 0.0) {
 				let pt_rad = pl.col_intensity.rgb * pl.col_intensity.w * atten;
 				lo = lo + eval_ggx_light(n, v, l, albedo, metallic, roughness, f0, pt_rad);
 			}
@@ -1266,7 +1212,6 @@ pub fn render.execute_clustered_pbr_offscreen(
 pub struct render.SpotShadowCaster {
 	pub view_proj: spatial.Mat4
 	pub atlas_rect: spatial.Vec4
-	pub bias: f32 = 0.002f32
 }
 
 @derive(Copy, bloody_core.CanonicalEq, std.Show)
@@ -1275,13 +1220,44 @@ pub struct render.PointShadowCaster {
 	pub range: f32 = 16.0f32
 	pub front_atlas_rect: spatial.Vec4
 	pub back_atlas_rect: spatial.Vec4
-	pub bias: f32 = 0.003f32
+}
+
+/// Minimum outer cone cosine handled by a single-tile perspective spotlight shadow map (~174.3 deg).
+/// Wider cones (`outer_cone_cos < 0.05`) use 6-face omnidirectional cubemap shadows in the local
+/// shadow atlas so center-axis resolution does not collapse under extreme perspective FOVs.
+pub const render.SPOT_SHADOW_MIN_OUTER_COS: f32 = 0.05f32
+
+/// Sanitizes the far-plane range for a spotlight shadow projection, preserving small positive radii.
+pub fn render.spot_shadow_range(range: f32) -> f32 {
+	if std.f32.is_finite(range) && range > 0.0f32 {
+		std.f32.max(range, 1.0e-5f32)
+	} else {
+		16.0f32
+	}
+}
+
+/// Clamps spotlight `outer_cone_cos` to `[SPOT_SHADOW_MIN_OUTER_COS, 0.9999]` and returns
+/// `(outer_cos, fov_rad)` for perspective spotlight projections (`outer_cone_cos >= 0.05`).
+/// Wider cones (`outer_cone_cos < 0.05`) use 6-face omnidirectional cubemap shadows.
+pub fn render.spot_shadow_cone_fov(outer_cone_cos: f32) -> (f32, f32) {
+	let outer_cos = adv_clamp_f32(outer_cone_cos, render.SPOT_SHADOW_MIN_OUTER_COS, 0.9999f32)
+	let half_angle = std.f32.acos(outer_cos)
+	let fov = adv_clamp_f32(half_angle * 2.0f32, 0.05f32, 3.05f32)
+	(outer_cos, fov)
+}
+
+/// Computes the spotlight shadow near plane, scaled by the clamped outer cone cosine and actual
+/// range so neither grazing wide cones nor small-radius spotlights clip nearby blockers.
+pub fn render.spot_shadow_near(far_d: f32, outer_cone_cos: f32) -> f32 {
+	let r = render.spot_shadow_range(far_d)
+	let (outer_cos, _) = render.spot_shadow_cone_fov(outer_cone_cos)
+	let base_near = std.f32.min(0.1f32, r * 0.1f32)
+	std.f32.max(r * 1.0e-4f32, base_near * outer_cos)
 }
 
 pub fn render.spot_shadow_caster_from_light(
 	light: render.SpotLight,
 	atlas_rect: spatial.Vec4,
-	bias: f32,
 ) -> render.SpotShadowCaster {
 	let dir = light.dir.normalize()
 	let up = if std.f32.abs(dir.y) > 0.95f32 {
@@ -1289,95 +1265,16 @@ pub fn render.spot_shadow_caster_from_light(
 	} else {
 		spatial.Vec3.new(0.0f32, 1.0f32, 0.0f32)
 	}
-	let outer_cos = adv_clamp_f32(light.outer_cone_cos, 0.05f32, 0.995f32)
-	let half_angle = std.f32.acos(outer_cos)
-	let fov = adv_clamp_f32(half_angle * 2.0f32, 0.2f32, 2.8f32)
-	let far_d = if light.radius > 0.5f32 && std.f32.is_finite(light.radius) { light.radius } else { 16.0f32 }
+	let (_, fov) = render.spot_shadow_cone_fov(light.outer_cone_cos)
+	let far_d = render.spot_shadow_range(light.radius)
+	let near_d = render.spot_shadow_near(far_d, light.outer_cone_cos)
 	let view = spatial.Mat4.look_at_rh(light.pos, light.pos.add(dir), up)
-	let proj = spatial.Mat4.perspective_rh_forward_zo(fov, 1.0f32, 0.1f32, far_d)
+	let proj = spatial.Mat4.perspective_rh_forward_zo(fov, 1.0f32, near_d, far_d)
 	render.SpotShadowCaster {
 		view_proj: proj.mul(view),
 		atlas_rect: atlas_rect,
-		bias: bias,
 	}
 }
-
-/// Projects a world-space point into dual-paraboloid `(u, v, linear_depth)` for omni point shadows.
-/// Points behind the selected hemisphere (`dir.z < 0`) return `(-1, -1, 1)` so callers clip them.
-pub fn render.dual_paraboloid_project(
-	light_pos: spatial.Vec3,
-	world_pos: spatial.Vec3,
-	range: f32,
-	hemisphere_sign: f32,
-) -> spatial.Vec3 {
-	let sign = if hemisphere_sign >= 0.0f32 { 1.0f32 } else { -1.0f32 }
-	let lp = spatial.Vec3.new(
-		world_pos.x - light_pos.x,
-		world_pos.y - light_pos.y,
-		(world_pos.z - light_pos.z) * sign,
-	)
-	let d = lp.len()
-	if !std.f32.is_finite(d) {
-		return spatial.Vec3.new(-1.0f32, -1.0f32, 1.0f32)
-	}
-	let dir = if d > 0.00001f32 { lp.scale(1.0f32 / d) } else { spatial.Vec3.new(0.0f32, 0.0f32, 1.0f32) }
-	if dir.z < 0.0f32 {
-		return spatial.Vec3.new(-1.0f32, -1.0f32, 1.0f32)
-	}
-	let denom = dir.z + 1.0f32
-	let u = (dir.x / denom) * 0.5f32 + 0.5f32
-	let v = 0.5f32 - (dir.y / denom) * 0.5f32
-	let depth = adv_clamp_f32(d / (if range > 0.01f32 { range } else { 1.0f32 }), 0.0f32, 1.0f32)
-	spatial.Vec3.new(u, v, depth)
-}
-
-pub const render.SHADER_POINT_SHADOW_WGSL: str = r#"
-struct PointShadowUniforms {
-	pos_range: vec4<f32>, // xyz=light_pos, w=range
-	params: vec4<f32>,    // x=hemisphere_sign (+1 or -1)
-}
-struct ShadowDraw {
-	model: mat4x4<f32>,
-}
-@group(0) @binding(0) var<uniform> u_pt: PointShadowUniforms;
-@group(0) @binding(1) var<storage, read> draws: array<ShadowDraw>;
-
-struct VsIn {
-	@location(0) pos: vec3<f32>,
-	@location(1) normal: vec3<f32>,
-	@location(2) uv: vec2<f32>,
-}
-
-struct PointShadowOut {
-	@builtin(position) clip: vec4<f32>,
-	@location(0) hemi_z: f32,
-}
-
-@vertex
-fn vs_point_shadow(v: VsIn, @builtin(instance_index) inst_id: u32) -> PointShadowOut {
-	let wp = draws[inst_id].model * vec4<f32>(v.pos, 1.0);
-	var lp = wp.xyz - u_pt.pos_range.xyz;
-	lp.z = lp.z * u_pt.params.x;
-	let d = length(lp);
-	let dir = lp / max(d, 0.0001);
-	let denom = max(dir.z + 1.0, 0.05);
-	let px = dir.x / denom;
-	let py = dir.y / denom;
-	let depth = clamp(d / max(u_pt.pos_range.w, 0.01), 0.0, 1.0);
-	var out: PointShadowOut;
-	out.clip = vec4<f32>(px, py, depth, 1.0);
-	out.hemi_z = lp.z;
-	return out;
-}
-
-@fragment
-fn fs_point_shadow(in: PointShadowOut) -> @location(0) vec4<f32> {
-	if (in.hemi_z < 0.0) {
-		discard;
-	}
-	return vec4<f32>(0.0, 0.0, 0.0, 1.0);
-}
-"#
 
 priv fn clear_depth_atlas(atlas_tex: gpu_api.Texture) needs { gpu_api.Gpu } fails { gpu_api.Error } {
 	let enc = gpu_api.Gpu.begin_encoder()
@@ -1394,8 +1291,8 @@ priv fn clear_depth_atlas(atlas_tex: gpu_api.Texture) needs { gpu_api.Gpu } fail
 	gpu_api.Gpu.release_fence(move fence)
 }
 
-/// Renders all spot casters and dual-paraboloid omni point casters into a shared 2D depth shadow atlas.
-/// Returns the number of atlas tiles rendered.
+/// Renders all spot casters and 6-face cubemap omni point casters into a shared 2D depth shadow atlas.
+/// Returns the number of atlas tiles rendered (`1` per spot + `2` per point).
 pub fn render.render_spot_point_shadow_atlas(
 	atlas_tex: gpu_api.Texture,
 	atlas_dim: u32,
@@ -1415,7 +1312,7 @@ pub fn render.render_spot_point_shadow_atlas(
 	let sh_spot = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_SHADOW_WGSL)?
 	defer gpu_api.Gpu.destroy_shader(move sh_spot)
 	let pipe_spot = gpu_api.Gpu.create_render_pipeline(
-		sh_spot, "vs_shadow", "",
+		sh_spot, "vs_shadow_pbr", "",
 		gpu_api.RenderPipelineDesc {
 			color_targets: [],
 			depth_format: .Some(.Depth32Float),
@@ -1427,21 +1324,6 @@ pub fn render.render_spot_point_shadow_atlas(
 	)?
 	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_spot)
 
-	let sh_point = gpu_api.Gpu.compile_shader(.Wgsl, render.SHADER_POINT_SHADOW_WGSL)?
-	defer gpu_api.Gpu.destroy_shader(move sh_point)
-	let pipe_point = gpu_api.Gpu.create_render_pipeline(
-		sh_point, "vs_point_shadow", "fs_point_shadow",
-		gpu_api.RenderPipelineDesc {
-			color_targets: [gpu_api.ColorTargetDesc { format: .R8Unorm, blend: .Opaque }],
-			depth_format: .Some(.Depth32Float),
-			cull_mode: .None,
-			vertex_buffers: [adv_mesh_vertex_layout()],
-			depth_write: true,
-			depth_compare: .LessEqual,
-		},
-	)?
-	defer gpu_api.Gpu.destroy_render_pipeline(move pipe_point)
-
 	let vbufs = Vec.new_linear<gpu_api.Buffer>()
 	let ibufs = Vec.new_linear<gpu_api.Buffer>()
 	let mbufs = Vec.new_linear<gpu_api.Buffer>()
@@ -1451,6 +1333,7 @@ pub fn render.render_spot_point_shadow_atlas(
 	let vb_sizes: Vec<u64> = []
 	let ib_sizes: Vec<u64> = []
 	let idx_counts: Vec<u32> = []
+	let default_mat = render.PbrMaterial { albedo: render.Color.rgb(1.0f32, 1.0f32, 1.0f32) }
 
 	for i in 0..draw_count {
 		if meshes[i].vertices.is_empty() || meshes[i].indices.is_empty() {
@@ -1463,10 +1346,11 @@ pub fn render.render_spot_point_shadow_atlas(
 		let ib = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: ibytes.len(), usage: gpu_api.BUF_INDEX | gpu_api.BUF_COPY_DST })?
 		gpu_api.Gpu.write_buffer(mut ib, 0u64, ibytes.view_of())
 		ibufs.push_linear(move ib)
-		let mb_bytes = std.bytes.Bytes.with_capacity(64u64)
-		models[i].push_bytes_le(mut mb_bytes)
-		let mb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
-		gpu_api.Gpu.write_buffer(mut mb, 0u64, mb_bytes.view_of())
+		let inst_bytes = render.GpuPbrInstance.to_bytes_le(render.GpuPbrInstance.from_parts(
+			models[i], default_mat, 0.0f32, 0.0f32, 0u32, 0u32, 0u32, 0u32,
+		))
+		let mb = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: render.GPU_PBR_INSTANCE_STRIDE, usage: gpu_api.BUF_STORAGE | gpu_api.BUF_COPY_DST })?
+		gpu_api.Gpu.write_buffer(mut mb, 0u64, inst_bytes.view_of())
 		mbufs.push_linear(move mb)
 		vb_sizes.push(vbytes.len())
 		ib_sizes.push(ibytes.len())
@@ -1484,7 +1368,6 @@ pub fn render.render_spot_point_shadow_atlas(
 	defer ubufs.drain_with { move b => gpu_api.Gpu.destroy_buffer(move b) }
 
 	let tile_rects: Vec<spatial.Vec4> = []
-	let tile_is_point: Vec<bool> = []
 	let tile_bg_start: Vec<u64> = []
 
 	for si in 0..spot_casters.len() {
@@ -1499,126 +1382,65 @@ pub fn render.render_spot_point_shadow_atlas(
 		for di in 0..valid_draws {
 			let bgb = gpu_api.Gpu.begin_bind_group()
 			gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[u_idx], 0u64, 64u64)
-			gpu_api.Gpu.bind_buffer(mut bgb, 1u32, mbufs[di], 0u64, 64u64)
+			gpu_api.Gpu.bind_buffer(mut bgb, 2u32, mbufs[di], 0u64, render.GPU_PBR_INSTANCE_STRIDE)
 			bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
 		}
 		tile_rects.push(sc.atlas_rect)
-		tile_is_point.push(false)
 	}
 
 	for pi in 0..point_casters.len() {
 		let pc = point_casters[pi]
-		for hemi in 0u32..2u32 {
-			let sign = if hemi == 0u32 { 1.0f32 } else { -1.0f32 }
-			let rect = if hemi == 0u32 { pc.front_atlas_rect } else { pc.back_atlas_rect }
-			let ub_bytes = std.bytes.Bytes.with_capacity(32u64)
-			adv_push_f32_le(mut ub_bytes, pc.position.x)
-			adv_push_f32_le(mut ub_bytes, pc.position.y)
-			adv_push_f32_le(mut ub_bytes, pc.position.z)
-			adv_push_f32_le(mut ub_bytes, pc.range)
-			adv_push_f32_le(mut ub_bytes, sign)
-			adv_push_f32_le(mut ub_bytes, 0.0f32)
-			adv_push_f32_le(mut ub_bytes, 0.0f32)
-			adv_push_f32_le(mut ub_bytes, 0.0f32)
-			let ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 32u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
+		for fi in 0u32..6u32 {
+			let face_vp = render.point_shadow_face_vp(pc.position, pc.range, fi)
+			let rect = render.point_shadow_face_rect(pc.front_atlas_rect, pc.back_atlas_rect, fi)
+			let ub_bytes = std.bytes.Bytes.with_capacity(64u64)
+			face_vp.push_bytes_le(mut ub_bytes)
+			let ub = gpu_api.Gpu.create_buffer(gpu_api.BufferDesc { size: 64u64, usage: gpu_api.BUF_UNIFORM | gpu_api.BUF_COPY_DST })?
 			gpu_api.Gpu.write_buffer(mut ub, 0u64, ub_bytes.view_of())
 			let u_idx = ubufs.len_linear()
 			ubufs.push_linear(move ub)
 			tile_bg_start.push(bgs.len_linear())
 			for di in 0..valid_draws {
 				let bgb = gpu_api.Gpu.begin_bind_group()
-				gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[u_idx], 0u64, 32u64)
-				gpu_api.Gpu.bind_buffer(mut bgb, 1u32, mbufs[di], 0u64, 64u64)
+				gpu_api.Gpu.bind_buffer(mut bgb, 0u32, ubufs[u_idx], 0u64, 64u64)
+				gpu_api.Gpu.bind_buffer(mut bgb, 2u32, mbufs[di], 0u64, render.GPU_PBR_INSTANCE_STRIDE)
 				bgs.push_linear(gpu_api.Gpu.build_bind_group(move bgb))
 			}
 			tile_rects.push(rect)
-			tile_is_point.push(true)
 		}
-	}
-
-	let has_spot = !spot_casters.is_empty()
-	let has_point = !point_casters.is_empty()
-	let point_dummy = Vec.new_linear<gpu_api.Texture>()
-	defer point_dummy.drain_with { move t => gpu_api.Gpu.destroy_texture(move t) }
-	if has_point {
-		let dt = gpu_api.Gpu.create_texture(gpu_api.TextureDesc {
-			width: dim, height: dim, format: .R8Unorm,
-			usage: gpu_api.TEX_RENDER_ATTACHMENT,
-		})?
-		point_dummy.push_linear(move dt)
 	}
 
 	let enc = gpu_api.Gpu.begin_encoder()
-	let enc_after_spot = if has_spot {
-		let pass = gpu_api.Gpu.begin_render(
-			move enc,
-			gpu_api.RenderPassDesc {
-				color_attachments: [],
-				depth_attachment: .Some(gpu_api.RenderDepthAttachment { target: atlas_tex.target(), load_op: .Clear, store_op: .Store, clear_depth: 1.0f32 }),
-			},
-		)
-		gpu_api.Gpu.set_render_pipeline(mut pass, pipe_spot)
-		for ti in 0..tile_rects.len() {
-			if tile_is_point[ti] { continue }
-			let r = tile_rects[ti]
-			let vx = adv_clamp_f32(r.x, 0.0f32, 0.99f32) * dim_f
-			let vy = adv_clamp_f32(r.y, 0.0f32, 0.99f32) * dim_f
-			let vw = adv_clamp_f32(r.z, 0.01f32, 1.0f32 - adv_clamp_f32(r.x, 0.0f32, 0.99f32)) * dim_f
-			let vh = adv_clamp_f32(r.w, 0.01f32, 1.0f32 - adv_clamp_f32(r.y, 0.0f32, 0.99f32)) * dim_f
-			gpu_api.Gpu.set_viewport(mut pass, vx, vy, vw, vh, 0.0f32, 1.0f32)
-			let base_bg = tile_bg_start[ti]
-			for di in 0..valid_draws {
-				gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[base_bg + di])
-				gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[di], 0u64, vb_sizes[di])
-				gpu_api.Gpu.set_index_buffer(mut pass, ibufs[di], .Uint32, 0u64, ib_sizes[di])
-				gpu_api.Gpu.draw_indexed(mut pass, idx_counts[di], 1u32, 0u32, 0i32, 0u32)
-			}
+	let pass = gpu_api.Gpu.begin_render(
+		move enc,
+		gpu_api.RenderPassDesc {
+			color_attachments: [],
+			depth_attachment: .Some(gpu_api.RenderDepthAttachment { target: atlas_tex.target(), load_op: .Clear, store_op: .Store, clear_depth: 1.0f32 }),
+		},
+	)
+	gpu_api.Gpu.set_render_pipeline(mut pass, pipe_spot)
+	for ti in 0..tile_rects.len() {
+		let r = tile_rects[ti]
+		let vx = adv_clamp_f32(r.x, 0.0f32, 0.99f32) * dim_f
+		let vy = adv_clamp_f32(r.y, 0.0f32, 0.99f32) * dim_f
+		let vw = adv_clamp_f32(r.z, 0.01f32, 1.0f32 - adv_clamp_f32(r.x, 0.0f32, 0.99f32)) * dim_f
+		let vh = adv_clamp_f32(r.w, 0.01f32, 1.0f32 - adv_clamp_f32(r.y, 0.0f32, 0.99f32)) * dim_f
+		gpu_api.Gpu.set_viewport(mut pass, vx, vy, vw, vh, 0.0f32, 1.0f32)
+		let base_bg = tile_bg_start[ti]
+		for di in 0..valid_draws {
+			gpu_api.Gpu.set_render_bind_group(mut pass, 0u32, bgs[base_bg + di])
+			gpu_api.Gpu.set_vertex_buffer(mut pass, 0u32, vbufs[di], 0u64, vb_sizes[di])
+			gpu_api.Gpu.set_index_buffer(mut pass, ibufs[di], .Uint32, 0u64, ib_sizes[di])
+			gpu_api.Gpu.draw_indexed(mut pass, idx_counts[di], 1u32, 0u32, 0i32, 0u32)
 		}
-		gpu_api.Gpu.end_render(move pass)
-	} else {
-		move enc
 	}
-
-	let enc_done = if has_point {
-		let depth_load: gpu_api.LoadOp = if has_spot { .Load } else { .Clear }
-		let pass_pt = gpu_api.Gpu.begin_render(
-			move enc_after_spot,
-			gpu_api.RenderPassDesc {
-				color_attachments: [gpu_api.RenderColorAttachment {
-					target: point_dummy[0].target(),
-					load_op: .Clear,
-					store_op: .Discard,
-				}],
-				depth_attachment: .Some(gpu_api.RenderDepthAttachment { target: atlas_tex.target(), load_op: depth_load, store_op: .Store, clear_depth: 1.0f32 }),
-			},
-		)
-		gpu_api.Gpu.set_render_pipeline(mut pass_pt, pipe_point)
-		for ti in 0..tile_rects.len() {
-			if !tile_is_point[ti] { continue }
-			let r = tile_rects[ti]
-			let vx = adv_clamp_f32(r.x, 0.0f32, 0.99f32) * dim_f
-			let vy = adv_clamp_f32(r.y, 0.0f32, 0.99f32) * dim_f
-			let vw = adv_clamp_f32(r.z, 0.01f32, 1.0f32 - adv_clamp_f32(r.x, 0.0f32, 0.99f32)) * dim_f
-			let vh = adv_clamp_f32(r.w, 0.01f32, 1.0f32 - adv_clamp_f32(r.y, 0.0f32, 0.99f32)) * dim_f
-			gpu_api.Gpu.set_viewport(mut pass_pt, vx, vy, vw, vh, 0.0f32, 1.0f32)
-			let base_bg = tile_bg_start[ti]
-			for di in 0..valid_draws {
-				gpu_api.Gpu.set_render_bind_group(mut pass_pt, 0u32, bgs[base_bg + di])
-				gpu_api.Gpu.set_vertex_buffer(mut pass_pt, 0u32, vbufs[di], 0u64, vb_sizes[di])
-				gpu_api.Gpu.set_index_buffer(mut pass_pt, ibufs[di], .Uint32, 0u64, ib_sizes[di])
-				gpu_api.Gpu.draw_indexed(mut pass_pt, idx_counts[di], 1u32, 0u32, 0i32, 0u32)
-			}
-		}
-		gpu_api.Gpu.end_render(move pass_pt)
-	} else {
-		move enc_after_spot
-	}
+	let enc_done = gpu_api.Gpu.end_render(move pass)
 
 	let cmd = gpu_api.Gpu.finish(move enc_done)
 	let fence = gpu_api.Gpu.submit(move cmd)?
 	gpu_api.Gpu.release_fence(move fence)
 
-	tile_rects.len().to_u32()
+	(spot_casters.len() + point_casters.len() * 2u64).to_u32()
 }
 
 pub const render.SHADER_GBUFFER_MRT_WGSL: str = r#"
