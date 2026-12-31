@@ -11,6 +11,11 @@ Run a script that uses them with `uv run --with numpy script.py`.
 Coordinate conventions:
   - Right-handed: +Y up, +Z front, .L on +X, floor at y = 0.
   - Default units: "mm" (unit_scale = 0.001 -> canonical meters).
+
+Temporary files:
+  - CLI helpers stage intermediate files through Python's `tempfile` module. Set `TMPDIR`
+    (or `TEMP` / `TMP` on Windows) to redirect temporary directories off `/tmp` when `/tmp`
+    is full or restricted.
 """
 
 from __future__ import annotations

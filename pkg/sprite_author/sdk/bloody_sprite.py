@@ -5,9 +5,18 @@ provides plain-Python 2D animation and geometry helpers (2-bone IK, FK solver, h
 roll, periodic and non-looping damped spring chains, 1D scalar springs, Catmull-Rom spline
 and Bézier curve flattening, squash-and-stretch deformations, parametric vertex warps),
 invokes the CPU-only `sprite_author_native` CLI for validation, rendering, auditing, packing,
-and building, and pushes live documents over loopback TCP to `sprite_author_native serve`.
+and building, packs batches of independent prop or tile documents into one combined sheet,
+and pushes live documents over loopback TCP to `sprite_author_native serve`.
 
 Runs purely on the Python 3 standard library.
+
+Temporary files:
+  - Single-document CLI calls (`validate`, `render`, `audit`, `pack`, `build`) pipe JSON
+    directly to `sprite_author_native` on stdin (`-`) and create no temporary files.
+  - `pack_documents` stages rendered frame PNGs in a temporary subdirectory inside `out_dir`
+    by default (or inside `scratch_dir` when provided), so `/tmp` is not required. Any
+    caller using Python's `tempfile` module can set `TMPDIR` (or `TEMP` / `TMP` on Windows)
+    to redirect temporary directories off `/tmp`.
 """
 
 from __future__ import annotations
@@ -30,12 +39,36 @@ SCHEMA = "bloody.sprite/1"
 
 _PRE_AUDIT_STAGES = frozenset({"usage", "io", "parse", "validate", "cli"})
 _SAFE_DOC_NAME_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
+_PACK_DOC_OPTION_KEYS = frozenset(
+    {"clip", "frame", "frames", "pivot", "duration_ms", "loop", "facing", "travel_px", "overlays"}
+)
 
 
-def _temp_doc_filename(name: str) -> str:
-    if isinstance(name, str) and _SAFE_DOC_NAME_RE.match(name) and ".." not in name:
-        return f"{name}.sprite.json"
-    return "_tmp_doc.sprite.json"
+def _is_valid_asset_name(name: str) -> bool:
+    return isinstance(name, str) and bool(_SAFE_DOC_NAME_RE.match(name)) and ".." not in name
+
+
+def _run_doc_cli(
+    doc_json: str,
+    subcmd: str,
+    extra_args: Sequence[str] = (),
+    bin_path: str | os.PathLike[str] | None = None,
+    allow_fail: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    binary = resolve_binary(bin_path)
+    cmd = [str(binary), subcmd, "-", *extra_args]
+    proc = subprocess.run(
+        cmd,
+        input=doc_json,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    data = _parse_cli_output(subcmd, proc)
+    if not allow_fail and (proc.returncode != 0 or data.get("ok") is False):
+        raise SpriteError(data, stage=str(data.get("stage") or subcmd))
+    return proc.returncode, data
 
 
 class SpriteError(RuntimeError):
@@ -2137,16 +2170,13 @@ class Sprite:
         bin_path: str | os.PathLike[str] | None = None,
         allow_fail: bool = False,
     ) -> tuple[int, dict[str, Any]]:
-        binary = resolve_binary(bin_path)
-        with tempfile.TemporaryDirectory(prefix="bloody_sprite_") as tmp:
-            doc_file = Path(tmp) / _temp_doc_filename(self.name)
-            self.save(doc_file, compact=True)
-            cmd = [str(binary), subcmd, str(doc_file), *extra_args]
-            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            data = _parse_cli_output(subcmd, proc)
-            if not allow_fail and (proc.returncode != 0 or data.get("ok") is False):
-                raise SpriteError(data, stage=str(data.get("stage") or subcmd))
-            return proc.returncode, data
+        return _run_doc_cli(
+            self.to_json(compact=True),
+            subcmd,
+            extra_args=extra_args,
+            bin_path=bin_path,
+            allow_fail=allow_fail,
+        )
 
     def validate(
         self,
@@ -2392,7 +2422,10 @@ def pack_folder(
 ) -> dict[str, Any]:
     """Packs a directory of transparent PNG frames and optional `timing.json` into a sprite sheet.
 
-    Raises `SpriteError` if the CLI exits non-zero or reports `ok == False`.
+    `timing.json` may define sheet-level `name`, `filter`, `duration_ms`, `pivot_x`, `pivot_y`,
+    and `clips`, plus an optional `frames` array of `{file, name, pivot_x, pivot_y, duration_ms}`
+    objects for per-frame pivots, durations, and explicit frame order. Raises `SpriteError` if
+    the CLI exits non-zero or reports `ok == False`.
     """
     binary = resolve_binary(bin_path)
     cmd = [str(binary), "pack", str(frames_dir), "--out-dir", str(out_dir)]
@@ -2400,8 +2433,309 @@ def pack_folder(
         cmd.extend(["--name", name])
     if filter:
         cmd.extend(["--filter", filter])
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", check=False)
     data = _parse_cli_output("pack", proc)
     if proc.returncode != 0 or data.get("ok") is False:
         raise SpriteError(data, stage=str(data.get("stage") or "pack"))
     return data
+
+
+def _parse_pos_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise ValueError(f"{label} must be a positive int, got {val!r}")
+    return val
+
+
+def _parse_nonneg_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"{label} must be a non-negative int, got {val!r}")
+    return val
+
+
+def _parse_pivot_pair(val: Any, label: str) -> tuple[float, float]:
+    if isinstance(val, (str, bytes)) or not isinstance(val, Sequence) or len(val) != 2:
+        raise ValueError(f"{label} must be a 2-element (x, y) pair, got {val!r}")
+    return (_finite(val[0], f"{label}[0]"), _finite(val[1], f"{label}[1]"))
+
+
+def pack_documents(
+    docs: Mapping[
+        str,
+        Sprite | Mapping[str, Any] | tuple[Sprite | Mapping[str, Any], Mapping[str, Any] | None],
+    ]
+    | Sequence[
+        tuple[str, Sprite | Mapping[str, Any]]
+        | tuple[str, Sprite | Mapping[str, Any], Mapping[str, Any] | None]
+    ],
+    out_dir: str | os.PathLike[str],
+    name: str = "packed_sheet",
+    filter: str | None = None,
+    duration_ms: int = 100,
+    overlays: bool = False,
+    scratch_dir: str | os.PathLike[str] | None = None,
+    bin_path: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """Renders multiple independent sprite documents and packs them into one spritesheet.
+
+    Designed for environment props, tilesets, pickups, and multi-asset atlases without adding
+    a new document schema kind. Each document is rendered via `sprite_author_native render -`
+    over stdin and packed through `pack_folder` into a single `<name>.png` atlas and
+    `<name>.spritesheet.json` (`bloody.spritesheet/1`) manifest.
+
+    `docs` accepts either:
+      - A mapping `{entry_name: sprite}` or `{entry_name: (sprite, options)}`.
+      - A sequence of `(entry_name, sprite)` or `(entry_name, sprite, options)` tuples.
+    Each `sprite` may be a `Sprite` builder or a raw `bloody.sprite/1` dict.
+
+    Supported keys in `options`:
+      - `"clip"`: clip name to render from the document.
+      - `"frame"`: single 0-based frame index to render (mutually exclusive with `"frames"`).
+      - `"frames"`: sequence of 0-based frame indices to render.
+      - `"pivot"`: `(x, y)` pivot override in pixels (defaults to the document's `pivot`).
+      - `"duration_ms"`: positive integer frame duration override in milliseconds.
+      - `"loop"`: bool override for clip looping.
+      - `"facing"`: `"right"` or `"left"` clip facing override.
+      - `"travel_px"`: finite float travel distance override.
+      - `"overlays"`: bool override for bone and ground overlays on rendered frames.
+
+    When `options` omits `"clip"`, `"frame"`, and `"frames"`:
+      - A single-clip document exports its frames under clip name `entry_name`.
+      - A multi-clip document exports every clip as `<entry_name>_<clip_name>`.
+
+    When `filter` is `None`, `"nearest"` is selected if every document uses `mode="pixel"`,
+    and `"linear"` otherwise.
+
+    Rendered PNGs are staged in a temporary subdirectory inside `out_dir` by default, or
+    inside `scratch_dir` when provided, and removed automatically when packing finishes. This
+    avoids writing to `/tmp`. Pass `scratch_dir=tempfile.gettempdir()` to stage under `TMPDIR`.
+    """
+    if not _is_valid_asset_name(name):
+        raise ValueError(f"invalid sheet name {name!r}")
+    if filter is not None and filter not in ("nearest", "linear"):
+        raise ValueError(f"invalid filter {filter!r}: expected 'nearest' or 'linear'")
+    default_dur = _parse_pos_int(duration_ms, "duration_ms")
+    if isinstance(docs, (str, bytes, Sprite)):
+        raise TypeError("docs must be a mapping or sequence of (name, sprite[, options]) items")
+
+    entries: list[tuple[str, Sprite | Mapping[str, Any], Mapping[str, Any] | None]] = []
+    if isinstance(docs, Mapping):
+        for entry_name, raw_val in docs.items():
+            if isinstance(raw_val, tuple):
+                if len(raw_val) != 2:
+                    raise ValueError(
+                        f"mapping entry '{entry_name}' tuple must be (doc, options), got length {len(raw_val)}"
+                    )
+                entries.append((entry_name, raw_val[0], raw_val[1]))
+            else:
+                entries.append((entry_name, raw_val, None))
+    elif isinstance(docs, Sequence):
+        for idx, item in enumerate(docs):
+            if not isinstance(item, tuple) or len(item) not in (2, 3):
+                raise TypeError(
+                    f"docs[{idx}] must be a (name, doc) or (name, doc, options) tuple"
+                )
+            if len(item) == 2:
+                entries.append((item[0], item[1], None))
+            else:
+                entries.append((item[0], item[1], item[2]))
+    else:
+        raise TypeError("docs must be a mapping or sequence of (name, sprite[, options]) items")
+
+    if not entries:
+        raise ValueError("docs must contain at least one document")
+
+    render_jobs: list[tuple[str, str, int, bool]] = []
+    timing_frames: list[dict[str, Any]] = []
+    timing_clips: list[dict[str, Any]] = []
+    seen_entry_names: set[str] = set()
+    seen_clip_names: set[str] = set()
+    all_pixel = True
+
+    for entry_name, doc_obj, raw_opts in entries:
+        if not _is_valid_asset_name(entry_name):
+            raise ValueError(f"invalid entry name {entry_name!r}")
+        if entry_name in seen_entry_names:
+            raise ValueError(f"duplicate entry name {entry_name!r}")
+        seen_entry_names.add(entry_name)
+
+        if isinstance(doc_obj, Sprite):
+            doc_dict = doc_obj.to_dict()
+            doc_json = doc_obj.to_json(compact=True)
+        elif isinstance(doc_obj, Mapping):
+            doc_dict = dict(doc_obj)
+            doc_json = json.dumps(doc_dict, indent=None, separators=(",", ":"), allow_nan=False)
+        else:
+            raise TypeError(f"entry '{entry_name}' must be a Sprite or bloody.sprite/1 dict")
+
+        if doc_dict.get("mode", "pixel") != "pixel":
+            all_pixel = False
+
+        if raw_opts is None:
+            opts: dict[str, Any] = {}
+        elif isinstance(raw_opts, Mapping):
+            unknown = sorted(set(raw_opts.keys()) - _PACK_DOC_OPTION_KEYS)
+            if unknown:
+                raise ValueError(f"unknown option(s) for '{entry_name}': {', '.join(unknown)}")
+            opts = dict(raw_opts)
+        else:
+            raise TypeError(f"options for '{entry_name}' must be a mapping or None")
+
+        if "frame" in opts and "frames" in opts:
+            raise ValueError(f"entry '{entry_name}' cannot specify both 'frame' and 'frames'")
+
+        raw_clips = doc_dict.get("clips")
+        if not isinstance(raw_clips, list) or not raw_clips:
+            raise ValueError(f"document '{entry_name}' has no clips")
+
+        if "clip" in opts:
+            want_clip = str(opts["clip"])
+            matched = next((c for c in raw_clips if isinstance(c, Mapping) and c.get("name") == want_clip), None)
+            if matched is None:
+                raise ValueError(f"document '{entry_name}' has no clip '{want_clip}'")
+            selected_clips: list[tuple[str, Mapping[str, Any]]] = [(entry_name, matched)]
+        elif "frame" in opts or "frames" in opts or len(raw_clips) == 1:
+            selected_clips = [(entry_name, raw_clips[0])]
+        else:
+            selected_clips = [
+                (f"{entry_name}_{c['name']}", c)
+                for c in raw_clips
+                if isinstance(c, Mapping) and "name" in c
+            ]
+            if len(selected_clips) != len(raw_clips):
+                raise ValueError(f"document '{entry_name}' contains a clip without a name")
+
+        if "pivot" in opts:
+            entry_pivot: tuple[float, float] = _parse_pivot_pair(opts["pivot"], f"'{entry_name}' pivot")
+        elif "pivot" in doc_dict:
+            entry_pivot = _parse_pivot_pair(doc_dict["pivot"], f"'{entry_name}' document pivot")
+        else:
+            # Matches SpriteDocument.pivot default in pkg/sprite_author/document.blood.
+            entry_pivot = (32.0, 56.0)
+
+        entry_dur_override = (
+            _parse_pos_int(opts["duration_ms"], f"'{entry_name}' duration_ms")
+            if "duration_ms" in opts
+            else None
+        )
+        entry_overlays = bool(opts["overlays"]) if "overlays" in opts else bool(overlays)
+
+        for out_clip_name, clip_obj in selected_clips:
+            if not _is_valid_asset_name(out_clip_name):
+                raise ValueError(f"invalid output clip name {out_clip_name!r}")
+            if out_clip_name in seen_clip_names:
+                raise ValueError(f"duplicate output clip name {out_clip_name!r}")
+            seen_clip_names.add(out_clip_name)
+
+            src_clip_name = str(clip_obj.get("name") or "")
+            clip_frames = clip_obj.get("frames")
+            if not isinstance(clip_frames, list) or not clip_frames:
+                raise ValueError(f"clip '{src_clip_name}' in document '{entry_name}' has no frames")
+
+            if "frame" in opts:
+                f_idx = _parse_nonneg_int(opts["frame"], f"'{entry_name}' frame")
+                if f_idx >= len(clip_frames):
+                    raise ValueError(
+                        f"frame index {f_idx} out of range for '{entry_name}' clip '{src_clip_name}' "
+                        f"(has {len(clip_frames)} frame(s))"
+                    )
+                frame_indices = [f_idx]
+            elif "frames" in opts:
+                raw_indices = opts["frames"]
+                if isinstance(raw_indices, (str, bytes)) or not isinstance(raw_indices, Sequence) or not raw_indices:
+                    raise ValueError(f"'{entry_name}' frames must be a non-empty sequence of frame indices")
+                frame_indices = []
+                for f_raw in raw_indices:
+                    f_idx = _parse_nonneg_int(f_raw, f"'{entry_name}' frames element")
+                    if f_idx >= len(clip_frames):
+                        raise ValueError(
+                            f"frame index {f_idx} out of range for '{entry_name}' clip '{src_clip_name}' "
+                            f"(has {len(clip_frames)} frame(s))"
+                        )
+                    frame_indices.append(f_idx)
+            else:
+                frame_indices = list(range(len(clip_frames)))
+
+            clip_loop = bool(opts["loop"]) if "loop" in opts else bool(clip_obj.get("loop", True))
+            clip_facing = str(opts["facing"]) if "facing" in opts else str(clip_obj.get("facing", "right"))
+            if clip_facing not in ("right", "left"):
+                raise ValueError(f"invalid facing {clip_facing!r} for '{out_clip_name}': expected 'right' or 'left'")
+            clip_travel = (
+                _finite(opts["travel_px"], f"'{out_clip_name}' travel_px")
+                if "travel_px" in opts
+                else _finite(clip_obj.get("travel_px", 0.0), f"'{out_clip_name}' travel_px")
+            )
+
+            clip_start = len(timing_frames)
+            for local_i, src_frame_idx in enumerate(frame_indices):
+                global_i = len(timing_frames)
+                frame_obj = clip_frames[src_frame_idx]
+                if entry_dur_override is not None:
+                    frame_dur = entry_dur_override
+                elif isinstance(frame_obj, Mapping) and "duration_ms" in frame_obj:
+                    frame_dur = _parse_pos_int(frame_obj["duration_ms"], f"'{out_clip_name}' duration_ms")
+                else:
+                    frame_dur = default_dur
+
+                frame_name = out_clip_name if len(frame_indices) == 1 else f"{out_clip_name}_{local_i}"
+                frame_entry: dict[str, Any] = {
+                    "file": f"{global_i:04d}.png",
+                    "name": frame_name,
+                    "duration_ms": frame_dur,
+                }
+                if entry_pivot is not None:
+                    frame_entry["pivot_x"] = round(entry_pivot[0], 3)
+                    frame_entry["pivot_y"] = round(entry_pivot[1], 3)
+                timing_frames.append(frame_entry)
+                render_jobs.append((doc_json, src_clip_name, src_frame_idx, entry_overlays))
+
+            timing_clips.append(
+                {
+                    "name": out_clip_name,
+                    "start": clip_start,
+                    "count": len(frame_indices),
+                    "looping": clip_loop,
+                    "facing": clip_facing,
+                    "travel_px": round(clip_travel, 3),
+                }
+            )
+
+    resolved_filter = filter if filter is not None else ("nearest" if all_pixel else "linear")
+    binary = resolve_binary(bin_path)
+
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    if scratch_dir is not None:
+        stage_parent = Path(scratch_dir)
+        stage_parent.mkdir(parents=True, exist_ok=True)
+    else:
+        stage_parent = out_path
+
+    with tempfile.TemporaryDirectory(prefix=".bloody_sprite_pack_", dir=stage_parent) as stage_str:
+        stage_dir = Path(stage_str)
+        for idx, (doc_json, src_clip_name, src_frame_idx, use_overlays) in enumerate(render_jobs):
+            png_path = stage_dir / f"{idx:04d}.png"
+            render_args = ["--out", str(png_path), "--frame", str(src_frame_idx)]
+            if src_clip_name:
+                render_args.extend(["--clip", src_clip_name])
+            if use_overlays:
+                render_args.append("--overlays")
+            _run_doc_cli(doc_json, "render", extra_args=render_args, bin_path=binary)
+
+        timing_meta = {
+            "name": name,
+            "filter": resolved_filter,
+            "duration_ms": default_dur,
+            "frames": timing_frames,
+            "clips": timing_clips,
+        }
+        (stage_dir / "timing.json").write_text(
+            json.dumps(timing_meta, indent=None, separators=(",", ":"), allow_nan=False),
+            encoding="utf-8",
+        )
+        packed = pack_folder(stage_dir, out_path, name=name, filter=resolved_filter, bin_path=binary)
+
+    return {
+        **packed,
+        "frames": len(timing_frames),
+        "clips": [c["name"] for c in timing_clips],
+    }

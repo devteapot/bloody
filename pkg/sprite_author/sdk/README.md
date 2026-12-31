@@ -116,7 +116,8 @@ walk.contact("foot_front_sole", 0, 3, 84.0, part="boot_front")
   - Audit warns on always-empty visible parts under `canvas`, unused `doc.allow` exemptions under `allow`, consecutive duplicate frames inside a clip, and `hit` boxes contained inside a `hurt` box.
   - Contact checks enforce pixel and vector grounding and slide tolerances, check vector ground bleed with `alpha >= 64`, and check horizontal sole-band pixel slide on non-rotating `contact.part` contacts.
   - Speck checks report 1 or 2 px detached opaque islands and enclosed 1 or 2 px transparent pinholes (`alpha < 128`) as a structured `specks` array of `{x, y, kind, size}` entries capped at 64 per frame. Vector mode uses `alpha >= 16` connectivity for opaque specks and requires at least one pixel with `alpha < 64` inside enclosed pinholes so antialiased tips and open diagonal V-notches do not trigger false positives. Pixel-mode `fill_pinholes` and `specks` both trace 8-connected transparent components so diagonal 1-px open air channels stay open.
-- `sprite.pack(out_dir, name=None)` and `pack_folder(frames_dir, out_dir, name=None, filter=None)` pack deduplicated trimmed atlases and `bloody.spritesheet/1` manifests with 3-decimal-place float formatting.
+- `sprite.pack(out_dir, name=None)`, `pack_folder(frames_dir, out_dir, name=None, filter=None)`, and `pack_documents(docs, out_dir, name="packed_sheet", filter=None, duration_ms=100, overlays=False, scratch_dir=None)` pack deduplicated trimmed atlases and `bloody.spritesheet/1` manifests with 3-decimal-place float formatting.
+- All document-input CLI commands (`validate`, `render`, `audit`, `pack`, `build`) accept `-` as the input path to read JSON from stdin. `Sprite` methods pipe compact JSON over stdin directly instead of creating temporary files in `/tmp`. For scripts or tools that use Python's `tempfile` module, set `TMPDIR` (or `TEMP` and `TMP` on Windows) to redirect temporary directories off `/tmp`.
 - `sprite.build(out_dir, sheet_layout="dual", audit=True, strict=False, treadmill=False, max_cols=0, name=None, keep_sheet=False, socket_labels=False)` writes `<name>.png`, `<name>.spritesheet.json`, `<name>.apng`, per-clip `<name>_<clip>.apng`, `<name>_sheet.png`, and `<name>.audit.json`.
   - **Layouts and flags.** `sheet_layout` accepts `"dual"`, `"overlay"`, or `"clean"`. `"dual"` draws a clean art row above a bone-free overlay row with contact and event badges. `"clean"` omits the overlay legend, shows document palette swatches in the pixel-mode header, and uses a compact header in vector mode. Pass `socket_labels=True` to draw socket name labels on contact-sheet overlays, `max_cols > 0` to wrap clip rows after `max_cols` columns, and `name` to override the output filename stem. Pass `treadmill=True` to emit scrolling ground-reference `<name>_<clip>_treadmill.apng` previews for clips with `abs(travel_px) > 0.001`.
   - **Audit and strict mode.** Pass `audit=False` to skip auditing via `--no-audit` and remove any stale `<name>.audit.json`. Pass `strict=True` to forward `--strict` and raise `SpriteError` if the CLI exits non-zero or reports warnings or errors.
@@ -130,6 +131,31 @@ try:
 except bs.SpriteError as err:
     print(err.stage, err.report.get("errors"))
 ```
+
+## Packing environment props and tiles
+
+Author each environment prop, tile, or pickup as its own `Sprite` (`bloody.sprite/1`) document without changing the document schema. Contact checks in `audit` run only when a clip declares `contacts` or non-zero `travel_px`, so static props and tiles validate and audit cleanly as single-frame documents.
+
+Use `pack_documents` to render multiple independent prop, tile, or animated prop documents and pack them into one combined `<name>.png` atlas and `<name>.spritesheet.json` (`bloody.spritesheet/1`) manifest:
+
+```python
+result = bs.pack_documents(
+    {
+        "stone_tile": stone_tile,
+        "crate": crate_prop,
+        "torch": (torch_prop, {"clip": "burn", "loop": True}),
+        "chest_open": (chest_prop, {"clip": "open", "frame": 2, "pivot": (16, 28)}),
+    },
+    out_dir="out/env",
+    name="dungeon_props",
+)
+```
+
+`pack_documents` accepts a mapping or a sequence of `(name, doc)` or `(name, doc, options)` tuples. Each `doc` can be a `Sprite` or a raw `bloody.sprite/1` dict. Supported keys in `options` are `clip`, `frame`, `frames`, `pivot`, `duration_ms`, `loop`, `facing`, `travel_px`, and `overlays`. When `options` omits `clip`, `frame`, and `frames`, a single-clip document exports under `name` and a multi-clip document exports each clip as `<name>_<clip>`. When `filter` is omitted, `pack_documents` selects `"nearest"` if all documents use `mode="pixel"` and `"linear"` otherwise.
+
+`pack_documents` stages intermediate PNGs in a temporary subdirectory inside `out_dir` by default (or inside `scratch_dir` when provided) and deletes that staging directory on exit, so `/tmp` is not required.
+
+To pack an existing directory of transparent PNGs directly, call `pack_folder(frames_dir, out_dir, name=None, filter=None)` or run `sprite_author_native pack <frames_dir> --out-dir <out_dir>`. Add an optional `timing.json` inside `frames_dir` with sheet-level `name`, `filter`, `duration_ms`, `pivot_x`, `pivot_y`, and `clips`, plus an optional `frames` array of `{"file", "name", "pivot_x", "pivot_y", "duration_ms"}` objects when individual props or tiles need distinct pivots, frame durations, or explicit ordering.
 
 ## Live preview in Bloody Studio
 

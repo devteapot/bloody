@@ -1586,45 +1586,62 @@ class TestSpriteSdkHelpers(unittest.TestCase):
                         places=5,
                     )
 
-    def test_run_cli_temp_doc_filename_safe_and_contained(self) -> None:
+    def test_run_cli_pipes_json_over_stdin_without_temp_files(self) -> None:
         fake_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout='{"ok": true}', stderr="")
 
-        def _captured_doc_name(sprite_name: str) -> str:
+        for sprite_name in ("hero", "pixel_knight-v1.2", "../bad", "dir/name", ""):
             sp = bs.Sprite(sprite_name, 32, 32, (16.0, 28.0))
             sp.clip("idle").frame(100)
-            captured: list[str] = []
-            created_dirs: list[Path] = []
-            orig_tempdir = tempfile.TemporaryDirectory
+            captured: list[tuple[list[str], str | None]] = []
 
-            class _RecordingTempDir(orig_tempdir):  # type: ignore[misc]
-                def __enter__(self) -> str:
-                    d = super().__enter__()
-                    created_dirs.append(Path(d).resolve())
-                    return d
+            def _forbid_tempdir(*_args: object, **_kwargs: object) -> object:
+                raise AssertionError("_run_cli must not create a temporary directory")
 
-            def _fake_run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
-                raw_path = Path(cmd[2])
-                resolved = raw_path.resolve()
-                self.assertTrue(resolved.is_file())
-                self.assertEqual(len(created_dirs), 1)
-                self.assertTrue(resolved.is_relative_to(created_dirs[0]))
-                self.assertEqual(resolved.parent, created_dirs[0])
-                captured.append(resolved.name)
+            def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+                captured.append((list(cmd), kwargs.get("input")))  # type: ignore[arg-type]
                 return fake_proc
 
             with (
-                mock.patch.object(tempfile, "TemporaryDirectory", _RecordingTempDir),
+                mock.patch.object(tempfile, "TemporaryDirectory", side_effect=_forbid_tempdir),
                 mock.patch.object(bs, "resolve_binary", return_value=Path("/fake/sprite_author_native")),
                 mock.patch.object(subprocess, "run", side_effect=_fake_run),
             ):
                 sp.validate()
-            return captured[0]
+                sp.render("out.png", clip="idle", frame=0)
+                sp.pack("out_dir")
 
-        for safe in ("hero", "pixel_knight-v1.2", "A0"):
-            self.assertEqual(_captured_doc_name(safe), f"{safe}.sprite.json")
+            expected_json = sp.to_json(compact=True)
+            self.assertEqual(len(captured), 3)
+            for cmd, stdin_text in captured:
+                self.assertEqual(cmd[2], "-")
+                self.assertEqual(stdin_text, expected_json)
 
-        for unsafe in ("../bad", "a..b", "dir/name", "dir\\name", "", ".hidden", "_leading", "bad name", "hero\n"):
-            self.assertEqual(_captured_doc_name(unsafe), "_tmp_doc.sprite.json")
+    def test_pack_documents_input_validation_errors(self) -> None:
+        sp = bs.Sprite("tile", 16, 16, (8.0, 8.0), mode="pixel")
+        sp.palette("c", "#447799")
+        sp.material("m", base="c")
+        sp.poly("p", [(2, 2), (14, 2), (14, 14), (2, 14)], "m")
+        sp.clip("idle").frame(100)
+
+        cases: list[tuple[str, type[Exception], object]] = [
+            ("empty mapping", ValueError, lambda: bs.pack_documents({}, "out")),
+            ("empty sequence", ValueError, lambda: bs.pack_documents([], "out")),
+            ("bare Sprite", TypeError, lambda: bs.pack_documents(sp, "out")),  # type: ignore[arg-type]
+            ("invalid sheet name", ValueError, lambda: bs.pack_documents({"tile": sp}, "out", name="../bad")),
+            ("invalid filter", ValueError, lambda: bs.pack_documents({"tile": sp}, "out", filter="cubic")),
+            ("invalid entry name", ValueError, lambda: bs.pack_documents([("../bad", sp)], "out")),
+            ("duplicate entry name", ValueError, lambda: bs.pack_documents([("tile", sp), ("tile", sp)], "out")),
+            ("unknown option key", ValueError, lambda: bs.pack_documents({"tile": (sp, {"bogus": 1})}, "out")),
+            ("frame and frames", ValueError, lambda: bs.pack_documents({"tile": (sp, {"frame": 0, "frames": [0]})}, "out")),
+            ("missing clip", ValueError, lambda: bs.pack_documents({"tile": (sp, {"clip": "missing"})}, "out")),
+            ("frame out of range", ValueError, lambda: bs.pack_documents({"tile": (sp, {"frame": 3})}, "out")),
+            ("invalid facing", ValueError, lambda: bs.pack_documents({"tile": (sp, {"facing": "up"})}, "out")),
+            ("zero duration_ms", ValueError, lambda: bs.pack_documents({"tile": (sp, {"duration_ms": 0})}, "out")),
+        ]
+        for label, exc_type, fn in cases:
+            with self.subTest(case=label):
+                with self.assertRaises(exc_type):
+                    fn()  # type: ignore[operator]
 
     def test_push_live_rpc_response_hardening(self) -> None:
         sp = bs.Sprite("rpc_test", 32, 32, (16.0, 28.0))
@@ -2287,6 +2304,137 @@ class TestReferenceKnightsAndCli(unittest.TestCase):
             _, vc_h, _, _ = _decode_png_rgba(Path(vec_clean["sheet"]).read_bytes())
             _, vo_h, _, _ = _decode_png_rgba(Path(vec_overlay["sheet"]).read_bytes())
             self.assertLess(vc_h, vo_h)
+
+    def test_pack_documents_combines_props_tiles_and_animated_clips(self) -> None:
+        binary = self._require_binary()
+
+        stone = bs.Sprite("stone_tile", 16, 16, (8.0, 8.0), mode="pixel")
+        stone.palette("g", "#778899")
+        stone.material("m", base="g")
+        stone.poly("tile", [(0, 0), (16, 0), (16, 16), (0, 16)], "m")
+        stone.clip("idle").frame(100)
+
+        lamp = bs.Sprite("lamp", 16, 24, (8.0, 22.0), mode="pixel")
+        lamp.palette("iron", "#333844")
+        lamp.palette("glow", "#FFCC44")
+        lamp.material("iron_m", base="iron")
+        lamp.material("glow_m", base="glow")
+        lamp.poly("post", [(6, 4), (10, 4), (10, 22), (6, 22)], "iron_m", order=0)
+        lamp.poly("bulb", [(5, 2), (11, 2), (11, 8), (5, 8)], "glow_m", order=1, visible=False)
+        lamp.clip("off", loop=False).frame(100)
+        lamp.clip("on", loop=True).frame(120, overrides=[bs.part_override("bulb", visible=True)])
+
+        torch = bs.Sprite("torch", 16, 16, (8.0, 14.0), mode="pixel")
+        torch.palette("wood", "#885533")
+        torch.palette("fire", "#EE6622")
+        torch.material("wood_m", base="wood")
+        torch.material("fire_m", base="fire")
+        torch.bone("flame", at=(8.0, 6.0))
+        torch.poly("stick", [(7, 6), (9, 6), (9, 14), (7, 14)], "wood_m", order=0)
+        torch.poly("tip", [(-2, -3), (2, -3), (2, 1), (-2, 1)], "fire_m", bone="flame", order=1)
+        burn = torch.clip("burn", loop=True)
+        for dy, dur in ((0.0, 90), (-1.0, 110), (0.0, 130)):
+            burn.frame(dur, bones={"flame": (8.0, 6.0 + dy, 0.0)})
+
+        with tempfile.TemporaryDirectory(prefix="bloody_pack_docs_") as tmp:
+            tmp_path = Path(tmp)
+            out_dir = tmp_path / "env_out"
+            scratch = tmp_path / "custom_scratch"
+
+            # Block TMPDIR to verify neither stdin CLI calls nor pack_documents need /tmp or TMPDIR.
+            with mock.patch.dict("os.environ", {"TMPDIR": str(tmp_path / "nonexistent_tmp")}):
+                self.assertTrue(stone.validate(bin_path=binary)["ok"])
+
+                res = bs.pack_documents(
+                    {
+                        "stone": stone,
+                        "lamp": lamp,
+                        "torch": (torch, {"clip": "burn", "loop": True}),
+                        "lamp_icon": (lamp.to_dict(), {"clip": "on", "frame": 0, "pivot": (8.0, 12.0)}),
+                    },
+                    out_dir=out_dir,
+                    name="dungeon_env",
+                    bin_path=binary,
+                )
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["frames"], 7)
+            self.assertEqual(res["clips"], ["stone", "lamp_off", "lamp_on", "torch", "lamp_icon"])
+            self.assertTrue(Path(res["png"]).is_file())
+            self.assertTrue(Path(res["manifest"]).is_file())
+            # Staging subdirectory under out_dir must be removed automatically.
+            self.assertEqual(sorted(p.name for p in out_dir.iterdir()), ["dungeon_env.png", "dungeon_env.spritesheet.json"])
+
+            manifest = json.loads(Path(res["manifest"]).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["schema"], "bloody.spritesheet/1")
+            self.assertEqual(manifest["name"], "dungeon_env")
+            self.assertEqual(manifest["filter"], "nearest")
+            self.assertEqual(
+                [f["name"] for f in manifest["frames"]],
+                ["stone", "lamp_off", "lamp_on", "torch_0", "torch_1", "torch_2", "lamp_icon"],
+            )
+            self.assertEqual(manifest["frames"][0]["pivot"], {"x": 8, "y": 8})
+            self.assertEqual(manifest["frames"][1]["pivot"], {"x": 8, "y": 22})
+            self.assertEqual(manifest["frames"][3]["pivot"], {"x": 8, "y": 14})
+            self.assertEqual([manifest["frames"][i]["duration_ms"] for i in (3, 4, 5)], [90, 110, 130])
+            self.assertEqual(manifest["frames"][6]["pivot"], {"x": 8, "y": 12})
+
+            # Validate emitted manifest + atlas PNG via native CLI.
+            val_proc = subprocess.run(
+                [str(binary), "validate", res["manifest"]],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(val_proc.returncode, 0, val_proc.stdout + val_proc.stderr)
+            self.assertTrue(json.loads(val_proc.stdout)["ok"])
+
+            # Sequence form + explicit scratch_dir also works and cleans up staging dir.
+            seq_out = tmp_path / "seq_out"
+            seq_res = bs.pack_documents(
+                [
+                    ("tile_a", stone),
+                    ("torch_still", torch, {"frame": 1, "duration_ms": 200}),
+                ],
+                out_dir=seq_out,
+                name="seq_props",
+                scratch_dir=scratch,
+                bin_path=binary,
+            )
+            self.assertTrue(seq_res["ok"])
+            self.assertEqual(seq_res["clips"], ["tile_a", "torch_still"])
+            self.assertEqual(list(scratch.iterdir()), [])
+            seq_manifest = json.loads(Path(seq_res["manifest"]).read_text(encoding="utf-8"))
+            self.assertEqual(seq_manifest["frames"][1]["duration_ms"], 200)
+
+            # Raw bloody.sprite/1 dict omitting "pivot" gets SpriteDocument's default (32, 56), matching single-doc build.
+            raw_no_pivot = stone.to_dict()
+            raw_no_pivot.pop("pivot", None)
+            raw_no_pivot["width"] = 64
+            raw_no_pivot["height"] = 64
+            single_dir = tmp_path / "single_raw"
+            single_doc_path = tmp_path / "single_raw.sprite.json"
+            single_doc_path.write_text(json.dumps(raw_no_pivot), encoding="utf-8")
+            build_proc = subprocess.run(
+                [str(binary), "build", str(single_doc_path), "--out-dir", str(single_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(build_proc.returncode, 0, build_proc.stdout + build_proc.stderr)
+            single_manifest = json.loads((single_dir / "stone_tile.spritesheet.json").read_text(encoding="utf-8"))
+
+            raw_pack_out = tmp_path / "raw_no_pivot_out"
+            raw_res = bs.pack_documents(
+                {"raw_stone": raw_no_pivot},
+                out_dir=raw_pack_out,
+                name="raw_default_pivot",
+                bin_path=binary,
+            )
+            self.assertTrue(raw_res["ok"])
+            raw_manifest = json.loads(Path(raw_res["manifest"]).read_text(encoding="utf-8"))
+            self.assertEqual(raw_manifest["frames"][0]["pivot"], {"x": 32, "y": 56})
+            self.assertEqual(raw_manifest["frames"][0]["pivot"], single_manifest["frames"][0]["pivot"])
 
     def test_subcommand_help_exits_zero(self) -> None:
         binary = self._require_binary()
