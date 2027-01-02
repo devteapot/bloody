@@ -41,11 +41,9 @@ The native macOS window (`pkg/platform_native/csrc/window_mac.m`) uses AppKit, M
 
 ## Studio titlebar reservation
 
-Live macOS Studio windows reserve a 32 pt strip above the top bar controls (`studio.MAC_TITLEBAR_H` in `pkg/studio/studio_ui.blood`, applied in `pkg/studio/main.blood`). Headless PNG captures, Linux, and Windows reserve 0 pt.
+Live Studio windows query `win.titlebar_insets().top` in `pkg/studio/main.blood` and refresh `st.titlebar_h` on each frame, resize, and fullscreen transition. On macOS, windowed frames receive the top clearance reported by Blood in logical points. Headless captures, Linux, Windows, and macOS fullscreen windows receive `0.0` pt and recover the full top strip.
 
-This fixed strip is a workaround for [Blood issue 208](https://github.com/anomalyco/blood/issues/208). The pinned `pkg/ui` macOS host always creates `SurfaceMode.Standard` windows with `NSWindowStyleMaskFullSizeContentView` and does not report `NSWindow.contentLayoutRect` insets or fullscreen state. Its `UiMetalView` also leaves `mouseDownCanMoveWindow` at AppKit's default, so placing interactive tabs and playback buttons inside the titlebar region risks window drags and zoom gestures on clicks. Blood `v0.0.24` includes [Blood PR 4888](https://github.com/anomalyco/blood/pull/4888) for fullscreen unified toolbars, but issue 208 remains open.
-
-When Blood issue 208 lands, delete `studio.MAC_TITLEBAR_H` and replace the fixed reservation with the host titlebar inset or a standard non-overlapping titlebar. That refactor will recover the 32 pt strip in fullscreen and match each macOS SDK's exact titlebar height.
+Top bar controls still sit below `win.titlebar_insets().top`. [Blood issue 208](https://github.com/anomalyco/blood/issues/208) remains open only for `mouseDownCanMoveWindow` and `NSWindowStyleMaskFullSizeContentView` in `pkg/ui`. Until `UiMetalView` overrides `mouseDownCanMoveWindow` or `SurfaceMode.Standard` uses a non-overlapping titlebar, placing interactive tabs and playback buttons inside the titlebar region risks window drags and zoom gestures on clicks.
 
 ## Gamepad notes
 
