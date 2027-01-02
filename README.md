@@ -93,7 +93,7 @@ The example packages under `games/` exercise the engine layers and keep game log
 
 ## Quick start
 
-Install [Blood](https://github.com/anomalyco/blood#get-started) on `PATH`. The workspace pins [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26). On Linux and macOS, Blood downloads the pinned version on first use. Your default compiler stays unchanged.
+Install [Blood](https://github.com/anomalyco/blood#get-started) on `PATH`. The workspace pins [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30). On Linux and macOS, Blood downloads the pinned version on first use. Your default compiler stays unchanged.
 
 On Linux, install Clang 19 or newer, `ld.lld`, and a Vulkan driver. Run `bash scripts/setup-linux.sh` to install the checksum-pinned `wgpu-native` v29.0.1.1 static archive into `pkg/gpu_native/.wgpu`, or pass `--prefix /usr/local` for out-of-tree `.Git` workspaces. Run `bash scripts/test-gpu-smoke.sh` (`--lavapipe`, `--hardware`, or `--all`) to verify the native GPU shim and adapter selection on Linux or macOS. The native builds also need development headers for X11, Wayland, XCB, xkbcommon, FreeType, HarfBuzz, Fontconfig, and ALSA.
 
