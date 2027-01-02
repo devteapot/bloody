@@ -577,10 +577,17 @@ async function main() {
       "--enable-unsafe-webgpu",
       "--ignore-gpu-blocklist",
       "--enable-gpu-rasterization",
-      "--use-angle=swiftshader",
     ];
     if (process.platform === "linux") {
-      launchArgs.push("--enable-features=Vulkan");
+      launchArgs.push(
+        "--use-angle=vulkan",
+        "--enable-features=Vulkan",
+        "--use-vulkan=swiftshader",
+        "--enable-unsafe-swiftshader",
+        "--disable-vulkan-surface",
+      );
+    } else {
+      launchArgs.push("--use-angle=swiftshader");
     }
 
     const launchOptions = { headless: true, args: launchArgs };
